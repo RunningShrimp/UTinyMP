@@ -1,6 +1,6 @@
-"""同步执行生成工程的数据构建，并把结果记进 JobStore。
+"""执行生成工程的数据构建或训练，并把结果记进 JobStore。
 
-host 模式直接跑 `build_data.py`；容器模式走 podman（ADR-0002）。
+host 模式直接跑生成物；容器模式走 podman（ADR-0002）；训练只经引擎 CLI。
 """
 
 from __future__ import annotations
@@ -9,11 +9,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from ftflow.adapters import container
+from ftflow.adapters import container, llamafactory
 from ftflow.core import jobs
 from ftflow.core.errors import FtwError
 
-TIMEOUT_SECONDS = 600
+TIMEOUT_SECONDS = 3600
 TIMEOUT_EXIT = 124
 INTERNAL_EXIT = 9
 
@@ -24,8 +24,12 @@ def _as_text(chunk: str | bytes | None) -> str:
     return chunk if isinstance(chunk, str) else chunk.decode("utf-8", "replace")
 
 
-def describe_command(project_dir: Path, use_container: bool) -> tuple[str, str, list[str]]:
+def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, list[str]]:
     """返回 (kind, 展示用命令, argv)。"""
+    if not (project_dir / "build_data.py").is_file():
+        raise FtwError(
+            f"工程缺少 build_data.py：{project_dir.name}", hint="先 ftflow regenerate 或 ftflow new"
+        )
     if not use_container:
         return "data.build", f"{sys.executable} build_data.py", [sys.executable, "build_data.py"]
     container.podman()
@@ -35,13 +39,15 @@ def describe_command(project_dir: Path, use_container: bool) -> tuple[str, str, 
     return "data.build.container", " ".join(argv), argv
 
 
-def run_build(root: Path, project_dir: Path, name: str, use_container: bool = False) -> jobs.Job:
-    """执行 `build_data.py` 一次；退出码原样写回 Job 与调用方。"""
-    script = project_dir / "build_data.py"
-    if not script.is_file():
-        raise FtwError(f"工程缺少 build_data.py：{name}", hint="先 ftflow regenerate 或 ftflow new")
+def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
+    argv = llamafactory.train_argv(project_dir)
+    return "train.llamafactory", " ".join(argv), argv
 
-    kind, command, argv = describe_command(project_dir, use_container)
+
+def execute(
+    root: Path, project_dir: Path, name: str, kind: str, command: str, argv: list[str]
+) -> jobs.Job:
+    """跑一次子进程，收输出、落日志、透传退出码。"""
     job_id = jobs.next_id()
     log_relative = f"state/logs/{job_id}.log"
     jobs.create_job(root, job_id, name, kind, command, log_relative)
@@ -71,3 +77,13 @@ def run_build(root: Path, project_dir: Path, name: str, use_container: bool = Fa
     log_path.write_text(output, encoding="utf-8")
     jobs.mark_finished(root, job_id, exit_code)
     return jobs.get_job(root, job_id)
+
+
+def run_build(root: Path, project_dir: Path, name: str, use_container: bool = False) -> jobs.Job:
+    kind, command, argv = describe_build(project_dir, use_container)
+    return execute(root, project_dir, name, kind, command, argv)
+
+
+def run_train(root: Path, project_dir: Path, name: str) -> jobs.Job:
+    kind, command, argv = describe_train(project_dir)
+    return execute(root, project_dir, name, kind, command, argv)

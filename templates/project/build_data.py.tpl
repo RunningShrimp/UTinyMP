@@ -213,11 +213,20 @@ def main() -> int:
 
     hashes = {name: write_jsonl(VALIDATED / f"{name}.jsonl", items)
               for name, items in splits.items()}
+    # LLaMA-Factory 的 sharegpt 转换器默认找 from/value；声明 tags 才认 role/content
+    tags = {
+        "role_tag": "role",
+        "content_tag": "content",
+        "user_tag": "user",
+        "assistant_tag": "assistant",
+        "system_tag": "system",
+    }
     dataset_info = {
         name: {
             "file_name": f"{name}.jsonl",
             "formatting": "sharegpt",
             "columns": {"messages": "messages"},
+            "tags": tags,
         }
         for name in splits
     }

@@ -18,6 +18,10 @@ INTERNAL_EXIT = 9
 
 def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
     """容器任务走 podman；其余直接跑生成物里的脚本。"""
+    if job.kind.startswith("train."):
+        from ftflow.adapters import llamafactory
+
+        return llamafactory.train_argv(project_dir)
     if job.kind.endswith(".container"):
         from ftflow.adapters import container
 

@@ -1,0 +1,68 @@
+# 本机 MPS 冒烟：10 步 LoRA
+
+目的：验证「Spec → 生成物 → LLaMA-Factory」这条链在本机能跑通，产出 adapter 文件即可，**不产出可用权重**。显存、吞吐、收敛结论一律到 Linux + NVIDIA 训练机复核。
+
+## 1 训练环境（仓库内，独立于平台 venv）
+
+```bash
+cd <repo>
+export UV_CACHE_DIR=$PWD/.cache/uv
+uv venv .cache/train-venv --python 3.12
+uv pip install --python .cache/train-venv/bin/python torch transformers accelerate peft datasets modelscope
+uv pip install --python .cache/train-venv/bin/python llamafactory
+```
+
+实测版本：torch 2.15.0（MPS 可用）、transformers 5.6.0、LLaMA-Factory 0.9.5。
+
+拉模型（约 1 GB，缓存在仓库内）：
+
+```bash
+MODELSCOPE_CACHE=$PWD/.cache/modelscope .cache/train-venv/bin/python -c "
+from modelscope import snapshot_download
+print(snapshot_download('Qwen/Qwen2.5-0.5B-Instruct'))"
+```
+
+## 2 造一个工程
+
+```bash
+T=/tmp/ftflow-smoke && rm -rf $T && mkdir -p $T && cd $T
+<repo>/.venv/bin/ftflow init
+<repo>/.venv/bin/ftflow new cs --goal "客服售后答复微调"
+cp <repo>/examples/tutorial/raw.jsonl projects/cs/datasets/source/
+<repo>/.venv/bin/ftflow run cs
+```
+
+改 `projects/cs/project.yaml`：
+
+```yaml
+model:
+  id: <repo>/.cache/modelscope/models/Qwen--Qwen2.5-0.5B-Instruct/snapshots/master
+training:
+  steps:
+    - {task: sft, method: lora, backend: llamafactory}   # mac 不能用 qlora：没有 bitsandbytes 轮子
+  backend_options: {max_steps: 10, cutoff_len: 256}
+```
+
+配方是生成物，改 Spec 后要重新生成；已存在的文件不会自动覆盖：
+
+```bash
+rm projects/cs/recipes/llamafactory_sft.yaml
+<repo>/.venv/bin/ftflow regenerate cs
+```
+
+## 3 跑训练
+
+```bash
+FTFLOW_LLAMAFACTORY=<repo>/.cache/train-venv/bin/llamafactory-cli \
+HF_HOME=<repo>/.cache/hf WANDB_DISABLED=true \
+<repo>/.venv/bin/ftflow train cs
+```
+
+实测：退出码 0，10 步耗时 15.4 s，loss 2.745 → 1.427，`train_loss` 2.199；产物在 `projects/cs/artifacts/adapters/`（`adapter_model.safetensors`、`checkpoint-10`、`train_results.json`）。
+
+## 4 边界
+
+- qlora 需要 bitsandbytes，macOS 无轮子；本机只用 lora / full。
+- MPS 不支持 `pin_memory`，日志里会有一条 warning，属预期。
+- 训练在宿主上跑是「冒烟」，正式训练必须走容器（AGENTS R11）。
+- 训练日志在 workspace 的 `state/logs/job-*.log`，用 `ftflow logs <job-id>` 看。

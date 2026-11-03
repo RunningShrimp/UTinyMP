@@ -151,3 +151,18 @@ def test_run_detach_then_status(workspace: Path, capsys: pytest.CaptureFixture[s
     assert status == "succeeded"
     assert main(["logs", job_id]) == 0
     assert "数据构建完成" in capsys.readouterr().out
+
+
+def test_train_uses_engine_cli(
+    workspace: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["new", "demo"]) == 0
+    binary = workspace / "fake-llamafactory"
+    binary.write_text('#!/bin/sh\necho "fake-train $@"\n', encoding="utf-8")
+    binary.chmod(0o755)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(binary))
+    capsys.readouterr()
+    assert main(["--json", "train", "demo"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["data"]["kind"] == "train.llamafactory"
+    assert payload["data"]["status"] == "succeeded"

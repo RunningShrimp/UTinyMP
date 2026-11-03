@@ -13,7 +13,6 @@ from pathlib import Path
 
 from ftflow.core import jobs
 from ftflow.core.errors import FtwError
-from ftflow.core.runner import describe_command
 
 PID_DIR = "state/jobs"
 INTERNAL_EXIT = 9
@@ -34,15 +33,8 @@ def _alive(pid: int) -> bool:
     return True
 
 
-def start_detached(
-    root: Path, project_dir: Path, name: str, use_container: bool = False
-) -> jobs.Job:
+def start_detached(root: Path, name: str, kind: str, command: str) -> jobs.Job:
     """起一个独立会话的后台 Worker；立即返回 running 的 Job。"""
-    script = project_dir / "build_data.py"
-    if not script.is_file():
-        raise FtwError(f"工程缺少 build_data.py：{name}", hint="先 ftflow regenerate 或 ftflow new")
-
-    kind, command, _ = describe_command(project_dir, use_container)
     job_id = jobs.next_id()
     log_relative = f"state/logs/{job_id}.log"
     jobs.create_job(root, job_id, name, kind, f"{command}（detached）", log_relative)

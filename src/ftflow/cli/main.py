@@ -14,11 +14,10 @@ from typing import Any
 
 from ftflow import __version__
 from ftflow.adapters import container
-from ftflow.core import jobs
+from ftflow.core import jobs, runner
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import plan_regeneration
-from ftflow.core.runner import run_build
 from ftflow.core.spec import load_project
 from ftflow.core.verify import CHECKS, summarize, verify_project
 from ftflow.core.workspace import (
@@ -73,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--detach", action="store_true", help="后台执行，立即返回；用 status/logs 查看"
     )
     p_run.add_argument("--container", action="store_true", help="用 podman 镜像执行（ADR-0002）")
+
+    p_train = sub.add_parser("train", help="用 LLaMA-Factory 执行训练配方")
+    p_train.add_argument("name", help="工程名")
+    p_train.add_argument("--detach", action="store_true", help="后台执行，立即返回")
 
     p_image = sub.add_parser("image", help="管理运行镜像")
     p_image.add_argument("action", choices=["build"], help="build：构建 ftflow-runtime 镜像")
@@ -261,6 +264,27 @@ def _cmd_regenerate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_train(args: argparse.Namespace) -> int:
+    root = _project_root()
+    project_dir = root / "projects" / args.name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    kind, command, argv = runner.describe_train(project_dir)
+    if args.detach:
+        job = start_detached(root, args.name, kind, command)
+        lines = [f"job {job.id}  {job.status}", f"查看：ftflow status；日志：ftflow logs {job.id}"]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="训练已在后台启动",
+              data=job.to_dict(), lines=lines)
+        return EXIT_OK
+    job = runner.execute(root, project_dir, args.name, kind, command, argv)
+    exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
+    lines = [f"job {job.id}  {job.status}  exit={exit_code}",
+             f"日志：{job.log_path}（ftflow logs {job.id}）"]
+    _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"训练 {job.status}",
+          data=job.to_dict(), lines=lines)
+    return exit_code
+
+
 def _cmd_image(args: argparse.Namespace) -> int:
     if args.action == "build":
         image = container.build_image()
@@ -276,8 +300,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
     if not (project_dir / "project.yaml").is_file():
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
     use_container = bool(getattr(args, "container", False))
+    kind, command, argv = runner.describe_build(project_dir, use_container)
     if args.detach:
-        job = start_detached(root, project_dir, args.name, use_container=use_container)
+        job = start_detached(root, args.name, kind, command)
         lines = [
             f"job {job.id}  {job.status}",
             f"查看：ftflow status；日志：ftflow logs {job.id}",
@@ -286,7 +311,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
               data=job.to_dict(), lines=lines)
         return EXIT_OK
 
-    job = run_build(root, project_dir, args.name, use_container=use_container)
+    job = runner.execute(root, project_dir, args.name, kind, command, argv)
     exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
     lines = [
         f"job {job.id}  {job.status}  exit={exit_code}",
@@ -345,6 +370,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": _cmd_status,
         "logs": _cmd_logs,
         "image": _cmd_image,
+        "train": _cmd_train,
     }
     try:
         return handlers[args.command](args)

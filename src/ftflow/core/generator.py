@@ -72,6 +72,8 @@ def _recipe(project: Project) -> dict[str, Any]:
     }
     if step.method == "qlora":
         recipe["quantization_bit"] = 4
+    if "max_steps" in options:
+        recipe["max_steps"] = int(options["max_steps"])
     return recipe
 
 

@@ -6,7 +6,7 @@ import json
 import time
 from pathlib import Path
 
-from ftflow.core import jobs
+from ftflow.core import jobs, runner
 from ftflow.core.workspace import init_workspace, new_project
 from ftflow.supervisor.service import pid_path, reap, start_detached
 
@@ -38,7 +38,8 @@ def wait_finished(root: Path, job_id: str, timeout: float = 15.0) -> jobs.Job:
 
 def test_detached_job_finishes(tmp_path: Path) -> None:
     root, project = prepare(tmp_path)
-    job = start_detached(root, project, "demo")
+    kind, command, _ = runner.describe_build(project, False)
+    job = start_detached(root, "demo", kind, command)
     assert job.status in {"running", "succeeded"}
     job = wait_finished(root, job.id)
     assert job.status == "succeeded"

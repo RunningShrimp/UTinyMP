@@ -91,6 +91,7 @@ def test_build_data_end_to_end(tmp_path: Path) -> None:
     info = json.loads((project / "datasets" / "validated" / "dataset_info.json").read_text("utf-8"))
     assert set(info) == {"train", "valid", "test"}
     assert info["train"]["formatting"] == "sharegpt"
+    assert info["train"]["tags"]["role_tag"] == "role"
     report = json.loads((project / "reports" / "data_quality.json").read_text("utf-8"))
     assert report["input_rows"] == 20
     assert report["kept_rows"] == 20
