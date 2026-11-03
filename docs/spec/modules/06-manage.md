@@ -25,7 +25,7 @@
 | --- | --- |
 | CLI | `ftflow run --detach` / `project list|show|archive` |
 | 状态 | `state/` 落盘；重启后可从状态恢复 |
-| 退出码 | 后台启动失败 16；工程状态冲突 17 |
+| 退出码 | 容器运行时不可用 16；同工程已有 run 在跑 17 |
 
 ## 验收
 

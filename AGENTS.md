@@ -46,18 +46,18 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项 | 取值 | 复核方式 |
 | --- | --- | --- |
 | 项目名 | model_train_framework | 本目录 |
-| 技术栈 | 目标：Python 3.11+（uv 管理）· FastAPI · Pydantic v2 · PostgreSQL · MinIO/S3 · MLflow；前端 React 19 + TypeScript 5 + Vite；训练引擎 LLaMA-Factory + Unsloth；容器 Podman；远程 OpenSSH；教师接入 OpenAI 兼容（均未落地） | `uv --version`、`node -v`；代码落地后逐项复核 |
-| 语言 | Python（控制面/执行面）、TypeScript（GUI）；当前仓库无源码 | `ls` |
-| 构建 | 无（尚无代码；Python 解释型，前端构建待落地） | 本档未验证 |
-| 测试 | 无（尚无测试） | 本档未验证 |
-| 静态检查 | 无（ruff / mypy / tsc 未安装） | 本档未验证 |
-| 运行 | 无（尚无 CLI 与服务入口） | 本档未验证 |
-| 引用与依赖 | 无（尚无 import 图） | 本档未验证 |
-| 版本串 | 0.1.0（未打 tag） | `git tag`（仓库已 init，首个提交 18a207b） |
+| 技术栈 | 已落地：Python 3.12（uv 管理）· Pydantic v2 · PyYAML · pytest/ruff/mypy；目标：FastAPI · PostgreSQL · MinIO/S3 · MLflow；前端 React 19 + TypeScript 5 + Vite；训练引擎 LLaMA-Factory + Unsloth；容器 Podman；远程 OpenSSH；教师 OpenAI 兼容（后端与前端未落地） | `uv run python -V`、`node -v`；逐项复核 |
+| 语言 | Python（控制面，已落地 `src/ftflow/{cli,core}`）；TypeScript（GUI，未落地） | `ls src/ftflow` |
+| 构建 | `uv sync`（20 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
+| 测试 | `uv run pytest -q`：16 passed，退出码 0 | 重跑看 passed 数与退出码 |
+| 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`tsc` 未落地 | 重跑看退出码 |
+| 运行 | `uv run ftflow --version` / `--help` / `init` / `new` / `validate`：退出码 0；HTTP 入口未落地 | 重跑看退出码 |
+| 引用与依赖 | `uv lock --check`：退出码 0（20 包）；import 图检查未选工具 | 重跑看退出码 |
+| 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB 可用；python3 3.15.1、uv 0.13.1、node 26.12.0、pnpm 12.16.1、git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
 | 训练环境 | 正式训练目标 Linux + NVIDIA 单机 GPU；本机 M4 可用 CPU/MPS 跑 ≤1B 小模型冒烟，只验管线与 adapter，不产出可用权重 | `nvidia-smi`（本机不存在）；本机冒烟见 §1.3 |
-| uv 缓存 | 沙箱内默认 `~/.cache/uv` 不可写（Operation not permitted）；设 `UV_CACHE_DIR=<repo>/.cache/uv` 后正常，`uv python list` 退出 0 | 仓库内直接跑 `UV_CACHE_DIR=.cache/uv uv python list` |
-| 分层 | 见 §3.1 目标树；当前仓库只有 docs/ | `find . -maxdepth 1 -type d` |
+| uv 缓存与解释器 | 沙箱内 `~/.cache/uv` 与 `~/.local/share/uv` 都不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | `UV_CACHE_DIR=.cache/uv UV_PYTHON_INSTALL_DIR=$PWD/.cache/uv-python uv python list` 退出 0 |
+| 分层 | 见 §3.1；当前 `docs/`、`src/ftflow/{cli,core}`、`tests/`、`templates/project/` | `find . -maxdepth 2 -type d` |
 
 Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为准，落地前不进事实表（见 §1.3）。
 
@@ -66,12 +66,12 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 
 | 档 | 环境 | 命令 | 通过判据 | 何时跑 |
 | --- | --- | --- | --- | --- |
-| 构建 + 静态检查 | 本机 | 无（尚无代码） | 无对象，本档未验证 | 首个 Python/TS 包落地后转真 |
-| 测试 | 本机 | 无（尚无测试） | 无对象，本档未验证 | 首个测试落地后转真 |
-| 运行冒烟 | 本机 | 无（尚无入口） | 无对象，本档未验证 | 首个 CLI/HTTP 入口落地后转真 |
+| 构建 + 静态检查 | 本机 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
+| 测试 | 本机 | `uv run pytest -q` | 退出码 0；16 passed | 每次提交前 |
+| 运行冒烟 | 本机 | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" validate demo` | 退出码 0；输出 `OK   demo` | 改 CLI/Spec 后 |
 | 运行冒烟（训练） | 本机 MPS | 无（torch 未装） | 无对象，本档未验证 | 首个 adapter + 小模型落地后转真 |
 | 运行冒烟（训练） | 训练机 | 无（尚无镜像） | 无对象，本档未验证 | 首个训练镜像落地后转真 |
-| 引用与依赖 | 本机 | 无（尚无代码） | 无对象，本档未验证 | 首个包落地后转真 |
+| 引用与依赖 | 本机 | `uv lock --check` | 退出码 0 | 改依赖后 |
 
 门禁通则：
 
@@ -87,10 +87,7 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
-| Python 依赖管理 | 未建 pyproject.toml | `uv init` 后 `uv run python -c "import sys"` | 首个 Python 包落地 |
-| Python 静态检查与测试 | ruff/mypy/pytest 未安装 | `uv add --dev ruff mypy pytest` 后 `uv run ruff check .`、`uv run pytest -q` | 首个测试落地 |
 | 前端构建与类型检查 | 无 package.json / tsconfig | `pnpm -C web install && pnpm -C web build`、`pnpm -C web exec tsc --noEmit` | 首个 TS 包落地 |
-| CLI 入口 | 未实现 | `uv run ftflow --help`（退出码 0） | 首个 CLI 落地 |
 | 本机训练运行时 | 默认 python3 3.15.1；torch/transformers 未装；3.15 有无 torch 轮子未验证 | `uv python install 3.12` 后 `uv run --python 3.12 python -c "import torch;print(torch.backends.mps.is_available())"` | 首个 adapter 落地 |
 | 小模型冒烟数据源 | modelscope 未装；拟用 ≤1B instruct 模型（如 Qwen2.5-0.5B-Instruct） | `uv add modelscope` 后拉一次，跑通加载 + 前向 + 10 步 SFT | 首个 adapter 落地 |
 | 训练镜像（目标环境） | 两引擎未装，镜像 Python 版本未定 | 目标环境 `nvidia-smi` + `python -V` + 固定版本一次 SFT 冒烟 | 首轮真实训练前 |
@@ -159,26 +156,27 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 ## 3 架构契约
 
 ### 3.1 分层与依赖方向
-三平面：控制面 `web/api/core/agent/supervisor`，执行面 `runtime/adapters`，支撑层 `infra/deploy`（实现 core 接口，只被组合根引用）。不跨平面直连。`cli/` 与 `templates/` 属平台本体；`projects/` 下是生成物。基线仓库只有 `docs/`；首次拆分按此树。
+三平面：控制面 `web/` 与 `src/ftflow/{api,core,agent,supervisor}`，执行面 `src/ftflow/{runtime,adapters}`，支撑层 `src/ftflow/{infra,deploy}`（实现 core 接口，只被组合根引用）。不跨平面直连。`templates/` 属平台本体；`projects/` 下是生成物。M0 已落地 `src/ftflow/{cli,core}` 与 `tests/`。
 
 ```text
-web/         React GUI：可视化 DAG、训练台、Agent 工作台；只经 HTTP API 访问控制面
-api/         控制面入口：FastAPI 路由、鉴权、组合根装配；只做协议转换
-cli/         命令行入口：init/new/plan/import/run/eval/serve/export；只做参数解析与调用
-core/        领域核心：Canonical Spec、DSL 校验、Pipeline Compiler、Job 状态机；不依赖框架/DB/MLflow/UI
-agent/       Agent 编排：LangGraph 图、工具 schema、审批门；只读 Spec 与事件，不持有进程
-supervisor/  后台任务守护：拉起容器、心跳、重启与回收；状态写 workspace `state/`，不写业务
-templates/   生成器模板：工程骨架、脚本模板、recipe 模板；只被生成器读取，不进 runtime
-runtime/     执行面：数据/训练/评测 Worker，独立进程；只消费 Spec 与事件
-adapters/    训练引擎适配器：llamafactory、unsloth；固定版本 CLI + 独立进程
-infra/       基础设施：PostgreSQL、MinIO/S3、MLflow、队列、GPU 探测；实现 core 定义的接口
-deploy/      远程部署：SSH 通道、目标登记、远端 agent 安装与升级；不持有训练进程
+web/                    React GUI（TS 独立构建）：只经 HTTP API 访问控制面
+src/ftflow/cli/         命令行入口：init/new/plan/import/run/eval/serve/export；只做参数解析与调用
+src/ftflow/api/         控制面入口：FastAPI 路由、鉴权、组合根装配；只做协议转换
+src/ftflow/core/        领域核心：Canonical Spec、DSL 校验、Pipeline Compiler、Job 状态机
+src/ftflow/agent/       Agent 编排：LangGraph 图、工具 schema、审批门；只读 Spec 与事件
+src/ftflow/supervisor/  后台任务守护：拉起容器、心跳、重启与回收；状态写 workspace `state/`
+src/ftflow/runtime/     执行面：数据/训练/评测 Worker，独立进程；只消费 Spec 与事件
+src/ftflow/adapters/    训练引擎适配器：llamafactory、unsloth；固定版本 CLI + 独立进程
+src/ftflow/infra/       基础设施：PostgreSQL、MinIO/S3、MLflow、队列、GPU 探测；实现 core 接口
+src/ftflow/deploy/      远程部署：SSH 通道、目标登记、远端 agent 安装与升级；不持有训练进程
+templates/              生成器模板：工程骨架、脚本模板、recipe 模板；只被生成器读取
+projects/               生成物（不入库，各自 git 仓库）
 ```
 
 | # | 当 | 做 | 判据 | 检查 |
 | --- | --- | --- | --- | --- |
 | 1 | 写 import | 依赖只朝内：web → api → core；agent/supervisor → core；deploy → infra；infra/runtime/adapters 实现 core 接口；api→infra 只在组合根 | 无反向 import；业务代码不 import infra | fitness check（§1.3） |
-| 2 | core 需要外部能力 | 在 core 定义 Protocol/Repository 接口，infra 实现 | core 无框架 import | `grep -rn "fastapi\|sqlalchemy" core/` 为空 |
+| 2 | core 需要外部能力 | 在 core 定义 Protocol/Repository 接口，infra 实现 | core 无框架 import | `grep -rn "fastapi\|sqlalchemy" src/ftflow/core/` 为空 |
 | 3 | runtime 需要读项目数据 | 读 Canonical Spec 或事件载荷，不读 api 的 DB 表 | 无跨平面直连 | code review |
 | 4 | 需要新目录/新层 | 先改 §3.1 再建目录 | 树与仓库一致 | `find . -maxdepth 2 -type d` |
 
@@ -196,7 +194,7 @@ deploy/      远程部署：SSH 通道、目标登记、远端 agent 安装与�
 ### 3.3 插件与后端适配
 | # | 当 | 做 | 判据 | 检查 |
 | --- | --- | --- | --- | --- |
-| 1 | 接入新训练引擎 | 新增 adapter + 能力声明 + 契约测试；不改 core | core 无引擎分支 | `grep -rn "llamafactory\|unsloth" core/` 为空 |
+| 1 | 接入新训练引擎 | 新增 adapter + 能力声明 + 契约测试；不改 core | core 无引擎分支 | `grep -rn "llamafactory\|unsloth" src/ftflow/core/` 为空 |
 | 2 | 选择后端 | 只依据能力声明（task/method/精度/多卡/量化）与版本 | 不匹配时给出候选与原因 | 选择器单测 |
 | 3 | 调用训练引擎 | 固定版本 CLI 或独立进程，不 import 内部实现 | 版本在 lock/镜像里钉死 | 命令凭证 |
 | 4 | 引擎升级 | 先跑契约测试与冒烟，再更新版本串 | 契约测试全绿 | 版本变更记录 |

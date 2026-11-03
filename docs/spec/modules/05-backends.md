@@ -25,7 +25,7 @@
 | --- | --- |
 | CLI | `ftflow recipe save|use`；后端选择由 `backend.strategy` 决定 |
 | 契约 | 固定版本 CLI + 独立进程；参数走 `backend_options` |
-| 退出码 | 能力不匹配退出码 8，给候选与原因 |
+| 退出码 | 能力不匹配按兼容性错误 7 返回候选与原因；不支持的 task/method 在 Spec 校验阶段拦下（2） |
 
 ## 验收
 

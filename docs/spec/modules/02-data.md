@@ -25,7 +25,7 @@
 | --- | --- |
 | CLI | `ftflow data register|inspect|map|build|report|pull` |
 | 契约 | `datasets/{source,processed,validated}/` + `dataset.yaml`；快照不可变 |
-| 退出码 | 坏行率超阈值退出码 5；输入不存在退出码 2 |
+| 退出码 | 数据解析失败 3；来源不可达 4；质量门未过 5；配置错误 2 |
 
 ## 验收
 

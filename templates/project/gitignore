@@ -1,0 +1,7 @@
+# 数据与产物不入库（AGENTS.md R12）
+datasets/
+artifacts/
+experiments/
+distill/cache/
+distill/traces/
+.env

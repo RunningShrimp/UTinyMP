@@ -1,0 +1,18 @@
+apiVersion: ftflow/v1
+kind: TrainingProject
+metadata: {name: __NAME__, version: 0.1.0, generated_by: ftflow-0.1.0, goal: __GOAL__}
+data:
+  sources:
+    - {id: raw, type: local, path: datasets/source/raw.jsonl}
+  pipeline:
+    - {id: inspect}
+    - {id: normalize, with: {schema: chat}}
+    - {id: dedupe, with: {method: exact}}
+    - {id: split, with: {train: 0.9, valid: 0.05, test: 0.05, seed: 42}}
+model: {id: __MODEL__, source: modelscope}
+training:
+  steps:
+    - {task: sft, method: qlora, backend: llamafactory}
+  hyperparameters: {epochs: 1, lr: 1.0e-4, batch_size: 1, grad_accum: 8}
+evaluation: {enabled: true, compare_with_base: true}
+agent: {mode: assisted, allow: [inspect_data, propose_cleaning], require_approval: [delete_data, paid_generation]}

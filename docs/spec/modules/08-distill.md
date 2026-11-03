@@ -25,7 +25,7 @@
 | --- | --- |
 | CLI | `ftflow distill plan|run|report` |
 | 契约 | `distill/` 目录；缓存键含教师版本；`trace_source=raw|summary|none` |
-| 退出码 | 预算超限 7；合成失败 14；质量闸门 15 |
+| 退出码 | 预算超限 14；教师调用失败 15；质量门未过 5；需要人工审批 6 |
 
 ## 验收
 

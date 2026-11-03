@@ -1,0 +1,146 @@
+"""ftflow CLI：init / new / list / validate。
+
+M0 只做骨架与校验；执行、蒸馏、远程等命令按模块 PRD 后续落地。
+输出统一 {ok, code, message, hint, data}，便于 GUI 与脚本复用（见 PRD §10.4）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from ftflow import __version__
+from ftflow.core.errors import FtwError
+from ftflow.core.workspace import (
+    init_workspace,
+    list_projects,
+    new_project,
+    validate_project_file,
+    workspace_root,
+)
+
+EXIT_OK = 0
+EXIT_INTERNAL = 9
+EXIT_CONFIG = 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ftflow", description="Agent-native 微调工程平台（M0 骨架）"
+    )
+    parser.add_argument("--version", action="version", version=f"ftflow {__version__}")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 信封")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="初始化 workspace")
+    p_init.add_argument("--name", default=None, help="workspace 名，默认取目录名")
+
+    p_new = sub.add_parser("new", help="从数据或目标生成工程骨架")
+    p_new.add_argument("name", help="工程名，小写字母开头，可含数字与连字符")
+    p_new.add_argument("--goal", default=None, help="一句话目标，写进 project.yaml")
+    p_new.add_argument("--model", default=None, help="基座模型 id，默认 Qwen/Qwen2.5-0.5B-Instruct")
+
+    sub.add_parser("list", help="列出 workspace 内的工程")
+
+    p_val = sub.add_parser("validate", help="校验 project.yaml")
+    p_val.add_argument("names", nargs="*", help="工程名；缺省校验全部")
+    return parser
+
+
+def _emit(as_json: bool, *, ok: bool, code: int, message: str, hint: str | None = None,
+          data: Any = None, lines: list[str] | None = None) -> None:
+    if as_json:
+        print(json.dumps({"ok": ok, "code": code, "message": message, "hint": hint, "data": data},
+                         ensure_ascii=False))
+        return
+    if lines:
+        print("\n".join(lines))
+    else:
+        print(message)
+    if hint:
+        print(f"提示：{hint}", file=sys.stderr)
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    root = Path.cwd()
+    name = args.name or root.name
+    _, created = init_workspace(root, name)
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"workspace 已就绪：{root}",
+          data={"root": str(root), "created": [str(p) for p in created]},
+          lines=[f"workspace 已就绪：{root}", f"新建 {len(created)} 项；下一步：ftflow new <name>"])
+    return EXIT_OK
+
+
+def _project_root() -> Path:
+    return workspace_root(Path.cwd())
+
+
+def _cmd_new(args: argparse.Namespace) -> int:
+    root = _project_root()
+    model = args.model or "Qwen/Qwen2.5-0.5B-Instruct"
+    target = new_project(root, args.name, args.goal, model)
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"工程已生成：{target.relative_to(root)}",
+          data={"path": str(target)},
+          lines=[f"工程已生成：{target.relative_to(root)}",
+                 f"下一步：ftflow validate {args.name}"])
+    return EXIT_OK
+
+
+def _cmd_list(args: argparse.Namespace) -> int:
+    rows = list_projects(_project_root())
+    if not rows:
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="还没有工程", data=rows,
+              lines=["还没有工程；用 ftflow new <name> 生成一个"])
+        return EXIT_OK
+    lines = [f"{'NAME':<24}{'VERSION':<10}STATUS"] + [
+        f"{row['name']:<24}{row['version']:<10}{row['status']}" for row in rows
+    ]
+    _emit(
+        args.as_json, ok=True, code=EXIT_OK, message=f"{len(rows)} 个工程", data=rows, lines=lines
+    )
+    return EXIT_OK
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    root = _project_root()
+    names = args.names or [row["name"] for row in list_projects(root)]
+    if not names:
+        raise FtwError("没有可校验的工程", hint="先运行 ftflow new <name>")
+    failures = 0
+    lines: list[str] = []
+    for name in names:
+        path = root / "projects" / name / "project.yaml"
+        if not path.is_file():
+            raise FtwError(f"工程不存在：{name}", hint="用 ftflow list 查看已有工程")
+        errors = validate_project_file(path)
+        if errors:
+            failures += 1
+            lines.append(f"FAIL {name}")
+            lines.extend(f"  {error}" for error in errors)
+        else:
+            lines.append(f"OK   {name}")
+    code = EXIT_CONFIG if failures else EXIT_OK
+    _emit(args.as_json, ok=failures == 0, code=code,
+          message=f"{failures} 个工程校验失败" if failures else "全部通过",
+          data={"failed": failures}, lines=lines)
+    return code
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    handlers = {"init": _cmd_init, "new": _cmd_new, "list": _cmd_list, "validate": _cmd_validate}
+    try:
+        return handlers[args.command](args)
+    except FtwError as exc:
+        _emit(args.as_json, ok=False, code=exc.code, message=exc.message, hint=exc.hint)
+        return exc.code
+    except Exception as exc:  # 未预期失败：打印后返回 9，避免半截输出
+        _emit(args.as_json, ok=False, code=EXIT_INTERNAL, message=f"内部错误：{exc}")
+        return EXIT_INTERNAL
+
+
+if __name__ == "__main__":
+    sys.exit(main())

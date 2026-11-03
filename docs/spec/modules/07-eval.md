@@ -25,7 +25,7 @@
 | --- | --- |
 | CLI | `ftflow eval` / `report` / `sweep` / `serve` / `export` |
 | 契约 | 评测走服务化 API，不解析 CLI stdout；报告 JSON 落 `reports/` |
-| 退出码 | 评测失败 5；服务探活失败 9 |
+| 退出码 | 运行失败（含 OOM）9；导出失败 8；生成物不满足独立运行契约 12 |
 
 ## 验收
 

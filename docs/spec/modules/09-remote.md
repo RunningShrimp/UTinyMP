@@ -25,7 +25,7 @@
 | --- | --- |
 | CLI | `ftflow target add|list|remove`；派发经 `run --target` |
 | 契约 | 只部署训练运行时；agent 绑 localhost，经 SSH 隧道；systemd --user 回退 nohup |
-| 退出码 | 版本不兼容 18，拒绝派发并给升级命令 |
+| 退出码 | 远程目标不可达 13；部署或主机指纹校验失败 18；版本不匹配拒绝派发并给升级命令 |
 
 ## 验收
 
