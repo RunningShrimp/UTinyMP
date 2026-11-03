@@ -46,11 +46,11 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项 | 取值 | 复核方式 |
 | --- | --- | --- |
 | 项目名 | model_train_framework | 本目录 |
-| 技术栈 | 已落地：Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web 只读 API）· pytest/ruff/mypy；v0.1 计划：SQLite（Repository 隔离）· MLflow file store · 本地文件 · React 19 + TS 5 + Vite；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman 6.1.4（podman machine，linux/arm64 / overlay）；远程 OpenSSH；教师 OpenAI 兼容 | `uv run python -V`、`node -v`；逐项复核 |
-| 语言 | Python（控制面，已落地 `src/ftflow/{cli,core}`）；TypeScript（GUI，未落地） | `ls src/ftflow` |
+| 技术栈 | 已落地：Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web 只读 API）· pytest/ruff/mypy；v0.1 计划：SQLite（Repository 隔离）· MLflow file store · 本地文件；前端 React 19.3 + TS 5.9 + Vite 8.3（`web/`）；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman 6.1.4（podman machine，linux/arm64 / overlay）；远程 OpenSSH；教师 OpenAI 兼容 | `uv run python -V`、`node -v`；逐项复核 |
+| 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（20 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
 | 测试 | `uv run pytest`：98 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
-| 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`tsc` 未落地 | 重跑看退出码 |
+| 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit` | 重跑看退出码 |
 | 运行 | `uv run ftflow --version` / `init` / `new` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import` / `web [--port]` / `status` / `logs` / `retry <job-id>` / `save` / `archive` / `image build`：退出码 0（契约破坏时 `verify` 为 12） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（20 包）；import 图检查未选工具 | 重跑看退出码 |
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
@@ -58,7 +58,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 运行镜像 | `ftflow-runtime:0.1`（python:3.12-slim + pyyaml）；容器内构建跑通 | `ftflow image build` 退出码 0；`podman image exists ftflow-runtime:0.1` |
 | 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路 | `ftflow train` 10 步冒烟退出码 0（步骤见 `docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | `UV_CACHE_DIR=.cache/uv UV_PYTHON_INSTALL_DIR=$PWD/.cache/uv-python uv python list` 退出 0 |
-| 分层 | 见 §3.1；当前 `docs/{spec,design,adr,guide}`、`src/ftflow/{cli,core}`、`tests/`、`templates/project/`、`examples/tutorial/` | `find . -maxdepth 2 -type d` |
+| 分层 | 见 §3.1；当前 `docs/{spec,design,adr,guide}`、`src/ftflow/`、`web/`、`tests/`、`templates/`、`examples/tutorial/` | `find . -maxdepth 2 -type d` |
 
 Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为准，落地前不进事实表（见 §1.3）。
 
@@ -69,6 +69,7 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 | --- | --- | --- | --- | --- |
 | 构建 + 静态检查 | 本机 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
 | 测试 | 本机 | `uv run pytest` | 退出码 0；98 passed、1 skipped | 每次提交前 |
+| 前端构建与类型检查 | 本机 | `pnpm -C web install && pnpm -C web build` | 退出码 0；生成 `web/dist/index.html` | 改 `web/` 后 |
 | 运行冒烟 | 本机 | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" validate demo && "$OLDPWD/.venv/bin/ftflow" show demo --plan && "$OLDPWD/.venv/bin/ftflow" verify demo --standalone` | 退出码 0；输出 `OK   demo`、步骤表与 `PASS demo（standalone）` | 改 CLI/Spec/生成器后 |
 | 运行冒烟（容器） | 本机 podman VM | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" image build && "$OLDPWD/.venv/bin/ftflow" run demo --container` | 退出码 0；status 显示 `data.build.container succeeded` | 改容器/镜像/执行器后 |
 | 运行冒烟（训练） | 本机 MPS | `FTFLOW_LLAMAFACTORY=.cache/train-venv/bin/llamafactory-cli uv run ftflow train demo`（工程先按 `docs/guide/local-training-smoke.md` 配好本地模型与 10 步） | 退出码 0；日志含 `train_loss`，`artifacts/adapters/adapter_model.safetensors` 存在 | 改 adapter/配方/生成器后；`sweep` 重跑应输出「跳过（已完成）」 |
@@ -91,7 +92,6 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
-| 前端构建与类型检查 | 无 package.json / tsconfig | `pnpm -C web install && pnpm -C web build`、`pnpm -C web exec tsc --noEmit` | 首个 TS 包落地 |
 | 训练镜像（目标环境） | 两引擎未装，镜像 Python 版本未定 | 目标环境 `nvidia-smi` + `python -V` + 固定版本一次 SFT 冒烟 | 首轮真实训练前 |
 | `timeout` 命令 | 本机无（macOS 未自带，`command -v timeout` 退出 1） | 用 `gtimeout`（coreutils，未装）或 python 脚本包裹 | 首次写门禁命令时 |
 | 架构 fitness check | 未选工具 | import-linter 或 grep 依赖方向 | 首次拆分包时 |
@@ -158,7 +158,7 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 ## 3 架构契约
 
 ### 3.1 分层与依赖方向
-三平面：控制面 `web/` 与 `src/ftflow/{api,core,agent,supervisor}`，执行面 `src/ftflow/{runtime,adapters}`，支撑层 `src/ftflow/{infra,deploy}`（实现 core 接口，只被组合根引用）。不跨平面直连。`templates/` 属平台本体；`projects/` 下是生成物。M0 已落地 `src/ftflow/{cli,core}` 与 `tests/`。
+三平面：控制面 `web/` 与 `src/ftflow/{api,core,agent,supervisor}`，执行面 `src/ftflow/{runtime,adapters}`，支撑层 `src/ftflow/{infra,deploy}`（实现 core 接口，只被组合根引用）。不跨平面直连。`templates/` 属平台本体；`projects/` 下是生成物。已落地：`src/ftflow/`、`web/`、`tests/`。
 
 ```text
 web/                    React GUI（TS 独立构建）：只经 HTTP API 访问控制面

@@ -3,26 +3,49 @@
 Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程，并负责执行、托管、远程、蒸馏与对比。
 
 - 产品定义：[docs/spec/modules/README.md](docs/spec/modules/README.md)（模块索引）；全量基线 `docs/spec/prd-v0.2.md`
+- 技术架构：[docs/design/architecture.md](docs/design/architecture.md)
 - 工程规则：[AGENTS.md](AGENTS.md)
 
-## 现在能跑什么（M0）
+## 快速开始
 
 ```bash
 uv sync
 uv run ftflow init
 uv run ftflow new demo --goal "客服问答，中文"
 uv run ftflow validate demo
-uv run ftflow list --json
+uv run ftflow show demo --plan        # 看数据管线的计划与缓存键
+uv run ftflow run demo                # 建数据（本机直接跑；加 --container 走 podman）
+uv run ftflow verify demo --standalone
 ```
 
-命令一览：`init`（建 workspace）、`new`（生成工程骨架）、`list`、`validate`。全部命令支持 `--json`，输出 `{ok, code, message, hint, data}`；退出码 0 成功、2 配置或校验错误。
+训练与评测（本机 MPS 冒烟，先按 [docs/guide/local-training-smoke.md](docs/guide/local-training-smoke.md) 配好本地模型）：
+
+```bash
+FTFLOW_LLAMAFACTORY=.cache/train-venv/bin/llamafactory-cli uv run ftflow train demo
+FTFLOW_PYTHON=.cache/train-venv/bin/python uv run ftflow eval demo
+uv run ftflow audit demo && uv run ftflow report demo
+```
+
+控制面与前端：
+
+```bash
+uv run ftflow web --port 8010           # 只读 API，默认只绑 127.0.0.1
+pnpm -C web install && pnpm -C web dev  # http://127.0.0.1:5173，/api 已代理到 8010
+```
+
+全部命令支持 `--json`，输出 `{ok, code, message, hint, data}`；退出码见 PRD §10.4。
+
+## 命令
+
+`init` / `new` / `list` / `validate` / `show --plan` / `verify` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import` / `remote` / `web` / `status` / `logs` / `retry` / `save` / `archive` / `image build`
 
 ## 开发
 
 ```bash
 uv run ruff check .
 uv run mypy
-uv run pytest -q
+uv run pytest
+pnpm -C web build        # tsc --noEmit + vite build
 ```
 
 沙箱内 `~/.cache/uv` 与 `~/.local/share/uv` 不可写，需要：
@@ -35,8 +58,9 @@ export UV_PYTHON_INSTALL_DIR=$PWD/.cache/uv-python
 ## 目录
 
 ```text
-src/ftflow/{cli,core}   M0 已落地
-tests/                  16 个用例
-templates/project/      工程骨架模板
-docs/                   产品与工程文档
+src/ftflow/            控制面、执行面与适配器（见 AGENTS.md §3.1）
+web/                   React 19 + TypeScript + Vite 8 只读面板
+tests/                 Python 用例
+templates/project/     工程骨架与脚本模板
+docs/                  产品、设计、ADR 与指南
 ```
