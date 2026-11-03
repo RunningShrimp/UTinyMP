@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ftflow.core import jobs
+from ftflow.core import jobs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.runner import run_build
 from ftflow.core.workspace import init_workspace, new_project
@@ -81,3 +81,22 @@ def test_run_build_reports_child_exit_code(tmp_path: Path) -> None:
     job = run_build(root, project, "demo")
     assert job.status == "failed"
     assert job.exit_code == 3
+
+
+def test_resume_job_retries_in_place(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    project = new_project(root, "demo", "客服售后", None)
+    raw = project / "datasets" / "source" / "raw.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    raw.write_text("{bad json}\n", encoding="utf-8")
+
+    first = run_build(root, project, "demo")
+    assert first.status == "failed"
+    assert first.exit_code == 3
+
+    write_rows(project, 20)
+    second = runner.resume_job(root, project, first.id)
+    assert second.id == first.id
+    assert second.status == "succeeded"
+    assert "[retry]" in (root / second.log_path).read_text(encoding="utf-8")

@@ -166,3 +166,33 @@ def test_train_uses_engine_cli(
     payload = json.loads(capsys.readouterr().out)
     assert payload["data"]["kind"] == "train.llamafactory"
     assert payload["data"]["status"] == "succeeded"
+
+
+def test_save_and_archive(workspace: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["new", "demo"]) == 0
+    (workspace / "projects" / "demo" / "README.md").write_text("# 改过\n", encoding="utf-8")
+    capsys.readouterr()
+    assert main(["save", "demo", "-m", "docs: 改 README"]) == 0
+    assert "已提交" in capsys.readouterr().out
+    assert main(["archive", "demo"]) == 0
+    assert "已归档" in capsys.readouterr().out
+
+
+def test_retry_failed_job(workspace: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["new", "demo"]) == 0
+    raw = workspace / "projects" / "demo" / "datasets" / "source" / "raw.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    raw.write_text("{bad json}\n", encoding="utf-8")
+    capsys.readouterr()
+    assert main(["--json", "run", "demo"]) == 3
+    job_id = json.loads(capsys.readouterr().out)["data"]["id"]
+
+    rows = [
+        {"question": f"订单 {1000 + index} 到哪了？", "answer": f"订单 {1000 + index} 已发货。"}
+        for index in range(20)
+    ]
+    raw.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    assert main(["retry", job_id]) == 0
+    assert "succeeded" in capsys.readouterr().out

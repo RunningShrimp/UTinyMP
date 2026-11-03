@@ -1,4 +1,5 @@
-"""ftflow CLI：init / new / list / validate / show / verify / regenerate / run / status / logs。
+"""ftflow CLI：工程生命周期（init/new/list/validate/show/verify/regenerate）、
+执行（run/train/status/logs/retry）与工程管理（save/archive/image）。
 
 M0 只做骨架与校验；执行、蒸馏、远程等命令按模块 PRD 后续落地。
 输出统一 {ok, code, message, hint, data}，便于 GUI 与脚本复用（见 PRD §10.4）。
@@ -14,7 +15,7 @@ from typing import Any
 
 from ftflow import __version__
 from ftflow.adapters import container
-from ftflow.core import jobs, runner
+from ftflow.core import jobs, runner, vcs
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import plan_regeneration
@@ -76,6 +77,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_train = sub.add_parser("train", help="用 LLaMA-Factory 执行训练配方")
     p_train.add_argument("name", help="工程名")
     p_train.add_argument("--detach", action="store_true", help="后台执行，立即返回")
+
+    p_save = sub.add_parser("save", help="提交工程内的文本改动")
+    p_save.add_argument("name", help="工程名")
+    p_save.add_argument("-m", "--message", default="chore: ftflow save", help="提交说明")
+
+    p_archive = sub.add_parser("archive", help="给工程打归档 tag（要求工作树干净）")
+    p_archive.add_argument("name", help="工程名")
+
+    p_retry = sub.add_parser("retry", help="人工重试一个 failed 任务（原地回到 queued）")
+    p_retry.add_argument("job_id", help="任务 id")
 
     p_image = sub.add_parser("image", help="管理运行镜像")
     p_image.add_argument("action", choices=["build"], help="build：构建 ftflow-runtime 镜像")
@@ -285,6 +296,43 @@ def _cmd_train(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _project_dir(name: str) -> Path:
+    target = _project_root() / "projects" / name
+    if not (target / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{name}", hint="用 ftflow list 查看已有工程")
+    return target
+
+
+def _cmd_save(args: argparse.Namespace) -> int:
+    target = _project_dir(args.name)
+    commit = vcs.save(target, args.message)
+    message = f"已提交 {commit}" if commit else "没有改动"
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=message,
+          data={"commit": commit, "project": args.name}, lines=[message])
+    return EXIT_OK
+
+
+def _cmd_archive(args: argparse.Namespace) -> int:
+    tag = vcs.archive(_project_dir(args.name))
+    message = f"已归档：{tag}"
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=message,
+          data={"tag": tag, "project": args.name}, lines=[message])
+    return EXIT_OK
+
+
+def _cmd_retry(args: argparse.Namespace) -> int:
+    root = _project_root()
+    job = jobs.get_job(root, args.job_id)
+    project_dir = root / "projects" / job.project
+    job = runner.resume_job(root, project_dir, job.id)
+    exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
+    lines = [f"job {job.id}  {job.status}  exit={exit_code}",
+             f"日志：{job.log_path}（ftflow logs {job.id}）"]
+    _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"任务 {job.status}",
+          data=job.to_dict(), lines=lines)
+    return exit_code
+
+
 def _cmd_image(args: argparse.Namespace) -> int:
     if args.action == "build":
         image = container.build_image()
@@ -371,6 +419,9 @@ def main(argv: list[str] | None = None) -> int:
         "logs": _cmd_logs,
         "image": _cmd_image,
         "train": _cmd_train,
+        "save": _cmd_save,
+        "archive": _cmd_archive,
+        "retry": _cmd_retry,
     }
     try:
         return handlers[args.command](args)
