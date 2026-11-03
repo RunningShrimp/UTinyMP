@@ -29,9 +29,12 @@ uv run ftflow audit demo && uv run ftflow report demo
 控制面与前端：
 
 ```bash
-uv run ftflow web --port 8010           # 只读 API，默认只绑 127.0.0.1
-pnpm -C web install && pnpm -C web dev  # http://127.0.0.1:5173，/api 已代理到 8010
+pnpm -C web build                       # 一次性构建，产物 web/dist
+uv run ftflow web --port 8010           # 一条命令：界面 + /api，默认只绑 127.0.0.1
+pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热更新，/api 代理到 8010
 ```
+
+`ftflow web` 自动托管仓库里的 `web/dist`；也可用 `--static <dir>` 指定。没构建时只提供 API。
 
 全部命令支持 `--json`，输出 `{ok, code, message, hint, data}`；退出码见 PRD §10.4。
 

@@ -104,6 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机")
     p_web.add_argument("--port", type=int, default=8000, help="端口，默认 8000")
     p_web.add_argument("--token", default="", help="Bearer token；非本机监听时必须给")
+    p_web.add_argument("--static", default="", help="前端 dist 目录；默认自动找仓库 web/dist")
 
     p_import = sub.add_parser("import", help="导入现有数据（jsonl/json/csv → datasets/source）")
     p_import.add_argument("name", help="工程名")
@@ -432,6 +433,16 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return code
 
 
+def _resolve_static(value: str) -> Path | None:
+    if value:
+        path = Path(value).expanduser()
+        if not path.is_dir():
+            raise FtwError(f"前端目录不存在：{path}", hint="先在 web/ 跑 pnpm build")
+        return path
+    candidate = Path(__file__).resolve().parents[3] / "web" / "dist"
+    return candidate if candidate.is_dir() else None
+
+
 def _cmd_web(args: argparse.Namespace) -> int:
     root = _project_root()
     if not (root / "ftflow.yaml").is_file():
@@ -443,14 +454,19 @@ def _cmd_web(args: argparse.Namespace) -> int:
         )
     from ftflow.api.app import create_app
 
+    static = _resolve_static(args.static)
     url = f"http://{args.host}:{args.port}"
     lines = [f"控制台：{url}", "只读 API：/api/health /api/projects /api/projects/<name>/jobs"]
+    if static:
+        lines.append(f"前端：{url}/（静态目录 {static}）")
+    else:
+        lines.append("前端未托管：web/ 跑 pnpm build 后自动生效，或用 pnpm dev")
     if not args.token:
         lines.append("未设 token：只绑本机，不要 --host 0.0.0.0")
     _emit(args.as_json, ok=True, code=EXIT_OK, message="Web 控制台启动中", lines=lines)
     import uvicorn
 
-    uvicorn.run(create_app(root, args.token or None), host=args.host, port=args.port,
+    uvicorn.run(create_app(root, args.token or None, static), host=args.host, port=args.port,
                 log_level="warning")
     return EXIT_OK
 

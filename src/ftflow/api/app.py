@@ -11,6 +11,7 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from ftflow import __version__
 from ftflow.core import jobs
@@ -46,7 +47,9 @@ def _jobs_payload(root: Path, name: str) -> list[dict[str, Any]]:
     ]
 
 
-def create_app(root: Path, token: str | None = None) -> FastAPI:
+def create_app(
+    root: Path, token: str | None = None, static_dir: Path | None = None
+) -> FastAPI:
     app = FastAPI(title="ftflow web", version=__version__)
 
     @app.middleware("http")
@@ -84,5 +87,9 @@ def create_app(root: Path, token: str | None = None) -> FastAPI:
             if row["id"] == job_id:
                 return row
         raise HTTPException(status_code=404, detail=f"job 不存在：{job_id}")
+
+    # 静态前端挂在最后：/api/* 先匹配，其余路径交给 SPA 的 index.html。
+    if static_dir is not None:
+        app.mount("/", StaticFiles(directory=str(static_dir), html=True), name="web")
 
     return app

@@ -39,8 +39,12 @@ def test_missing_project_404(workspace: Path) -> None:
 
 
 def test_jobs_filtered_by_project(workspace: Path) -> None:
-    jobs.create_job(workspace, "job-1", "demo", "data.build", "python build_data.py", "state/logs/j.log")
-    jobs.create_job(workspace, "job-2", "other", "data.build", "python build_data.py", "state/logs/j2.log")
+    jobs.create_job(
+        workspace, "job-1", "demo", "data.build", "python build_data.py", "state/logs/j.log"
+    )
+    jobs.create_job(
+        workspace, "job-2", "other", "data.build", "python build_data.py", "state/logs/j2.log"
+    )
     client = TestClient(create_app(workspace))
     rows = client.get("/api/projects/demo/jobs").json()["jobs"]
     assert [row["id"] for row in rows] == ["job-1"]
@@ -54,3 +58,15 @@ def test_token_required(workspace: Path) -> None:
     ok = client.get("/api/projects", headers={"Authorization": "Bearer s3cret"})
     assert ok.status_code == 200
     assert client.get("/api/health").status_code == 200
+
+
+def test_static_frontend_mounted(workspace: Path, tmp_path: Path) -> None:
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<html>ftflow</html>", encoding="utf-8")
+    client = TestClient(create_app(workspace, static_dir=dist))
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "ftflow" in root.text
+    # API 仍优先于静态挂载。
+    assert client.get("/api/health").json()["ok"] is True
