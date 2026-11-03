@@ -1,0 +1,75 @@
+# 10 本地界面
+
+| 项 | 取值 |
+| --- | --- |
+| 模块 | 10-gui |
+| 故事 | US-UI-001、US-UI-002、US-UI-003、US-UI-004、US-UI-005、US-UI-006（6 个） |
+| 里程碑 | M7（2 周） |
+| 代码 | `web/` |
+| 上游依赖 | 全部后端模块 |
+| 被谁依赖 | — |
+| 基线 | PRD v0.2.3（2026-11-03） |
+
+## 目标
+
+v0.1 主路径全在页面上点通：工程、数据、蒸馏、训练、远程与交付，并且每个按钮给等价 CLI 预览。
+
+## 范围
+
+- 含：`ftflow web` 启动与访问、五类工作台、命令预览与高级参数。
+- 不含：前端业务规则（判定在 core/api）；公开发布（默认只绑 127.0.0.1）。
+
+## 对外接口
+
+| 面 | 契约 |
+| --- | --- |
+| 入口 | `ftflow web`（默认 127.0.0.1 + 一次性 token） |
+| 契约 | 前端只渲染 API；写操作带 Idempotency-Key |
+| 一致性 | 同一操作 GUI 与 CLI 结果一致（e2e 断言） |
+
+## 验收
+
+| 判据 | 证据 |
+| --- | --- |
+| M7 | 主路径全部在页面上点通，e2e 通过（§13） |
+| 安全 | 默认不暴露公网；`--allow-remote` 显式开启且校验 token |
+| 预览 | 每个写操作显示等价 CLI |
+
+## 用户故事（原文）
+
+#### US-UI-001 启动与访问（P0）
+
+- Given `ftflow web --port 8787`，When 启动，Then 打印 URL 与一次性 token；默认只绑 127.0.0.1，`--allow-remote` 才绑 0.0.0.0 并要求 token。
+- Given 打开首页，Then 首屏 2 秒内出现工程列表；未带 token 的请求返回 401。
+
+#### US-UI-002 工程与数据（P0）
+
+- Given 工程列表，When 点进工程，Then 看到阶段、Spec 摘要、数据版本、最近 run 与 git 状态。
+- Given Data 页，When 点「画像」，Then 显示字段、长度与 token 分布、前 50 行预览；When 点「构建」，Then 生成新版本并刷新。
+- Given 危险操作（覆盖版本、删除产物），Then 二次确认并显示影响范围。
+
+#### US-UI-003 蒸馏台（P0）
+
+- Given 教师配置表单，When 填完，Then 先跑 plan 显示预估成本，不调教师 API。
+- Given 点「开始合成」，Then 进度按 done / failed / cached 更新，可暂停；trace 表按 raw / summary / none 过滤。
+- Given 通过率低于阈值，Then 顶部告警并给拒绝原因分布。
+
+#### US-UI-004 训练台（P0）
+
+- Given 工程页，When 点「一键启动」，Then 等价于 `ftflow run --detach`，2 秒内出现 run 卡片。
+- Given 运行中，Then 日志经 SSE 实时追加、loss 与显存折线每 5 秒刷新；重启记录与 `diagnosis.md` 可展开。
+- Given 点「停止」，Then 二次确认后发 SIGTERM，状态变 cancelled。
+
+#### US-UI-005 远程与交付（P0）
+
+- Given Targets 页，When 点「添加目标」，Then 填 SSH 信息后可「测试连接」「安装 agent」，状态列显示 ready / degraded / unreachable。
+- Given 工程页「导出」，Then 跑 `verify --standalone` 并逐条显示检查结果；「起服务」显示健康探活结果。
+
+#### US-UI-006 命令预览与高级参数（P0）
+
+- Given 任意操作按钮，When 展开「命令预览」，Then 显示等价 CLI 命令，可复制。
+- Given 高级参数，Then 用 YAML 编辑器改，保存前做 schema 校验并显示 diff；前端不写业务规则，全部经 API。
+
+## 风险
+
+- 前端复制业务规则 → 只渲染，不判定。

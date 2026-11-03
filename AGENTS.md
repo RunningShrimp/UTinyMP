@@ -53,7 +53,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 静态检查 | 无（ruff / mypy / tsc 未安装） | 本档未验证 |
 | 运行 | 无（尚无 CLI 与服务入口） | 本档未验证 |
 | 引用与依赖 | 无（尚无 import 图） | 本档未验证 |
-| 版本串 | 0.1.0（未打 tag） | `git tag`（仓库尚未 git init） |
+| 版本串 | 0.1.0（未打 tag） | `git tag`（仓库已 init，首个提交 18a207b） |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB 可用；python3 3.15.1、uv 0.13.1、node 26.12.0、pnpm 12.16.1、git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
 | 训练环境 | 正式训练目标 Linux + NVIDIA 单机 GPU；本机 M4 可用 CPU/MPS 跑 ≤1B 小模型冒烟，只验管线与 adapter，不产出可用权重 | `nvidia-smi`（本机不存在）；本机冒烟见 §1.3 |
 | uv 缓存 | 沙箱内默认 `~/.cache/uv` 不可写（Operation not permitted）；设 `UV_CACHE_DIR=<repo>/.cache/uv` 后正常，`uv python list` 退出 0 | 仓库内直接跑 `UV_CACHE_DIR=.cache/uv uv python list` |
@@ -301,6 +301,8 @@ spec 骨架 13 节：背景、目标、非目标、角色、场景、功能需�
 
 spec 冻结五条：需求 ID 齐全；验收可执行；非目标写明；开放问题有 owner 与期限；变更走 §6.5。
 
+模块级 spec 见 `docs/spec/modules/`：只写目标/范围/接口/验收，故事原文只存一份。
+
 plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 REQ-ID 并带「参考」行（命令或链接）；验收四列：REQ-ID / 判据 / 结果 / 证据（文件路径：命令输出、日志、截图）。
 
 ### 6.5 变更留痕
@@ -389,5 +391,5 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
 | --- | --- | --- | --- | --- |
 | D1 | 设计流程 | 不写需要第二个人才能执行的步骤（双人复核、交接会） | 一个人能独立跑完 | 走一遍流程 |
 | D2 | 需要评审 | 换一个上下文（新会话/评审 agent）自查，按 checklist 看 diff | 有 PASS/FAIL 结论 | §6.6 |
-| D3 | 需求/设计文档 | 放固定目录 `docs/{spec,adr,guide}/`，不建临时层级 | 一处能读全 | 目录深度 ≤2 |
+| D3 | 需求/设计文档 | 放 `docs/{spec,adr,guide}/`；模块 spec 放 `docs/spec/modules/`，一个模块一份 | 一处能读全 | 同一主题只有一个目录 |
 | D4 | 质量门禁 | 靠脚本与 CI，不靠记忆与自觉 | 命令可复制执行 | §1.2 |

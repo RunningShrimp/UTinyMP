@@ -1,0 +1,93 @@
+# 06 后台托管与工程管理
+
+| 项 | 取值 |
+| --- | --- |
+| 模块 | 06-manage |
+| 故事 | US-MGR-001、US-MGR-002、US-MGR-003、US-MGR-004、US-MGR-005、US-MGR-006（6 个） |
+| 里程碑 | M2（2 周） |
+| 代码 | `supervisor/` `api/` |
+| 上游依赖 | 04 执行 |
+| 被谁依赖 | 10 GUI、09 远程 |
+| 基线 | PRD v0.2.3（2026-11-03） |
+
+## 目标
+
+训练可以关终端继续跑：后台拉起、心跳与状态、有限自愈、工程列表与归档、容器化。
+
+## 范围
+
+- 含：`--detach`、supervisor 心跳、重启 3 次 + Agent 白名单修复、list/show/archive、Podman 容器、每工程独立 git。
+- 不含：远端容器（09）；删除工程（v0.2）。
+
+## 对外接口
+
+| 面 | 契约 |
+| --- | --- |
+| CLI | `ftflow run --detach` / `project list|show|archive` |
+| 状态 | `state/` 落盘；重启后可从状态恢复 |
+| 退出码 | 后台启动失败 16；工程状态冲突 17 |
+
+## 验收
+
+| 判据 | 证据 |
+| --- | --- |
+| M2 | `--detach` 断终端不中断；重启 3 次策略生效；`project list` 可见 git 状态（§13） |
+| 自愈 | 只改白名单参数，越界转人工 |
+| 容器 | 本机容器 CPU 冒烟，GPU 只承诺 Linux+NVIDIA |
+
+## 用户故事（原文）
+
+#### US-MGR-001 一键后台启动（P0）
+
+**作为** 工程师，**我想** 一条命令把训练丢到后台，**以便** 关掉终端去干别的。
+
+- Given 校验通过且 `runtime.mode: container` 的工程与可用的 podman，When `ftflow run cs-bot --detach`，Then 2 秒内返回 run-id 与日志路径，容器在后台启动，`status.json` 进 running。
+- Given 关掉终端或断 SSH，When 60 秒后查看，Then 任务仍在跑，心跳 10 秒内更新，`ftflow status` 能读到步数与 loss。
+- Given 同一工程已有 run 在跑，When 再 `--detach`，Then 拒绝，退出码 17，提示先 `ftflow stop` 或等结束。
+- Given podman 未安装或 machine 未启动，When run，Then 报 `NO_CONTAINER_RUNTIME` 并给安装/启动命令，退出码 16。
+
+#### US-MGR-002 后台监督与状态（P0）
+
+**作为** 工程师，**我想** 平台自己盯着后台任务，**以便** 不用另开 tmux。
+
+- Given supervisor 在跑，When `ftflow daemon status`，Then 显示 supervisor PID、托管任务数、各任务容器 ID、最近心跳。
+- Given 一个后台 run，When `ftflow logs exp-001 -f`，Then 5 秒内看到新行；When `ftflow stop exp-001`，Then 先 SIGTERM，10 秒未退再 SIGKILL，`status.json` 落 cancelled，保留最近 checkpoint。
+- Given supervisor 被误杀，When `ftflow daemon start`，Then 扫 `state/` 重新接管：已在跑的容器不重启，只重新挂心跳。
+
+#### US-MGR-003 自动重启与 Agent 诊断（P0）
+
+**作为** 工程师，**我想** 夜里挂了自己能爬起来，**以便** 早上来看到的是结果不是尸体。
+
+- Given 后台任务非零退出，When supervisor 捕获，Then 按 10/30/60 秒退避重启，最多 3 次，`recovery.json` 记每次退出码、日志摘要与动作。
+- Given 日志显示 OOM，When 第 1 次重启前，Then 内置 agent 只在白名单内修：batch_size 减半、grad_accum 翻倍（保持等效 batch）、cutoff_len 降到上限内；每次改动写 before/after 与理由。
+- Given 第 3 次仍失败，When 结束，Then 终态 failed，产 `diagnosis.md`（证据、结论、建议），不再重启。
+- Given agent 想改方法、精度或换模型，Then 白名单外一律停下等审批，退出码 6，不擅自改。
+
+#### US-MGR-004 工程列表与健康（P0）
+
+**作为** 工程师，**我想** 一屏看完手上有哪些工程、哪些在跑、哪些坏了，**以便** 不用翻目录。
+
+- Given 多个工程，When `ftflow project list`，Then 每行显示名称、阶段、最近 run 状态、磁盘占用、git 是否干净、最近提交时间。
+- Given `ftflow project show cs-bot --json`，Then 输出 Spec 摘要、数据版本、最近 5 个 run、锁文件与引擎版本是否漂移、可用磁盘。
+- Given 磁盘剩余 < 10 GB，When list，Then 该行标警告并给清理建议（cache / 旧 experiments）。
+
+#### US-MGR-005 归档、恢复与 git 版本（P0）
+
+**作为** 工程师，**我想** 工程像代码一样可回滚、可归档，**以便** 半年后还记得当时改了什么。
+
+- Given `ftflow new`，When 生成工程，Then 自动 `git init` 并提交首个 commit；`.gitignore` 排除 datasets/、artifacts/、checkpoint；提交信息含生成器版本。
+- Given 工程有未提交改动，When `project archive`，Then 先展示 diff；确认后打 tag `archive/<date>`，registry 标 archived，数据与实验不动。
+- Given `project restore cs-bot archive/2026-11-03`，Then 只恢复代码与配置，数据版本按 `ftflow.lock` 校验，缺数据给拉取命令。
+- Given 权重或大数据被 `git add`，Then pre-commit 拒绝，提示放 artifacts/ 或走内容寻址缓存。
+
+#### US-MGR-006 容器化执行（P0）
+
+**作为** 平台工程师，**我想** 训练跑在钉死版本的容器里，**以便** 换台机器结果不飘。
+
+- Given Linux + NVIDIA，When `--container`，Then 用 digest 钉死的镜像，GPU 走 CDI（`--device nvidia.com/gpu=all`），rootless 运行。
+- Given macOS M4，When `--container`，Then 明确提示容器内只有 CPU（MPS 不可透传），默认改用宿主模式跑 MPS 冒烟。
+- Given 同一镜像 digest，When 两台机器跑同 Spec，Then Python 与引擎版本一致，差异只剩硬件。
+
+## 风险
+
+- supervisor 写成第二套业务 → 只拉起与回收，不写业务状态。

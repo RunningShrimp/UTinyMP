@@ -1,0 +1,90 @@
+# 09 远程部署
+
+| 项 | 取值 |
+| --- | --- |
+| 模块 | 09-remote |
+| 故事 | US-REMOTE-001、US-REMOTE-002、US-DEPLOY-001、US-DEPLOY-002、US-DEPLOY-003、US-DEPLOY-004（6 个） |
+| 里程碑 | M5（1.5 周） |
+| 代码 | `deploy/` |
+| 上游依赖 | 04 执行、06 后台 |
+| 被谁依赖 | 10 GUI |
+| 基线 | PRD v0.2.3（2026-11-03） |
+
+## 目标
+
+把训练运行时装到远端 GPU 机器上，本地只发指令、收状态。
+
+## 范围
+
+- 含：目标登记、SSH 通道、远端 agent 安装升级、派发与回收、故障回收、版本握手。
+- 不含：远端 GUI、多机调度（v0.2 以后）。
+
+## 对外接口
+
+| 面 | 契约 |
+| --- | --- |
+| CLI | `ftflow target add|list|remove`；派发经 `run --target` |
+| 契约 | 只部署训练运行时；agent 绑 localhost，经 SSH 隧道；systemd --user 回退 nohup |
+| 退出码 | 版本不兼容 18，拒绝派发并给升级命令 |
+
+## 验收
+
+| 判据 | 证据 |
+| --- | --- |
+| M5 | 一台远端装好 agent 并跑完一次训练（§13） |
+| 凭据 | 密码只进 keyring；token 600 |
+| 回收 | 断连后远端任务可回收/接管 |
+
+## 用户故事（原文）
+
+#### US-REMOTE-001 注册远程目标（P1）
+
+**作为** 平台工程师，**我想** 把 GPU 机器注册成执行目标，**以便** 本机生成、远端训练。
+
+- Given `ftflow target add gpu-01 --ssh user@host --gpu 1`，When `ftflow target list`，Then 显示目标、连通性、GPU 型号与显存。
+- Given 目标不可达，When 添加，Then 保存但标 `unreachable`，退出码 13 仅在 `--check` 时返回。
+
+#### US-REMOTE-002 远程派发与回传（P1）
+
+**作为** 平台工程师，**我想** 一条命令把 run 派到远端并拿回产物，**以便** 不用手动 rsync。
+
+- Given 已注册 gpu-01，When `ftflow run cs-bot --target gpu-01`，Then 在远端建同构目录、同步代码与数据版本、启动、心跳回传。
+- Given 远端断连，When 超过 60 秒无心跳，Then 标 `lost`，本机保留最后日志，不重复启动。
+
+#### US-DEPLOY-001 连接远程目标（P0）
+
+**作为** 平台工程师，**我想** 用一把 key 把 GPU 机器接进来，**以便** 本机生成、远端训练。
+
+- Given 主机与 SSH key，When `ftflow target add gpu-01 --ssh user@10.0.0.5 --jump bastion`，Then 首次连接展示主机指纹要求确认，通过后指纹写进 `targets/gpu-01.yaml`。
+- Given 用密码登录，When 加 `--password-stdin`，Then 密码只进系统 keyring，不落盘、不进日志、不回显。
+- Given 配了 ProxyJump，When `target test gpu-01`，Then 经跳板机连通并显示端到端延迟。
+- Given 主机指纹变了，When 再连，Then 拒绝，提示 `--accept-new-host-key`，退出码 18。
+
+#### US-DEPLOY-002 安装远端 agent（P0）
+
+**作为** 平台工程师，**我想** 一条命令把 agent 装好并自启，**以便** 不用手工配 systemd。
+
+- Given 可达的 Linux 主机，When `ftflow deploy gpu-01`，Then 预检 OS/架构/磁盘/GPU/容器运行时，把 `ftflow-agent` 装到 `~/.ftflow/agent/`，起 `systemd --user` 单元（无 systemd 回退 nohup + pid 文件）。
+- Given 需要 sudo，Then 只允许白名单命令（装 podman、加载 CDI、写 systemd 单元），逐条展示并记录。
+- Given agent 起来，When 控制面经 SSH 隧道探活，Then 返回版本、GPU、磁盘、镜像缓存，`targets/gpu-01.yaml` 标 ready。
+- Given 远端已有旧版 agent，When deploy，Then 版本握手后升级，旧进程保留到新进程就绪。
+
+#### US-DEPLOY-003 远程派发与回收（P0）
+
+**作为** 平台工程师，**我想** 一条命令派到远端并自动拿回产物，**以便** 不手写 rsync。
+
+- Given ready 的目标，When `ftflow run cs-bot --target gpu-01 --detach`，Then agent 校验并拉镜像、起容器、回传心跳与日志；本机关机 10 分钟后重连，任务仍在跑。
+- Given 训练结束，When 回传，Then 按 manifest 拉 checkpoint / adapter / 日志并校验 sha256；缺失重传，不覆盖已有产物。
+- Given 本机断网，When agent 检测心跳中断，Then 任务继续，事件本地排队；重连后补发，状态不丢。
+
+#### US-DEPLOY-004 远端故障与回收（P0）
+
+**作为** 平台工程师，**我想** 远端重启后能自动归位，**以便** 不用人工对账。
+
+- Given 远端重启，When 控制面重连，Then agent 自启并扫描容器：已退出标终态，仍在跑则重新挂心跳。
+- Given agent 失联 > 5 分钟，When 派发新任务，Then 拒绝并标 `degraded`，退出码 13。
+- Given 任务取消，When `ftflow stop`，Then agent 先 SIGTERM 容器，超时再 kill，产物尽量回收。
+
+## 风险
+
+- 远端环境差异 → deploy 分层预检 + 最小系统矩阵。
