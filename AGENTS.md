@@ -46,7 +46,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项 | 取值 | 复核方式 |
 | --- | --- | --- |
 | 项目名 | model_train_framework | 本目录 |
-| 技术栈 | 已落地：Python 3.12（uv 管理）· Pydantic v2 · PyYAML · pytest/ruff/mypy；目标：FastAPI · PostgreSQL · MinIO/S3 · MLflow；前端 React 19 + TypeScript 5 + Vite；训练引擎 LLaMA-Factory + Unsloth；容器 Podman；远程 OpenSSH；教师 OpenAI 兼容（后端与前端未落地） | `uv run python -V`、`node -v`；逐项复核 |
+| 技术栈 | 已落地：Python 3.12（uv 管理）· Pydantic v2 · PyYAML · pytest/ruff/mypy；v0.1 计划：FastAPI · SQLite（Repository 隔离，服务化再换 PostgreSQL）· MLflow file store · 本地文件（S3/MinIO 走适配）· React 19 + TypeScript 5 + Vite；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman；远程 OpenSSH；教师 OpenAI 兼容 | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面，已落地 `src/ftflow/{cli,core}`）；TypeScript（GUI，未落地） | `ls src/ftflow` |
 | 构建 | `uv sync`（20 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
 | 测试 | `uv run pytest -q`：16 passed，退出码 0 | 重跑看 passed 数与退出码 |
@@ -372,7 +372,7 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
 ### 7.5 开工前检索、收工后沉淀
 开工前：在 `docs/`、`AGENTS.md`、已有 spec/ADR 里搜关键词；搜不到写「已查，无」，并记下查了什么。
 
-收工后：决策 → `docs/adr/NNNN-<slug>.md`；方法 → `docs/guide/`；坑 → §1.3；操作步骤 → 根 `README.md`（不存在则建）；可复用的流程 → skill。
+收工后：设计 → `docs/design/`；决策 → `docs/adr/NNNN-<slug>.md`；方法 → `docs/guide/`；坑 → §1.3；操作步骤 → 根 `README.md`（不存在则建）；可复用的流程 → skill。
 
 做成 skill 的三条件：有触发条件、有步骤、有验收判据与失败案例；一次性内容不做 skill。
 
@@ -389,5 +389,5 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
 | --- | --- | --- | --- | --- |
 | D1 | 设计流程 | 不写需要第二个人才能执行的步骤（双人复核、交接会） | 一个人能独立跑完 | 走一遍流程 |
 | D2 | 需要评审 | 换一个上下文（新会话/评审 agent）自查，按 checklist 看 diff | 有 PASS/FAIL 结论 | §6.6 |
-| D3 | 需求/设计文档 | 放 `docs/{spec,adr,guide}/`；模块 spec 放 `docs/spec/modules/`，一个模块一份 | 一处能读全 | 同一主题只有一个目录 |
+| D3 | 需求/设计文档 | 放 `docs/{spec,design,adr,guide}/`；模块 spec 放 `docs/spec/modules/`，一个模块一份 | 一处能读全 | 同一主题只有一个目录 |
 | D4 | 质量门禁 | 靠脚本与 CI，不靠记忆与自觉 | 命令可复制执行 | §1.2 |
