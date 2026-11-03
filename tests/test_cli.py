@@ -75,3 +75,51 @@ def test_show_plan_lists_steps(workspace: Path, capsys: pytest.CaptureFixture[st
     assert steps[0]["id"] == "data.inspect"
     assert steps[-1]["kind"] == "eval"
     assert steps[-1]["depends_on"] == ["train.qlora.sft"]
+
+
+def test_verify_reports_pass(workspace: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["new", "demo"]) == 0
+    capsys.readouterr()
+    assert main(["verify", "demo", "--standalone"]) == 0
+    out = capsys.readouterr().out
+    assert "PASS demo" in out
+    assert "G5" in out
+
+
+def test_verify_returns_12_when_contract_broken(workspace: Path) -> None:
+    assert main(["new", "demo"]) == 0
+    script = workspace / "projects" / "demo" / "build_data.py"
+    script.write_text(script.read_text(encoding="utf-8") + "\nimport ftflow\n", encoding="utf-8")
+    assert main(["verify", "demo"]) == 12
+
+
+def test_regenerate_does_not_overwrite(workspace: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["new", "demo"]) == 0
+    readme = workspace / "projects" / "demo" / "README.md"
+    readme.write_text("# 手改\n", encoding="utf-8")
+    assert main(["regenerate", "demo"]) == 0
+    capsys.readouterr()
+    assert readme.read_text(encoding="utf-8") == "# 手改\n"
+    assert (readme.parent / "README.md.ftflow-new").is_file()
+
+
+def test_run_status_logs(workspace: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["new", "demo"]) == 0
+    raw = workspace / "projects" / "demo" / "datasets" / "source" / "raw.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"question": f"订单 {1000 + index} 到哪了？", "answer": f"订单 {1000 + index} 已发货。"}
+        for index in range(20)
+    ]
+    raw.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    capsys.readouterr()
+    assert main(["--json", "run", "demo"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["data"]["status"] == "succeeded"
+    job_id = payload["data"]["id"]
+    assert main(["status"]) == 0
+    assert "succeeded" in capsys.readouterr().out
+    assert main(["logs", job_id]) == 0
+    assert "数据构建完成" in capsys.readouterr().out

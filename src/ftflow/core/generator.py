@@ -1,11 +1,13 @@
 """工程生成器：把 Project 渲染成可独立运行的目录（G1–G5，见 AGENTS §3.6）。
 
 生成物不 import ftflow；模板只做占位符替换，所有判定都在 core。
-重新生成时由调用方保证不覆盖用户手改（当前只在新建时调用）。
+`render_files` 是纯函数（不进磁盘），`generate_files` 落新工程，
+`plan_regeneration` 只算差异、供 CLI 写 `.ftflow-new`，不覆盖手改。
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,18 @@ TEMPLATES = (
     ("launch.sh.tpl", "launch.sh"),
     ("build_data.py.tpl", "build_data.py"),
 )
+
+PIPELINE_PATH = "pipelines/data_pipeline.yaml"
+RECIPE_PATH = "recipes/llamafactory_sft.yaml"
+
+
+@dataclass(frozen=True)
+class Regeneration:
+    """一次重新生成的差异：新增、改动（需人工合并）、未变。"""
+
+    added: dict[str, str]
+    changed: dict[str, tuple[str, str]]
+    unchanged: tuple[str, ...]
 
 
 def _render(template: str, values: dict[str, str], name: str) -> str:
@@ -61,8 +75,8 @@ def _recipe(project: Project) -> dict[str, Any]:
     return recipe
 
 
-def generate_files(target: Path, project: Project) -> list[Path]:
-    """写 README / requirements / launch.sh / build_data.py / 管线 / 配方。"""
+def render_files(project: Project) -> dict[str, str]:
+    """按工程相对路径返回全部生成物内容；不读写磁盘。"""
     first = project.training.steps[0]
     values = {
         "NAME": project.metadata.name,
@@ -73,32 +87,46 @@ def generate_files(target: Path, project: Project) -> list[Path]:
         "TASK": first.task,
         "BACKEND": first.backend,
     }
+    files = {
+        relative: _render((TEMPLATE_DIR / name).read_text(encoding="utf-8"), values, name)
+        for name, relative in TEMPLATES
+    }
+    pipeline = {
+        "apiVersion": "ftflow/v1",
+        "kind": "DataPipeline",
+        "steps": [{"id": step.id, "with": step.params or {}} for step in project.data.pipeline],
+    }
+    files[PIPELINE_PATH] = yaml.safe_dump(pipeline, allow_unicode=True, sort_keys=False)
+    files[RECIPE_PATH] = yaml.safe_dump(_recipe(project), allow_unicode=True, sort_keys=False)
+    return files
 
+
+def generate_files(target: Path, project: Project) -> list[Path]:
+    """写全部生成物；仅用于新建工程，已存在的目录由调用方拒绝。"""
     written: list[Path] = []
-    for template_name, relative in TEMPLATES:
-        source = TEMPLATE_DIR / template_name
-        body = _render(source.read_text(encoding="utf-8"), values, template_name)
+    for relative, body in render_files(project).items():
         dest = target / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(body, encoding="utf-8")
         if relative.endswith(".sh"):
             dest.chmod(0o755)
         written.append(dest)
-
-    pipeline = {
-        "apiVersion": "ftflow/v1",
-        "kind": "DataPipeline",
-        "steps": [{"id": step.id, "with": step.params or {}} for step in project.data.pipeline],
-    }
-    pipeline_path = target / "pipelines" / "data_pipeline.yaml"
-    pipeline_path.write_text(
-        yaml.safe_dump(pipeline, allow_unicode=True, sort_keys=False), encoding="utf-8"
-    )
-    written.append(pipeline_path)
-
-    recipe_path = target / "recipes" / "llamafactory_sft.yaml"
-    recipe_path.write_text(
-        yaml.safe_dump(_recipe(project), allow_unicode=True, sort_keys=False), encoding="utf-8"
-    )
-    written.append(recipe_path)
     return written
+
+
+def plan_regeneration(target: Path, project: Project) -> Regeneration:
+    """对比磁盘与当前 Spec 渲染结果；不写文件，供 `ftflow regenerate` 出 diff。"""
+    added: dict[str, str] = {}
+    changed: dict[str, tuple[str, str]] = {}
+    unchanged: list[str] = []
+    for relative, fresh in render_files(project).items():
+        path = target / relative
+        if not path.is_file():
+            added[relative] = fresh
+            continue
+        current = path.read_text(encoding="utf-8")
+        if current == fresh:
+            unchanged.append(relative)
+        else:
+            changed[relative] = (current, fresh)
+    return Regeneration(added=added, changed=changed, unchanged=tuple(unchanged))

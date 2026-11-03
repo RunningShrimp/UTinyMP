@@ -49,15 +49,15 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | 已落地：Python 3.12（uv 管理）· Pydantic v2 · PyYAML · pytest/ruff/mypy；v0.1 计划：FastAPI · SQLite（Repository 隔离，服务化再换 PostgreSQL）· MLflow file store · 本地文件（S3/MinIO 走适配）· React 19 + TypeScript 5 + Vite；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman；远程 OpenSSH；教师 OpenAI 兼容 | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面，已落地 `src/ftflow/{cli,core}`）；TypeScript（GUI，未落地） | `ls src/ftflow` |
 | 构建 | `uv sync`（20 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest -q`：27 passed，退出码 0 | 重跑看 passed 数与退出码 |
+| 测试 | `uv run pytest -q`：42 passed，退出码 0 | 重跑看 passed 数与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`tsc` 未落地 | 重跑看退出码 |
-| 运行 | `uv run ftflow --version` / `--help` / `init` / `new` / `validate` / `show --plan`：退出码 0；HTTP 入口未落地 | 重跑看退出码 |
+| 运行 | `uv run ftflow --version` / `init` / `new` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run` / `status` / `logs`：退出码 0（契约破坏时 `verify` 为 12）；HTTP 入口未落地 | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（20 包）；import 图检查未选工具 | 重跑看退出码 |
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB 可用；python3 3.15.1、uv 0.13.1、node 26.12.0、pnpm 12.16.1、git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
 | 训练环境 | 正式训练目标 Linux + NVIDIA 单机 GPU；本机 M4 可用 CPU/MPS 跑 ≤1B 小模型冒烟，只验管线与 adapter，不产出可用权重 | `nvidia-smi`（本机不存在）；本机冒烟见 §1.3 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv` 与 `~/.local/share/uv` 都不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | `UV_CACHE_DIR=.cache/uv UV_PYTHON_INSTALL_DIR=$PWD/.cache/uv-python uv python list` 退出 0 |
-| 分层 | 见 §3.1；当前 `docs/{spec,design,adr,guide}`、`src/ftflow/{cli,core}`、`tests/`、`templates/project/` | `find . -maxdepth 2 -type d` |
+| 分层 | 见 §3.1；当前 `docs/{spec,design,adr,guide}`、`src/ftflow/{cli,core}`、`tests/`、`templates/project/`、`examples/tutorial/` | `find . -maxdepth 2 -type d` |
 
 Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为准，落地前不进事实表（见 §1.3）。
 
@@ -67,8 +67,8 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 | 档 | 环境 | 命令 | 通过判据 | 何时跑 |
 | --- | --- | --- | --- | --- |
 | 构建 + 静态检查 | 本机 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
-| 测试 | 本机 | `uv run pytest -q` | 退出码 0；27 passed | 每次提交前 |
-| 运行冒烟 | 本机 | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" validate demo && "$OLDPWD/.venv/bin/ftflow" show demo --plan` | 退出码 0；输出 `OK   demo` 与步骤表 | 改 CLI/Spec/生成器后 |
+| 测试 | 本机 | `uv run pytest -q` | 退出码 0；42 passed | 每次提交前 |
+| 运行冒烟 | 本机 | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" validate demo && "$OLDPWD/.venv/bin/ftflow" show demo --plan && "$OLDPWD/.venv/bin/ftflow" verify demo --standalone` | 退出码 0；输出 `OK   demo`、步骤表与 `PASS demo（standalone）` | 改 CLI/Spec/生成器后 |
 | 运行冒烟（训练） | 本机 MPS | 无（torch 未装） | 无对象，本档未验证 | 首个 adapter + 小模型落地后转真 |
 | 运行冒烟（训练） | 训练机 | 无（尚无镜像） | 无对象，本档未验证 | 首个训练镜像落地后转真 |
 | 引用与依赖 | 本机 | `uv lock --check` | 退出码 0 | 改依赖后 |
