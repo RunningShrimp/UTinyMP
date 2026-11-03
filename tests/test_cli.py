@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -121,5 +122,32 @@ def test_run_status_logs(workspace: Path, capsys: pytest.CaptureFixture[str]) ->
     job_id = payload["data"]["id"]
     assert main(["status"]) == 0
     assert "succeeded" in capsys.readouterr().out
+    assert main(["logs", job_id]) == 0
+    assert "数据构建完成" in capsys.readouterr().out
+
+
+def test_run_detach_then_status(workspace: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["new", "demo"]) == 0
+    raw = workspace / "projects" / "demo" / "datasets" / "source" / "raw.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"question": f"订单 {1000 + index} 到哪了？", "answer": f"订单 {1000 + index} 已发货。"}
+        for index in range(20)
+    ]
+    raw.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    capsys.readouterr()
+    assert main(["--json", "run", "demo", "--detach"]) == 0
+    job_id = json.loads(capsys.readouterr().out)["data"]["id"]
+
+    status = "running"
+    deadline = time.time() + 15
+    while status == "running" and time.time() < deadline:
+        time.sleep(0.1)
+        assert main(["--json", "status"]) == 0
+        rows = json.loads(capsys.readouterr().out)["data"]
+        status = next(row["status"] for row in rows if row["id"] == job_id)
+    assert status == "succeeded"
     assert main(["logs", job_id]) == 0
     assert "数据构建完成" in capsys.readouterr().out

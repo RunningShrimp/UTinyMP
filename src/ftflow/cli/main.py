@@ -27,6 +27,7 @@ from ftflow.core.workspace import (
     validate_project_file,
     workspace_root,
 )
+from ftflow.supervisor.service import reap, start_detached
 
 EXIT_OK = 0
 EXIT_INTERNAL = 9
@@ -67,6 +68,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="执行一次数据构建并记入 JobStore")
     p_run.add_argument("name", help="工程名")
+    p_run.add_argument(
+        "--detach", action="store_true", help="后台执行，立即返回；用 status/logs 查看"
+    )
 
     p_status = sub.add_parser("status", help="查看最近任务")
     p_status.add_argument("--limit", type=int, default=20, help="条数，默认 20")
@@ -257,6 +261,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
     project_dir = root / "projects" / args.name
     if not (project_dir / "project.yaml").is_file():
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    if args.detach:
+        job = start_detached(root, project_dir, args.name)
+        lines = [
+            f"job {job.id}  {job.status}",
+            f"查看：ftflow status；日志：ftflow logs {job.id}",
+        ]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="已在后台启动",
+              data=job.to_dict(), lines=lines)
+        return EXIT_OK
+
     job = run_build(root, project_dir, args.name)
     exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
     lines = [
@@ -269,12 +283,17 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    rows = jobs.list_jobs(_project_root(), args.limit)
+    root = _project_root()
+    reaped = reap(root)
+    rows = jobs.list_jobs(root, args.limit)
     if not rows:
         _emit(args.as_json, ok=True, code=EXIT_OK, message="还没有任务", data=[],
               lines=["还没有任务；用 ftflow run <name> 跑一次"])
         return EXIT_OK
-    lines = [f"{'ID':<26}{'PROJECT':<18}{'KIND':<12}{'STATUS':<11}EXIT"]
+    lines = []
+    if reaped:
+        lines.append(f"回收 {len(reaped)} 个失联任务（进程已退出但未收尾）")
+    lines.append(f"{'ID':<26}{'PROJECT':<18}{'KIND':<12}{'STATUS':<11}EXIT")
     lines += [
         f"{row.id:<26}{row.project:<18}{row.kind:<12}{row.status:<11}"
         f"{'' if row.exit_code is None else row.exit_code}"
