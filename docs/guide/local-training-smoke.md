@@ -93,7 +93,18 @@ pkill -f "serve/app.py --port 8123"
 
 实测：`/health` 返回 `{"status":"ok","adapter":true,"device":"mps",...}`；chat 返回 `choices[0].message.content` 与 `usage`（39 prompt / 24 completion）。服务是独立进程，不 import ftflow；显存不足时打印 `OOM_SERVE` 退出 9。serve 依赖 fastapi/uvicorn，已在 `requirements.txt` 钉版本。
 
-## 6 边界
+## 6 sweep（换模型/配方跑多组）
+
+```bash
+export FTFLOW_LLAMAFACTORY=<repo>/.cache/train-venv/bin/llamafactory-cli
+M=<repo>/.cache/modelscope/models/Qwen--Qwen2.5-0.5B-Instruct/snapshots/master
+<repo>/.venv/bin/ftflow sweep cs --models "$M" --recipes llamafactory_sft
+<repo>/.venv/bin/ftflow sweep cs --report <key>
+```
+
+实测：`exp-001` 31.5 s、`succeeded`、train_loss 2.199；同一命令重跑输出「跳过（已完成）」。每组产出一个 `experiments/exp-<NNN>/`（`recipe.yaml`、`train.log`、`result.json`、`adapter/`），汇总与对比表在 `experiments/sweeps/<key>/`。组合键是 models+recipes 的 sha256 前 8 位，换参数就是新一次 sweep。
+
+## 7 边界
 
 - qlora 需要 bitsandbytes，macOS 无轮子；本机只用 lora / full。
 - MPS 不支持 `pin_memory`，日志里会有一条 warning，属预期。

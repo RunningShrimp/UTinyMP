@@ -15,7 +15,7 @@ from typing import Any
 
 from ftflow import __version__
 from ftflow.adapters import container
-from ftflow.core import audit, jobs, report, runner, vcs
+from ftflow.core import audit, jobs, report, runner, sweep, vcs
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import plan_regeneration
@@ -98,6 +98,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("name", help="工程名")
     p_serve.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
     p_serve.add_argument("--detach", action="store_true", help="后台执行，立即返回")
+
+    p_sweep = sub.add_parser("sweep", help="换模型/配方跑多组，失败不阻塞，出对比表")
+    p_sweep.add_argument("name", help="工程名")
+    p_sweep.add_argument("--models", default="", help="逗号分隔的模型 id 或本地路径")
+    p_sweep.add_argument("--recipes", default="", help="recipes/ 下的配方名，逗号分隔")
+    p_sweep.add_argument("--fail-fast", action="store_true", help="任一组合失败即停")
+    p_sweep.add_argument("--report", default="", metavar="KEY", help="只打印已有 sweep 报告")
 
     p_audit = sub.add_parser("audit", help="训练集与评测集重叠审计，重叠时退出码 11")
     p_audit.add_argument("name", help="工程名")
@@ -406,6 +413,28 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return code
 
 
+def _cmd_sweep(args: argparse.Namespace) -> int:
+    root = _project_root()
+    project_dir = root / "projects" / args.name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    if args.report:
+        summary = sweep.load_summary(project_dir, args.report)
+        print(sweep.render_report(summary))
+        return EXIT_OK
+    if not args.models or not args.recipes:
+        raise FtwError("sweep 需要 --models 与 --recipes", hint="例：--models A,B --recipes qlora")
+    summary = sweep.run(root, project_dir, args.models, args.recipes, args.fail_fast)
+    key = summary["key"]
+    lines = [f"sweep {key}：{summary['succeeded']} 成功 / {summary['failed']} 失败",
+             f"报告：experiments/sweeps/{key}/report.md",
+             f"复看：ftflow sweep {args.name} --report {key}"]
+    code = EXIT_OK if summary["succeeded"] else EXIT_INTERNAL
+    _emit(args.as_json, ok=code == EXIT_OK, code=code, message="sweep 完成",
+          data=summary, lines=lines)
+    return code
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     root = _project_root()
     project_dir = root / "projects" / args.name
@@ -527,6 +556,7 @@ def main(argv: list[str] | None = None) -> int:
         "train": _cmd_train,
         "eval": _cmd_eval,
         "serve": _cmd_serve,
+        "sweep": _cmd_sweep,
         "audit": _cmd_audit,
         "report": _cmd_report,
         "save": _cmd_save,
