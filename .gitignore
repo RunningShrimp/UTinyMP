@@ -1,0 +1,46 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# uv（仓库内缓存，见 AGENTS.md §1.1）
+.cache/
+
+# Node / 前端
+node_modules/
+web/dist/
+dist/
+build/
+
+# 密钥与环境
+.env
+.env.*
+!.env.example
+
+# 训练产物与数据（生成物走各自工程仓库，见 AGENTS.md R12）
+projects/
+datasets/
+artifacts/
+checkpoints/
+runs/
+mlruns/
+*.safetensors
+*.bin
+*.gguf
+*.ckpt
+*.pt
+*.pth
+
+# 日志
+logs/
+*.log
