@@ -16,6 +16,15 @@ from ftflow.core.errors import FtwError
 INTERNAL_EXIT = 9
 
 
+def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
+    """容器任务走 podman；其余直接跑生成物里的脚本。"""
+    if job.kind.endswith(".container"):
+        from ftflow.adapters import container
+
+        return container.build_command(project_dir)
+    return [sys.executable, "build_data.py"]
+
+
 def main(args: list[str]) -> int:
     if len(args) != 2:
         print("用法：python -m ftflow.supervisor.worker <workspace> <job-id>", file=sys.stderr)
@@ -33,13 +42,16 @@ def main(args: list[str]) -> int:
             log.flush()
             try:
                 completed = subprocess.run(
-                    [sys.executable, "build_data.py"],
+                    _argv(job, project_dir),
                     cwd=project_dir,
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     check=False,
                 )
                 exit_code = completed.returncode
+            except FtwError as exc:
+                log.write(f"配置错误：{exc.message}\n{exc.hint or ''}\n")
+                exit_code = exc.code
             except OSError:
                 log.write(traceback.format_exc())
                 exit_code = INTERNAL_EXIT

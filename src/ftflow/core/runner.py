@@ -1,6 +1,6 @@
 """同步执行生成工程的数据构建，并把结果记进 JobStore。
 
-M2 第一段：控制面起子进程、收输出、落日志；后台托管由 supervisor 接管。
+host 模式直接跑 `build_data.py`；容器模式走 podman（ADR-0002）。
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ftflow.adapters import container
 from ftflow.core import jobs
 from ftflow.core.errors import FtwError
 
@@ -23,21 +24,32 @@ def _as_text(chunk: str | bytes | None) -> str:
     return chunk if isinstance(chunk, str) else chunk.decode("utf-8", "replace")
 
 
-def run_build(root: Path, project_dir: Path, name: str) -> jobs.Job:
+def describe_command(project_dir: Path, use_container: bool) -> tuple[str, str, list[str]]:
+    """返回 (kind, 展示用命令, argv)。"""
+    if not use_container:
+        return "data.build", f"{sys.executable} build_data.py", [sys.executable, "build_data.py"]
+    container.podman()
+    if not container.image_exists():
+        raise FtwError(f"运行镜像不存在：{container.IMAGE}", hint="先运行 ftflow image build")
+    argv = container.build_command(project_dir)
+    return "data.build.container", " ".join(argv), argv
+
+
+def run_build(root: Path, project_dir: Path, name: str, use_container: bool = False) -> jobs.Job:
     """执行 `build_data.py` 一次；退出码原样写回 Job 与调用方。"""
     script = project_dir / "build_data.py"
     if not script.is_file():
         raise FtwError(f"工程缺少 build_data.py：{name}", hint="先 ftflow regenerate 或 ftflow new")
 
+    kind, command, argv = describe_command(project_dir, use_container)
     job_id = jobs.next_id()
     log_relative = f"state/logs/{job_id}.log"
-    command = f"{sys.executable} build_data.py"
-    jobs.create_job(root, job_id, name, "data.build", command, log_relative)
+    jobs.create_job(root, job_id, name, kind, command, log_relative)
     jobs.mark_running(root, job_id)
 
     try:
         completed = subprocess.run(
-            [sys.executable, "build_data.py"],
+            argv,
             cwd=project_dir,
             capture_output=True,
             text=True,

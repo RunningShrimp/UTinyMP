@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ftflow import __version__
+from ftflow.adapters import container
 from ftflow.core import jobs
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
@@ -71,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument(
         "--detach", action="store_true", help="后台执行，立即返回；用 status/logs 查看"
     )
+    p_run.add_argument("--container", action="store_true", help="用 podman 镜像执行（ADR-0002）")
+
+    p_image = sub.add_parser("image", help="管理运行镜像")
+    p_image.add_argument("action", choices=["build"], help="build：构建 ftflow-runtime 镜像")
 
     p_status = sub.add_parser("status", help="查看最近任务")
     p_status.add_argument("--limit", type=int, default=20, help="条数，默认 20")
@@ -256,13 +261,23 @@ def _cmd_regenerate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_image(args: argparse.Namespace) -> int:
+    if args.action == "build":
+        image = container.build_image()
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"镜像已构建：{image}",
+              data={"image": image}, lines=[f"镜像已构建：{image}"])
+        return EXIT_OK
+    raise FtwError(f"未知动作：{args.action}", hint="当前只支持 build")
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     root = _project_root()
     project_dir = root / "projects" / args.name
     if not (project_dir / "project.yaml").is_file():
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    use_container = bool(getattr(args, "container", False))
     if args.detach:
-        job = start_detached(root, project_dir, args.name)
+        job = start_detached(root, project_dir, args.name, use_container=use_container)
         lines = [
             f"job {job.id}  {job.status}",
             f"查看：ftflow status；日志：ftflow logs {job.id}",
@@ -271,7 +286,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
               data=job.to_dict(), lines=lines)
         return EXIT_OK
 
-    job = run_build(root, project_dir, args.name)
+    job = run_build(root, project_dir, args.name, use_container=use_container)
     exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
     lines = [
         f"job {job.id}  {job.status}  exit={exit_code}",
@@ -293,9 +308,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
     lines = []
     if reaped:
         lines.append(f"回收 {len(reaped)} 个失联任务（进程已退出但未收尾）")
-    lines.append(f"{'ID':<26}{'PROJECT':<18}{'KIND':<12}{'STATUS':<11}EXIT")
+    lines.append(f"{'ID':<26}{'PROJECT':<18}{'KIND':<20}{'STATUS':<11}EXIT")
     lines += [
-        f"{row.id:<26}{row.project:<18}{row.kind:<12}{row.status:<11}"
+        f"{row.id:<26}{row.project:<18}{row.kind:<20}{row.status:<11}"
         f"{'' if row.exit_code is None else row.exit_code}"
         for row in rows
     ]
@@ -329,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
         "run": _cmd_run,
         "status": _cmd_status,
         "logs": _cmd_logs,
+        "image": _cmd_image,
     }
     try:
         return handlers[args.command](args)
