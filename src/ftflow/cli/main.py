@@ -28,6 +28,7 @@ from ftflow.core.workspace import (
     validate_project_file,
     workspace_root,
 )
+from ftflow.deploy import remote
 from ftflow.supervisor.service import reap, start_detached
 
 EXIT_OK = 0
@@ -98,6 +99,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("name", help="工程名")
     p_serve.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
     p_serve.add_argument("--detach", action="store_true", help="后台执行，立即返回")
+
+    p_remote = sub.add_parser("remote", help="远程目标：SSH 探测与 agent 安装")
+    p_remote.add_argument("action", choices=["add", "list", "probe", "remove", "plan"])
+    p_remote.add_argument("alias", nargs="?", help="目标别名（list 时忽略）")
+    p_remote.add_argument("--host", default="", help="主机名或 IP")
+    p_remote.add_argument("--user", default="root", help="SSH 用户，默认 root")
+    p_remote.add_argument("--port", type=int, default=22, help="SSH 端口，默认 22")
+    p_remote.add_argument("--key", default="", help="私钥路径，默认走 ssh-agent")
 
     p_sweep = sub.add_parser("sweep", help="换模型/配方跑多组，失败不阻塞，出对比表")
     p_sweep.add_argument("name", help="工程名")
@@ -413,6 +422,51 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return code
 
 
+def _cmd_remote(args: argparse.Namespace) -> int:
+    root = _project_root()
+    if args.action == "list":
+        targets = remote.list_remotes(root)
+        if not targets:
+            _emit(args.as_json, ok=True, code=EXIT_OK, message="还没有远程目标",
+                  data={}, lines=["还没有远程目标；ftflow remote add <alias> --host <host>"])
+            return EXIT_OK
+        rows = [f"{alias}  {self_['user']}@{self_['host']}:{self_['port']}"
+                for alias, self_ in targets.items()]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"{len(rows)} 个远程目标",
+              data=targets, lines=rows)
+        return EXIT_OK
+    if not args.alias:
+        raise FtwError(
+            f"remote {args.action} 需要别名",
+            hint="ftflow remote add lab --host 10.0.0.5",
+        )
+    if args.action == "add":
+        record = remote.add_remote(root, args.alias, args.host, args.user, args.port,
+                                   args.key or None)
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"远程目标已添加：{args.alias}",
+              data=record,
+              lines=[f"{args.alias}  {record['user']}@{record['host']}:{record['port']}"])
+        return EXIT_OK
+    if args.action == "remove":
+        remote.remove_remote(root, args.alias)
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已删除：{args.alias}")
+        return EXIT_OK
+    if args.action == "probe":
+        result = remote.probe(root, args.alias)
+        lines = [f"{result['alias']}  {result['host']}  {result['system']}",
+                 f"python：{result['python']}",
+                 f"GPU 工具：{result['gpu'] or '无'}；"
+                 f"agent：{'已装' if result['agent'] else '未装'}"]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="探测完成",
+              data=result, lines=lines)
+        return EXIT_OK
+    target = remote.get_remote(root, args.alias)
+    commands = remote.install_plan(target, Path.cwd())
+    _emit(args.as_json, ok=True, code=EXIT_OK, message="agent 安装命令（未执行）",
+          data={"commands": commands}, lines=commands)
+    return EXIT_OK
+
+
 def _cmd_sweep(args: argparse.Namespace) -> int:
     root = _project_root()
     project_dir = root / "projects" / args.name
@@ -557,6 +611,7 @@ def main(argv: list[str] | None = None) -> int:
         "eval": _cmd_eval,
         "serve": _cmd_serve,
         "sweep": _cmd_sweep,
+        "remote": _cmd_remote,
         "audit": _cmd_audit,
         "report": _cmd_report,
         "save": _cmd_save,
