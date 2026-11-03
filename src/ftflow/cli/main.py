@@ -15,7 +15,7 @@ from typing import Any
 
 from ftflow import __version__
 from ftflow.adapters import container
-from ftflow.core import audit, jobs, report, runner, sweep, vcs
+from ftflow.core import audit, importer, jobs, report, runner, sweep, vcs
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import plan_regeneration
@@ -99,6 +99,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("name", help="工程名")
     p_serve.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
     p_serve.add_argument("--detach", action="store_true", help="后台执行，立即返回")
+
+    p_import = sub.add_parser("import", help="导入现有数据（jsonl/json/csv → datasets/source）")
+    p_import.add_argument("name", help="工程名")
+    p_import.add_argument("--source", required=True, help="数据文件路径")
+    p_import.add_argument("--format", default="", choices=["", "jsonl", "json", "csv"])
 
     p_remote = sub.add_parser("remote", help="远程目标：SSH 探测与 agent 安装")
     p_remote.add_argument("action", choices=["add", "list", "probe", "remove", "plan"])
@@ -422,6 +427,20 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return code
 
 
+def _cmd_import(args: argparse.Namespace) -> int:
+    root = _project_root()
+    project_dir = root / "projects" / args.name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    report = importer.run_import(project_dir, Path(args.source).expanduser(), args.format or None)
+    lines = [f"导入 {report['rows']} 行 → {report['target']}（{report['format']}）"]
+    if report["rejected"]:
+        lines.append(f"拒绝 {report['rejected']} 行；明细见 datasets/source/import.json")
+    lines.append(f"下一步：ftflow run {args.name}")
+    _emit(args.as_json, ok=True, code=EXIT_OK, message="导入完成", data=report, lines=lines)
+    return EXIT_OK
+
+
 def _cmd_remote(args: argparse.Namespace) -> int:
     root = _project_root()
     if args.action == "list":
@@ -612,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
         "serve": _cmd_serve,
         "sweep": _cmd_sweep,
         "remote": _cmd_remote,
+        "import": _cmd_import,
         "audit": _cmd_audit,
         "report": _cmd_report,
         "save": _cmd_save,
