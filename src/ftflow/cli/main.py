@@ -100,6 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
     p_serve.add_argument("--detach", action="store_true", help="后台执行，立即返回")
 
+    p_web = sub.add_parser("web", help="启动本地 Web 控制台（只读 API）")
+    p_web.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机")
+    p_web.add_argument("--port", type=int, default=8000, help="端口，默认 8000")
+    p_web.add_argument("--token", default="", help="Bearer token；非本机监听时必须给")
+
     p_import = sub.add_parser("import", help="导入现有数据（jsonl/json/csv → datasets/source）")
     p_import.add_argument("name", help="工程名")
     p_import.add_argument("--source", required=True, help="数据文件路径")
@@ -427,6 +432,29 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return code
 
 
+def _cmd_web(args: argparse.Namespace) -> int:
+    root = _project_root()
+    if not (root / "ftflow.yaml").is_file():
+        raise FtwError("workspace 未初始化", hint="先 ftflow init")
+    if args.host not in {"127.0.0.1", "localhost", "::1"} and not args.token:
+        raise FtwError(
+            "非本机监听必须带 --token",
+            hint="本机调试保持默认 127.0.0.1；对外暴露时加 --token",
+        )
+    from ftflow.api.app import create_app
+
+    url = f"http://{args.host}:{args.port}"
+    lines = [f"控制台：{url}", "只读 API：/api/health /api/projects /api/projects/<name>/jobs"]
+    if not args.token:
+        lines.append("未设 token：只绑本机，不要 --host 0.0.0.0")
+    _emit(args.as_json, ok=True, code=EXIT_OK, message="Web 控制台启动中", lines=lines)
+    import uvicorn
+
+    uvicorn.run(create_app(root, args.token or None), host=args.host, port=args.port,
+                log_level="warning")
+    return EXIT_OK
+
+
 def _cmd_import(args: argparse.Namespace) -> int:
     root = _project_root()
     project_dir = root / "projects" / args.name
@@ -632,6 +660,7 @@ def main(argv: list[str] | None = None) -> int:
         "sweep": _cmd_sweep,
         "remote": _cmd_remote,
         "import": _cmd_import,
+        "web": _cmd_web,
         "audit": _cmd_audit,
         "report": _cmd_report,
         "save": _cmd_save,
