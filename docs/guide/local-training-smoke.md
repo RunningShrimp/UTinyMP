@@ -60,7 +60,19 @@ HF_HOME=<repo>/.cache/hf WANDB_DISABLED=true \
 
 实测：退出码 0，10 步耗时 15.4 s，loss 2.745 → 1.427，`train_loss` 2.199；产物在 `projects/cs/artifacts/adapters/`（`adapter_model.safetensors`、`checkpoint-10`、`train_results.json`）。
 
-## 4 边界
+## 4 评测基座与 adapter
+
+```bash
+FTFLOW_PYTHON=<repo>/.cache/train-venv/bin/python HF_HOME=<repo>/.cache/hf \
+<repo>/.venv/bin/ftflow eval cs
+cat projects/cs/reports/evaluation.json
+```
+
+实测（1 行测试集）：退出码 0；base loss 3.5021 / PPL 33.19 / char_f1 0.209，finetuned loss 1.4733 / PPL 4.36 / char_f1 0.267，delta loss -2.03 / f1 +0.058。只证明链路通，不证明效果——1 行样本说明不了泛化，达标线要等 M3 的评测集与基线。
+
+`FTFLOW_PYTHON` 必须指向装了 torch/transformers/peft 的解释器；默认用平台 venv，那里没有这些包。
+
+## 5 边界
 
 - qlora 需要 bitsandbytes，macOS 无轮子；本机只用 lora / full。
 - MPS 不支持 `pin_memory`，日志里会有一条 warning，属预期。

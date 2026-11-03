@@ -196,3 +196,21 @@ def test_retry_failed_job(workspace: Path, capsys: pytest.CaptureFixture[str]) -
     )
     assert main(["retry", job_id]) == 0
     assert "succeeded" in capsys.readouterr().out
+
+
+def test_eval_runs_generated_script(
+    workspace: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["new", "demo"]) == 0
+    fake = workspace / "fake-python"
+    fake.write_text(
+        "#!/bin/sh\nmkdir -p reports\necho '{\"ok\": true}' > reports/evaluation.json\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("FTFLOW_PYTHON", str(fake))
+    capsys.readouterr()
+    assert main(["--json", "eval", "demo"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["data"]["kind"] == "eval.compare"
+    assert (workspace / "projects" / "demo" / "reports" / "evaluation.json").is_file()

@@ -6,6 +6,7 @@ host 模式直接跑生成物；容器模式走 podman（ADR-0002）；训练只
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +22,8 @@ INTERNAL_EXIT = 9
 KIND_BUILD = "data.build"
 KIND_BUILD_CONTAINER = "data.build.container"
 KIND_TRAIN = "train.llamafactory"
+KIND_EVAL = "eval.compare"
+EVAL_PYTHON_ENV = "FTFLOW_PYTHON"
 
 
 def _as_text(chunk: str | bytes | None) -> str:
@@ -49,6 +52,15 @@ def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
     return KIND_TRAIN, " ".join(argv), argv
 
 
+def describe_eval(project_dir: Path) -> tuple[str, str, list[str]]:
+    """评测脚本是生成物；用 FTFLOW_PYTHON 指定装了 torch/peft 的解释器。"""
+    script = project_dir / "eval.py"
+    if not script.is_file():
+        raise FtwError(f"工程缺少 eval.py：{project_dir.name}", hint="先 ftflow regenerate")
+    python = os.environ.get(EVAL_PYTHON_ENV) or sys.executable
+    return KIND_EVAL, f"{python} eval.py", [python, "eval.py"]
+
+
 def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]]:
     """重跑/重试时按 Job 里记录的 kind 重建命令，不信旧 argv。"""
     if kind == KIND_BUILD:
@@ -57,6 +69,8 @@ def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]
         return describe_build(project_dir, True)
     if kind == KIND_TRAIN:
         return describe_train(project_dir)
+    if kind == KIND_EVAL:
+        return describe_eval(project_dir)
     raise FtwError(f"未知任务类型：{kind}", hint="看 ftflow status 里该任务的 KIND")
 
 
@@ -115,4 +129,9 @@ def run_build(root: Path, project_dir: Path, name: str, use_container: bool = Fa
 
 def run_train(root: Path, project_dir: Path, name: str) -> jobs.Job:
     kind, command, argv = describe_train(project_dir)
+    return execute(root, project_dir, name, kind, command, argv)
+
+
+def run_eval(root: Path, project_dir: Path, name: str) -> jobs.Job:
+    kind, command, argv = describe_eval(project_dir)
     return execute(root, project_dir, name, kind, command, argv)

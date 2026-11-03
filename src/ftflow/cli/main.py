@@ -88,6 +88,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_retry = sub.add_parser("retry", help="人工重试一个 failed 任务（原地回到 queued）")
     p_retry.add_argument("job_id", help="任务 id")
 
+    p_eval = sub.add_parser("eval", help="评测基座与 adapter，写 reports/evaluation.json")
+    p_eval.add_argument("name", help="工程名")
+    p_eval.add_argument("--detach", action="store_true", help="后台执行，立即返回")
+
     p_image = sub.add_parser("image", help="管理运行镜像")
     p_image.add_argument("action", choices=["build"], help="build：构建 ftflow-runtime 镜像")
 
@@ -333,6 +337,27 @@ def _cmd_retry(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _cmd_eval(args: argparse.Namespace) -> int:
+    root = _project_root()
+    project_dir = root / "projects" / args.name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    kind, command, argv = runner.describe_eval(project_dir)
+    if args.detach:
+        job = start_detached(root, args.name, kind, command)
+        lines = [f"job {job.id}  {job.status}", f"查看：ftflow status；日志：ftflow logs {job.id}"]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="评测已在后台启动",
+              data=job.to_dict(), lines=lines)
+        return EXIT_OK
+    job = runner.execute(root, project_dir, args.name, kind, command, argv)
+    exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
+    lines = [f"job {job.id}  {job.status}  exit={exit_code}",
+             f"报告：reports/evaluation.json；日志：ftflow logs {job.id}"]
+    _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"评测 {job.status}",
+          data=job.to_dict(), lines=lines)
+    return exit_code
+
+
 def _cmd_image(args: argparse.Namespace) -> int:
     if args.action == "build":
         image = container.build_image()
@@ -419,6 +444,7 @@ def main(argv: list[str] | None = None) -> int:
         "logs": _cmd_logs,
         "image": _cmd_image,
         "train": _cmd_train,
+        "eval": _cmd_eval,
         "save": _cmd_save,
         "archive": _cmd_archive,
         "retry": _cmd_retry,
