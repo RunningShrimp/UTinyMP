@@ -1,4 +1,4 @@
-"""ftflow CLI：init / new / list / validate。
+"""ftflow CLI：init / new / list / validate / show。
 
 M0 只做骨架与校验；执行、蒸馏、远程等命令按模块 PRD 后续落地。
 输出统一 {ok, code, message, hint, data}，便于 GUI 与脚本复用（见 PRD §10.4）。
@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from ftflow import __version__
+from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
+from ftflow.core.spec import load_project
 from ftflow.core.workspace import (
     init_workspace,
     list_projects,
@@ -47,6 +49,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_val = sub.add_parser("validate", help="校验 project.yaml")
     p_val.add_argument("names", nargs="*", help="工程名；缺省校验全部")
+
+    p_show = sub.add_parser("show", help="查看工程概览或编译后的执行计划")
+    p_show.add_argument("name", help="工程名")
+    p_show.add_argument("--plan", action="store_true", help="打印编译后的步骤 DAG 与缓存键")
     return parser
 
 
@@ -129,9 +135,43 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     return code
 
 
+def _cmd_show(args: argparse.Namespace) -> int:
+    root = _project_root()
+    path = root / "projects" / args.name / "project.yaml"
+    if not path.is_file():
+        raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    project, errors = load_project(path)
+    if errors:
+        raise FtwError(f"工程校验失败：{errors[0]}", hint="先运行 ftflow validate <name>")
+    plan = compile_plan(project)
+    if not args.plan:
+        lines = [
+            f"name:  {project.metadata.name}",
+            f"goal:  {project.metadata.goal}",
+            f"model: {project.model.id}",
+            f"steps: {len(plan.steps)}（ftflow show {args.name} --plan 看明细）",
+        ]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"工程 {args.name}", data=plan.to_dict(),
+              lines=lines)
+        return EXIT_OK
+    lines = [f"PLAN {project.metadata.name}  {len(plan.steps)} 步",
+             f"{'STEP':<26}{'KIND':<8}{'CACHE':<18}DEPENDS"]
+    lines += [f"{step.id:<26}{step.kind:<8}{step.cache_key:<18}{','.join(step.depends_on) or '-'}"
+              for step in plan.steps]
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"{len(plan.steps)} 步", data=plan.to_dict(),
+          lines=lines)
+    return EXIT_OK
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    handlers = {"init": _cmd_init, "new": _cmd_new, "list": _cmd_list, "validate": _cmd_validate}
+    handlers = {
+        "init": _cmd_init,
+        "new": _cmd_new,
+        "list": _cmd_list,
+        "validate": _cmd_validate,
+        "show": _cmd_show,
+    }
     try:
         return handlers[args.command](args)
     except FtwError as exc:

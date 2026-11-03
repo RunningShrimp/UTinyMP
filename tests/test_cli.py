@@ -64,3 +64,14 @@ def test_validate_reports_broken_yaml(workspace: Path) -> None:
 def test_commands_outside_workspace_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     assert main(["list"]) == 2
+
+
+def test_show_plan_lists_steps(workspace: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["new", "demo"]) == 0
+    capsys.readouterr()
+    assert main(["--json", "show", "demo", "--plan"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    steps = payload["data"]["steps"]
+    assert steps[0]["id"] == "data.inspect"
+    assert steps[-1]["kind"] == "eval"
+    assert steps[-1]["depends_on"] == ["train.qlora.sft"]

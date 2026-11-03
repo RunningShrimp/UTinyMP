@@ -8,6 +8,7 @@ from pathlib import Path
 import yaml
 
 from ftflow.core.errors import FtwError
+from ftflow.core.generator import generate_files
 from ftflow.core.spec import load_project
 
 WORKSPACE_FILE = "ftflow.yaml"
@@ -61,27 +62,40 @@ def init_workspace(root: Path, name: str) -> tuple[Path, list[Path]]:
     return root, created
 
 
+DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
+
+
 def new_project(root: Path, name: str, goal: str | None, model: str | None) -> Path:
-    """按模板生成工程目录并 git init；已存在则拒绝，不覆盖。"""
+    """按模板生成可独立运行的工程并 git init；已存在则拒绝，不覆盖。"""
     target = root / "projects" / name
     if target.exists():
         raise FtwError(f"工程已存在：{target}", hint="换一个名字，或先归档旧工程")
 
-    template = TEMPLATE_YAML.read_text(encoding="utf-8")
-    body = template.replace("__NAME__", name)
-    if goal:
-        body = body.replace("__GOAL__", goal)
-    else:
-        body = body.replace("  goal: __GOAL__\n", "")
+    template = TEMPLATE_YAML.read_text(encoding="utf-8").replace("__MODEL__", DEFAULT_MODEL)
+    spec = yaml.safe_load(template)
+    spec["metadata"]["name"] = name
+    spec["metadata"]["goal"] = goal or "未填写：改 project.yaml 的 metadata.goal，再重新生成"
     if model:
-        body = body.replace("__MODEL__", model)
+        spec["model"]["id"] = model
 
     for rel in PROJECT_DIRS:
         (target / rel).mkdir(parents=True)
-    (target / "project.yaml").write_text(body, encoding="utf-8")
-    gitignore = TEMPLATE_GITIGNORE.read_text(encoding="utf-8")
-    (target / ".gitignore").write_text(gitignore, encoding="utf-8")
+    (target / "project.yaml").write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    (target / ".gitignore").write_text(
+        TEMPLATE_GITIGNORE.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+
+    project, errors = load_project(target / "project.yaml")
+    if errors:
+        raise FtwError(
+            f"生成的 project.yaml 校验失败：{errors[0]}",
+            hint="检查 templates/project/project.yaml 与 templates/project/gitignore",
+        )
+    generate_files(target, project)
     _git_init(target)
+    _git_commit(target, "chore: 由 ftflow 生成工程骨架")
     return target
 
 
@@ -94,6 +108,29 @@ def _git_init(path: Path) -> None:
             "git init 失败：检查 git 是否安装。工程本身可用，但缺少版本记录。\n",
             encoding="utf-8",
         )
+
+
+def _git_commit(path: Path, message: str) -> None:
+    """首个快照，供用户看到生成后的 diff；失败不阻断生成。"""
+    commands = (
+        ["git", "add", "-A"],
+        [
+            "git",
+            "-c",
+            "user.name=ftflow",
+            "-c",
+            "user.email=ftflow@local",
+            "commit",
+            "-q",
+            "-m",
+            message,
+        ],
+    )
+    try:
+        for command in commands:
+            subprocess.run(command, cwd=path, check=True, capture_output=True, text=True)
+    except (OSError, subprocess.CalledProcessError):
+        pass
 
 
 def list_projects(root: Path) -> list[dict[str, str]]:

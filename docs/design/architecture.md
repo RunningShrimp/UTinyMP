@@ -712,15 +712,17 @@ flowchart LR
 
 ## 16 未决与 ADR 候选
 
-| ID | 待决 | 影响 | 冻结时点 |
+M1 开工前的三项已裁决并落 ADR；其余按表中时点冻结。
+
+| ID | 待决 | 影响 | 状态 / 冻结时点 |
 | --- | --- | --- | --- |
-| ADR-0001 | 模块化单体与进程边界（D1） | 全局 | M1 开工前 |
-| ADR-0002 | 元数据 SQLite → PostgreSQL 的切换条件（D7） | 服务化 | M5 前 |
-| ADR-0003 | MLflow file store 作为唯一实验记录（D8） | 评测/交付 | M3 前 |
-| ADR-0004 | 容器为正式训练边界（D4） | 执行 | M2 前 |
-| ADR-0005 | 事件表 + SSE（D6） | GUI 实时性 | M2 前 |
-| ADR-0006 | 生成物独立与 `verify --standalone`（D9/§3.6） | 交付 | M1 前 |
-| Q1 | Podman GPU 映射用 CDI 还是 `--device` | 训练机兼容 | M2 首日 |
+| [ADR-0001](../adr/0001-monolith-subprocess.md) | 模块化单体与子进程边界（D1） | 全局 | 已接受 2026-11-03 |
+| [ADR-0002](../adr/0002-container-boundary.md) | 容器为训练边界 + GPU 用 CDI（D4 / Q1） | 执行 | 已接受 2026-11-03 |
+| [ADR-0003](../adr/0003-artifact-contract.md) | 生成物契约 G1–G5 与 `verify --standalone`（D9 / §3.6） | 交付 | 已接受 2026-11-03 |
+| ADR-0004 | 元数据 SQLite → PostgreSQL 的切换条件（D7） | 服务化 | M5 前 |
+| ADR-0005 | MLflow file store 作为唯一实验记录（D8） | 评测/交付 | M3 前 |
+| ADR-0006 | 事件表 + SSE（D6） | GUI 实时性 | M2 前 |
+| Q1 | ~~Podman GPU 映射用 CDI 还是 `--device`~~ → CDI（ADR-0002） | 训练机兼容 | 已裁决 2026-11-03 |
 | Q2 | 容器内写 MLflow 用挂载还是 sidecar | 指标落盘 | M3 首日 |
 | Q3 | 远端 agent 升级的原子性（旧进程退出时机） | 远程可用性 | M5 首日 |
 | Q4 | GUI 实时日志用 SSE 还是 WebSocket | 前端实现 | M7 首日 |
