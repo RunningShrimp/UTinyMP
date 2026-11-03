@@ -15,7 +15,7 @@ from typing import Any
 
 from ftflow import __version__
 from ftflow.adapters import container
-from ftflow.core import jobs, runner, vcs
+from ftflow.core import audit, jobs, report, runner, vcs
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import plan_regeneration
@@ -33,6 +33,8 @@ from ftflow.supervisor.service import reap, start_detached
 EXIT_OK = 0
 EXIT_INTERNAL = 9
 EXIT_CONFIG = 2
+EXIT_LEAK = 11
+EXIT_VERIFY = 12
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -91,6 +93,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval = sub.add_parser("eval", help="评测基座与 adapter，写 reports/evaluation.json")
     p_eval.add_argument("name", help="工程名")
     p_eval.add_argument("--detach", action="store_true", help="后台执行，立即返回")
+
+    p_audit = sub.add_parser("audit", help="训练集与评测集重叠审计，重叠时退出码 11")
+    p_audit.add_argument("name", help="工程名")
+
+    p_report = sub.add_parser("report", help="从 evaluation.json 生成 markdown 报告")
+    p_report.add_argument("name", help="工程名")
 
     p_image = sub.add_parser("image", help="管理运行镜像")
     p_image.add_argument("action", choices=["build"], help="build：构建 ftflow-runtime 镜像")
@@ -342,6 +350,15 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     project_dir = root / "projects" / args.name
     if not (project_dir / "project.yaml").is_file():
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    leakage = audit.audit_overlaps(project_dir)
+    _write_json(project_dir / "reports" / "leakage.json", leakage)
+    if not leakage["ok"]:
+        lines = [f"评测集与训练集重叠 {len(leakage['overlaps'])} 处，评测中止",
+                 "重叠明细见 reports/leakage.json；修数据后重跑"]
+        _emit(args.as_json, ok=False, code=EXIT_LEAK, message="评测集泄漏", data=leakage,
+              lines=lines)
+        return EXIT_LEAK
+
     kind, command, argv = runner.describe_eval(project_dir)
     if args.detach:
         job = start_detached(root, args.name, kind, command)
@@ -356,6 +373,44 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"评测 {job.status}",
           data=job.to_dict(), lines=lines)
     return exit_code
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    root = _project_root()
+    project_dir = root / "projects" / args.name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    result = audit.audit_overlaps(project_dir)
+    _write_json(project_dir / "reports" / "leakage.json", result)
+    checked = result["checked"]
+    lines = [f"训练 {checked['train']} / 验证 {checked['valid']} / 测试 {checked['test']} 行",
+             f"重叠 {len(result['overlaps'])} 处（exact 或 8-gram Jaccard ≥ "
+             f"{result['threshold']}）",
+             "明细：reports/leakage.json"]
+    code = EXIT_OK if result["ok"] else EXIT_LEAK
+    _emit(args.as_json, ok=result["ok"], code=code,
+          message="无重叠" if result["ok"] else "发现重叠", data=result, lines=lines)
+    return code
+
+
+def _cmd_report(args: argparse.Namespace) -> int:
+    root = _project_root()
+    project_dir = root / "projects" / args.name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    body = report.render_report(project_dir)
+    target = project_dir / "reports" / "report.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(body, encoding="utf-8")
+    lines = [f"报告：{target.relative_to(root)}", f"{len(body.splitlines())} 行"]
+    _emit(args.as_json, ok=True, code=EXIT_OK, message="评测报告已生成",
+          data={"path": str(target), "lines": len(body.splitlines())}, lines=lines)
+    return EXIT_OK
 
 
 def _cmd_image(args: argparse.Namespace) -> int:
@@ -445,6 +500,8 @@ def main(argv: list[str] | None = None) -> int:
         "image": _cmd_image,
         "train": _cmd_train,
         "eval": _cmd_eval,
+        "audit": _cmd_audit,
+        "report": _cmd_report,
         "save": _cmd_save,
         "archive": _cmd_archive,
         "retry": _cmd_retry,

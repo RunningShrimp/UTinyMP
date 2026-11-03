@@ -72,6 +72,13 @@ cat projects/cs/reports/evaluation.json
 
 `FTFLOW_PYTHON` 必须指向装了 torch/transformers/peft 的解释器；默认用平台 venv，那里没有这些包。
 
+评测前会先跑训练/测试集重叠审计（exact 或字符 8-gram Jaccard ≥ 0.8），有重叠直接退出 11；单独跑：
+
+```bash
+<repo>/.venv/bin/ftflow audit cs      # 写 reports/leakage.json
+<repo>/.venv/bin/ftflow report cs     # 写 reports/report.md（28 行，含结论/指标/失败样例）
+```
+
 ## 5 边界
 
 - qlora 需要 bitsandbytes，macOS 无轮子；本机只用 lora / full。

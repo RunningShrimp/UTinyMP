@@ -122,9 +122,12 @@ def evaluate(model, tokenizer, rows: list[dict], device: str) -> dict:
             continue
         loss = answer_loss(model, tokenizer, prompt, gold, device)
         answer = generate(model, tokenizer, prompt, device)
+        score = char_f1(answer, gold)
         losses.append(loss)
-        f1s.append(char_f1(answer, gold))
-        samples.append({"prompt": prompt, "gold": gold, "answer": answer})
+        f1s.append(score)
+        samples.append(
+            {"prompt": prompt, "gold": gold, "answer": answer, "f1": round(score, 4)}
+        )
     mean_loss = sum(losses) / len(losses) if losses else 0.0
     return {
         "rows": len(losses),
