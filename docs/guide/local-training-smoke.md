@@ -79,7 +79,21 @@ cat projects/cs/reports/evaluation.json
 <repo>/.venv/bin/ftflow report cs     # 写 reports/report.md（28 行，含结论/指标/失败样例）
 ```
 
-## 5 边界
+## 5 推理服务
+
+```bash
+FTFLOW_PYTHON=<repo>/.cache/train-venv/bin/python HF_HOME=<repo>/.cache/hf \
+<repo>/.venv/bin/ftflow serve cs --port 8123 --detach
+curl -fsS http://127.0.0.1:8123/health
+curl -fsS -X POST http://127.0.0.1:8123/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"messages":[{"role":"user","content":"订单 1003 什么时候到？"}],"max_tokens":40}'
+pkill -f "serve/app.py --port 8123"
+```
+
+实测：`/health` 返回 `{"status":"ok","adapter":true,"device":"mps",...}`；chat 返回 `choices[0].message.content` 与 `usage`（39 prompt / 24 completion）。服务是独立进程，不 import ftflow；显存不足时打印 `OOM_SERVE` 退出 9。serve 依赖 fastapi/uvicorn，已在 `requirements.txt` 钉版本。
+
+## 6 边界
 
 - qlora 需要 bitsandbytes，macOS 无轮子；本机只用 lora / full。
 - MPS 不支持 `pin_memory`，日志里会有一条 warning，属预期。

@@ -25,6 +25,7 @@ TEMPLATES = (
     ("launch.sh.tpl", "launch.sh"),
     ("build_data.py.tpl", "build_data.py"),
     ("eval.py.tpl", "eval.py"),
+    ("serve/app.py.tpl", "serve/app.py"),
 )
 
 PIPELINE_PATH = "pipelines/data_pipeline.yaml"

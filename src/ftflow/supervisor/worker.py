@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 import sys
 import traceback
@@ -14,6 +16,14 @@ from ftflow.core import jobs
 from ftflow.core.errors import FtwError
 
 INTERNAL_EXIT = 9
+PYTHON_ENV = "FTFLOW_PYTHON"
+PORT_RE = re.compile(r"--port (\d+)")
+SERVE_PORT = "8000"
+
+
+def _python() -> str:
+    """评测/服务用 FTFLOW_PYTHON 指向装了推理依赖的解释器。"""
+    return os.environ.get(PYTHON_ENV) or sys.executable
 
 
 def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
@@ -26,6 +36,11 @@ def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
         from ftflow.adapters import container
 
         return container.build_command(project_dir)
+    if job.kind == "eval.compare":
+        return [_python(), "eval.py"]
+    if job.kind == "serve.http":
+        match = PORT_RE.search(job.command)
+        return [_python(), "serve/app.py", "--port", match.group(1) if match else SERVE_PORT]
     return [sys.executable, "build_data.py"]
 
 

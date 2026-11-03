@@ -94,6 +94,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("name", help="工程名")
     p_eval.add_argument("--detach", action="store_true", help="后台执行，立即返回")
 
+    p_serve = sub.add_parser("serve", help="起推理服务（/health 与 /v1/chat/completions）")
+    p_serve.add_argument("name", help="工程名")
+    p_serve.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
+    p_serve.add_argument("--detach", action="store_true", help="后台执行，立即返回")
+
     p_audit = sub.add_parser("audit", help="训练集与评测集重叠审计，重叠时退出码 11")
     p_audit.add_argument("name", help="工程名")
 
@@ -380,6 +385,27 @@ def _write_json(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    root = _project_root()
+    project_dir = root / "projects" / args.name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    kind, command, argv = runner.describe_serve(project_dir, args.port)
+    if args.detach:
+        job = start_detached(root, args.name, kind, command)
+        lines = [f"job {job.id}  {job.status}",
+                 f"探活：curl -fsS http://{runner.SERVE_HOST}:{args.port}/health",
+                 "停止：ftflow status 查 pid 后 kill"]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="推理服务已在后台启动",
+              data=job.to_dict(), lines=lines)
+        return EXIT_OK
+    job = runner.execute(root, project_dir, args.name, kind, command, argv)
+    code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
+    _emit(args.as_json, ok=code == EXIT_OK, code=code, message=f"服务退出（{job.status}）",
+          data=job.to_dict(), lines=[f"job {job.id}  {job.status}  exit={code}"])
+    return code
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     root = _project_root()
     project_dir = root / "projects" / args.name
@@ -500,6 +526,7 @@ def main(argv: list[str] | None = None) -> int:
         "image": _cmd_image,
         "train": _cmd_train,
         "eval": _cmd_eval,
+        "serve": _cmd_serve,
         "audit": _cmd_audit,
         "report": _cmd_report,
         "save": _cmd_save,

@@ -23,6 +23,9 @@ KIND_BUILD = "data.build"
 KIND_BUILD_CONTAINER = "data.build.container"
 KIND_TRAIN = "train.llamafactory"
 KIND_EVAL = "eval.compare"
+KIND_SERVE = "serve.http"
+SERVE_HOST = "127.0.0.1"
+SERVE_PORT = 8000
 EVAL_PYTHON_ENV = "FTFLOW_PYTHON"
 
 
@@ -61,6 +64,18 @@ def describe_eval(project_dir: Path) -> tuple[str, str, list[str]]:
     return KIND_EVAL, f"{python} eval.py", [python, "eval.py"]
 
 
+def describe_serve(project_dir: Path, port: int = SERVE_PORT) -> tuple[str, str, list[str]]:
+    """推理服务是生成物，前台常驻；端口由调用方给。"""
+    script = project_dir / "serve" / "app.py"
+    if not script.is_file():
+        raise FtwError(f"工程缺少 serve/app.py：{project_dir.name}", hint="先 ftflow regenerate")
+    if not 1 <= port <= 65535:
+        raise FtwError(f"端口非法：{port}", hint="端口范围 1–65535")
+    python = os.environ.get(EVAL_PYTHON_ENV) or sys.executable
+    argv = [python, "serve/app.py", "--port", str(port)]
+    return KIND_SERVE, " ".join(argv), argv
+
+
 def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]]:
     """重跑/重试时按 Job 里记录的 kind 重建命令，不信旧 argv。"""
     if kind == KIND_BUILD:
@@ -71,6 +86,8 @@ def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]
         return describe_train(project_dir)
     if kind == KIND_EVAL:
         return describe_eval(project_dir)
+    if kind == KIND_SERVE:
+        return describe_serve(project_dir)
     raise FtwError(f"未知任务类型：{kind}", hint="看 ftflow status 里该任务的 KIND")
 
 

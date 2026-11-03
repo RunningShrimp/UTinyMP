@@ -46,3 +46,19 @@ def test_describe_for_kind_routes_eval(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setenv("FTFLOW_PYTHON", "/fake/python")
     kind, _, _ = runner.describe_for_kind(project, "eval.compare")
     assert kind == "eval.compare"
+
+
+def test_describe_serve_builds_argv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = make(tmp_path)
+    monkeypatch.setenv("FTFLOW_PYTHON", "/fake/python")
+    kind, command, argv = runner.describe_serve(project, 8123)
+    assert kind == "serve.http"
+    assert argv == ["/fake/python", "serve/app.py", "--port", "8123"]
+    assert command.endswith("--port 8123")
+
+
+def test_serve_rejects_bad_port(tmp_path: Path) -> None:
+    project = make(tmp_path)
+    with pytest.raises(FtwError) as caught:
+        runner.describe_serve(project, 70000)
+    assert caught.value.code == 2
