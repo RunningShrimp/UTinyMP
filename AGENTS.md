@@ -51,7 +51,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
 | 测试 | `uv run pytest`：277 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit` | 重跑看退出码 |
-| 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `data profile <name>` / `agent data <name> --dry-run\|--plan` / `web [--port]` / `status` / `logs` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6） | 重跑看退出码 |
+| 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `data profile <name>` / `agent data <name> --dry-run\|--plan` / `agent apply <name> <proposal> [--yes]` / `web [--port]` / `status` / `logs` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB；python 3.15.1 / node 26.12.0 / uv 0.13.1 / git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
@@ -69,14 +69,7 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 - 按改动范围另跑冒烟：改 CLI/Spec/生成器跑「运行冒烟」，改容器跑「容器」，改 adapter/配方跑「训练」，改评测与审计跑「评测」，改蒸馏跑「蒸馏·离线」，改画像与提案跑「数据 Agent」，改 API/前端/SSE 跑「Web 写操作」。
 - 某档没在本机跑过就写「未验证」并进 §1.3；门禁没跑过不算交付。
 
-门禁通则（命令列见 `docs/guide/gates.md`）：
-
-- 命令列只放能直接复制执行的命令；判据一律「退出码 + 关键字」，缺退出码的判据不算。
-- 无对象写「无（原因）」，不写「通过」；0 对象等于本档未验证。
-- 常驻服务不跑前台，改成探活（`curl -fsS` 或 `--help`）。
-- 可能挂起的命令外层加超时；本机无 `timeout`，替代方案见 §1.3。
-- 没声明真跑过的命令不进 §1.2，只进 §1.3。
-- 四档按环境分别收口：0 = 该环境全过；1 = 有失败；2 = 有未验证档。交付说明写清哪个环境的哪档未验证。
+门禁通则（命令列只放能直接复制执行的命令、判据只认「退出码 + 关键字」等）见 `docs/guide/gates.md` 末尾。
 
 ### 1.3 待验证区
 格式：`项 — 现状 — 复核方式 — 期限`。验证完搬进 §1.1 或 §1.2，并删掉本行。
@@ -331,6 +324,7 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
   distill/{teacher.yaml,prompts,tasks,cache,traces,reports}/
   recipes/llamafactory_sft.yaml
   experiments/exp-<NNN>/            # 每次运行一个目录（cmd.json / summary.json / status.json）
+  experiments/agent/               # 已批准提案的执行审计（audit.jsonl）与快照（snapshots/<id>/）
   artifacts/{checkpoints,adapters,exports}/
   proposals/                        # 数据 Agent 的待评审提案（schema-v1.yaml / cleaning-v1.yaml / .diff）；不入库
   reports/{data_quality,evaluation,leakage,distill}.json
@@ -346,6 +340,7 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
 | 5 | 每轮运行 | 落五件套：最终权重、checkpoint、训练 CSV、run summary（summary.json）、命令凭证（cmd.json） | 缺一不叫完成 |
 | 6 | 证据目录 | 只增不删；按实验/时间双维组织 | 历史可回溯 |
 | 7 | 数据 Agent 出提案 | 只写 `proposals/`；不写 `datasets/`、不执行任何清洗步骤 | `datasets/` 内容前后不变；提案每条结论带证据路径；提案不入库（含真实数据样例） |
+| 8 | 执行已批准的提案 | 先人工确认（或 `--yes`）再改 Spec 与数据；改前快照；事后写审计 | 审计有提案 id、批准时间、命令与产物哈希；快照里有旧 Spec 与旧数据可回退 |
 
 ## 7 交付清单
 

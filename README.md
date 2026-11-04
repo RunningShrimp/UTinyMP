@@ -44,10 +44,13 @@ uv run ftflow new demo --data raw.jsonl        # 导入数据并自动出画像
 uv run ftflow data profile demo                # 数据变了就刷新画像
 uv run ftflow agent data demo --dry-run        # schema 提案 → proposals/schema-v1.yaml
 uv run ftflow agent data demo --plan           # 清洗提案 + diff → proposals/cleaning-v1.yaml
+uv run ftflow agent apply demo proposals/cleaning-v1.yaml   # 确认后落管线并重建数据
 ```
 
 提案落在 `proposals/`，每条结论都带证据路径（`源文件:行号#字段路径`）；含删除类步骤时标
-`requires_approval: true` 并给影响行数估算。提案**不执行**，人工看 diff 后再决定要不要落管线。
+`requires_approval: true` 并给影响行数估算。提案**不执行**；`agent apply` 才执行，而且要先
+人工确认（或 `--yes`）：改前留快照（旧 Spec、旧管线、旧数据集），改后写审计
+`experiments/agent/audit.jsonl`（提案 id、批准时间、命令、产物哈希）。
 
 控制面与前端：
 
@@ -65,7 +68,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan` / `remote` / `web` / `status` / `logs` / `retry` / `stop` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan` / `agent apply <name> <proposal> [--yes]` / `remote` / `web` / `status` / `logs` / `retry` / `stop` / `save` / `archive` / `image build`
 
 ## 开发
 

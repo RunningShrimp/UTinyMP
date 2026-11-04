@@ -5,7 +5,7 @@
 | 模块 | 03-agent |
 | 故事 | US-AGENT-001、US-AGENT-002、US-AGENT-003、US-AGENT-004（4 个） |
 | 里程碑 | M1–M2 |
-| 代码 | `src/ftflow/agent/proposals.py`、`src/ftflow/core/profile.py`、`src/ftflow/cli/main.py` |
+| 代码 | `src/ftflow/agent/proposals.py`、`src/ftflow/agent/apply.py`、`src/ftflow/core/profile.py`、`src/ftflow/cli/main.py` |
 | 上游依赖 | 02 数据、00 平台 |
 | 被谁依赖 | 02 数据（回写策略） |
 | 基线 | PRD v0.2.3（2026-11-03） |
@@ -31,9 +31,9 @@ Agent 只做「看懂数据、给策略、收集数据、报审批」，执行�
 
 | 判据 | 证据 | 状态 |
 | --- | --- | --- |
-| M2 | 策略生成后可一键套用到 02 管线 | **部分达成**：US-AGENT-001/002 已落地并有测试；「一键套用」未做——提案只落 `proposals/`，落管线要人工确认（US-AGENT-004 未实现） |
-| 边界 | Agent 进程不持有训练或数据写进程（进程树） | 已达成：Agent 是同步函数，不起进程、不联网、不调 LLM；只写 `proposals/` |
-| 审计 | 每次写有 approval/audit 记录 | **未达成**：审计属 US-AGENT-004（`ftflow agent apply` + `experiments/agent/audit.jsonl`），未实现 |
+| M2 | 策略生成后可一键套用到 02 管线 | **已达成**：`ftflow agent apply <name> proposals/cleaning-v1.yaml` 确认后把提案步骤落进 Spec 的 `data.pipeline`，重渲染管线文件并跑一次数据构建 |
+| 边界 | Agent 进程不持有训练或数据写进程（进程树） | 已达成：出提案是同步函数，不起进程、不联网、不调 LLM，只写 `proposals/`；执行走 `runner.execute` 跑生成物里的 build_data.py |
+| 审计 | 每次写有 approval/audit 记录 | **已达成**：`experiments/agent/audit.jsonl` 每行含提案 id、批准时间、命令、产物 sha256、快照路径；拒绝也记一行 |
 
 ## 实现状态
 
@@ -42,11 +42,13 @@ Agent 只做「看懂数据、给策略、收集数据、报审批」，执行�
 | US-AGENT-001 格式识别与 schema 建议 | 已实现 | `ftflow agent data <name> --dry-run` → `proposals/schema-v1.yaml`（`mode: rule`，置信度 + 证据 `源文件:行号#字段路径` + 待确认点） |
 | US-AGENT-002 清洗策略生成 | 已实现 | `ftflow agent data <name> --plan` → `proposals/cleaning-v1.yaml` + `proposals/cleaning-v1.diff`（含删除类步骤则 `requires_approval: true` 并给影响行数估算） |
 | US-AGENT-003 数据收集 | 未实现 | 需要来源目录/HTTP/ModelScope 三类拉取与 `sources.lock` 登记 |
-| US-AGENT-004 审批与执行分离 | 未实现 | 需要 `ftflow agent apply`、交互确认与 `experiments/agent/audit.jsonl` |
+| US-AGENT-004 审批与执行分离 | 已实现 | `ftflow agent apply <name> <proposal> [--yes]`：打印动作与影响 → 人工确认（或 `--yes`）→ 快照旧 Spec/管线/数据集 → 改 Spec 与管线 → 跑构建 → 写审计；拒绝时无数据变更、退出码 0、同样记审计 |
 
 **输入约定**：提案的唯一输入是数据画像 `reports/profile.json`（`ftflow new --data` 自动生成，或 `ftflow data profile <name>` 刷新）。画像读的是导入器归一后的 `datasets/source/raw.jsonl`，字段名是 `messages` / `messages[].content` / `messages[].role`。
 
-**边界与代价**：token 数是 `chars/4` 估算（画像里 `token_method` 写明），不是真 tokenizer；无 LLM 时固定走规则模式；提案带真实数据样例，因此 `proposals/` 不入库（与 `datasets/` 同待遇）。
+**边界与代价**：token 数是 `chars/4` 估算（画像里 `token_method` 写明），不是真 tokenizer；无 LLM 时固定走规则模式；提案带真实数据样例，因此 `proposals/` 不入库（与 `datasets/` 同待遇）；提案里的去重参数只写 `build_data.py` 真正认的 `method: exact`，不编造 runtime 不支持的阈值。
+
+**apply 的落点**：Spec 的 `data.pipeline` 是唯一事实源，`pipelines/data_pipeline.yaml` 只是它的渲染物——所以「套用到管线」是改 Spec 再重渲染，不是直接改那个 YAML。
 
 ## 用户故事（原文）
 

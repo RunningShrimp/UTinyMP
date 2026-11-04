@@ -7,7 +7,7 @@
 | [00](00-platform.md) | 平台基础与 Spec | 3 | M0 | `src/ftflow/cli/` `src/ftflow/core/` | — |
 | [01](01-generate.md) | 工程生成与导入 | 5 | M1 | `src/ftflow/core/generator.py` `src/ftflow/core/export.py` `src/ftflow/core/importer.py` `templates/` | 00 平台 |
 | [02](02-data.md) | 数据管线 | 6 | M1 | `templates/project/build_data.py.tpl` `src/ftflow/core/importer.py` | 00 平台 |
-| [03](03-agent.md) | 数据 Agent | 4 | M1–M2 | `src/ftflow/agent/proposals.py` `src/ftflow/core/profile.py` | 02 数据、00 平台 |
+| [03](03-agent.md) | 数据 Agent | 4 | M1–M2 | `src/ftflow/agent/proposals.py` `src/ftflow/agent/apply.py` `src/ftflow/core/profile.py` | 02 数据、00 平台 |
 | [04](04-runtime.md) | 执行与观测 | 4 | M2 | `src/ftflow/core/runner.py` `src/ftflow/core/jobs.py` `src/ftflow/core/locks.py` `src/ftflow/supervisor/` | 00 平台、05 后端 |
 | [05](05-backends.md) | 配方与训练后端 | 4 | M2 | `src/ftflow/adapters/` `templates/project/train/` | 00 平台 |
 | [06](06-manage.md) | 后台托管与工程管理 | 6 | M2 | `src/ftflow/supervisor/` `src/ftflow/api/` `src/ftflow/core/vcs.py` | 04 执行 |
