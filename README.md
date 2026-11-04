@@ -38,6 +38,14 @@ uv run ftflow distill status demo
 uv run ftflow distill build demo --version v001 # 打成可训练数据集
 ```
 
+盯着后台任务（不用另开 tmux）：
+
+```bash
+uv run ftflow run demo --detach                 # 丢到后台
+uv run ftflow status --watch                    # 持续刷新任务表，Ctrl-C 退出
+uv run ftflow logs <job-id> -f                  # 跟日志新行，任务结束就自己收
+```
+
 数据画像与 Agent 提案（只读数据、只写提案，不执行）：
 
 ```bash
@@ -69,7 +77,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status` / `logs` / `retry` / `stop` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `retry` / `stop` / `save` / `archive` / `image build`
 
 ## 开发
 

@@ -40,7 +40,7 @@
 | 故事 | 状态 | 说明 |
 | --- | --- | --- |
 | US-MGR-001 一键后台启动 | 已实现 | `--detach` 起独立会话；同工程并发退 17（`core/locks.py` 的 flock 锁表）；podman 缺失退 16 |
-| US-MGR-002 后台监督与状态 | 部分实现 | 心跳（`state/heartbeat/<job>.json`）、`ftflow stop`（SIGTERM→10 秒→SIGKILL→cancelled）已落地；`ftflow daemon start/stop/status`、日志 `-f` 跟随未实现 |
+| US-MGR-002 后台监督与状态 | 部分实现 | 心跳（`state/heartbeat/<job>.json`）、`ftflow stop`（SIGTERM→10 秒→SIGKILL→cancelled）、`ftflow logs <job-id> -f`（跟出新行，任务终态后自收）、`ftflow status --watch`（持续刷新任务表）已落地；`ftflow daemon start/stop/status`（常驻 supervisor 与重启接管）未实现 |
 | US-MGR-003 自动重启与 Agent 诊断 | 部分实现 | 有界重启已实现（读 `runtime.restart.max` 与 `backoff_s`，退避 10/30/60，重启写审计，耗尽出 `diagnosis.md`）；Agent 白名单自愈未实现（需要 Agent 模块） |
 | US-MGR-004 工程列表与健康 | 已实现 | `ftflow project list`（`ftflow list` 是同一入口）每行给出名称、阶段（empty/data/trained/evaluated/invalid）、最近 run 状态、磁盘占用、git 是否干净、最近提交时间；`--json` 给结构化字段 |
 | US-MGR-005 归档、恢复与 git 版本 | 部分实现 | 生成即 git init + 首提交、`ftflow save` / `ftflow archive` 已实现；`restore` 与归档登记表未实现 |
