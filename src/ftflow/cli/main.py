@@ -11,6 +11,7 @@ import argparse
 import json
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,19 @@ from ftflow.agent.proposals import (
     cleaning_proposal,
     schema_proposal,
 )
-from ftflow.core import audit, export, importer, jobs, logs, report, runner, sweep, vcs
+from ftflow.core import (
+    audit,
+    confirm,
+    export,
+    importer,
+    jobs,
+    logs,
+    registry,
+    report,
+    runner,
+    sweep,
+    vcs,
+)
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import plan_regeneration
@@ -96,9 +109,28 @@ def build_parser() -> argparse.ArgumentParser:
     add("list", "列出 workspace 内的工程")
 
     # PRD US-MGR-004 的工程状态表：`project list` 是契约名，`ftflow list` 是同一个入口。
-    p_project = add("project", "工程管理：工程状态表")
+    p_project = add("project", "工程管理：状态表、归档与恢复")
     psub = p_project.add_subparsers(dest="project_command", required=True)
     psub.add_parser("list", help="列出工程与 git 状态", parents=[common])
+    p_project_archive = psub.add_parser(
+        "archive", help="归档：看 diff、确认后打 tag 并登记", parents=[common]
+    )
+    p_project_archive.add_argument("name", help="工程名")
+    p_project_archive.add_argument(
+        "--yes", action="store_true", help="非交互环境显式批准（默认要人工确认）"
+    )
+    p_project_unarchive = psub.add_parser(
+        "unarchive", help="取消归档标记（tag 保留）", parents=[common]
+    )
+    p_project_unarchive.add_argument("name", help="工程名")
+    p_project_restore = psub.add_parser(
+        "restore", help="从归档 tag 恢复代码与配置", parents=[common]
+    )
+    p_project_restore.add_argument("name", help="工程名")
+    p_project_restore.add_argument("tag", help="归档 tag，如 archive/2026-11-04")
+    p_project_restore.add_argument(
+        "--yes", action="store_true", help="非交互环境显式批准（默认要人工确认）"
+    )
 
     p_val = add("validate", "校验 project.yaml")
     p_val.add_argument("names", nargs="*", help="工程名；缺省校验全部")
@@ -133,8 +165,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_save.add_argument("name", help="工程名")
     p_save.add_argument("-m", "--message", default="chore: ftflow save", help="提交说明")
 
-    p_archive = add("archive", "给工程打归档 tag（要求工作树干净）")
+    p_archive = add("archive", "给工程打归档 tag（与 project archive 同一个入口）")
     p_archive.add_argument("name", help="工程名")
+    p_archive.add_argument(
+        "--yes", action="store_true", help="非交互环境显式批准（默认要人工确认）"
+    )
 
     p_retry = add("retry", "人工重试一个 failed 任务（原地回到 queued）")
     p_retry.add_argument("job_id", help="任务 id")
@@ -363,7 +398,149 @@ def _cmd_list(args: argparse.Namespace) -> int:
 def _cmd_project(args: argparse.Namespace) -> int:
     if args.project_command == "list":
         return _cmd_list(args)
-    raise FtwError(f"未知动作：{args.project_command}", hint="当前只支持 list")
+    if args.project_command == "archive":
+        return _cmd_project_archive(args)
+    if args.project_command == "unarchive":
+        return _cmd_project_unarchive(args)
+    if args.project_command == "restore":
+        return _cmd_project_restore(args)
+    raise FtwError(
+        f"未知动作：{args.project_command}", hint="当前支持 list、archive、unarchive、restore"
+    )
+
+
+def _cmd_project_archive(args: argparse.Namespace) -> int:
+    """归档：先展示 diff，人确认后提交并打 tag，再写登记表（PRD US-MGR-005）。"""
+    root = _project_root()
+    project_dir = _project_dir(args.name)
+    pending = vcs.pending_changes(project_dir)
+    lines = [f"工程：{args.name}"]
+    if pending:
+        lines.append(f"待归档的未提交改动（{len(pending)} 项，确认后一并提交）：")
+        lines.extend(f"  {item}" for item in pending)
+        if not confirm.confirm("\n".join(lines) + "\n确认归档？输入 yes 继续：", yes=args.yes):
+            message = "已取消归档，没有改动"
+            _emit(args.as_json, ok=True, code=EXIT_OK, message=message,
+                  data={"project": args.name, "status": "rejected"}, lines=[message])
+            return EXIT_OK
+        commit = vcs.save(project_dir, f"chore: 归档 {args.name} 前提交")
+        if commit:
+            lines.append(f"已提交 {commit}")
+    else:
+        lines.append("没有未提交改动，直接归档当前 HEAD")
+    tag = vcs.archive(project_dir)
+    fingerprint = registry.data_fingerprint(project_dir)
+    registry.update_record(
+        root,
+        args.name,
+        status=registry.STATUS_ARCHIVED,
+        tag=tag,
+        archived_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        data=fingerprint,
+    )
+    lines.append(f"已归档：{tag}")
+    lines.append(f"数据版本：{_data_state(fingerprint)}")
+    lines.append(f"登记表：{registry.REGISTRY_PATH}")
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已归档：{tag}",
+          data={"project": args.name, "tag": tag, "data": fingerprint}, lines=lines)
+    return EXIT_OK
+
+
+def _cmd_project_unarchive(args: argparse.Namespace) -> int:
+    """取消归档标记：登记表改回 active，git tag 保留（可再恢复）。"""
+    root = _project_root()
+    _project_dir(args.name)
+    record = registry.get_record(root, args.name)
+    if record is None:
+        raise FtwError(
+            f"没有归档记录：{args.name}",
+            code=EXIT_CONFIG,
+            hint="用 ftflow project archive <name> 归档一次",
+        )
+    registry.update_record(
+        root,
+        args.name,
+        status=registry.STATUS_ACTIVE,
+        unarchived_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+    )
+    message = f"已取消归档：{args.name}（tag {record.get('tag', '?')} 保留，可再恢复）"
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=message,
+          data={"project": args.name, "tag": record.get("tag")}, lines=[message])
+    return EXIT_OK
+
+
+def _data_state(fingerprint: dict[str, Any]) -> str:
+    """数据状态一句话：有没有、几行。"""
+    if not fingerprint.get("present"):
+        return "无（这个工程还没跑过数据构建）"
+    return f"{fingerprint.get('rows', 0)} 行，sha256 {str(fingerprint.get('sha256'))[:12]}"
+
+
+def _check_data(expected: dict[str, Any], current: dict[str, Any], name: str) -> tuple[str, str]:
+    """数据版本校验：缺数据或对不上都返回拉取命令，不猜数据还能不能用。"""
+    if not expected.get("present"):
+        return "归档时没有数据记录", ""
+    if not current.get("present"):
+        return "缺失", (
+            f"ftflow agent data {name} --collect（按清单拉来源）"
+            f"或 ftflow import {name} --source <文件>"
+        )
+    if expected.get("sha256") != current.get("sha256"):
+        return "与归档时不一致", (
+            f"ftflow agent data {name} --collect（按清单拉来源）"
+            f"或 ftflow import {name} --source <文件>"
+        )
+    return "一致", ""
+
+
+def _cmd_project_restore(args: argparse.Namespace) -> int:
+    """从归档 tag 恢复代码与配置；数据按登记表指纹校验，缺数据给拉取命令。"""
+    root = _project_root()
+    project_dir = _project_dir(args.name)
+    if not vcs.is_repo(project_dir):
+        raise FtwError(f"不是 git 仓库：{args.name}", hint="用 ftflow new 生成工程")
+    if not vcs.tag_exists(project_dir, args.tag):
+        available = ", ".join(vcs.list_tags(project_dir)) or "（没有归档 tag）"
+        raise FtwError(
+            f"找不到 tag：{args.tag}",
+            code=EXIT_CONFIG,
+            hint=f"可用的 tag：{available}",
+        )
+    changed = vcs.files_changed_since(project_dir, args.tag)
+    lines = [f"工程：{args.name}", f"恢复到：{args.tag}"]
+    if changed:
+        lines.append(f"将被恢复的文件（{len(changed)} 个）：")
+        lines.extend(f"  {item}" for item in changed)
+    else:
+        lines.append("与该 tag 一致，没有文件要改")
+    if not confirm.confirm("\n".join(lines) + "\n确认恢复？输入 yes 继续：", yes=args.yes):
+        message = "已取消恢复，没有改动"
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=message,
+              data={"project": args.name, "status": "rejected"}, lines=[message])
+        return EXIT_OK
+    vcs.restore_from_tag(project_dir, args.tag)
+    record = registry.get_record(root, args.name) or {}
+    state, hint = _check_data(record.get("data") or {}, registry.data_fingerprint(project_dir),
+                              args.name)
+    registry.update_record(
+        root,
+        args.name,
+        status=registry.STATUS_ACTIVE,
+        restored_at=datetime.now().astimezone().isoformat(timespec="seconds"),
+        restored_from=args.tag,
+    )
+    if changed:
+        lines.append(f"已恢复 {args.tag} 的代码与配置（改动在工作树里，尚未提交）")
+    else:
+        lines.append(f"已恢复到 {args.tag} 的状态（与当前提交一致，没有待提交改动）")
+    lines.append(f"数据版本：{state}")
+    if hint:
+        lines.append(f"补数据：{hint}")
+    else:
+        lines.append("下一步：ftflow save <name> 把恢复的改动提交")
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已恢复到 {args.tag}",
+          data={"project": args.name, "tag": args.tag, "data_state": state}, lines=lines)
+    return EXIT_OK
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
@@ -529,11 +706,8 @@ def _cmd_save(args: argparse.Namespace) -> int:
 
 
 def _cmd_archive(args: argparse.Namespace) -> int:
-    tag = vcs.archive(_project_dir(args.name))
-    message = f"已归档：{tag}"
-    _emit(args.as_json, ok=True, code=EXIT_OK, message=message,
-          data={"tag": tag, "project": args.name}, lines=[message])
-    return EXIT_OK
+    """顶层 archive 与 `ftflow project archive` 是同一个入口（同一套口径）。"""
+    return _cmd_project_archive(args)
 
 
 def _cmd_retry(args: argparse.Namespace) -> int:

@@ -156,16 +156,76 @@ def last_commit(target: Path) -> dict[str, str] | None:
     return {"hash": commit, "date": when}
 
 
+def pending_changes(target: Path) -> list[str]:
+    """未提交改动的清单（状态 + 路径）；给人看 diff 用的。"""
+    if not is_repo(target):
+        return []
+    out = _git(target, ["status", "--porcelain"], check=False).stdout
+    items: list[str] = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        items.append(f"{line[:2].strip() or '?'} {line[3:].strip()}")
+    return items
+
+
+def tag_exists(target: Path, tag: str) -> bool:
+    """tag 在不在。"""
+    if not is_repo(target):
+        return False
+    return bool(_git(target, ["tag", "--list", tag], check=False).stdout.strip())
+
+
+def list_tags(target: Path) -> list[str]:
+    """工程里的 tag（按创建时间倒序）。"""
+    if not is_repo(target):
+        return []
+    out = _git(target, ["tag", "--list", "--sort=-creatordate"], check=False).stdout
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def create_tag(target: Path, tag: str, message: str) -> None:
+    """打带说明的 tag；同名就报错，不覆盖旧归档。"""
+    if tag_exists(target, tag):
+        raise FtwError(f"tag 已存在：{tag}", hint="换个名字或等一天")
+    _git(target, [*GIT_IDENTITY, "tag", "-a", tag, "-m", message])
+
+
+def next_archive_tag(target: Path) -> str:
+    """归档 tag 名：archive/<日期>；当天重名就加序号（PRD US-MGR-005）。"""
+    base = f"archive/{datetime.now().strftime('%Y-%m-%d')}"
+    tag = base
+    index = 2
+    while tag_exists(target, tag):
+        tag = f"{base}-{index}"
+        index += 1
+    return tag
+
+
+def files_changed_since(target: Path, ref: str) -> list[str]:
+    """相对某个 ref 哪些文件不同（恢复前先给人看）。"""
+    if not is_repo(target):
+        return []
+    out = _git(target, ["diff", "--name-only", ref, "--"], check=False).stdout
+    return [line.strip() for line in out.splitlines() if line.strip()]
+
+
+def restore_from_tag(target: Path, tag: str) -> None:
+    """把 tag 里的代码与配置恢复到工作树。
+
+    只动索引里的已跟踪文件：数据、产物与实验都不在版本库里，恢复碰不到它们。
+    """
+    _git(target, ["restore", "--source", tag, "--worktree", "--", "."])
+
+
 def archive(target: Path) -> str:
-    """给当前 HEAD 打 archive-<时间> tag；要求工作树干净且 tag 不重名。"""
+    """给当前 HEAD 打 archive/<日期> tag；要求工作树干净且 tag 不重名。"""
     if not is_repo(target):
         raise FtwError(f"不是 git 仓库：{target.name}", hint="用 ftflow new 生成工程")
     if not is_clean(target):
         raise FtwError(
             "工程有未提交改动，不能归档", hint="先运行 ftflow save <name> -m '...'"
         )
-    tag = f"archive-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
-    if _git(target, ["tag", "--list", tag]).stdout.strip():
-        raise FtwError(f"tag 已存在：{tag}", hint="等一秒再试")
-    _git(target, [*GIT_IDENTITY, "tag", "-a", tag, "-m", "ftflow archive"])
+    tag = next_archive_tag(target)
+    create_tag(target, tag, "ftflow archive")
     return tag

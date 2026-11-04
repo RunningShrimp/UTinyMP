@@ -26,7 +26,7 @@ from typing import Any, TextIO
 
 import yaml
 
-from ftflow.core import runner
+from ftflow.core import confirm, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import PIPELINE_PATH, render_files
 from ftflow.core.spec import Project, validate_mapping
@@ -39,7 +39,6 @@ EXIT_CONFIG = 2
 # 快照要留的东西：改 Spec 前先留底，改完还能回去。
 SNAPSHOT_FILES = (SPEC_PATH, PIPELINE_PATH, "reports/data_quality.json")
 SNAPSHOT_DIRS = ("datasets/validated",)
-AFFIRMATIONS = frozenset({"y", "yes", "是", "好"})
 
 
 def _now() -> str:
@@ -171,21 +170,13 @@ def _print_plan(out: TextIO, plan: ApplyPlan) -> None:
 
 
 def _confirm(options: ApplyOptions) -> bool:
-    """人确认才动手。非交互环境必须显式 --yes（AGENTS §2.6 R4）。"""
-    out = options.stream_out if options.stream_out is not None else sys.stdout
-    if options.yes:
-        out.write("已用 --yes 批准执行\n")
-        return True
-    stream_in = options.stream_in if options.stream_in is not None else sys.stdin
-    if not stream_in.isatty():
-        raise FtwError(
-            "非交互环境不能确认执行：加 --yes 显式批准",
-            code=EXIT_CONFIG,
-        )
-    out.write(options.prompt)
-    out.flush()
-    answer = stream_in.readline().strip().lower()
-    return answer in AFFIRMATIONS
+    """人确认才动手；确认逻辑与 CLI 共用同一处（core/confirm.py）。"""
+    return confirm.confirm(
+        options.prompt,
+        yes=options.yes,
+        stream_in=options.stream_in,
+        stream_out=options.stream_out,
+    )
 
 
 def _snapshot(project_dir: Path, plan: ApplyPlan) -> str:

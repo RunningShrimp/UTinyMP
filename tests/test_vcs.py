@@ -112,7 +112,7 @@ def test_save_only_stages_whitelisted_text(tmp_path: Path) -> None:
 def test_archive_creates_tag(tmp_path: Path) -> None:
     project = make(tmp_path)
     tag = vcs.archive(project)
-    assert tag.startswith("archive-")
+    assert tag.startswith("archive/")
     assert tag in git(project, "tag", "--list")
 
 
