@@ -56,6 +56,16 @@ uv run ftflow agent data demo --plan           # 清洗提案 + diff → proposa
 uv run ftflow agent apply demo proposals/cleaning-v1.yaml   # 确认后落管线并重建数据
 ```
 
+按清单收集数据来源（本地目录 / HTTP URL / ModelScope id）：
+
+```bash
+# 清单默认在 projects/demo/datasets/source/collect.yaml，只写来源元信息与许可证
+uv run ftflow agent data demo --collect       # 落 datasets/source/<id>/，写 sources.lock 与来源清单
+uv run ftflow agent data demo --collect --approve   # 单次 > 2 GB 或付费来源要显式批准（否则退 6）
+```
+
+收集只拉齐并登记，**不自动删重复行**：跨来源重复率写进 `reports/collect.json`，删哪部分由人决定。
+
 提案落在 `proposals/`，每条结论都带证据路径（`源文件:行号#字段路径`）；含删除类步骤时标
 `requires_approval: true` 并给影响行数估算。提案**不执行**；`agent apply` 才执行，而且要先
 人工确认（或 `--yes`）：改前留快照（旧 Spec、旧管线、旧数据集），改后写审计
@@ -77,7 +87,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `retry` / `stop` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `retry` / `stop` / `save` / `archive` / `image build`
 
 ## 开发
 

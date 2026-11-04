@@ -5,7 +5,7 @@
 | 模块 | 03-agent |
 | 故事 | US-AGENT-001、US-AGENT-002、US-AGENT-003、US-AGENT-004（4 个） |
 | 里程碑 | M1–M2 |
-| 代码 | `src/ftflow/agent/proposals.py`、`src/ftflow/agent/apply.py`、`src/ftflow/core/profile.py`、`src/ftflow/cli/main.py` |
+| 代码 | `src/ftflow/agent/proposals.py`、`src/ftflow/agent/apply.py`、`src/ftflow/agent/collect.py`、`src/ftflow/core/profile.py`、`src/ftflow/cli/main.py` |
 | 上游依赖 | 02 数据、00 平台 |
 | 被谁依赖 | 02 数据（回写策略） |
 | 基线 | PRD v0.2.3（2026-11-03） |
@@ -34,6 +34,7 @@ Agent 只做「看懂数据、给策略、收集数据、报审批」，执行�
 | M2 | 策略生成后可一键套用到 02 管线 | **已达成**：`ftflow agent apply <name> proposals/cleaning-v1.yaml` 确认后把提案步骤落进 Spec 的 `data.pipeline`，重渲染管线文件并跑一次数据构建 |
 | 边界 | Agent 进程不持有训练或数据写进程（进程树） | 已达成：出提案是同步函数，不起进程、不联网、不调 LLM，只写 `proposals/`；执行走 `runner.execute` 跑生成物里的 build_data.py |
 | 审计 | 每次写有 approval/audit 记录 | **已达成**：`experiments/agent/audit.jsonl` 每行含提案 id、批准时间、命令、产物 sha256、快照路径；拒绝也记一行 |
+| 收集 | 三类来源落 `datasets/source/<id>/`，来源清单含许可证，超成本退 6 | **已达成**：`ftflow agent data <name> --collect` 落文件、写 `sources.lock` 与 `datasets/source/manifest.yaml`、报跨来源重复率；> 2 GB 或付费来源无 `--approve` 退 6 且零落地 |
 
 ## 实现状态
 
@@ -41,12 +42,14 @@ Agent 只做「看懂数据、给策略、收集数据、报审批」，执行�
 | --- | --- | --- |
 | US-AGENT-001 格式识别与 schema 建议 | 已实现 | `ftflow agent data <name> --dry-run` → `proposals/schema-v1.yaml`（`mode: rule`，置信度 + 证据 `源文件:行号#字段路径` + 待确认点） |
 | US-AGENT-002 清洗策略生成 | 已实现 | `ftflow agent data <name> --plan` → `proposals/cleaning-v1.yaml` + `proposals/cleaning-v1.diff`（含删除类步骤则 `requires_approval: true` 并给影响行数估算） |
-| US-AGENT-003 数据收集 | 未实现 | 需要来源目录/HTTP/ModelScope 三类拉取与 `sources.lock` 登记 |
+| US-AGENT-003 数据收集 | 已实现 | `ftflow agent data <name> --collect [--approve]`：按清单把本地目录 / HTTP URL / ModelScope id 收进 `datasets/source/<id>/`，写 `sources.lock` 与来源清单 `datasets/source/manifest.yaml`（含许可证），跨来源重复率写 `reports/collect.json` |
 | US-AGENT-004 审批与执行分离 | 已实现 | `ftflow agent apply <name> <proposal> [--yes]`：打印动作与影响 → 人工确认（或 `--yes`）→ 快照旧 Spec/管线/数据集 → 改 Spec 与管线 → 跑构建 → 写审计；拒绝时无数据变更、退出码 0、同样记审计 |
 
 **输入约定**：提案的唯一输入是数据画像 `reports/profile.json`（`ftflow new --data` 自动生成，或 `ftflow data profile <name>` 刷新）。画像读的是导入器归一后的 `datasets/source/raw.jsonl`，字段名是 `messages` / `messages[].content` / `messages[].role`。
 
 **边界与代价**：token 数是 `chars/4` 估算（画像里 `token_method` 写明），不是真 tokenizer；无 LLM 时固定走规则模式；提案带真实数据样例，因此 `proposals/` 不入库（与 `datasets/` 同待遇）；提案里的去重参数只写 `build_data.py` 真正认的 `method: exact`，不编造 runtime 不支持的阈值。
+
+**收集的边界与代价**：清单默认在 `datasets/source/collect.yaml`（只放来源元信息与许可证，不放数据），清单里的相对路径相对工程根解析；体积估不出来的来源（ModelScope）与付费来源都按高成本动作处理——没 `--approve` 就退 6，此时一个字节都不落地；跨来源重复率只报不删，删哪部分由人决定；ModelScope 走官方 `modelscope download`，本机未装该 CLI，真实拉取未实测（AGENTS §1.3）。收集不合并进 `datasets/source/raw.jsonl`——要进训练集再走 `ftflow import`。
 
 **apply 的落点**：Spec 的 `data.pipeline` 是唯一事实源，`pipelines/data_pipeline.yaml` 只是它的渲染物——所以「套用到管线」是改 Spec 再重渲染，不是直接改那个 YAML。
 

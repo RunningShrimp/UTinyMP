@@ -7,7 +7,7 @@
 | 档 | 命令 | 通过判据 | 何时跑 |
 | --- | --- | --- | --- |
 | 构建 + 静态检查 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
-| 测试 | `uv run pytest` | 退出码 0；290 passed、1 skipped | 每次提交前 |
+| 测试 | `uv run pytest` | 退出码 0；303 passed、1 skipped | 每次提交前 |
 | 前端构建与类型检查 | `pnpm -C web install && pnpm -C web build` | 退出码 0；生成 `web/dist/index.html` | 改 `web/` 后 |
 | 引用与依赖 | `uv lock --check` | 退出码 0 | 改依赖后 |
 
@@ -27,6 +27,7 @@
 | 运行冒烟（工程列表） | 本机 | `ftflow init && ftflow new demo && ftflow project list`；再改工程里一个文件后重跑 `ftflow project list` | 退出码 0；表头含 `STAGE`/`LAST RUN`/`DISK`/`GIT`/`LAST COMMIT`；工程行的 `GIT` 先 `clean`、改文件后变 `dirty`；`--json` 的 `data[0]` 含 `stage`/`disk_bytes`/`git`/`last_commit` | 改工程列表、阶段判定或 git 状态后 |
 | 运行冒烟（数据 Agent·提案） | 本机（无 key，规则模式） | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && printf '{"messages":[{"role":"user","content":"你好"},{"role":"assistant","content":"您好"}]}\n' > raw.jsonl && "$OLDPWD/.venv/bin/ftflow" new demo --data raw.jsonl && "$OLDPWD/.venv/bin/ftflow" data profile demo && "$OLDPWD/.venv/bin/ftflow" agent data demo --dry-run && "$OLDPWD/.venv/bin/ftflow" agent data demo --plan` | 退出码 0；`reports/profile.json` 与 `reports/generation.md` 存在；`proposals/schema-v1.yaml` 含 `mode: rule` 与 `evidence`；`proposals/cleaning-v1.diff` 以 `--- pipelines/data_pipeline.yaml` 开头（无差异时是一行说明，不是补丁）；`datasets/` 内容未被改动；缺画像时退 2 | 改画像、提案或 Agent 边界后 |
 | 运行冒烟（数据 Agent·执行） | 本机 | 在上一档的 workspace 里跑 `ftflow agent apply demo proposals/cleaning-v1.yaml --yes` | 退出码 0；`project.yaml` 的 `data.pipeline` 与提案 `steps` 一致，`pipelines/data_pipeline.yaml` 与它一致；`datasets/validated/train.jsonl` 产出；`experiments/agent/audit.jsonl` 有一行，含 `proposal_id`/`approved_at`/`command` 与产物 `sha256`；`experiments/agent/snapshots/<id>/project.yaml` 在位；不加 `--yes` 且非交互时退 2 且不写审计 | 改 apply、审批或审计边界后 |
+| 运行冒烟（数据 Agent·收集） | 本机 | 在 workspace 里写 `projects/demo/datasets/source/collect.yaml`（`sources:` 每项含 `id`/`type` 与 `path`/`url`/`dataset_id`，可带 `license`/`paid`），再跑 `ftflow agent data demo --collect`；把某项改成 `paid: true` 重跑一次 | 退出码 0；`datasets/source/<id>/` 里有文件；`datasets/source/sources.lock` 与 `datasets/source/manifest.yaml` 有该来源且带 `license`；`reports/collect.json` 的 `duplicates.duplicate_rate` ≥ 0 且 `deleted` 为 false；付费来源无 `--approve` 退 6 且不落目录，加 `--approve` 退 0；来源不可达退 4 | 改收集、审批门或来源登记后 |
 | 运行冒烟（Web 写操作） | 本机 | `ftflow web --port 8799 &`（常驻服务，后台起、探活后 kill），再 `curl -fsS http://127.0.0.1:8799/api/projects/demo`、`curl -sN --max-time 5 http://127.0.0.1:8799/api/projects/demo/jobs/<job-id>/logs`、`curl -s -X POST -H 'Idempotency-Key: k1' -H 'content-type: application/json' -d '{"kind":"data.build"}' http://127.0.0.1:8799/api/projects/demo/runs`（同键再放一次） | `actions` 含 `ftflow run demo`；SSE 返回 `text/event-stream` 且含 `"type": "done"`；POST 无幂等键 400、带键 202、同键再放 200 且 job id 相同 | 改 API/前端/SSE 后 |
 | 运行冒烟（训练） | 训练机 | 无（尚无镜像） | 无对象，本档未验证 | 首个训练镜像落地后转真 |
 
