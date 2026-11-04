@@ -15,6 +15,7 @@ from typing import Any
 
 from ftflow import __version__
 from ftflow.adapters import container
+from ftflow.agent import apply as apply_module
 from ftflow.agent.proposals import (
     CLEANING_DIFF,
     CLEANING_PROPOSAL,
@@ -199,7 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_data_profile.add_argument("name", help="工程名")
 
-    p_agent = add("agent", "数据 Agent：只产出提案，不执行")
+    p_agent = add("agent", "数据 Agent：出提案；apply 在人确认后执行")
     agent_sub = p_agent.add_subparsers(dest="agent_command", required=True)
     p_agent_data = agent_sub.add_parser(
         "data", help="按画像产出 schema 提案与清洗提案", parents=[common]
@@ -207,6 +208,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent_data.add_argument("name", help="工程名")
     p_agent_data.add_argument("--dry-run", action="store_true", help="产出 schema 提案")
     p_agent_data.add_argument("--plan", action="store_true", help="产出清洗提案与 diff")
+    p_agent_apply = agent_sub.add_parser(
+        "apply", help="执行已批准的清洗提案（要确认）", parents=[common]
+    )
+    p_agent_apply.add_argument("name", help="工程名")
+    p_agent_apply.add_argument("proposal", help="提案文件，工程内相对路径")
+    p_agent_apply.add_argument(
+        "--yes", action="store_true", help="非交互环境显式批准（默认要人工确认）"
+    )
 
     p_report = add("report", "从 evaluation.json 生成 markdown 报告")
     p_report.add_argument("name", help="工程名")
@@ -870,7 +879,34 @@ def _cmd_data_profile(args: argparse.Namespace) -> int:
 def _cmd_agent(args: argparse.Namespace) -> int:
     if args.agent_command == "data":
         return _cmd_agent_data(args)
-    raise FtwError(f"未知动作：{args.agent_command}", hint="当前只支持 data")
+    if args.agent_command == "apply":
+        return _cmd_agent_apply(args)
+    raise FtwError(f"未知动作：{args.agent_command}", hint="当前只支持 data 与 apply")
+
+
+def _cmd_agent_apply(args: argparse.Namespace) -> int:
+    """执行已批准的清洗提案：确认后改 Spec、跑构建、记审计（US-AGENT-004）。"""
+    root = _project_root()
+    project_dir = _project_dir(args.name)
+    plan = apply_module.plan_apply(project_dir, args.proposal)
+    result = apply_module.execute_apply(
+        root, project_dir, plan, apply_module.ApplyOptions(yes=bool(args.yes))
+    )
+    audit = result["audit"]
+    if result["status"] == "rejected":
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="已拒绝执行，无数据变更",
+              data=audit, lines=[f"审计：{apply_module.AUDIT_PATH}"])
+        return EXIT_OK
+    exit_code = int(result["exit_code"])
+    lines = [
+        f"提案 {plan.proposal_path} 已落管线（id={plan.proposal_id}）",
+        f"构建 job {result['job']['id']}：{result['job']['status']} exit={exit_code}",
+        f"审计：{apply_module.AUDIT_PATH}",
+        f"快照：{audit['snapshot']}（旧 Spec 与旧数据在里面，可回退）",
+    ]
+    _emit(args.as_json, ok=exit_code == 0, code=exit_code,
+          message="提案已执行" if exit_code == 0 else "构建失败", data=audit, lines=lines)
+    return exit_code
 
 
 def _cmd_agent_data(args: argparse.Namespace) -> int:

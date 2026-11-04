@@ -1,0 +1,309 @@
+"""执行已批准的清洗提案：改 Spec → 重渲染管线 → 跑构建 → 记审计。
+
+审批与执行分离（PRD US-AGENT-004）：
+- Agent 只出提案；这里是「人确认之后」的那一步，提案本身不会自动生效。
+- 没确认就没有任何数据变更；确认了也要留审计（提案 id、批准时间、命令、产物哈希）。
+- 执行走确定性 Runtime（跑生成物里的 build_data.py），Agent 不自己拼清洗逻辑。
+
+两条底线（AGENTS §2.3 数据不丢、§2.6 R4 先问再做）：
+- 覆盖前先快照：旧 Spec、旧管线、旧数据集都留一份到 experiments/agent/snapshots/。
+- 不可逆动作要审批：交互确认（或 --yes）之后才动数据。
+
+提案落在哪：Spec 的 data.pipeline 是唯一事实源，pipelines/data_pipeline.yaml 只是它的
+渲染物（生成器写的）。所以「套用到管线」= 改 Spec 再重渲染，不是直接改那个 YAML。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import sys
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any, TextIO
+
+import yaml
+
+from ftflow.core import runner
+from ftflow.core.errors import FtwError
+from ftflow.core.generator import PIPELINE_PATH, render_files
+from ftflow.core.spec import Project, validate_mapping
+
+PROPOSAL_KIND = "CleaningProposal"
+SPEC_PATH = "project.yaml"
+AUDIT_PATH = "experiments/agent/audit.jsonl"
+SNAPSHOT_ROOT = "experiments/agent/snapshots"
+EXIT_CONFIG = 2
+# 快照要留的东西：改 Spec 前先留底，改完还能回去。
+SNAPSHOT_FILES = (SPEC_PATH, PIPELINE_PATH, "reports/data_quality.json")
+SNAPSHOT_DIRS = ("datasets/validated",)
+AFFIRMATIONS = frozenset({"y", "yes", "是", "好"})
+
+
+def _now() -> str:
+    """ISO8601 本地时间：带时区偏移，审计时间能和日志对上。"""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _sha256(path: Path) -> str:
+    """文件摘要：审计要能证明产物是哪一个字节版本。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class ApplyPlan:
+    """执行计划：人确认之前要看到的东西（改哪些步骤、影响多少行）。"""
+
+    proposal_id: str
+    proposal_path: str
+    steps: tuple[dict[str, Any], ...]
+    impact_rows: int
+    requires_approval: bool
+    pipeline_text: str
+
+
+@dataclass(frozen=True)
+class ApplyOptions:
+    """执行选项：确认方式与交互流。测试注入假流，不碰真终端。"""
+
+    yes: bool = False
+    stream_in: TextIO | None = None
+    stream_out: TextIO | None = None
+    prompt: str = "确认执行？输入 yes 继续："
+
+
+def load_proposal(project_dir: Path, relative: str) -> dict[str, Any]:
+    """读提案文件。只接受工程内的 CleaningProposal，路径越界直接拒绝。"""
+    path = (project_dir / relative).resolve()
+    if not path.is_relative_to(project_dir.resolve()):
+        raise FtwError(f"提案路径越出工程目录：{relative}", code=EXIT_CONFIG)
+    if not path.is_file():
+        raise FtwError(
+            f"提案不存在：{relative}",
+            code=EXIT_CONFIG,
+            hint="先跑 ftflow agent data <name> --plan 生成提案",
+        )
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise FtwError(f"提案无法解析：{exc}", code=EXIT_CONFIG) from exc
+    if not isinstance(payload, dict) or payload.get("kind") != PROPOSAL_KIND:
+        raise FtwError(
+            f"不是清洗提案（kind 应为 {PROPOSAL_KIND}）：{relative}",
+            code=EXIT_CONFIG,
+        )
+    return payload
+
+
+def _proposal_steps(proposal: dict[str, Any]) -> list[dict[str, Any]]:
+    """提案步骤 → Spec 的 data.pipeline 形态（id + with）。"""
+    steps: list[dict[str, Any]] = []
+    for step in proposal.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        step_id = str(step.get("id", ""))
+        if not step_id:
+            continue
+        steps.append({"id": step_id, "with": dict(step.get("params") or {})})
+    return steps
+
+
+def _read_spec_raw(project_dir: Path) -> dict[str, Any]:
+    """读 project.yaml 的原始映射：保留原样结构，只改 data.pipeline。"""
+    path = project_dir / SPEC_PATH
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise FtwError(f"读取 {SPEC_PATH} 失败：{exc}", code=EXIT_CONFIG) from exc
+    if not isinstance(raw, dict):
+        raise FtwError(f"{SPEC_PATH} 顶层必须是映射", code=EXIT_CONFIG)
+    return raw
+
+
+def plan_apply(project_dir: Path, relative: str) -> ApplyPlan:
+    """算执行计划：提案步骤 → 新的 Spec 管线 → 要写回的管线文件内容。
+
+    提案落不进 Spec 时在这里就报错：不让一个非法提案走到确认那一步。
+    """
+    proposal = load_proposal(project_dir, relative)
+    steps = _proposal_steps(proposal)
+    if not steps:
+        raise FtwError(f"提案里没有步骤：{relative}", code=EXIT_CONFIG)
+    raw = _read_spec_raw(project_dir)
+    raw["data"]["pipeline"] = steps
+    errors = validate_mapping(raw)
+    if errors:
+        raise FtwError(
+            f"提案落不进 Spec：{errors[0].message}",
+            code=EXIT_CONFIG,
+            hint=f"位置 {errors[0].loc}",
+        )
+    project = Project.model_validate(raw)
+    impact = 0
+    for step in proposal.get("steps") or []:
+        if isinstance(step, dict):
+            impact += int((step.get("expected_impact") or {}).get("rows", 0) or 0)
+    return ApplyPlan(
+        proposal_id=str(proposal.get("proposal_id", "")),
+        proposal_path=relative,
+        steps=tuple(steps),
+        impact_rows=impact,
+        requires_approval=bool(proposal.get("requires_approval")),
+        pipeline_text=render_files(project)[PIPELINE_PATH],
+    )
+
+
+def _print_plan(out: TextIO, plan: ApplyPlan) -> None:
+    """把要动的东西摊开给人看：步骤、影响行数、审批标记。"""
+    out.write(f"提案 {plan.proposal_path}（id={plan.proposal_id}）\n")
+    for step in plan.steps:
+        params = step.get("with") or {}
+        suffix = f" {params}" if params else ""
+        out.write(f"  - {step['id']}{suffix}\n")
+    approval = "是" if plan.requires_approval else "否"
+    out.write(f"预计影响 {plan.impact_rows} 行；需审批：{approval}\n")
+
+
+def _confirm(options: ApplyOptions) -> bool:
+    """人确认才动手。非交互环境必须显式 --yes（AGENTS §2.6 R4）。"""
+    out = options.stream_out if options.stream_out is not None else sys.stdout
+    if options.yes:
+        out.write("已用 --yes 批准执行\n")
+        return True
+    stream_in = options.stream_in if options.stream_in is not None else sys.stdin
+    if not stream_in.isatty():
+        raise FtwError(
+            "非交互环境不能确认执行：加 --yes 显式批准",
+            code=EXIT_CONFIG,
+        )
+    out.write(options.prompt)
+    out.flush()
+    answer = stream_in.readline().strip().lower()
+    return answer in AFFIRMATIONS
+
+
+def _snapshot(project_dir: Path, plan: ApplyPlan) -> str:
+    """覆盖前留底：旧 Spec、旧管线、旧数据集。返回工程内相对路径。"""
+    target = project_dir / SNAPSHOT_ROOT / (plan.proposal_id or "unknown")
+    for relative in SNAPSHOT_FILES:
+        source = project_dir / relative
+        if source.is_file():
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
+    for relative in SNAPSHOT_DIRS:
+        source = project_dir / relative
+        if source.is_dir():
+            shutil.copytree(source, target / relative, dirs_exist_ok=True)
+    return (target).relative_to(project_dir).as_posix()
+
+
+def _write_spec(project_dir: Path, plan: ApplyPlan) -> None:
+    """写 Spec 与管线文件：Spec 是事实源，管线文件是它的渲染物。"""
+    raw = _read_spec_raw(project_dir)
+    raw["data"]["pipeline"] = [dict(step) for step in plan.steps]
+    (project_dir / SPEC_PATH).write_text(
+        yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    pipeline_path = project_dir / PIPELINE_PATH
+    pipeline_path.parent.mkdir(parents=True, exist_ok=True)
+    pipeline_path.write_text(plan.pipeline_text, encoding="utf-8")
+
+
+def _artifacts(project_dir: Path) -> list[dict[str, Any]]:
+    """产物清单：路径 + sha256 + 字节数。审计要能证明产出是哪一版。"""
+    entries: list[dict[str, Any]] = []
+    targets = sorted((project_dir / "datasets" / "validated").glob("*"))
+    targets.append(project_dir / "reports" / "data_quality.json")
+    for path in targets:
+        if not path.is_file():
+            continue
+        entries.append(
+            {
+                "path": path.relative_to(project_dir).as_posix(),
+                "sha256": _sha256(path),
+                "bytes": path.stat().st_size,
+            }
+        )
+    return entries
+
+
+def _append_audit(project_dir: Path, record: dict[str, Any]) -> None:
+    """追加一条审计行：只增不删，历史可回溯（AGENTS §6.7 #6）。"""
+    path = project_dir / AUDIT_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _audit_record(
+    plan: ApplyPlan,
+    *,
+    action: str,
+    command: list[str],
+    exit_code: int | None,
+    artifacts: list[dict[str, Any]],
+    snapshot: str | None,
+) -> dict[str, Any]:
+    stamp = _now()
+    return {
+        "ts": stamp,
+        "approved_at": stamp if action == "approved" else None,
+        "action": action,
+        "actor": "human",
+        "proposal_id": plan.proposal_id,
+        "proposal": plan.proposal_path,
+        "requires_approval": plan.requires_approval,
+        "steps": [str(step["id"]) for step in plan.steps],
+        "impact_rows": plan.impact_rows,
+        "command": list(command),
+        "exit_code": exit_code,
+        "artifacts": artifacts,
+        "snapshot": snapshot,
+    }
+
+
+def execute_apply(
+    root: Path,
+    project_dir: Path,
+    plan: ApplyPlan,
+    options: ApplyOptions,
+) -> dict[str, Any]:
+    """确认 → 快照 → 写 Spec 与管线 → 跑构建 → 记审计。
+
+    拒绝也是一种结果：无数据变更，但同样记审计（PRD US-AGENT-004）。
+    """
+    out = options.stream_out if options.stream_out is not None else sys.stdout
+    _print_plan(out, plan)
+    if not _confirm(options):
+        record = _audit_record(
+            plan, action="rejected", command=[], exit_code=None, artifacts=[], snapshot=None
+        )
+        _append_audit(project_dir, record)
+        return {"status": "rejected", "audit": record, "exit_code": 0}
+    snapshot = _snapshot(project_dir, plan)
+    _write_spec(project_dir, plan)
+    kind, command, argv = runner.describe_build(project_dir, False)
+    job = runner.execute(root, project_dir, project_dir.name, kind, command, argv)
+    exit_code = job.exit_code if job.exit_code is not None else 1
+    record = _audit_record(
+        plan,
+        action="approved",
+        command=list(argv),
+        exit_code=exit_code,
+        artifacts=_artifacts(project_dir),
+        snapshot=snapshot,
+    )
+    _append_audit(project_dir, record)
+    return {
+        "status": "applied" if exit_code == 0 else "failed",
+        "job": job.to_dict(),
+        "audit": record,
+        "exit_code": exit_code,
+    }
