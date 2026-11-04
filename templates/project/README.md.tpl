@@ -17,7 +17,7 @@ bash launch.sh --dry-run
 ## 目录
 
 ```text
-project.yaml          工程清单（data / model / training / evaluation / serve / agent）
+project.yaml          工程清单（data / model / training / evaluation / serve）
 ftflow.lock           生成器版本、模板 hash、引擎版本、镜像引用（运行时不读）
 build_data.py         数据管线：inspect → normalize → dedupe → quality_filter → split
 train/train.py        薄封装：拼引擎 CLI、起子进程、转发日志（无训练循环）

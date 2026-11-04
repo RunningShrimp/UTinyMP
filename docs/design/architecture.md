@@ -39,6 +39,7 @@ PRD 说明「做什么」，本文说明「怎么做、为什么」。两者冲�
 | D8 | 实验记录 | 自研表 / MLflow | **MLflow file store** | 复用成熟实现；离线可用 | 依赖 MLflow 的目录结构 |
 | D9 | 生成物版本 | submodule / 独立仓库 | **每工程独立 git 仓库** | 工程可单独交付；平台不做 submodule 管理 | 跨工程复用靠 recipe，不靠 git |
 | D10 | 远端执行 | 远程 shell 拼命令 / 常驻 agent | **远端 `ftflow-agent` 常驻**，控制面只发 Spec | 断线可续；权限收敛；命令不拼串 | 多一套安装与升级 |
+| D11 | Agent 归属 | 生成工程内嵌 agent / 平台侧 Agent Plane | **Agent 只在平台控制面**；提案、审计、快照写 workspace 的 `agent/`；生成工程只运行与训练 | 生成物可脱离平台独立跑；Agent 改动出 diff | 已有工程不再自带对话入口 |
 
 上表每条在冻结时转 ADR（见 §16）。
 

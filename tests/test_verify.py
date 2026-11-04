@@ -26,6 +26,24 @@ def test_clean_project_passes(tmp_path: Path) -> None:
     assert set(CHECKS) <= set(grouped)
 
 
+def test_g6_catches_agent_section(tmp_path: Path) -> None:
+    """生成工程里写 agent 段会被 G6 抓到。"""
+    project = make(tmp_path)
+    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
+    spec["agent"] = {"mode": "assisted"}
+    (project / "project.yaml").write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    assert "G6" in checks(project)
+
+
+def test_g6_catches_agent_dirs(tmp_path: Path) -> None:
+    """生成工程里出现 proposals/ 或 experiments/agent/ 也算越界。"""
+    project = make(tmp_path)
+    (project / "proposals").mkdir()
+    assert "G6" in checks(project)
+
+
 def test_g1_catches_platform_import(tmp_path: Path) -> None:
     project = make(tmp_path)
     script = project / "build_data.py"

@@ -47,6 +47,8 @@ from ftflow.core.profile import GENERATION_PATH, PROFILE_PATH, generate_profile
 from ftflow.core.spec import load_project, patch_spec
 from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
 from ftflow.core.workspace import (
+    agent_audit_path,
+    agent_home,
     init_workspace,
     list_project_status,
     list_projects,
@@ -1210,13 +1212,13 @@ def _cmd_agent_apply(args: argparse.Namespace) -> int:
     audit = result["audit"]
     if result["status"] == "rejected":
         _emit(args.as_json, ok=True, code=EXIT_OK, message="已拒绝执行，无数据变更",
-              data=audit, lines=[f"审计：{apply_module.AUDIT_PATH}"])
+              data=audit, lines=[f"审计：{agent_audit_path(project_dir)}"])
         return EXIT_OK
     exit_code = int(result["exit_code"])
     lines = [
         f"提案 {plan.proposal_path} 已落管线（id={plan.proposal_id}）",
         f"构建 job {result['job']['id']}：{result['job']['status']} exit={exit_code}",
-        f"审计：{apply_module.AUDIT_PATH}",
+        f"审计：{agent_audit_path(project_dir)}",
         f"快照：{audit['snapshot']}（旧 Spec 与旧数据在里面，可回退）",
     ]
     _emit(args.as_json, ok=exit_code == 0, code=exit_code,
@@ -1244,28 +1246,33 @@ def _cmd_agent_data(args: argparse.Namespace) -> int:
         payload = schema_proposal(project_dir)
         questions = sum(len(field.get("open_questions") or []) for field in payload["fields"])
         lines = [
-            f"schema 提案：{SCHEMA_PROPOSAL}（mode: {payload['mode']}，"
+            f"schema 提案：agent/proposals/{args.name}/{SCHEMA_PROPOSAL}（"
+            f"mode: {payload['mode']}，"
             f"{len(payload['fields'])} 个字段）",
             f"待确认点 {questions} 条",
             f"下一步：ftflow agent data {args.name} --plan",
         ]
-        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"schema 提案已生成：{SCHEMA_PROPOSAL}",
+        _emit(args.as_json, ok=True, code=EXIT_OK,
+              message=f"schema 提案已生成：agent/proposals/{args.name}/{SCHEMA_PROPOSAL}",
               data=payload, lines=lines)
         return EXIT_OK
 
     payload = cleaning_proposal(project_dir)
     approval = "是" if payload["requires_approval"] else "否"
     steps = len(payload["steps"])
-    diff_path = project_dir / CLEANING_DIFF
+    diff_path = agent_home(project_dir) / "proposals" / project_dir.name / CLEANING_DIFF
     diff_text = diff_path.read_text(encoding="utf-8") if diff_path.is_file() else ""
     # 提案与现有管线一致时没有真正的 diff，只有一句说明；这时别让人去 patch。
     has_diff = diff_text.startswith("--- ")
     lines = [
-        f"清洗提案：{CLEANING_PROPOSAL}（{steps} 步，requires_approval: {approval}）",
-        f"diff：{CLEANING_DIFF}" + ("" if has_diff else "（与现有管线一致，无差异可打）"),
+        f"清洗提案：agent/proposals/{args.name}/{CLEANING_PROPOSAL}"
+        f"（{steps} 步，requires_approval: {approval}）",
+        f"diff：agent/proposals/{args.name}/{CLEANING_DIFF}"
+        + ("" if has_diff else "（与现有管线一致，无差异可打）"),
         "提案未执行：先人工看 diff，再决定要不要落到 pipelines/data_pipeline.yaml",
     ]
-    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"清洗提案已生成：{CLEANING_PROPOSAL}",
+    _emit(args.as_json, ok=True, code=EXIT_OK,
+          message=f"清洗提案已生成：agent/proposals/{args.name}/{CLEANING_PROPOSAL}",
           data=payload, lines=lines)
     return EXIT_OK
 

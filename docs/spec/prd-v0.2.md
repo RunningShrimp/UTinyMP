@@ -136,7 +136,7 @@
 
 - 形态：AGENTS workflow（流程文档 + 结构化工具）+ 可选内置 runner。
 - 职责：数据格式识别、清洗策略制定、数据收集。
-- 约束：产出只写 `proposals/`，执行必须人工批准；无 LLM 时降级规则。
+- 约束：产出只写 workspace 的 `agent/proposals/`，执行必须人工批准；无 LLM 时降级规则。
 
 ## 5 五种入口
 
@@ -319,20 +319,22 @@ R1–R6 任一失败，`ftflow verify` 退出码 12。
 
 ### 8.5 数据 Agent（AGENT）
 
+Agent 属于平台控制面：它读工程、出提案、写审计，但运行在平台侧，生成工程里不嵌 agent、也不带 agent 配置。
+
 #### US-AGENT-001 格式识别与 schema 建议（P0）
 
 **作为** 工程师，**我想** 让 Agent 看完画像告诉我 schema 判断与问题，**以便** 少走弯路。
 
-- Given `profile.json`，When `ftflow agent data cs-bot --source raw --dry-run`，Then 输出 `proposals/schema-v1.yaml`：判断、置信度、证据（字段路径 + 样例）、待确认点。
+- Given `profile.json`，When `ftflow agent data cs-bot --source raw --dry-run`，Then 输出 `agent/proposals/cs-bot/schema-v1.yaml`：判断、置信度、证据（字段路径 + 样例）、待确认点。
 - Given 无 LLM key，Then 走确定性规则，仍产出该文件，标 `mode: rule`。
 
 #### US-AGENT-002 清洗策略生成（P0）
 
 **作为** 工程师，**我想** 让 Agent 出一份可审阅的策略，**以便** 用 diff 评审而不是翻聊天记录。
 
-- Given `profile.json` 与目标描述，When `ftflow agent data cs-bot --plan`，Then 生成 `proposals/cleaning-v1.yaml`（步骤、参数、阈值、预期影响）与相对现有 pipeline 的 diff。
+- Given `profile.json` 与目标描述，When `ftflow agent data cs-bot --plan`，Then 生成 `agent/proposals/cs-bot/cleaning-v1.yaml`（步骤、参数、阈值、预期影响）与相对现有 pipeline 的 diff。
 - Given 策略含删除步骤，Then 标 `requires_approval: true` 并给影响行数估算。
-- 约束：Agent 只写 `proposals/` 与 diff，不执行、不改 `datasets/`。
+- 约束：Agent 只写 `agent/proposals/<name>/` 与 diff，不执行、不改 `datasets/`；产物不落在生成工程里。
 
 #### US-AGENT-003 数据收集（P1）
 
@@ -346,9 +348,9 @@ R1–R6 任一失败，`ftflow verify` 退出码 12。
 
 **作为** 工程师，**我想** 让 Agent 出方案、我确认、Runtime 执行，**以便** 出错时知道是谁动的。
 
-- Given 待执行 `proposals/cleaning-v1.yaml`，When `ftflow agent apply cs-bot proposals/cleaning-v1.yaml`，Then 打印动作与影响，要求交互确认（或 `--yes`）。
+- Given 待执行 `proposals/cleaning-v1.yaml`，When `ftflow agent apply cs-bot cleaning-v1.yaml`，Then 打印动作与影响，要求交互确认（或 `--yes`）。
 - Given 用户拒绝，Then 无数据变更，退出码 0，记审计。
-- Given 执行完成，When 看 `experiments/agent/audit.jsonl`，Then 有提案 id、批准时间、命令、产物哈希。
+- Given 执行完成，When 看 `agent/audit/cs-bot.jsonl`，Then 有提案 id、批准时间、命令、产物哈希。
 
 ### 8.6 配置（SPEC）
 
@@ -695,8 +697,8 @@ GUI 是控制面的一个客户端：`ftflow web` 起本地服务，React 只渲
 1. `ftflow init && cd .`
 2. `ftflow new cs-bot --data ./raw.jsonl --goal "客服问答，中文，控显存"`
 3. 看 `reports/generation.md` 与 `reports/profile.json`
-4. `ftflow agent data cs-bot --plan` → `proposals/cleaning-v1.yaml` + diff
-5. 改两处阈值，`ftflow agent apply cs-bot proposals/cleaning-v1.yaml`
+4. `ftflow agent data cs-bot --plan` → `agent/proposals/cs-bot/cleaning-v1.yaml` + diff
+5. 改两处阈值，`ftflow agent apply cs-bot cleaning-v1.yaml`
 6. `ftflow data build cs-bot` → `datasets/processed/v001`
 7. `ftflow run cs-bot --smoke`（本机 M4），再 `--target gpu-01`（真训）
 8. `ftflow status --watch` / `ftflow logs -f`
@@ -755,6 +757,7 @@ GUI 是控制面的一个客户端：`ftflow web` 起本地服务，React 只渲
   cache/             # 内容寻址：按输入哈希存数据集与中间产物
   registry/          # 模型与 adapter 登记
   runs/              # 平台侧 run 索引（工程内仍有一份）
+  agent/             # 平台 Agent 产物：proposals/、audit/、snapshots/（不在生成工程里）
   state/             # supervisor 状态：pid、心跳、重启计数、容器 ID
   targets/           # 远程目标：ssh 配置、主机指纹、agent 版本、能力与状态
   images/            # 镜像引用与 digest 锁定（不存镜像层）
@@ -802,7 +805,7 @@ runtime:
   image_digest: sha256:...        # verify 校验实际运行镜像一致
   gpu: all                        # podman CDI
   restart: {max: 3, backoff_s: [10, 30, 60]}
-  agent_fix: {enabled: true, whitelist: [reduce_batch, raise_grad_accum, lower_cutoff, retry_fetch, use_prev_checkpoint]}
+  auto_fix: {enabled: true, whitelist: [reduce_batch, raise_grad_accum, lower_cutoff, retry_fetch, use_prev_checkpoint]}
 model: {id: Qwen/Qwen2.5-0.5B-Instruct, source: modelscope}
 training:
   steps:
@@ -811,10 +814,6 @@ training:
   hyperparameters: {epochs: 1, lr: 1.0e-4, batch_size: 1, grad_accum: 8}
 evaluation: {enabled: true, compare_with_base: true, metrics: [loss, perplexity, accuracy, f1], judge: {enabled: false}}
 serve: {enabled: true, runtime: fastapi, max_batch_size: 1}
-agent:
-  mode: assisted
-  allow: [inspect_data, propose_cleaning, collect_data]
-  require_approval: [delete_data, paid_generation, gpu_job]
 ```
 
 ### 10.4 CLI 与退出码

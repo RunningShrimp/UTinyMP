@@ -79,7 +79,7 @@ def test_agent_dry_run_writes_schema_proposal(
     capsys.readouterr()
     assert main(["agent", "data", "demo", "--dry-run"]) == 0
     capsys.readouterr()
-    path = demo / "proposals" / "schema-v1.yaml"
+    path = demo.parent.parent / "agent" / "proposals" / demo.name / "schema-v1.yaml"
     assert path.is_file()
     payload = yaml.safe_load(path.read_text(encoding="utf-8"))
     assert payload["apiVersion"] == "ftflow.dev/v1"
@@ -103,8 +103,9 @@ def test_agent_plan_writes_cleaning_proposal_and_diff(
     capsys.readouterr()
     assert main(["agent", "data", "demo", "--plan"]) == 0
     capsys.readouterr()
-    proposal_path = demo / "proposals" / "cleaning-v1.yaml"
-    diff_path = demo / "proposals" / "cleaning-v1.diff"
+    agent_dir = demo.parent.parent / "agent" / "proposals" / demo.name
+    proposal_path = agent_dir / "cleaning-v1.yaml"
+    diff_path = agent_dir / "cleaning-v1.diff"
     assert proposal_path.is_file()
     assert diff_path.is_file()
 
@@ -180,7 +181,8 @@ def test_diff_is_applicable_by_patch(demo: Path) -> None:
     result = subprocess.run(
         ["patch", "--dry-run", "-p0"],
         cwd=demo,
-        input=(demo / "proposals" / "cleaning-v1.diff").read_text(encoding="utf-8"),
+        input=(demo.parent.parent / "agent" / "proposals" / demo.name / "cleaning-v1.diff")
+        .read_text(encoding="utf-8"),
         capture_output=True,
         text=True,
         check=False,

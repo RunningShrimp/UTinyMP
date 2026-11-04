@@ -23,10 +23,11 @@ import yaml
 from ftflow.core.errors import FtwError
 from ftflow.core.profile import PROFILE_PATH
 from ftflow.core.spec import Project, load_project
+from ftflow.core.workspace import agent_home
 
-SCHEMA_PROPOSAL = "proposals/schema-v1.yaml"
-CLEANING_PROPOSAL = "proposals/cleaning-v1.yaml"
-CLEANING_DIFF = "proposals/cleaning-v1.diff"
+SCHEMA_PROPOSAL = "schema-v1.yaml"
+CLEANING_PROPOSAL = "cleaning-v1.yaml"
+CLEANING_DIFF = "cleaning-v1.diff"
 PIPELINE_PATH = "pipelines/data_pipeline.yaml"
 API_VERSION = "ftflow.dev/v1"
 PIPELINE_API_VERSION = "ftflow/v1"
@@ -40,6 +41,11 @@ DEDUPE_PARAMS = {"method": "exact"}
 CONFIDENCE_BASE = 0.9
 CONFIDENCE_MAX = 0.95
 CONFIDENCE_MIN = 0.1
+
+
+def proposal_dir(project_dir: Path) -> Path:
+    """提案目录：<workspace>/agent/<project>/proposals/，不写进生成工程。"""
+    return agent_home(project_dir) / "proposals" / project_dir.name
 
 
 def _now() -> str:
@@ -149,7 +155,7 @@ def schema_proposal(project_dir: Path) -> dict[str, Any]:
         "evidence": body["evidence"],
         "fields": fields,
     }
-    _write_yaml(project_dir / SCHEMA_PROPOSAL, payload)
+    _write_yaml(proposal_dir(project_dir) / SCHEMA_PROPOSAL, payload)
     return payload
 
 
@@ -238,7 +244,8 @@ def _write_diff(project_dir: Path, steps: list[dict[str, Any]]) -> None:
     body = "".join(lines)
     if not body:
         body = f"# 提案与 {PIPELINE_PATH} 一致：没有需要改的步骤。\n"
-    path = project_dir / CLEANING_DIFF
+    path = proposal_dir(project_dir) / CLEANING_DIFF
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8")
 
@@ -278,6 +285,6 @@ def cleaning_proposal(project_dir: Path) -> dict[str, Any]:
         "evidence": body["evidence"],
         "steps": steps,
     }
-    _write_yaml(project_dir / CLEANING_PROPOSAL, payload)
+    _write_yaml(proposal_dir(project_dir) / CLEANING_PROPOSAL, payload)
     _write_diff(project_dir, candidate)
     return payload

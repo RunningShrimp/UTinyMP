@@ -17,7 +17,7 @@ from ftflow.core.generator import generate_files
 from ftflow.core.spec import load_project
 
 WORKSPACE_FILE = "ftflow.yaml"
-WORKSPACE_DIRS = ("projects", "cache", "registry", "runs", "state", "targets", "images")
+WORKSPACE_DIRS = ("projects", "cache", "registry", "runs", "state", "targets", "images", "agent")
 PROJECT_DIRS = (
     "datasets/source",
     "datasets/processed",
@@ -34,7 +34,6 @@ PROJECT_DIRS = (
     "artifacts/adapters",
     "artifacts/exports",
     "reports",
-    "proposals",
 )
 TEMPLATE_YAML = Path(__file__).resolve().parents[3] / "templates" / "project" / "project.yaml"
 TEMPLATE_GITIGNORE = Path(__file__).resolve().parents[3] / "templates" / "project" / "gitignore"
@@ -57,6 +56,26 @@ def workspace_root(start: Path) -> Path:
         if (candidate / WORKSPACE_FILE).is_file():
             return candidate
     raise FtwError(f"当前目录不是 workspace：未找到 {WORKSPACE_FILE}", hint="先运行 ftflow init")
+
+
+def agent_home(project_dir: Path) -> Path:
+    """平台侧 Agent 的产物根：<workspace>/agent，不在生成工程内（ADR-0004）。"""
+    return workspace_root(project_dir) / "agent"
+
+
+def agent_project_dir(project_dir: Path) -> Path:
+    """单个工程在 Agent 侧的目录：agent/<project>/（快照等按工程分目录）。"""
+    return agent_home(project_dir) / project_dir.name
+
+
+def agent_audit_path(project_dir: Path) -> Path:
+    """审计日志：agent/audit/<project>.jsonl，只增不删。"""
+    return agent_home(project_dir) / "audit" / f"{project_dir.name}.jsonl"
+
+
+def agent_snapshot_root(project_dir: Path) -> Path:
+    """执行前快照：agent/snapshots/<project>/<proposal-id>/。"""
+    return agent_home(project_dir) / "snapshots" / project_dir.name
 
 
 def init_workspace(root: Path, name: str, force: bool = False) -> tuple[Path, list[Path]]:

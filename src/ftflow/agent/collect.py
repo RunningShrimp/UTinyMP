@@ -31,13 +31,13 @@ import yaml
 
 from ftflow.core.errors import FtwError
 from ftflow.core.importer import write_sources_lock
+from ftflow.core.workspace import agent_audit_path
 
 SOURCE_DIR = "datasets/source"
 INPUT_MANIFEST = "collect.yaml"
 OUTPUT_MANIFEST = "manifest.yaml"
 LOCK_PATH = f"{SOURCE_DIR}/sources.lock"
 REPORT_PATH = "reports/collect.json"
-AUDIT_PATH = "experiments/agent/audit.jsonl"
 # 单次拉取的体积上限：超过就是高成本动作，要先审批（PRD US-AGENT-003）。
 SIZE_LIMIT_BYTES = 2 * 1024**3
 CHUNK_BYTES = 65536
@@ -461,7 +461,7 @@ def _append_audit(project_dir: Path, payload: dict[str, Any]) -> None:
         ],
         "artifacts": payload["artifacts"],
     }
-    path = project_dir / AUDIT_PATH
+    path = agent_audit_path(project_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")

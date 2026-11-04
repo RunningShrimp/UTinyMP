@@ -15,4 +15,3 @@ training:
     - {task: sft, method: qlora, backend: llamafactory}
   hyperparameters: {epochs: 1, lr: 1.0e-4, batch_size: 1, grad_accum: 8}
 evaluation: {enabled: true, compare_with_base: true}
-agent: {mode: assisted, allow: [inspect_data, propose_cleaning], require_approval: [delete_data, paid_generation]}

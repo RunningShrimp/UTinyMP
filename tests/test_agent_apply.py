@@ -18,7 +18,7 @@ import yaml
 from ftflow.agent import apply as apply_module
 from ftflow.cli.main import main
 
-PROPOSAL = "proposals/cleaning-v1.yaml"
+PROPOSAL = "cleaning-v1.yaml"
 
 
 class FakeTTY(io.StringIO):
@@ -29,7 +29,7 @@ class FakeTTY(io.StringIO):
 
 
 def _audit(demo: Path) -> list[dict]:
-    path = demo / "experiments" / "agent" / "audit.jsonl"
+    path = demo.parent.parent / "agent" / "audit" / f"{demo.name}.jsonl"
     if not path.is_file():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
@@ -112,7 +112,7 @@ def test_apply_snapshots_old_spec_and_dataset(
     capsys.readouterr()
     assert main(["agent", "apply", "demo", PROPOSAL, "--yes"]) == 0
     capsys.readouterr()
-    snapshot = demo / _audit(demo)[0]["snapshot"]
+    snapshot = Path(_audit(demo)[0]["snapshot"])
     assert (snapshot / "project.yaml").is_file()
     assert (snapshot / "datasets" / "validated" / "train.jsonl").is_file()
 
@@ -120,7 +120,7 @@ def test_apply_snapshots_old_spec_and_dataset(
 def test_apply_unknown_proposal_fails(demo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     """提案不存在 → 退 2，不猜也不替人编。"""
     capsys.readouterr()
-    assert main(["agent", "apply", "demo", "proposals/nope.yaml", "--yes"]) == 2
+    assert main(["agent", "apply", "demo", "nope.yaml", "--yes"]) == 2
 
 
 def test_apply_rejects_step_outside_spec(

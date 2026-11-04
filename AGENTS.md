@@ -49,7 +49,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | 已落地：Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；前端 React 19.3 + TS 5.9 + Vite 8.3（`web/`）；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman 6.1.4；远程 OpenSSH；教师 OpenAI 兼容；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：351 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：354 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit` | 重跑看退出码 |
 | 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `data profile <name>` / `agent data <name> --dry-run\|--plan\|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list\|show\|archive\|unarchive\|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
@@ -65,7 +65,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 ### 1.2 门禁四档
 完整命令、判据与通则在 `docs/guide/gates.md`（按环境分档，命令可直接复制执行）；本节只留必跑范围。
 
-- 本机每次提交前必过：构建+静态检查、测试（351 passed、1 skipped）；改了 `web/` 再加前端构建；命令见 `docs/guide/gates.md`。
+- 本机每次提交前必过：构建+静态检查、测试（354 passed、1 skipped，退出码 0）；改了 `web/` 再加前端构建；命令见 `docs/guide/gates.md`。
 - 按改动范围另跑冒烟（档名见 gates.md）：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测与审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。
 - 某档没在本机跑过就写「未验证」并进 §1.3；门禁没跑过不算交付。
 
@@ -310,7 +310,7 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
 
 ```text
 <project>/
-  project.yaml                      # 项目清单：data/distill/runtime/model/training/evaluation/agent
+  project.yaml                      # 项目清单：data/distill/runtime/model/training/evaluation/serve（不含 agent）
   ftflow.lock                       # 生成器版本、模板 hash、引擎版本、镜像引用（G4 校验）
   .git/ .gitignore                  # 工程自身版本库；datasets/、artifacts/、checkpoint 不入库
   README.md requirements.txt launch.sh
@@ -323,12 +323,12 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
   distill/{teacher.yaml,prompts,tasks,cache,traces,reports}/
   recipes/llamafactory_sft.yaml
   experiments/exp-<NNN>/            # 每次运行一个目录（cmd.json / summary.json / status.json）
-  experiments/agent/               # 已批准提案的执行审计（audit.jsonl）与快照（snapshots/<id>/）
   artifacts/{checkpoints,adapters,exports}/
-  proposals/                        # 数据 Agent 的待评审提案（schema-v1.yaml / cleaning-v1.yaml / .diff）；不入库
   reports/{data_quality,evaluation,leakage,distill}.json
   reports/{profile.json,generation.md}   # 数据画像与生成说明
 ```
+
+Agent 不属于生成物：提案、审计与快照都写在 workspace 的 `agent/`（`proposals/<name>/`、`audit/<name>.jsonl`、`snapshots/<name>/`），生成工程只运行与训练（ADR-0004）。
 
 | # | 当 | 做 | 判据 |
 | --- | --- | --- | --- |
@@ -338,7 +338,7 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
 | 4 | 长任务 | 由独立 Worker 启动；控制面只收状态/事件 | Agent 不持有进程 |
 | 5 | 每轮运行 | 落五件套：最终权重、checkpoint、训练 CSV、run summary（summary.json）、命令凭证（cmd.json） | 缺一不叫完成 |
 | 6 | 证据目录 | 只增不删；按实验/时间双维组织 | 历史可回溯 |
-| 7 | 数据 Agent 出提案 | 只写 `proposals/`；不写 `datasets/`、不执行任何清洗步骤 | `datasets/` 内容前后不变；提案每条结论带证据路径；提案不入库（含真实数据样例） |
+| 7 | 数据 Agent 出提案 | 只写 workspace 的 `agent/proposals/<name>/`；不写 `datasets/`、不执行清洗步骤、不写生成工程 | `datasets/` 与生成工程前后不变；提案每条结论带证据路径；提案不入库（含真实数据样例） |
 | 8 | 执行已批准的提案 | 先人工确认（或 `--yes`）再改 Spec 与数据；改前快照；事后写审计 | 审计有提案 id、批准时间、命令与产物哈希；快照里有旧 Spec 与旧数据可回退 |
 
 ## 7 交付清单

@@ -30,11 +30,10 @@ from ftflow.core import confirm, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import PIPELINE_PATH, render_files
 from ftflow.core.spec import Project, validate_mapping
+from ftflow.core.workspace import agent_audit_path, agent_home, agent_snapshot_root
 
 PROPOSAL_KIND = "CleaningProposal"
 SPEC_PATH = "project.yaml"
-AUDIT_PATH = "experiments/agent/audit.jsonl"
-SNAPSHOT_ROOT = "experiments/agent/snapshots"
 EXIT_CONFIG = 2
 # 快照要留的东西：改 Spec 前先留底，改完还能回去。
 SNAPSHOT_FILES = (SPEC_PATH, PIPELINE_PATH, "reports/data_quality.json")
@@ -78,9 +77,11 @@ class ApplyOptions:
 
 
 def load_proposal(project_dir: Path, relative: str) -> dict[str, Any]:
-    """读提案文件。只接受工程内的 CleaningProposal，路径越界直接拒绝。"""
-    path = (project_dir / relative).resolve()
-    if not path.is_relative_to(project_dir.resolve()):
+    """读提案文件。默认相对 agent/<project>/proposals/，绝对路径也接受；越界拒绝。"""
+    base = agent_home(project_dir) / "proposals" / project_dir.name
+    candidate = Path(relative)
+    path = (candidate if candidate.is_absolute() else base / candidate).resolve()
+    if not path.is_relative_to(base.resolve()):
         raise FtwError(f"提案路径越出工程目录：{relative}", code=EXIT_CONFIG)
     if not path.is_file():
         raise FtwError(
@@ -181,7 +182,7 @@ def _confirm(options: ApplyOptions) -> bool:
 
 def _snapshot(project_dir: Path, plan: ApplyPlan) -> str:
     """覆盖前留底：旧 Spec、旧管线、旧数据集。返回工程内相对路径。"""
-    target = project_dir / SNAPSHOT_ROOT / (plan.proposal_id or "unknown")
+    target = agent_snapshot_root(project_dir) / (plan.proposal_id or "unknown")
     for relative in SNAPSHOT_FILES:
         source = project_dir / relative
         if source.is_file():
@@ -192,7 +193,7 @@ def _snapshot(project_dir: Path, plan: ApplyPlan) -> str:
         source = project_dir / relative
         if source.is_dir():
             shutil.copytree(source, target / relative, dirs_exist_ok=True)
-    return (target).relative_to(project_dir).as_posix()
+    return target.resolve().as_posix()
 
 
 def _write_spec(project_dir: Path, plan: ApplyPlan) -> None:
@@ -227,7 +228,7 @@ def _artifacts(project_dir: Path) -> list[dict[str, Any]]:
 
 def _append_audit(project_dir: Path, record: dict[str, Any]) -> None:
     """追加一条审计行：只增不删，历史可回溯（AGENTS §6.7 #6）。"""
-    path = project_dir / AUDIT_PATH
+    path = agent_audit_path(project_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")

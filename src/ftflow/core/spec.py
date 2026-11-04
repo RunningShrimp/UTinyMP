@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
 
 from ftflow.core.errors import FtwError
 
@@ -118,7 +118,9 @@ class Restart(Strict):
     backoff_s: list[int] = Field(default_factory=lambda: [10, 30, 60])
 
 
-class AgentFix(Strict):
+class AutoFix(Strict):
+    """重启自愈的确定性策略：不是 LLM agent，只按白名单改参数。"""
+
     enabled: bool = False
     whitelist: list[str] = Field(default_factory=list)
 
@@ -130,7 +132,9 @@ class RuntimeSpec(Strict):
     image_digest: str | None = None
     gpu: str = "all"
     restart: Restart = Field(default_factory=Restart)
-    agent_fix: AgentFix = Field(default_factory=AgentFix)
+    auto_fix: AutoFix = Field(
+        default_factory=AutoFix, validation_alias=AliasChoices("auto_fix", "agent_fix")
+    )
 
 
 class ModelSpec(Strict):
@@ -169,12 +173,6 @@ class ServeSpec(Strict):
     max_batch_size: int = Field(default=1, ge=1)
 
 
-class AgentSpec(Strict):
-    mode: Literal["assisted", "manual"] = "assisted"
-    allow: list[str] = Field(default_factory=list)
-    require_approval: list[str] = Field(default_factory=list)
-
-
 class Project(Strict):
     apiVersion: Literal["ftflow/v1"] = "ftflow/v1"
     kind: Literal["TrainingProject"] = "TrainingProject"
@@ -186,7 +184,6 @@ class Project(Strict):
     training: TrainingSpec
     evaluation: EvaluationSpec = Field(default_factory=EvaluationSpec)
     serve: ServeSpec = Field(default_factory=ServeSpec)
-    agent: AgentSpec = Field(default_factory=AgentSpec)
 
 
 def _loc(parts: tuple[int | str, ...]) -> str:

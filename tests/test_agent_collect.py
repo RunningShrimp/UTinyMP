@@ -125,7 +125,7 @@ def test_collect_approve_allows_large_source(
 
     audit = [
         json.loads(line)
-        for line in (demo / "experiments" / "agent" / "audit.jsonl")
+        for line in (demo.parent.parent / "agent" / "audit" / f"{demo.name}.jsonl")
         .read_text(encoding="utf-8")
         .splitlines()
     ]

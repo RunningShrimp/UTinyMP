@@ -28,7 +28,7 @@ from ftflow import __version__
 from ftflow.core.generator import LOCK_PATH, RECIPE_PATH, TRAIN_RECIPE_PATH, template_hash
 from ftflow.core.spec import load_project
 
-CHECKS = ("SPEC", "G1", "G2", "G3", "G4", "G5")
+CHECKS = ("SPEC", "G1", "G2", "G3", "G4", "G5", "G6")
 README_COMMANDS = (
     "pip install -r requirements.txt",
     "python build_data.py",
@@ -502,8 +502,28 @@ def check_g5(project_dir: Path) -> list[Issue]:
     return issues
 
 
+def check_g6(project_dir: Path) -> list[Issue]:
+    """G6：生成物里没有 agent——Agent 在平台侧，生成工程只运行与训练。"""
+    issues: list[Issue] = []
+    spec_path = project_dir / "project.yaml"
+    try:
+        raw = yaml.safe_load(spec_path.read_text(encoding="utf-8")) or {}
+    except (OSError, yaml.YAMLError):
+        return issues  # 解析问题由 G5 报
+    if isinstance(raw, dict) and "agent" in raw:
+        issues.append(
+            Issue("G6", "project.yaml 含 agent 段：Agent 属于平台，生成工程不嵌 agent")
+        )
+    for relative in ("proposals", "experiments/agent"):
+        if (project_dir / relative).exists():
+            issues.append(
+                Issue("G6", f"生成物含 {relative}/：Agent 产物应写到 workspace 的 agent/")
+            )
+    return issues
+
+
 def verify_project(project_dir: Path) -> list[Issue]:
-    """按 SPEC / G1–G5 顺序返回全部问题；空列表表示通过。"""
+    """按 SPEC / G1–G6 顺序返回全部问题；空列表表示通过。"""
     if not (project_dir / "project.yaml").is_file():
         return [Issue("SPEC", f"{project_dir} 不是生成的工程：缺 project.yaml")]
     _, errors = load_project(project_dir / "project.yaml")
@@ -513,6 +533,7 @@ def verify_project(project_dir: Path) -> list[Issue]:
     issues += check_g3(project_dir)
     issues += check_g4(project_dir)
     issues += check_g5(project_dir)
+    issues += check_g6(project_dir)
     return issues
 
 

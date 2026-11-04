@@ -51,7 +51,7 @@ runtime:
   image_digest: sha256:...        # verify 校验实际运行镜像一致
   gpu: all                        # podman CDI
   restart: {max: 3, backoff_s: [10, 30, 60]}
-  agent_fix: {enabled: true, whitelist: [reduce_batch, raise_grad_accum, lower_cutoff, retry_fetch, use_prev_checkpoint]}
+  auto_fix: {enabled: true, whitelist: [reduce_batch, raise_grad_accum, lower_cutoff, retry_fetch, use_prev_checkpoint]}
 model: {id: Qwen/Qwen2.5-0.5B-Instruct, source: modelscope}
 training:
   steps:
@@ -60,10 +60,6 @@ training:
   hyperparameters: {epochs: 1, lr: 1.0e-4, batch_size: 1, grad_accum: 8}
 evaluation: {enabled: true, compare_with_base: true, metrics: [loss, perplexity, accuracy, f1], judge: {enabled: false}}
 serve: {enabled: true, runtime: fastapi, max_batch_size: 1}
-agent:
-  mode: assisted
-  allow: [inspect_data, propose_cleaning, collect_data]
-  require_approval: [delete_data, paid_generation, gpu_job]
 """
 
 
@@ -91,6 +87,12 @@ def test_prd_minimal_example_has_no_errors() -> None:
     """PRD §10.3 的官方示例必须零错误通过（含 distill.verify）。"""
     raw = yaml.safe_load(PRD_MINIMAL_EXAMPLE)
     assert validate_mapping(raw) == []
+
+
+def test_agent_section_is_rejected() -> None:
+    """Agent 属于平台：生成工程的 Spec 里出现 agent 段必须报错（ADR-0004）。"""
+    errors = validate_mapping(minimal(agent={"mode": "assisted"}))
+    assert [e.loc for e in errors] == ["/agent"]
 
 
 def test_unknown_top_level_field_is_reported() -> None:
