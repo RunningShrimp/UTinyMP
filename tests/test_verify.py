@@ -87,6 +87,33 @@ def test_g3_catches_windows_path(tmp_path: Path) -> None:
     assert "G3" in checks(project)
 
 
+def test_g3_ignores_prose_with_absolute_path(tmp_path: Path) -> None:
+    """散文里的路径不是路径依赖：目标与说明不该把发布门禁挡住。"""
+    project = make(tmp_path)
+    readme = project / "README.md"
+    readme.write_text(
+        readme.read_text(encoding="utf-8") + "\n数据放在 /usr/local/share\n", encoding="utf-8"
+    )
+    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
+    spec["metadata"]["goal"] = "处理 /usr/local/share 的数据"
+    (project / "project.yaml").write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    assert "G3" not in checks(project)
+
+
+def test_g3_ignores_data_samples_in_proposals(tmp_path: Path) -> None:
+    """提案里带真实数据样例：样例里的路径不是运行依赖。"""
+    project = make(tmp_path)
+    proposals = project / "proposals"
+    proposals.mkdir(parents=True, exist_ok=True)
+    (proposals / "schema-v1.yaml").write_text(
+        "fields:\n  - samples:\n      - '报错 /usr/local/bin/python: not found'\n",
+        encoding="utf-8",
+    )
+    assert "G3" not in checks(project)
+
+
 def test_g4_catches_unpinned_requirement(tmp_path: Path) -> None:
     project = make(tmp_path)
     (project / "requirements.txt").write_text("pyyaml\n", encoding="utf-8")

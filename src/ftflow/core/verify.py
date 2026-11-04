@@ -49,6 +49,31 @@ ABSOLUTE_PATH = re.compile(
     r"|(^|[\s=\"'(])/[a-z][a-z_.\-]*/)"
 )
 IMPORT_TO_REQUIREMENT = {"yaml": "pyyaml"}
+# 散文文件不查绝对路径：README、报告与生成说明里的路径不是运行依赖。
+PROSE_SUFFIXES = frozenset({".md"})
+# YAML 里的路径字段：这些键下的值是路径，必须相对工程根。
+# 其余键（goal、说明、样例、提示词）只是文本，里面出现路径不代表路径依赖。
+PATH_KEYS = frozenset(
+    {
+        "path",
+        "paths",
+        "dir",
+        "dirs",
+        "file",
+        "files",
+        "src",
+        "dst",
+        "source_path",
+        "data_path",
+        "train_file",
+        "model_path",
+        "cache_dir",
+        "output_dir",
+        "input_path",
+        "output_path",
+        "log_path",
+    }
+)
 STANDALONE_TIMEOUT_S = 120
 BUILD_DATA_MISSING_SOURCE_EXIT = 4
 
@@ -171,16 +196,39 @@ def check_g2(project_dir: Path) -> list[Issue]:
     ]
 
 
+def _yaml_path_line(line: str) -> bool:
+    """YAML 这一行是不是路径字段。
+
+    只认 `- key:` / `key:` 形式的键；列表项与散文字段不算路径依赖，
+    否则「目标：处理 /opt/data 的数据」这种散文会误报成路径越界。
+    """
+    stripped = line.strip()
+    if stripped.startswith("-"):
+        stripped = stripped.lstrip("- ").strip()
+    key = stripped.split(":", 1)[0].strip().strip("\"'").lower()
+    return key in PATH_KEYS
+
+
 def check_g3(project_dir: Path) -> list[Issue]:
-    """G3：路径全部相对工程根。"""
+    """G3：路径全部相对工程根。
+
+    分三种口径查，避免把散文当路径依赖：
+    - 代码与脚本（.py/.sh/.txt 等）按行查；
+    - YAML 只查路径字段（`path:`、`cache_dir:` 这类键）；
+    - Markdown 与 JSON 不查：那是给人看的文本。
+    """
     issues = []
     for path in _text_files(project_dir):
         relative = path.relative_to(project_dir)
-        if relative.suffix == ".json":
+        if relative.suffix == ".json" or relative.suffix in PROSE_SUFFIXES:
             continue
+        yaml_file = relative.suffix in {".yaml", ".yml"}
         for number, line in enumerate(_read(path).splitlines(), 1):
-            if ABSOLUTE_PATH.search(line):
-                issues.append(Issue("G3", f"{relative}:{number} 含绝对路径：{line.strip()[:60]}"))
+            if not ABSOLUTE_PATH.search(line):
+                continue
+            if yaml_file and not _yaml_path_line(line):
+                continue
+            issues.append(Issue("G3", f"{relative}:{number} 含绝对路径：{line.strip()[:60]}"))
     return issues
 
 
