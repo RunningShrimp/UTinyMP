@@ -33,6 +33,7 @@ PROJECT_DIRS = (
     "artifacts/adapters",
     "artifacts/exports",
     "reports",
+    "proposals",
 )
 TEMPLATE_YAML = Path(__file__).resolve().parents[3] / "templates" / "project" / "project.yaml"
 TEMPLATE_GITIGNORE = Path(__file__).resolve().parents[3] / "templates" / "project" / "gitignore"

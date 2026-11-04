@@ -3,6 +3,8 @@ datasets/
 artifacts/
 experiments/
 reports/
+# 提案里带真实数据样例（证据），跟数据一样留在本地，不进版本库
+proposals/
 distill/cache/
 distill/traces/
 checkpoint*/

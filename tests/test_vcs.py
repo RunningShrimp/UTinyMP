@@ -58,6 +58,19 @@ def test_save_does_not_commit_weights(tmp_path: Path) -> None:
     assert "checkpoint-0001.safetensors" not in git(project, "ls-files")
 
 
+def test_save_does_not_commit_proposals(tmp_path: Path) -> None:
+    """提案里带真实数据样例，跟数据集一样不入库（AGENTS §2.6 R12）。"""
+    project = make(tmp_path)
+    proposals = project / "proposals"
+    proposals.mkdir(parents=True, exist_ok=True)
+    (proposals / "schema-v1.yaml").write_text("fields: []\n", encoding="utf-8")
+    (project / "README.md").write_text("# 改过\n", encoding="utf-8")
+    commit = vcs.save(project, "docs: 改 README")
+    assert commit
+    assert "proposals/schema-v1.yaml" not in git(project, "ls-files")
+    assert vcs.is_clean(project)
+
+
 def test_save_stages_seed_tasks_but_not_dataset_jsonl(tmp_path: Path) -> None:
     """种子任务是配置（入库），数据集 jsonl 是数据（不入库）。"""
     project = make(tmp_path)

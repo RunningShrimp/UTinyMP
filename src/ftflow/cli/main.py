@@ -15,10 +15,18 @@ from typing import Any
 
 from ftflow import __version__
 from ftflow.adapters import container
+from ftflow.agent.proposals import (
+    CLEANING_DIFF,
+    CLEANING_PROPOSAL,
+    SCHEMA_PROPOSAL,
+    cleaning_proposal,
+    schema_proposal,
+)
 from ftflow.core import audit, export, importer, jobs, report, runner, sweep, vcs
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import plan_regeneration
+from ftflow.core.profile import GENERATION_PATH, PROFILE_PATH, generate_profile
 from ftflow.core.spec import load_project
 from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
 from ftflow.core.workspace import (
@@ -184,6 +192,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit = add("audit", "训练集与评测集重叠审计，重叠时退出码 11")
     p_audit.add_argument("name", help="工程名")
 
+    p_data = add("data", "数据：画像")
+    data_sub = p_data.add_subparsers(dest="data_command", required=True)
+    p_data_profile = data_sub.add_parser(
+        "profile", help="生成或刷新数据画像与生成说明", parents=[common]
+    )
+    p_data_profile.add_argument("name", help="工程名")
+
+    p_agent = add("agent", "数据 Agent：只产出提案，不执行")
+    agent_sub = p_agent.add_subparsers(dest="agent_command", required=True)
+    p_agent_data = agent_sub.add_parser(
+        "data", help="按画像产出 schema 提案与清洗提案", parents=[common]
+    )
+    p_agent_data.add_argument("name", help="工程名")
+    p_agent_data.add_argument("--dry-run", action="store_true", help="产出 schema 提案")
+    p_agent_data.add_argument("--plan", action="store_true", help="产出清洗提案与 diff")
+
     p_report = add("report", "从 evaluation.json 生成 markdown 报告")
     p_report.add_argument("name", help="工程名")
 
@@ -237,10 +261,27 @@ def _cmd_new(args: argparse.Namespace) -> int:
         lines.append(f"已导入 {report['rows']} 行数据 → {report['target']}")
         if report["rejected"]:
             lines.append(f"拒绝 {report['rejected']} 行；明细见 datasets/source/import.json")
+        lines.extend(_write_profile(target, args.name))
     lines.append(f"下一步：ftflow validate {args.name}")
     _emit(args.as_json, ok=True, code=EXIT_OK, message=f"工程已生成：{target.relative_to(root)}",
           data={"path": str(target)}, lines=lines)
     return EXIT_OK
+
+
+def _write_profile(project_dir: Path, name: str) -> list[str]:
+    """PRD §5 入口 A：导入数据后自动出画像与生成说明。
+
+    画像失败不连累工程生成：提示手动补跑，不静默吞掉原因。
+    """
+    try:
+        profile = generate_profile(project_dir)
+    except FtwError as exc:
+        return [f"画像未生成：{exc.message}（手动补跑：ftflow data profile {name}）"]
+    fields = profile.get("fields") or []
+    return [
+        f"画像：{PROFILE_PATH}（{profile.get('rows', 0)} 行、{len(fields)} 个字段）",
+        f"生成说明：{GENERATION_PATH}",
+    ]
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
@@ -806,6 +847,71 @@ def _cmd_image(args: argparse.Namespace) -> int:
     raise FtwError(f"未知动作：{args.action}", hint="当前只支持 build")
 
 
+def _cmd_data(args: argparse.Namespace) -> int:
+    if args.data_command == "profile":
+        return _cmd_data_profile(args)
+    raise FtwError(f"未知动作：{args.data_command}", hint="当前只支持 profile")
+
+
+def _cmd_data_profile(args: argparse.Namespace) -> int:
+    """重新生成画像：数据后来变了就再跑一次，画像永远跟着源数据走。"""
+    profile = generate_profile(_project_dir(args.name))
+    fields = profile.get("fields") or []
+    lines = [
+        f"画像已生成：{PROFILE_PATH}（{profile.get('rows', 0)} 行、{len(fields)} 个字段）",
+        f"生成说明：{GENERATION_PATH}",
+        f"下一步：ftflow agent data {args.name} --dry-run",
+    ]
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"画像已生成：{PROFILE_PATH}",
+          data={"profile": profile}, lines=lines)
+    return EXIT_OK
+
+
+def _cmd_agent(args: argparse.Namespace) -> int:
+    if args.agent_command == "data":
+        return _cmd_agent_data(args)
+    raise FtwError(f"未知动作：{args.agent_command}", hint="当前只支持 data")
+
+
+def _cmd_agent_data(args: argparse.Namespace) -> int:
+    """Agent 只出提案：不执行、不改数据集（AGENTS §3.5）。"""
+    if args.dry_run and args.plan:
+        raise FtwError("--dry-run 与 --plan 只能选一个",
+                       hint="--dry-run 出 schema 提案；--plan 出清洗提案")
+    if not args.dry_run and not args.plan:
+        raise FtwError("agent data 需要 --dry-run 或 --plan",
+                       hint="--dry-run 出 schema 提案；--plan 出清洗提案")
+    project_dir = _project_dir(args.name)
+    if args.dry_run:
+        payload = schema_proposal(project_dir)
+        questions = sum(len(field.get("open_questions") or []) for field in payload["fields"])
+        lines = [
+            f"schema 提案：{SCHEMA_PROPOSAL}（mode: {payload['mode']}，"
+            f"{len(payload['fields'])} 个字段）",
+            f"待确认点 {questions} 条",
+            f"下一步：ftflow agent data {args.name} --plan",
+        ]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"schema 提案已生成：{SCHEMA_PROPOSAL}",
+              data=payload, lines=lines)
+        return EXIT_OK
+
+    payload = cleaning_proposal(project_dir)
+    approval = "是" if payload["requires_approval"] else "否"
+    steps = len(payload["steps"])
+    diff_path = project_dir / CLEANING_DIFF
+    diff_text = diff_path.read_text(encoding="utf-8") if diff_path.is_file() else ""
+    # 提案与现有管线一致时没有真正的 diff，只有一句说明；这时别让人去 patch。
+    has_diff = diff_text.startswith("--- ")
+    lines = [
+        f"清洗提案：{CLEANING_PROPOSAL}（{steps} 步，requires_approval: {approval}）",
+        f"diff：{CLEANING_DIFF}" + ("" if has_diff else "（与现有管线一致，无差异可打）"),
+        "提案未执行：先人工看 diff，再决定要不要落到 pipelines/data_pipeline.yaml",
+    ]
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"清洗提案已生成：{CLEANING_PROPOSAL}",
+          data=payload, lines=lines)
+    return EXIT_OK
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     root = _project_root()
     project_dir = root / "projects" / args.name
@@ -893,6 +999,8 @@ def main(argv: list[str] | None = None) -> int:
         "web": _cmd_web,
         "audit": _cmd_audit,
         "report": _cmd_report,
+        "data": _cmd_data,
+        "agent": _cmd_agent,
         "save": _cmd_save,
         "archive": _cmd_archive,
         "retry": _cmd_retry,
