@@ -70,6 +70,8 @@ DUPLICATE_SHINGLE = 8
 DUPLICATE_THRESHOLD = 0.8
 DUPLICATE_MAX_COMPARE = 50_000
 LOCAL_PROVIDERS = ("vllm", "ollama")
+ANTHROPIC_PROVIDER = "anthropic"
+ANTHROPIC_VERSION = "2023-06-01"
 PROMPT_VERSION_FALLBACK = "builtin-v1"
 FIXTURE_ENV = "FTFLOW_TEACHER_FIXTURE"
 
@@ -903,7 +905,12 @@ def _build_client(cfg: TeacherConfig) -> Any:
     return httpx.Client(timeout=cfg.timeout_s, transport=HTTP_TRANSPORT)
 
 
-def _post_json(ctx: RunContext, payload: dict[str, Any], url: str | None = None) -> HttpOutcome:
+def _post_json(
+    ctx: RunContext,
+    payload: dict[str, Any],
+    url: str | None = None,
+    headers_extra: dict[str, str] | None = None,
+) -> HttpOutcome:
     """POST 教师端点：超时/5xx 退避重试，429 遵守 Retry-After。
 
     重试用尽只返回失败（调用方记 failed 并继续下一条）；只有 429 且
@@ -913,7 +920,9 @@ def _post_json(ctx: RunContext, payload: dict[str, Any], url: str | None = None)
 
     target = url or (ctx.cfg.base_url.rstrip("/") + "/chat/completions")
     headers = {"Content-Type": "application/json"}
-    if ctx.cfg.api_key_env:
+    if headers_extra:
+        headers.update(headers_extra)
+    if ctx.cfg.api_key_env and "x-api-key" not in headers:
         headers["Authorization"] = f"Bearer {os.environ.get(ctx.cfg.api_key_env, '')}"
     attempt = 0
     while True:
@@ -985,6 +994,73 @@ def _sleep(seconds: float) -> None:
     time.sleep(max(0.0, seconds))
 
 
+def _anthropic_headers(cfg: TeacherConfig) -> dict[str, str]:
+    """Anthropic Messages 协议：x-api-key + 固定版本头，不走 Bearer。"""
+    headers = {"anthropic-version": ANTHROPIC_VERSION}
+    if cfg.api_key_env:
+        headers["x-api-key"] = os.environ.get(cfg.api_key_env, "")
+    return headers
+
+
+def _anthropic_payload(ctx: RunContext, input_text: str) -> dict[str, Any]:
+    """把统一的教师请求翻译成 Anthropic Messages 请求体。"""
+    params = dict(ctx.cfg.params)
+    max_tokens = int(params.pop("max_tokens", 1024) or 1024)
+    thinking = params.pop("thinking", None)
+    if thinking is None and ctx.cfg.thinking_mode != "answer_only":
+        thinking = {"type": "enabled"}
+    body: dict[str, Any] = {
+        "model": ctx.cfg.model,
+        "max_tokens": max_tokens,
+        "system": ctx.prompt.system,
+        "messages": [
+            {"role": "user", "content": ctx.prompt.template.replace("{input}", input_text)}
+        ],
+    }
+    if thinking:
+        body["thinking"] = thinking
+    body.update(params)
+    return body
+
+
+def _anthropic_response(
+    payload: dict[str, Any], cfg: TeacherConfig, input_text: str
+) -> TeacherResponse:
+    """Anthropic 响应归一化：thinking 块与 text 块分开取，token 用量同源。"""
+    texts: list[str] = []
+    thoughts: list[str] = []
+    blocks = payload.get("content")
+    if isinstance(blocks, list):
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text":
+                texts.append(str(block.get("text") or ""))
+            elif block.get("type") == "thinking":
+                thoughts.append(str(block.get("thinking") or ""))
+    content = "\n".join(t for t in texts if t)
+    reasoning = "\n".join(t for t in thoughts if t)
+    usage = payload.get("usage")
+    raw_usage: dict[str, Any] = usage if isinstance(usage, dict) else {}
+    tokens_in = int(raw_usage.get("input_tokens") or 0)
+    tokens_out = int(raw_usage.get("output_tokens") or 0)
+    if tokens_in <= 0:
+        tokens_in = int(len(input_text) / CHARS_PER_TOKEN)
+    if tokens_out <= 0:
+        tokens_out = int(len(content) / CHARS_PER_TOKEN)
+    stop_reason = str(payload.get("stop_reason") or "stop")
+    return TeacherResponse(
+        content=content,
+        reasoning_content=reasoning,
+        trace_source=_trace_source(reasoning, "", cfg),
+        finish_reason=stop_reason,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        truncated=stop_reason == "max_tokens",
+        duration_ms=0,
+    )
+
+
 def _response_from_payload(
     payload: dict[str, Any], cfg: TeacherConfig, input_text: str
 ) -> TeacherResponse:
@@ -1040,18 +1116,38 @@ def _fetch_teacher(ctx: RunContext, input_text: str) -> TeacherOutcome:
         {"role": "system", "content": ctx.prompt.system},
         {"role": "user", "content": ctx.prompt.template.replace("{input}", input_text)},
     ]
-    payload = {"model": ctx.cfg.model, "messages": messages, **ctx.cfg.params}
+    anthropic = ctx.cfg.provider == ANTHROPIC_PROVIDER
+    if anthropic:
+        payload = _anthropic_payload(ctx, input_text)
+    else:
+        payload = {"model": ctx.cfg.model, "messages": messages, **ctx.cfg.params}
     started = time.monotonic()
     if ctx.fixture is not None:
         recorded = ctx.fixture.next_response(ctx.cfg.model)
         if recorded is None:
             return TeacherOutcome(None, "fixture 已用完：没有可回放的教师响应", correlation_id)
-        response = _response_from_payload(recorded, ctx.cfg, input_text)
+        response = (
+            _anthropic_response(recorded, ctx.cfg, input_text)
+            if anthropic
+            else _response_from_payload(recorded, ctx.cfg, input_text)
+        )
     else:
-        outcome = _post_json(ctx, payload)
+        if anthropic:
+            outcome = _post_json(
+                ctx,
+                payload,
+                url=ctx.cfg.base_url.rstrip("/") + "/v1/messages",
+                headers_extra=_anthropic_headers(ctx.cfg),
+            )
+        else:
+            outcome = _post_json(ctx, payload)
         if outcome.body is None:
             return TeacherOutcome(None, outcome.error or "教师调用失败", correlation_id)
-        response = _response_from_payload(outcome.body, ctx.cfg, input_text)
+        response = (
+            _anthropic_response(outcome.body, ctx.cfg, input_text)
+            if anthropic
+            else _response_from_payload(outcome.body, ctx.cfg, input_text)
+        )
     elapsed_ms = int((time.monotonic() - started) * 1000)
     logger.info(
         "teacher call cid=%s model=%s tokens_in=%d tokens_out=%d elapsed_ms=%d",

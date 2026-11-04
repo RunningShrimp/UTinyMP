@@ -811,3 +811,61 @@ def test_package_dataset_normalizes_version(
     result = distill.package_dataset(project, "001")
     assert result["version"] == "v001"
     assert (project / "datasets" / "processed" / "v001" / "dataset.jsonl").is_file()
+
+
+def test_anthropic_provider_uses_messages_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Anthropic 兼容端点走 /v1/messages，thinking 块进 reasoning_content。"""
+    monkeypatch.setenv(KEY_ENV, "sk-anthropic")
+    calls = _install(
+        monkeypatch,
+        _queue(
+            [
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "先算再答", "signature": "sig"},
+                        {"type": "text", "text": "最终答案"},
+                    ],
+                    "usage": {"input_tokens": 120, "output_tokens": 80},
+                    "stop_reason": "end_turn",
+                }
+            ]
+        ),
+    )
+    project = _project(
+        tmp_path,
+        teacher={
+            **_teacher(provider="anthropic", base_url="https://api.example.com/anthropic"),
+            "pricing": {
+                "input_per_million": 0.0,
+                "output_per_million": 0.0,
+                "currency": "CNY",
+                "source": "测试",
+                "verified_on": "2026-11-05",
+            },
+        },
+        distill_section={
+            "enabled": True,
+            "tasks": {"path": "distill/tasks/seeds.jsonl", "limit": 1},
+        },
+        seeds=_seeds(1),
+    )
+    summary = distill.run(project, limit=1)
+    assert summary["done"] == 1
+    row = _rows(project)[0]
+    assert row["content"] == "最终答案"
+    assert row["reasoning_content"] == "先算再答"
+    assert row["trace_source"] == "raw"
+    assert row["tokens_in"] == 120
+    assert row["tokens_out"] == 80
+    request = calls[0]
+    assert str(request.url).endswith("/anthropic/v1/messages")
+    assert request.headers["x-api-key"] == "sk-anthropic"
+    assert request.headers["anthropic-version"] == "2023-06-01"
+    body = json.loads(request.content)
+    assert body["system"] == "你是教师。"
+    assert body["thinking"] == {"type": "enabled"}
