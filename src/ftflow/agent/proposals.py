@@ -34,8 +34,9 @@ MODE = "rule"
 EXIT_CONFIG = 2
 # 删除类步骤：会少行，所以必须走审批（AGENTS §2.6 R4）。
 DELETING_STEPS = frozenset({"dedupe", "quality_filter"})
-DEDUPE_METHOD = "exact_then_minhash"
-DEDUPE_THRESHOLD = 0.9
+# 去重参数只写 build_data.py 真正认的：它按整行 sha256 精确去重，不吃阈值。
+# 编造一个 runtime 不支持的 threshold 会让提案看起来比实际更精细（AGENTS §3.5 #5）。
+DEDUPE_PARAMS = {"method": "exact"}
 CONFIDENCE_BASE = 0.9
 CONFIDENCE_MAX = 0.95
 CONFIDENCE_MIN = 0.1
@@ -172,8 +173,6 @@ def _candidate_steps(project: Project, quality: dict[str, Any]) -> list[dict[str
         impact = 0
         if step.id == "dedupe":
             impact = duplicates
-            if duplicates > 0:
-                params = {"method": DEDUPE_METHOD, "threshold": DEDUPE_THRESHOLD}
         elif step.id == "quality_filter":
             impact = filtered
         steps.append({"id": step.id, "params": params, "impact": impact})
@@ -183,7 +182,7 @@ def _candidate_steps(project: Project, quality: dict[str, Any]) -> list[dict[str
             _insert_index(steps),
             {
                 "id": "dedupe",
-                "params": {"method": DEDUPE_METHOD, "threshold": DEDUPE_THRESHOLD},
+                "params": dict(DEDUPE_PARAMS),
                 "impact": duplicates,
             },
         )
