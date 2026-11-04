@@ -33,6 +33,7 @@ from ftflow.core import (
     importer,
     jobs,
     logs,
+    overview,
     registry,
     report,
     runner,
@@ -112,6 +113,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_project = add("project", "工程管理：状态表、归档与恢复")
     psub = p_project.add_subparsers(dest="project_command", required=True)
     psub.add_parser("list", help="列出工程与 git 状态", parents=[common])
+    p_project_show = psub.add_parser(
+        "show", help="看单个工程的 Spec、数据、run、锁文件与磁盘", parents=[common]
+    )
+    p_project_show.add_argument("name", help="工程名")
     p_project_archive = psub.add_parser(
         "archive", help="归档：看 diff、确认后打 tag 并登记", parents=[common]
     )
@@ -398,6 +403,8 @@ def _cmd_list(args: argparse.Namespace) -> int:
 def _cmd_project(args: argparse.Namespace) -> int:
     if args.project_command == "list":
         return _cmd_list(args)
+    if args.project_command == "show":
+        return _cmd_project_show(args)
     if args.project_command == "archive":
         return _cmd_project_archive(args)
     if args.project_command == "unarchive":
@@ -405,8 +412,65 @@ def _cmd_project(args: argparse.Namespace) -> int:
     if args.project_command == "restore":
         return _cmd_project_restore(args)
     raise FtwError(
-        f"未知动作：{args.project_command}", hint="当前支持 list、archive、unarchive、restore"
+        f"未知动作：{args.project_command}",
+        hint="当前支持 list、show、archive、unarchive、restore",
     )
+
+
+def _overview_lines(data: dict[str, Any]) -> list[str]:
+    """工程概览渲染成人看的行。"""
+    spec = data["spec"]
+    lines = [f"工程：{data['name']}"]
+    if not spec.get("valid"):
+        lines.append(f"Spec 校验失败：{spec.get('error')}")
+    else:
+        lines.append(f"目标：{spec.get('goal') or '（没写目标）'}")
+        lines.append(
+            f"Spec：v{spec.get('version')} · {spec.get('task')}/{spec.get('method')}"
+            f" · 后端 {spec.get('backend')} · 模型 {spec.get('model')}"
+        )
+        hyper = spec.get("hyperparameters") or {}
+        if hyper:
+            lines.append("超参：" + " ".join(f"{k}={v}" for k, v in sorted(hyper.items())))
+    fingerprint = data["data"]
+    if fingerprint.get("present"):
+        lines.append(
+            f"数据版本：{registry.TRAIN_FILE}"
+            f"（{fingerprint.get('rows', 0)} 行，sha256 {str(fingerprint.get('sha256'))[:12]}）"
+        )
+    else:
+        lines.append(f"数据版本：{registry.TRAIN_FILE}（还没有构建）")
+    runs = data["runs"]
+    lines.append(f"最近 {len(runs)} 个 run：")
+    if runs:
+        for run in runs:
+            when = run.get("finished_at") or run.get("started_at") or "-"
+            lines.append(f"  {run['id']}  {run['kind']}  {run['status']}  {when}")
+    else:
+        lines.append("  （没有跑过）")
+    lock = data["lock"]
+    if lock.get("present"):
+        drift = lock.get("drift") or []
+        lines.append("锁文件：" + ("未发现漂移" if not drift else "；".join(drift)))
+        if lock.get("note"):
+            lines.append(f"锁文件：{lock['note']}")
+    else:
+        lines.append(f"锁文件：{lock.get('note', '缺失')}")
+    disk = data["disk"]
+    if disk.get("available"):
+        lines.append(f"可用磁盘：{disk['free_bytes'] / 1024**3:.1f} GiB")
+        if disk.get("low"):
+            lines.append(f"磁盘偏紧：{disk.get('suggestion')}")
+    return lines
+
+
+def _cmd_project_show(args: argparse.Namespace) -> int:
+    """工程概览：Spec 摘要、数据版本、最近 run、锁文件漂移与可用磁盘。"""
+    root = _project_root()
+    data = overview.project_overview(root, args.name)
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"工程 {args.name}",
+          data=data, lines=_overview_lines(data))
+    return EXIT_OK
 
 
 def _cmd_project_archive(args: argparse.Namespace) -> int:
