@@ -186,8 +186,9 @@ def test_state_file_permissions_are_owner_only(workspace: Path) -> None:
 class FakeRemote:
     """按命令内容返回脚本化响应；argv 留下来断言装了哪些东西。"""
 
-    def __init__(self, version: str = ftflow.__version__) -> None:
+    def __init__(self, version: str = ftflow.__version__, linger: str = "no") -> None:
         self.version = version
+        self.linger = linger
         self.calls: list[list[str]] = []
         self.running = False
 
@@ -200,6 +201,26 @@ class FakeRemote:
             return done("Linux|x86_64|5000000|/usr/bin/podman|/usr/bin/nvidia-smi")
         if "for p in python3.13" in command:
             return done("python3.12|3.12.3")
+        if "systemctl --user show-environment" in command:
+            return done("yes")
+        if "loginctl show-user" in command:
+            return done(self.linger)
+        if "getSockname" in command or "get sockname" in command:
+            return done("41234")
+        if "socket" in command and "print" in command:
+            return done("41234")
+        if "systemctl --user daemon-reload" in command:
+            return done()
+        if "systemctl --user enable --now" in command:
+            self.running = True
+            return done()
+        if "systemctl --user show -p MainPID" in command:
+            return done("4321")
+        if "systemctl --user is-active" in command:
+            return done("active" if self.running else "inactive")
+        if "systemctl --user stop" in command:
+            self.running = False
+            return done()
         if command.startswith("mkdir -p"):
             return done()
         if argv[0] == "scp":
@@ -283,3 +304,50 @@ def test_status_not_installed_is_not_an_error(workspace: Path,
     monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
     payload = remote.status(workspace, "gpu")
     assert payload["running"] is False and payload["installed"] is False
+
+
+def test_systemd_unit_pins_python_and_port() -> None:
+    unit = remote.systemd_unit("/usr/bin/python3.12", 43210)
+    assert "ExecStart=/usr/bin/python3.12 -m ftflow.agent.service" in unit
+    assert "--port 43210" in unit
+    assert "Environment=PYTHONPATH=%h/.ftflow/agent/src" in unit
+    assert "WantedBy=default.target" in unit
+
+
+def test_deploy_forced_systemd_writes_unit_and_enables(workspace: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote()
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+    result = remote.deploy(workspace, "gpu", unit="systemd")
+    assert result["unit"] == "systemd" and result["status"] == "ready"
+    joined = [" ".join(argv) for argv in fake.calls]
+    assert any("systemctl --user enable --now ftflow-agent.service" in c for c in joined)
+    record = remote.list_remotes(workspace)["gpu"]
+    assert record["unit"] == "systemd"
+
+
+def test_deploy_auto_falls_back_to_nohup_without_linger(workspace: Path,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote(linger="no")
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+    result = remote.deploy(workspace, "gpu", unit="auto")
+    assert result["unit"] == "nohup"
+    joined = [" ".join(argv) for argv in fake.calls]
+    assert not any("systemctl --user enable --now" in c for c in joined)
+
+
+def test_unchanged_fast_path_respects_running_unit(workspace: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    """记录说 systemd、实际在跑 nohup 时不能因为版本一致就跳过安装。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    data = remote._read(workspace)
+    data["gpu"].update({"unit": "systemd", "agent_port": 41234,
+                        "version": ftflow.__version__, "status": "ready"})
+    remote._write(workspace, data)
+    fake = FakeRemote()
+    fake.running = True
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+    result = remote.deploy(workspace, "gpu", unit="nohup")
+    assert result["action"] == "started" and result["unit"] == "nohup"

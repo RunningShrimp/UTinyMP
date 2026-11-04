@@ -241,6 +241,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--agent-port", type=int, default=0,
                           help="远端 agent 监听端口，0 表示由系统分配")
     p_remote.add_argument("--force", action="store_true", help="版本一致也重启 agent")
+    p_remote.add_argument("--unit", choices=["auto", "systemd", "nohup"], default="auto",
+                          help="自启方式：auto 有 linger 用 systemd，否则 nohup")
 
     p_deploy = add("deploy", "远程目标安装 agent 并自启（target deploy 的等价命令）")
     p_deploy.add_argument("alias", help="目标别名")
@@ -248,6 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_deploy.add_argument("--agent-port", type=int, default=0,
                           help="远端 agent 监听端口，0 表示由系统分配")
     p_deploy.add_argument("--force", action="store_true", help="版本一致也重启 agent")
+    p_deploy.add_argument("--unit", choices=["auto", "systemd", "nohup"], default="auto",
+                          help="自启方式：auto 有 linger 用 systemd，否则 nohup")
 
     p_sweep = add("sweep", "换模型/配方跑多组，失败不阻塞，出对比表")
     p_sweep.add_argument("name", help="工程名")
@@ -1111,11 +1115,12 @@ def _cmd_remote(args: argparse.Namespace) -> int:
         return EXIT_OK
     if args.action == "deploy":
         result = remote.deploy(root, args.alias, python=args.python or None,
-                               port=args.agent_port, force=args.force)
+                               port=args.agent_port, force=args.force, unit=args.unit)
         pre = result["preflight"]
         lines = [f"{args.alias}：{result['status']}（{result['action']}）",
                  f"python：{result['python']}",
                  f"agent：127.0.0.1:{result['port']}（经 SSH 隧道访问，不对外监听）",
+                 f"托管：{result.get('unit', 'nohup')}",
                  f"环境：{pre['system']} {pre['arch']}  "
                  f"磁盘 {pre['disk_kb'] // 1024} MiB  "
                  f"容器 {pre['runtime'] or '无'}  GPU {pre['gpu'] or '无'}"]

@@ -290,6 +290,56 @@ def launcher_script(python_path: str) -> str:
     )
 
 
+UNIT_NAME = "ftflow-agent.service"
+UNIT_PATH = "$HOME/.config/systemd/user/ftflow-agent.service"
+SYSTEMD_PROBE = "systemctl --user show-environment >/dev/null 2>&1 && echo yes || echo no"
+LINGER_PROBE = 'loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo no'
+
+
+def systemd_unit(python_path: str, port: int) -> str:
+    """用户级单元：只随登录会话自启，不碰系统级服务，也不用 sudo。"""
+    return (
+        "[Unit]\nDescription=ftflow agent\nAfter=network.target\n\n"
+        "[Service]\nType=simple\n"
+        "Environment=PYTHONPATH=%h/.ftflow/agent/src\n"
+        f"ExecStart={python_path} -m ftflow.agent.service "
+        f"--state %h/.ftflow/agent --serve --port {port}\n"
+        "Restart=on-failure\nRestartSec=3\n\n"
+        "[Install]\nWantedBy=default.target\n"
+    )
+
+
+def _unit_mode(target: dict[str, Any], requested: str) -> str:
+    """auto：systemd 可用且开了 linger 才用 unit，否则退回 nohup。"""
+    if requested in {"systemd", "nohup"}:
+        return requested
+    if _remote_call(target, SYSTEMD_PROBE).stdout.strip() != "yes":
+        return "nohup"
+    linger = _remote_call(target, LINGER_PROBE).stdout.strip().lower()
+    return "systemd" if linger == "yes" else "nohup"
+
+
+def _free_port(target: dict[str, Any], python_path: str) -> int:
+    code = ('import socket;s=socket.socket();s.bind(("127.0.0.1",0));'
+            'print(s.getsockname()[1])')
+    out = _remote_call(target, f"{shlex.quote(python_path)} -c {shlex.quote(code)}").stdout.strip()
+    if not out.isdigit():
+        raise FtwError(f"拿不到空闲端口：{out[:60]}", code=EXIT_ENV_PRECHECK)
+    return int(out)
+
+
+def _install_unit(target: dict[str, Any], python_path: str, port: int) -> None:
+    unit = systemd_unit(python_path, port)
+    _remote_call(
+        target,
+        f"mkdir -p $HOME/.config/systemd/user && "
+        f"printf '%s' {shlex.quote(unit)} > {UNIT_PATH}",
+        timeout=START_TIMEOUT,
+    )
+    _remote_call(target, "systemctl --user daemon-reload", timeout=START_TIMEOUT)
+    _remote_call(target, f"systemctl --user enable --now {UNIT_NAME}", timeout=START_TIMEOUT)
+
+
 def _remote_call(target: dict[str, Any], command: str,
                  timeout: int = PROBE_TIMEOUT) -> subprocess.CompletedProcess[str]:
     completed = _run(ssh_argv(target, command), timeout=timeout)
@@ -352,7 +402,7 @@ def _resolve_python(target: dict[str, Any], requested: str | None) -> str:
 
 
 def deploy(root: Path, alias: str, python: str | None = None, port: int = 0,
-           force: bool = False) -> dict[str, Any]:
+           force: bool = False, unit: str = "auto") -> dict[str, Any]:
     """装 agent 并自启；重复部署等价于升级，版本一致且健康时不动它。"""
     target = get_remote(root, alias)
     preflight = _parse_preflight(_remote_call(target, PREFLIGHT_SCRIPT).stdout)
@@ -388,36 +438,56 @@ def deploy(root: Path, alias: str, python: str | None = None, port: int = 0,
             hint="用同版本的 ftflow 重新 deploy；不要跨版本混用协议",
         )
 
+    mode = _unit_mode(target, unit)
+    if mode == "systemd" and port == 0:
+        port = _free_port(target, python_path)
+
     current = status(root, alias)
-    if current["running"] and current["version"] == ftflow.__version__ and not force:
-        _save_deploy(root, alias, target, python_path, current["port"], "ready")
-        return {"alias": alias, "status": "ready", "action": "unchanged",
+    current_unit = current.get("unit") or "nohup"
+    if (current["running"] and current["version"] == ftflow.__version__ and not force
+            and current_unit == mode):
+        _save_deploy(root, alias, target, python_path, current["port"], "ready", unit=current_unit)
+        return {"alias": alias, "status": "ready", "action": "unchanged", "unit": current_unit,
                 "python": python_path, "port": current["port"], "preflight": preflight}
 
     if current["running"]:
-        _remote_call(target, f"kill {current['pid']} 2>/dev/null || true", timeout=START_TIMEOUT)
+        if current.get("unit") == "systemd":
+            _remote_call(target, f"systemctl --user stop {UNIT_NAME} 2>/dev/null || true",
+                         timeout=START_TIMEOUT)
+        else:
+            _remote_call(target, f"kill {current['pid']} 2>/dev/null || true",
+                         timeout=START_TIMEOUT)
         _wait_stopped(target)
-    started = _remote_call(
-        target,
-        f"nohup {AGENT_LAUNCHER} --serve --port {port} >> {AGENT_ROOT}/agent.log 2>&1 & echo $!",
-        timeout=START_TIMEOUT,
-    ).stdout.strip().splitlines()
-    pid = started[-1] if started else ""
+
+    if mode == "systemd":
+        _install_unit(target, python_path, port)
+        main_pid = _remote_call(
+            target, f"systemctl --user show -p MainPID --value {UNIT_NAME}", timeout=START_TIMEOUT,
+        ).stdout.strip()
+        pid = main_pid if main_pid.isdigit() and int(main_pid) > 0 else ""
+    else:
+        started = _remote_call(
+            target,
+            f"nohup {AGENT_LAUNCHER} --serve --port {port} "
+            f">> {AGENT_ROOT}/agent.log 2>&1 & echo $!",
+            timeout=START_TIMEOUT,
+        ).stdout.strip().splitlines()
+        pid = started[-1] if started else ""
     if not pid.isdigit():
         raise FtwError("agent 启动失败：没有拿到 pid", code=EXIT_REMOTE_UNREACHABLE,
-                       hint=f"看远端 {AGENT_ROOT}/agent.log")
+                       hint=f"看远端 {AGENT_ROOT}/agent.log 或 systemctl --user status {UNIT_NAME}")
     ready = _wait_ready(target, python_path)
-    _save_deploy(root, alias, target, python_path, int(ready["port"]), "ready")
-    return {"alias": alias, "status": "ready", "action": "started", "pid": int(pid),
+    _save_deploy(root, alias, target, python_path, int(ready["port"]), "ready", unit=mode)
+    return {"alias": alias, "status": "ready", "action": "started", "pid": int(pid), "unit": mode,
             "python": python_path, "port": int(ready["port"]), "preflight": preflight}
 
 
 def _save_deploy(root: Path, alias: str, target: dict[str, Any], python_path: str,
-                 agent_port: int, state: str) -> None:
+                 agent_port: int, state: str, unit: str = "nohup") -> None:
     """`port` 是 SSH 端口，`agent_port` 才是 agent 监听端口：两者不能互相覆盖。"""
     data = _read(root)
     record = dict(data[alias])
-    record.update({"python": python_path, "agent_port": agent_port,
+    record.update({"python": python_path, "agent_port": agent_port, "unit": unit,
                    "version": ftflow.__version__, "status": state,
                    "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
     data[alias] = record
@@ -484,6 +554,13 @@ def _health_ok(target: dict[str, Any], python_path: str, port: int) -> bool:
 def status(root: Path, alias: str) -> dict[str, Any]:
     """远端 agent 的运行状态；连不上时按 PRD 退 13，不假装「没在跑」。"""
     target = get_remote(root, alias)
+    if target.get("unit") == "systemd":
+        active = _run(ssh_argv(target, f"systemctl --user is-active {UNIT_NAME}"))
+        state = (active.stdout or "").strip() or (active.stderr or "").strip()
+        if state != "active":
+            return {"alias": alias, "running": False, "installed": True, "pid": 0,
+                    "port": target.get("agent_port", 0), "version": target.get("version"),
+                    "unit": "systemd", "state": state}
     completed = _run(ssh_argv(target, f"{AGENT_LAUNCHER} --status"))
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
@@ -495,4 +572,5 @@ def status(root: Path, alias: str) -> dict[str, Any]:
         raise FtwError(f"查询 agent 状态失败：{message}", code=code, hint=_failure_hint(code))
     payload = _parse_json(completed.stdout, "状态查询")
     payload["alias"] = alias
+    payload["unit"] = target.get("unit") or "nohup"
     return payload
