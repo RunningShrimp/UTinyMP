@@ -59,6 +59,7 @@ supervisor 被误杀（`kill -9`）后再 `ftflow daemon start`：它会扫 `sta
 工程归档与恢复（代码与配置进 git，数据与实验不进）：
 
 ```bash
+uv run ftflow project show demo                  # Spec 摘要、数据版本、最近 run、锁文件漂移、可用磁盘
 uv run ftflow project archive demo --yes        # 看 diff → 提交 → 打 archive/<日期> tag
 uv run ftflow project restore demo archive/2026-11-04 --yes   # 只恢复代码与配置
 uv run ftflow project unarchive demo            # 取消归档标记（tag 保留）
@@ -108,7 +109,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `project list|archive|unarchive|restore` / `retry` / `stop` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `project list|show|archive|unarchive|restore` / `retry` / `stop` / `save` / `archive` / `image build`
 
 ## 开发
 

@@ -31,7 +31,7 @@
 
 | 判据 | 证据 |
 | --- | --- |
-| M2 | `--detach` 断终端不中断；重启 3 次策略生效；`project list` 可见 git 状态（§13）——四条均已达成（0.5B 10 步冒烟步骤见 `docs/guide/local-training-smoke.md`）；daemon 误杀后重新接管（容器不重启）已实测 |
+| M2 | `--detach` 断终端不中断；重启 3 次策略生效；`project list` 可见 git 状态（§13）；`project show` 可见 Spec、数据与漂移——五条均已达成（0.5B 10 步冒烟步骤见 `docs/guide/local-training-smoke.md`）；daemon 误杀后重新接管（容器不重启）已实测 |
 | 自愈 | 只改白名单参数，越界转人工 | **已达成**：OOM 才自愈，改 `batch_size`/`grad_accum`/`cutoff_len` 三项并写 before/after；白名单用尽则停下等审批（退出码 6），不擅自改方法/精度/模型 |
 | 归档与恢复 | 归档有 diff 与确认；恢复只动代码与配置；缺数据给命令 | **已达成**：`ftflow project archive` 先列未提交改动、人确认后提交并打 `archive/<日期>` tag，登记表记状态与数据指纹；`ftflow project restore <name> <tag>` 只恢复已跟踪文件，数据缺失或对不上时给 `ftflow agent data <name> --collect` / `ftflow import` 命令 |
 | 容器 | 本机容器 CPU 冒烟，GPU 只承诺 Linux+NVIDIA |
@@ -43,7 +43,7 @@
 | US-MGR-001 一键后台启动 | 已实现 | `--detach` 起独立会话；同工程并发退 17（`core/locks.py` 的 flock 锁表）；podman 缺失退 16 |
 | US-MGR-002 后台监督与状态 | 已实现 | 心跳（`state/heartbeat/<job>.json`）、`ftflow stop`（SIGTERM→10 秒→SIGKILL→cancelled）、`ftflow logs <job-id> -f`、`ftflow status --watch` 已落地；常驻 supervisor 由 `ftflow daemon start/stop/status` 管：status 给 PID、托管任务数、各任务容器 ID 与最近心跳，误杀后重新 start 扫 `state/` 接管（已在跑的容器不重启，只重新挂心跳），stop 只停 supervisor 不动在跑的任务 |
 | US-MGR-003 自动重启与 Agent 诊断 | 已实现 | 有界重启已实现（读 `runtime.restart.max` 与 `backoff_s`，退避 10/30/60，重启写审计，耗尽出 `diagnosis.md`）；白名单自愈已实现：日志命中 OOM 时按白名单改 `batch_size` 减半、`grad_accum` 翻倍、`cutoff_len` 降到上限内，Spec 与配方一起改，每次改动写 before/after 与理由（`recovery.json` + 任务事件 + `git diff`）；白名单内没得改了就停下等人工审批，退出码 6，`diagnosis.md` 写明要人决定 |
-| US-MGR-004 工程列表与健康 | 已实现 | `ftflow project list`（`ftflow list` 是同一入口）每行给出名称、阶段（empty/data/trained/evaluated/invalid）、最近 run 状态、磁盘占用、git 是否干净、最近提交时间；`--json` 给结构化字段 |
+| US-MGR-004 工程列表与健康 | 已实现 | `ftflow project list`（`ftflow list` 是同一入口）每行给出名称、阶段（empty/data/trained/evaluated/invalid）、最近 run 状态、磁盘占用、git 是否干净、最近提交时间；`ftflow project show <name>` 给 Spec 摘要、数据版本指纹、最近 5 个 run、锁文件漂移（生成器版本/模板 hash/引擎版本）与可用磁盘（低于 10 GB 给清理建议）；`--json` 给结构化字段 |
 | US-MGR-005 归档、恢复与 git 版本 | 部分实现 | 生成即 git init + 首提交、`ftflow save` 已实现；`ftflow project archive\|unarchive\|restore` 已实现：归档先给 diff、人确认后提交并打 `archive/<日期>` tag（同日重名加序号），登记表 `registry/projects.yaml` 记状态/tag/数据版本指纹；restore 只恢复代码与配置（数据与实验不动），按指纹校验数据，缺数据给拉取命令；**pre-commit 拒绝大文件未实现** |
 | US-MGR-006 容器化执行 | 部分实现 | `ftflow image build` 与 `run --container` 可用；镜像未钉 digest、CDI GPU 参数与 macOS「容器内只有 CPU」提示未做 |
 
