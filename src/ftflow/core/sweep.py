@@ -1,7 +1,11 @@
 """M4：sweep —— 固定 Spec，换模型或配方跑多组，失败不阻塞，重跑跳过成功组合。
 
-每组一个 experiments/exp-<NNN>/：recipe.yaml（改 model 与 output_dir）、train.log、
-result.json、adapter/。组合键由 models+recipes 内容算 sha256 前 8 位，重跑同一组即续跑。
+每组一个 experiments/sweeps/<key>/exp-<NNN>/：recipe.yaml（改 model 与 output_dir）、
+train.log、result.json、adapter/。组合键由 models+recipes 内容算 sha256 前 8 位。
+
+两处隔离（别让结果串味）：
+- 目录放在 experiments/sweeps/<key>/ 下，不与正常训练的 experiments/exp-<NNN>/ 撞号；
+- 跳过与否看「模型 + 配方」是否与当前组合一致，只看槽位编号会把别的模型的结果当自己的。
 """
 
 from __future__ import annotations
@@ -48,19 +52,22 @@ def sweep_key(models: list[str], recipes: list[str]) -> str:
 
 
 def plan(project_dir: Path, models: list[str], recipes: list[str]) -> list[Combo]:
+    """列出组合；每个组合的目录挂在自己的 sweep 键下，与正常训练不共用目录。"""
     for name in recipes:
         if not (project_dir / "recipes" / f"{name}.yaml").is_file():
             available = sorted(p.stem for p in (project_dir / "recipes").glob("*.yaml"))
             raise FtwError(
                 f"配方不存在：{name}", hint=f"可用配方：{', '.join(available) or '无'}"
             )
+    key = sweep_key(models, recipes)
     combos: list[Combo] = []
     index = 0
     for model in models:
         for recipe in recipes:
             index += 1
             exp_id = f"exp-{index:03d}"
-            combos.append(Combo(index, model, recipe, exp_id, project_dir / "experiments" / exp_id))
+            exp_dir = project_dir / SWEEPS_DIR / key / exp_id
+            combos.append(Combo(index, model, recipe, exp_id, exp_dir))
     return combos
 
 
@@ -68,7 +75,7 @@ def _write_recipe(project_dir: Path, combo: Combo) -> Path:
     source = project_dir / "recipes" / f"{combo.recipe}.yaml"
     recipe = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
     recipe["model_name_or_path"] = combo.model
-    recipe["output_dir"] = str(Path("experiments") / combo.exp_id / "adapter")
+    recipe["output_dir"] = str(combo.exp_dir.relative_to(project_dir) / "adapter")
     target = combo.exp_dir / "recipe.yaml"
     target.write_text(yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return target
@@ -91,6 +98,22 @@ def short_model(model: str) -> str:
     if path.name in {"master", "main"} and path.parent.name == "snapshots":
         return path.parent.parent.name
     return path.name if path.is_absolute() else model
+
+
+def _same_combo(previous: dict[str, Any], combo: Combo) -> bool:
+    """是不是同一个组合：模型与配方都要对得上，槽位编号不算。"""
+    return previous.get("model") == combo.model and previous.get("recipe") == combo.recipe
+
+
+def _read_result(path: Path) -> dict[str, Any]:
+    """读上次的 result.json；坏文件当没有，不让审计式检查崩掉。"""
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 def render_report(summary: dict[str, Any]) -> str:
@@ -145,12 +168,11 @@ def run(
     for combo in combos:
         combo.exp_dir.mkdir(parents=True, exist_ok=True)
         result_path = combo.exp_dir / RESULT_FILE
-        if result_path.is_file():
-            previous = json.loads(result_path.read_text(encoding="utf-8"))
-            if previous.get("status") == "succeeded":
-                log(f"{combo.exp_id}  跳过（已完成）")
-                records.append(previous)
-                continue
+        previous = _read_result(result_path)
+        if previous.get("status") == "succeeded" and _same_combo(previous, combo):
+            log(f"{combo.exp_id}  跳过（已完成）")
+            records.append(previous)
+            continue
         recipe_file = _write_recipe(project_dir, combo)
         started = time.time()
         with (combo.exp_dir / "train.log").open("w", encoding="utf-8") as handle:

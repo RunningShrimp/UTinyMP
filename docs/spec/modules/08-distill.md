@@ -29,11 +29,31 @@
 
 ## 验收
 
-| 判据 | 证据 |
-| --- | --- |
-| M6 | 20 条合成 + 入训冒烟；成本报告可查（§13） |
-| 续跑 | 断点后重跑不重复计费 |
-| M6 首日 | 验证 LLaMA-Factory 对 reasoning 字段的支持 |
+| 判据 | 证据 | 状态 |
+| --- | --- | --- |
+| M6 | 20 条合成 + 入训冒烟；成本报告可查（§13） | 部分：引擎、缓存续跑、质量闸门、打包已实现并有 33 个用例（`tests/test_distill.py`）；真实教师 API 未验（无 key），用 fixture 回放验证 |
+| 续跑 | 断点后重跑不重复计费 | 已达成：缓存键 = 输入 + prompt 版本 + 教师模型 + 采样参数；重跑 `cached=3`、0 次教师调用 |
+| M6 首日 | 验证 LLaMA-Factory 对 reasoning 字段的支持 | **未完成**：训练机未跑，引擎对 `reasoning_content` 的字段支持待实测；当前打包按 chat schema 把 `reasoning_content` 放在 assistant 消息里 |
+
+## 实现状态（2026-11-04）
+
+| 故事 | 状态 | 位置 |
+| --- | --- | --- |
+| US-DISTILL-001 配置教师与预算 | 已实现 | `src/ftflow/runtime/distill.py` 的 `estimate` / `load_teacher`；单价表带来源与核验日期，可被 teacher.yaml 覆盖 |
+| US-DISTILL-002 单条冒烟 | 已实现 | `run(limit=N)`；退避 1/4/16 s，超时标失败继续下一条 |
+| US-DISTILL-003 批量合成与断点续跑 | 已实现 | 缓存续跑、`status` 不发网络请求、429 遵守 Retry-After（>300 s 退 15） |
+| US-DISTILL-004 思考链捕获与降级 | 已实现 | `trace_source` = raw/summary/none；`truncated` 默认不入选 |
+| US-DISTILL-005 质量闸门 | 已实现 | 可执行验证 + 独立评委（judge 与 teacher 同模型拒绝启用，退 2）；通过率不足退 5 |
+| US-DISTILL-006 入库与入训 | 已实现 | `package_dataset` 产出 `datasets/processed/vNNN/dataset.jsonl` + `dataset.yaml`（记蒸馏来源与筛选条件） |
+| US-DISTILL-007 在线蒸馏 | 未实现 | v0.2 / M9 |
+
+CLI：`ftflow distill plan|run|status|report|build`（退出码 0/2/5/6/14/15）。
+教师配置在生成工程的 `distill/teacher.yaml`；只写环境变量名，绝不写真实密钥。
+无 key 时用 `--fixture <录制的 JSONL>` 回放，判据与真机一致。
+
+冒烟命令（AGENTS §1.2）：先把 `distill/teacher.yaml` 的 `provider` 改成 `ollama`
+（本地教师无 key 也能估），再 `distill plan` / `run --limit 3 --fixture <JSONL>` /
+`status` / `build --version v001`。模板自带 2 条种子，重跑的缓存命中数是 `cached=2`。
 
 ## 用户故事（原文）
 

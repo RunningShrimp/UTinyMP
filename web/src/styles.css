@@ -138,6 +138,13 @@ button:hover {
   border-color: #c7d2fe;
 }
 
+/* 工程名可能很长：截断，别把 valid 徽标挤出侧栏。 */
+.project-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .badge {
   border-radius: 999px;
   padding: 1px 8px;

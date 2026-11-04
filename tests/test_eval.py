@@ -1,10 +1,15 @@
-"""评测命令：生成物缺失报错、解释器由 FTFLOW_PYTHON 决定。"""
+"""评测命令：生成物缺失报错、解释器由 FTFLOW_PYTHON 决定；生成物的输入校验。"""
 
 from __future__ import annotations
 
+import importlib.util
+import sys
+import types
 from pathlib import Path
+from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
 from ftflow.core import runner
 from ftflow.core.errors import FtwError
@@ -62,3 +67,85 @@ def test_serve_rejects_bad_port(tmp_path: Path) -> None:
     with pytest.raises(FtwError) as caught:
         runner.describe_serve(project, 70000)
     assert caught.value.code == 2
+
+
+def test_eval_script_accepts_adapter_option(tmp_path: Path) -> None:
+    """sweep 的 adapter 在 experiments/sweeps/<key>/exp-NNN/，评测要能指过去。"""
+    project = make(tmp_path)
+    body = (project / "eval.py").read_text(encoding="utf-8")
+    assert '"--adapter"' in body
+    assert 'DEFAULT_ADAPTER = "artifacts/adapters"' in body
+
+
+def _stub_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """生成物依赖 torch/transformers/peft；测试只关心请求校验，装桩即可。"""
+    torch = types.ModuleType("torch")
+
+    class _NoGrad:
+        def __enter__(self) -> None:
+            return None
+
+        def __exit__(self, *args: object) -> bool:
+            return False
+
+    torch.no_grad = _NoGrad  # type: ignore[attr-defined]
+    torch.cuda = types.SimpleNamespace(OutOfMemoryError=RuntimeError)  # type: ignore[attr-defined]
+    torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
+    peft = types.ModuleType("peft")
+    peft.PeftModel = type("PeftModel", (), {})  # type: ignore[attr-defined]
+    transformers = types.ModuleType("transformers")
+    transformers.AutoModelForCausalLM = type("AutoModelForCausalLM", (), {})  # type: ignore[attr-defined]
+    transformers.AutoTokenizer = type("AutoTokenizer", (), {})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "peft", peft)
+    monkeypatch.setitem(sys.modules, "transformers", transformers)
+
+
+def serve_client(project: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    _stub_modules(monkeypatch)
+    path = project / "serve" / "app.py"
+    spec = importlib.util.spec_from_file_location("ftflow_generated_serve_app", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    # 先登记进 sys.modules：FastAPI 解析注解时按模块名找 Pydantic 模型
+    monkeypatch.setitem(sys.modules, "ftflow_generated_serve_app", module)
+    spec.loader.exec_module(module)
+    return TestClient(module.app)
+
+
+def test_serve_rejects_invalid_chat_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非法输入要回 4xx，不能进模型再抛 500（AGENTS §2.4 #1）。"""
+    project = make(tmp_path)
+    client = serve_client(project, monkeypatch)
+    ok = {"messages": [{"role": "user", "content": "你好"}]}
+    assert client.post("/v1/chat/completions", json={**ok, "max_tokens": -5}).status_code == 422
+    assert client.post(
+        "/v1/chat/completions", json={**ok, "max_tokens": 1000000000}
+    ).status_code == 422
+    assert client.post(
+        "/v1/chat/completions", json={**ok, "temperature": 1e9}
+    ).status_code == 422
+    assert client.post("/v1/chat/completions", json={"messages": []}).status_code == 422
+    bad_role = {"messages": [{"role": "wizard", "content": "你好"}]}
+    assert client.post("/v1/chat/completions", json=bad_role).status_code == 422
+    empty = {"messages": [{"role": "user", "content": ""}]}
+    assert client.post("/v1/chat/completions", json=empty).status_code == 422
+
+
+def test_serve_rejects_oversized_body(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = make(tmp_path)
+    client = serve_client(project, monkeypatch)
+    payload: dict[str, Any] = {
+        "messages": [{"role": "user", "content": "字" * 70000}],
+    }
+    assert client.post("/v1/chat/completions", json=payload).status_code == 413
+
+
+def test_serve_health_is_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    project = make(tmp_path)
+    client = serve_client(project, monkeypatch)
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"

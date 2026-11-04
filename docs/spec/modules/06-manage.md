@@ -35,6 +35,17 @@
 | 自愈 | 只改白名单参数，越界转人工 |
 | 容器 | 本机容器 CPU 冒烟，GPU 只承诺 Linux+NVIDIA |
 
+## 实现状态（2026-11-04）
+
+| 故事 | 状态 | 说明 |
+| --- | --- | --- |
+| US-MGR-001 一键后台启动 | 已实现 | `--detach` 起独立会话；同工程并发退 17（`core/locks.py` 的 flock 锁表）；podman 缺失退 16 |
+| US-MGR-002 后台监督与状态 | 部分实现 | 心跳（`state/heartbeat/<job>.json`）、`ftflow stop`（SIGTERM→10 秒→SIGKILL→cancelled）已落地；`ftflow daemon start/stop/status`、日志 `-f` 跟随未实现 |
+| US-MGR-003 自动重启与 Agent 诊断 | 部分实现 | 有界重启已实现（读 `runtime.restart.max` 与 `backoff_s`，退避 10/30/60，重启写审计，耗尽出 `diagnosis.md`）；Agent 白名单自愈未实现（需要 Agent 模块） |
+| US-MGR-004 工程列表与健康 | 部分实现 | `ftflow list` 列工程；`ftflow project list`（含 git 状态、磁盘、最近提交）未实现 |
+| US-MGR-005 归档、恢复与 git 版本 | 部分实现 | 生成即 git init + 首提交、`ftflow save` / `ftflow archive` 已实现；`restore` 与归档登记表未实现 |
+| US-MGR-006 容器化执行 | 部分实现 | `ftflow image build` 与 `run --container` 可用；镜像未钉 digest、CDI GPU 参数与 macOS「容器内只有 CPU」提示未做 |
+
 ## 用户故事（原文）
 
 #### US-MGR-001 一键后台启动（P0）

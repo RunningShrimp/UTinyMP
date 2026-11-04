@@ -1,4 +1,4 @@
-"""Web 控制面：只读 API 与 token 校验。"""
+"""Web 控制面：只读 API、Problem Details、分页与路径边界。"""
 
 from __future__ import annotations
 
@@ -10,6 +10,9 @@ from fastapi.testclient import TestClient
 from ftflow.api.app import create_app
 from ftflow.core import jobs
 from ftflow.core.workspace import init_workspace, new_project
+
+# 造出「全局最近 N 条」窗口之外的工程任务，需要 N 以上的其它工程任务。
+FILLER_JOB_COUNT = 205
 
 
 @pytest.fixture()
@@ -33,9 +36,61 @@ def test_projects_list(workspace: Path) -> None:
     assert body["projects"][0]["valid"] is True
 
 
+def test_projects_list_is_summary_not_full_spec(workspace: Path) -> None:
+    """列表只给摘要：完整 Spec 走详情接口，否则响应随工程数线性膨胀。"""
+    client = TestClient(create_app(workspace))
+    item = client.get("/api/projects").json()["projects"][0]
+    assert set(item) == {"name", "valid", "version", "goal", "error_count"}
+    detail = client.get("/api/projects/demo").json()
+    assert detail["spec"]["metadata"]["name"] == "demo"
+
+
+def test_projects_list_paginates_with_cursor(workspace: Path) -> None:
+    for index in range(3):
+        new_project(workspace, f"demo{index}", "客服", None)
+    client = TestClient(create_app(workspace))
+    first = client.get("/api/projects?limit=2").json()
+    assert [item["name"] for item in first["projects"]] == ["demo", "demo0"]
+    assert first["total"] == 4
+    assert first["next_cursor"]
+    second = client.get(f"/api/projects?limit=2&cursor={first['next_cursor']}").json()
+    assert [item["name"] for item in second["projects"]] == ["demo1", "demo2"]
+    assert second["next_cursor"] is None
+
+
+def test_projects_list_rejects_unknown_sort_field(workspace: Path) -> None:
+    """排序字段走白名单：不能拿查询串里的任意字段名去排。"""
+    client = TestClient(create_app(workspace))
+    response = client.get("/api/projects?sort=goal")
+    assert response.status_code == 400
+    assert response.json()["type"] == "urn:ftflow:error:bad-request"
+
+
+def test_projects_list_filters_by_valid(workspace: Path) -> None:
+    path = workspace / "projects" / "demo" / "project.yaml"
+    path.write_text("metadata: [broken\n", encoding="utf-8")
+    client = TestClient(create_app(workspace))
+    invalid = client.get("/api/projects?valid=false").json()
+    assert [item["name"] for item in invalid["projects"]] == ["demo"]
+    assert invalid["projects"][0]["error_count"] >= 1
+    assert client.get("/api/projects?valid=true").json()["projects"] == []
+
+
 def test_missing_project_404(workspace: Path) -> None:
     client = TestClient(create_app(workspace))
     assert client.get("/api/projects/nope").status_code == 404
+
+
+def test_project_name_cannot_escape_projects_dir(workspace: Path) -> None:
+    """``..`` 之类的名字必须被挡住，不能读到 projects/ 之外的文件。"""
+    (workspace / "project.yaml").write_text("apiVersion: ftflow/v1\n", encoding="utf-8")
+    client = TestClient(create_app(workspace))
+    # 客户端会把裸 ``..`` 规范化掉，编码形式才会真正进到路由处理。
+    encoded = client.get("/api/projects/%2e%2e")
+    assert encoded.status_code == 404
+    assert encoded.json()["detail"] == "工程不存在：.."
+    assert client.get("/api/projects/..").status_code == 404
+    assert client.get("/api/projects/%2e%2e/jobs").status_code == 404
 
 
 def test_jobs_filtered_by_project(workspace: Path) -> None:
@@ -52,12 +107,106 @@ def test_jobs_filtered_by_project(workspace: Path) -> None:
     assert client.get("/api/projects/demo/jobs/job-9").status_code == 404
 
 
+def test_old_project_jobs_not_lost_behind_global_window(workspace: Path) -> None:
+    """工程的旧任务不能被别的工程挤出「全局最近 200 条」窗口。"""
+    jobs.create_job(
+        workspace, "job-0000", "demo", "data.build", "python build_data.py", "state/logs/a.log"
+    )
+    for index in range(1, FILLER_JOB_COUNT + 1):
+        jobs.create_job(
+            workspace,
+            f"job-{index:04d}",
+            "other",
+            "data.build",
+            "python build_data.py",
+            "state/logs/other.log",
+        )
+    client = TestClient(create_app(workspace))
+    rows = client.get("/api/projects/demo/jobs").json()["jobs"]
+    assert [row["id"] for row in rows] == ["job-0000"]
+
+
 def test_token_required(workspace: Path) -> None:
     client = TestClient(create_app(workspace, token="s3cret"))
     assert client.get("/api/projects").status_code == 401
     ok = client.get("/api/projects", headers={"Authorization": "Bearer s3cret"})
     assert ok.status_code == 200
     assert client.get("/api/health").status_code == 200
+
+
+def test_errors_are_problem_details(workspace: Path) -> None:
+    """错误一律 Problem Details：type/title/status/detail/instance 齐全。"""
+    client = TestClient(create_app(workspace, token="s3cret"))
+    denied = client.get("/api/projects")
+    assert denied.status_code == 401
+    assert denied.json() == {
+        "type": "urn:ftflow:error:unauthorized",
+        "title": "未授权",
+        "status": 401,
+        "detail": "未授权",
+        "instance": "/api/projects",
+    }
+
+    missing = client.get("/api/projects/nope", headers={"Authorization": "Bearer s3cret"})
+    assert missing.status_code == 404
+    body = missing.json()
+    assert body["type"] == "urn:ftflow:error:not-found"
+    assert body["title"] == "资源不存在"
+    assert body["status"] == 404
+    assert body["detail"] == "工程不存在：nope"
+    assert body["instance"] == "/api/projects/nope"
+
+
+def test_request_validation_error_is_problem_details(workspace: Path) -> None:
+    client = TestClient(create_app(workspace))
+    response = client.get("/api/projects?limit=9999")
+    assert response.status_code == 422
+    body = response.json()
+    assert body["type"] == "urn:ftflow:error:validation"
+    assert body["status"] == 422
+    assert body["instance"] == "/api/projects"
+    assert body["detail"]
+
+
+def test_unknown_route_is_problem_details(workspace: Path) -> None:
+    client = TestClient(create_app(workspace))
+    body = client.get("/api/nope").json()
+    assert body["type"] == "urn:ftflow:error:not-found"
+    assert body["instance"] == "/api/nope"
+
+
+def test_health_hides_absolute_path_when_token_configured(workspace: Path) -> None:
+    """配了 token 就不能把本机工作区路径发给任何能连到端口的人。"""
+    client = TestClient(create_app(workspace, token="s3cret"))
+    body = client.get("/api/health").json()
+    assert body["ok"] is True
+    assert body["version"]
+    assert body["root"] == workspace.name
+    assert str(workspace) not in body["root"]
+
+
+def test_openapi_docs_disabled_when_token_configured(workspace: Path) -> None:
+    """带 token 时接口清单不能匿名可读。"""
+    guarded = TestClient(create_app(workspace, token="s3cret"))
+    assert guarded.get("/openapi.json").status_code == 404
+    assert guarded.get("/docs").status_code == 404
+    assert guarded.get("/redoc").status_code == 404
+    local = TestClient(create_app(workspace))
+    assert local.get("/openapi.json").status_code == 200
+
+
+def test_spec_errors_use_relative_loc(workspace: Path) -> None:
+    """校验错误里的 loc 是相对工作区的路径，不带本机绝对路径。"""
+    path = workspace / "projects" / "demo" / "project.yaml"
+    path.write_text("metadata: [broken\n", encoding="utf-8")
+    client = TestClient(create_app(workspace))
+    body = client.get("/api/projects/demo").json()
+    assert body["valid"] is False
+    assert body["errors"]
+    for error in body["errors"]:
+        assert str(workspace) not in error["loc"]
+        assert str(workspace) not in error["message"]
+    assert body["errors"][0]["loc"] == "projects/demo/project.yaml"
 
 
 def test_static_frontend_mounted(workspace: Path, tmp_path: Path) -> None:

@@ -2,10 +2,13 @@ import { useCallback, useEffect, useState } from "react";
 import {
   fetchHealth,
   fetchJobs,
+  fetchProject,
   fetchProjects,
   type Health,
   type Job,
-  type ProjectEntry,
+  type JsonObject,
+  type ProjectDetail,
+  type ProjectSummary,
 } from "./lib/api";
 
 const TOKEN_KEY = "ftflow.token";
@@ -21,11 +24,20 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 管线步骤的参数原样展示：参数是 dict，键值对拼成一行即可。 */
+function paramsText(params: JsonObject | null): string {
+  if (!params) return "";
+  return Object.entries(params)
+    .map(([key, value]) => `${key}=${String(value)}`)
+    .join(" ");
+}
+
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) ?? "");
   const [health, setHealth] = useState<Health | null>(null);
-  const [projects, setProjects] = useState<ProjectEntry[]>([]);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
+  const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -59,13 +71,16 @@ export default function App() {
 
   useEffect(() => {
     if (!selected) {
+      setDetail(null);
       setJobs([]);
       return;
     }
     let alive = true;
-    fetchJobs(selected, token)
-      .then((rows) => {
-        if (alive) setJobs(rows);
+    Promise.all([fetchProject(selected, token), fetchJobs(selected, token)])
+      .then(([nextDetail, nextJobs]) => {
+        if (!alive) return;
+        setDetail(nextDetail);
+        setJobs(nextJobs);
       })
       .catch((caught: unknown) => {
         if (alive) setError(errorText(caught));
@@ -80,12 +95,10 @@ export default function App() {
     localStorage.setItem(TOKEN_KEY, value);
   }
 
-  const current = projects.find((entry) => entry.name === selected) ?? null;
-  const spec = current?.spec ?? null;
-  const backend = spec?.training?.backend;
-  const backendText = backend
-    ? `${backend.strategy ?? "—"}${backend.candidates?.length ? ` · ${backend.candidates.join(", ")}` : ""}`
-    : "—";
+  const summary = projects.find((entry) => entry.name === selected) ?? null;
+  const spec = detail?.spec ?? null;
+  const step = spec?.training.steps[0] ?? null;
+  const pipeline = spec?.data.pipeline ?? [];
 
   return (
     <>
@@ -123,10 +136,10 @@ export default function App() {
                 onClick={() => setSelected(entry.name)}
               >
                 <span className={entry.valid ? "dot ok" : "dot bad"} />
-                <span>{entry.name}</span>
+                <span className="project-name">{entry.name}</span>
                 <span className="spacer" />
                 <span className={`badge ${entry.valid ? "ok" : "bad"}`}>
-                  {entry.valid ? "valid" : "invalid"}
+                  {entry.valid ? "valid" : `invalid (${entry.error_count})`}
                 </span>
               </button>
             ))
@@ -136,54 +149,63 @@ export default function App() {
         <main className="content">
           {error ? <p className="banner" style={{ color: "var(--bad)" }}>{error}</p> : null}
 
-          {!current ? (
+          {!summary ? (
             <div className="empty">选择左侧工程查看 Spec 与任务；写操作仍走 CLI。</div>
           ) : (
             <>
-              <h1>{current.name}</h1>
+              <h1>{summary.name}</h1>
               <p className="banner">
-                {health ? `控制面根目录 ${health.root}` : ""} · 只读视图，运行/训练请在终端执行
+                {health?.root ? `控制面根目录 ${health.root} · ` : ""}
+                只读视图，运行/训练请在终端执行
               </p>
 
               <section className="card">
                 <h3>基本信息</h3>
                 <dl className="kv">
                   <dt>模型</dt>
-                  <dd className="mono">{spec?.model?.id ?? "—"}</dd>
+                  <dd className="mono">{spec?.model.id || "—"}</dd>
                   <dt>训练</dt>
                   <dd>
-                    {spec?.training?.task ?? "—"} / {spec?.training?.method ?? "—"}
+                    {step ? `${step.task} / ${step.method}` : "—"}
                   </dd>
                   <dt>后端</dt>
-                  <dd>{backendText}</dd>
+                  <dd className="mono">{step?.backend ?? "—"}</dd>
+                  <dt>版本</dt>
+                  <dd className="mono">{summary.version ?? "—"}</dd>
+                  <dt>目标</dt>
+                  <dd>{summary.goal ?? "—"}</dd>
                   <dt>apiVersion</dt>
-                  <dd className="mono">{spec?.apiVersion ?? "—"}</dd>
+                  <dd className="mono">{spec?.apiVersion || "—"}</dd>
                 </dl>
               </section>
 
               <section className="card">
                 <h3>数据管线</h3>
-                {spec?.data?.pipeline?.length ? (
+                {pipeline.length === 0 ? (
+                  <p className="muted">未配置管线。</p>
+                ) : (
                   <div className="chips">
-                    {spec.data.pipeline.map((step) => (
-                      <span className="chip" key={step.id}>
-                        {step.id}
-                        <span className="muted"> · {step.type}</span>
+                    {pipeline.map((item) => (
+                      <span className="chip" key={item.id}>
+                        {item.id}
+                        {paramsText(item.params) ? (
+                          <span className="muted"> · {paramsText(item.params)}</span>
+                        ) : null}
                       </span>
                     ))}
                   </div>
-                ) : (
-                  <p className="muted">未配置管线。</p>
                 )}
               </section>
 
               <section className="card">
                 <h3>Spec 校验</h3>
-                {current.valid ? (
+                {!detail ? (
+                  <p className="muted">读取中…</p>
+                ) : detail.valid ? (
                   <p style={{ color: "var(--ok)", margin: 0 }}>通过</p>
                 ) : (
                   <ul className="errors">
-                    {current.errors.map((item) => (
+                    {detail.errors.map((item) => (
                       <li key={`${item.loc}:${item.message}`}>
                         <span className="mono">{item.loc}</span> — {item.message}
                       </li>
@@ -195,7 +217,7 @@ export default function App() {
               <section className="card">
                 <h3>任务（最近 {jobs.length} 条）</h3>
                 {jobs.length === 0 ? (
-                  <p className="muted">还没有任务。`ftflow run {current.name}` 后会出现在这里。</p>
+                  <p className="muted">还没有任务。`ftflow run {summary.name}` 后会出现在这里。</p>
                 ) : (
                   <table>
                     <thead>

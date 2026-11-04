@@ -26,10 +26,14 @@ def test_init_creates_skeleton(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         assert (tmp_path / rel).is_dir()
 
 
-def test_init_is_idempotent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_init_refuses_existing_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PRD US-WS-001：已有 workspace 时再次 init 拒绝，退出码 2，提示 --force。"""
     monkeypatch.chdir(tmp_path)
     assert main(["init"]) == 0
-    assert main(["init"]) == 0
+    assert main(["init"]) == 2
+    assert main(["init", "--force"]) == 0
 
 
 def test_new_then_validate_ok(workspace: Path) -> None:
@@ -202,6 +206,17 @@ def test_eval_runs_generated_script(
     workspace: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert main(["new", "demo"]) == 0
+    # 评测前先构建数据：泄漏审计在缺 train/valid/test 时 fail-closed（R2）
+    raw = workspace / "projects" / "demo" / "datasets" / "source" / "raw.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"question": f"订单 {1000 + index} 到哪了？", "answer": f"订单 {1000 + index} 已发货。"}
+        for index in range(20)
+    ]
+    raw.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    assert main(["run", "demo"]) == 0
     fake = workspace / "fake-python"
     fake.write_text(
         "#!/bin/sh\nmkdir -p reports\necho '{\"ok\": true}' > reports/evaluation.json\n",

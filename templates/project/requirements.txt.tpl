@@ -1,11 +1,20 @@
-# 数据段：本机即可安装与运行
-pyyaml==6.0.2
+# 依赖按段分组，段标记格式 `# --- name ---`：ftflow verify 按段检查钉死情况（G4）。
+# 版本来源：uv.lock（fastapi/uvicorn/pydantic/pyyaml）与本机实测
+# （LLaMA-Factory 0.9.5 + torch 2.15.0，见 AGENTS §1.1 训练环境）。
 
-# 推理段：M3 实测（serve/app.py 用）
+# --- base: 数据管线 ---
+# 数据构建只要 PyYAML，CPU 干净 venv 就能装。
+pyyaml==6.0.3
+
+# --- train ---
+# 训练与评测段：装在训练环境（Linux + NVIDIA），本机 MPS 冒烟同理。
+llamafactory==0.9.5
+torch==2.15.0
+transformers==5.6.0
+peft==0.18.1
+
+# --- serve ---
+# 推理服务段：serve/app.py 直接 import 这几个包。
 fastapi==0.162.0
 uvicorn==0.54.0
-
-# 训练段：M2 实测（训练机镜像内安装，勿在平台 venv 手改）
-# llamafactory==0.9.5
-# torch==2.15.0
-# transformers==5.6.0
+pydantic==2.14.2

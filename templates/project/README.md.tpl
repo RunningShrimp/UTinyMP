@@ -10,15 +10,20 @@ python build_data.py
 bash launch.sh --dry-run
 ```
 
-`launch.sh` 不带 `--dry-run` 时会调用 `llamafactory-cli train recipes/llamafactory_sft.yaml`，需要 GPU 环境与 LLaMA-Factory；本机没有时可以只跑到 `--dry-run`。
+第三条是**干跑**：它只打印将要执行的训练命令，不会训练任何模型。
+真正的训练需要 LLaMA-Factory 与 GPU（本机没有时先只跑 `--dry-run` 验链路）。
+`launch.sh` 不带 `--dry-run` 时会调用 `python3 train/train.py`，由它转交 `llamafactory-cli` 启动训练。
 
 ## 目录
 
 ```text
 project.yaml          工程清单（data / model / training / evaluation / serve / agent）
+ftflow.lock           生成器版本、模板 hash、引擎版本、镜像引用（运行时不读）
 build_data.py         数据管线：inspect → normalize → dedupe → quality_filter → split
+train/train.py        薄封装：拼引擎 CLI、起子进程、转发日志（无训练循环）
+train/recipe.yaml     本次训练的 LLaMA-Factory 配方
+recipes/              可复用配方（与 train/recipe.yaml 同源，sweep/评测按此路径取）
 launch.sh             数据构建 + 训练启动
-recipes/              LLaMA-Factory 配方（由 Spec 生成）
 pipelines/            管线定义（由 Spec 生成）
 datasets/source/      原始数据（不入库）
 datasets/validated/   构建后的 train/valid/test（不入库）
@@ -36,5 +41,5 @@ experiments/          每次运行的产物
 
 - 不 `import ftflow`；只依赖本仓库文件与 `requirements.txt`。
 - 所有路径相对工程根，任意目录执行 `bash launch.sh` 都能跑。
-- 引擎与依赖版本钉死；训练段版本在 M2 接入实测后写入。
-- 移走平台目录后仍可运行；`ftflow verify --standalone` 验收（M1 末落地）。
+- 依赖按段钉死版本，`ftflow.lock` 记录生成器版本与模板 hash。
+- 移走平台目录后仍可运行；`ftflow verify --standalone` 验收。

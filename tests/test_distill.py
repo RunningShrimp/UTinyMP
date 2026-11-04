@@ -1,0 +1,813 @@
+"""离线教师蒸馏的测试：全部走 httpx.MockTransport，不打真实网络、不用真 key。
+
+覆盖 US-DISTILL-001…006（模块 08）。US-DISTILL-007 在线蒸馏属 M9，不在 v0.1。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+import yaml
+
+from ftflow.core.errors import FtwError
+from ftflow.runtime import distill
+
+TEACHER_MODEL = "teacher-model"
+JUDGE_MODEL = "judge-model"
+KEY_ENV = "TEST_TEACHER_KEY"
+
+
+# --- 测试脚手架 ---------------------------------------------------------------
+
+
+def _spec(distill_section: dict[str, Any] | None = None) -> dict[str, Any]:
+    spec: dict[str, Any] = {
+        "apiVersion": "ftflow/v1",
+        "kind": "TrainingProject",
+        "metadata": {"name": "demo", "version": "0.1.0"},
+        "data": {
+            "sources": [{"id": "raw", "type": "local", "path": "datasets/source/raw.jsonl"}],
+            "pipeline": [{"id": "inspect"}, {"id": "split"}],
+        },
+        "model": {"id": "Qwen/Qwen2.5-0.5B-Instruct"},
+        "training": {"steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}]},
+    }
+    if distill_section is not None:
+        spec["distill"] = distill_section
+    return spec
+
+
+def _teacher(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "provider": "deepseek",
+        "model": TEACHER_MODEL,
+        "base_url": "http://teacher.invalid/v1",
+        "api_key_env": KEY_ENV,
+        "params": {"temperature": 0.7, "max_tokens": 128},
+    }
+    base.update(overrides)
+    return base
+
+
+def _project(
+    root: Path,
+    *,
+    teacher: dict[str, Any] | None = None,
+    distill_section: dict[str, Any] | None = None,
+    seeds: list[dict[str, Any]] | None = None,
+) -> Path:
+    """搭一个最小工程：Spec + 教师 + 提示词 + 种子。"""
+    (root / "project.yaml").write_text(
+        yaml.safe_dump(_spec(distill_section), allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    prompts = root / "distill" / "prompts"
+    prompts.mkdir(parents=True, exist_ok=True)
+    (prompts / "default.yaml").write_text(
+        yaml.safe_dump(
+            {"version": "prompt-v1", "system": "你是教师。", "template": "{input}"},
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    tasks = root / "distill" / "tasks"
+    tasks.mkdir(parents=True, exist_ok=True)
+    rows = seeds if seeds is not None else [{"id": "s1", "input": "第一个问题"}]
+    (tasks / "seeds.jsonl").write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    if teacher is not None:
+        (root / "distill" / "teacher.yaml").write_text(
+            yaml.safe_dump(teacher, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+    return root
+
+
+def _teacher_payload(
+    *,
+    content: str = "最终答案",
+    reasoning: str = "先这样想，再那样想",
+    finish_reason: str = "stop",
+    tokens_in: int = 100,
+    tokens_out: int = 200,
+) -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-fake",
+        "model": TEACHER_MODEL,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "reasoning_content": reasoning,
+                },
+                "finish_reason": finish_reason,
+            }
+        ],
+        "usage": {"prompt_tokens": tokens_in, "completion_tokens": tokens_out},
+    }
+
+
+def _judge_payload(score: float, reason: str = "答案不完整") -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-judge",
+        "model": JUDGE_MODEL,
+        "choices": [
+            {
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps({"score": score, "reason": reason}, ensure_ascii=False),
+                },
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+    }
+
+
+def _install(monkeypatch: pytest.MonkeyPatch, handler: Any) -> list[httpx.Request]:
+    """装上假教师传输层，并返回调用记录列表。"""
+    calls: list[httpx.Request] = []
+
+    def wrapper(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return handler(request, len(calls))
+
+    monkeypatch.setattr(distill, "HTTP_TRANSPORT", httpx.MockTransport(wrapper))
+    return calls
+
+
+def _queue(responses: list[Any]) -> Any:
+    """按调用顺序回放：超过长度就重复最后一个。"""
+
+    def handler(request: httpx.Request, attempt: int) -> httpx.Response:
+        item = responses[min(attempt - 1, len(responses) - 1)]
+        if isinstance(item, Exception):
+            raise item
+        if isinstance(item, httpx.Response):
+            return item
+        return httpx.Response(200, json=item)
+
+    return handler
+
+
+def _by_model(teacher: dict[str, Any], judge: dict[str, Any]) -> Any:
+    """按请求里的 model 分派：教师与评委各回各的。"""
+
+    def handler(request: httpx.Request, attempt: int) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("model") == JUDGE_MODEL:
+            return httpx.Response(200, json=judge)
+        return httpx.Response(200, json=teacher)
+
+    return handler
+
+
+def _rows(project: Path, name: str = "v001.jsonl") -> list[dict[str, Any]]:
+    path = project / "distill" / "traces" / name
+    text = path.read_text(encoding="utf-8")
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def _seeds(count: int) -> list[dict[str, Any]]:
+    return [{"id": f"s{index}", "input": f"问题 {index}"} for index in range(count)]
+
+
+# --- US-DISTILL-001 配置教师与预算 ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("provider", "thinking", "price_in", "price_out", "currency"),
+    [
+        ("deepseek", "full", 0.14, 0.28, "USD"),
+        ("qwen", "full", 0.8, 8.0, "CNY"),
+        ("qwen", "answer_only", 0.8, 2.0, "CNY"),
+        ("openai", "full", 2.5, 10.0, "USD"),
+    ],
+)
+def test_estimate_no_network(
+    provider: str,
+    thinking: str,
+    price_in: float,
+    price_out: float,
+    currency: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """plan 不发任何请求，单价与来源可见。"""
+    monkeypatch.setenv(KEY_ENV, "sk-not-a-real-key")
+    calls = _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(provider=provider),
+        distill_section={"enabled": True, "thinking": {"capture": True, "mode": thinking}},
+    )
+    plan = distill.estimate(project, 1200)
+    assert calls == []
+    assert plan.price_in == price_in
+    assert plan.price_out == price_out
+    assert plan.currency == currency
+    assert plan.samples == 1
+    assert plan.tokens_out_per_sample == 1200
+    assert plan.price_source
+    assert plan.price_verified_on
+    assert plan.assumptions
+
+
+def test_estimate_local_teacher_is_free(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """本地教师不产生教师账单。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    project = _project(tmp_path, teacher=_teacher(provider="vllm", api_key_env=None))
+    plan = distill.estimate(project, 1200)
+    assert plan.total_cost == 0.0
+    assert plan.currency == "USD"
+
+
+def test_estimate_unknown_provider_asks_for_pricing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没有内置价格就报错要 pricing:，绝不猜价。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    project = _project(tmp_path, teacher=_teacher(provider="mystery"))
+    with pytest.raises(FtwError) as exc:
+        distill.estimate(project, 1200)
+    assert exc.value.code == distill.EXIT_CONFIG == 2
+    assert "pricing" in (exc.value.message + (exc.value.hint or ""))
+
+
+def test_budget_exceeded_gives_three_suggestions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """超预算退出码 14，并给出减样本/换便宜教师/降 max_tokens 三条建议。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={
+            "enabled": True,
+            "tasks": {"path": "distill/tasks/seeds.jsonl", "limit": 10},
+            "budget": {"usd": 0.000001, "on_exceed": "stop"},
+        },
+    )
+    with pytest.raises(FtwError) as exc:
+        distill.estimate(project, 1200)
+    assert exc.value.code == distill.EXIT_BUDGET == 14
+    text = exc.value.message + (exc.value.hint or "")
+    assert "减样本" in text
+    assert "换便宜教师" in text
+    assert "降 max_tokens" in text
+
+
+def test_budget_ask_requests_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """on_exceed=ask 不硬停，改为要人工审批（退出码 6）。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={
+            "enabled": True,
+            "budget": {"usd": 0.000001, "on_exceed": "ask"},
+        },
+    )
+    with pytest.raises(FtwError) as exc:
+        distill.estimate(project, 1200)
+    assert exc.value.code == distill.EXIT_APPROVAL == 6
+    assert "审批" in exc.value.message
+
+
+def test_missing_api_key_names_variable_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只报缺哪个变量名，不打印密钥。"""
+    monkeypatch.delenv(KEY_ENV, raising=False)
+    project = _project(tmp_path, teacher=_teacher())
+    with pytest.raises(FtwError) as exc:
+        distill.estimate(project, 1200)
+    assert exc.value.code == 2
+    assert KEY_ENV in exc.value.message
+    assert "sk-" not in exc.value.message
+
+
+def test_run_without_credentials_fails_fast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """既没有 key 也没有 fixture 就早失败（退出码 2），不空跑。"""
+    monkeypatch.delenv(KEY_ENV, raising=False)
+    project = _project(tmp_path, teacher=_teacher(api_key_env=None))
+    with pytest.raises(FtwError) as exc:
+        distill.run(project, limit=1)
+    assert exc.value.code == 2
+
+
+# --- US-DISTILL-002 单条冒烟 ---------------------------------------------------
+
+
+def test_run_writes_traces_with_all_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--limit 3 落 3 条 trace，每条含 PRD 要求的字段。"""
+    monkeypatch.setenv(KEY_ENV, "sk-test-secret")
+    calls = _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={
+            "enabled": True,
+            "tasks": {"path": "distill/tasks/seeds.jsonl", "limit": 3},
+        },
+        seeds=_seeds(3),
+    )
+    summary = distill.run(project, limit=3)
+    rows = _rows(project)
+    assert len(rows) == 3
+    assert summary["done"] == 3
+    assert summary["failed"] == 0
+    assert len(calls) == 3
+    for row in rows:
+        for field in distill.TRACE_REQUIRED_FIELDS:
+            assert field in row, field
+        assert row["trace_source"] == "raw"
+        assert row["status"] == "ok"
+        assert row["cost"] > 0
+        assert row["prompt_version"] == "prompt-v1"
+        assert row["params_hash"]
+    assert calls[0].headers["Authorization"] == "Bearer sk-test-secret"
+
+
+def test_secret_never_lands_in_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """密钥只出现在请求头里，不进 trace、报告与缓存。"""
+    monkeypatch.setenv(KEY_ENV, "sk-super-secret-value")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(1))
+    distill.run(project, limit=1)
+    for path in project.rglob("*"):
+        if path.is_file() and path.suffix in {".json", ".jsonl", ".yaml"}:
+            assert "sk-super-secret-value" not in path.read_text(encoding="utf-8")
+
+
+def test_empty_reasoning_is_degraded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """教师不返回思考链：标 none、计入降级、不进数据集、退出码 0。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload(reasoning="")]))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={"enabled": True, "output": {"include_reasoning": True}},
+        seeds=_seeds(2),
+    )
+    summary = distill.run(project, limit=2)
+    assert summary["failed"] == 0
+    assert summary["degraded"] == 2
+    assert all(row["trace_source"] == "none" for row in _rows(project))
+    packaged = distill.package_dataset(project, "v001")
+    assert packaged["rows"] == 0
+    assert packaged["excluded"]["no_reasoning"] == 2
+
+
+def test_answer_only_mode_has_no_reasoning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """answer_only：不请求思考链，所有记录都是 none。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload(reasoning="不该出现的思考")]))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={"enabled": True, "thinking": {"capture": True, "mode": "answer_only"}},
+        seeds=_seeds(1),
+    )
+    distill.run(project, limit=1)
+    assert _rows(project)[0]["trace_source"] == "none"
+
+
+def test_truncated_trace_marked_and_excluded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """finish_reason=length 标 truncated，默认不入选训练集。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload(finish_reason="length")]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(1))
+    summary = distill.run(project, limit=1)
+    assert summary["truncated"] == 1
+    assert _rows(project)[0]["truncated"] is True
+    packaged = distill.package_dataset(project, "v001")
+    assert packaged["rows"] == 0
+    assert packaged["excluded"]["truncated"] == 1
+
+
+def test_timeout_retries_then_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """超时按 1/4/16 秒退避重试 3 次，失败标 failed 并继续下一条。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    sleeps: list[float] = []
+    monkeypatch.setattr(distill, "_sleep", lambda seconds: sleeps.append(seconds))
+    calls = _install(
+        monkeypatch,
+        _queue([httpx.ReadTimeout("boom")] * 4 + [_teacher_payload()]),
+    )
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(12))
+    summary = distill.run(project, limit=12, concurrency=1)
+    assert sleeps == [1.0, 4.0, 16.0]
+    assert len(calls) == 4 + 11
+    assert summary["failed"] == 1
+    assert summary["done"] == 11
+    failed = [row for row in _rows(project) if row["status"] == "failed"]
+    assert len(failed) == 1
+    assert "超时" in str(failed[0]["error"])
+
+
+def test_failure_rate_over_ten_percent_aborts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """失败率超过 10% 中止（退出码 15）。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    monkeypatch.setattr(distill, "_sleep", lambda seconds: None)
+    _install(monkeypatch, _queue([httpx.ReadTimeout("boom")]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(10))
+    with pytest.raises(FtwError) as exc:
+        distill.run(project, limit=10, concurrency=1)
+    assert exc.value.code == distill.EXIT_TEACHER == 15
+
+
+# --- US-DISTILL-003 批量合成与断点续跑 -----------------------------------------
+
+
+def test_cache_hit_makes_no_teacher_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同样的输入重跑：零教师调用、零计费、命中率 100%。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    calls = _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(2))
+    first = distill.run(project, limit=2)
+    assert first["cached"] == 0
+    calls.clear()
+    second = distill.run(project, limit=2)
+    assert calls == []
+    assert second["cached"] == 2
+    assert second["cache_hit_rate"] == 1.0
+    assert second["cost"] == 0.0
+    assert all(row["cache_hit"] for row in _rows(project, "v002.jsonl"))
+
+
+def test_resume_does_not_rebill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """中断后重跑只补未完成的，已完成样本不重复计费。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    calls = _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(2))
+    distill.run(project, limit=2)
+    assert len(calls) == 2
+    seeds = project / "distill" / "tasks" / "seeds.jsonl"
+    with seeds.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"id": "s3", "input": "问题 3"}, ensure_ascii=False) + "\n")
+    calls.clear()
+    summary = distill.run(project, limit=3)
+    assert len(calls) == 1
+    assert summary["cached"] == 2
+    assert summary["done"] == 3
+
+
+def test_rate_limit_long_retry_after_pauses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """429 且 Retry-After 很长：暂停报错（退出码 15），不再发请求。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    monkeypatch.setattr(distill, "_sleep", lambda seconds: None)
+    limited = httpx.Response(429, headers={"Retry-After": "600"}, json={"error": "slow down"})
+    calls = _install(monkeypatch, _queue([limited]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(3))
+    with pytest.raises(FtwError) as exc:
+        distill.run(project, limit=3, concurrency=1)
+    assert exc.value.code == 15
+    assert len(calls) == 1
+
+
+def test_rate_limit_pause_stops_pending_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """暂停后其余样本不再发请求：并发跑也不能空转烧钱（PRD §12）。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    monkeypatch.setattr(distill, "_sleep", lambda seconds: None)
+    limited = httpx.Response(429, headers={"Retry-After": "600"}, json={"error": "slow down"})
+    calls = _install(monkeypatch, _queue([limited]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(6))
+    with pytest.raises(FtwError) as exc:
+        distill.run(project, limit=6, concurrency=4)
+    assert exc.value.code == 15
+    # 最多一次请求撞到限流；其余 worker 看到闸门后直接放弃。
+    assert len(calls) <= 2
+
+
+def test_rate_limit_short_retry_after_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """429 且 Retry-After 很短：按它等待后重试并成功。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    sleeps: list[float] = []
+    monkeypatch.setattr(distill, "_sleep", lambda seconds: sleeps.append(seconds))
+    limited = httpx.Response(429, headers={"Retry-After": "2"}, json={"error": "slow down"})
+    calls = _install(monkeypatch, _queue([limited, _teacher_payload()]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(1))
+    summary = distill.run(project, limit=1)
+    assert summary["done"] == 1
+    assert len(calls) == 2
+    assert sleeps == [2.0]
+
+
+def test_traces_are_never_overwritten(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """第二次跑写 v002.jsonl，v001 原样保留。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(1))
+    distill.run(project, limit=1)
+    first = (project / "distill" / "traces" / "v001.jsonl").read_text(encoding="utf-8")
+    distill.run(project, limit=1)
+    second_path = project / "distill" / "traces" / "v002.jsonl"
+    assert second_path.is_file()
+    assert (project / "distill" / "traces" / "v001.jsonl").read_text(encoding="utf-8") == first
+
+
+def test_status_reports_progress_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """status 只读本地文件，不发网络请求。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    calls = _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(2))
+    distill.run(project, limit=2)
+    calls.clear()
+    state = distill.status(project)
+    assert calls == []
+    assert state["done"] == 2
+    assert state["failed"] == 0
+    assert state["cached"] == 0
+    assert state["spend"] > 0
+    assert state["tokens_in"] == 200
+    assert state["tokens_out"] == 400
+    assert state["trace_file"] == "v001.jsonl"
+
+
+def test_fixture_mode_runs_without_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没有 key 时用录制的 fixture 回放，判据相同（PRD §3.1 #7）。"""
+    monkeypatch.delenv(KEY_ENV, raising=False)
+    fixture = tmp_path / "fixture.jsonl"
+    fixture.write_text(
+        json.dumps(
+            {
+                "model": TEACHER_MODEL,
+                "content": "回放答案",
+                "reasoning_content": "回放思考",
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(distill.FIXTURE_ENV, str(fixture))
+    calls = _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(
+        tmp_path, teacher=_teacher(api_key_env=None), seeds=_seeds(1)
+    )
+    plan = distill.estimate(project, 1200)
+    assert plan.samples == 1
+    summary = distill.run(project, limit=1)
+    assert calls == []
+    assert summary["done"] == 1
+    assert _rows(project)[0]["content"] == "回放答案"
+
+
+# --- US-DISTILL-004 思考链捕获与降级 -------------------------------------------
+
+
+def test_summary_only_reasoning_is_marked_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只拿到摘要时 trace_source=summary。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    payload = _teacher_payload()
+    payload["choices"][0]["message"].pop("reasoning_content")
+    payload["choices"][0]["message"]["reasoning_summary"] = "推理摘要"
+    _install(monkeypatch, _queue([payload]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(1))
+    distill.run(project, limit=1)
+    assert _rows(project)[0]["trace_source"] == "summary"
+
+
+# --- US-DISTILL-005 质量闸门 ---------------------------------------------------
+
+
+def test_judge_same_model_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """judge 与 teacher 同模型：拒绝启用（退出码 2）。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": TEACHER_MODEL}},
+        },
+    )
+    with pytest.raises(FtwError) as exc:
+        distill.run(project, limit=1)
+    assert exc.value.code == 2
+    assert TEACHER_MODEL in exc.value.message
+
+
+def test_quality_gate_below_min_pass_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """通过率低于门槛：退出码 5，报告按拒绝原因分组。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _by_model(_teacher_payload(), _judge_payload(0.2)))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={
+            "enabled": True,
+            "verify": {
+                "judge": {
+                    "enabled": True,
+                    "model": JUDGE_MODEL,
+                    "threshold": 0.8,
+                    "min_pass_rate": 0.7,
+                }
+            },
+        },
+        seeds=_seeds(2),
+    )
+    with pytest.raises(FtwError) as exc:
+        distill.run(project, limit=2, concurrency=1)
+    assert exc.value.code == distill.EXIT_QUALITY == 5
+    report = json.loads((project / "reports" / "distill.json").read_text(encoding="utf-8"))
+    assert report["rejected"]["judge_low_score"] == 2
+    assert report["pass_rate"] == 0.0
+    assert "judge_low_score" in distill.render_report(project)
+
+
+def test_judge_pass_keeps_sample(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """评委给高分：verdict=pass，样本进数据集。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _by_model(_teacher_payload(), _judge_payload(0.95, "没问题")))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    distill.run(project, limit=1)
+    row = _rows(project)[0]
+    assert row["verdict"] == "pass"
+    assert row["judge"]["score"] == 0.95
+    assert row["judge"]["reason"] == "没问题"
+
+
+def test_executable_verdict_records_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """种子自带校验命令：verdict 与证据都落盘。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    seeds = [
+        {
+            "id": "s1",
+            "input": "问题 1",
+            "verify": {"command": ["python3", "-c", "print('checked')"]},
+        }
+    ]
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={"enabled": True, "verify": {"executable": {"enabled": True}}},
+        seeds=seeds,
+    )
+    distill.run(project, limit=1)
+    row = _rows(project)[0]
+    assert row["verdict"] == "pass"
+    assert "checked" in row["evidence"]
+
+
+def test_failing_executable_does_not_crash_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """校验命令失败只记 verdict=fail，不炸未预期异常；质量门据此中止（退出码 5）。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    seeds = [
+        {
+            "id": "s1",
+            "input": "问题 1",
+            "verify": {"command": ["python3", "-c", "raise SystemExit(3)"]},
+        }
+    ]
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={"enabled": True, "verify": {"executable": {"enabled": True}}},
+        seeds=seeds,
+    )
+    with pytest.raises(FtwError) as exc:
+        distill.run(project, limit=1)
+    assert exc.value.code == distill.EXIT_QUALITY == 5
+    assert _rows(project)[0]["verdict"] == "fail"
+    assert _rows(project)[0]["status"] == "ok"
+
+
+def test_near_duplicates_are_removed_and_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """近重复样本被剔除，报告给出重复率与删除条数。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    seeds = [
+        {"id": "s1", "input": "把这句话改写得更简洁一些"},
+        {"id": "s2", "input": "把这句话改写得更简洁一些"},
+    ]
+    project = _project(tmp_path, teacher=_teacher(), seeds=seeds)
+    distill.run(project, limit=2, concurrency=1)
+    packaged = distill.package_dataset(project, "v001")
+    assert packaged["rows"] == 1
+    assert packaged["excluded"]["duplicate"] == 1
+
+
+# --- US-DISTILL-006 入库与入训 -------------------------------------------------
+
+
+def test_package_dataset_writes_chat_jsonl_and_meta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """打包产物是 chat schema，assistant 带 reasoning_content，并记来源。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={"enabled": True, "output": {"include_reasoning": True}},
+        seeds=_seeds(2),
+    )
+    distill.run(project, limit=2, concurrency=1)
+    result = distill.package_dataset(project, "v001")
+    out = project / "datasets" / "processed" / "v001"
+    rows = [
+        json.loads(line)
+        for line in (out / "dataset.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert result["rows"] == 2
+    assert rows[0]["messages"][0]["role"] == "user"
+    assert rows[0]["messages"][1]["role"] == "assistant"
+    assert rows[0]["messages"][1]["reasoning_content"] == "先这样想，再那样想"
+    meta = yaml.safe_load((out / "dataset.yaml").read_text(encoding="utf-8"))
+    assert meta["version"] == "v001"
+    assert meta["schema"] == "chat"
+    assert meta["rows"] == 2
+    assert meta["input_hash"]
+    assert meta["source"]["teacher_model"] == TEACHER_MODEL
+    assert meta["source"]["trace_file"] == "distill/traces/v001.jsonl"
+    assert meta["source"]["params_hash"]
+    assert meta["source"]["prompt_version"] == "prompt-v1"
+    report = json.loads((project / "reports" / "distill.json").read_text(encoding="utf-8"))
+    assert report["excluded_total"] == 0
+    assert report["dataset_version"] == "v001"
+
+
+def test_package_dataset_normalizes_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """版本号 001 与 v001 都认。"""
+    monkeypatch.setenv(KEY_ENV, "x")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(1))
+    distill.run(project, limit=1)
+    result = distill.package_dataset(project, "001")
+    assert result["version"] == "v001"
+    assert (project / "datasets" / "processed" / "v001" / "dataset.jsonl").is_file()

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import os
+import re
+import shutil
 import subprocess
 from pathlib import Path
 
 import yaml
 
+from ftflow.core import vcs
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import generate_files
 from ftflow.core.spec import load_project
@@ -21,6 +25,9 @@ PROJECT_DIRS = (
     "recipes",
     "distill/prompts",
     "distill/tasks",
+    "distill/cache",
+    "distill/traces",
+    "distill/reports",
     "experiments",
     "artifacts/checkpoints",
     "artifacts/adapters",
@@ -29,6 +36,14 @@ PROJECT_DIRS = (
 )
 TEMPLATE_YAML = Path(__file__).resolve().parents[3] / "templates" / "project" / "project.yaml"
 TEMPLATE_GITIGNORE = Path(__file__).resolve().parents[3] / "templates" / "project" / "gitignore"
+
+# 工程名规则，与 Canonical Spec 的 Metadata.name 同一条（src/ftflow/core/spec.py）。
+# 名字会拼进 root/projects/<name>，所以落盘前必须先校验，否则就是路径穿越。
+PROJECT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,38}$")
+# 生成期间的临时目录前缀：写完再原子改名，避免留下半成品工程（US-GEN-001）。
+TEMP_PROJECT_PREFIX = ".tmp-"
+# git 不可用时的提示文件名；失败原因一并写进去，不吞错误。
+GIT_NOTE_FILE = "GIT-INIT-FAILED.txt"
 
 
 def workspace_root(start: Path) -> Path:
@@ -39,12 +54,17 @@ def workspace_root(start: Path) -> Path:
     raise FtwError(f"当前目录不是 workspace：未找到 {WORKSPACE_FILE}", hint="先运行 ftflow init")
 
 
-def init_workspace(root: Path, name: str) -> tuple[Path, list[Path]]:
-    """建 workspace 骨架；幂等：已存在则保留现状，只补缺的目录。"""
+def init_workspace(root: Path, name: str, force: bool = False) -> tuple[Path, list[Path]]:
+    """建 workspace 骨架；已有 workspace 时拒绝，除非 force（PRD US-WS-001）。
+
+    force 只重建清单并补齐缺的目录，不删已有工程。
+    """
+    manifest = root / WORKSPACE_FILE
+    if manifest.is_file() and not force:
+        raise FtwError(f"workspace 已存在：{root}", hint="要重建请加 --force，或换个目录")
     root.mkdir(parents=True, exist_ok=True)
     created: list[Path] = []
-    manifest = root / WORKSPACE_FILE
-    if not manifest.is_file():
+    if force or not manifest.is_file():
         manifest.write_text(
             yaml.safe_dump(
                 {"apiVersion": "ftflow/v1", "kind": "Workspace", "name": name, "cache": "cache"},
@@ -65,12 +85,58 @@ def init_workspace(root: Path, name: str) -> tuple[Path, list[Path]]:
 DEFAULT_MODEL = "Qwen/Qwen2.5-0.5B-Instruct"
 
 
-def new_project(root: Path, name: str, goal: str | None, model: str | None) -> Path:
-    """按模板生成可独立运行的工程并 git init；已存在则拒绝，不覆盖。"""
-    target = root / "projects" / name
-    if target.exists():
-        raise FtwError(f"工程已存在：{target}", hint="换一个名字，或先归档旧工程")
+def validate_project_name(name: str) -> None:
+    """工程名必须是安全的单层名字：不合法就报错，绝不落盘。"""
+    if "/" in name or "\\" in name or name in {".", ".."}:
+        raise FtwError(f"工程名不合法：{name!r}", hint="名字不能含路径分隔符，也不能是 . 或 ..")
+    if not PROJECT_NAME_PATTERN.fullmatch(name):
+        raise FtwError(
+            f"工程名不合法：{name!r}",
+            hint="小写字母开头，只含小写字母、数字与连字符，长度 2–39 个字符",
+        )
 
+
+def _assert_inside(target: Path, parent: Path) -> None:
+    """双保险：目标必须落在 parent 之内，否则拒绝。"""
+    if not target.resolve().is_relative_to(parent.resolve()):
+        raise FtwError(f"目标路径越界：{target}", hint="工程名不合法")
+
+
+def _cleanup_temp(path: Path, projects_dir: Path) -> None:
+    """只删本次生成的临时目录：必须在 projects/ 下且以 .tmp- 开头。"""
+    if not path.name.startswith(TEMP_PROJECT_PREFIX):
+        return
+    if not path.resolve().is_relative_to(projects_dir.resolve()):
+        return
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        pass  # 清理失败不掩盖原始异常：残留临时目录由下次生成顺手清掉
+
+
+def _failure_reason(exc: BaseException) -> str:
+    """把异常压成一行人可读的原因（CalledProcessError 取 stderr）。"""
+    stderr = getattr(exc, "stderr", None)
+    if isinstance(stderr, str) and stderr.strip():
+        return stderr.strip()[:200]
+    return str(exc)[:200]
+
+
+def _record_git_failure(path: Path, stage: str, reason: str) -> None:
+    """git 失败不阻断生成，但把原因写进工程内提示文件，方便用户定位。"""
+    try:
+        note = path / GIT_NOTE_FILE
+        existing = note.read_text(encoding="utf-8") if note.is_file() else ""
+        note.write_text(
+            existing + f"{stage} 失败：{reason}\n工程本身可用，但缺少版本记录。\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass  # 连提示文件都写不了时不再抛错：生成流程不能因记录失败而中断
+
+
+def _build_project(target: Path, name: str, goal: str | None, model: str | None) -> None:
+    """在 target 下写出工程骨架、校验 Spec，并 git init + 首个 commit。"""
     template = TEMPLATE_YAML.read_text(encoding="utf-8").replace("__MODEL__", DEFAULT_MODEL)
     spec = yaml.safe_load(template)
     spec["metadata"]["name"] = name
@@ -79,7 +145,7 @@ def new_project(root: Path, name: str, goal: str | None, model: str | None) -> P
         spec["model"]["id"] = model
 
     for rel in PROJECT_DIRS:
-        (target / rel).mkdir(parents=True)
+        (target / rel).mkdir(parents=True, exist_ok=True)
     (target / "project.yaml").write_text(
         yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
@@ -96,41 +162,66 @@ def new_project(root: Path, name: str, goal: str | None, model: str | None) -> P
     generate_files(target, project)
     _git_init(target)
     _git_commit(target, "chore: 由 ftflow 生成工程骨架")
+
+
+def new_project(root: Path, name: str, goal: str | None, model: str | None) -> Path:
+    """按模板生成可独立运行的工程并 git init；已存在则拒绝，不覆盖。
+
+    先在临时目录里造好再原子改名，任何一步失败都不留半成品工程（US-GEN-001）。
+    """
+    validate_project_name(name)
+    projects_dir = root / "projects"
+    target = projects_dir / name
+    if target.exists():
+        raise FtwError(f"工程已存在：{target}", hint="换一个名字，或先归档旧工程")
+    _assert_inside(target, projects_dir)
+    temp = projects_dir / f"{TEMP_PROJECT_PREFIX}{name}-{os.getpid()}"
+    _cleanup_temp(temp, projects_dir)
+    try:
+        _build_project(temp, name, goal, model)
+        os.replace(temp, target)
+    except BaseException:
+        _cleanup_temp(temp, projects_dir)
+        raise
     return target
 
 
+# 生成工程的 git 首提要带上种子任务（.jsonl 文本）：
+# core/vcs.py 的白名单按后缀放行，.jsonl 不在其中，而种子是工程源文件不是数据产物；
+# 不入库的话工程一生成就是脏的，ftflow archive 会拒绝。
+EXTRA_STAGEABLE_DIRS = ("distill/tasks",)
+EXTRA_STAGEABLE_SUFFIXES = (".jsonl",)
+
+
+def _extra_text_paths(root: Path) -> list[str]:
+    """种子任务等 .jsonl 文本的相对路径：与白名单分开收集，避免重复。"""
+    out: list[str] = []
+    for rel_dir in EXTRA_STAGEABLE_DIRS:
+        directory = root / rel_dir
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.iterdir()):
+            if path.is_file() and path.suffix.lower() in EXTRA_STAGEABLE_SUFFIXES:
+                out.append(path.relative_to(root).as_posix())
+    return out
+
+
 def _git_init(path: Path) -> None:
-    """R12：生成即 git init。git 不在时留一行提示，不阻断生成。"""
+    """R12：生成即 git init。git 不在时留提示文件，不阻断生成。"""
     try:
         subprocess.run(["git", "init", "-q"], cwd=path, check=True, capture_output=True, text=True)
-    except (OSError, subprocess.CalledProcessError):
-        (path / "GIT-INIT-FAILED.txt").write_text(
-            "git init 失败：检查 git 是否安装。工程本身可用，但缺少版本记录。\n",
-            encoding="utf-8",
-        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        _record_git_failure(path, "git init", _failure_reason(exc))
 
 
 def _git_commit(path: Path, message: str) -> None:
-    """首个快照，供用户看到生成后的 diff；失败不阻断生成。"""
-    commands = (
-        ["git", "add", "-A"],
-        [
-            "git",
-            "-c",
-            "user.name=ftflow",
-            "-c",
-            "user.email=ftflow@local",
-            "commit",
-            "-q",
-            "-m",
-            message,
-        ],
-    )
+    """首个快照：只提交白名单里的文本文件；失败不阻断生成，但记录原因。"""
     try:
-        for command in commands:
-            subprocess.run(command, cwd=path, check=True, capture_output=True, text=True)
-    except (OSError, subprocess.CalledProcessError):
-        pass
+        paths, _ = vcs.stage_text_files(path)
+        paths.extend(_extra_text_paths(path))
+        vcs.commit_files(path, paths, message)
+    except (OSError, subprocess.CalledProcessError, FtwError) as exc:
+        _record_git_failure(path, "git commit", _failure_reason(exc))
 
 
 def list_projects(root: Path) -> list[dict[str, str]]:
@@ -140,6 +231,8 @@ def list_projects(root: Path) -> list[dict[str, str]]:
     if not base.is_dir():
         return rows
     for project_yaml in sorted(base.glob("*/project.yaml")):
+        if project_yaml.parent.name.startswith("."):
+            continue  # 隐藏目录（生成中的临时目录）不是工程
         project, errors = load_project(project_yaml)
         rows.append(
             {

@@ -1,7 +1,13 @@
-# 数据与产物不入库（AGENTS.md R12）
+# 数据与产物不入库（AGENTS.md R12、§2.6 R5）
 datasets/
 artifacts/
 experiments/
+reports/
 distill/cache/
 distill/traces/
+checkpoint*/
+*.safetensors
+*.bin
+*.pt
+*.ckpt
 .env

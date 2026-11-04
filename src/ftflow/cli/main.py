@@ -15,12 +15,12 @@ from typing import Any
 
 from ftflow import __version__
 from ftflow.adapters import container
-from ftflow.core import audit, importer, jobs, report, runner, sweep, vcs
+from ftflow.core import audit, export, importer, jobs, report, runner, sweep, vcs
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import plan_regeneration
 from ftflow.core.spec import load_project
-from ftflow.core.verify import CHECKS, summarize, verify_project
+from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
 from ftflow.core.workspace import (
     init_workspace,
     list_projects,
@@ -29,6 +29,7 @@ from ftflow.core.workspace import (
     workspace_root,
 )
 from ftflow.deploy import remote
+from ftflow.supervisor import service
 from ftflow.supervisor.service import reap, start_detached
 
 EXIT_OK = 0
@@ -46,72 +47,126 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 信封")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", help="初始化 workspace")
-    p_init.add_argument("--name", default=None, help="workspace 名，默认取目录名")
+    # PRD §10.4：每个子命令都支持 --json，放在子命令前后都行。
+    # default=SUPPRESS：子命令没给 --json 时不写这个属性，
+    # 否则子解析器的默认值 False 会盖掉全局的 True（ftflow --json list 就废了）。
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        default=argparse.SUPPRESS,
+        help="输出 JSON 信封",
+    )
 
-    p_new = sub.add_parser("new", help="从数据或目标生成工程骨架")
+
+    def add(name: str, help_text: str) -> argparse.ArgumentParser:
+        """子命令注册：每个都带 --json（PRD §10.4：所有命令支持 --json）。"""
+        return sub.add_parser(name, help=help_text, parents=[common])
+
+    def dadd(name: str, help_text: str) -> argparse.ArgumentParser:
+        """distill 的二级子命令，同样带 --json。"""
+        return dsub.add_parser(name, help=help_text, parents=[common])
+
+    p_init = add("init", "初始化 workspace")
+    p_init.add_argument("--name", default=None, help="workspace 名，默认取目录名")
+    p_init.add_argument("--force", action="store_true", help="workspace 已存在时重建清单")
+    p_new = add("new", "从数据或目标生成工程骨架")
     p_new.add_argument("name", help="工程名，小写字母开头，可含数字与连字符")
     p_new.add_argument("--goal", default=None, help="一句话目标，写进 project.yaml")
     p_new.add_argument("--model", default=None, help="基座模型 id，默认 Qwen/Qwen2.5-0.5B-Instruct")
+    p_new.add_argument("--data", default=None, help="数据文件，导入为 datasets/source/raw.jsonl")
 
-    sub.add_parser("list", help="列出 workspace 内的工程")
+    add("list", "列出 workspace 内的工程")
 
-    p_val = sub.add_parser("validate", help="校验 project.yaml")
+    p_val = add("validate", "校验 project.yaml")
     p_val.add_argument("names", nargs="*", help="工程名；缺省校验全部")
 
-    p_show = sub.add_parser("show", help="查看工程概览或编译后的执行计划")
+    p_show = add("show", "查看工程概览或编译后的执行计划")
     p_show.add_argument("name", help="工程名")
     p_show.add_argument("--plan", action="store_true", help="打印编译后的步骤 DAG 与缓存键")
 
-    p_verify = sub.add_parser("verify", help="验收生成物契约 G1–G5（失败退出码 12）")
+    p_verify = add("verify", "验收生成物契约 G1–G5（失败退出码 12）")
     p_verify.add_argument("name", nargs="?", help="工程名；缺省验收全部")
-    p_verify.add_argument("--standalone", action="store_true", help="加上 G3/G5：拷走平台仍可运行")
+    p_verify.add_argument(
+        "--standalone",
+        action="store_true",
+        help="加上 G3/G5：拷走平台仍可运行（会真跑一次 build_data.py）",
+    )
 
-    p_regen = sub.add_parser("regenerate", help="按当前 Spec 重新渲染；改动写 .ftflow-new，不覆盖")
+    p_regen = add("regenerate", "按当前 Spec 重新渲染；改动写 .ftflow-new，不覆盖")
     p_regen.add_argument("name", help="工程名")
 
-    p_run = sub.add_parser("run", help="执行一次数据构建并记入 JobStore")
+    p_run = add("run", "执行一次数据构建并记入 JobStore")
     p_run.add_argument("name", help="工程名")
     p_run.add_argument(
         "--detach", action="store_true", help="后台执行，立即返回；用 status/logs 查看"
     )
     p_run.add_argument("--container", action="store_true", help="用 podman 镜像执行（ADR-0002）")
 
-    p_train = sub.add_parser("train", help="用 LLaMA-Factory 执行训练配方")
+    p_train = add("train", "用 LLaMA-Factory 执行训练配方")
     p_train.add_argument("name", help="工程名")
     p_train.add_argument("--detach", action="store_true", help="后台执行，立即返回")
 
-    p_save = sub.add_parser("save", help="提交工程内的文本改动")
+    p_save = add("save", "提交工程内的文本改动")
     p_save.add_argument("name", help="工程名")
     p_save.add_argument("-m", "--message", default="chore: ftflow save", help="提交说明")
 
-    p_archive = sub.add_parser("archive", help="给工程打归档 tag（要求工作树干净）")
+    p_archive = add("archive", "给工程打归档 tag（要求工作树干净）")
     p_archive.add_argument("name", help="工程名")
 
-    p_retry = sub.add_parser("retry", help="人工重试一个 failed 任务（原地回到 queued）")
+    p_retry = add("retry", "人工重试一个 failed 任务（原地回到 queued）")
     p_retry.add_argument("job_id", help="任务 id")
 
-    p_eval = sub.add_parser("eval", help="评测基座与 adapter，写 reports/evaluation.json")
+    p_stop = add("stop", "人工停止一个后台任务（SIGTERM→宽限→SIGKILL）")
+    p_stop.add_argument("job_id", help="任务 id")
+    p_stop.add_argument("--grace", type=int, default=10, help="SIGTERM 后等多少秒再强杀")
+
+    p_eval = add("eval", "评测基座与 adapter，写 reports/evaluation.json")
     p_eval.add_argument("name", help="工程名")
     p_eval.add_argument("--detach", action="store_true", help="后台执行，立即返回")
+    p_eval.add_argument("--adapter", default="", help="adapter 目录（相对工程根）")
 
-    p_serve = sub.add_parser("serve", help="起推理服务（/health 与 /v1/chat/completions）")
+    p_serve = add("serve", "起推理服务（/health 与 /v1/chat/completions）")
     p_serve.add_argument("name", help="工程名")
     p_serve.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
     p_serve.add_argument("--detach", action="store_true", help="后台执行，立即返回")
 
-    p_web = sub.add_parser("web", help="启动本地 Web 控制台（只读 API）")
+    p_web = add("web", "启动本地 Web 控制台（只读 API）")
     p_web.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机")
     p_web.add_argument("--port", type=int, default=8000, help="端口，默认 8000")
     p_web.add_argument("--token", default="", help="Bearer token；非本机监听时必须给")
     p_web.add_argument("--static", default="", help="前端 dist 目录；默认自动找仓库 web/dist")
 
-    p_import = sub.add_parser("import", help="导入现有数据（jsonl/json/csv → datasets/source）")
+    p_import = add("import", "导入数据，或接管已有训练脚本")
     p_import.add_argument("name", help="工程名")
-    p_import.add_argument("--source", required=True, help="数据文件路径")
+    p_import.add_argument("--source", default="", help="数据文件路径（jsonl/json/csv）")
     p_import.add_argument("--format", default="", choices=["", "jsonl", "json", "csv"])
+    p_import.add_argument("--from", dest="script", default="", help="已有训练脚本，包装成新工程")
 
-    p_remote = sub.add_parser("remote", help="远程目标：SSH 探测与 agent 安装")
+    p_export = add("export", "导出工程为可交付目录（不含数据与产物）")
+    p_export.add_argument("name", help="工程名")
+    p_export.add_argument("--to", required=True, help="导出目标目录")
+
+    p_distill = add("distill", "教师蒸馏：估算/合成/监控/报告/打包")
+    dsub = p_distill.add_subparsers(dest="distill_command", required=True)
+    d_plan = dadd("plan", "估算这批数据的成本（不发请求）")
+    d_plan.add_argument("name", help="工程名")
+    d_plan.add_argument("--tokens-per-sample", type=int, default=1200, help="每条输出 token 估算")
+    d_run = dadd("run", "合成：写 traces 与成本报告")
+    d_run.add_argument("name", help="工程名")
+    d_run.add_argument("--limit", type=int, default=None, help="本次最多合成多少条")
+    d_run.add_argument("--concurrency", type=int, default=None, help="并发数，默认取 Spec")
+    d_run.add_argument("--fixture", default="", help="录制的教师响应 JSONL，无 key 时回放")
+    d_status = dadd("status", "查看进度：done/failed/cached/花费")
+    d_status.add_argument("name", help="工程名")
+    d_distill_report = dadd("report", "渲染蒸馏报告")
+    d_distill_report.add_argument("name", help="工程名")
+    d_build = dadd("build", "把通过的 traces 打成可训练数据集")
+    d_build.add_argument("name", help="工程名")
+    d_build.add_argument("--version", default="v001", help="数据集版本号，默认 v001")
+
+    p_remote = add("remote", "远程目标：SSH 探测与 agent 安装")
     p_remote.add_argument("action", choices=["add", "list", "probe", "remove", "plan"])
     p_remote.add_argument("alias", nargs="?", help="目标别名（list 时忽略）")
     p_remote.add_argument("--host", default="", help="主机名或 IP")
@@ -119,26 +174,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--port", type=int, default=22, help="SSH 端口，默认 22")
     p_remote.add_argument("--key", default="", help="私钥路径，默认走 ssh-agent")
 
-    p_sweep = sub.add_parser("sweep", help="换模型/配方跑多组，失败不阻塞，出对比表")
+    p_sweep = add("sweep", "换模型/配方跑多组，失败不阻塞，出对比表")
     p_sweep.add_argument("name", help="工程名")
     p_sweep.add_argument("--models", default="", help="逗号分隔的模型 id 或本地路径")
     p_sweep.add_argument("--recipes", default="", help="recipes/ 下的配方名，逗号分隔")
     p_sweep.add_argument("--fail-fast", action="store_true", help="任一组合失败即停")
     p_sweep.add_argument("--report", default="", metavar="KEY", help="只打印已有 sweep 报告")
 
-    p_audit = sub.add_parser("audit", help="训练集与评测集重叠审计，重叠时退出码 11")
+    p_audit = add("audit", "训练集与评测集重叠审计，重叠时退出码 11")
     p_audit.add_argument("name", help="工程名")
 
-    p_report = sub.add_parser("report", help="从 evaluation.json 生成 markdown 报告")
+    p_report = add("report", "从 evaluation.json 生成 markdown 报告")
     p_report.add_argument("name", help="工程名")
 
-    p_image = sub.add_parser("image", help="管理运行镜像")
+    p_image = add("image", "管理运行镜像")
     p_image.add_argument("action", choices=["build"], help="build：构建 ftflow-runtime 镜像")
 
-    p_status = sub.add_parser("status", help="查看最近任务")
+    p_status = add("status", "查看最近任务")
     p_status.add_argument("--limit", type=int, default=20, help="条数，默认 20")
 
-    p_logs = sub.add_parser("logs", help="查看任务日志")
+    p_logs = add("logs", "查看任务日志")
     p_logs.add_argument("job_id", help="任务 id")
     p_logs.add_argument("-n", "--lines", type=int, default=50, help="末尾行数，默认 50")
     return parser
@@ -161,7 +216,7 @@ def _emit(as_json: bool, *, ok: bool, code: int, message: str, hint: str | None 
 def _cmd_init(args: argparse.Namespace) -> int:
     root = Path.cwd()
     name = args.name or root.name
-    _, created = init_workspace(root, name)
+    _, created = init_workspace(root, name, force=args.force)
     _emit(args.as_json, ok=True, code=EXIT_OK, message=f"workspace 已就绪：{root}",
           data={"root": str(root), "created": [str(p) for p in created]},
           lines=[f"workspace 已就绪：{root}", f"新建 {len(created)} 项；下一步：ftflow new <name>"])
@@ -176,10 +231,15 @@ def _cmd_new(args: argparse.Namespace) -> int:
     root = _project_root()
     model = args.model or "Qwen/Qwen2.5-0.5B-Instruct"
     target = new_project(root, args.name, args.goal, model)
+    lines = [f"工程已生成：{target.relative_to(root)}"]
+    if args.data:
+        report = importer.run_import(target, Path(args.data).expanduser(), None)
+        lines.append(f"已导入 {report['rows']} 行数据 → {report['target']}")
+        if report["rejected"]:
+            lines.append(f"拒绝 {report['rejected']} 行；明细见 datasets/source/import.json")
+    lines.append(f"下一步：ftflow validate {args.name}")
     _emit(args.as_json, ok=True, code=EXIT_OK, message=f"工程已生成：{target.relative_to(root)}",
-          data={"path": str(target)},
-          lines=[f"工程已生成：{target.relative_to(root)}",
-                 f"下一步：ftflow validate {args.name}"])
+          data={"path": str(target)}, lines=lines)
     return EXIT_OK
 
 
@@ -263,11 +323,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     failed = 0
     for name in names:
         issues = verify_project(root / "projects" / name)
-        grouped = summarize(issues)
+        errors, notes = split_notes(issues)
         if not args.standalone:
-            issues = [issue for issue in issues if issue.check in {"SPEC", "G1", "G2", "G4"}]
-        status = "PASS" if not issues else "FAIL"
-        failed += 0 if not issues else 1
+            errors = [issue for issue in errors if issue.check in {"SPEC", "G1", "G2", "G4"}]
+        grouped = summarize(errors)
+        status = "PASS" if not errors else "FAIL"
+        failed += 0 if not errors else 1
         title = f"{status} {name}" + ("（standalone）" if args.standalone else "")
         lines.append(title)
         for check in CHECKS:
@@ -276,6 +337,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             problems = grouped.get(check, [])
             lines.append(f"  {'OK  ' if not problems else 'FAIL'} {check}")
             lines.extend(f"       {problem}" for problem in problems)
+        for note in notes:
+            lines.append(f"  NOTE {note.check}")
+            lines.append(f"       {note.message}")
     code = EXIT_VERIFY if failed else EXIT_OK
     _emit(args.as_json, ok=failed == 0, code=code,
           message=f"{failed} 个工程未通过" if failed else "全部通过",
@@ -377,23 +441,47 @@ def _cmd_retry(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _cmd_stop(args: argparse.Namespace) -> int:
+    root = _project_root()
+    result = service.stop_job(root, args.job_id, args.grace)
+    how = "已强杀进程组" if result["forced"] else (
+        "已发 SIGTERM 并等它退出" if result["signalled"] else "进程已不在"
+    )
+    lines = [f"任务 {result['job_id']} 已取消（pgid {result['pgid']}）：{how}"]
+    if result["forced"]:
+        lines.append("宽限期内没退出，已升级到 SIGKILL；checkpoint 可能不完整")
+    _emit(args.as_json, ok=True, code=EXIT_OK, message="任务已停止", data=result, lines=lines)
+    return EXIT_OK
+
+
 def _cmd_eval(args: argparse.Namespace) -> int:
     root = _project_root()
     project_dir = root / "projects" / args.name
     if not (project_dir / "project.yaml").is_file():
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
-    leakage = audit.audit_overlaps(project_dir)
+    # 评测前置审计：缺分片只说明「数据还没建好」，不算泄漏；真重叠才阻断。
+    leakage = audit.audit_overlaps(project_dir, require_splits=False)
     _write_json(project_dir / "reports" / "leakage.json", leakage)
     if not leakage["ok"]:
-        lines = [f"评测集与训练集重叠 {len(leakage['overlaps'])} 处，评测中止",
-                 "重叠明细见 reports/leakage.json；修数据后重跑"]
-        _emit(args.as_json, ok=False, code=EXIT_LEAK, message="评测集泄漏", data=leakage,
+        overlaps = leakage.get("overlaps") or []
+        if overlaps:
+            lines = [f"评测集与训练集重叠 {len(overlaps)} 处，评测中止",
+                     "重叠明细见 reports/leakage.json；修数据后重跑"]
+            message = "评测集泄漏"
+        else:
+            reasons = leakage.get("reasons") or ["无法核查重叠"]
+            lines = [*reasons, "先跑 ftflow run <name> 建数据，再评测"]
+            message = "无法核查评测集重叠"
+        # 退出码跟 audit 一致：解析失败 3，其余阻断 11（PRD §10.4）
+        code = int(leakage.get("exit_code", EXIT_LEAK))
+        _emit(args.as_json, ok=False, code=code, message=message, data=leakage,
               lines=lines)
-        return EXIT_LEAK
+        return code
 
-    kind, command, argv = runner.describe_eval(project_dir)
+    kind, command, argv = runner.describe_eval(project_dir, args.adapter)
     if args.detach:
-        job = start_detached(root, args.name, kind, command)
+        # argv 要一起传：否则后台评测会丢掉 --adapter，评测成默认 adapter。
+        job = start_detached(root, args.name, kind, command, argv=argv)
         lines = [f"job {job.id}  {job.status}", f"查看：ftflow status；日志：ftflow logs {job.id}"]
         _emit(args.as_json, ok=True, code=EXIT_OK, message="评测已在后台启动",
               data=job.to_dict(), lines=lines)
@@ -473,15 +561,131 @@ def _cmd_web(args: argparse.Namespace) -> int:
 
 def _cmd_import(args: argparse.Namespace) -> int:
     root = _project_root()
+    if args.script:
+        return _import_script(root, args)
+    if not args.source:
+        raise FtwError(
+            "import 需要 --source 或 --from",
+            hint="数据用 --source <文件>；接管已有训练脚本用 --from <脚本>",
+        )
     project_dir = root / "projects" / args.name
     if not (project_dir / "project.yaml").is_file():
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
     report = importer.run_import(project_dir, Path(args.source).expanduser(), args.format or None)
-    lines = [f"导入 {report['rows']} 行 → {report['target']}（{report['format']}）"]
+    lines = [
+        report.get("message")
+        or f"导入 {report['rows']} 行 → {report['target']}（{report['format']}）"
+    ]
+    if report.get("snapshot"):
+        lines.append(f"旧数据已快照 → {report['snapshot']}")
     if report["rejected"]:
         lines.append(f"拒绝 {report['rejected']} 行；明细见 datasets/source/import.json")
     lines.append(f"下一步：ftflow run {args.name}")
     _emit(args.as_json, ok=True, code=EXIT_OK, message="导入完成", data=report, lines=lines)
+    return EXIT_OK
+
+
+def _import_script(root: Path, args: argparse.Namespace) -> int:
+    """接管已有训练脚本：生成包装工程，原脚本不被改动。"""
+    script = Path(args.script).expanduser()
+    report = importer.wrap_script(root, args.name, script)
+    lines = [
+        f"已接管：{script}",
+        f"包装工程：{report['project']}",
+        f"识别到：{report.get('detected') or '（脚本里没识别出模型/数据路径）'}",
+        f"原脚本哈希未变：{report['original_sha256'][:12]}",
+        "下一步：ftflow validate " + args.name,
+    ]
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已接管脚本：{script}",
+          data=report, lines=lines)
+    return EXIT_OK
+
+
+def _cmd_distill(args: argparse.Namespace) -> int:
+    """教师蒸馏：plan 估算、run 合成、status 看进度、report 渲染、build 打包。"""
+    import dataclasses
+    import logging
+    import os
+
+    from ftflow.runtime import distill
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    project_dir = _project_dir(args.name)
+
+    if args.distill_command == "plan":
+        plan = distill.estimate(project_dir, args.tokens_per_sample)
+        lines = [
+            f"样本 {plan.samples} 条｜输入 ~{plan.tokens_in_per_sample} tok/条｜"
+            f"输出 {plan.tokens_out_per_sample} tok/条",
+            f"单价 {plan.price_in}/{plan.price_out} 每百万 token（{plan.currency}）｜"
+            f"预估 {plan.total_cost} {plan.currency}",
+            f"单价来源：{plan.price_source}（核对于 {plan.price_verified_on}）",
+        ]
+        lines += [f"假设：{item}" for item in plan.assumptions]
+        _emit(args.as_json, ok=True, code=EXIT_OK,
+              message=f"预估 {plan.total_cost} {plan.currency}",
+              data=dataclasses.asdict(plan), lines=lines)
+        return EXIT_OK
+
+    if args.distill_command == "run":
+        if args.fixture:
+            os.environ[distill.FIXTURE_ENV] = args.fixture
+        summary = distill.run(project_dir, limit=args.limit, concurrency=args.concurrency)
+        lines = [
+            f"样本 {summary['samples']}（成功 {summary['done']}、失败 {summary['failed']}、"
+            f"缓存 {summary['cached']}）",
+            f"花费 {summary['cost']} {summary['currency']}｜"
+            f"token 入 {summary['tokens_in']}/出 {summary['tokens_out']}",
+            f"降级 {summary['degraded']}｜截断 {summary['truncated']}｜"
+            f"通过率 {summary.get('pass_rate', 'n/a')}",
+            f"trace：{summary.get('trace_file', 'n/a')}",
+        ]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="蒸馏完成",
+              data=summary, lines=lines)
+        return EXIT_OK
+
+    if args.distill_command == "status":
+        state = distill.status(project_dir)
+        lines = [
+            f"done {state['done']}｜failed {state['failed']}｜cached {state['cached']}｜"
+            f"花费 {state['spend']} {state['currency']}",
+            f"token 入 {state['tokens_in']}/出 {state['tokens_out']}｜"
+            f"trace {state['trace_file'] or '无'}",
+        ]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="蒸馏进度",
+              data=state, lines=lines)
+        return EXIT_OK
+
+    if args.distill_command == "report":
+        text = distill.render_report(project_dir)
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="蒸馏报告",
+              data={"report": text}, lines=text.splitlines())
+        return EXIT_OK
+
+    result = distill.package_dataset(project_dir, args.version)
+    lines = [
+        f"{result['version']}：{result['rows']} 行 → {result['path']}",
+        f"剔除 {result['excluded']} 条",
+    ]
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已生成 {result['path']}",
+          data=result, lines=lines)
+    return EXIT_OK
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    root = _project_root()
+    project_dir = root / "projects" / args.name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    target = Path(args.to).expanduser().resolve()
+    result = export.export_project(project_dir, target)
+    lines = [
+        f"已导出：{result.target}",
+        f"文件 {len(result.included)} 个；跳过 {len(result.skipped)} 个（数据、产物与缓存）",
+        "下一步：在导出目录里 pip install -r requirements.txt && bash launch.sh --dry-run",
+    ]
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已导出：{result.target}",
+          data=result.to_dict(), lines=lines)
     return EXIT_OK
 
 
@@ -519,7 +723,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
         lines = [f"{result['alias']}  {result['host']}  {result['system']}",
                  f"python：{result['python']}",
                  f"GPU 工具：{result['gpu'] or '无'}；"
-                 f"agent：{'已装' if result['agent'] else '未装'}"]
+                 f"agent 目录：{'存在' if result['agent_dir_exists'] else '不存在'}"]
         _emit(args.as_json, ok=True, code=EXIT_OK, message="探测完成",
               data=result, lines=lines)
         return EXIT_OK
@@ -560,13 +764,21 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     result = audit.audit_overlaps(project_dir)
     _write_json(project_dir / "reports" / "leakage.json", result)
     checked = result["checked"]
-    lines = [f"训练 {checked['train']} / 验证 {checked['valid']} / 测试 {checked['test']} 行",
-             f"重叠 {len(result['overlaps'])} 处（exact 或 8-gram Jaccard ≥ "
-             f"{result['threshold']}）",
-             "明细：reports/leakage.json"]
-    code = EXIT_OK if result["ok"] else EXIT_LEAK
+    lines = [f"训练 {checked['train']} / 验证 {checked['valid']} / 测试 {checked['test']} 行"]
+    if result["ok"]:
+        lines.append(f"重叠 0 处（exact 或 8-gram Jaccard ≥ {result['threshold']}）")
+    elif result.get("overlaps"):
+        lines.append(f"重叠 {len(result['overlaps'])} 处（exact 或 8-gram Jaccard ≥ "
+                     f"{result['threshold']}）")
+    else:
+        # 没核查成就不说「0 处」：说清缺什么，别给假安心。
+        lines.extend(result.get("reasons") or ["无法核查重叠"])
+    lines.append("明细：reports/leakage.json")
+    # 退出码由审计结果决定：解析失败 3，其余阻断 11（PRD §10.4）
+    code = int(result.get("exit_code", EXIT_LEAK if not result["ok"] else EXIT_OK))
     _emit(args.as_json, ok=result["ok"], code=code,
-          message="无重叠" if result["ok"] else "发现重叠", data=result, lines=lines)
+          message=result.get("message", "无重叠" if result["ok"] else "发现重叠"),
+          data=result, lines=lines)
     return code
 
 
@@ -676,12 +888,15 @@ def main(argv: list[str] | None = None) -> int:
         "sweep": _cmd_sweep,
         "remote": _cmd_remote,
         "import": _cmd_import,
+        "export": _cmd_export,
+        "distill": _cmd_distill,
         "web": _cmd_web,
         "audit": _cmd_audit,
         "report": _cmd_report,
         "save": _cmd_save,
         "archive": _cmd_archive,
         "retry": _cmd_retry,
+        "stop": _cmd_stop,
     }
     try:
         return handlers[args.command](args)

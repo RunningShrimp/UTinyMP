@@ -9,14 +9,24 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-import torch
-import yaml
-from fastapi import FastAPI
-from peft import PeftModel
-from pydantic import BaseModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
+try:
+    import torch
+    import yaml
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import JSONResponse
+    from peft import PeftModel
+    from pydantic import BaseModel, Field
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+except ImportError as exc:
+    # 依赖没装是环境问题：给 PRD §10.4 的 10（环境预检失败），不是 1（未定义）。
+    print(
+        f"缺少依赖：{exc}；请 pip install -r requirements.txt"
+        "（退出码 10）",
+        file=sys.stderr,
+    )
+    raise SystemExit(10) from exc
 
 ROOT = Path(__file__).resolve().parent.parent
 RECIPE = ROOT / "recipes" / "llamafactory_sft.yaml"
@@ -25,19 +35,36 @@ ADAPTER = ROOT / "artifacts" / "adapters"
 EXIT_CONFIG = 2
 EXIT_RUNTIME = 9
 
+# 请求体上限：超了直接 413，不进模型（AGENTS §2.4 #1：非法输入给 4xx，不给 500）。
+MAX_BODY_BYTES = 64 * 1024
+MAX_TOKENS = 4096
+MIN_TOKENS = 1
+MAX_TEMPERATURE = 2.0
+MAX_MESSAGES = 64
+MAX_CONTENT_CHARS = 8192
+
 app = FastAPI(title="ftflow serve")
 STATE: dict[str, Any] = {}
 
 
 class Message(BaseModel):
-    role: str
-    content: str
+    role: Literal["system", "user", "assistant"]
+    content: str = Field(min_length=1, max_length=MAX_CONTENT_CHARS)
 
 
 class ChatRequest(BaseModel):
-    messages: list[Message]
-    max_tokens: int = 128
-    temperature: float = 0.0
+    messages: list[Message] = Field(min_length=1, max_length=MAX_MESSAGES)
+    max_tokens: int = Field(128, ge=MIN_TOKENS, le=MAX_TOKENS)
+    temperature: float = Field(0.0, ge=0.0, le=MAX_TEMPERATURE)
+
+
+@app.middleware("http")
+async def limit_body_size(request: Request, call_next: Any) -> Any:
+    """按 Content-Length 拦超大请求体；拦不住就交给 Pydantic 的字段上限。"""
+    length = request.headers.get("content-length")
+    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
+        return JSONResponse({"error": "请求体过大"}, status_code=413)
+    return await call_next(request)
 
 
 @app.get("/health")
@@ -50,24 +77,36 @@ def health() -> dict[str, Any]:
     }
 
 
+def chat_template(tokenizer: Any, messages: list[dict], add_generation_prompt: bool) -> list[int]:
+    # transformers 5 默认返回 BatchEncoding，显式要 list[int]（与 eval.py 保持一致）。
+    ids = tokenizer.apply_chat_template(
+        messages,
+        tokenize=True,
+        add_generation_prompt=add_generation_prompt,
+        return_dict=False,
+    )
+    return [int(token) for token in ids]
+
+
 @app.post("/v1/chat/completions")
 def chat_completions(request: ChatRequest) -> dict[str, Any]:
     tokenizer = STATE["tokenizer"]
     model = STATE["model"]
-    prompt_ids = tokenizer.apply_chat_template(
-        [message.model_dump() for message in request.messages],
-        tokenize=True,
-        add_generation_prompt=True,
-        return_dict=False,
+    prompt_ids = chat_template(
+        tokenizer, [message.model_dump() for message in request.messages], True
     )
-    with torch.no_grad():
-        output = model.generate(
-            input_ids=torch.tensor([prompt_ids], device=STATE["device"]),
-            max_new_tokens=request.max_tokens,
-            do_sample=request.temperature > 0,
-            temperature=max(request.temperature, 1e-5),
-            pad_token_id=tokenizer.eos_token_id,
-        )
+    try:
+        with torch.no_grad():
+            output = model.generate(
+                input_ids=torch.tensor([prompt_ids], device=STATE["device"]),
+                max_new_tokens=request.max_tokens,
+                do_sample=request.temperature > 0,
+                temperature=max(request.temperature, 1e-5),
+                pad_token_id=tokenizer.eos_token_id,
+            )
+    except ValueError as exc:
+        # 生成参数非法是客户端问题，回 400 而不是 500（AGENTS §2.4 #1）。
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     generated = output[0][len(prompt_ids) :]
     text = tokenizer.decode(generated, skip_special_tokens=True).strip()
     return {

@@ -168,18 +168,18 @@ flowchart LR
 
 core 只依赖接口，实现放 `infra/`、`runtime/`、`adapters/`：
 
-| 端口 | 方法（语义） | 实现 |
+| 端口 | 方法（语义） | 实现（实际路径） |
 | --- | --- | --- |
-| `SpecLoader` | `load(path) -> Project`、`validate(raw) -> list[SpecError]` | `core/spec` |
-| `Compiler` | `compile(project) -> Plan` | `core/compiler` |
-| `JobStore` | `create`、`transition(id, to)`、`get`、`list(run)` | `infra/db` |
-| `EventBus` | `publish(event)`、`subscribe(run) -> Iterator` | `infra/events`（表 + SSE） |
-| `ArtifactStore` | `put(bytes) -> hash`、`get(hash) -> Path`、`stat(hash)` | `infra/fs`（可选 S3） |
-| `DatasetStore` | `register`、`resolve`、`fingerprint` | `infra/db` + `infra/fs` |
-| `TargetStore` | `add`、`fingerprint`、`status` | `infra/db` + `deploy` |
-| `BackendAdapter` | `probe()`、`plan(spec) -> Cmd`、`parse_log(line) -> Metric` | `adapters/*` |
-| `Executor` | `start(job, cmd) -> Handle`、`stop`、`logs` | `runtime/`、`supervisor/` |
-| `ApprovalGate` | `require(action, payload) -> Approval` | `core/approvals` |
+| `SpecLoader` | `load(path) -> Project`、`validate(raw) -> list[SpecError]` | `src/ftflow/core/spec.py` |
+| `Compiler` | `compile(project) -> Plan` | `src/ftflow/core/compiler.py` |
+| `JobStore` | `create`、`transition(id, to)`、`get`、`list(run)` | `src/ftflow/core/jobs.py`（SQLite） |
+| `EventBus` | `publish(event)`、`subscribe(run) -> Iterator` | `src/ftflow/core/jobs.py` 的 `job_events` 表（SSE 未实现） |
+| `ArtifactStore` | `put(bytes) -> hash`、`get(hash) -> Path`、`stat(hash)` | **未实现**（规划 `src/ftflow/infra/`） |
+| `DatasetStore` | `register`、`resolve`、`fingerprint` | `src/ftflow/core/importer.py` 的 `sources.lock` |
+| `TargetStore` | `add`、`fingerprint`、`status` | `src/ftflow/deploy/remote.py` |
+| `BackendAdapter` | `probe()`、`plan(spec) -> Cmd`、`parse_log(line) -> Metric` | `src/ftflow/adapters/*` |
+| `Executor` | `start(job, cmd) -> Handle`、`stop`、`logs` | `src/ftflow/core/runner.py`、`src/ftflow/supervisor/` |
+| `ApprovalGate` | `require(action, payload) -> Approval` | **未实现**（蒸馏预算审批走 `FtwError(code=6)`） |
 
 约束：接口只出现值对象与 ID，不传 DB 连接、文件句柄、框架对象（AGENTS §3.4）。
 
@@ -196,7 +196,7 @@ core 只依赖接口，实现放 `infra/`、`runtime/`、`adapters/`：
 | adapters | — | — | ✅ | — | — | — | — | — | — |
 | deploy | — | — | — | — | — | — | — | ✅ | — |
 
-规则：不允许反向 import；`core` 不 import `infra`；组合根（`api/main.py`、`cli/main.py`）是唯一装配点。
+规则：不允许反向 import；`core` 不 import `infra`；组合根（`src/ftflow/api/app.py`、`src/ftflow/cli/main.py`）是唯一装配点。
 
 ## 6 领域模型
 
@@ -699,16 +699,16 @@ flowchart LR
 
 ## 15 里程碑映射
 
-| 里程碑 | 新增组件 | 出口判据 |
-| --- | --- | --- |
-| M0（已完成） | `cli/`、`core/spec`、`core/workspace` | `new` 出目录；validate 全绿 |
-| M1 | `core/compiler`、`core/planner`、生成器、`core/datasets`、`runtime/data` | 导出工程在干净 venv 跑通 |
-| M2 | `core/jobs`、`supervisor`、`core/approvals`、`core/lineage`、容器执行、`adapters/llamafactory`、工程管理 | 0.5B 10 步；`--detach` 断终端不中断；重启 3 次生效 |
-| M3 | `runtime/eval`、`runtime/serve`、MLflow 接入 | 基座对比报告；`/health` 200 |
-| M4 | `import`、`sweep`、recipe | 导入脚本可跑；2×1 对比报告 |
-| M5 | `deploy/`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 |
-| M6 | `runtime/distill`、审批门接蒸馏 | 20 条合成 + 入训冒烟；成本报告可查 |
-| M7 | `web/`、`api/` | 主路径全在页面点通，e2e 通过 |
+| 里程碑 | 新增组件（实际路径） | 出口判据 | 状态 |
+| --- | --- | --- | --- |
+| M0 | `src/ftflow/cli/`、`src/ftflow/core/{spec,workspace}.py` | `new` 出目录；validate 全绿 | 已达成 |
+| M1 | `src/ftflow/core/{compiler,generator,export}.py`、`templates/project/build_data.py.tpl` | 导出工程在干净 venv 跑通 | 已达成（`ftflow export` + `verify --standalone` 实跑数据构建） |
+| M2 | `src/ftflow/core/{jobs,runner,locks}.py`、`src/ftflow/supervisor/`、容器执行、`src/ftflow/adapters/llamafactory.py` | 0.5B 10 步；`--detach` 断终端不中断；重启 3 次生效 | 部分：本机 MPS 10 步与「重启 3 次」有测试与代码支撑，真实训练机未跑 |
+| M3 | `templates/project/{eval.py.tpl,serve/app.py.tpl}`、`src/ftflow/core/{audit,report}.py` | 基座对比报告；`/health` 200 | 已达成（代码路径成立，真实模型前向待训练机复验） |
+| M4 | `src/ftflow/core/{importer,sweep}.py`、`templates/project/train/` | 导入脚本可跑；2×1 对比报告 | 已达成（`import --from` 包装 + sweep 对比表） |
+| M5 | `src/ftflow/deploy/remote.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 未达成：只做到目标登记与连通性探测，安装命令仅预览 |
+| M6 | `src/ftflow/runtime/distill.py`、`templates/project/distill/` | 20 条合成 + 入训冒烟；成本报告可查 | 部分：引擎、缓存续跑、质量闸门、打包已实现并有测试；真实教师 API 未验 |
+| M7 | `web/`、`src/ftflow/api/app.py` | 主路径全在页面点通，e2e 通过 | 部分：只读控制面（分页 + Problem Details + 令牌守卫），写操作与 e2e 未做 |
 
 ## 16 未决与 ADR 候选
 

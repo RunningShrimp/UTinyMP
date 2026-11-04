@@ -3,10 +3,14 @@
 
 用 recipes/llamafactory_sft.yaml 里的 model_name_or_path 作基座；
 artifacts/adapters 存在就加载 LoRA。结果写 reports/evaluation.json。
+
+`--adapter` 可以指向别的实验目录（sweep 的产物在 experiments/sweeps/<key>/exp-NNN/），
+路径相对工程根；不传就是原来的 artifacts/adapters。
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import sys
@@ -14,14 +18,22 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-import torch
-import yaml
-from peft import PeftModel
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
+try:
+    import torch
+    import yaml
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+except ImportError as exc:
+    # 推理依赖没装是环境问题，不是评测失败：给 PRD §10.4 的 10（环境预检失败）。
+    print(
+        f"缺少推理依赖：{exc}；请在装了 torch/transformers/peft 的环境里跑"
+        "（退出码 10）",
+        file=sys.stderr,
+    )
+    raise SystemExit(10) from exc
 ROOT = Path(__file__).resolve().parent
 RECIPE = ROOT / "recipes" / "llamafactory_sft.yaml"
-ADAPTER = ROOT / "artifacts" / "adapters"
+DEFAULT_ADAPTER = "artifacts/adapters"
 TEST = ROOT / "datasets" / "validated" / "test.jsonl"
 REPORT = ROOT / "reports" / "evaluation.json"
 
@@ -34,6 +46,24 @@ MAX_NEW_TOKENS = 48
 def fail(message: str, code: int) -> None:
     print(message, file=sys.stderr)
     raise SystemExit(code)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="评测基座与 adapter")
+    parser.add_argument(
+        "--adapter",
+        default=DEFAULT_ADAPTER,
+        help="adapter 目录（相对工程根），默认 %(default)s",
+    )
+    return parser.parse_args()
+
+
+def resolve_adapter(value: str) -> Path:
+    """adapter 必须是工程内的相对路径：越界的路径直接拒绝（§2.4 #4）。"""
+    path = (ROOT / value).resolve()
+    if not path.is_relative_to(ROOT.resolve()):
+        fail(f"adapter 路径越出工程目录：{value}（退出码 {EXIT_CONFIG}）", EXIT_CONFIG)
+    return path
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -139,6 +169,8 @@ def evaluate(model, tokenizer, rows: list[dict], device: str) -> dict:
 
 
 def main() -> int:
+    args = parse_args()
+    adapter = resolve_adapter(args.adapter)
     try:
         recipe = yaml.safe_load(RECIPE.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
@@ -154,12 +186,12 @@ def main() -> int:
         base = AutoModelForCausalLM.from_pretrained(
             model_id, trust_remote_code=True
         ).to(device)
-        result = {"model": model_id, "device": device}
+        result = {"model": model_id, "device": device, "adapter": args.adapter}
         print(f"评测基座 {model_id}（{len(rows)} 行，{device}）", flush=True)
         result["base"] = evaluate(base, tokenizer, rows, device)
 
-        if ADAPTER.is_dir():
-            tuned = PeftModel.from_pretrained(base, str(ADAPTER)).to(device)
+        if adapter.is_dir():
+            tuned = PeftModel.from_pretrained(base, str(adapter)).to(device)
             print("评测 adapter", flush=True)
             result["finetuned"] = evaluate(tuned, tokenizer, rows, device)
             result["delta"] = {
@@ -169,7 +201,7 @@ def main() -> int:
                 ),
             }
         else:
-            print("未找到 adapter，只评测基座", flush=True)
+            print(f"未找到 adapter（{args.adapter}），只评测基座", flush=True)
     except (OSError, ValueError, RuntimeError) as exc:
         fail(f"评测失败：{exc}（退出码 {EXIT_RUNTIME}）", EXIT_RUNTIME)
 

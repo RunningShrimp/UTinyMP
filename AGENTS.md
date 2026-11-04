@@ -7,7 +7,7 @@
 | 项 | 取值 |
 | --- | --- |
 | 负责人 | rs（单人 + AI 审查） |
-| 基线日期 | 2026-11-03 |
+| 基线日期 | 2026-11-04 |
 | 适用范围 | 本仓库全部代码、测试、文档、配置与生成器模板（`templates/`）；首期为 Python 控制面 + CLI + `ftflow web` 界面 + SSH 远端 agent |
 | 项目定位 | Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程（数据管线、薄封装脚本、recipe、评测、推理服务），负责调度执行、后台托管、SSH 远端执行、教师蒸馏与对比；Agent 负责规划与诊断，确定性 Runtime 执行 |
 | 本文件预算 | ≤400 行 / <32 KiB |
@@ -48,11 +48,11 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项目名 | model_train_framework | 本目录 |
 | 技术栈 | 已落地：Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web API 与界面）· pytest/ruff/mypy；v0.1 计划：SQLite（Repository 隔离）· MLflow file store · 本地文件；前端 React 19.3 + TS 5.9 + Vite 8.3（`web/`）；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman 6.1.4（podman machine，linux/arm64 / overlay）；远程 OpenSSH；教师 OpenAI 兼容 | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
-| 构建 | `uv sync`（20 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：99 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
+| 测试 | `uv run pytest`：252 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit` | 重跑看退出码 |
-| 运行 | `uv run ftflow --version` / `init` / `new` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import` / `web [--port]` / `status` / `logs` / `retry <job-id>` / `save` / `archive` / `image build`：退出码 0（契约破坏时 `verify` 为 12） | 重跑看退出码 |
-| 引用与依赖 | `uv lock --check`：退出码 0（20 包）；import 图检查未选工具 | 重跑看退出码 |
+| 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `web [--port]` / `status` / `logs` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6） | 重跑看退出码 |
+| 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB；python 3.15.1 / node 26.12.0 / uv 0.13.1 / git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
 | 运行镜像 | `ftflow-runtime:0.1`（python:3.12-slim + pyyaml）；容器内构建跑通 | `ftflow image build` 退出码 0；`podman image exists ftflow-runtime:0.1` |
@@ -68,13 +68,14 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 | 档 | 环境 | 命令 | 通过判据 | 何时跑 |
 | --- | --- | --- | --- | --- |
 | 构建 + 静态检查 | 本机 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
-| 测试 | 本机 | `uv run pytest` | 退出码 0；99 passed、1 skipped | 每次提交前 |
+| 测试 | 本机 | `uv run pytest` | 退出码 0；253 passed、1 skipped | 每次提交前 |
 | 前端构建与类型检查 | 本机 | `pnpm -C web install && pnpm -C web build` | 退出码 0；生成 `web/dist/index.html` | 改 `web/` 后 |
-| 运行冒烟 | 本机 | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" validate demo && "$OLDPWD/.venv/bin/ftflow" show demo --plan && "$OLDPWD/.venv/bin/ftflow" verify demo --standalone` | 退出码 0；输出 `OK   demo`、步骤表与 `PASS demo（standalone）` | 改 CLI/Spec/生成器后 |
+| 运行冒烟 | 本机 | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" validate demo && "$OLDPWD/.venv/bin/ftflow" show demo --plan && "$OLDPWD/.venv/bin/ftflow" verify demo --standalone` | 退出码 0；输出 `OK   demo`、步骤表与 `PASS demo（standalone）`（G5 会真跑一次数据构建） | 改 CLI/Spec/生成器后 |
 | 运行冒烟（容器） | 本机 podman VM | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" image build && "$OLDPWD/.venv/bin/ftflow" run demo --container` | 退出码 0；status 显示 `data.build.container succeeded` | 改容器/镜像/执行器后 |
-| 运行冒烟（训练） | 本机 MPS | `FTFLOW_LLAMAFACTORY=.cache/train-venv/bin/llamafactory-cli uv run ftflow train demo`（工程先按 `docs/guide/local-training-smoke.md` 配好本地模型与 10 步） | 退出码 0；日志含 `train_loss`，`artifacts/adapters/adapter_model.safetensors` 存在 | 改 adapter/配方/生成器后；`sweep` 重跑应输出「跳过（已完成）」 |
-| 运行冒烟（服务） | 本机 MPS | `FTFLOW_PYTHON=.cache/train-venv/bin/python uv run ftflow serve demo --port 8123 --detach`，`curl -fsS http://127.0.0.1:8123/health` 后 POST `/v1/chat/completions`；或 `ftflow web --port 8010` 后 curl `/`、`/api/health` | `/health` 200 且含 `adapter`/`device`；chat 返回 `choices[0].message.content` 与 `usage`；`/` 200 返回 index，`/api/health` 200 | 改 serve/web 命令后 |
-| 运行冒烟（评测） | 本机 MPS | `FTFLOW_PYTHON=.cache/train-venv/bin/python uv run ftflow eval demo && uv run ftflow audit demo && uv run ftflow report demo` | 退出码 0；`audit` 重叠 0；`evaluation.json` 有 `base`/`finetuned`；`report.md` ≤60 行 | 改 `eval.py` / 评测与审计命令后 |
+| 运行冒烟（训练） | 本机 MPS | 在 workspace 内 `FTFLOW_LLAMAFACTORY="$REPO/.cache/train-venv/bin/llamafactory-cli" "$REPO/.venv/bin/ftflow" train demo`（`REPO` 为仓库根绝对路径；工程先按 `docs/guide/local-training-smoke.md` 配好本地模型与 10 步） | 退出码 0；日志含 `train_loss`，`artifacts/adapters/exp-001/` 下有 adapter 权重 | 改 adapter/配方/生成器后；`sweep` 重跑应输出「跳过（已完成）」 |
+| 运行冒烟（服务） | 本机 MPS | `FTFLOW_PYTHON="$REPO/.cache/train-venv/bin/python" "$REPO/.venv/bin/ftflow" serve demo --port 8123 --detach`，`curl -fsS http://127.0.0.1:8123/health` 后 POST `/v1/chat/completions`；或 `"$REPO/.venv/bin/ftflow" web --port 8010 &` 后 curl `/`、`/api/health`（web 是常驻服务，后台起、探活后 kill） | `/health` 200 且含 `adapter`/`device`；chat 返回 `choices[0].message.content` 与 `usage`；`/` 200 返回 index，`/api/health` 200 | 改 serve/web 命令后 |
+| 运行冒烟（评测） | 本机 MPS | 在 workspace 内 `FTFLOW_PYTHON="$REPO/.cache/train-venv/bin/python" "$REPO/.venv/bin/ftflow" eval demo && "$REPO/.venv/bin/ftflow" audit demo && "$REPO/.venv/bin/ftflow" report demo` | 退出码 0；`audit` 重叠 0（缺分片时 audit 退 11 属阻断，先 `ftflow run demo` 建数据）；`evaluation.json` 有 `base`/`finetuned`；`report.md` ≤60 行 | 改 `eval.py` / 评测与审计命令后 |
+| 运行冒烟（蒸馏·离线） | 本机（无需 key，用 fixture） | 把 `distill/teacher.yaml` 的 `provider` 改成 `ollama`（本地教师，无 key 也能估），再跑 `ftflow distill plan demo`；`ftflow distill run demo --limit 3 --fixture <录制的 JSONL>`；`ftflow distill status demo`；`ftflow distill build demo --version v001` | plan 退出码 0 且列出单价来源与假设（未改 provider 且无 key 时退 2，属凭据缺失）；run 退出码 0，`distill/traces/v001.jsonl` 每条含 `reasoning_content`/`tokens_in`/`tokens_out`/`cost`/`params_hash`/`prompt_version`/`trace_source`；重跑 `cached=2`（模板带 2 条种子）且 0 次教师调用；build 产出 `datasets/processed/v001/dataset.jsonl`（assistant 带 `reasoning_content`）与 `dataset.yaml` | 改蒸馏引擎、教师配置或打包逻辑后 |
 | 运行冒烟（训练） | 训练机 | 无（尚无镜像） | 无对象，本档未验证 | 首个训练镜像落地后转真 |
 | 引用与依赖 | 本机 | `uv lock --check` | 退出码 0 | 改依赖后 |
 
@@ -93,8 +94,11 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
 | 训练镜像（目标环境） | 两引擎未装，镜像 Python 版本未定 | 目标环境 `nvidia-smi` + `python -V` + 固定版本一次 SFT 冒烟 | 首轮真实训练前 |
-| `timeout` 命令 | 本机无（macOS 未自带，`command -v timeout` 退出 1） | 用 `gtimeout`（coreutils，未装）或 python 脚本包裹 | 首次写门禁命令时 |
+| `timeout` 命令 | 本机无（macOS 未自带，`command -v timeout` 与 `command -v gtimeout` 均退出 1） | 装 coreutils 拿 `gtimeout`，或用 `python -c "import subprocess,sys; subprocess.run(sys.argv[1:], timeout=N)"` 包裹 | 首次写门禁命令时 |
 | 架构 fitness check | 未选工具 | import-linter 或 grep 依赖方向 | 首次拆分包时 |
+| 远端指纹确认与 agent 安装 | `remote probe` 只验连通性与环境；`install_plan` 只打印命令，不执行 | 目标机 `ssh` 往返 + 装 systemd --user agent + 版本握手 | M5 收尾前 |
+| 教师 API 实测 | 蒸馏引擎用 fixture 与 MockTransport 验证；真实 token 计费、真实响应字段名未验 | 拿真 key 跑 `distill run --limit 3`，核对 tokens/cost 与 `reasoning_content` | M6 收尾前 |
+| 容器内训练 | `runtime.mode: container` 时训练走 podman，但运行镜像内无引擎 | 训练镜像里装 LLaMA-Factory 后跑一次 10 步 | 首个训练镜像落地后 |
 
 ## 2 不可妥协底线
 
@@ -143,11 +147,11 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 | # | 当 | 做 | 判据 | 检查 |
 | --- | --- | --- | --- | --- |
 | R1 | 想杀/重启在跑的训练、评测、导出进程或容器 | 不杀；交给 Job 状态机与 §3.4 的重试规则 | 进程与 checkpoint 保持 | 先看 job 状态与日志 |
-| R2 | 想删改评测集，或把评测数据混入训练 | 评测集只读隔离；train/eval 重叠审计为发布前必跑 | 审计输出 0 条逐字重叠 | 防泄漏审计（待建） |
+| R2 | 想删改评测集，或把评测数据混入训练 | 评测集只读隔离；train/eval 重叠审计为发布前必跑 | 审计输出 0 条逐字重叠 | `ftflow audit` 退出码 0；缺分片时退 11（fail-closed） |
 | R3 | Agent 想拼 shell 命令、改训练环境、绕过 Job Manager 直接起训练 | 只能调结构化工具；执行一律经 Runtime/Worker | 执行路径只有一条 | `grep -rn "shell=True"` 只命中 runtime |
 | R4 | 想无审批执行破坏性/高成本动作 | 运行时：删数据/数据版本、付费批量生成、高成本 GPU 任务、发布模型；研发期：破坏性 schema/公共契约变更、引入新依赖/新服务、改训练环境。按项目权限审批 | 每类都有 approval 记录 | 审批表（§7.3 只做指针） |
 | R5 | 想 `git add -A` 或提交权重/数据集/checkpoint | 只 add 显式文本路径；大文件进 `.gitignore` | diff 里无大文件 | `git diff --stat` |
-| R6 | 训练/评测/导出进行时想再起 GPU 任务 | 同一 GPU 训练独占，GPU 类动作串行；本机 MPS 冒烟不占训练机 GPU 锁 | 无并发 GPU 任务 | GPU 锁表 |
+| R6 | 训练/评测/导出进行时想再起 GPU 任务 | 同一 GPU 训练独占，GPU 类动作串行；本机 MPS 冒烟不占训练机 GPU 锁 | 无并发 GPU 任务 | `core/locks.py` 的 flock 锁表（`state/locks/`）；同工程并发退 17 |
 | R7 | 想「顺手」改在跑进程引用的脚本/配置 | 改动只对下次启动生效，交付说明写明 | 当轮参数不变 | 命令凭证对比 |
 | R8 | 续训 | 不改超参、不手动加载权重；从最新可恢复 checkpoint 起 | 命令凭证可比对 | 交付说明附凭证 |
 | R9 | 改 LoRA rank | 先 merge 旧 adapter 再新建训练 | 不覆盖旧权重 | 产物目录 |
@@ -158,20 +162,19 @@ Python 3.15 是本机开发解释器；训练运行时版本以训练镜像为�
 ## 3 架构契约
 
 ### 3.1 分层与依赖方向
-三平面：控制面 `web/` 与 `src/ftflow/{api,core,agent,supervisor}`，执行面 `src/ftflow/{runtime,adapters}`，支撑层 `src/ftflow/{infra,deploy}`（实现 core 接口，只被组合根引用）。不跨平面直连。`templates/` 属平台本体；`projects/` 下是生成物。已落地：`src/ftflow/`、`web/`、`tests/`。
+三平面：控制面 `web/` 与 `src/ftflow/{api,core,supervisor}`，执行面 `src/ftflow/{runtime,adapters}`，支撑层 `src/ftflow/deploy`。不跨平面直连。`templates/` 属平台本体；`projects/` 下是生成物。
+已落地：`src/ftflow/{cli,core,api,supervisor,adapters,runtime,deploy}`、`web/`、`tests/`。**未落地（规划中）**：`src/ftflow/agent/`（数据 Agent，模块 03）、`src/ftflow/infra/`（PostgreSQL/MLflow，v0.2）。
 
 ```text
 web/                    React GUI（TS 独立构建）：只经 HTTP API 访问控制面
-src/ftflow/cli/         命令行入口：init/new/plan/import/run/eval/serve/export；只做参数解析与调用
+src/ftflow/cli/         命令行入口：init/new/import/export/run/eval/serve/distill；只做参数解析与调用
 src/ftflow/api/         控制面入口：FastAPI 路由、鉴权、组合根装配；只做协议转换
-src/ftflow/core/        领域核心：Canonical Spec、DSL 校验、Pipeline Compiler、Job 状态机
-src/ftflow/agent/       Agent 编排：LangGraph 图、工具 schema、审批门；只读 Spec 与事件
+src/ftflow/core/        领域核心：Canonical Spec、DSL 校验、Pipeline Compiler、Job 状态机、生成器、导出
 src/ftflow/supervisor/  后台任务守护：拉起容器、心跳、重启与回收；状态写 workspace `state/`
-src/ftflow/runtime/     执行面：数据/训练/评测 Worker，独立进程；只消费 Spec 与事件
-src/ftflow/adapters/    训练引擎适配器：llamafactory、unsloth；固定版本 CLI + 独立进程
-src/ftflow/infra/       基础设施：PostgreSQL、MinIO/S3、MLflow、队列、GPU 探测；实现 core 接口
-src/ftflow/deploy/      远程部署：SSH 通道、目标登记、远端 agent 安装与升级；不持有训练进程
-templates/              生成器模板：工程骨架、脚本模板、recipe 模板；只被生成器读取
+src/ftflow/runtime/     执行面：蒸馏 Worker（`runtime/distill.py`）；只消费 Spec 与事件
+src/ftflow/adapters/    训练引擎适配器：llamafactory（unsloth 顺延 M8）；固定版本 CLI + 独立进程
+src/ftflow/deploy/      远程部署：SSH 通道、目标登记、agent 安装命令预览；不持有训练进程
+templates/              生成器模板：工程骨架、脚本模板、recipe 模板、蒸馏配置；只被生成器读取
 projects/               生成物（不入库，各自 git 仓库）
 ```
 
@@ -196,7 +199,7 @@ projects/               生成物（不入库，各自 git 仓库）
 ### 3.3 插件与后端适配
 | # | 当 | 做 | 判据 | 检查 |
 | --- | --- | --- | --- | --- |
-| 1 | 接入新训练引擎 | 新增 adapter + 能力声明 + 契约测试；不改 core | core 无引擎分支 | `grep -rn "llamafactory\|unsloth" src/ftflow/core/` 为空 |
+| 1 | 接入新训练引擎 | 新增 adapter + 能力声明 + 契约测试；不改 core | core 无引擎分支 | `grep -rn "llamafactory\|unsloth" src/ftflow/core/` 只命中 `core/spec.py` 的 `backend` 字面量（统一协议要列出支持的后端）与 `core/{runner,sweep}.py` 的 `llamafactory.<属性>` 引用；core 内不得出现引擎名字面量分支 |
 | 2 | 选择后端 | 只依据能力声明（task/method/精度/多卡/量化）与版本 | 不匹配时给出候选与原因 | 选择器单测 |
 | 3 | 调用训练引擎 | 固定版本 CLI 或独立进程，不 import 内部实现 | 版本在 lock/镜像里钉死 | 命令凭证 |
 | 4 | 引擎升级 | 先跑契约测试与冒烟，再更新版本串 | 契约测试全绿 | 版本变更记录 |
@@ -320,19 +323,25 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
 | 5 | 合并前 | Lead 看完整 diff 与测试输出 | 不只看 agent 自述 |
 
 ### 6.7 生成物目录契约
-每个生成的 Training Project 是独立目录（平台内存 `projects/<name>/`，导出后照此结构），结构固定：
+每个生成的 Training Project 是独立目录（平台内存 `projects/<name>/`，`ftflow export` 后照此结构），结构固定：
 
 ```text
 <project>/
   project.yaml                      # 项目清单：data/distill/runtime/model/training/evaluation/agent
+  ftflow.lock                       # 生成器版本、模板 hash、引擎版本、镜像引用（G4 校验）
   .git/ .gitignore                  # 工程自身版本库；datasets/、artifacts/、checkpoint 不入库
-  datasets/{source,processed,validated}/ + dataset.yaml
-  pipelines/{data,training,evaluation}_pipeline.yaml
+  README.md requirements.txt launch.sh
+  build_data.py                     # 数据管线：inspect → normalize → dedupe → quality_filter → split
+  eval.py                           # 基座 vs adapter 评测
+  train/{train.py,recipe.yaml}      # 薄封装训练入口（只拼 argv、起子进程、转发日志）
+  serve/app.py                      # 推理服务
+  datasets/{source,processed,validated}/
+  pipelines/data_pipeline.yaml
   distill/{teacher.yaml,prompts,tasks,cache,traces,reports}/
-  recipes/*.yaml                    # 可复用训练配方
-  experiments/exp-<NNN>/            # 每次运行一个目录
+  recipes/llamafactory_sft.yaml
+  experiments/exp-<NNN>/            # 每次运行一个目录（cmd.json / summary.json / status.json）
   artifacts/{checkpoints,adapters,exports}/
-  reports/{data_quality,evaluation}.json
+  reports/{data_quality,evaluation,leakage,distill}.json
 ```
 
 | # | 当 | 做 | 判据 |
@@ -341,7 +350,7 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
 | 2 | 数据版本 | 快照不可变；新处理写新版本，记输入版本/参数/哈希 | 旧版本仍可读 |
 | 3 | 训练产物 | 落 artifacts/，文件名带实验 ID | 文件名前缀含 exp-<NNN> |
 | 4 | 长任务 | 由独立 Worker 启动；控制面只收状态/事件 | Agent 不持有进程 |
-| 5 | 每轮运行 | 落五件套：最终权重、checkpoint、训练 CSV、run summary、命令凭证 | 缺一不叫完成 |
+| 5 | 每轮运行 | 落五件套：最终权重、checkpoint、训练 CSV、run summary（summary.json）、命令凭证（cmd.json） | 缺一不叫完成 |
 | 6 | 证据目录 | 只增不删；按实验/时间双维组织 | 历史可回溯 |
 
 ## 7 交付清单

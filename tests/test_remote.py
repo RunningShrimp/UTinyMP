@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import ftflow
 from ftflow.cli.main import main
 from ftflow.core.errors import FtwError
 from ftflow.deploy import remote
@@ -18,6 +19,11 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.chdir(tmp_path)
     assert main(["init"]) == 0
     return tmp_path
+
+
+def _options(argv: list[str]) -> list[str]:
+    """取出 argv 里的 -o 选项值。"""
+    return [argv[index + 1] for index, token in enumerate(argv) if token == "-o"]
 
 
 def test_add_list_remove(workspace: Path) -> None:
@@ -45,6 +51,45 @@ def test_ssh_argv_has_batchmode_and_key(workspace: Path) -> None:
     assert argv[-2] == "u@h" and argv[-1] == "uname -s"
 
 
+def test_ssh_and_scp_share_the_same_options(workspace: Path) -> None:
+    """ssh 与 scp 的选项必须一致：不能一个校验主机指纹、一个不校验。"""
+    target = {"host": "h", "user": "u", "port": 2200, "key": "/k"}
+    ssh = remote.ssh_argv(target, "uname -s")
+    scp = remote.scp_argv(target, Path("/src/ftflow"), "~/.ftflow/agent/src/")
+    assert _options(scp) == _options(ssh)
+    assert "StrictHostKeyChecking=accept-new" in _options(scp)
+    assert "BatchMode=yes" in _options(scp)
+    assert any(option.startswith("ConnectTimeout=") for option in _options(scp))
+
+
+def test_scp_remote_path_uses_tilde_form(workspace: Path) -> None:
+    """OpenSSH 9 起 scp 默认走 SFTP：远端路径不走 shell，$HOME 不会被展开。"""
+    target = {"host": "h", "user": "u", "port": 22, "key": None}
+    argv = remote.scp_argv(target, Path("/src/ftflow"), "~/.ftflow/agent/src/")
+    assert argv[-1] == "u@h:~/.ftflow/agent/src/"
+    assert "$HOME" not in " ".join(argv)
+
+
+def test_install_plan_falls_back_to_package_source(workspace: Path) -> None:
+    """CLI 传进来的常常是 workspace：那里没有 src/ftflow，要回退到平台包自身。"""
+    target = {"host": "h", "user": "u", "port": 22, "key": None}
+    commands = remote.install_plan(target, workspace)
+    package = Path(ftflow.__file__).resolve().parents[0]
+    assert package.is_dir()
+    assert str(package) in commands[1]
+    assert "~/.ftflow/agent/src/" in commands[1]
+    # 远端建目录走 shell，那里可以用 $HOME。
+    assert "$HOME/.ftflow/agent/src" in commands[0]
+
+
+def test_install_plan_honors_explicit_source_dir(workspace: Path) -> None:
+    source = workspace / "platform"
+    (source / "src" / "ftflow").mkdir(parents=True)
+    target = {"host": "h", "user": "u", "port": 22, "key": None}
+    commands = remote.install_plan(target, source)
+    assert str(source / "src" / "ftflow") in commands[1]
+
+
 def test_probe_parses_remote_output(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     remote.add_remote(workspace, "lab", "10.0.0.5")
 
@@ -57,7 +102,9 @@ def test_probe_parses_remote_output(workspace: Path, monkeypatch: pytest.MonkeyP
     assert result["system"] == "Linux"
     assert result["python"] == "Python 3.12.3"
     assert result["gpu"] == "/usr/bin/nvidia-smi"
-    assert result["agent"] is True
+    # 只报目录是否存在，不宣称 agent 已装（本模块没有版本握手）。
+    assert result["agent_dir_exists"] is True
+    assert "agent" not in result
 
 
 def test_probe_failure_is_actionable(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -71,6 +118,38 @@ def test_probe_failure_is_actionable(workspace: Path, monkeypatch: pytest.Monkey
         remote.probe(workspace, "lab")
     assert "connect refused" in caught.value.message
     assert "远程登录" in (caught.value.hint or "")
+
+
+def test_probe_unreachable_uses_exit_code_13(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PRD §10.4：远程目标不可达是 13，不是默认的 2（配置错误）。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+
+    def fake_run(argv, **kwargs):
+        return SimpleNamespace(returncode=255, stdout="", stderr="ssh: connect refused\n")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    with pytest.raises(FtwError) as caught:
+        remote.probe(workspace, "lab")
+    assert caught.value.code == 13
+
+
+def test_probe_host_key_failure_uses_exit_code_18(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PRD §10.4：主机指纹校验失败是 18。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+
+    def fake_run(argv, **kwargs):
+        return SimpleNamespace(returncode=255, stdout="",
+                               stderr="Host key verification failed.\n")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    with pytest.raises(FtwError) as caught:
+        remote.probe(workspace, "lab")
+    assert caught.value.code == 18
+    assert "指纹" in caught.value.message
 
 
 def test_cli_remote_add_and_list(workspace: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -91,3 +170,10 @@ def test_state_file_shape(workspace: Path) -> None:
     remote.add_remote(workspace, "lab", "h")
     data = json.loads((workspace / "state" / "remotes.json").read_text(encoding="utf-8"))
     assert data["lab"]["host"] == "h"
+
+
+def test_state_file_permissions_are_owner_only(workspace: Path) -> None:
+    """登记文件里有私钥路径，权限收紧到 0600。"""
+    remote.add_remote(workspace, "lab", "h", key="~/.ssh/id_ed25519")
+    mode = (workspace / "state" / "remotes.json").stat().st_mode & 0o777
+    assert mode == 0o600

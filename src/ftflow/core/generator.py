@@ -7,6 +7,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -15,9 +18,14 @@ import yaml
 
 from ftflow import __version__
 from ftflow.core.errors import FtwError
-from ftflow.core.spec import Project
+from ftflow.core.spec import Project, TrainingStep
 
 TEMPLATE_DIR = Path(__file__).resolve().parents[3] / "templates" / "project"
+
+PIPELINE_PATH = "pipelines/data_pipeline.yaml"
+RECIPE_PATH = "recipes/llamafactory_sft.yaml"
+TRAIN_RECIPE_PATH = "train/recipe.yaml"
+LOCK_PATH = "ftflow.lock"
 
 TEMPLATES = (
     ("README.md.tpl", "README.md"),
@@ -26,10 +34,36 @@ TEMPLATES = (
     ("build_data.py.tpl", "build_data.py"),
     ("eval.py.tpl", "eval.py"),
     ("serve/app.py.tpl", "serve/app.py"),
+    ("train/train.py.tpl", "train/train.py"),
+    ("train/recipe.yaml.tpl", TRAIN_RECIPE_PATH),
+    # 同一份配方写两处：train/ 是工程内训练入口，recipes/ 是 sweep 与评测的历史路径。
+    ("train/recipe.yaml.tpl", RECIPE_PATH),
+    # 蒸馏三件套：教师配置、提示词模板、种子任务（PRD §7 生成物）。
+    ("distill/teacher.yaml.tpl", "distill/teacher.yaml"),
+    ("distill/prompts/default.yaml.tpl", "distill/prompts/default.yaml"),
+    ("distill/tasks/seeds.jsonl.tpl", "distill/tasks/seeds.jsonl"),
 )
 
-PIPELINE_PATH = "pipelines/data_pipeline.yaml"
-RECIPE_PATH = "recipes/llamafactory_sft.yaml"
+PLAIN_SCALAR = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-/]*$")
+
+# 蒸馏教师兜底值：Spec 里没写 distill.teacher 时，生成一份可编辑但未启用的默认配置。
+# 镜像 runtime/distill.py 的同名默认值（core 不能反向 import runtime，AGENTS §3.1）。
+DEFAULT_TEACHER_PROVIDER = "deepseek"
+DEFAULT_TEACHER_MODEL = "deepseek-reasoner"
+DEFAULT_TEACHER_TIMEOUT_S = 60
+DEFAULT_TEACHER_BASE_URLS = {
+    "deepseek": "https://api.deepseek.com",
+    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "openai": "https://api.openai.com/v1",
+    "vllm": "http://127.0.0.1:8000/v1",
+    "ollama": "http://127.0.0.1:11434/v1",
+}
+DEFAULT_TEACHER_KEY_ENVS = {
+    "deepseek": "DEEPSEEK_API_KEY",
+    "qwen": "DASHSCOPE_API_KEY",
+    "openai": "OPENAI_API_KEY",
+}
+DEFAULT_TEACHER_PARAMS = {"temperature": 0.7, "top_p": 0.95, "max_tokens": 8192}
 
 
 @dataclass(frozen=True)
@@ -50,46 +84,132 @@ def _render(template: str, values: dict[str, str], name: str) -> str:
     return text
 
 
-def _recipe(project: Project) -> dict[str, Any]:
-    """把 Spec 的超参与引擎配置翻成 LLaMA-Factory 配置；引擎私有参数从 backend_options 取。"""
-    step = project.training.steps[0]
+def _scalar(value: str | int | float | bool) -> str:
+    """把标量渲染成 YAML 片段：安全的裸写，其余用双引号（YAML 双引号风格与 JSON 兼容）。"""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if PLAIN_SCALAR.match(value):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _recipe_values(project: Project) -> dict[str, str]:
+    """把 Spec 的超参与引擎配置翻成配方模板的占位符值。
+
+    引擎私有参数从 backend_options 取；配方结构在模板里，参数在这里，两者不重叠。
+    """
+    step = _single_step(project)
     hyper = project.training.hyperparameters
     options = project.training.backend_options
-    recipe: dict[str, Any] = {
-        "model_name_or_path": project.model.id,
-        "stage": step.task,
-        "do_train": True,
-        "dataset_dir": "datasets/validated",
-        "dataset": "train",
-        "eval_dataset": "valid",
-        "cutoff_len": options.get("cutoff_len", 1024),
-        "per_device_train_batch_size": hyper.get("batch_size", 1),
-        "gradient_accumulation_steps": hyper.get("grad_accum", 8),
-        "learning_rate": hyper.get("lr", 1.0e-4),
-        "num_train_epochs": hyper.get("epochs", 1),
-        "output_dir": "artifacts/adapters",
-        "logging_steps": 1,
-        "save_steps": 50,
-        "finetuning_type": "full" if step.method == "full" else "lora",
-    }
+    extra: list[str] = []
     if step.method == "qlora":
-        recipe["quantization_bit"] = 4
+        extra.append("quantization_bit: 4")
     if "max_steps" in options:
-        recipe["max_steps"] = int(options["max_steps"])
-    return recipe
+        extra.append(f"max_steps: {int(options['max_steps'])}")
+    return {
+        "RECIPE_MODEL": _scalar(project.model.id),
+        "RECIPE_STAGE": _scalar(step.task),
+        "RECIPE_CUTOFF_LEN": _scalar(int(options.get("cutoff_len", 1024))),
+        "RECIPE_BATCH_SIZE": _scalar(int(hyper.get("batch_size", 1))),
+        "RECIPE_GRAD_ACCUM": _scalar(int(hyper.get("grad_accum", 8))),
+        "RECIPE_LR": _scalar(float(hyper.get("lr", 1.0e-4))),
+        "RECIPE_EPOCHS": _scalar(int(hyper.get("epochs", 1))),
+        "RECIPE_FINETUNING_TYPE": _scalar("full" if step.method == "full" else "lora"),
+        "RECIPE_EXTRA": "\n".join(extra),
+    }
+
+
+def _yaml_block(data: dict[str, Any], indent: str = "  ") -> str:
+    """把 dict 渲染成缩进后的 YAML 片段：给模板里的子键用。"""
+    text = yaml.safe_dump(data, allow_unicode=True, sort_keys=True, default_flow_style=False)
+    return "\n".join(indent + line for line in text.strip("\n").splitlines())
+
+
+def _distill_values(project: Project) -> dict[str, str]:
+    """把 Spec 的 distill 段翻成 teacher.yaml 的占位符值。
+
+    Spec 是唯一事实来源（PRD §3.2 #1）；teacher.yaml 只是它的可编辑副本。
+    默认值与 runtime/distill.py 的兜底保持一致——core 不能反向 import runtime
+    （AGENTS §3.1），所以这里镜像一份并在两边互相标注。
+    """
+    teacher = project.distill.teacher
+    provider = teacher.provider if teacher else DEFAULT_TEACHER_PROVIDER
+    model = teacher.model if teacher else DEFAULT_TEACHER_MODEL
+    base_url = (teacher.base_url if teacher and teacher.base_url
+                else DEFAULT_TEACHER_BASE_URLS.get(provider, ""))
+    api_key_env = teacher.api_key_env if teacher else DEFAULT_TEACHER_KEY_ENVS.get(provider)
+    params = dict(teacher.params) if teacher and teacher.params else DEFAULT_TEACHER_PARAMS
+    return {
+        "TEACHER_PROVIDER": _scalar(provider),
+        "TEACHER_MODEL": _scalar(model),
+        "TEACHER_BASE_URL": _scalar(base_url),
+        "TEACHER_API_KEY_ENV": _scalar(api_key_env or ""),
+        "TEACHER_PARAMS": _yaml_block(params),
+        "TEACHER_TIMEOUT_S": str(DEFAULT_TEACHER_TIMEOUT_S),
+    }
+
+
+def template_hash() -> str:
+    """模板集 hash：templates/project 下所有模板源文件按相对路径排序求 sha256，取前 16 位。
+
+    只覆盖模板源，不覆盖渲染结果：渲染结果随 Spec 变，模板集只随 ftflow 版本变，
+    因此这个 hash 能回答「这份工程是不是用当前这版模板生成的」。
+    """
+    digest = hashlib.sha256()
+    for path in sorted(TEMPLATE_DIR.rglob("*")):
+        if not path.is_file():
+            continue
+        digest.update(path.relative_to(TEMPLATE_DIR).as_posix().encode("utf-8"))
+        digest.update(path.read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def _engine_version(package: str) -> str | None:
+    """从 requirements 模板取引擎包钉住的版本；取不到返回 None（由 verify 报出来）。"""
+    text = (TEMPLATE_DIR / "requirements.txt.tpl").read_text(encoding="utf-8")
+    match = re.search(rf"^{re.escape(package)}==([^\s#]+)", text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def _single_step(project: Project) -> TrainingStep:
+    """取唯一的训练步骤；多段直接报错，不静默只取第一段。
+
+    校验层已经挡住多段（spec._training_errors），这里是绕过校验时的第二道闸。
+    """
+    if len(project.training.steps) != 1:
+        raise FtwError(
+            f"生成器只支持单段训练：Spec 里有 {len(project.training.steps)} 段",
+            hint="先 ftflow validate 修好 Spec（PRD §15：training.steps 预留）",
+        )
+    return project.training.steps[0]
+
+
+def _lock(project: Project) -> dict[str, Any]:
+    """ftflow.lock 内容：生成器版本、模板 hash、引擎版本、镜像引用（运行时不读）。"""
+    step = _single_step(project)
+    return {
+        "generator": {"name": "ftflow", "version": __version__},
+        "templates": {"hash": template_hash()},
+        "engine": {"name": step.backend, "version": _engine_version(step.backend)},
+        "runtime": {
+            "image": project.runtime.image,
+            "image_digest": project.runtime.image_digest,
+        },
+    }
 
 
 def render_files(project: Project) -> dict[str, str]:
     """按工程相对路径返回全部生成物内容；不读写磁盘。"""
-    first = project.training.steps[0]
     values = {
         "NAME": project.metadata.name,
-        "MODEL": project.model.id,
         "VERSION": __version__,
         "GOAL": project.metadata.goal or "",
-        "METHOD": first.method,
-        "TASK": first.task,
-        "BACKEND": first.backend,
+        **_recipe_values(project),
+        **_distill_values(project),
     }
     files = {
         relative: _render((TEMPLATE_DIR / name).read_text(encoding="utf-8"), values, name)
@@ -101,7 +221,7 @@ def render_files(project: Project) -> dict[str, str]:
         "steps": [{"id": step.id, "with": step.params or {}} for step in project.data.pipeline],
     }
     files[PIPELINE_PATH] = yaml.safe_dump(pipeline, allow_unicode=True, sort_keys=False)
-    files[RECIPE_PATH] = yaml.safe_dump(_recipe(project), allow_unicode=True, sort_keys=False)
+    files[LOCK_PATH] = yaml.safe_dump(_lock(project), allow_unicode=True, sort_keys=False)
     return files
 
 

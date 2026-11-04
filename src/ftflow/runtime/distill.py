@@ -1,0 +1,1820 @@
+"""离线教师蒸馏（M6）：配置与预算、批量合成、缓存续跑、质量闸门、入训打包。
+
+设计取舍（AGENTS §5.1）：
+- 单模块而不是子包：蒸馏只有一条链路（读配置 → 调教师 → 落 trace → 打包），
+  拆成 runtime/distill/ 只会多一层转发。
+- 教师只走 OpenAI 兼容的 /chat/completions：一套协议覆盖 DeepSeek / Qwen /
+  OpenAI / 本地 vLLM（PRD §15「教师接入」）。
+- 缓存键 = sha256(输入 + prompt 版本 + 教师模型 + 采样参数)：中断重跑不重复
+  计费（NFR-11），教师换版本自然换键。
+
+安全：API key 只从环境变量读，日志与报告里只出现变量名，绝不出现值
+（AGENTS §2.1 #1）；种子自带的校验命令用 argv 列表执行，不走 shell。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import shlex
+import subprocess
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from ftflow.core.errors import FtwError
+from ftflow.core.spec import Project, load_project
+
+logger = logging.getLogger("ftflow.distill")
+
+# 退出码（PRD §10.4 / 模块 08）。
+EXIT_CONFIG = 2
+EXIT_QUALITY = 5
+EXIT_APPROVAL = 6
+EXIT_BUDGET = 14
+EXIT_TEACHER = 15
+
+# 工程内相对路径（AGENTS §6.7）。
+TEACHER_FILE = "distill/teacher.yaml"
+PROMPT_FILE = "distill/prompts/default.yaml"
+TASKS_FILE = "distill/tasks/seeds.jsonl"
+CACHE_DIR = "distill/cache"
+TRACES_DIR = "distill/traces"
+REPORT_FILE = "reports/distill.json"
+PROCESSED_DIR = "datasets/processed"
+
+# 调用参数。
+REQUEST_TIMEOUT_S = 60
+RETRY_BACKOFF_S: tuple[float, ...] = (1.0, 4.0, 16.0)
+MAX_RETRIES = 3
+RETRY_AFTER_MAX_S = 300
+DEFAULT_CONCURRENCY = 4
+DEFAULT_TOKENS_PER_SAMPLE = 1200
+TOKENS_PER_MILLION = 1_000_000
+CHARS_PER_TOKEN = 1.6
+INPUT_OVERHEAD_FACTOR = 1.3
+FAILURE_RATE_ABORT = 0.10
+EVIDENCE_TAIL_CHARS = 500
+BODY_TAIL_CHARS = 200
+DUPLICATE_SHINGLE = 8
+DUPLICATE_THRESHOLD = 0.8
+DUPLICATE_MAX_COMPARE = 50_000
+LOCAL_PROVIDERS = ("vllm", "ollama")
+PROMPT_VERSION_FALLBACK = "builtin-v1"
+FIXTURE_ENV = "FTFLOW_TEACHER_FIXTURE"
+
+# PRD 要求每条 trace 必须带的字段（G6 可追溯）。
+TRACE_REQUIRED_FIELDS = (
+    "input",
+    "reasoning_content",
+    "content",
+    "tokens_in",
+    "tokens_out",
+    "cost",
+    "teacher_model",
+    "params_hash",
+    "prompt_version",
+    "trace_source",
+    "duration_ms",
+)
+
+# 测试与离线回放用的传输层注入点：测试把它换成 httpx.MockTransport。
+HTTP_TRANSPORT: Any = None
+
+
+@dataclass(frozen=True)
+class PriceEntry:
+    """一个供应商的单价。source 与 verified_on 必填：用户要能判断价格是否过期。"""
+
+    input_per_million: float
+    output_per_million: float
+    currency: str
+    source: str
+    verified_on: str
+    thinking_output_per_million: float | None = None
+    note: str = ""
+
+
+# 内置价格表：单位是「每 100 万 token」。来源与核验日期随计划一起输出，
+# 用户能判断价格是否过期；换供应商或价格变动时用 teacher.yaml 的 pricing: 覆盖。
+PRICE_TABLE: dict[str, PriceEntry] = {
+    "deepseek": PriceEntry(
+        input_per_million=0.14,
+        output_per_million=0.28,
+        currency="USD",
+        source="https://api-docs.deepseek.com/quick_start/pricing",
+        verified_on="2026-11-04",
+        note="deepseek-chat / deepseek-reasoner 已于 2026-07-24 退役并映射到 "
+        "deepseek-v4-flash；模型名与 base_url 可在 teacher.yaml 覆盖",
+    ),
+    "qwen": PriceEntry(
+        input_per_million=0.8,
+        output_per_million=2.0,
+        currency="CNY",
+        source="https://help.aliyun.com/zh/model-studio/qwen-plus",
+        verified_on="2026-11-04",
+        thinking_output_per_million=8.0,
+        note="开启思考模式时输出按 8 CNY/1M 计价（Input<=128k 档）",
+    ),
+    "openai": PriceEntry(
+        input_per_million=2.50,
+        output_per_million=10.00,
+        currency="USD",
+        source="https://platform.openai.com/docs/pricing",
+        verified_on="2026-11-04",
+        note="数字来自第三方比价页（非官方页），务必与官方定价页复核；可用 pricing: 覆盖",
+    ),
+    "vllm": PriceEntry(
+        input_per_million=0.0,
+        output_per_million=0.0,
+        currency="USD",
+        source="local",
+        verified_on="2026-11-04",
+        note="本地自托管，不产生教师账单",
+    ),
+    "ollama": PriceEntry(
+        input_per_million=0.0,
+        output_per_million=0.0,
+        currency="USD",
+        source="local",
+        verified_on="2026-11-04",
+        note="本地自托管，不产生教师账单",
+    ),
+}
+
+DEFAULT_BASE_URLS = {
+    "deepseek": "https://api.deepseek.com",
+    "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "openai": "https://api.openai.com/v1",
+    "vllm": "http://127.0.0.1:8000/v1",
+    "ollama": "http://127.0.0.1:11434/v1",
+}
+
+
+@dataclass(frozen=True)
+class BudgetConfig:
+    """预算闸门。on_exceed=ask 时不硬停，改为要人工审批（退出码 6）。"""
+
+    usd: float | None = None
+    tokens: int | None = None
+    on_exceed: str = "stop"
+
+
+@dataclass(frozen=True)
+class VerifyConfig:
+    """质量闸门：可执行校验 + 独立评委。"""
+
+    executable_enabled: bool = False
+    executable_timeout_s: int = 10
+    judge_enabled: bool = False
+    judge_model: str | None = None
+    judge_base_url: str | None = None
+    judge_rubric: str = "correctness_then_format"
+    judge_threshold: float = 0.8
+    min_pass_rate: float = 0.7
+
+
+@dataclass(frozen=True)
+class TeacherConfig:
+    """教师配置快照：teacher.yaml 优先，其次 Spec 的 distill.teacher。"""
+
+    provider: str
+    model: str
+    base_url: str
+    api_key_env: str | None
+    params: dict[str, Any]
+    currency: str
+    price_in: float
+    price_out: float
+    price_source: str
+    price_verified_on: str
+    timeout_s: int
+    thinking_mode: str
+    thinking_capture: bool
+    tasks_path: str
+    tasks_limit: int
+    budget: BudgetConfig
+    concurrency: int
+    verify: VerifyConfig
+    output: dict[str, Any]
+    prompt_version: str
+
+
+@dataclass(frozen=True)
+class DistillPlan:
+    """一次批量合成的开销预估。不发任何请求（US-DISTILL-001）。"""
+
+    samples: int
+    tokens_in_per_sample: int
+    tokens_out_per_sample: int
+    price_in: float
+    price_out: float
+    total_cost: float
+    currency: str
+    assumptions: tuple[str, ...]
+    price_source: str = ""
+    price_verified_on: str = ""
+
+
+@dataclass(frozen=True)
+class PromptTemplate:
+    """提示词模板：version 进 prompt_version 与缓存键。"""
+
+    version: str
+    system: str
+    template: str
+
+
+@dataclass(frozen=True)
+class TeacherResponse:
+    """一次教师响应（已归一化）。"""
+
+    content: str
+    reasoning_content: str
+    trace_source: str
+    finish_reason: str
+    tokens_in: int
+    tokens_out: int
+    truncated: bool
+    duration_ms: int
+
+
+@dataclass(frozen=True)
+class TeacherOutcome:
+    """一次教师调用的结果：失败时 response 为空，错误写 error。"""
+
+    response: TeacherResponse | None
+    error: str | None
+    correlation_id: str
+
+
+@dataclass(frozen=True)
+class HttpOutcome:
+    """一次 HTTP 调用的结果。"""
+
+    body: dict[str, Any] | None
+    error: str | None
+
+
+@dataclass
+class RunContext:
+    """一次 run 的共享上下文。lock 保护 trace 追加与缓存写入。
+
+    abort 是限流闸：教师报 429 且 Retry-After 超限时置位，其余 worker
+    在发请求前先看这个闸，避免暂停之后还继续发请求空转烧钱（PRD §12）。
+    """
+
+    project_dir: Path
+    cfg: TeacherConfig
+    prompt: PromptTemplate
+    trace_path: Path
+    fixture: FixtureReplayer | None
+    client: Any
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    abort: threading.Event = field(default_factory=threading.Event)
+
+
+class FixtureReplayer:
+    """录制响应回放：无 key 时的离线替身（PRD §3.1 #7）。
+
+    带 model 的条目只回放给同名模型（教师与评委各取各的），不带 model 的
+    条目按顺序给任何模型用。
+    """
+
+    def __init__(self, payloads: list[dict[str, Any]]) -> None:
+        self._by_model: dict[str, list[dict[str, Any]]] = {}
+        self._any: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+        for payload in payloads:
+            model = payload.get("model")
+            if isinstance(model, str) and model:
+                self._by_model.setdefault(model, []).append(payload)
+            else:
+                self._any.append(payload)
+
+    def next_response(self, model: str) -> dict[str, Any] | None:
+        with self._lock:
+            queue = self._by_model.get(model)
+            if queue:
+                return queue.pop(0)
+            if self._any:
+                return self._any.pop(0)
+            return None
+
+
+def load_teacher(project_dir: Path) -> TeacherConfig:
+    """读教师配置：distill/teacher.yaml 优先，否则用 Spec 的 distill.teacher。"""
+    project = _load_spec(project_dir)
+    spec_teacher = _teacher_from_spec(project)
+    override = _read_yaml(project_dir / TEACHER_FILE)
+    provider = str(override.get("provider") or spec_teacher.get("provider") or "").strip()
+    if not provider:
+        raise FtwError(
+            "没有配置教师：Spec 的 distill.teacher 为空，distill/teacher.yaml 也没有 provider",
+            code=EXIT_CONFIG,
+            hint="在 project.yaml 写 distill.teacher，或直接编辑 distill/teacher.yaml",
+        )
+    model = str(override.get("model") or spec_teacher.get("model") or "").strip()
+    if not model:
+        raise FtwError("教师缺少 model", code=EXIT_CONFIG, hint="在 teacher.yaml 写 model")
+    base_url = _expand_env(
+        str(override.get("base_url") or spec_teacher.get("base_url") or
+            DEFAULT_BASE_URLS.get(provider, ""))
+    ).strip()
+    if not base_url:
+        raise FtwError(
+            f"教师 {provider} 缺少 base_url",
+            code=EXIT_CONFIG,
+            hint="在 teacher.yaml 写 base_url（OpenAI 兼容端点）",
+        )
+    params = {**spec_teacher.get("params", {}), **(override.get("params") or {})}
+    thinking = project.distill.thinking
+    price = _resolve_price(provider, override.get("pricing"), thinking.mode != "answer_only")
+    tasks = project.distill.tasks
+    judge = project.distill.verify.judge
+    return TeacherConfig(
+        provider=provider,
+        model=model,
+        base_url=base_url,
+        api_key_env=_first_present(override, spec_teacher, "api_key_env"),
+        params=params,
+        currency=price.currency,
+        price_in=price.input_per_million,
+        price_out=price.output_per_million,
+        price_source=price.source,
+        price_verified_on=price.verified_on,
+        timeout_s=int(override.get("timeout_s") or REQUEST_TIMEOUT_S),
+        thinking_mode=thinking.mode,
+        thinking_capture=thinking.capture,
+        tasks_path=tasks.path if tasks else TASKS_FILE,
+        tasks_limit=tasks.limit if tasks else 0,
+        budget=BudgetConfig(
+            usd=project.distill.budget.usd,
+            tokens=project.distill.budget.tokens,
+            on_exceed=project.distill.budget.on_exceed,
+        ),
+        concurrency=project.distill.concurrency,
+        verify=VerifyConfig(
+            executable_enabled=project.distill.verify.executable.enabled,
+            executable_timeout_s=project.distill.verify.executable.timeout_s,
+            judge_enabled=judge.enabled,
+            judge_model=judge.model,
+            judge_base_url=_judge_base_url(override),
+            judge_rubric=judge.rubric,
+            judge_threshold=judge.threshold,
+            min_pass_rate=judge.min_pass_rate,
+        ),
+        output=dict(project.distill.output),
+        prompt_version=_load_prompt(project_dir).version,
+    )
+
+
+def estimate(project_dir: Path, tokens_per_sample: int) -> DistillPlan:
+    """离线估算这批数据要花多少钱：不发起任何请求（US-DISTILL-001）。"""
+    cfg = load_teacher(project_dir)
+    _check_api_key(cfg)
+    seeds = _load_seeds(project_dir, cfg)
+    samples = _sample_count(cfg, seeds)
+    if samples <= 0:
+        raise FtwError(
+            "没有可估算的种子任务",
+            code=EXIT_CONFIG,
+            hint="在 distill/tasks/seeds.jsonl 放种子，或配置 distill.tasks.path",
+        )
+    tokens_in = _estimate_input_tokens(seeds)
+    tokens_out = max(1, int(tokens_per_sample))
+    cost = samples * (tokens_in * cfg.price_in + tokens_out * cfg.price_out) / TOKENS_PER_MILLION
+    plan = DistillPlan(
+        samples=samples,
+        tokens_in_per_sample=tokens_in,
+        tokens_out_per_sample=tokens_out,
+        price_in=cfg.price_in,
+        price_out=cfg.price_out,
+        total_cost=round(cost, 6),
+        currency=cfg.currency,
+        assumptions=_assumptions(cfg, tokens_in, tokens_out),
+        price_source=cfg.price_source,
+        price_verified_on=cfg.price_verified_on,
+    )
+    _check_budget(plan, cfg.budget)
+    return plan
+
+
+def run(
+    project_dir: Path, *, limit: int | None = None, concurrency: int | None = None
+) -> dict[str, Any]:
+    """合成一批教师样本：缓存续跑、单条失败不中断、结束写报告。"""
+    cfg = load_teacher(project_dir)
+    _check_api_key(cfg)
+    fixture = _load_fixture()
+    _check_credentials(cfg, fixture)
+    _check_judge(cfg)
+    seeds = _load_seeds(project_dir, cfg)
+    selected = _select_seeds(seeds, limit, cfg)
+    if not selected:
+        raise FtwError(
+            "没有种子任务可合成",
+            code=EXIT_CONFIG,
+            hint="在 distill/tasks/seeds.jsonl 放种子",
+        )
+    _check_budget(_plan_for(cfg, selected), cfg.budget)
+    prompt = _load_prompt(project_dir)
+    ctx = RunContext(
+        project_dir=project_dir,
+        cfg=cfg,
+        prompt=prompt,
+        trace_path=_next_trace_path(project_dir),
+        fixture=fixture,
+        client=_build_client(cfg),
+    )
+    started_at = _now()
+    started = time.monotonic()
+    records = _execute(ctx, selected, concurrency or cfg.concurrency)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    summary = _summarize(ctx, records, elapsed_ms)
+    summary["started_at"] = started_at
+    _write_report(project_dir, summary)
+    logger.info(
+        "distill run done: samples=%d done=%d failed=%d cached=%d tokens_in=%d tokens_out=%d "
+        "cost=%.6f elapsed_ms=%d",
+        summary["samples"], summary["done"], summary["failed"], summary["cached"],
+        summary["tokens_in"], summary["tokens_out"], summary["cost"], elapsed_ms,
+    )
+    _enforce_failure_rate(records)
+    _enforce_quality(records, cfg)
+    return summary
+
+
+def status(project_dir: Path) -> dict[str, Any]:
+    """看已完成的合成进度：只读 trace 与缓存，不发网络请求。
+
+    跨多个 trace 文件按样本 id 去重，只留最新一条：重跑会把缓存命中的
+    样本再写进新文件，累加会把同一样本数两次。
+    """
+    latest: dict[str, dict[str, Any]] = {}
+    for path in _trace_files(project_dir):
+        for row in _read_trace(path):
+            key = str(row.get("id") or f"{path.name}:{len(latest)}")
+            latest[key] = row
+    records = list(latest.values())
+    cache_entries = len(list((project_dir / CACHE_DIR).glob("*.json")))
+    done = sum(1 for row in records if row.get("status") == "ok")
+    failed = sum(1 for row in records if row.get("status") == "failed")
+    cached = sum(1 for row in records if row.get("cache_hit"))
+    return {
+        "samples": len(records),
+        "done": done,
+        "failed": failed,
+        "cached": cached,
+        "cache_entries": cache_entries,
+        "spend": round(sum(float(row.get("cost") or 0.0) for row in records), 8),
+        "currency": _currency_of(records),
+        "tokens_in": sum(int(row.get("tokens_in") or 0) for row in records),
+        "tokens_out": sum(int(row.get("tokens_out") or 0) for row in records),
+        "degraded": sum(1 for row in records if row.get("status") == "ok"
+                        and row.get("trace_source") == "none"),
+        "truncated": sum(1 for row in records if row.get("truncated")),
+        "trace_file": _latest_trace_name(project_dir),
+        "trace_files": [path.name for path in _trace_files(project_dir)],
+    }
+
+
+def render_report(project_dir: Path) -> str:
+    """把 reports/distill.json 渲染成一页 markdown。"""
+    path = project_dir / REPORT_FILE
+    if not path.is_file():
+        raise FtwError(
+            "还没有蒸馏报告",
+            code=EXIT_CONFIG,
+            hint="先跑 ftflow distill run",
+        )
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rejected = data.get("rejected") or {}
+    lines = [
+        "# 蒸馏报告",
+        "",
+        f"- 教师：{data.get('provider')} / {data.get('teacher_model')}",
+        f"- 样本：{data.get('samples')}（成功 {data.get('done')}、失败 {data.get('failed')}、"
+        f"缓存命中 {data.get('cached')}）",
+        f"- 花费：{data.get('cost')} {data.get('currency')}"
+        f"（token 入 {data.get('tokens_in')} / 出 {data.get('tokens_out')}）",
+        f"- 通过率：{data.get('pass_rate')}",
+        f"- 降级（无思考链）：{data.get('degraded')}；截断：{data.get('truncated')}；"
+        f"重复率：{data.get('duplicate_rate')}",
+        f"- params_hash：{data.get('params_hash')}；prompt_version：{data.get('prompt_version')}",
+        f"- 单价来源：{data.get('price_source')}（核对于 {data.get('price_verified_on')}）",
+        "",
+        "## 拒绝原因",
+    ]
+    if rejected:
+        lines.extend(f"- {reason}：{count}" for reason, count in sorted(rejected.items()))
+    else:
+        lines.append("- 无")
+    return "\n".join(lines)
+
+
+def package_dataset(project_dir: Path, dataset_version: str) -> dict[str, Any]:
+    """把通过的 traces 打成可入训的数据集版本（US-DISTILL-006）。"""
+    cfg = load_teacher(project_dir)
+    trace_path = _latest_trace_path(project_dir)
+    if trace_path is None:
+        raise FtwError(
+            "没有可打包的 trace",
+            code=EXIT_CONFIG,
+            hint="先跑 ftflow distill run",
+        )
+    records = _read_trace(trace_path)
+    kept, excluded = _filter_records(records, cfg)
+    version = _normalize_version(dataset_version)
+    out_dir = project_dir / PROCESSED_DIR / version
+    out_dir.mkdir(parents=True, exist_ok=True)
+    body = "".join(
+        json.dumps(_to_chat_row(row), ensure_ascii=False) + "\n" for row in kept
+    )
+    (out_dir / "dataset.jsonl").write_text(body, encoding="utf-8")
+    input_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+    source = {
+        "trace_file": str(trace_path.relative_to(project_dir)),
+        "rows": len(kept),
+    }
+    meta = _dataset_meta(cfg, version, source, excluded, input_hash)
+    (out_dir / "dataset.yaml").write_text(
+        yaml.safe_dump(meta, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    _write_dataset_info(out_dir)
+    _update_report(project_dir, excluded, len(kept), version)
+    return {
+        "version": version,
+        "path": str((out_dir / "dataset.jsonl").relative_to(project_dir)),
+        "rows": len(kept),
+        "excluded": excluded,
+        "input_hash": input_hash,
+    }
+
+
+# --- 配置读取 -----------------------------------------------------------------
+
+
+def _load_spec(project_dir: Path) -> Project:
+    path = project_dir / "project.yaml"
+    if not path.is_file():
+        raise FtwError(
+            f"工程缺少 project.yaml：{path}",
+            code=EXIT_CONFIG,
+            hint="先用 ftflow new 生成工程",
+        )
+    project, errors = load_project(path)
+    if errors:
+        raise FtwError(
+            f"Spec 校验失败：{errors[0]}",
+            code=EXIT_CONFIG,
+            hint="先跑 ftflow validate 修好 Spec",
+        )
+    return project
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    """读 YAML 映射；文件不存在返回空映射，解析失败报错。"""
+    if not path.is_file():
+        return {}
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise FtwError(
+            f"读取 {path.name} 失败：{exc}",
+            code=EXIT_CONFIG,
+            hint="修好 YAML 语法后重试",
+        ) from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise FtwError(
+            f"{path.name} 顶层必须是映射",
+            code=EXIT_CONFIG,
+        )
+    return data
+
+
+def _teacher_from_spec(project: Project) -> dict[str, Any]:
+    teacher = project.distill.teacher
+    if teacher is None:
+        return {}
+    return {
+        "provider": teacher.provider,
+        "model": teacher.model,
+        "base_url": teacher.base_url,
+        "api_key_env": teacher.api_key_env,
+        "params": dict(teacher.params),
+    }
+
+
+def _first_present(override: dict[str, Any], spec: dict[str, Any], key: str) -> Any:
+    """teacher.yaml 显式写了就听它的（写 null 表示不用 key）。"""
+    if key in override:
+        return override[key]
+    return spec.get(key)
+
+
+def _expand_env(value: str) -> str:
+    """把 ${NAME} 展开成环境变量值；展开不了就原样返回。"""
+    text = value.strip()
+    if text.startswith("${") and text.endswith("}"):
+        name = text[2:-1]
+        found = os.environ.get(name)
+        if found:
+            return found
+        raise FtwError(
+            f"环境变量 {name} 未设置：base_url 引用了它",
+            code=EXIT_CONFIG,
+            hint=f"export {name}=https://...（不要把凭据写进工程文件）",
+        )
+    return text
+
+
+def _judge_base_url(override: dict[str, Any]) -> str | None:
+    judge = override.get("judge")
+    if isinstance(judge, dict):
+        base = judge.get("base_url")
+        if isinstance(base, str) and base.strip():
+            return base.strip()
+    return None
+
+
+def _resolve_price(provider: str, override: Any, thinking_enabled: bool) -> PriceEntry:
+    """单价：teacher.yaml 的 pricing 优先，其次内置表；没有就报错，绝不猜价。"""
+    if isinstance(override, dict) and override:
+        return PriceEntry(
+            input_per_million=float(override.get("input_per_million") or 0.0),
+            output_per_million=float(override.get("output_per_million") or 0.0),
+            currency=str(override.get("currency") or "USD"),
+            source=str(override.get("source") or "teacher.yaml:pricing（用户覆盖，未标注来源）"),
+            verified_on=str(override.get("verified_on") or "未标注"),
+        )
+    entry = PRICE_TABLE.get(provider)
+    if entry is None:
+        raise FtwError(
+            f"没有 {provider} 的内置价格：不猜价",
+            code=EXIT_CONFIG,
+            hint="在 distill/teacher.yaml 写 pricing: {input_per_million, output_per_million, "
+            "currency, source, verified_on}",
+        )
+    if thinking_enabled and entry.thinking_output_per_million is not None:
+        return replace(entry, output_per_million=entry.thinking_output_per_million)
+    return entry
+
+
+def _load_prompt(project_dir: Path) -> PromptTemplate:
+    """读提示词模板；没有就用内置的，version 决定 prompt_version。"""
+    data = _read_yaml(project_dir / PROMPT_FILE)
+    return PromptTemplate(
+        version=str(data.get("version") or PROMPT_VERSION_FALLBACK),
+        system=str(data.get("system") or _BUILTIN_SYSTEM),
+        template=str(data.get("template") or _BUILTIN_TEMPLATE),
+    )
+
+
+# --- 预算与凭据 ---------------------------------------------------------------
+
+
+def _check_api_key(cfg: TeacherConfig) -> None:
+    """只报变量名，绝不打印变量值或密钥本身（AGENTS §2.1 #1）。
+
+    配了 fixture 就不需要密钥：录制回放是 PRD §3.1 #7 指定的离线替身。
+    """
+    if not cfg.api_key_env or _fixture_configured():
+        return
+    if os.environ.get(cfg.api_key_env):
+        return
+    raise FtwError(
+        f"环境变量 {cfg.api_key_env} 未设置：教师凭据缺失",
+        code=EXIT_CONFIG,
+        hint=f"export {cfg.api_key_env}=...（密钥只放环境变量，别写进工程文件）",
+    )
+
+
+def _check_credentials(cfg: TeacherConfig, fixture: FixtureReplayer | None) -> None:
+    """没有 key 又没有 fixture 就早失败：别让命令空跑（退出码 2）。"""
+    if cfg.api_key_env or fixture or cfg.provider in LOCAL_PROVIDERS:
+        return
+    raise FtwError(
+        "没有教师凭据：teacher.yaml 未设 api_key_env，也没有可回放的 fixture",
+        code=EXIT_CONFIG,
+        hint="设置 api_key_env 指向的环境变量，或用 --fixture 回放录制的教师响应",
+    )
+
+
+def _check_judge(cfg: TeacherConfig) -> None:
+    """评委必须与教师不同模型：同模型自评不成立（PRD §12）。"""
+    if not cfg.verify.judge_enabled:
+        return
+    model = cfg.verify.judge_model
+    if not model:
+        raise FtwError(
+            "启用了 judge 但没有指定评委模型",
+            code=EXIT_CONFIG,
+            hint="在 Spec 的 distill.verify.judge.model 写另一个模型",
+        )
+    if model == cfg.model:
+        raise FtwError(
+            f"judge 与 teacher 是同一个模型（{model}）：拒绝启用",
+            code=EXIT_CONFIG,
+            hint="换一个不同的评委模型；自评没有意义",
+        )
+
+
+def _check_budget(plan: DistillPlan, budget: BudgetConfig) -> None:
+    """预算闸门：超预算停（14）或转人工审批（6）。"""
+    if budget.usd is not None and plan.total_cost > budget.usd:
+        _raise_budget(
+            f"预估花费 {plan.total_cost:.4f} {plan.currency} 超过预算 {budget.usd} "
+            f"{plan.currency}",
+            plan,
+            budget,
+        )
+    if budget.tokens is not None:
+        total_tokens = plan.samples * (plan.tokens_in_per_sample + plan.tokens_out_per_sample)
+        if total_tokens > budget.tokens:
+            _raise_budget(
+                f"预估 token {total_tokens} 超过预算 {budget.tokens}",
+                plan,
+                budget,
+            )
+
+
+def _raise_budget(message: str, plan: DistillPlan, budget: BudgetConfig) -> None:
+    """预算超限：给三条可执行的建议；on_exceed=ask 时改为要审批。"""
+    suggestions = (
+        "建议：1) 减样本（调小 distill.tasks.limit）；"
+        "2) 换便宜教师（比较 distill plan 的单价）；"
+        "3) 降 max_tokens（teacher.yaml 的 params.max_tokens）"
+    )
+    if budget.on_exceed == "ask":
+        raise FtwError(
+            f"{message}；预算 on_exceed=ask，需要人工审批",
+            code=EXIT_APPROVAL,
+            hint=f"{suggestions}；确认要花 {plan.total_cost:.4f} {plan.currency} 再放行",
+        )
+    raise FtwError(
+        f"{message}。{suggestions}",
+        code=EXIT_BUDGET,
+        hint="放宽 distill.budget 或按建议缩小规模",
+    )
+
+
+def _assumptions(cfg: TeacherConfig, tokens_in: int, tokens_out: int) -> tuple[str, ...]:
+    """预估口径写清楚：用户要能判断这个数字靠不靠谱。"""
+    return (
+        f"输入 token 按种子平均长度 ÷ {CHARS_PER_TOKEN} 字符每 token，再乘 "
+        f"{INPUT_OVERHEAD_FACTOR} 的指令开销系数估算（本次 {tokens_in} token/条）",
+        f"输出按 --tokens-per-sample 给定值 {tokens_out} token/条（教师侧 max_tokens）",
+        "未计缓存命中、教师折扣与失败重试",
+        f"单价来源：{cfg.price_source}（核对于 {cfg.price_verified_on}），可能已过期，"
+        "可用 teacher.yaml 的 pricing: 覆盖",
+    )
+
+
+# --- 种子与样本 ----------------------------------------------------------------
+
+
+def _load_seeds(project_dir: Path, cfg: TeacherConfig) -> list[dict[str, Any]]:
+    """读种子任务：每行一个 JSON 对象，坏行直接报错（退出码 2）。"""
+    path = project_dir / cfg.tasks_path
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            row = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise FtwError(
+                f"{cfg.tasks_path} 第 {number} 行不是合法 JSON：{exc.msg}",
+                code=EXIT_CONFIG,
+                hint="种子文件是 JSONL：每行一个 JSON 对象，不支持注释行",
+            ) from exc
+        if not isinstance(row, dict):
+            raise FtwError(
+                f"{cfg.tasks_path} 第 {number} 行必须是 JSON 对象",
+                code=EXIT_CONFIG,
+            )
+        rows.append(row)
+    return rows
+
+
+def _seed_input(row: dict[str, Any]) -> str:
+    """种子里的问题文本：兼容 input / prompt / question / messages。"""
+    for key in ("input", "prompt", "question"):
+        value = row.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    messages = row.get("messages")
+    if isinstance(messages, list):
+        parts = [
+            str(item.get("content") or "")
+            for item in messages
+            if isinstance(item, dict) and item.get("role") == "user"
+        ]
+        text = "\n".join(part for part in parts if part.strip())
+        if text.strip():
+            return text.strip()
+    return ""
+
+
+def _seed_id(row: dict[str, Any], input_text: str) -> str:
+    """样本 id：种子自带就用它，否则按输入哈希，保证同一条稳定。"""
+    seed_id = row.get("id")
+    if isinstance(seed_id, str) and seed_id.strip():
+        return seed_id.strip()
+    return "seed-" + hashlib.sha256(input_text.encode("utf-8")).hexdigest()[:12]
+
+
+def _sample_count(cfg: TeacherConfig, seeds: list[dict[str, Any]]) -> int:
+    """样本数：取 limit 与实际种子数的较小值（估算的是真要跑的量）。"""
+    if not seeds:
+        return max(0, cfg.tasks_limit)
+    if cfg.tasks_limit > 0:
+        return min(cfg.tasks_limit, len(seeds))
+    return len(seeds)
+
+
+def _select_seeds(
+    seeds: list[dict[str, Any]], limit: int | None, cfg: TeacherConfig
+) -> list[dict[str, Any]]:
+    """选中要合成的种子：limit 覆盖 Spec 的 limit。"""
+    usable = [row for row in seeds if _seed_input(row)]
+    cap = limit if limit is not None else cfg.tasks_limit
+    if cap > 0:
+        return usable[:cap]
+    return usable
+
+
+def _estimate_input_tokens(seeds: list[dict[str, Any]]) -> int:
+    """按种子平均长度估输入 token。"""
+    lengths = [len(_seed_input(row)) for row in seeds]
+    usable = [size for size in lengths if size > 0] or [0]
+    average = sum(usable) / len(usable)
+    return max(1, int(round(average / CHARS_PER_TOKEN * INPUT_OVERHEAD_FACTOR)))
+
+
+def _plan_for(cfg: TeacherConfig, seeds: list[dict[str, Any]]) -> DistillPlan:
+    """run 之前按将要跑的样本做一次预估（预算闸门用）。"""
+    tokens_in = _estimate_input_tokens(seeds)
+    tokens_out = int(cfg.params.get("max_tokens") or DEFAULT_TOKENS_PER_SAMPLE)
+    cost = len(seeds) * (tokens_in * cfg.price_in + tokens_out * cfg.price_out) / TOKENS_PER_MILLION
+    return DistillPlan(
+        samples=len(seeds),
+        tokens_in_per_sample=tokens_in,
+        tokens_out_per_sample=tokens_out,
+        price_in=cfg.price_in,
+        price_out=cfg.price_out,
+        total_cost=round(cost, 6),
+        currency=cfg.currency,
+        assumptions=_assumptions(cfg, tokens_in, tokens_out),
+        price_source=cfg.price_source,
+        price_verified_on=cfg.price_verified_on,
+    )
+
+
+# --- 教师调用 ------------------------------------------------------------------
+
+
+def _build_client(cfg: TeacherConfig) -> Any:
+    """建 HTTP 客户端；缺 httpx 就报配置错，别让调用炸在栈里。"""
+    try:
+        import httpx
+    except ImportError as exc:  # pragma: no cover - 环境缺依赖才走
+        raise FtwError(
+            "缺少 httpx：教师调用需要它",
+            code=EXIT_CONFIG,
+            hint="运行 uv sync 安装依赖",
+        ) from exc
+    return httpx.Client(timeout=cfg.timeout_s, transport=HTTP_TRANSPORT)
+
+
+def _post_json(ctx: RunContext, payload: dict[str, Any], url: str | None = None) -> HttpOutcome:
+    """POST 教师端点：超时/5xx 退避重试，429 遵守 Retry-After。
+
+    重试用尽只返回失败（调用方记 failed 并继续下一条）；只有 429 且
+    Retry-After 超过上限才抛错暂停（PRD §12：不空转烧钱）。
+    """
+    import httpx
+
+    target = url or (ctx.cfg.base_url.rstrip("/") + "/chat/completions")
+    headers = {"Content-Type": "application/json"}
+    if ctx.cfg.api_key_env:
+        headers["Authorization"] = f"Bearer {os.environ.get(ctx.cfg.api_key_env, '')}"
+    attempt = 0
+    while True:
+        try:
+            response = ctx.client.post(target, headers=headers, json=payload)
+        except httpx.TimeoutException as exc:
+            if attempt < MAX_RETRIES:
+                _sleep(RETRY_BACKOFF_S[attempt])
+                attempt += 1
+                continue
+            return HttpOutcome(None, f"请求超时：{exc}")
+        except httpx.HTTPError as exc:
+            if attempt < MAX_RETRIES:
+                _sleep(RETRY_BACKOFF_S[attempt])
+                attempt += 1
+                continue
+            return HttpOutcome(None, f"网络错误：{exc}")
+        status = response.status_code
+        if status == 429:
+            wait = _retry_after(response)
+            if wait > RETRY_AFTER_MAX_S:
+                # 闸门先关：其余 worker 看到就不再发请求，暂停才是真暂停。
+                ctx.abort.set()
+                raise FtwError(
+                    f"教师限流：Retry-After {wait:.0f}s 超过 {RETRY_AFTER_MAX_S}s，暂停不空转",
+                    code=EXIT_TEACHER,
+                    hint="换个时段再跑；已完成的样本已缓存，不会重复计费",
+                )
+            if attempt < MAX_RETRIES:
+                _sleep(wait or RETRY_BACKOFF_S[attempt])
+                attempt += 1
+                continue
+            return HttpOutcome(None, "教师持续限流（429），重试耗尽")
+        if status >= 500:
+            if attempt < MAX_RETRIES:
+                _sleep(RETRY_BACKOFF_S[attempt])
+                attempt += 1
+                continue
+            return HttpOutcome(None, f"教师服务错误：HTTP {status}")
+        if status >= 400:
+            return HttpOutcome(None, f"教师请求被拒：HTTP {status} {_tail(response.text)}")
+        try:
+            body = response.json()
+        except ValueError:
+            return HttpOutcome(None, "教师返回的不是 JSON")
+        if not isinstance(body, dict):
+            return HttpOutcome(None, "教师返回的 JSON 不是对象")
+        return HttpOutcome(body, None)
+
+
+def _retry_after(response: Any) -> float:
+    """解析 Retry-After：支持秒数与 HTTP 日期。"""
+    raw = response.headers.get("Retry-After")
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
+def _sleep(seconds: float) -> None:
+    """退避等待。单独成函数是为了测试能替换它。"""
+    time.sleep(max(0.0, seconds))
+
+
+def _response_from_payload(
+    payload: dict[str, Any], cfg: TeacherConfig, input_text: str
+) -> TeacherResponse:
+    """把教师响应归一化：兼容 OpenAI 结构与简化的 fixture 结构。"""
+    choices = payload.get("choices")
+    message: dict[str, Any] = {}
+    finish_reason = "stop"
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        first = choices[0]
+        raw_message = first.get("message")
+        message = raw_message if isinstance(raw_message, dict) else {}
+        finish_reason = str(first.get("finish_reason") or "stop")
+    else:
+        message = payload
+    content = str(message.get("content") or "")
+    reasoning = str(message.get("reasoning_content") or message.get("reasoning") or "")
+    summary = str(message.get("reasoning_summary") or message.get("summary") or "")
+    raw_usage = payload.get("usage")
+    usage: dict[str, Any] = raw_usage if isinstance(raw_usage, dict) else {}
+    tokens_in = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+    tokens_out = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    if tokens_in <= 0:
+        tokens_in = int(len(input_text) / CHARS_PER_TOKEN)
+    if tokens_out <= 0:
+        tokens_out = int(len(content) / CHARS_PER_TOKEN)
+    return TeacherResponse(
+        content=content,
+        reasoning_content=reasoning,
+        trace_source=_trace_source(reasoning, summary, cfg),
+        finish_reason=finish_reason,
+        tokens_in=tokens_in,
+        tokens_out=tokens_out,
+        truncated=finish_reason == "length",
+        duration_ms=0,
+    )
+
+
+def _trace_source(reasoning: str, summary: str, cfg: TeacherConfig) -> str:
+    """思考链三态：raw（原始）/ summary（只有摘要）/ none（没有）。"""
+    if cfg.thinking_mode == "answer_only":
+        return "none"
+    if reasoning.strip():
+        return "raw"
+    if summary.strip():
+        return "summary"
+    return "none"
+
+
+def _fetch_teacher(ctx: RunContext, input_text: str) -> TeacherOutcome:
+    """调一次教师：先看缓存，再发请求（fixture 模式直接回放）。"""
+    correlation_id = uuid.uuid4().hex[:12]
+    messages = [
+        {"role": "system", "content": ctx.prompt.system},
+        {"role": "user", "content": ctx.prompt.template.replace("{input}", input_text)},
+    ]
+    payload = {"model": ctx.cfg.model, "messages": messages, **ctx.cfg.params}
+    started = time.monotonic()
+    if ctx.fixture is not None:
+        recorded = ctx.fixture.next_response(ctx.cfg.model)
+        if recorded is None:
+            return TeacherOutcome(None, "fixture 已用完：没有可回放的教师响应", correlation_id)
+        response = _response_from_payload(recorded, ctx.cfg, input_text)
+    else:
+        outcome = _post_json(ctx, payload)
+        if outcome.body is None:
+            return TeacherOutcome(None, outcome.error or "教师调用失败", correlation_id)
+        response = _response_from_payload(outcome.body, ctx.cfg, input_text)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    logger.info(
+        "teacher call cid=%s model=%s tokens_in=%d tokens_out=%d elapsed_ms=%d",
+        correlation_id, ctx.cfg.model, response.tokens_in, response.tokens_out, elapsed_ms,
+    )
+    return TeacherOutcome(
+        replace(response, duration_ms=elapsed_ms), None, correlation_id
+    )
+
+
+# --- 缓存 ----------------------------------------------------------------------
+
+
+def _cache_key(input_text: str, cfg: TeacherConfig, prompt_version: str) -> str:
+    """缓存键：输入 + prompt 版本 + 教师模型 + 采样参数（PRD US-DISTILL-003）。"""
+    params = json.dumps(cfg.params, sort_keys=True, ensure_ascii=False)
+    blob = f"{input_text}\n{prompt_version}\n{cfg.model}\n{params}"
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _params_hash(cfg: TeacherConfig) -> str:
+    """参数指纹：模型 + 采样参数 + prompt 版本，换配置即换指纹。"""
+    params = json.dumps(cfg.params, sort_keys=True, ensure_ascii=False)
+    blob = f"{cfg.model}\n{params}\n{cfg.prompt_version}"
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _read_cache(ctx: RunContext, key: str) -> dict[str, Any] | None:
+    path = ctx.project_dir / CACHE_DIR / f"{key}.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_cache(ctx: RunContext, key: str, payload: dict[str, Any]) -> None:
+    path = ctx.project_dir / CACHE_DIR / f"{key}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with ctx.lock:
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+# --- 执行 ----------------------------------------------------------------------
+
+
+def _execute(ctx: RunContext, seeds: list[dict[str, Any]], workers: int) -> list[dict[str, Any]]:
+    """并发跑样本：按完成顺序追加写 trace，单条失败不拖垮整批。"""
+    records: list[dict[str, Any]] = []
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    try:
+        futures = [pool.submit(_process_seed, ctx, seed) for seed in seeds]
+        for future in as_completed(futures):
+            record = future.result()
+            with ctx.lock:
+                _append_trace(ctx.trace_path, record)
+            records.append(record)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return records
+
+
+def _process_seed(ctx: RunContext, seed: dict[str, Any]) -> dict[str, Any]:
+    """处理一条种子：命中缓存就不调教师，否则调教师并落缓存。"""
+    input_text = _seed_input(seed)
+    if not input_text:
+        return _failed_record(ctx, seed, "种子没有可用的输入字段")
+    key = _cache_key(input_text, ctx.cfg, ctx.prompt.version)
+    cached = _read_cache(ctx, key)
+    if cached is not None:
+        return _record_from_cache(ctx, seed, cached, input_text)
+    if ctx.abort.is_set():
+        # 限流暂停后不再发请求：命中缓存的照旧，省下的请求才是真省下。
+        return _failed_record(ctx, seed, "教师限流已暂停，本次不再发请求")
+    outcome = _fetch_teacher(ctx, input_text)
+    if outcome.response is None:
+        return _failed_record(ctx, seed, outcome.error or "教师调用失败")
+    record = _base_record(ctx, seed, input_text, outcome)
+    _write_cache(ctx, key, _cache_payload(ctx, key, input_text, record, with_eval=False))
+    _apply_verification(ctx, record, seed)
+    _write_cache(ctx, key, _cache_payload(ctx, key, input_text, record, with_eval=True))
+    return record
+
+
+def _cache_payload(
+    ctx: RunContext, key: str, input_text: str, record: dict[str, Any], with_eval: bool
+) -> dict[str, Any]:
+    """缓存内容：教师响应 + 判定结果（续跑时不必重复付费调用评委）。
+
+    with_eval=False 用于「刚拿到响应、还没判定」的中间态：此时不写 eval，
+    免得中断后拿一个空判定当结论。
+    """
+    return {
+        "key": key,
+        "created_at": _now(),
+        "input_hash": hashlib.sha256(input_text.encode("utf-8")).hexdigest()[:16],
+        "teacher_model": ctx.cfg.model,
+        "params_hash": _params_hash(ctx.cfg),
+        "prompt_version": ctx.prompt.version,
+        "response": {
+            "content": record["content"],
+            "reasoning_content": record["reasoning_content"],
+            "trace_source": record["trace_source"],
+            "finish_reason": "length" if record["truncated"] else "stop",
+            "tokens_in": record["tokens_in"],
+            "tokens_out": record["tokens_out"],
+        },
+        "cost": record["cost"],
+        "eval": (
+            {
+                "fingerprint": _eval_fingerprint(ctx.cfg),
+                "verdict": record["verdict"],
+                "evidence": record.get("evidence", ""),
+                "judge": record.get("judge"),
+            }
+            if with_eval
+            else None
+        ),
+    }
+
+
+def _eval_fingerprint(cfg: TeacherConfig) -> str:
+    """判定配置的指纹：改了评委或阈值就重新判定，别用旧结论。"""
+    blob = json.dumps(
+        {
+            "executable": cfg.verify.executable_enabled,
+            "timeout": cfg.verify.executable_timeout_s,
+            "judge": cfg.verify.judge_enabled,
+            "judge_model": cfg.verify.judge_model,
+            "rubric": cfg.verify.judge_rubric,
+            "threshold": cfg.verify.judge_threshold,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _base_record(
+    ctx: RunContext, seed: dict[str, Any], input_text: str, outcome: TeacherOutcome
+) -> dict[str, Any]:
+    """一条 trace 的骨架：PRD G6 要求的字段一个不少。"""
+    response = outcome.response
+    assert response is not None  # 调用方只在有响应时构造记录
+    return {
+        "id": _seed_id(seed, input_text),
+        "input": input_text,
+        "reasoning_content": response.reasoning_content,
+        "content": response.content,
+        "tokens_in": response.tokens_in,
+        "tokens_out": response.tokens_out,
+        "cost": _cost(ctx.cfg, response.tokens_in, response.tokens_out),
+        "currency": ctx.cfg.currency,
+        "teacher_model": ctx.cfg.model,
+        "params_hash": _params_hash(ctx.cfg),
+        "prompt_version": ctx.prompt.version,
+        "trace_source": response.trace_source,
+        "duration_ms": response.duration_ms,
+        "cache_hit": False,
+        "truncated": response.truncated,
+        "verdict": "skip",
+        "status": "ok",
+        "error": None,
+        "evidence": "",
+        "judge": None,
+        "correlation_id": outcome.correlation_id,
+        "timestamp": _now(),
+    }
+
+
+def _record_from_cache(
+    ctx: RunContext, seed: dict[str, Any], cached: dict[str, Any], input_text: str
+) -> dict[str, Any]:
+    """缓存命中：不再调教师、不再计费，判定结论能复用就复用。"""
+    raw_response = cached.get("response")
+    response: dict[str, Any] = raw_response if isinstance(raw_response, dict) else {}
+    tokens_in = int(response.get("tokens_in") or 0)
+    tokens_out = int(response.get("tokens_out") or 0)
+    record: dict[str, Any] = {
+        "id": _seed_id(seed, input_text),
+        "input": input_text,
+        "reasoning_content": str(response.get("reasoning_content") or ""),
+        "content": str(response.get("content") or ""),
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "cost": 0.0,
+        "currency": ctx.cfg.currency,
+        "teacher_model": ctx.cfg.model,
+        "params_hash": _params_hash(ctx.cfg),
+        "prompt_version": ctx.prompt.version,
+        "trace_source": str(response.get("trace_source") or "none"),
+        "duration_ms": 0,
+        "cache_hit": True,
+        "truncated": response.get("finish_reason") == "length",
+        "verdict": "skip",
+        "status": "ok",
+        "error": None,
+        "correlation_id": uuid.uuid4().hex[:12],
+        "timestamp": _now(),
+    }
+    raw_evaluation = cached.get("eval")
+    evaluation: dict[str, Any] = raw_evaluation if isinstance(raw_evaluation, dict) else {}
+    if evaluation.get("fingerprint") == _eval_fingerprint(ctx.cfg):
+        record["verdict"] = str(evaluation.get("verdict") or "skip")
+        record["evidence"] = str(evaluation.get("evidence") or "")
+        record["judge"] = evaluation.get("judge")
+    else:
+        _apply_verification(ctx, record, seed)
+    return record
+
+
+def _failed_record(ctx: RunContext, seed: dict[str, Any], error: str) -> dict[str, Any]:
+    """失败记录：标 failed 并带原因，整批继续往下跑。"""
+    return {
+        "id": _seed_id(seed, _seed_input(seed)),
+        "input": _seed_input(seed),
+        "reasoning_content": "",
+        "content": "",
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "cost": 0.0,
+        "currency": ctx.cfg.currency,
+        "teacher_model": ctx.cfg.model,
+        "params_hash": _params_hash(ctx.cfg),
+        "prompt_version": ctx.prompt.version,
+        "trace_source": "none",
+        "duration_ms": 0,
+        "cache_hit": False,
+        "truncated": False,
+        "verdict": "skip",
+        "status": "failed",
+        "error": error,
+        "evidence": "",
+        "judge": None,
+        "correlation_id": uuid.uuid4().hex[:12],
+        "timestamp": _now(),
+    }
+
+
+def _cost(cfg: TeacherConfig, tokens_in: int, tokens_out: int) -> float:
+    """按单价表算钱；本地教师单价为 0。"""
+    raw = (tokens_in * cfg.price_in + tokens_out * cfg.price_out) / TOKENS_PER_MILLION
+    return round(raw, 8)
+
+
+# --- 质量闸门 ------------------------------------------------------------------
+
+
+def _apply_verification(ctx: RunContext, record: dict[str, Any], seed: dict[str, Any]) -> None:
+    """跑质量闸门：可执行校验 + 独立评委；失败不抛异常，只记 verdict。"""
+    verdict = "skip"
+    evidence = ""
+    judge: dict[str, Any] | None = None
+    if ctx.cfg.verify.executable_enabled:
+        verdict, evidence = _run_executable(ctx, seed, record)
+    if ctx.cfg.verify.judge_enabled:
+        judge = _judge_trace(ctx, record)
+        score = float(judge.get("score") or 0.0)
+        judged = "pass" if score >= ctx.cfg.verify.judge_threshold else "fail"
+        if verdict != "fail":
+            verdict = judged
+    record["verdict"] = verdict
+    record["evidence"] = evidence
+    record["judge"] = judge
+
+
+def _run_executable(
+    ctx: RunContext, seed: dict[str, Any], record: dict[str, Any]
+) -> tuple[str, str]:
+    """跑种子自带的校验命令：argv 列表执行，不走 shell。"""
+    block = seed.get("verify")
+    if not isinstance(block, dict):
+        return ("skip", "")
+    argv = _verify_argv(block.get("command"))
+    if not argv:
+        return ("skip", "")
+    cwd = _verify_cwd(ctx, block.get("cwd"))
+    if cwd is None:
+        return ("skip", "校验命令的 cwd 越界，跳过")
+    env = {
+        **os.environ,
+        "FTFLOW_DISTILL_OUTPUT": str(record.get("content") or ""),
+        "FTFLOW_DISTILL_INPUT": str(record.get("input") or ""),
+    }
+    try:
+        proc = subprocess.run(  # noqa: S603 - argv 列表执行，不经过 shell
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=ctx.cfg.verify.executable_timeout_s,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return ("fail", f"校验命令超时（{ctx.cfg.verify.executable_timeout_s}s）：{argv[0]}")
+    except OSError as exc:
+        return ("fail", f"校验命令无法启动：{exc}")
+    evidence = (proc.stdout + proc.stderr).strip()[-EVIDENCE_TAIL_CHARS:]
+    return ("pass" if proc.returncode == 0 else "fail", evidence)
+
+
+def _verify_argv(command: Any) -> list[str]:
+    """校验命令：字符串按 shell 词法切分（不执行），列表原样用。"""
+    if isinstance(command, str) and command.strip():
+        return shlex.split(command)
+    if isinstance(command, list) and command:
+        return [str(item) for item in command]
+    return []
+
+
+def _verify_cwd(ctx: RunContext, raw: Any) -> Path | None:
+    """校验命令的工作目录必须在工程内，越界就拒绝。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return ctx.project_dir
+    candidate = (ctx.project_dir / raw).resolve()
+    if not candidate.is_relative_to(ctx.project_dir.resolve()):
+        return None
+    return candidate
+
+
+def _judge_trace(ctx: RunContext, record: dict[str, Any]) -> dict[str, Any]:
+    """独立评委打分：只给分数与理由，不让它改答案。"""
+    rubric = ctx.cfg.verify.judge_rubric
+    payload = {
+        "model": ctx.cfg.verify.judge_model,
+        "messages": [
+            {"role": "system", "content": _JUDGE_SYSTEM.replace("{rubric}", rubric)},
+            {
+                "role": "user",
+                "content": (
+                    f"问题：\n{record.get('input') or ''}\n\n"
+                    f"候选答案：\n{record.get('content') or ''}"
+                ),
+            },
+        ],
+    }
+    url = None
+    if ctx.cfg.verify.judge_base_url:
+        url = ctx.cfg.verify.judge_base_url.rstrip("/") + "/chat/completions"
+    outcome = _post_json(ctx, payload, url)
+    if outcome.body is None:
+        return {"score": 0.0, "reason": f"评委调用失败：{outcome.error}"}
+    parsed = _response_from_payload(outcome.body, ctx.cfg, str(record.get("input") or ""))
+    return _parse_judge(parsed.content)
+
+
+def _parse_judge(content: str) -> dict[str, Any]:
+    """评委输出是 JSON；解析不出来就记 0 分并说明，不猜。"""
+    text = content.strip()
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            data = json.loads(text[start : end + 1])
+        except json.JSONDecodeError:
+            data = None
+        if isinstance(data, dict):
+            try:
+                score = float(data.get("score", 0.0))
+            except (TypeError, ValueError):
+                score = 0.0
+            return {"score": score, "reason": str(data.get("reason") or "")}
+    return {"score": 0.0, "reason": f"评委输出无法解析：{_tail(content)}"}
+
+
+# --- 报告与打包 ----------------------------------------------------------------
+
+
+def _rejection_reason(record: dict[str, Any]) -> str:
+    """一条记录为什么被拒：分组统计用。"""
+    if record.get("status") != "ok":
+        return "teacher_failed"
+    if record.get("truncated"):
+        return "truncated"
+    if record.get("trace_source") == "none":
+        return "no_reasoning"
+    if record.get("verdict") == "fail":
+        return "judge_low_score" if record.get("judge") else "verify_failed"
+    return ""
+
+
+def _summarize(ctx: RunContext, records: list[dict[str, Any]], elapsed_ms: int) -> dict[str, Any]:
+    """汇总一轮：花费、token、命中、降级与拒绝原因。"""
+    rejected: dict[str, int] = {}
+    for record in records:
+        reason = _rejection_reason(record)
+        if reason:
+            rejected[reason] = rejected.get(reason, 0) + 1
+    decided = [row for row in records if row.get("verdict") in ("pass", "fail")]
+    passed = sum(1 for row in decided if row.get("verdict") == "pass")
+    cached = sum(1 for row in records if row.get("cache_hit"))
+    ok_records = [row for row in records if row.get("status") == "ok"]
+    duplicate_rate, duplicates = _duplicate_rate(
+        [str(row.get("input") or "") for row in ok_records]
+    )
+    return {
+        "provider": ctx.cfg.provider,
+        "teacher_model": ctx.cfg.model,
+        "params_hash": _params_hash(ctx.cfg),
+        "prompt_version": ctx.prompt.version,
+        "trace_file": str(ctx.trace_path.relative_to(ctx.project_dir)),
+        "samples": len(records),
+        "done": len(ok_records),
+        "failed": sum(1 for row in records if row.get("status") == "failed"),
+        "cached": cached,
+        "cache_hit_rate": round(cached / len(records), 4) if records else 0.0,
+        "degraded": sum(1 for row in ok_records if row.get("trace_source") == "none"),
+        "truncated": sum(1 for row in records if row.get("truncated")),
+        "duplicate_rate": round(duplicate_rate, 4),
+        "duplicates": duplicates,
+        "cost": round(sum(float(row.get("cost") or 0.0) for row in records), 8),
+        "currency": ctx.cfg.currency,
+        "tokens_in": sum(int(row.get("tokens_in") or 0) for row in records),
+        "tokens_out": sum(int(row.get("tokens_out") or 0) for row in records),
+        "pass_rate": round(passed / len(decided), 4) if decided else 1.0,
+        "decided": len(decided),
+        "rejected": rejected,
+        "price_source": ctx.cfg.price_source,
+        "price_verified_on": ctx.cfg.price_verified_on,
+        "elapsed_ms": elapsed_ms,
+        "finished_at": _now(),
+    }
+
+
+def _enforce_failure_rate(records: list[dict[str, Any]]) -> None:
+    """失败率超过 10% 就中止：不让半残数据流进数据集（PRD §12）。"""
+    total = len(records)
+    failed = sum(1 for row in records if row.get("status") == "failed")
+    if total and failed * 10 > total:
+        raise FtwError(
+            f"教师失败率 {failed}/{total} 超过 {FAILURE_RATE_ABORT:.0%}，中止",
+            code=EXIT_TEACHER,
+            hint="看 trace 里的 error 字段；已完成的样本已缓存，重跑不重复计费",
+        )
+
+
+def _enforce_quality(records: list[dict[str, Any]], cfg: TeacherConfig) -> None:
+    """通过率低于门槛就中止：报告里按拒绝原因分组。"""
+    decided = [row for row in records if row.get("verdict") in ("pass", "fail")]
+    if not decided:
+        return
+    passed = sum(1 for row in decided if row.get("verdict") == "pass")
+    rate = passed / len(decided)
+    if rate < cfg.verify.min_pass_rate:
+        raise FtwError(
+            f"质量门未过：通过率 {rate:.1%} 低于 {cfg.verify.min_pass_rate:.1%}",
+            code=EXIT_QUALITY,
+            hint="ftflow distill report 看拒绝原因分组；调整判定口径或换教师",
+        )
+
+
+def _write_report(project_dir: Path, summary: dict[str, Any]) -> None:
+    """写蒸馏报告：成本、通过率、拒绝原因分布。"""
+    path = project_dir / REPORT_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _update_report(
+    project_dir: Path, excluded: dict[str, int], rows: int, version: str
+) -> None:
+    """打包后补计数：剔除了多少条要能查到。"""
+    path = project_dir / REPORT_FILE
+    data: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            data = {}
+    data["excluded"] = excluded
+    data["excluded_total"] = sum(excluded.values())
+    data["dataset_version"] = version
+    data["dataset_rows"] = rows
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _filter_records(
+    records: list[dict[str, Any]], cfg: TeacherConfig
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """按过滤条件筛样本：失败、截断、无思考链、判定不通过、近重复都剔掉。"""
+    include_reasoning = bool(cfg.output.get("include_reasoning", True))
+    excluded = {
+        "teacher_failed": 0,
+        "truncated": 0,
+        "no_reasoning": 0,
+        "verdict_fail": 0,
+        "duplicate": 0,
+    }
+    kept: list[dict[str, Any]] = []
+    accepted: list[str] = []
+    for record in records:
+        if record.get("status") != "ok":
+            excluded["teacher_failed"] += 1
+            continue
+        if record.get("truncated"):
+            excluded["truncated"] += 1
+            continue
+        if include_reasoning and record.get("trace_source") == "none":
+            excluded["no_reasoning"] += 1
+            continue
+        if record.get("verdict") == "fail":
+            excluded["verdict_fail"] += 1
+            continue
+        text = str(record.get("input") or "")
+        if _is_duplicate(text, accepted):
+            excluded["duplicate"] += 1
+            continue
+        accepted.append(text)
+        kept.append(record)
+    return kept, excluded
+
+
+def _to_chat_row(record: dict[str, Any]) -> dict[str, Any]:
+    """trace → chat 行：assistant 带 reasoning_content 字段。"""
+    return {
+        "messages": [
+            {"role": "user", "content": str(record.get("input") or "")},
+            {
+                "role": "assistant",
+                "content": str(record.get("content") or ""),
+                "reasoning_content": str(record.get("reasoning_content") or ""),
+            },
+        ]
+    }
+
+
+def _dataset_meta(
+    cfg: TeacherConfig,
+    version: str,
+    source: dict[str, Any],
+    excluded: dict[str, int],
+    input_hash: str,
+) -> dict[str, Any]:
+    """dataset.yaml：来源版本、筛选条件、行数与输入哈希。"""
+    return {
+        "version": version,
+        "schema": "chat",
+        "created_at": _now(),
+        "rows": source.get("rows", 0),
+        "input_hash": input_hash,
+        "source": {
+            "kind": "distill",
+            "trace_file": source.get("trace_file", ""),
+            "teacher_model": cfg.model,
+            "provider": cfg.provider,
+            "params_hash": _params_hash(cfg),
+            "prompt_version": cfg.prompt_version,
+            "parent_version": None,
+        },
+        "filters": {
+            "require_status_ok": True,
+            "exclude_truncated": True,
+            "include_reasoning": bool(cfg.output.get("include_reasoning", True)),
+            "require_verdict_pass": True,
+            "removed_duplicates": excluded.get("duplicate", 0),
+        },
+        "excluded": excluded,
+    }
+
+
+def _write_dataset_info(out_dir: Path) -> None:
+    """dataset_info.json：让 LLaMA-Factory 的 sharegpt 转换器认角色标签。"""
+    tags = {
+        "role_tag": "role",
+        "content_tag": "content",
+        "user_tag": "user",
+        "assistant_tag": "assistant",
+        "system_tag": "system",
+    }
+    payload = {
+        "distill": {
+            "file_name": "dataset.jsonl",
+            "formatting": "sharegpt",
+            "columns": {"messages": "messages"},
+            "tags": tags,
+        }
+    }
+    (out_dir / "dataset_info.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+# --- trace 与目录 --------------------------------------------------------------
+
+
+def _next_trace_path(project_dir: Path) -> Path:
+    """新 trace 文件名：v001、v002…… 绝不覆盖已有文件。"""
+    traces_dir = project_dir / TRACES_DIR
+    traces_dir.mkdir(parents=True, exist_ok=True)
+    index = 1
+    while (traces_dir / f"v{index:03d}.jsonl").exists():
+        index += 1
+    return traces_dir / f"v{index:03d}.jsonl"
+
+
+def _trace_files(project_dir: Path) -> list[Path]:
+    traces_dir = project_dir / TRACES_DIR
+    if not traces_dir.is_dir():
+        return []
+    return sorted(traces_dir.glob("v*.jsonl"))
+
+
+def _latest_trace_path(project_dir: Path) -> Path | None:
+    files = _trace_files(project_dir)
+    return files[-1] if files else None
+
+
+def _latest_trace_name(project_dir: Path) -> str | None:
+    path = _latest_trace_path(project_dir)
+    return path.name if path else None
+
+
+def _append_trace(path: Path, record: dict[str, Any]) -> None:
+    """追加一条 trace：按完成顺序，一行一个 JSON 对象。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _read_trace(path: Path) -> list[dict[str, Any]]:
+    """读 trace 文件：坏行跳过并计数，不让一行坏行毁掉整个统计。"""
+    rows: list[dict[str, Any]] = []
+    if not path.is_file():
+        return rows
+    for line in path.read_text(encoding="utf-8").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            row = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
+
+
+def _normalize_version(dataset_version: str) -> str:
+    """版本号统一成 vNNN：001 与 v001 都认。"""
+    text = dataset_version.strip().lower()
+    if not text:
+        raise FtwError("数据集版本不能为空", code=EXIT_CONFIG, hint="用 --version v001")
+    digits = "".join(char for char in text if char.isdigit())
+    if not digits:
+        raise FtwError(
+            f"数据集版本不合法：{dataset_version}",
+            code=EXIT_CONFIG,
+            hint="用 --version v001 这样的格式",
+        )
+    return f"v{int(digits):03d}"
+
+
+# --- 近重复 --------------------------------------------------------------------
+
+
+def _shingles(text: str) -> set[str]:
+    """字符 shingle：与 core/audit.py 的 8-gram 口径一致。"""
+    size = DUPLICATE_SHINGLE
+    return {text[i : i + size] for i in range(max(0, len(text) - size + 1))}
+
+
+def _jaccard(left: set[str], right: set[str]) -> float:
+    if not left or not right:
+        return 0.0
+    return len(left & right) / len(left | right)
+
+
+def _is_duplicate(text: str, accepted: list[str]) -> bool:
+    """与已收样本是否近重复：字符 8-gram Jaccard ≥ 0.8（口径同 core/audit.py）。"""
+    if not text:
+        return False
+    target = _shingles(text)
+    for other in accepted:
+        if _jaccard(target, _shingles(other)) >= DUPLICATE_THRESHOLD:
+            return True
+    return False
+
+
+def _duplicate_rate(texts: list[str]) -> tuple[float, int]:
+    """重复率与重复条数：比较次数有上限，避免大样本把跑批拖死。"""
+    accepted: list[str] = []
+    duplicates = 0
+    compares = 0
+    for text in texts:
+        if not text:
+            continue
+        if compares > DUPLICATE_MAX_COMPARE:
+            break
+        if _is_duplicate(text, accepted):
+            duplicates += 1
+            continue
+        accepted.append(text)
+        compares += len(accepted)
+    rate = duplicates / len(texts) if texts else 0.0
+    return rate, duplicates
+
+
+# --- 杂项 ----------------------------------------------------------------------
+
+
+def _currency_of(records: list[dict[str, Any]]) -> str:
+    for row in records:
+        currency = row.get("currency")
+        if isinstance(currency, str) and currency:
+            return currency
+    return "USD"
+
+
+def _tail(text: str, size: int = BODY_TAIL_CHARS) -> str:
+    return text.strip()[-size:]
+
+
+def _now() -> str:
+    return datetime.now(UTC).astimezone().isoformat(timespec="seconds")
+
+
+def _fixture_configured() -> bool:
+    """是否配了录制回放：有 fixture 就不需要 API key。"""
+    return bool(os.environ.get(FIXTURE_ENV))
+
+
+def _load_fixture() -> FixtureReplayer | None:
+    """读录制响应（无 key 时的离线替身）。"""
+    raw = os.environ.get(FIXTURE_ENV)
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_file():
+        raise FtwError(
+            f"fixture 文件不存在：{path}",
+            code=EXIT_CONFIG,
+            hint="--fixture 指向录制好的教师响应 JSONL",
+        )
+    payloads: list[dict[str, Any]] = []
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise FtwError(
+                f"fixture 第 {number} 行不是合法 JSON：{exc.msg}",
+                code=EXIT_CONFIG,
+            ) from exc
+        if not isinstance(payload, dict):
+            raise FtwError(f"fixture 第 {number} 行必须是 JSON 对象", code=EXIT_CONFIG)
+        payloads.append(payload)
+    return FixtureReplayer(payloads)
+
+
+_BUILTIN_SYSTEM = (
+    "你是数据合成教师：先给出可核查的推理过程，再给出最终答案。"
+    "只回答用户的问题，不要输出与问题无关的内容。"
+)
+_BUILTIN_TEMPLATE = "{input}"
+
+_JUDGE_SYSTEM = (
+    "你是独立评委。按评分标准 {rubric} 判断候选答案是否正确、完整、格式合规。"
+    '只输出一个 JSON 对象：{{"score": 0 到 1 的小数, "reason": "一句话理由"}}。'
+)

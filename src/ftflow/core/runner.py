@@ -1,38 +1,168 @@
 """执行生成工程的数据构建或训练，并把结果记进 JobStore。
 
 host 模式直接跑生成物；容器模式走 podman（ADR-0002）；训练只经引擎 CLI。
+每次运行落一个 experiments/exp-<NNN>/ 运行目录：命令凭证、运行摘要、状态（AGENTS §6.7 #5）。
 失败任务只能人工 `ftflow retry` 回到 queued（AGENTS §3.4）。
+
+并发口径（AGENTS R6、PRD 退出码 17）：同工程同一时刻只允许一个任务，
+GPU 类任务还要独占 GPU 锁；锁用 flock，进程被 kill 由内核释放。
 """
 
 from __future__ import annotations
 
+import json
 import os
+import platform
+import re
 import subprocess
 import sys
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 from ftflow.adapters import container, llamafactory
-from ftflow.core import jobs
+from ftflow.core import jobs, locks
 from ftflow.core.errors import FtwError
-
-TIMEOUT_SECONDS = 3600
-TIMEOUT_EXIT = 124
-INTERNAL_EXIT = 9
+from ftflow.core.spec import load_project
 
 KIND_BUILD = "data.build"
 KIND_BUILD_CONTAINER = "data.build.container"
-KIND_TRAIN = "train.llamafactory"
+KIND_TRAIN = f"train.{llamafactory.KIND}"
 KIND_EVAL = "eval.compare"
 KIND_SERVE = "serve.http"
 SERVE_HOST = "127.0.0.1"
 SERVE_PORT = 8000
 EVAL_PYTHON_ENV = "FTFLOW_PYTHON"
 
+INTERNAL_EXIT = 9
+RESUME_EXIT = 7
+GIT_TIMEOUT = 10
+
+# 超时按任务类型给：训练时长由配方决定，不能用固定墙钟上限把它 SIGKILL
+# （AGENTS R1 不杀训练；一次真实训练常常跑几小时）。
+# 便宜的任务给上限，免得卡死的进程一直占着工程锁与 GPU 锁。
+TIMEOUT_BY_KIND: dict[str, int | None] = {
+    KIND_BUILD: 3600,
+    KIND_BUILD_CONTAINER: 3600,
+    KIND_EVAL: 7200,
+    KIND_SERVE: None,
+    KIND_TRAIN: None,
+}
+DEFAULT_TIMEOUT = 3600
+
+# output_dir 与续训指针是每次运行自己决定的，不算超参。
+IGNORED_RECIPE_KEYS = frozenset({"output_dir", "resume_from_checkpoint"})
+
+# 只用于兼容还没传结构化 port 的老调用方（CLI 的 --detach 分支）。
+PORT_COMMAND_RE = re.compile(r"--port\s+(\d+)")
+
+
+@dataclass(frozen=True)
+class RuntimeSettings:
+    """工程的运行设置：mode / image / gpu 与重启策略（Spec 的 runtime 段）。"""
+
+    mode: str = "host"
+    image: str = container.IMAGE
+    image_digest: str | None = None
+    gpu: str = "all"
+    restart_max: int = 3
+    restart_backoff_s: tuple[int, ...] = (10, 30, 60)
+
+    def image_ref(self) -> str:
+        """镜像引用：有 digest 用 digest 形式，保证跑的就是校验过的那个镜像。"""
+        return f"{self.image}@{self.image_digest}" if self.image_digest else self.image
+
+    def backoff_at(self, attempt: int) -> int:
+        """第 attempt 次重启（从 0 起）前的退避秒数。"""
+        if not self.restart_backoff_s:
+            return 0
+        return self.restart_backoff_s[min(attempt, len(self.restart_backoff_s) - 1)]
+
+
+@dataclass(frozen=True)
+class RunContext:
+    """一次运行落地的目录与命令。"""
+
+    run_dir: Path
+    exp_id: str
+    kind: str
+    argv: list[str]
+    recipe: Path | None
+    adapter_dir: str
+
+
+@dataclass(frozen=True)
+class ResumePlan:
+    """重试怎么跑：命令、原因与要记进审计的细节。"""
+
+    argv: list[str]
+    reason: str
+    detail: dict[str, Any]
+
 
 def _as_text(chunk: str | bytes | None) -> str:
     if chunk is None:
         return ""
     return chunk if isinstance(chunk, str) else chunk.decode("utf-8", "replace")
+
+
+def timestamp() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def runtime_settings(project_dir: Path) -> RuntimeSettings:
+    """读工程的 runtime 段（mode/image/gpu/重启策略）。
+
+    模板生成的工程没写 runtime 段，按 host 冒烟路径走：本机只有 CPU/MPS，
+    容器要 podman（AGENTS §5.3 只承诺本机冒烟）。
+    显式写 runtime.mode: container 才走 podman（AGENTS R11）。
+    """
+    project, errors = load_project(project_dir / "project.yaml")
+    runtime = project.runtime
+    # 只有显式写了 runtime.mode 才按它走；模板工程没写 runtime 段，
+    # 本机只有 CPU/MPS，容器要 podman（AGENTS §5.3 只承诺本机冒烟）。
+    mode = runtime.mode if "mode" in runtime.model_fields_set else "host"
+    return RuntimeSettings(
+        mode=mode,
+        image=runtime.image or container.IMAGE,
+        image_digest=runtime.image_digest,
+        gpu=runtime.gpu,
+        restart_max=runtime.restart.max,
+        restart_backoff_s=tuple(runtime.restart.backoff_s),
+    )
+
+
+def timeout_for_kind(kind: str) -> int | None:
+    """按任务类型取超时上限；None 表示不限时（训练与常驻服务）。"""
+    if kind in TIMEOUT_BY_KIND:
+        return TIMEOUT_BY_KIND[kind]
+    if kind.startswith("train."):
+        return TIMEOUT_BY_KIND[KIND_TRAIN]
+    if kind.startswith("eval."):
+        return TIMEOUT_BY_KIND[KIND_EVAL]
+    return DEFAULT_TIMEOUT
+
+
+def is_gpu_kind(kind: str) -> bool:
+    """GPU 类任务：训练、评测、导出与任何容器任务（AGENTS R6）。"""
+    if kind.endswith(".container"):
+        return True
+    return kind.startswith(("train.", "eval.", "export."))
+
+
+def lock_resources(kind: str, project: str, gpu: str) -> tuple[str, ...]:
+    """任务要拿的锁：同工程锁 + GPU 锁（GPU 类任务才拿）。
+
+    顺序固定（先工程后 GPU），避免两个任务互相等锁。
+    """
+    resources = [f"project-{project}"]
+    if is_gpu_kind(kind):
+        resources.append(f"gpu-{gpu}")
+    return tuple(resources)
 
 
 def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, list[str]]:
@@ -43,25 +173,47 @@ def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, li
         )
     if not use_container:
         return KIND_BUILD, f"{sys.executable} build_data.py", [sys.executable, "build_data.py"]
+    settings = runtime_settings(project_dir)
     container.podman()
-    if not container.image_exists():
-        raise FtwError(f"运行镜像不存在：{container.IMAGE}", hint="先运行 ftflow image build")
-    argv = container.build_command(project_dir)
+    if not container.image_exists(settings.image_ref()):
+        raise FtwError(
+            f"运行镜像不存在：{settings.image_ref()}", hint="先运行 ftflow image build"
+        )
+    argv = container.build_command(project_dir, settings.image_ref())
     return KIND_BUILD_CONTAINER, " ".join(argv), argv
 
 
 def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
+    """训练命令：runtime.mode=container 走 podman，host 直接调引擎 CLI（AGENTS R11）。"""
+    settings = runtime_settings(project_dir)
+    if settings.mode == "container":
+        container.podman()
+        recipe = llamafactory.recipe_path(project_dir)
+        argv = container.train_command(project_dir, recipe, settings.image_ref())
+        return KIND_TRAIN, " ".join(argv), argv
     argv = llamafactory.train_argv(project_dir)
     return KIND_TRAIN, " ".join(argv), argv
 
 
-def describe_eval(project_dir: Path) -> tuple[str, str, list[str]]:
-    """评测脚本是生成物；用 FTFLOW_PYTHON 指定装了 torch/peft 的解释器。"""
+def describe_eval(project_dir: Path, adapter: str = "") -> tuple[str, str, list[str]]:
+    """评测脚本是生成物；用 FTFLOW_PYTHON 指定装了 torch/peft 的解释器。
+
+    adapter 是工程内的相对路径；不传就评测默认的 artifacts/adapters。
+    """
     script = project_dir / "eval.py"
     if not script.is_file():
         raise FtwError(f"工程缺少 eval.py：{project_dir.name}", hint="先 ftflow regenerate")
     python = os.environ.get(EVAL_PYTHON_ENV) or sys.executable
-    return KIND_EVAL, f"{python} eval.py", [python, "eval.py"]
+    argv = [python, "eval.py"]
+    if adapter:
+        argv += ["--adapter", adapter]
+    return KIND_EVAL, " ".join(argv), argv
+
+
+def serve_argv(project_dir: Path, port: int) -> list[str]:
+    """推理服务的 argv；端口是显式参数，不藏在命令串里。"""
+    python = os.environ.get(EVAL_PYTHON_ENV) or sys.executable
+    return [python, "serve/app.py", "--port", str(port)]
 
 
 def describe_serve(project_dir: Path, port: int = SERVE_PORT) -> tuple[str, str, list[str]]:
@@ -71,8 +223,7 @@ def describe_serve(project_dir: Path, port: int = SERVE_PORT) -> tuple[str, str,
         raise FtwError(f"工程缺少 serve/app.py：{project_dir.name}", hint="先 ftflow regenerate")
     if not 1 <= port <= 65535:
         raise FtwError(f"端口非法：{port}", hint="端口范围 1–65535")
-    python = os.environ.get(EVAL_PYTHON_ENV) or sys.executable
-    argv = [python, "serve/app.py", "--port", str(port)]
+    argv = serve_argv(project_dir, port)
     return KIND_SERVE, " ".join(argv), argv
 
 
@@ -91,52 +242,485 @@ def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]
     raise FtwError(f"未知任务类型：{kind}", hint="看 ftflow status 里该任务的 KIND")
 
 
-def _capture(argv: list[str], cwd: Path) -> tuple[str, int]:
+def _exp_number(name: str) -> int | None:
+    if not name.startswith("exp-"):
+        return None
+    suffix = name[4:]
+    return int(suffix) if suffix.isdigit() else None
+
+
+def allocate_run_dir(project_dir: Path) -> Path:
+    """分配 experiments/exp-<NNN>：扫已有目录取最大号 +1，编号不复用。
+
+    调用方必须已持有该工程的锁，否则并发运行会拿到同一个编号。
+    """
+    base = project_dir / "experiments"
+    base.mkdir(parents=True, exist_ok=True)
+    highest = 0
+    for entry in base.iterdir():
+        number = _exp_number(entry.name)
+        if number is not None:
+            highest = max(highest, number)
+    run_dir = base / f"exp-{highest + 1:03d}"
+    try:
+        run_dir.mkdir(parents=True)
+    except FileExistsError as exc:
+        raise FtwError(f"运行目录已存在：{run_dir.name}", hint="并发运行撞号，重试一次") from exc
+    return run_dir
+
+
+def adapter_dir(run_dir: Path) -> str:
+    """adapter 输出目录（相对工程根）：artifacts/adapters/exp-NNN。"""
+    return f"artifacts/adapters/{run_dir.name}"
+
+
+def write_run_recipe(project_dir: Path, run_dir: Path) -> Path:
+    """把工程配方复制进运行目录，output_dir 指向本次实验的 adapter 目录。
+
+    引擎读的是副本：第二次训练不会覆盖第一次的 adapter（AGENTS §6.7 #3）。
+    """
+    source = llamafactory.recipe_path(project_dir)
+    if not source.is_file():
+        raise FtwError(f"缺少训练配方：{llamafactory.RECIPE_PATH}", hint="先 ftflow regenerate")
+    recipe = _read_recipe(source)
+    if not recipe:
+        raise FtwError(f"训练配方不是映射：{source.name}", hint="检查 recipes/ 下的 yaml")
+    recipe["output_dir"] = adapter_dir(run_dir)
+    target = run_dir / "recipe.yaml"
+    target.write_text(yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return target
+
+
+def _read_recipe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _train_argv(project_dir: Path, recipe: Path, settings: RuntimeSettings) -> list[str]:
+    """训练命令：容器模式走 podman，host 模式直接调引擎 CLI。"""
+    if settings.mode == "container":
+        return container.train_command(project_dir, recipe, settings.image_ref())
+    return llamafactory.train_argv(project_dir, recipe)
+
+
+def prepare_run(
+    project_dir: Path, kind: str, argv: list[str] | None, settings: RuntimeSettings
+) -> RunContext:
+    """准备本次运行的目录、配方与命令（调用方须已持有工程锁）。"""
+    run_dir = allocate_run_dir(project_dir)
+    recipe: Path | None = None
+    final_argv = list(argv or [])
+    if kind.startswith("train."):
+        recipe = write_run_recipe(project_dir, run_dir)
+        final_argv = _train_argv(project_dir, recipe, settings)
+    return RunContext(
+        run_dir=run_dir,
+        exp_id=run_dir.name,
+        kind=kind,
+        argv=final_argv,
+        recipe=recipe,
+        adapter_dir=adapter_dir(run_dir),
+    )
+
+
+def _git_output(project_dir: Path, args: list[str]) -> str | None:
     try:
         completed = subprocess.run(
-            argv, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT_SECONDS, check=False
+            ["git", *args],
+            cwd=project_dir,
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip()
+
+
+def _git_state(project_dir: Path) -> dict[str, Any]:
+    """工程的 git HEAD 与是否干净；不是 git 仓库就如实记 None。"""
+    head = _git_output(project_dir, ["rev-parse", "HEAD"])
+    status = _git_output(project_dir, ["status", "--porcelain"])
+    return {"head": head, "dirty": None if status is None else bool(status.strip())}
+
+
+def _engine_info(kind: str) -> dict[str, Any]:
+    """引擎名与版本：训练用引擎适配器，其余是工程内的生成脚本。"""
+    if kind.startswith("train."):
+        return {"name": llamafactory.KIND, "version": llamafactory.version()}
+    return {"name": "python", "version": platform.python_version()}
+
+
+def _spec_hyperparameters(project_dir: Path) -> dict[str, Any]:
+    """Spec 里的超参快照（续训时用它比对配置有没有被改过）。"""
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        return {}
+    return dict(project.training.hyperparameters)
+
+
+def _dataset_reference(project_dir: Path) -> dict[str, Any]:
+    """数据版本引用：源文件的路径/大小/时间戳，加上数据构建报告里的分片哈希。
+
+    数据构建之前还没有报告，所以源文件信息是主要的版本凭据。
+    """
+    sources: dict[str, Any] = {}
+    project, errors = load_project(project_dir / "project.yaml")
+    if not errors:
+        for source in project.data.sources:
+            entry: dict[str, Any] = {"path": source.path}
+            path = project_dir / source.path
+            if path.is_file():
+                stat = path.stat()
+                entry["size"] = stat.st_size
+                entry["mtime"] = datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(
+                    timespec="seconds"
+                )
+            sources[source.id] = entry
+    reference: dict[str, Any] = {"sources": sources}
+    report = project_dir / "reports" / "data_quality.json"
+    if report.is_file():
+        try:
+            payload = json.loads(report.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            payload = {}
+        hashes = payload.get("hashes") if isinstance(payload, dict) else None
+        reference["report"] = "reports/data_quality.json"
+        reference["hashes"] = hashes if isinstance(hashes, dict) else {}
+    return reference
+
+
+def command_credentials(
+    project_dir: Path, argv: list[str], kind: str, *, recipe: Path | None = None
+) -> dict[str, Any]:
+    """命令凭证：完整命令 + 引擎版本 + git hash + 超参快照 + 数据版本（AGENTS §2.5 #3）。
+
+    有了它，事后能逐字复现这次运行。
+    """
+    return {
+        "kind": kind,
+        "argv": list(argv),
+        "command": " ".join(argv),
+        "engine": _engine_info(kind),
+        "git": _git_state(project_dir),
+        "hyperparameters": _spec_hyperparameters(project_dir),
+        "recipe": _read_recipe(recipe) if recipe else {},
+        "dataset": _dataset_reference(project_dir),
+        "created_at": timestamp(),
+    }
+
+
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def write_run_state(run_dir: Path, job_id: str, status: str, phase: str) -> None:
+    _write_json(
+        run_dir / "status.json",
+        {"job_id": job_id, "status": status, "phase": phase, "updated_at": timestamp()},
+    )
+
+
+def write_credentials(
+    project_dir: Path, run: RunContext, job_id: str, log_relative: str, attempt: int
+) -> None:
+    """写命令凭证：cmd.json 是最新一次，cmd-attempt-N.json 是不可变快照。"""
+    payload = command_credentials(project_dir, run.argv, run.kind, recipe=run.recipe)
+    payload["job_id"] = job_id
+    payload["log_path"] = log_relative
+    payload["run_dir"] = run.exp_id
+    payload["adapter_dir"] = run.adapter_dir
+    _write_json(run.run_dir / "cmd.json", payload)
+    _write_json(run.run_dir / f"cmd-attempt-{attempt}.json", payload)
+
+
+def write_summary(
+    run: RunContext,
+    job_id: str,
+    log_relative: str,
+    exit_code: int,
+    duration_s: float,
+) -> None:
+    """运行摘要：状态、退出码、耗时与产物路径（AGENTS §6.7 #5 的五件套之一）。"""
+    _write_json(
+        run.run_dir / "summary.json",
+        {
+            "job_id": job_id,
+            "kind": run.kind,
+            "status": "succeeded" if exit_code == 0 else "failed",
+            "exit_code": exit_code,
+            "duration_s": round(duration_s, 3),
+            "log_path": log_relative,
+            "run_dir": run.exp_id,
+            "adapter_dir": run.adapter_dir,
+            "finished_at": timestamp(),
+        },
+    )
+
+
+def port_from_argv(argv: list[str]) -> int | None:
+    """从结构化 argv 里取服务端口；不再从展示字符串里正则抠（AGENTS §4 #8）。"""
+    for index, item in enumerate(argv):
+        if item == "--port" and index + 1 < len(argv):
+            try:
+                return int(argv[index + 1])
+            except ValueError:
+                return None
+    return None
+
+
+def port_from_command(command: str) -> int | None:
+    """从展示用命令里兜底取端口：只给还没传结构化 port 的调用方用。
+
+    正则只是兼容老调用方（CLI 的 --detach 分支只传了命令串）；
+    落库与执行都用结构化的 job.port。
+    """
+    match = PORT_COMMAND_RE.search(command)
+    return int(match.group(1)) if match else None
+
+
+def _capture(argv: list[str], cwd: Path, kind: str, fds: tuple[int, ...] = ()) -> tuple[str, int]:
+    """跑子进程并收输出；超时按 PRD 的 9（运行失败）返回，不自造 124 退出码。"""
+    timeout = timeout_for_kind(kind)
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            pass_fds=fds,
         )
         return completed.stdout + completed.stderr, completed.returncode
     except subprocess.TimeoutExpired as exc:
         partial = _as_text(exc.stdout) + _as_text(exc.stderr)
-        return f"{partial}\n超时 {TIMEOUT_SECONDS}s，任务被终止\n", TIMEOUT_EXIT
+        return f"{partial}\n超时 {timeout}s，任务被终止\n", INTERNAL_EXIT
     except OSError as exc:
         return f"启动失败：{exc}\n", INTERNAL_EXIT
+
+
+def reject_concurrent(root: Path, project: str, *, exclude: str | None = None) -> None:
+    """同工程已有 run 在跑就拒绝（PRD 退出码 17）。"""
+    running = jobs.running_job(root, project)
+    if running is None or (exclude is not None and running.id == exclude):
+        return
+    raise FtwError(
+        f"同工程已有 run 在跑：{running.id}（{running.kind}）",
+        code=locks.CONCURRENT_EXIT,
+        hint="先 stop 该任务或等它结束",
+    )
+
+
+def relative_path(path: Path, base: Path) -> str:
+    """相对工程根的路径；跨盘/跨根时退回绝对路径。"""
+    try:
+        return path.resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
 
 
 def execute(
     root: Path, project_dir: Path, name: str, kind: str, command: str, argv: list[str]
 ) -> jobs.Job:
-    """跑一次子进程，收输出、落日志、透传退出码。"""
-    job_id = jobs.next_id()
-    log_relative = f"state/logs/{job_id}.log"
-    jobs.create_job(root, job_id, name, kind, command, log_relative)
-    jobs.mark_running(root, job_id)
+    """跑一次子进程，收输出、落日志、透传退出码。
 
-    output, exit_code = _capture(argv, project_dir)
+    顺序：先拿锁（拒绝同工程并发），再分配运行目录与命令凭证，最后执行。
+    """
+    settings = runtime_settings(project_dir)
+    resources = lock_resources(kind, name, settings.gpu)
+    with locks.acquire(root, resources) as held:
+        reject_concurrent(root, name)
+        job_id = jobs.next_id()
+        log_relative = f"state/logs/{job_id}.log"
+        run = prepare_run(project_dir, kind, argv, settings)
+        jobs.create_job(
+            root,
+            job_id,
+            name,
+            kind,
+            " ".join(run.argv) or command,
+            log_relative,
+            argv=run.argv,
+            port=port_from_argv(run.argv),
+            run_dir=relative_path(run.run_dir, project_dir),
+        )
+        write_credentials(project_dir, run, job_id, log_relative, attempt=1)
+        write_run_state(run.run_dir, job_id, "running", "running")
+        jobs.mark_running(root, job_id)
+        started = time.monotonic()
+        output, exit_code = _capture(run.argv, project_dir, kind, held.fds())
+        _write_log(root, log_relative, output)
+        write_summary(run, job_id, log_relative, exit_code, time.monotonic() - started)
+        write_run_state(run.run_dir, job_id, "done", "finished")
+        jobs.mark_finished(root, job_id, exit_code)
+    return jobs.get_job(root, job_id)
+
+
+def _write_log(root: Path, log_relative: str, output: str) -> None:
     log_path = root / log_relative
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(output, encoding="utf-8")
-    jobs.mark_finished(root, job_id, exit_code)
-    return jobs.get_job(root, job_id)
 
 
-def resume_job(root: Path, project_dir: Path, job_id: str) -> jobs.Job:
-    """人工重试：failed → queued → running，日志追加，不新建任务。"""
-    job = jobs.get_job(root, job_id)
-    if job.status != "failed":
-        raise FtwError(f"只有 failed 可以重试：当前 {job.status}", hint="用 ftflow status 查看")
-    kind, command, argv = describe_for_kind(project_dir, job.kind)
-    jobs.retry(root, job_id)
-    jobs.mark_running(root, job_id)
-
-    output, exit_code = _capture(argv, project_dir)
-    log_path = root / job.log_path
+def _append_log(root: Path, log_relative: str, command: str, exit_code: int, output: str) -> None:
+    log_path = root / log_relative
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n[retry] {command}\nexit={exit_code}\n{output}")
-    jobs.mark_finished(root, job_id, exit_code)
+
+
+def _is_train(kind: str) -> bool:
+    """是不是训练任务（只有训练有配方与 checkpoint）。"""
+    return kind.startswith("train.")
+
+
+def _hyperparameter_diff(previous: dict[str, Any], current: dict[str, Any]) -> list[str]:
+    """配方里变了哪些键（output_dir 与续训指针不算超参）。"""
+    keys = set(previous) | set(current)
+    return sorted(
+        key
+        for key in keys
+        if key not in IGNORED_RECIPE_KEYS and previous.get(key) != current.get(key)
+    )
+
+
+def _step_number(name: str) -> int | None:
+    suffix = name.split("-")[-1]
+    return int(suffix) if suffix.isdigit() else None
+
+
+def _latest_checkpoint(project_dir: Path, run_dir: Path | None) -> Path | None:
+    """最近可恢复的 checkpoint：checkpoint-<step> 里步数最大的那个。"""
+    bases: list[Path] = []
+    if run_dir is not None:
+        bases.append(run_dir)
+        bases.append(project_dir / "artifacts" / "adapters" / run_dir.name)
+    best: tuple[int, Path] | None = None
+    for base in bases:
+        for entry in sorted(base.glob("checkpoint-*")):
+            number = _step_number(entry.name)
+            if number is None:
+                continue
+            if best is None or number > best[0]:
+                best = (number, entry)
+    return best[1] if best else None
+
+
+def _apply_resume(project_dir: Path, run_dir: Path, checkpoint: Path) -> None:
+    """把续训起点写进本次运行的配方：只加 resume_from_checkpoint，不改超参。"""
+    recipe_path = run_dir / "recipe.yaml"
+    recipe = _read_recipe(recipe_path) or _read_recipe(llamafactory.recipe_path(project_dir))
+    recipe["resume_from_checkpoint"] = relative_path(checkpoint, project_dir)
+    recipe_path.write_text(
+        yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+
+def _previous_credentials(run_dir: Path | None) -> dict[str, Any]:
+    if run_dir is None:
+        return {}
+    path = run_dir / "cmd.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _resume_plan(project_dir: Path, job: jobs.Job) -> ResumePlan:
+    """决定重试怎么跑：配置是否兼容、从哪个 checkpoint 续。
+
+    超参变了就拒绝（退出码 7）：断点与配置不兼容时继续跑会得到不可复现的结果，
+    AGENTS R9 要求先 merge 旧 adapter 再新训。
+    """
+    run_dir = project_dir / job.run_dir if job.run_dir else None
+    previous = _previous_credentials(run_dir)
+    recorded = previous.get("recipe")
+    recorded = recorded if isinstance(recorded, dict) else {}
+    # 只有训练才有配方可比；数据构建/评测没有超参，不做配置兼容性判断。
+    current = _read_recipe(llamafactory.recipe_path(project_dir)) if _is_train(job.kind) else {}
+    # 没有基线（老任务没有 cmd.json）就无从比对，不拿「没记录」当「配置变了」。
+    differing = _hyperparameter_diff(recorded, current) if recorded else []
+    if differing:
+        raise FtwError(
+            f"断点与配置不兼容：{', '.join(differing)}",
+            code=RESUME_EXIT,
+            hint="先 merge 旧 adapter 再新训（AGENTS R9），不要在旧 checkpoint 上改超参",
+        )
+    argv = list(job.argv) if job.argv else list(describe_for_kind(project_dir, job.kind)[2])
+    checkpoint = _latest_checkpoint(project_dir, run_dir)
+    if checkpoint is not None and run_dir is not None:
+        _apply_resume(project_dir, run_dir, checkpoint)
+    detail = {
+        "resumed_from": relative_path(checkpoint, project_dir) if checkpoint else None,
+        "config_diff": differing,
+    }
+    reason = "人工重试"
+    if checkpoint is not None:
+        reason += f"：从 {checkpoint.name} 续训"
+    else:
+        reason += "：没有可恢复的 checkpoint，重新开始"
+    return ResumePlan(argv=argv, reason=reason, detail=detail)
+
+
+def resume_job(root: Path, project_dir: Path, job_id: str) -> jobs.Job:
+    """人工重试：failed → queued → running，日志追加，不新建任务。
+
+    先查配置是否兼容（AGENTS R8）：超参变了就拒绝，退出码 7；
+    兼容则从最近可恢复 checkpoint 继续，不改超参、不手动加载权重。
+    """
+    job = jobs.get_job(root, job_id)
+    if job.status != "failed":
+        raise FtwError(f"只有 failed 可以重试：当前 {job.status}", hint="用 ftflow status 查看")
+    settings = runtime_settings(project_dir)
+    resources = lock_resources(job.kind, job.project, settings.gpu)
+    with locks.acquire(root, resources) as held:
+        reject_concurrent(root, job.project, exclude=job_id)
+        plan = _resume_plan(project_dir, job)
+        jobs.retry(root, job_id, reason=plan.reason, detail=plan.detail)
+        retried = jobs.get_job(root, job_id)
+        run = run_context(project_dir, retried)
+        if run is not None:
+            write_credentials(
+                project_dir, run, job_id, job.log_path, attempt=retried.attempts + 1
+            )
+            write_run_state(run.run_dir, job_id, "running", "running")
+        jobs.mark_running(root, job_id)
+        started = time.monotonic()
+        output, exit_code = _capture(plan.argv, project_dir, job.kind, held.fds())
+        _append_log(root, job.log_path, " ".join(plan.argv), exit_code, output)
+        if run is not None:
+            write_summary(run, job.id, job.log_path, exit_code, time.monotonic() - started)
+            write_run_state(run.run_dir, job.id, "done", "finished")
+        jobs.mark_finished(root, job_id, exit_code)
     return jobs.get_job(root, job_id)
+
+
+def run_context(project_dir: Path, job: jobs.Job) -> RunContext | None:
+    """从任务记录还原运行目录（重试与 detached 收尾时用）。"""
+    if not job.run_dir:
+        return None
+    run_dir = project_dir / job.run_dir
+    if not run_dir.is_dir():
+        return None
+    recipe = run_dir / "recipe.yaml"
+    return RunContext(
+        run_dir=run_dir,
+        exp_id=run_dir.name,
+        kind=job.kind,
+        argv=list(job.argv or []),
+        recipe=recipe if recipe.is_file() else None,
+        adapter_dir=adapter_dir(run_dir),
+    )
 
 
 def run_build(root: Path, project_dir: Path, name: str, use_container: bool = False) -> jobs.Job:

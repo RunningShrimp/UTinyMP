@@ -2,19 +2,19 @@
 
 把 57 个用户故事拆成 11 个可独立开发、可独立验收的模块。每个模块一份文件，故事原文照搬，不重复改写。
 
-| 模块 | 名称 | 故事数 | 里程碑 | 代码 | 上游依赖 |
+| 模块 | 名称 | 故事数 | 里程碑 | 代码（实际路径） | 上游依赖 |
 | --- | --- | --- | --- | --- | --- |
-| [00](00-platform.md) | 平台基础与 Spec | 3 | M0 | `cli/` `core/` | — |
-| [01](01-generate.md) | 工程生成与导入 | 5 | M1 | `core/generator/` `templates/` | 00 平台 |
-| [02](02-data.md) | 数据管线 | 6 | M1 | `runtime/data/` `core/pipeline/` | 00 平台 |
-| [03](03-agent.md) | 数据 Agent | 4 | M1–M2 | `agent/` | 02 数据、00 平台 |
-| [04](04-runtime.md) | 执行与观测 | 4 | M2 | `runtime/` `core/jobs/` | 00 平台、05 后端 |
-| [05](05-backends.md) | 配方与训练后端 | 4 | M2 | `adapters/` `recipes/` | 00 平台 |
-| [06](06-manage.md) | 后台托管与工程管理 | 6 | M2 | `supervisor/` `api/` | 04 执行 |
-| [07](07-eval.md) | 评测、对比、服务与导出 | 6 | M3 | `runtime/eval/` `runtime/serve/` `core/deliver/` | 04 执行、05 后端 |
-| [08](08-distill.md) | 蒸馏 | 7 | M6 | `runtime/distill/` `agent/` | 02 数据、00 平台 |
-| [09](09-remote.md) | 远程部署 | 6 | M5 | `deploy/` | 04 执行、06 后台 |
-| [10](10-gui.md) | 本地界面 | 6 | M7 | `web/` | 全部后端模块 |
+| [00](00-platform.md) | 平台基础与 Spec | 3 | M0 | `src/ftflow/cli/` `src/ftflow/core/` | — |
+| [01](01-generate.md) | 工程生成与导入 | 5 | M1 | `src/ftflow/core/generator.py` `src/ftflow/core/export.py` `src/ftflow/core/importer.py` `templates/` | 00 平台 |
+| [02](02-data.md) | 数据管线 | 6 | M1 | `templates/project/build_data.py.tpl` `src/ftflow/core/importer.py` | 00 平台 |
+| [03](03-agent.md) | 数据 Agent | 4 | M1–M2 | **未实现**（规划目录 `src/ftflow/agent/`） | 02 数据、00 平台 |
+| [04](04-runtime.md) | 执行与观测 | 4 | M2 | `src/ftflow/core/runner.py` `src/ftflow/core/jobs.py` `src/ftflow/core/locks.py` `src/ftflow/supervisor/` | 00 平台、05 后端 |
+| [05](05-backends.md) | 配方与训练后端 | 4 | M2 | `src/ftflow/adapters/` `templates/project/train/` | 00 平台 |
+| [06](06-manage.md) | 后台托管与工程管理 | 6 | M2 | `src/ftflow/supervisor/` `src/ftflow/api/` `src/ftflow/core/vcs.py` | 04 执行 |
+| [07](07-eval.md) | 评测、对比、服务与导出 | 6 | M3 | `src/ftflow/core/{audit,report,sweep,export}.py` `templates/project/{eval.py.tpl,serve/app.py.tpl}` | 04 执行、05 后端 |
+| [08](08-distill.md) | 蒸馏 | 7 | M6 | `src/ftflow/runtime/distill.py` `templates/project/distill/` | 02 数据、00 平台 |
+| [09](09-remote.md) | 远程部署 | 6 | M5 | `src/ftflow/deploy/remote.py` | 04 执行、06 后台 |
+| [10](10-gui.md) | 本地界面 | 6 | M7 | `web/` `src/ftflow/api/app.py` | 全部后端模块 |
 
 ```mermaid
 graph LR

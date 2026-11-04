@@ -1,21 +1,38 @@
 """JobStore：SQLite 单写入口。状态迁移只在这里发生（AGENTS §3.4）。
 
 queued → running → succeeded / failed / cancelled；failed 只能人工 retry 回 queued。
-M2 第一段只记录同步执行；后台托管与 supervisor 在后续提交接入。
+每次迁移都追加一条 job_events 审计行：retry 之前的失败证据（退出码、结束时间）
+留在事件里，不被新一轮覆盖（AGENTS §3.4 #2 要求 retry 记审计）。
+
+状态迁移用「单条带条件的 UPDATE + rowcount 判定」实现，不做「先读后写」：
+先读后写在并发下会被两个执行者同时通过，一次重试就会起两个训练（AGENTS R6 的前提）。
 """
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from ftflow.core.errors import FtwError
 
 STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
-SCHEMA = """
+
+# actor 区分谁发起的迁移：系统自动迁移 vs 人工重试 vs supervisor 重启。
+ACTOR_SYSTEM = "system"
+ACTOR_HUMAN = "human"
+ACTOR_SUPERVISOR = "supervisor"
+
+# 建任务时没有「来自哪个状态」，用 FROM_NONE 占位（列是 NOT NULL）。
+FROM_NONE = "none"
+
+JOBS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
     id          TEXT PRIMARY KEY,
     project     TEXT NOT NULL,
@@ -26,9 +43,49 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at  TEXT NOT NULL,
     started_at  TEXT,
     finished_at TEXT,
-    exit_code   INTEGER
+    exit_code   INTEGER,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    argv        TEXT,
+    port        INTEGER,
+    run_dir     TEXT
 )
 """
+
+EVENTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS job_events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id      TEXT NOT NULL,
+    from_status TEXT NOT NULL,
+    to_status   TEXT NOT NULL,
+    actor       TEXT NOT NULL,
+    reason      TEXT,
+    detail      TEXT,
+    at          TEXT NOT NULL
+)
+"""
+
+# 老库缺的列用 ALTER 补齐：SQLite 的 ADD COLUMN 要求带默认值，否则老行填不出值。
+MIGRATIONS: dict[str, dict[str, str]] = {
+    "jobs": {
+        "attempts": "INTEGER NOT NULL DEFAULT 0",
+        "argv": "TEXT",
+        "port": "INTEGER",
+        "run_dir": "TEXT",
+    },
+    "job_events": {"detail": "TEXT"},
+}
+
+
+@dataclass(frozen=True)
+class Event:
+    """一条状态迁移的审计行。"""
+
+    job_id: str
+    from_status: str
+    to_status: str
+    actor: str
+    reason: str | None = None
+    detail: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -43,6 +100,10 @@ class Job:
     started_at: str | None
     finished_at: str | None
     exit_code: int | None
+    attempts: int = 0
+    argv: list[str] | None = None
+    port: int | None = None
+    run_dir: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -56,6 +117,10 @@ class Job:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "exit_code": self.exit_code,
+            "attempts": self.attempts,
+            "argv": self.argv,
+            "port": self.port,
+            "run_dir": self.run_dir,
         }
 
 
@@ -72,16 +137,52 @@ def next_id() -> str:
     return f"job-{stamp}-{uuid.uuid4().hex[:4]}"
 
 
+def _ensure_columns(connection: sqlite3.Connection) -> None:
+    """按 PRAGMA table_info 补列；已有列不动，老库可以原地升级。"""
+    for table, columns in MIGRATIONS.items():
+        existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for name, definition in columns.items():
+            if name not in existing:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+
 def _connect(root: Path) -> sqlite3.Connection:
     path = store_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
+    # isolation_level=None：事务自己写，避免驱动隐式 BEGIN 与 BEGIN IMMEDIATE 打架。
+    connection = sqlite3.connect(path, isolation_level=None)
     connection.row_factory = sqlite3.Row
-    connection.execute(SCHEMA)
+    connection.execute("PRAGMA busy_timeout=5000")
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute(JOBS_SCHEMA)
+    connection.execute(EVENTS_SCHEMA)
+    _ensure_columns(connection)
     return connection
 
 
+@contextmanager
+def _transaction(root: Path) -> Iterator[sqlite3.Connection]:
+    """写事务：BEGIN IMMEDIATE 先拿写锁，读到的证据与写下的状态不会被打断。"""
+    connection = _connect(root)
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        yield connection
+        connection.execute("COMMIT")
+    except BaseException:
+        connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.close()
+
+
 def _to_job(row: sqlite3.Row) -> Job:
+    argv: list[str] | None = None
+    if row["argv"]:
+        try:
+            parsed = json.loads(row["argv"])
+        except json.JSONDecodeError:
+            parsed = None
+        argv = [str(item) for item in parsed] if isinstance(parsed, list) else None
     return Job(
         id=row["id"],
         project=row["project"],
@@ -93,27 +194,73 @@ def _to_job(row: sqlite3.Row) -> Job:
         started_at=row["started_at"],
         finished_at=row["finished_at"],
         exit_code=row["exit_code"],
+        attempts=row["attempts"],
+        argv=argv,
+        port=row["port"],
+        run_dir=row["run_dir"],
     )
 
 
-def _write(root: Path, sql: str, params: tuple[object, ...]) -> None:
+def _status_in(connection: sqlite3.Connection, job_id: str) -> str | None:
+    row = connection.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    return None if row is None else str(row["status"])
+
+
+def _insert_event(connection: sqlite3.Connection, event: Event) -> None:
+    connection.execute(
+        "INSERT INTO job_events (job_id, from_status, to_status, actor, reason, detail, at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            event.job_id,
+            event.from_status,
+            event.to_status,
+            event.actor,
+            event.reason,
+            json.dumps(event.detail, ensure_ascii=False) if event.detail else None,
+            _now(),
+        ),
+    )
+
+
+def _write(root: Path, sql: str, params: tuple[object, ...]) -> int:
+    """执行一条写语句，返回受影响行数（0 表示守卫拦下了）。"""
     connection = _connect(root)
     try:
-        with connection:
-            connection.execute(sql, params)
+        cursor = connection.execute(sql, params)
+        return cursor.rowcount
     finally:
         connection.close()
 
 
 def create_job(
-    root: Path, job_id: str, project: str, kind: str, command: str, log_path: str
+    root: Path,
+    job_id: str,
+    project: str,
+    kind: str,
+    command: str,
+    log_path: str,
+    *,
+    argv: list[str] | None = None,
+    port: int | None = None,
+    run_dir: str | None = None,
 ) -> Job:
     _write(
         root,
-        "INSERT INTO jobs (id, project, kind, status, command, log_path, created_at)"
-        " VALUES (?, ?, ?, 'queued', ?, ?, ?)",
-        (job_id, project, kind, command, log_path, _now()),
+        "INSERT INTO jobs (id, project, kind, status, command, log_path, created_at,"
+        " argv, port, run_dir) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?)",
+        (
+            job_id,
+            project,
+            kind,
+            command,
+            log_path,
+            _now(),
+            json.dumps(argv, ensure_ascii=False) if argv else None,
+            port,
+            run_dir,
+        ),
     )
+    append_event(root, Event(job_id, FROM_NONE, "queued", ACTOR_SYSTEM, "创建任务"))
     return get_job(root, job_id)
 
 
@@ -139,38 +286,184 @@ def list_jobs(root: Path, limit: int = 20) -> list[Job]:
     return [_to_job(row) for row in rows]
 
 
-def mark_running(root: Path, job_id: str) -> None:
-    job = get_job(root, job_id)
-    if job.status != "queued":
-        raise FtwError(f"任务状态不是 queued：{job.status}", hint="状态迁移只走 JobStore")
-    _write(
-        root,
-        "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ?",
-        (_now(), job_id),
-    )
+def running_job(root: Path, project: str) -> Job | None:
+    """该工程当前还在跑的任务；没有则 None（PRD 退出码 17 的判定依据）。"""
+    connection = _connect(root)
+    try:
+        row = connection.execute(
+            "SELECT * FROM jobs WHERE project = ? AND status = 'running'"
+            " ORDER BY created_at DESC LIMIT 1",
+            (project,),
+        ).fetchone()
+    finally:
+        connection.close()
+    return _to_job(row) if row is not None else None
 
 
-def mark_finished(root: Path, job_id: str, exit_code: int) -> None:
-    job = get_job(root, job_id)
-    if job.status != "running":
-        raise FtwError(f"任务状态不是 running：{job.status}", hint="状态迁移只走 JobStore")
+def mark_running(
+    root: Path, job_id: str, *, actor: str = ACTOR_SYSTEM, reason: str | None = None
+) -> None:
+    """queued → running。单条条件 UPDATE 保证只有一个执行者能抢到。"""
+    with _transaction(root) as connection:
+        changed = connection.execute(
+            "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ? AND status = 'queued'",
+            (_now(), job_id),
+        ).rowcount
+        if not changed:
+            current = _status_in(connection, job_id)
+            if current is None:
+                raise FtwError(f"任务不存在：{job_id}", hint="用 ftflow status 查看最近任务")
+            raise FtwError(f"任务状态不是 queued：{current}", hint="状态迁移只走 JobStore")
+        _insert_event(connection, Event(job_id, "queued", "running", actor, reason))
+
+
+def mark_finished(
+    root: Path,
+    job_id: str,
+    exit_code: int,
+    *,
+    actor: str = ACTOR_SYSTEM,
+    reason: str | None = None,
+) -> None:
+    """running → succeeded / failed。同样用条件 UPDATE 做守卫。"""
     status = "succeeded" if exit_code == 0 else "failed"
-    _write(
-        root,
-        "UPDATE jobs SET status = ?, finished_at = ?, exit_code = ? WHERE id = ?",
-        (status, _now(), exit_code, job_id),
-    )
+    with _transaction(root) as connection:
+        changed = connection.execute(
+            "UPDATE jobs SET status = ?, finished_at = ?, exit_code = ?"
+            " WHERE id = ? AND status = 'running'",
+            (status, _now(), exit_code, job_id),
+        ).rowcount
+        if not changed:
+            current = _status_in(connection, job_id)
+            if current is None:
+                raise FtwError(f"任务不存在：{job_id}", hint="用 ftflow status 查看最近任务")
+            raise FtwError(f"任务状态不是 running：{current}", hint="状态迁移只走 JobStore")
+        _insert_event(connection, Event(job_id, "running", status, actor, reason))
 
 
-def retry(root: Path, job_id: str) -> Job:
-    """failed 只能人工 retry 回 queued；succeeded/cancelled 不允许。"""
-    job = get_job(root, job_id)
-    if job.status != "failed":
-        raise FtwError(f"只有 failed 可以重试：当前 {job.status}", hint="看 ftflow status")
-    _write(
-        root,
-        "UPDATE jobs SET status = 'queued', started_at = NULL, finished_at = NULL,"
-        " exit_code = NULL WHERE id = ?",
-        (job_id,),
-    )
+def retry(
+    root: Path,
+    job_id: str,
+    *,
+    actor: str = ACTOR_HUMAN,
+    reason: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> Job:
+    """failed → queued；只允许人工重试。
+
+    失败证据（退出码、结束时间）不擦除：留在 jobs 行与 job_events 里，
+    新一轮的 started_at 由 mark_running 覆盖，但旧值在事件里可查。
+    """
+    with _transaction(root) as connection:
+        row = connection.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise FtwError(f"任务不存在：{job_id}", hint="用 ftflow status 查看最近任务")
+        if row["status"] != "failed":
+            raise FtwError(f"只有 failed 可以重试：当前 {row['status']}", hint="看 ftflow status")
+        previous = {
+            "exit_code": row["exit_code"],
+            "finished_at": row["finished_at"],
+            "started_at": row["started_at"],
+        }
+        connection.execute(
+            "UPDATE jobs SET status = 'queued', attempts = attempts + 1 WHERE id = ?"
+            " AND status = 'failed'",
+            (job_id,),
+        )
+        _insert_event(
+            connection,
+            Event(
+                job_id,
+                "failed",
+                "queued",
+                actor,
+                reason or "人工重试",
+                {"previous": previous, **(detail or {})},
+            ),
+        )
     return get_job(root, job_id)
+
+
+def cancel(root: Path, job_id: str, reason: str, *, actor: str = ACTOR_HUMAN) -> Job:
+    """queued / running → cancelled。
+
+    只改任务状态，不动进程：AGENTS R1 禁止平台杀训练，调用方需先确认进程已停。
+    """
+    with _transaction(root) as connection:
+        row = connection.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if row is None:
+            raise FtwError(f"任务不存在：{job_id}", hint="用 ftflow status 查看最近任务")
+        previous = str(row["status"])
+        if previous not in ("queued", "running"):
+            raise FtwError(f"任务状态不能取消：{previous}", hint="只取消 queued / running 的任务")
+        connection.execute(
+            "UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ?"
+            " AND status IN ('queued', 'running')",
+            (_now(), job_id),
+        )
+        _insert_event(connection, Event(job_id, previous, "cancelled", actor, reason))
+    return get_job(root, job_id)
+
+
+def append_event(root: Path, event: Event) -> None:
+    """追加一条审计行；迁移与事件在同一事务里由调用方保证先后。"""
+    with _transaction(root) as connection:
+        _insert_event(connection, event)
+
+
+def _event_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    detail: Any = None
+    if row["detail"]:
+        try:
+            detail = json.loads(row["detail"])
+        except json.JSONDecodeError:
+            detail = row["detail"]
+    return {
+        "id": row["id"],
+        "job_id": row["job_id"],
+        "from_status": row["from_status"],
+        "to_status": row["to_status"],
+        "actor": row["actor"],
+        "reason": row["reason"],
+        "detail": detail,
+        "at": row["at"],
+    }
+
+
+def list_events(root: Path, job_id: str) -> list[dict[str, Any]]:
+    """任务的审计轨迹：谁在什么时候把状态从哪挪到哪。"""
+    connection = _connect(root)
+    try:
+        rows = connection.execute(
+            "SELECT * FROM job_events WHERE job_id = ? ORDER BY id ASC", (job_id,)
+        ).fetchall()
+    finally:
+        connection.close()
+    return [_event_to_dict(row) for row in rows]
+
+
+def last_event(root: Path, job_id: str) -> dict[str, Any] | None:
+    events = list_events(root, job_id)
+    return events[-1] if events else None
+
+
+def count_events(
+    root: Path, job_id: str, *, actor: str | None = None, to_status: str | None = None
+) -> int:
+    """统计审计行数量；supervisor 用它数已经重启过几次。"""
+    clauses = ["job_id = ?"]
+    params: list[object] = [job_id]
+    if actor is not None:
+        clauses.append("actor = ?")
+        params.append(actor)
+    if to_status is not None:
+        clauses.append("to_status = ?")
+        params.append(to_status)
+    connection = _connect(root)
+    try:
+        row = connection.execute(
+            f"SELECT COUNT(*) AS total FROM job_events WHERE {' AND '.join(clauses)}", params
+        ).fetchone()
+    finally:
+        connection.close()
+    return int(row["total"]) if row is not None else 0

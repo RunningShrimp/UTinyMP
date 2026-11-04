@@ -1,12 +1,70 @@
 """Spec 校验：字段级报错与语义规则。"""
 
+# 下面内嵌 PRD §10.3 的官方示例，必须逐字保留（含长行），故本文件放宽行长检查。
+# ruff: noqa: E501
+
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
-from ftflow.core.spec import validate_mapping
+from ftflow.core.spec import load_project, validate_mapping
+
+# PRD docs/spec/prd-v0.2.md §10.3 的最小示例，原样贴进来当夹具：
+# 官方示例必须零错误通过，否则文档与实现对不上。
+PRD_MINIMAL_EXAMPLE = """
+apiVersion: ftflow/v1
+kind: TrainingProject
+metadata: {name: cs-bot, version: 0.1.0, generated_by: ftflow-0.1.0}
+data:
+  sources:
+    - {id: raw, type: local, path: datasets/source/raw.jsonl}
+  pipeline:
+    - {id: inspect}
+    - {id: normalize, with: {schema: chat, field_map: {question: user, answer: assistant}}}
+    - {id: dedupe, with: {method: exact_then_minhash, threshold: 0.9}}
+    - {id: quality_filter, with: {min_chars: 4, max_chars: 2048, language: zh}}
+    - {id: split, with: {train: 0.9, valid: 0.05, test: 0.05, seed: 42}}
+distill:
+  enabled: true
+  teacher:
+    provider: deepseek            # 预设：deepseek / qwen / openai / vllm / ollama
+    model: deepseek-reasoner
+    base_url: ${DEEPSEEK_BASE_URL}
+    api_key_env: DEEPSEEK_API_KEY
+    params: {temperature: 0.7, top_p: 0.95, max_tokens: 8192}
+  thinking: {capture: true, mode: full}       # full | answer_only
+  tasks: {path: distill/tasks/seeds.jsonl, limit: 2000}
+  budget: {usd: 20, tokens: 5000000, on_exceed: stop}
+  concurrency: 4
+  verify:
+    executable: {enabled: true, timeout_s: 10}
+    judge: {enabled: true, model: qwen-plus, rubric: correctness_then_format, threshold: 0.8, min_pass_rate: 0.7}
+  output: {schema: chat, include_reasoning: true, max_cot_tokens: 4096}
+runtime:
+  mode: container                 # container | host（macOS MPS 冒烟用 host）
+  engine: podman
+  image: ftflow/trainer:llamafactory-0.9.2-cu121
+  image_digest: sha256:...        # verify 校验实际运行镜像一致
+  gpu: all                        # podman CDI
+  restart: {max: 3, backoff_s: [10, 30, 60]}
+  agent_fix: {enabled: true, whitelist: [reduce_batch, raise_grad_accum, lower_cutoff, retry_fetch, use_prev_checkpoint]}
+model: {id: Qwen/Qwen2.5-0.5B-Instruct, source: modelscope}
+training:
+  steps:
+    - {task: sft, method: qlora, backend: llamafactory}
+  backend_options: {quantization: 4bit, cutoff_len: 1024}
+  hyperparameters: {epochs: 1, lr: 1.0e-4, batch_size: 1, grad_accum: 8}
+evaluation: {enabled: true, compare_with_base: true, metrics: [loss, perplexity, accuracy, f1], judge: {enabled: false}}
+serve: {enabled: true, runtime: fastapi, max_batch_size: 1}
+agent:
+  mode: assisted
+  allow: [inspect_data, propose_cleaning, collect_data]
+  require_approval: [delete_data, paid_generation, gpu_job]
+"""
 
 
 def minimal(**overrides: Any) -> dict[str, Any]:
@@ -29,15 +87,21 @@ def test_minimal_ok() -> None:
     assert validate_mapping(minimal()) == []
 
 
+def test_prd_minimal_example_has_no_errors() -> None:
+    """PRD §10.3 的官方示例必须零错误通过（含 distill.verify）。"""
+    raw = yaml.safe_load(PRD_MINIMAL_EXAMPLE)
+    assert validate_mapping(raw) == []
+
+
 def test_unknown_top_level_field_is_reported() -> None:
     errors = validate_mapping(minimal(unknown_key=1))
-    assert [e.loc for e in errors] == ["unknown_key"]
+    assert [e.loc for e in errors] == ["/unknown_key"]
     assert "extra" in errors[0].message.lower()
 
 
 def test_bad_name_points_at_field() -> None:
     errors = validate_mapping(minimal(metadata={"name": "Bad_Name"}))
-    assert [e.loc for e in errors] == ["metadata.name"]
+    assert [e.loc for e in errors] == ["/metadata/name"]
 
 
 def test_duplicate_pipeline_id() -> None:
@@ -63,3 +127,39 @@ def test_methods_accepted(method: str) -> None:
     raw = minimal()
     raw["training"]["steps"] = [{"task": "sft", "method": method, "backend": "llamafactory"}]
     assert validate_mapping(raw) == []
+
+
+def test_multi_step_training_is_rejected() -> None:
+    """多段串联本版不支持：宁可报错，也不让 plan 与产物各说各话。"""
+    raw = minimal()
+    raw["training"]["steps"] = [{"task": "sft"}, {"task": "sft"}]
+    errors = validate_mapping(raw)
+    assert [e.loc for e in errors] == ["/training/steps"]
+    assert "多段串联" in errors[0].message
+
+
+def test_unsupported_task_is_rejected() -> None:
+    raw = minimal()
+    raw["training"]["steps"] = [{"task": "grpo", "method": "qlora"}]
+    errors = validate_mapping(raw)
+    assert [e.loc for e in errors] == ["/training/steps/0/task"]
+    assert "grpo" in errors[0].message
+
+
+def test_unknown_data_step_is_rejected() -> None:
+    """数据步骤白名单：validate 与 show --plan 必须说同一件事。"""
+    raw = minimal()
+    raw["data"]["pipeline"] = [{"id": "totally_unknown"}, {"id": "split"}]
+    errors = validate_mapping(raw)
+    assert [e.loc for e in errors] == ["/data/pipeline/0/id"]
+    assert "split" in errors[0].message
+
+
+def test_load_project_error_path_returns_usable_project(tmp_path: Path) -> None:
+    """坏文件也要给出字段齐全的 Project：调用方读属性不该炸。"""
+    path = tmp_path / "project.yaml"
+    path.write_text("- a\n- b\n", encoding="utf-8")
+    project, errors = load_project(path)
+    assert errors and errors[0].message == "顶层必须是映射"
+    assert project.metadata.name
+    assert project.data.sources

@@ -55,6 +55,16 @@ def test_plan_rejects_unknown_recipe(tmp_path: Path) -> None:
     assert "配方不存在" in str(caught.value)
 
 
+def test_plan_dirs_live_under_sweep_namespace(tmp_path: Path) -> None:
+    """sweep 的目录不能和正常训练的 experiments/exp-<NNN>/ 撞号。"""
+    project = make(tmp_path)
+    combos = sweep.plan(project, ["a"], ["llamafactory_sft"])
+    exp_dir = combos[0].exp_dir
+    assert exp_dir.parent.parent.name == "sweeps"
+    assert exp_dir.parent.parent.parent == project / "experiments"
+    assert exp_dir.name == "exp-001"
+
+
 def test_run_then_skip_succeeded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = make(tmp_path)
     runner, calls = fake_run([2.0, 1.5])
@@ -68,6 +78,41 @@ def test_run_then_skip_succeeded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     again = sweep.run(tmp_path, project, "a,b", "llamafactory_sft")
     assert again["succeeded"] == 2
     assert calls2 == []
+
+
+def test_different_model_set_reruns_instead_of_skipping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """换了模型集必须重跑：不能把上一个模型的结果当这次的（PRD US-SWEEP-001）。"""
+    project = make(tmp_path)
+    runner, calls = fake_run([2.0])
+    monkeypatch.setattr("ftflow.core.sweep.subprocess.run", runner)
+    sweep.run(tmp_path, project, "modelA", "llamafactory_sft")
+    assert len(calls) == 1
+
+    runner2, calls2 = fake_run([1.0])
+    monkeypatch.setattr("ftflow.core.sweep.subprocess.run", runner2)
+    summary = sweep.run(tmp_path, project, "modelB", "llamafactory_sft")
+    assert len(calls2) == 1
+    assert summary["combos"][0]["model"] == "modelB"
+    assert summary["combos"][0]["train_loss"] == 1.0
+
+    body = sweep.render_report(summary)
+    assert "modelB" in body
+    assert "modelA" not in body
+
+
+def test_sweep_result_is_not_shared_with_training_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sweep 的实验目录与训练目录互不覆盖。"""
+    project = make(tmp_path)
+    runner, _ = fake_run([2.0])
+    monkeypatch.setattr("ftflow.core.sweep.subprocess.run", runner)
+    summary = sweep.run(tmp_path, project, "modelA", "llamafactory_sft")
+    combo_dir = project / "experiments" / "sweeps" / summary["key"] / "exp-001"
+    assert (combo_dir / "result.json").is_file()
+    assert not (project / "experiments" / "exp-001" / "result.json").exists()
 
 
 def test_fail_fast_stops_after_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

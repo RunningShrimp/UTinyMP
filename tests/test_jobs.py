@@ -1,8 +1,10 @@
-"""JobStore 状态机与一次同步执行：状态、日志、退出码。"""
+"""JobStore 状态机：并发守卫、审计轨迹、失败证据与老库迁移。"""
 
 from __future__ import annotations
 
 import json
+import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,21 @@ from ftflow.core import jobs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.runner import run_build
 from ftflow.core.workspace import init_workspace, new_project
+
+LEGACY_SCHEMA = """
+CREATE TABLE jobs (
+    id          TEXT PRIMARY KEY,
+    project     TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    command     TEXT NOT NULL,
+    log_path    TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    started_at  TEXT,
+    finished_at TEXT,
+    exit_code   INTEGER
+)
+"""
 
 
 def make_job(root: Path) -> str:
@@ -46,6 +63,119 @@ def test_illegal_transitions_rejected(tmp_path: Path) -> None:
     jobs.mark_running(tmp_path, job_id)
     with pytest.raises(FtwError):
         jobs.retry(tmp_path, job_id)  # 只有 failed 能 retry
+
+
+def test_concurrent_mark_running_has_single_winner(tmp_path: Path) -> None:
+    """并发抢同一个任务时只能有一个执行者改到状态（否则一次重试起两个训练）。"""
+    job_id = make_job(tmp_path)
+    results: list[str] = []
+    lock = threading.Lock()
+    barrier = threading.Barrier(4)
+
+    def attempt() -> None:
+        barrier.wait()
+        try:
+            jobs.mark_running(tmp_path, job_id)
+            outcome = "ok"
+        except FtwError:
+            outcome = "rejected"
+        with lock:
+            results.append(outcome)
+
+    threads = [threading.Thread(target=attempt) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert results.count("ok") == 1
+    assert results.count("rejected") == 3
+    assert jobs.get_job(tmp_path, job_id).status == "running"
+
+
+def test_concurrent_retry_runs_once(tmp_path: Path) -> None:
+    """并发重试只能有一次成功回到 queued。"""
+    job_id = make_job(tmp_path)
+    jobs.mark_running(tmp_path, job_id)
+    jobs.mark_finished(tmp_path, job_id, 7)
+    results: list[str] = []
+    barrier = threading.Barrier(3)
+
+    def attempt() -> None:
+        barrier.wait()
+        try:
+            jobs.retry(tmp_path, job_id)
+            outcome = "ok"
+        except FtwError:
+            outcome = "rejected"
+        results.append(outcome)
+
+    threads = [threading.Thread(target=attempt) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert results.count("ok") == 1
+    assert jobs.get_job(tmp_path, job_id).attempts == 1
+
+
+def test_every_transition_is_audited(tmp_path: Path) -> None:
+    job_id = make_job(tmp_path)
+    jobs.mark_running(tmp_path, job_id)
+    jobs.mark_finished(tmp_path, job_id, 5)
+    events = jobs.list_events(tmp_path, job_id)
+    assert [(event["from_status"], event["to_status"]) for event in events] == [
+        ("none", "queued"),
+        ("queued", "running"),
+        ("running", "failed"),
+    ]
+    assert [event["actor"] for event in events] == ["system", "system", "system"]
+
+
+def test_retry_keeps_audit_and_failure_evidence(tmp_path: Path) -> None:
+    """重试要留审计行，且不能擦掉上一轮的失败证据（AGENTS §3.4 #2）。"""
+    job_id = make_job(tmp_path)
+    jobs.mark_running(tmp_path, job_id)
+    jobs.mark_finished(tmp_path, job_id, 5)
+    failed = jobs.get_job(tmp_path, job_id)
+    assert failed.exit_code == 5 and failed.finished_at
+
+    jobs.retry(tmp_path, job_id, reason="人工重试：换个解释器")
+    event = jobs.list_events(tmp_path, job_id)[-1]
+    assert event["from_status"] == "failed"
+    assert event["to_status"] == "queued"
+    assert event["actor"] == "human"
+    assert event["reason"] == "人工重试：换个解释器"
+    assert event["detail"]["previous"]["exit_code"] == 5
+
+    job = jobs.get_job(tmp_path, job_id)
+    assert job.status == "queued"
+    assert job.exit_code == 5  # 证据没被清空
+    assert job.attempts == 1
+
+
+def test_legacy_database_is_migrated(tmp_path: Path) -> None:
+    """老库没有新列时原地补列，历史任务仍可读。"""
+    db = tmp_path / "state" / "jobs.db"
+    db.parent.mkdir(parents=True)
+    connection = sqlite3.connect(db)
+    connection.executescript(LEGACY_SCHEMA)
+    connection.execute(
+        "INSERT INTO jobs (id, project, kind, status, command, log_path, created_at)"
+        " VALUES ('job-old', 'demo', 'data.build', 'queued', 'x', 'state/logs/x.log', '2026-01-01')"
+    )
+    connection.commit()
+    connection.close()
+
+    job = jobs.get_job(tmp_path, "job-old")
+    assert job.status == "queued"
+    assert job.attempts == 0
+    assert job.argv is None
+    assert job.port is None
+    assert job.run_dir is None
+
+    jobs.mark_running(tmp_path, "job-old")
+    assert jobs.get_job(tmp_path, "job-old").status == "running"
+    assert jobs.list_events(tmp_path, "job-old")
 
 
 def write_rows(project: Path, count: int) -> None:

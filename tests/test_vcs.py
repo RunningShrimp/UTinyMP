@@ -45,6 +45,57 @@ def test_save_without_changes_returns_empty(tmp_path: Path) -> None:
     assert vcs.save(project, "noop") == ""
 
 
+def test_save_does_not_commit_weights(tmp_path: Path) -> None:
+    """权重文件不进版本库（AGENTS §2.6 R5/R12）。"""
+    project = make(tmp_path)
+    (project / "checkpoint-0001.safetensors").write_bytes(b"0" * 200_000)
+    (project / "README.md").write_text("# 改过\n", encoding="utf-8")
+    commit = vcs.save(project, "docs: 改 README")
+    assert commit
+    listed = git(project, "show", "--name-only", "--pretty=format:", "HEAD")
+    assert "README.md" in listed
+    assert "checkpoint-0001.safetensors" not in listed
+    assert "checkpoint-0001.safetensors" not in git(project, "ls-files")
+
+
+def test_save_stages_seed_tasks_but_not_dataset_jsonl(tmp_path: Path) -> None:
+    """种子任务是配置（入库），数据集 jsonl 是数据（不入库）。"""
+    project = make(tmp_path)
+    seeds = project / "distill" / "tasks" / "seeds.jsonl"
+    seeds.parent.mkdir(parents=True, exist_ok=True)
+    seeds.write_text('{"id": "s1", "input": "问题"}\n', encoding="utf-8")
+    raw = project / "datasets" / "source" / "raw.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    raw.write_text('{"messages": []}\n', encoding="utf-8")
+    commit = vcs.save(project, "chore: 加种子")
+    assert commit
+    listed = git(project, "show", "--name-only", "--pretty=format:", "HEAD")
+    assert "distill/tasks/seeds.jsonl" in listed
+    assert "datasets/source/raw.jsonl" not in listed
+
+
+def test_save_skips_oversized_file(tmp_path: Path) -> None:
+    """超大文件跳过并报告，不让整条命令失败。"""
+    project = make(tmp_path)
+    (project / "big.txt").write_text("x" * (vcs.MAX_STAGE_BYTES + 1), encoding="utf-8")
+    (project / "README.md").write_text("# 改过\n", encoding="utf-8")
+    with pytest.warns(UserWarning, match="跳过"):
+        commit = vcs.save(project, "docs: 改 README")
+    assert commit
+    listed = git(project, "show", "--name-only", "--pretty=format:", "HEAD")
+    assert "big.txt" not in listed
+
+
+def test_save_only_stages_whitelisted_text(tmp_path: Path) -> None:
+    """非白名单后缀（如 .json）不进版本库。"""
+    project = make(tmp_path)
+    (project / "data.json").write_text("{}\n", encoding="utf-8")
+    (project / "README.md").write_text("# 改过\n", encoding="utf-8")
+    assert vcs.save(project, "docs: 改 README")
+    listed = git(project, "show", "--name-only", "--pretty=format:", "HEAD")
+    assert "data.json" not in listed
+
+
 def test_archive_creates_tag(tmp_path: Path) -> None:
     project = make(tmp_path)
     tag = vcs.archive(project)

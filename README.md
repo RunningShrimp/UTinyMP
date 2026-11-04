@@ -21,9 +21,20 @@ uv run ftflow verify demo --standalone
 训练与评测（本机 MPS 冒烟，先按 [docs/guide/local-training-smoke.md](docs/guide/local-training-smoke.md) 配好本地模型）：
 
 ```bash
-FTFLOW_LLAMAFACTORY=.cache/train-venv/bin/llamafactory-cli uv run ftflow train demo
-FTFLOW_PYTHON=.cache/train-venv/bin/python uv run ftflow eval demo
+FTFLOW_LLAMAFACTORY="$PWD/.cache/train-venv/bin/llamafactory-cli" uv run ftflow train demo
+FTFLOW_PYTHON="$PWD/.cache/train-venv/bin/python" uv run ftflow eval demo
 uv run ftflow audit demo && uv run ftflow report demo
+```
+
+交付与蒸馏：
+
+```bash
+uv run ftflow export demo --to ./deliverable   # 拷出可交付目录（不带数据与产物）
+uv run ftflow import wrapped --from ./train.sh  # 接管已有训练脚本，原脚本不改
+uv run ftflow distill plan demo                 # 估算成本（不发请求）
+uv run ftflow distill run demo --limit 3        # 合成；无 key 时用 --fixture 回放
+uv run ftflow distill status demo
+uv run ftflow distill build demo --version v001 # 打成可训练数据集
 ```
 
 控制面与前端：
@@ -35,12 +46,13 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 ```
 
 `ftflow web` 自动托管仓库里的 `web/dist`；也可用 `--static <dir>` 指定。没构建时只提供 API。
+控制台目前是**只读**的：看工程、Spec 与任务；写操作走 CLI。
 
 全部命令支持 `--json`，输出 `{ok, code, message, hint, data}`；退出码见 PRD §10.4。
 
 ## 命令
 
-`init` / `new` / `list` / `validate` / `show --plan` / `verify` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import` / `remote` / `web` / `status` / `logs` / `retry` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `remote` / `web` / `status` / `logs` / `retry` / `stop` / `save` / `archive` / `image build`
 
 ## 开发
 
