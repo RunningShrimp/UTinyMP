@@ -18,7 +18,7 @@ from typing import Any
 
 from ftflow.core import jobs, runner
 from ftflow.core.errors import FtwError
-from ftflow.supervisor import service
+from ftflow.supervisor import recovery, service
 
 INTERNAL_EXIT = 9
 PYTHON_ENV = "FTFLOW_PYTHON"
@@ -131,12 +131,26 @@ def _run_child(argv: list[str], project_dir: Path, log: Any) -> int:
         return INTERNAL_EXIT
 
 
-def _write_diagnosis(root: Path, job: jobs.Job, exit_code: int, restarts: int) -> Path:
-    """重启用尽时的诊断说明：证据（退出码、重启次数、日志尾部）与建议。"""
+def _write_diagnosis(
+    root: Path,
+    job: jobs.Job,
+    exit_code: int,
+    restarts: int,
+    extra: list[str] | None = None,
+) -> Path:
+    """诊断说明：证据（退出码、重启次数、日志尾部）、结论与建议。
+
+    extra 给了说明这次不是「重启用尽」，而是「白名单内没得救了，要人工审批」。
+    """
     target = root / job.log_path
     tail: list[str] = []
     if target.is_file():
         tail = target.read_text(encoding="utf-8", errors="replace").splitlines()[-DIAGNOSIS_LINES:]
+    conclusion = (
+        "白名单内的自愈手段已用尽，按 AGENTS §2.6 R4 停下等人工审批，不再自动重启。"
+        if extra
+        else f"按 runtime.restart 的上限重启 {restarts} 次仍失败，任务终态 failed。"
+    )
     lines = [
         f"# 任务诊断：{job.id}",
         "",
@@ -148,16 +162,14 @@ def _write_diagnosis(root: Path, job: jobs.Job, exit_code: int, restarts: int) -
         "",
         "## 结论",
         "",
-        f"按 runtime.restart 的上限重启 {restarts} 次仍失败，任务终态 failed。",
+        conclusion,
+        "",
         "先看下面的日志尾部定位原因；配置变了就改回原配置后 `ftflow retry`，",
         "否则按新超参起一次新训练（旧 adapter 先 merge，AGENTS R9）。",
-        "",
-        "## 日志尾部",
-        "",
-        "```",
-        *tail,
-        "```",
     ]
+    if extra:
+        lines += ["", "## 需要人工审批", "", *[f"- {item}" for item in extra]]
+    lines += ["", "## 日志尾部", "", "```", *tail, "```"]
     path = _diagnosis_path(root, job)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -172,6 +184,143 @@ def _diagnosis_path(root: Path, job: jobs.Job) -> Path:
         if candidate.parent.is_dir():
             return candidate
     return root / "state" / "logs" / f"{job.id}-diagnosis.md"
+
+
+def _log_tail(root: Path, job: jobs.Job) -> str:
+    """任务日志尾部：自愈的判断依据只能来自真实日志。"""
+    path = root / job.log_path
+    if not path.is_file():
+        return ""
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    return "\n".join(lines[-recovery.LOG_TAIL_LINES :])
+
+
+def _heal_plan(
+    root: Path, job: jobs.Job, project_dir: Path
+) -> tuple[recovery.Plan | None, list[str]]:
+    """看日志有没有 OOM 证据；有就按白名单算修复计划。"""
+    evidence = recovery.detect_oom(_log_tail(root, job))
+    if not evidence:
+        return None, []
+    hyper, options = recovery.read_training_params(project_dir)
+    return recovery.plan_fix(hyper, options, evidence), evidence
+
+
+def _note_heal(
+    root: Path,
+    job: jobs.Job,
+    log: Any,
+    run_dir: Path | None,
+    plan: recovery.Plan,
+    applied: list[dict[str, Any]],
+    exit_code: int,
+) -> None:
+    """白名单自愈的留痕：recovery.json、任务事件与日志（AGENTS §3.5 #4）。"""
+    recovery.record_attempt(
+        run_dir,
+        job.id,
+        {
+            "exit_code": exit_code,
+            "action": "heal",
+            "evidence": list(plan.evidence),
+            "fixes": applied,
+        },
+    )
+    summary = "，".join(
+        f"{item['field']} {item['before']}→{item['after']}" for item in applied
+    )
+    for item in applied:
+        log.write(
+            f"\n[heal] {item['field']} {item['before']} → {item['after']}：{item['reason']}\n"
+        )
+    log.flush()
+    jobs.append_event(
+        root,
+        jobs.Event(
+            job.id,
+            "running",
+            "running",
+            jobs.ACTOR_SUPERVISOR,
+            f"白名单自愈：{summary}",
+            {"fixes": applied, "evidence": list(plan.evidence)},
+        ),
+    )
+
+
+def _note_approval(
+    root: Path,
+    job: jobs.Job,
+    log: Any,
+    run_dir: Path | None,
+    plan: recovery.Plan,
+    exit_code: int,
+) -> None:
+    """停下等审批的留痕：为什么不改、要谁来改（AGENTS §2.6 R4）。"""
+    recovery.record_attempt(
+        run_dir,
+        job.id,
+        {
+            "exit_code": exit_code,
+            "action": "requires_approval",
+            "reason": plan.reason,
+            "evidence": list(plan.evidence),
+        },
+    )
+    jobs.append_event(
+        root,
+        jobs.Event(
+            job.id,
+            "running",
+            "running",
+            jobs.ACTOR_SUPERVISOR,
+            f"自愈停下等审批：{plan.reason}",
+            {"evidence": list(plan.evidence)},
+        ),
+    )
+    log.write(f"\n[heal] 需要人工审批：{plan.reason}\n")
+    log.flush()
+
+
+def _recover(root: Path, job: jobs.Job, log: Any, project_dir: Path, exit_code: int) -> str | None:
+    """失败后先问白名单能不能救：能就改并记录，不能就返回要审批的理由。
+
+    返回 None 表示可以按原策略重启；返回理由表示要停下等人工审批。
+    """
+    run_dir = project_dir / job.run_dir if job.run_dir else None
+    plan, _ = _heal_plan(root, job, project_dir)
+    if plan is None:
+        recovery.record_attempt(
+            run_dir, job.id, {"exit_code": exit_code, "action": "restart", "evidence": []}
+        )
+        return None
+    if plan.requires_approval:
+        _note_approval(root, job, log, run_dir, plan, exit_code)
+        return plan.reason
+    applied = recovery.apply_plan(project_dir, run_dir, plan)
+    _note_heal(root, job, log, run_dir, plan, applied, exit_code)
+    return None
+
+
+def _mark_exhausted(
+    root: Path, job: jobs.Job, project_dir: Path, exit_code: int, restarts: int
+) -> None:
+    """重启用尽：记一次尝试、写事件、出诊断。"""
+    run_dir = project_dir / job.run_dir if job.run_dir else None
+    recovery.record_attempt(
+        run_dir, job.id, {"exit_code": exit_code, "action": "exhausted", "evidence": []}
+    )
+    jobs.append_event(
+        root,
+        jobs.Event(
+            job.id,
+            "running",
+            "failed",
+            jobs.ACTOR_SUPERVISOR,
+            f"重启 {restarts} 次仍失败，终态 failed",
+            {"exit_code": exit_code},
+        ),
+    )
+    _write_diagnosis(root, job, exit_code, restarts)
 
 
 def _run_with_restart(
@@ -197,14 +346,15 @@ def _run_with_restart(
             log.write(f"\n[restart] 进程组里还有活进程 {alive}，不重启，等它们退出\n")
             log.flush()
             break
+        reason = _recover(root, job, log, project_dir, exit_code)
+        if reason is not None:
+            _write_diagnosis(root, job, recovery.EXIT_APPROVAL, restarts, extra=[reason])
+            return recovery.EXIT_APPROVAL, restarts
         backoff = settings.backoff_at(restarts)
         jobs.append_event(
             root,
             jobs.Event(
-                job.id,
-                "running",
-                "running",
-                jobs.ACTOR_SUPERVISOR,
+                job.id, "running", "running", jobs.ACTOR_SUPERVISOR,
                 f"第 {restarts + 1}/{settings.restart_max} 次重启",
                 {"exit_code": exit_code, "backoff_s": backoff},
             ),
@@ -217,18 +367,7 @@ def _run_with_restart(
         exit_code = _run_child(argv, project_dir, log)
         restarts += 1
     if exit_code != 0 and restarts >= settings.restart_max:
-        jobs.append_event(
-            root,
-            jobs.Event(
-                job.id,
-                "running",
-                "failed",
-                jobs.ACTOR_SUPERVISOR,
-                f"重启 {restarts} 次仍失败，终态 failed",
-                {"exit_code": exit_code},
-            ),
-        )
-        _write_diagnosis(root, job, exit_code, restarts)
+        _mark_exhausted(root, job, project_dir, exit_code, restarts)
     return exit_code, restarts
 
 

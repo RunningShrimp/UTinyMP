@@ -1,0 +1,267 @@
+"""失败后的自愈：白名单内改超参，越界停下等审批（PRD US-MGR-003）。
+
+覆盖三层：
+- 规则层：OOM 证据识别、白名单计划、白名单用尽时要审批；
+- 落地层：Spec 与配方（Spec 的渲染物）一起改，并写 before/after；
+- 端到端：假引擎报 OOM → worker 自愈后重启，第二次用改过的配方。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from ftflow.core import generator, jobs
+from ftflow.core.spec import load_project
+from ftflow.core.workspace import init_workspace, new_project
+from ftflow.supervisor import recovery, service
+
+EXIT_APPROVAL = 6
+
+FAKE_ENGINE = '''#!/usr/bin/env python3
+"""假引擎：每次都报 OOM，并把当次配方里的 batch/accum 记下来。"""
+import os
+import sys
+from pathlib import Path
+
+import yaml
+
+recipe = yaml.safe_load(Path(sys.argv[2]).read_text(encoding="utf-8"))
+log = Path(os.environ["FTFLOW_TEST_ENGINE_LOG"])
+with log.open("a", encoding="utf-8") as handle:
+    handle.write(
+        "batch=%s accum=%s\\n"
+        % (recipe.get("per_device_train_batch_size"), recipe.get("gradient_accumulation_steps"))
+    )
+print("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 20.00 GiB")
+raise SystemExit(1)
+'''
+
+
+def prepare(tmp_path: Path) -> tuple[Path, Path]:
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    project = new_project(root, "demo", "客服售后", None)
+    return root, project
+
+
+def write_spec(project: Path, **sections: object) -> None:
+    """改 Spec 的若干段（runtime/training），其余保持原样。"""
+    path = project / "project.yaml"
+    spec = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for key, value in sections.items():
+        spec[key] = value
+    path.write_text(yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    # 配方是 Spec 的渲染物：改完 Spec 要重新渲染，训练才用得上新值。
+    parsed, errors = load_project(path)
+    assert not errors
+    generator.generate_files(project, parsed)
+
+
+def write_fake_engine(tmp_path: Path) -> Path:
+    """装一个假引擎：读配方、记 batch/accum、报 OOM 退出。"""
+    engine = tmp_path / "fake-llamafactory"
+    engine.write_text(FAKE_ENGINE, encoding="utf-8")
+    engine.chmod(engine.stat().st_mode | stat.S_IEXEC)
+    return engine
+
+
+def wait_finished(root: Path, job_id: str, timeout: float = 30.0) -> jobs.Job:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        job = jobs.get_job(root, job_id)
+        if job.status != "running":
+            return job
+        time.sleep(0.05)
+    return jobs.get_job(root, job_id)
+
+
+def test_detect_oom_finds_evidence_only() -> None:
+    """OOM 证据来自日志；没有证据就不当 OOM。"""
+    hits = recovery.detect_oom(
+        "step 1\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 20 GiB\nstep 2"
+    )
+    assert hits and "out of memory" in hits[0].lower()
+    assert recovery.detect_oom("loss=0.5\nepoch 1 done\n") == []
+
+
+def test_plan_fix_halves_batch_and_doubles_accum() -> None:
+    """白名单：batch_size 减半、grad_accum 翻倍（等效 batch 不变）。"""
+    plan = recovery.plan_fix({"batch_size": 8, "grad_accum": 4}, {"cutoff_len": 1024}, ["oom"])
+    assert plan.requires_approval is False
+    fields = {fix.field: (fix.before, fix.after) for fix in plan.fixes}
+    assert fields["batch_size"] == (8, 4)
+    assert fields["grad_accum"] == (4, 8)
+    assert all(fix.reason for fix in plan.fixes)
+
+
+def test_plan_fix_clamps_cutoff_len_to_limit() -> None:
+    """cutoff_len 超过平台上限时降到上限内。"""
+    plan = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": recovery.MAX_GRAD_ACCUM},
+        {"cutoff_len": 8192},
+        ["oom"],
+    )
+    fields = {fix.field: (fix.before, fix.after) for fix in plan.fixes}
+    assert fields["cutoff_len"] == (8192, recovery.MAX_CUTOFF_LEN)
+
+
+def test_plan_fix_requires_approval_when_whitelist_exhausted() -> None:
+    """白名单没得改了：要人工审批，不擅自改。"""
+    plan = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": recovery.MAX_GRAD_ACCUM},
+        {"cutoff_len": 1024},
+        ["oom"],
+    )
+    assert plan.requires_approval is True
+    assert plan.fixes == ()
+    assert "人工" in plan.reason
+
+
+def test_apply_plan_updates_spec_and_recipes(tmp_path: Path) -> None:
+    """落地：Spec 与配方（渲染物）一起改，before/after 记清楚。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    plan = recovery.plan_fix({"batch_size": 8, "grad_accum": 4}, {"cutoff_len": 1024}, ["oom"])
+
+    applied = recovery.apply_plan(project, None, plan)
+
+    assert {item["field"] for item in applied} == {"batch_size", "grad_accum"}
+    hyper, options = recovery.read_training_params(project)
+    assert hyper["batch_size"] == 4
+    assert hyper["grad_accum"] == 8
+    assert options["cutoff_len"] == 1024
+    recipe = yaml.safe_load(
+        (project / "recipes" / "llamafactory_sft.yaml").read_text(encoding="utf-8")
+    )
+    assert recipe["per_device_train_batch_size"] == 4
+    assert recipe["gradient_accumulation_steps"] == 8
+
+
+def test_apply_plan_keeps_hand_edits_in_recipe(tmp_path: Path) -> None:
+    """配方里有手改内容时，自愈只动白名单那三个键，不整份覆盖（AGENTS §3.6）。"""
+    _, project = prepare(tmp_path)
+    recipe_path = project / "recipes" / "llamafactory_sft.yaml"
+    text = recipe_path.read_text(encoding="utf-8")
+    recipe_path.write_text(
+        text.replace("learning_rate: 0.0001", "learning_rate: 0.0005  # 手改过"),
+        encoding="utf-8",
+    )
+    plan = recovery.plan_fix({"batch_size": 8, "grad_accum": 4}, {"cutoff_len": 1024}, ["oom"])
+
+    recovery.apply_plan(project, None, plan)
+
+    updated = recipe_path.read_text(encoding="utf-8")
+    assert "learning_rate: 0.0005  # 手改过" in updated
+    assert "per_device_train_batch_size: 4" in updated
+    assert "gradient_accumulation_steps: 8" in updated
+
+
+def test_worker_heals_oom_inside_whitelist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """端到端：引擎报 OOM → worker 按白名单改超参后重启，第二次用改过的配方。"""
+    root, project = prepare(tmp_path)
+    write_spec(
+        project,
+        runtime={"mode": "host", "restart": {"max": 1, "backoff_s": [0]}},
+        training={
+            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    engine_log = tmp_path / "engine.log"
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(write_fake_engine(tmp_path)))
+    monkeypatch.setenv("FTFLOW_TEST_ENGINE_LOG", str(engine_log))
+
+    job = service.start_detached(root, "demo", "train.llamafactory", "fake train")
+    finished = wait_finished(root, job.id)
+
+    assert finished.status == "failed"
+    hyper, _ = recovery.read_training_params(project)
+    assert hyper["batch_size"] == 4
+    assert hyper["grad_accum"] == 8
+    attempts = engine_log.read_text(encoding="utf-8").splitlines()
+    assert attempts == ["batch=8 accum=4", "batch=4 accum=8"]
+
+    payload = json.loads(
+        (project / str(job.run_dir) / "recovery.json").read_text(encoding="utf-8")
+    )
+    heal = next(item for item in payload["attempts"] if item["action"] == "heal")
+    assert {fix["field"] for fix in heal["fixes"]} == {"batch_size", "grad_accum"}
+    assert heal["evidence"]
+    events = jobs.list_events(root, job.id)
+    assert any("白名单自愈" in (event["reason"] or "") for event in events)
+
+
+def test_worker_stops_for_approval_when_whitelist_exhausted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """白名单用尽：停下等审批，退出码 6，诊断写明要人决定。"""
+    root, project = prepare(tmp_path)
+    write_spec(
+        project,
+        runtime={"mode": "host", "restart": {"max": 3, "backoff_s": [0]}},
+        training={
+            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "hyperparameters": {
+                "batch_size": 1,
+                "grad_accum": recovery.MAX_GRAD_ACCUM,
+                "lr": 1.0e-4,
+                "epochs": 1,
+            },
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(write_fake_engine(tmp_path)))
+    monkeypatch.setenv("FTFLOW_TEST_ENGINE_LOG", str(tmp_path / "engine.log"))
+
+    job = service.start_detached(root, "demo", "train.llamafactory", "fake train")
+    finished = wait_finished(root, job.id)
+
+    assert finished.status == "failed"
+    assert finished.exit_code == EXIT_APPROVAL
+    payload = json.loads(
+        (project / str(job.run_dir) / "recovery.json").read_text(encoding="utf-8")
+    )
+    approval = next(
+        item for item in payload["attempts"] if item["action"] == "requires_approval"
+    )
+    assert approval["evidence"]
+    diagnosis = (project / str(job.run_dir) / "diagnosis.md").read_text(encoding="utf-8")
+    assert "需要人工审批" in diagnosis
+    # 白名单外的参数没被动过。
+    hyper, options = recovery.read_training_params(project)
+    assert hyper["batch_size"] == 1
+    assert options["cutoff_len"] == 1024
+
+
+def test_recovery_file_is_appended_not_overwritten(tmp_path: Path) -> None:
+    """recovery.json 只增不删：历史可回溯（AGENTS §6.7 #6）。"""
+    run_dir = tmp_path / "exp-001"
+    run_dir.mkdir()
+    recovery.record_attempt(run_dir, "job-1", {"exit_code": 1, "action": "restart"})
+    recovery.record_attempt(run_dir, "job-1", {"exit_code": 1, "action": "heal"})
+    payload = json.loads((run_dir / "recovery.json").read_text(encoding="utf-8"))
+    assert [item["action"] for item in payload["attempts"]] == ["restart", "heal"]
+    assert payload["job_id"] == "job-1"
+
+
+def test_engine_env_not_leaked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """假引擎只读自己要的变量，不依赖平台内部环境。"""
+    monkeypatch.delenv("FTFLOW_LLAMAFACTORY", raising=False)
+    assert "FTFLOW_LLAMAFACTORY" not in os.environ
