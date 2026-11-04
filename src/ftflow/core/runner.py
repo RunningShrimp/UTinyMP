@@ -41,6 +41,9 @@ EVAL_PYTHON_ENV = "FTFLOW_PYTHON"
 INTERNAL_EXIT = 9
 RESUME_EXIT = 7
 GIT_TIMEOUT = 10
+# 容器名前缀：容器名带任务 id，daemon status 才能把托管任务对到容器 ID。
+CONTAINER_PREFIX = "ftflow-"
+PODMAN_TIMEOUT_S = 10
 
 # 超时按任务类型给：训练时长由配方决定，不能用固定墙钟上限把它 SIGKILL
 # （AGENTS R1 不杀训练；一次真实训练常常跑几小时）。
@@ -225,6 +228,37 @@ def describe_serve(project_dir: Path, port: int = SERVE_PORT) -> tuple[str, str,
         raise FtwError(f"端口非法：{port}", hint="端口范围 1–65535")
     argv = serve_argv(project_dir, port)
     return KIND_SERVE, " ".join(argv), argv
+
+
+def container_name(job_id: str) -> str:
+    """容器名与任务 id 一一对应：daemon status 靠它把任务对到容器。"""
+    return f"{CONTAINER_PREFIX}{job_id}"
+
+
+def running_container_ids() -> dict[str, str]:
+    """podman 在跑的容器：容器名 → 容器 ID。podman 不可用就空表（不猜）。"""
+    try:
+        binary = container.podman()
+    except FtwError:
+        return {}
+    try:
+        completed = subprocess.run(
+            [binary, "ps", "--format", "{{.ID}} {{.Names}}"],
+            capture_output=True,
+            text=True,
+            timeout=PODMAN_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if completed.returncode != 0:
+        return {}
+    table: dict[str, str] = {}
+    for line in completed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2:
+            table[parts[1]] = parts[0]
+    return table
 
 
 def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]]:

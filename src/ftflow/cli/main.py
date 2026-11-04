@@ -41,6 +41,7 @@ from ftflow.core.workspace import (
     workspace_root,
 )
 from ftflow.deploy import remote
+from ftflow.supervisor import daemon as daemon_module
 from ftflow.supervisor import service
 from ftflow.supervisor.service import reap, start_detached
 
@@ -236,6 +237,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent_apply.add_argument(
         "--yes", action="store_true", help="非交互环境显式批准（默认要人工确认）"
     )
+
+    p_daemon = add("daemon", "常驻 supervisor：托管后台任务")
+    daemon_sub = p_daemon.add_subparsers(dest="daemon_command", required=True)
+    daemon_sub.add_parser("start", help="起 supervisor 并接管在跑的任务", parents=[common])
+    daemon_sub.add_parser("stop", help="停 supervisor（不动在跑的任务）", parents=[common])
+    daemon_sub.add_parser("status", help="看 supervisor 与托管任务", parents=[common])
 
     p_report = add("report", "从 evaluation.json 生成 markdown 报告")
     p_report.add_argument("name", help="工程名")
@@ -1093,6 +1100,53 @@ def _watch_status(args: argparse.Namespace) -> int:
         return EXIT_OK
 
 
+def _daemon_lines(payload: dict[str, Any]) -> list[str]:
+    """托管任务渲染成人看的行：容器 ID 与心跳年龄。"""
+    lines: list[str] = []
+    for item in payload.get("managed") or []:
+        container = item.get("container_id") or item.get("container") or "—"
+        age = item.get("heartbeat_age_s")
+        beat = f"心跳 {age} 秒前" if isinstance(age, int) else "心跳未知"
+        phase = item.get("phase") or "—"
+        lines.append(
+            f"  {item.get('job_id')}  {item.get('project')}  {item.get('kind')}"
+            f"  容器 {container}  {beat}（{phase}）"
+        )
+    return lines
+
+
+def _cmd_daemon(args: argparse.Namespace) -> int:
+    """常驻 supervisor：起、停、看（US-MGR-002）。"""
+    root = _project_root()
+    if args.daemon_command == "start":
+        payload = daemon_module.start(root)
+        head = (
+            f"supervisor 已在跑（PID {payload['pid']}）"
+            if payload["status"] == "already_running"
+            else f"supervisor 已启动（PID {payload['pid']}）"
+        )
+        lines = [head, f"托管任务：{payload['managed_count']}（在跑的容器没重启，只重新挂心跳）"]
+        lines.extend(_daemon_lines(payload))
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=head, data=payload, lines=lines)
+        return EXIT_OK
+    if args.daemon_command == "stop":
+        payload = daemon_module.stop(root)
+        head = f"supervisor 已停止（PID {payload['pid']}）；在跑的任务没动，它们是独立会话"
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=head, data=payload, lines=[head])
+        return EXIT_OK
+    payload = daemon_module.status(root)
+    if not payload["running"]:
+        lines = [f"supervisor 没在跑：{payload.get('reason', '')}"]
+    else:
+        lines = [
+            f"supervisor 运行中（PID {payload['pid']}，启动于 {payload.get('started_at')}）",
+            f"托管任务：{payload['managed_count']}",
+        ]
+        lines.extend(_daemon_lines(payload))
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=lines[0], data=payload, lines=lines)
+    return EXIT_OK
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
     if args.watch and args.as_json:
         raise FtwError(
@@ -1172,6 +1226,7 @@ def main(argv: list[str] | None = None) -> int:
         "regenerate": _cmd_regenerate,
         "run": _cmd_run,
         "status": _cmd_status,
+        "daemon": _cmd_daemon,
         "logs": _cmd_logs,
         "image": _cmd_image,
         "train": _cmd_train,

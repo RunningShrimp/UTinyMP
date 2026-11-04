@@ -49,7 +49,7 @@ def heartbeat_path(root: Path, job_id: str) -> Path:
     return root / HEARTBEAT_DIR / f"{job_id}.json"
 
 
-def _alive(pid: int) -> bool:
+def alive(pid: int) -> bool:
     """os.kill(pid, 0)：进程在则 True；无权限也按存活算。"""
     if pid <= 0:
         return False
@@ -148,6 +148,7 @@ def start_detached(
         base_argv = argv if argv is not None else list(
             runner.describe_for_kind(project_dir, kind)[2]
         )
+        base_argv = name_container(base_argv, job_id)
         port_value = port if port is not None else runner.port_from_command(command)
         if kind == runner.KIND_SERVE and port_value is not None:
             base_argv = runner.serve_argv(project_dir, port_value)
@@ -169,6 +170,14 @@ def start_detached(
         child = _spawn_worker(root, job_id, held.fds())
         write_pid_file(root, job_id, child.pid, _child_pgid(child))
     return jobs.get_job(root, job_id)
+
+
+def name_container(argv: list[str], job_id: str) -> list[str]:
+    """给 podman run 加上确定性容器名：daemon status 靠它把任务对到容器 ID。"""
+    if not argv or "podman" not in Path(argv[0]).name or "--name" in argv:
+        return argv
+    index = argv.index("run") if "run" in argv else 0
+    return argv[: index + 1] + ["--name", runner.container_name(job_id)] + argv[index + 1 :]
 
 
 def _spawn_worker(root: Path, job_id: str, fds: tuple[int, ...]) -> subprocess.Popen[bytes]:
@@ -240,7 +249,7 @@ def reap(root: Path) -> list[jobs.Job]:
         info = read_pid_file(root, job.id)
         if info is None:
             continue
-        worker_alive = _alive(info.pid)
+        worker_alive = alive(info.pid)
         group_alive_flag = group_alive(info.pgid) if info.pgid else False
         if group_alive_flag and not worker_alive:
             _note_orphan(root, job, info)
