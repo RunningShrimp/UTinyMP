@@ -23,7 +23,7 @@
 
 | 面 | 契约 |
 | --- | --- |
-| CLI | `ftflow target add|list|test|remove|plan`；派发经 `run --target`（v0.2） |
+| CLI | `ftflow target add|list|test|remove|plan|deploy|status`；`ftflow deploy <target> [--python] [--force]` 安装并自启；派发经 `run --target`（v0.2） |
 | 契约 | 只部署训练运行时；agent 绑 localhost，经 SSH 隧道；systemd --user 回退 nohup |
 | 退出码 | 远程目标不可达 13；部署或主机指纹校验失败 18；版本不匹配拒绝派发并给升级命令 |
 
@@ -32,7 +32,7 @@
 | 判据 | 证据 |
 | --- | --- |
 | M5 | 一台远端装好 agent 并跑完一次训练（§13） |
-| 探测（已达成） | 本机 sshd 真机：`ftflow target add local --host 127.0.0.1 --user rs` + `target test local` 退出 0（Darwin / Python 3.9.6 / 无 GPU / agent 目录不存在）；端口 2222 退出 13 |
+| 探测与安装（已达成） | 本机 sshd 真机：`target test` 退出 0；`ftflow deploy local --python /opt/homebrew/bin/python3` → ready，`target status` 显示 pid/port/0.1.0，`/health` 返回 `ok: true`；版本不符退 18。端口 2222 退 13 |
 | 凭据 | 密码只进 keyring；token 600 |
 | 回收 | 断连后远端任务可回收/接管 |
 

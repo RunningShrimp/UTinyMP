@@ -835,7 +835,7 @@ serve: {enabled: true, runtime: fastapi, max_batch_size: 1}
 | `ftflow sweep / sweep report` | 批量对比 |
 | `ftflow recipe save / apply` | 配方 |
 | `ftflow export / verify` | 交付与自检 |
-| `ftflow target add / test / list / remove` | 远程目标 |
+| `ftflow target add / test / list / remove / plan / deploy / status` | 远程目标与 agent 安装 |
 | `ftflow deploy / upgrade` | 远端 agent 安装与升级 |
 | `ftflow web` | 本地 GUI |
 

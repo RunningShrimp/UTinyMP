@@ -230,12 +230,24 @@ def build_parser() -> argparse.ArgumentParser:
     d_build.add_argument("--version", default="v001", help="数据集版本号，默认 v001")
 
     p_remote = add("target", "远程目标：SSH 探测与 agent 安装")
-    p_remote.add_argument("action", choices=["add", "list", "test", "remove", "plan"])
+    p_remote.add_argument("action",
+                          choices=["add", "list", "test", "remove", "plan", "deploy", "status"])
     p_remote.add_argument("alias", nargs="?", help="目标别名（list 时忽略）")
     p_remote.add_argument("--host", default="", help="主机名或 IP")
     p_remote.add_argument("--user", default="root", help="SSH 用户，默认 root")
     p_remote.add_argument("--port", type=int, default=22, help="SSH 端口，默认 22")
     p_remote.add_argument("--key", default="", help="私钥路径，默认走 ssh-agent")
+    p_remote.add_argument("--python", default="", help="远端 Python 3.11+ 路径；默认自动探测")
+    p_remote.add_argument("--agent-port", type=int, default=0,
+                          help="远端 agent 监听端口，0 表示由系统分配")
+    p_remote.add_argument("--force", action="store_true", help="版本一致也重启 agent")
+
+    p_deploy = add("deploy", "远程目标安装 agent 并自启（target deploy 的等价命令）")
+    p_deploy.add_argument("alias", help="目标别名")
+    p_deploy.add_argument("--python", default="", help="远端 Python 3.11+ 路径；默认自动探测")
+    p_deploy.add_argument("--agent-port", type=int, default=0,
+                          help="远端 agent 监听端口，0 表示由系统分配")
+    p_deploy.add_argument("--force", action="store_true", help="版本一致也重启 agent")
 
     p_sweep = add("sweep", "换模型/配方跑多组，失败不阻塞，出对比表")
     p_sweep.add_argument("name", help="工程名")
@@ -1042,6 +1054,11 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_deploy(args: argparse.Namespace) -> int:
+    args.action = "deploy"
+    return _cmd_remote(args)
+
+
 def _cmd_remote(args: argparse.Namespace) -> int:
     root = _project_root()
     if args.action == "list":
@@ -1078,6 +1095,31 @@ def _cmd_remote(args: argparse.Namespace) -> int:
                  f"GPU 工具：{result['gpu'] or '无'}；"
                  f"agent 目录：{'存在' if result['agent_dir_exists'] else '不存在'}"]
         _emit(args.as_json, ok=True, code=EXIT_OK, message="探测完成",
+              data=result, lines=lines)
+        return EXIT_OK
+    if args.action == "status":
+        payload = remote.status(root, args.alias)
+        if not payload.get("installed", True):
+            lines = [f"{args.alias}：agent 未安装；ftflow target deploy {args.alias}"]
+        elif payload.get("running"):
+            lines = [f"{args.alias}：running  pid={payload['pid']}  "
+                     f"port={payload['port']}  version={payload.get('version') or '未知'}"]
+        else:
+            lines = [f"{args.alias}：stopped（进程已退出）"]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="agent 状态",
+              data=payload, lines=lines)
+        return EXIT_OK
+    if args.action == "deploy":
+        result = remote.deploy(root, args.alias, python=args.python or None,
+                               port=args.agent_port, force=args.force)
+        pre = result["preflight"]
+        lines = [f"{args.alias}：{result['status']}（{result['action']}）",
+                 f"python：{result['python']}",
+                 f"agent：127.0.0.1:{result['port']}（经 SSH 隧道访问，不对外监听）",
+                 f"环境：{pre['system']} {pre['arch']}  "
+                 f"磁盘 {pre['disk_kb'] // 1024} MiB  "
+                 f"容器 {pre['runtime'] or '无'}  GPU {pre['gpu'] or '无'}"]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"agent {result['status']}",
               data=result, lines=lines)
         return EXIT_OK
     target = remote.get_remote(root, args.alias)
@@ -1503,6 +1545,7 @@ def main(argv: list[str] | None = None) -> int:
         "serve": _cmd_serve,
         "sweep": _cmd_sweep,
         "target": _cmd_remote,
+        "deploy": _cmd_deploy,
         "import": _cmd_import,
         "export": _cmd_export,
         "distill": _cmd_distill,

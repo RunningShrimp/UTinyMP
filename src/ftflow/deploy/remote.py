@@ -3,8 +3,8 @@
 不做容器模拟：远端就是一台能 ssh 的机器（本机开 Remote Login 也算）。
 所有命令走 ssh 的 BatchMode，绝不交互式要密码；失败即报错，不自动重试。
 
-能力边界（模块 09 / PRD §10.4）：本模块只做连通性与环境探测，
-agent 安装命令**只打印不执行**；主机指纹确认与 agent 版本握手都还没实现。
+能力边界（模块 09 / PRD §10.4）：连通性探测、preflight、agent 安装与版本握手已实现；
+`target plan` 仍只打印命令不执行。主机指纹确认流程（`--accept-new-host-key`）与远程派发属后续。
 """
 
 from __future__ import annotations
@@ -247,3 +247,252 @@ def install_plan(target: dict[str, Any], source_dir: Path) -> list[str]:
     mkdir = shlex.join(ssh_argv(target, f"mkdir -p {AGENT_DIR}/src {AGENT_DIR}/bin"))
     scp = shlex.join(scp_argv(target, package, f"{AGENT_DIR_SFTP}/src/"))
     return [mkdir, scp]
+
+
+# ---------------------------------------------------------------------------
+# M5：preflight、安装、版本握手、常驻 agent 启停
+# ---------------------------------------------------------------------------
+
+AGENT_ROOT = "$HOME/.ftflow/agent"
+AGENT_LAUNCHER = "$HOME/.ftflow/agent/bin/ftflow-agent"
+MIN_DISK_KB = 2 * 1024 * 1024  # 2 GiB：底座 + 一次 0.5B 权重够用
+INSTALL_TIMEOUT = 180
+START_TIMEOUT = 20
+
+PREFLIGHT_SCRIPT = (
+    'printf "%s|%s|%s|%s|%s" '
+    '"$(uname -s)" "$(uname -m)" '
+    '"$(df -Pk "$HOME" | awk \'NR==2{print $4}\')" '
+    '"$(command -v podman || command -v docker || echo none)" '
+    '"$(command -v nvidia-smi || echo none)"'
+)
+
+# 远端 python3 常是系统自带的 3.9（macOS）或 3.8（老 Linux），直接用它会在 import 阶段炸。
+# 逐个候选试，第一个 >=3.11 的胜出；都不满足就明确报错，不猜。
+PYTHON_DETECT_SCRIPT = (
+    'for p in python3.13 python3.12 python3.11 python3 '
+    '/opt/homebrew/bin/python3 /usr/local/bin/python3; do '
+    'if command -v "$p" >/dev/null 2>&1; then '
+    'v=$("$p" -c \'import sys;print("%d.%d"%sys.version_info[:2])\' 2>/dev/null) || continue; '
+    'case "$v" in 3.1[1-9]|3.[2-9][0-9]) echo "$p|$v"; exit 0;; esac; '
+    'fi; done; echo "none"; exit 0'
+)
+
+
+def launcher_script(python_path: str) -> str:
+    """远端启动器：把 PYTHONPATH 钉在安装目录，避免落到系统 python 的包上。"""
+    return (
+        "#!/bin/sh\n"
+        'PYTHONPATH="$HOME/.ftflow/agent/src"\n'
+        "export PYTHONPATH\n"
+        f"exec {shlex.quote(python_path)} -m ftflow.agent.service "
+        '--state "$HOME/.ftflow/agent" "$@"\n'
+    )
+
+
+def _remote_call(target: dict[str, Any], command: str,
+                 timeout: int = PROBE_TIMEOUT) -> subprocess.CompletedProcess[str]:
+    completed = _run(ssh_argv(target, command), timeout=timeout)
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        message = detail[-1] if detail else f"exit={completed.returncode}"
+        if completed.returncode != 255:
+            # 连上了但远端命令自己失败：这是部署失败（18），不要说成「连不上」。
+            raise FtwError(
+                f"远端命令失败（exit {completed.returncode}）：{message}",
+                code=EXIT_REMOTE_VERIFY,
+                hint=f"看远端日志与解释器：{command.split(' ')[0]}",
+            )
+        code = _failure_code(message)
+        raise FtwError(
+            f"远端命令失败（{command.split(' ')[0]}）：{message}",
+            code=code,
+            hint=_failure_hint(code),
+        )
+    return completed
+
+
+def _parse_preflight(output: str) -> dict[str, Any]:
+    parts = output.strip().split("|")
+    if len(parts) != 5:
+        raise FtwError(f"preflight 输出异常：{output.strip()[:80]}", code=EXIT_ENV_PRECHECK,
+                       hint="远端 shell 不是 POSIX")
+    system, arch, disk, runtime, gpu = parts
+    try:
+        disk_kb = int(disk)
+    except ValueError as exc:
+        raise FtwError(f"preflight 磁盘输出异常：{disk!r}", code=EXIT_ENV_PRECHECK) from exc
+    return {
+        "system": system,
+        "arch": arch,
+        "disk_kb": disk_kb,
+        "runtime": None if runtime == "none" else runtime,
+        "gpu": None if gpu == "none" else gpu,
+    }
+
+
+def _resolve_python(target: dict[str, Any], requested: str | None) -> str:
+    if requested:
+        probe = f"{shlex.quote(requested)} -c 'import sys;print(sys.version)'"
+        completed = _run(ssh_argv(target, probe))
+        if completed.returncode != 0:
+            raise FtwError(f"远端 python 不可用：{requested}", code=EXIT_ENV_PRECHECK,
+                           hint="确认路径存在，或去掉 --python 让平台自动探测")
+        return requested
+    completed = _remote_call(target, PYTHON_DETECT_SCRIPT)
+    line = completed.stdout.strip()
+    if line == "none" or "|" not in line:
+        raise FtwError(
+            "远端没有 Python 3.11+",
+            code=EXIT_ENV_PRECHECK,
+            hint="远端装 python3.12，或用 ftflow target deploy <alias> "
+                 "--python /path/to/python3.12",
+        )
+    return line.split("|", 1)[0]
+
+
+def deploy(root: Path, alias: str, python: str | None = None, port: int = 0,
+           force: bool = False) -> dict[str, Any]:
+    """装 agent 并自启；重复部署等价于升级，版本一致且健康时不动它。"""
+    target = get_remote(root, alias)
+    preflight = _parse_preflight(_remote_call(target, PREFLIGHT_SCRIPT).stdout)
+    if preflight["disk_kb"] < MIN_DISK_KB:
+        raise FtwError(
+            f"远端磁盘不足：{preflight['disk_kb'] // 1024} MiB 可用，"
+            f"至少需要 {MIN_DISK_KB // 1024} MiB",
+            code=EXIT_ENV_PRECHECK,
+            hint="清理 $HOME 或换一台机器",
+        )
+    python_path = _resolve_python(target, python)
+
+    _remote_call(target, f"mkdir -p {AGENT_ROOT}/src {AGENT_ROOT}/bin", timeout=START_TIMEOUT)
+    package = _package_dir(Path.cwd())
+    completed = _run(scp_argv(target, package, f"{AGENT_DIR_SFTP}/src/"), timeout=INSTALL_TIMEOUT)
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        code = _failure_code(detail[-1] if detail else "scp 失败")
+        raise FtwError(f"拷贝 agent 失败：{detail[-1] if detail else 'scp 失败'}", code=code,
+                       hint=_failure_hint(code))
+    script = launcher_script(python_path)
+    _remote_call(
+        target,
+        f"printf '%s' {shlex.quote(script)} > {AGENT_LAUNCHER} && chmod 700 {AGENT_LAUNCHER}",
+        timeout=START_TIMEOUT,
+    )
+
+    handshake = _parse_json(_remote_call(target, f"{AGENT_LAUNCHER} --version").stdout, "版本握手")
+    if handshake.get("version") != ftflow.__version__:
+        raise FtwError(
+            f"agent 版本不匹配：远端 {handshake.get('version')}，控制面 {ftflow.__version__}",
+            code=EXIT_REMOTE_VERIFY,
+            hint="用同版本的 ftflow 重新 deploy；不要跨版本混用协议",
+        )
+
+    current = status(root, alias)
+    if current["running"] and current["version"] == ftflow.__version__ and not force:
+        _save_deploy(root, alias, target, python_path, current["port"], "ready")
+        return {"alias": alias, "status": "ready", "action": "unchanged",
+                "python": python_path, "port": current["port"], "preflight": preflight}
+
+    if current["running"]:
+        _remote_call(target, f"kill {current['pid']} 2>/dev/null || true", timeout=START_TIMEOUT)
+        _wait_stopped(target)
+    started = _remote_call(
+        target,
+        f"nohup {AGENT_LAUNCHER} --serve --port {port} >> {AGENT_ROOT}/agent.log 2>&1 & echo $!",
+        timeout=START_TIMEOUT,
+    ).stdout.strip().splitlines()
+    pid = started[-1] if started else ""
+    if not pid.isdigit():
+        raise FtwError("agent 启动失败：没有拿到 pid", code=EXIT_REMOTE_UNREACHABLE,
+                       hint=f"看远端 {AGENT_ROOT}/agent.log")
+    ready = _wait_ready(target, python_path)
+    _save_deploy(root, alias, target, python_path, int(ready["port"]), "ready")
+    return {"alias": alias, "status": "ready", "action": "started", "pid": int(pid),
+            "python": python_path, "port": int(ready["port"]), "preflight": preflight}
+
+
+def _save_deploy(root: Path, alias: str, target: dict[str, Any], python_path: str,
+                 agent_port: int, state: str) -> None:
+    """`port` 是 SSH 端口，`agent_port` 才是 agent 监听端口：两者不能互相覆盖。"""
+    data = _read(root)
+    record = dict(data[alias])
+    record.update({"python": python_path, "agent_port": agent_port,
+                   "version": ftflow.__version__, "status": state,
+                   "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+    data[alias] = record
+    _write(root, data)
+
+
+def _parse_json(output: str, action: str) -> dict[str, Any]:
+    try:
+        payload = json.loads(output.strip().splitlines()[-1])
+    except (ValueError, IndexError) as exc:
+        raise FtwError(f"{action}输出不是 JSON：{output.strip()[:80]}",
+                       code=EXIT_REMOTE_VERIFY) from exc
+    if not isinstance(payload, dict):
+        raise FtwError(f"{action}输出不是对象：{output.strip()[:80]}", code=EXIT_REMOTE_VERIFY)
+    return payload
+
+
+def _wait_stopped(target: dict[str, Any], attempts: int = 20) -> None:
+    for _ in range(attempts):
+        completed = _run(ssh_argv(target, f"{AGENT_LAUNCHER} --status"))
+        if completed.returncode != 0:
+            return
+        try:
+            if not json.loads(completed.stdout.strip().splitlines()[-1]).get("running"):
+                return
+        except (ValueError, IndexError):
+            return
+        time.sleep(0.25)
+
+
+def _wait_ready(target: dict[str, Any], python_path: str, attempts: int = 40) -> dict[str, Any]:
+    """轮询 --status，再打一次 /health；两个都过才算 ready。"""
+    last: dict[str, Any] = {}
+    for _ in range(attempts):
+        completed = _run(ssh_argv(target, f"{AGENT_LAUNCHER} --status"))
+        if completed.returncode == 0:
+            try:
+                last = json.loads(completed.stdout.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                last = {}
+            if last.get("running") and last.get("port"):
+                if _health_ok(target, python_path, int(last["port"])):
+                    return last
+        time.sleep(0.25)
+    raise FtwError("agent 没有就绪", code=EXIT_REMOTE_UNREACHABLE,
+                   hint=f"看远端 agent.log；最后一次状态：{json.dumps(last, ensure_ascii=False)}")
+
+
+def _health_ok(target: dict[str, Any], python_path: str, port: int) -> bool:
+    code = (
+        "import sys,urllib.request;"
+        "sys.stdout.write(urllib.request.urlopen("
+        "'http://127.0.0.1:'+sys.argv[1]+'/health',timeout=3).read().decode())"
+    )
+    completed = _run(ssh_argv(target, f"{shlex.quote(python_path)} -c {shlex.quote(code)} {port}"))
+    if completed.returncode != 0:
+        return False
+    try:
+        return bool(json.loads(completed.stdout).get("ok"))
+    except ValueError:
+        return False
+
+
+def status(root: Path, alias: str) -> dict[str, Any]:
+    """远端 agent 的运行状态；连不上时按 PRD 退 13，不假装「没在跑」。"""
+    target = get_remote(root, alias)
+    completed = _run(ssh_argv(target, f"{AGENT_LAUNCHER} --status"))
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        message = detail[-1] if detail else f"exit={completed.returncode}"
+        if completed.returncode == 127 or "No such file" in message or "not found" in message:
+            return {"alias": alias, "running": False, "installed": False, "pid": 0, "port": 0,
+                    "version": None}
+        code = _failure_code(message)
+        raise FtwError(f"查询 agent 状态失败：{message}", code=code, hint=_failure_hint(code))
+    payload = _parse_json(completed.stdout, "状态查询")
+    payload["alias"] = alias
+    return payload

@@ -49,9 +49,9 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | 已落地：Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；前端 React 19.3 + TS 5.9 + Vite 8.3（`web/`）；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman 6.1.4；远程 OpenSSH；教师 OpenAI 兼容；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：356 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：364 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit` | 重跑看退出码 |
-| 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `data profile <name>` / `agent data <name> --dry-run\|--plan\|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `target add|list|test|remove|plan` / `project list\|show\|archive\|unarchive\|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6） | 重跑看退出码 |
+| 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `data profile <name>` / `agent data <name> --dry-run\|--plan\|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `deploy <target> [--python] [--force]` / `target add|list|test|remove|plan|deploy|status` / `project list\|show\|archive\|unarchive\|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB；python 3.15.1 / node 26.12.0 / uv 0.13.1 / git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
@@ -60,12 +60,12 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1；当前 `docs/{spec,design,adr,guide}`、`src/`、`web/`、`tests/`、`templates/`、`examples/` | `find . -maxdepth 2 -type d` |
 
-本机开发解释器是 Python 3.15；训练运行时版本以训练镜像为准（见 §1.3）。
+训练运行时版本以训练镜像为准（见 §1.3）。
 
 ### 1.2 门禁四档
 完整命令、判据与通则在 `docs/guide/gates.md`（按环境分档，命令可直接复制执行）；本节只留必跑范围。
 
-- 本机每次提交前必过：构建+静态检查、测试（356 passed、1 skipped，退出码 0）；改了 `web/` 再加前端构建；命令见 `docs/guide/gates.md`。
+- 本机每次提交前必过：构建+静态检查、测试（364 passed、1 skipped，退出码 0）；改了 `web/` 再加前端构建；命令见 `docs/guide/gates.md`。
 - 按改动范围另跑冒烟（档名见 gates.md）：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测与审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。
 - 某档没在本机跑过就写「未验证」并进 §1.3；门禁没跑过不算交付。
 
@@ -77,7 +77,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 训练镜像（目标环境） | 两引擎未装，镜像 Python 版本未定 | 目标环境 `nvidia-smi` + `python -V` + 固定版本一次 SFT 冒烟 | 首轮真实训练前 |
 | `timeout` 命令 | 本机无（macOS 不自带） | 装 coreutils 用 `gtimeout`，或用 python `subprocess.run(timeout=)` 包裹 | 首次写门禁命令时 |
 | 架构 fitness check | 未选工具 | import-linter 或 grep 依赖方向 | 首次拆分包时 |
-| 远端 agent 安装与版本握手 | `target test` 已在本机 sshd（rs@127.0.0.1:22）真机跑通：探测退出 0，不可达退 13 | 目标机装 systemd --user agent 并做版本握手 | M5 收尾前 |
+| 远端 agent 的 systemd 与 sudo | 安装、握手、`/health` 已在本机 sshd 真机跑通；Linux 的 systemd --user 与 sudo 白名单未验 | Linux 目标机跑一次 deploy，确认单元自启与白名单逐条显示 | M5 收尾前 |
 | 教师 API 实测 | 蒸馏引擎用 fixture 与 MockTransport 验证；真实 token 计费、真实响应字段名未验 | 拿真 key 跑 `distill run --limit 3`，核对 tokens/cost 与 `reasoning_content` | M6 收尾前 |
 | ModelScope 拉取 | 本机无 CLI | 装好 CLI 后 collect | 首次收集前 |
 | 容器内训练 | `runtime.mode: container` 时训练走 podman，但运行镜像内无引擎；CDI GPU 参数只在 Linux 生成，本机 macOS 未实测；digest 只对本地构建的镜像有效 | 训练镜像里装 LLaMA-Factory 后跑一次 10 步，并确认 `--device nvidia.com/gpu=all` 能拿到 GPU | 首个训练镜像落地后 |
@@ -149,7 +149,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 
 ```text
 web/                    React GUI（TS 独立构建）：只经 HTTP API 访问控制面
-src/ftflow/cli/         命令行入口：init/new/import/export/run/eval/serve/distill/data/agent；只做参数解析与调用
+src/ftflow/cli/         命令行入口：只做参数解析与调用
 src/ftflow/api/         控制面入口：FastAPI 路由、鉴权、组合根装配；只做协议转换
 src/ftflow/core/        领域核心：Canonical Spec、DSL 校验、Pipeline Compiler、Job 状态机、生成器、导出、画像
 src/ftflow/agent/       数据 Agent：画像、提案（`agent/proposals.py`）、收集（`agent/collect.py`）；执行只在 `agent/apply.py`
@@ -157,7 +157,7 @@ src/ftflow/supervisor/  后台任务守护：daemon 托管、拉起容器、心�
 src/ftflow/runtime/     执行面：蒸馏 Worker（`runtime/distill.py`）；只消费 Spec 与事件
 src/ftflow/adapters/    训练引擎适配器：llamafactory（unsloth 顺延 M8）；固定版本 CLI + 独立进程
 src/ftflow/deploy/      远程部署：SSH 通道、目标登记、agent 安装命令预览；不持有训练进程
-templates/              生成器模板：工程骨架、脚本模板、recipe 模板、蒸馏配置；只被生成器读取
+templates/              生成器模板：工程骨架、脚本、recipe、蒸馏配置；只被生成器读取
 projects/               生成物（不入库，各自 git 仓库）
 ```
 
