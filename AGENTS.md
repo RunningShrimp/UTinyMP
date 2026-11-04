@@ -57,7 +57,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB；python 3.15.1 / node 26.12.0 / uv 0.13.1 / git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
 | 运行镜像 | `ftflow-runtime:0.1`（python:3.12-slim + pyyaml）；容器内构建跑通 | `ftflow image build` 退出码 0；`podman image exists ftflow-runtime:0.1` |
 | 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路 | `ftflow train` 10 步冒烟退出码 0（步骤见 `docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
-| uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | `UV_CACHE_DIR=.cache/uv UV_PYTHON_INSTALL_DIR=$PWD/.cache/uv-python uv python list` 退出 0 |
+| uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1；当前 `docs/{spec,design,adr,guide}`、`src/`、`web/`、`tests/`、`templates/`、`examples/` | `find . -maxdepth 2 -type d` |
 
 本机开发解释器是 Python 3.15；训练运行时版本以训练镜像为准（见 §1.3）。
@@ -66,7 +66,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 完整命令、判据与通则在 `docs/guide/gates.md`（按环境分档，命令可直接复制执行）；本节只留必跑范围。
 
 - 本机每次提交前必过：构建+静态检查、测试（331 passed、1 skipped）；改了 `web/` 再加前端构建；命令见 `docs/guide/gates.md`。
-- 按改动范围另跑冒烟：改 CLI/Spec/生成器跑「运行冒烟」，改容器跑「容器」，改 adapter/配方跑「训练」，改评测与审计跑「评测」，改蒸馏跑「蒸馏·离线」，改画像、提案与收集跑「数据 Agent」，改 API/前端/SSE 跑「Web 写操作」，改 supervisor/daemon 跑「daemon」。
+- 按改动范围另跑冒烟（档名见 gates.md）：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测与审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。
 - 某档没在本机跑过就写「未验证」并进 §1.3；门禁没跑过不算交付。
 
 ### 1.3 待验证区
@@ -75,7 +75,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
 | 训练镜像（目标环境） | 两引擎未装，镜像 Python 版本未定 | 目标环境 `nvidia-smi` + `python -V` + 固定版本一次 SFT 冒烟 | 首轮真实训练前 |
-| `timeout` 命令 | 本机无（macOS 未自带，`command -v timeout` 与 `command -v gtimeout` 均退出 1） | 装 coreutils 拿 `gtimeout`，或用 `python -c "import subprocess,sys; subprocess.run(sys.argv[1:], timeout=N)"` 包裹 | 首次写门禁命令时 |
+| `timeout` 命令 | 本机无（macOS 不自带，`command -v timeout/gtimeout` 均退 1） | 装 coreutils 用 `gtimeout`，或用 python `subprocess.run(timeout=)` 包裹 | 首次写门禁命令时 |
 | 架构 fitness check | 未选工具 | import-linter 或 grep 依赖方向 | 首次拆分包时 |
 | 远端指纹确认与 agent 安装 | `remote probe` 只验连通性与环境；`install_plan` 只打印命令，不执行 | 目标机 `ssh` 往返 + 装 systemd --user agent + 版本握手 | M5 收尾前 |
 | 教师 API 实测 | 蒸馏引擎用 fixture 与 MockTransport 验证；真实 token 计费、真实响应字段名未验 | 拿真 key 跑 `distill run --limit 3`，核对 tokens/cost 与 `reasoning_content` | M6 收尾前 |
@@ -182,7 +182,7 @@ projects/               生成物（不入库，各自 git 仓库）
 ### 3.3 插件与后端适配
 | # | 当 | 做 | 判据 | 检查 |
 | --- | --- | --- | --- | --- |
-| 1 | 接入新训练引擎 | 新增 adapter + 能力声明 + 契约测试；不改 core | core 无引擎分支 | `grep -rn "llamafactory\|unsloth" src/ftflow/core/` 只命中 `core/spec.py` 的 `backend` 字面量（统一协议要列出支持的后端）与 `core/{runner,sweep}.py` 的 `llamafactory.<属性>` 引用；core 内不得出现引擎名字面量分支 |
+| 1 | 接入新训练引擎 | 新增 adapter + 能力声明 + 契约测试；不改 core | core 无引擎分支 | `grep -rn "llamafactory\|unsloth" src/ftflow/core/` 只命中 `core/spec.py` 的 `backend` 字面量与 `core/{runner,sweep}.py` 的 `llamafactory.<属性>`；core 内不得有引擎分支 |
 | 2 | 选择后端 | 只依据能力声明（task/method/精度/多卡/量化）与版本 | 不匹配时给出候选与原因 | 选择器单测 |
 | 3 | 调用训练引擎 | 固定版本 CLI 或独立进程，不 import 内部实现 | 版本在 lock/镜像里钉死 | 命令凭证 |
 | 4 | 引擎升级 | 先跑契约测试与冒烟，再更新版本串 | 契约测试全绿 | 版本变更记录 |
@@ -193,7 +193,7 @@ projects/               生成物（不入库，各自 git 仓库）
 | 1 | 命名 HTTP 接口/事件 | `资源.动作` 或 `<domain>.<subject>.<action>`，名词复数 | 同类命名一致 | 路由清单 |
 | 2 | 定义 Job 状态 | 只经 Job Manager 迁移：queued → running → succeeded/failed/cancelled；failed 只能人工 retry 回 queued（记审计） | 无绕过状态机的写状态 | 状态迁移单测 |
 | 3 | 传事件载荷 | 只放值类型与 ID，不放连接/大对象 | 可序列化 | 类型检查 |
-| 4 | 写操作与列表接口 | 写操作支持 `Idempotency-Key`，错误用 Problem Details（type/title/status/detail/instance）；列表用 cursor 分页，过滤/排序字段白名单 | 重试不重复执行；响应大小有上限 | 接口测试 |
+| 4 | 写操作与列表接口 | 写操作支持 `Idempotency-Key`，错误用 Problem Details（RFC 9457）；列表用 cursor 分页，过滤/排序字段白名单 | 重试不重复执行；响应大小有上限 | 接口测试 |
 
 ### 3.5 Agent 边界
 | # | 当 | 做 | 判据 | 检查 |
@@ -202,7 +202,7 @@ projects/               生成物（不入库，各自 git 仓库）
 | 2 | Agent 要调用工具 | 走 MCP/结构化工具，参数有 schema 且校验 | 无自由 shell | 工具清单 |
 | 3 | Agent 要写 | 三档：只读自动；可逆写自动 + 审计；不可逆/高成本按 §2.6 R4 审批 | 每次写有审计记录 | 审批表 |
 | 4 | Agent 改了配置/数据 | 产出 diff，可回滚，不写隐藏状态 | diff 能贴进交付说明 | `git diff` |
-| 5 | Agent 诊断失败 | 自动重试 ≤2 次（退避 30s/120s）；自愈只改白名单（batch / grad_accum / cutoff / 重试 / 回退 checkpoint），越界转人工；结论必须引用日志/指标/状态文件路径 | 无证据不下结论；白名单外无改动 | findings 格式 §6.6 |
+| 5 | Agent 诊断失败 | 自动重试 ≤2 次（退避 30s/120s）；自愈只改白名单（batch_size / grad_accum / cutoff_len），越界转人工；结论必须引用日志/指标/状态文件路径 | 无证据不下结论；白名单外无改动 | findings 格式 §6.6 |
 
 ### 3.6 生成物契约
 平台产出的是可独立运行的训练工程（`projects/<name>/`），不是平台的一部分。
@@ -283,13 +283,13 @@ G1 不 `import ftflow`｜G2 `README` 三条命令在干净 venv 跑通｜G3 路�
 - 改状态机 → 状态图，标题带 REQ/ADR。不画没触发的图。
 
 ### 6.4 spec / plan / 验收
-spec 骨架 13 节：背景、目标、非目标、角色、场景、功能需求、非功能需求、数据与契约、异常、依赖、参考（开工前检索记录，查不到写「已查，无」）、验收、开放问题。
+spec 骨架 13 节：背景、目标、非目标、角色、场景、功能需求、非功能需求、数据与契约、异常、依赖、参考（开工前检索，查不到写「已查，无」）、验收、开放问题。
 
 spec 冻结五条：需求 ID 齐全；验收可执行；非目标写明；开放问题有 owner 与期限；变更走 §6.5。
 
 模块级 spec 见 `docs/spec/modules/`：只写目标/范围/接口/验收，故事原文只存一份。
 
-plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 REQ-ID 并带「参考」行（命令或链接）；验收四列：REQ-ID / 判据 / 结果 / 证据（文件路径：命令输出、日志、截图）。
+plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 REQ-ID 并带「参考」行（命令或链接）；验收四列：REQ-ID / 判据 / 结果 / 证据（文件路径或命令输出）。
 
 ### 6.5 变更留痕
 改需求、契约、数据模型、目录、依赖时，同一提交更新 spec/ADR/图/plan/测试；提交 message 写清「为什么改、影响谁、怎么回滚」。
