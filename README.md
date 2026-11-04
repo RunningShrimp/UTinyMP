@@ -79,6 +79,9 @@ uv run ftflow project unarchive demo            # 取消归档标记（tag 保�
 归档记录写在 `registry/projects.yaml`（状态、tag、数据版本指纹）；恢复时按指纹校验数据，
 缺数据或对不上会给拉取命令。
 
+生成工程时装了 `pre-commit` 钩子：超过 1 MiB 的文件与权重后缀（`.safetensors`、`.bin`、`.gguf` 等）
+一律拒绝提交，提示放到 `artifacts/` 或走内容寻址缓存——权重进版本库会把仓库撑爆。
+
 数据画像与 Agent 提案（只读数据、只写提案，不执行）：
 
 ```bash

@@ -49,7 +49,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | 已落地：Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；前端 React 19.3 + TS 5.9 + Vite 8.3（`web/`）；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman 6.1.4；远程 OpenSSH；教师 OpenAI 兼容；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：346 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：351 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit` | 重跑看退出码 |
 | 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `data profile <name>` / `agent data <name> --dry-run\|--plan\|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list\|show\|archive\|unarchive\|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
@@ -65,7 +65,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 ### 1.2 门禁四档
 完整命令、判据与通则在 `docs/guide/gates.md`（按环境分档，命令可直接复制执行）；本节只留必跑范围。
 
-- 本机每次提交前必过：构建+静态检查、测试（346 passed、1 skipped）；改了 `web/` 再加前端构建；命令见 `docs/guide/gates.md`。
+- 本机每次提交前必过：构建+静态检查、测试（351 passed、1 skipped）；改了 `web/` 再加前端构建；命令见 `docs/guide/gates.md`。
 - 按改动范围另跑冒烟（档名见 gates.md）：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测与审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。
 - 某档没在本机跑过就写「未验证」并进 §1.3；门禁没跑过不算交付。
 
@@ -132,7 +132,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | R2 | 想删改评测集，或把评测数据混入训练 | 评测集只读隔离；train/eval 重叠审计为发布前必跑 | 审计输出 0 条逐字重叠 | `ftflow audit` 退出码 0；缺分片时退 11（fail-closed） |
 | R3 | Agent 想拼 shell 命令、改训练环境、绕过 Job Manager 直接起训练 | 只能调结构化工具；执行一律经 Runtime/Worker | 执行路径只有一条 | `grep -rn "shell=True"` 只命中 runtime |
 | R4 | 想无审批执行破坏性/高成本动作 | 运行时：删数据/数据版本、付费批量生成、高成本 GPU 任务、发布模型；研发期：破坏性 schema/公共契约变更、引入新依赖/新服务、改训练环境。按项目权限审批 | 每类都有 approval 记录 | 审批表（§7.3 只做指针） |
-| R5 | 想 `git add -A` 或提交权重/数据集/checkpoint | 只 add 显式文本路径；大文件进 `.gitignore` | diff 里无大文件 | `git diff --stat` |
+| R5 | 想 `git add -A` 或提交权重/数据集/checkpoint | 只 add 显式文本路径；大文件进 `.gitignore`（工程仓 pre-commit 钩子兜底） | diff 里无大文件 | `git diff --stat` |
 | R6 | 训练/评测/导出进行时想再起 GPU 任务 | 同一 GPU 训练独占，GPU 类动作串行；本机 MPS 冒烟不占训练机 GPU 锁 | 无并发 GPU 任务 | `core/locks.py` 的 flock 锁表（`state/locks/`）；同工程并发退 17 |
 | R7 | 想「顺手」改在跑进程引用的脚本/配置 | 改动只对下次启动生效，交付说明写明 | 当轮参数不变 | 命令凭证对比 |
 | R8 | 续训 | 不改超参、不手动加载权重；从最新可恢复 checkpoint 起 | 命令凭证可比对 | 交付说明附凭证 |
