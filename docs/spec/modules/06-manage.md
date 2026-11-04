@@ -31,7 +31,7 @@
 
 | 判据 | 证据 |
 | --- | --- |
-| M2 | `--detach` 断终端不中断；重启 3 次策略生效；`project list` 可见 git 状态（§13）——四条均已达成（0.5B 10 步冒烟步骤见 `docs/guide/local-training-smoke.md`） |
+| M2 | `--detach` 断终端不中断；重启 3 次策略生效；`project list` 可见 git 状态（§13）——四条均已达成（0.5B 10 步冒烟步骤见 `docs/guide/local-training-smoke.md`）；daemon 误杀后重新接管（容器不重启）已实测 |
 | 自愈 | 只改白名单参数，越界转人工 |
 | 容器 | 本机容器 CPU 冒烟，GPU 只承诺 Linux+NVIDIA |
 
@@ -40,7 +40,7 @@
 | 故事 | 状态 | 说明 |
 | --- | --- | --- |
 | US-MGR-001 一键后台启动 | 已实现 | `--detach` 起独立会话；同工程并发退 17（`core/locks.py` 的 flock 锁表）；podman 缺失退 16 |
-| US-MGR-002 后台监督与状态 | 部分实现 | 心跳（`state/heartbeat/<job>.json`）、`ftflow stop`（SIGTERM→10 秒→SIGKILL→cancelled）、`ftflow logs <job-id> -f`（跟出新行，任务终态后自收）、`ftflow status --watch`（持续刷新任务表）已落地；`ftflow daemon start/stop/status`（常驻 supervisor 与重启接管）未实现 |
+| US-MGR-002 后台监督与状态 | 已实现 | 心跳（`state/heartbeat/<job>.json`）、`ftflow stop`（SIGTERM→10 秒→SIGKILL→cancelled）、`ftflow logs <job-id> -f`、`ftflow status --watch` 已落地；常驻 supervisor 由 `ftflow daemon start/stop/status` 管：status 给 PID、托管任务数、各任务容器 ID 与最近心跳，误杀后重新 start 扫 `state/` 接管（已在跑的容器不重启，只重新挂心跳），stop 只停 supervisor 不动在跑的任务 |
 | US-MGR-003 自动重启与 Agent 诊断 | 部分实现 | 有界重启已实现（读 `runtime.restart.max` 与 `backoff_s`，退避 10/30/60，重启写审计，耗尽出 `diagnosis.md`）；Agent 白名单自愈未实现（需要 Agent 模块） |
 | US-MGR-004 工程列表与健康 | 已实现 | `ftflow project list`（`ftflow list` 是同一入口）每行给出名称、阶段（empty/data/trained/evaluated/invalid）、最近 run 状态、磁盘占用、git 是否干净、最近提交时间；`--json` 给结构化字段 |
 | US-MGR-005 归档、恢复与 git 版本 | 部分实现 | 生成即 git init + 首提交、`ftflow save` / `ftflow archive` 已实现；`restore` 与归档登记表未实现 |

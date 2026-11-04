@@ -44,7 +44,13 @@ uv run ftflow distill build demo --version v001 # 打成可训练数据集
 uv run ftflow run demo --detach                 # 丢到后台
 uv run ftflow status --watch                    # 持续刷新任务表，Ctrl-C 退出
 uv run ftflow logs <job-id> -f                  # 跟日志新行，任务结束就自己收
+uv run ftflow daemon start                      # 常驻 supervisor：接管在跑的任务
+uv run ftflow daemon status                     # PID、托管任务数、容器 ID、最近心跳
+uv run ftflow daemon stop                       # 只停 supervisor，在跑的任务不受影响
 ```
+
+supervisor 被误杀（`kill -9`）后再 `ftflow daemon start`：它会扫 `state/` 重新接管，
+**已在跑的容器不重启**，只重新挂心跳。
 
 数据画像与 Agent 提案（只读数据、只写提案，不执行）：
 
@@ -87,7 +93,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `retry` / `stop` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry` / `stop` / `save` / `archive` / `image build`
 
 ## 开发
 
