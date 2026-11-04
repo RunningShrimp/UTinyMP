@@ -56,6 +56,17 @@ supervisor 被误杀（`kill -9`）后再 `ftflow daemon start`：它会扫 `sta
 `grad_accum` 翻倍、`cutoff_len` 降到上限内），改动写进 `recovery.json` 与 `git diff`；
 白名单内没得改了就停下等人工审批（退出码 6），不擅自改方法/精度/模型。
 
+工程归档与恢复（代码与配置进 git，数据与实验不进）：
+
+```bash
+uv run ftflow project archive demo --yes        # 看 diff → 提交 → 打 archive/<日期> tag
+uv run ftflow project restore demo archive/2026-11-04 --yes   # 只恢复代码与配置
+uv run ftflow project unarchive demo            # 取消归档标记（tag 保留）
+```
+
+归档记录写在 `registry/projects.yaml`（状态、tag、数据版本指纹）；恢复时按指纹校验数据，
+缺数据或对不上会给拉取命令。
+
 数据画像与 Agent 提案（只读数据、只写提案，不执行）：
 
 ```bash
@@ -97,7 +108,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry` / `stop` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `project list|archive|unarchive|restore` / `retry` / `stop` / `save` / `archive` / `image build`
 
 ## 开发
 
