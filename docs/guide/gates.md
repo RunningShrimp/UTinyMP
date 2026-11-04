@@ -1,0 +1,37 @@
+# 门禁四档：命令与判据
+
+`AGENTS.md` §1.2 只留摘要；这里是可直接复制执行的完整命令与判据（每行都对应 AGENTS §1.2 的一档）。
+
+## 本机每次提交前必过
+
+| 档 | 命令 | 通过判据 | 何时跑 |
+| --- | --- | --- | --- |
+| 构建 + 静态检查 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
+| 测试 | `uv run pytest` | 退出码 0；277 passed、1 skipped | 每次提交前 |
+| 前端构建与类型检查 | `pnpm -C web install && pnpm -C web build` | 退出码 0；生成 `web/dist/index.html` | 改 `web/` 后 |
+| 引用与依赖 | `uv lock --check` | 退出码 0 | 改依赖后 |
+
+> 沙箱里 `~/.cache/uv` 不可写时，先 `export UV_CACHE_DIR=$PWD/.cache/uv UV_PYTHON_INSTALL_DIR=$PWD/.cache/uv-python`。
+
+## 运行冒烟（按改动范围挑）
+
+| 档 | 环境 | 命令 | 通过判据 | 何时跑 |
+| --- | --- | --- | --- | --- |
+| 运行冒烟 | 本机 | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" validate demo && "$OLDPWD/.venv/bin/ftflow" show demo --plan && "$OLDPWD/.venv/bin/ftflow" verify demo --standalone` | 退出码 0；输出 `OK   demo`、步骤表与 `PASS demo（standalone）`（G5 会真跑一次数据构建） | 改 CLI/Spec/生成器后 |
+| 运行冒烟（容器） | 本机 podman VM | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" image build && "$OLDPWD/.venv/bin/ftflow" run demo --container` | 退出码 0；status 显示 `data.build.container succeeded` | 改容器/镜像/执行器后 |
+| 运行冒烟（训练） | 本机 MPS | 在 workspace 内 `FTFLOW_LLAMAFACTORY="$REPO/.cache/train-venv/bin/llamafactory-cli" "$REPO/.venv/bin/ftflow" train demo`（`REPO` 为仓库根绝对路径；工程先按 `docs/guide/local-training-smoke.md` 配好本地模型与 10 步） | 退出码 0；日志含 `train_loss`，`artifacts/adapters/exp-001/` 下有 adapter 权重 | 改 adapter/配方/生成器后；`sweep` 重跑应输出「跳过（已完成）」 |
+| 运行冒烟（服务） | 本机 MPS | `FTFLOW_PYTHON="$REPO/.cache/train-venv/bin/python" "$REPO/.venv/bin/ftflow" serve demo --port 8123 --detach`，`curl -fsS http://127.0.0.1:8123/health` 后 POST `/v1/chat/completions`；或 `"$REPO/.venv/bin/ftflow" web --port 8010 &` 后 curl `/`、`/api/health`（web 是常驻服务，后台起、探活后 kill） | `/health` 200 且含 `adapter`/`device`；chat 返回 `choices[0].message.content` 与 `usage`；`/` 200 返回 index，`/api/health` 200 | 改 serve/web 命令后 |
+| 运行冒烟（评测） | 本机 MPS | 在 workspace 内 `FTFLOW_PYTHON="$REPO/.cache/train-venv/bin/python" "$REPO/.venv/bin/ftflow" eval demo && "$REPO/.venv/bin/ftflow" audit demo && "$REPO/.venv/bin/ftflow" report demo` | 退出码 0；`audit` 重叠 0（缺分片时 audit 退 11 属阻断，先 `ftflow run demo` 建数据）；`evaluation.json` 有 `base`/`finetuned`；`report.md` ≤60 行 | 改 `eval.py` / 评测与审计命令后 |
+| 运行冒烟（蒸馏·离线） | 本机（无需 key，用 fixture） | 把 `distill/teacher.yaml` 的 `provider` 改成 `ollama`（本地教师，无 key 也能估），再跑 `ftflow distill plan demo`；`ftflow distill run demo --limit 3 --fixture <录制的 JSONL>`；`ftflow distill status demo`；`ftflow distill build demo --version v001` | plan 退出码 0 且列出单价来源与假设（未改 provider 且无 key 时退 2，属凭据缺失）；run 退出码 0，`distill/traces/v001.jsonl` 每条含 `reasoning_content`/`tokens_in`/`tokens_out`/`cost`/`params_hash`/`prompt_version`/`trace_source`；重跑 `cached=2`（模板带 2 条种子）且 0 次教师调用；build 产出 `datasets/processed/v001/dataset.jsonl`（assistant 带 `reasoning_content`）与 `dataset.yaml` | 改蒸馏引擎、教师配置或打包逻辑后 |
+| 运行冒烟（数据 Agent·提案） | 本机（无 key，规则模式） | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && printf '{"messages":[{"role":"user","content":"你好"},{"role":"assistant","content":"您好"}]}\n' > raw.jsonl && "$OLDPWD/.venv/bin/ftflow" new demo --data raw.jsonl && "$OLDPWD/.venv/bin/ftflow" data profile demo && "$OLDPWD/.venv/bin/ftflow" agent data demo --dry-run && "$OLDPWD/.venv/bin/ftflow" agent data demo --plan` | 退出码 0；`reports/profile.json` 与 `reports/generation.md` 存在；`proposals/schema-v1.yaml` 含 `mode: rule` 与 `evidence`；`proposals/cleaning-v1.diff` 以 `--- pipelines/data_pipeline.yaml` 开头（无差异时是一行说明，不是补丁）；`datasets/` 内容未被改动；缺画像时退 2 | 改画像、提案或 Agent 边界后 |
+| 运行冒烟（Web 写操作） | 本机 | `ftflow web --port 8799 &`（常驻服务，后台起、探活后 kill），再 `curl -fsS http://127.0.0.1:8799/api/projects/demo`、`curl -sN --max-time 5 http://127.0.0.1:8799/api/projects/demo/jobs/<job-id>/logs`、`curl -s -X POST -H 'Idempotency-Key: k1' -H 'content-type: application/json' -d '{"kind":"data.build"}' http://127.0.0.1:8799/api/projects/demo/runs`（同键再放一次） | `actions` 含 `ftflow run demo`；SSE 返回 `text/event-stream` 且含 `"type": "done"`；POST 无幂等键 400、带键 202、同键再放 200 且 job id 相同 | 改 API/前端/SSE 后 |
+| 运行冒烟（训练） | 训练机 | 无（尚无镜像） | 无对象，本档未验证 | 首个训练镜像落地后转真 |
+
+## 门禁通则
+
+- 命令列只放能直接复制执行的命令；判据一律「退出码 + 关键字」，缺退出码的判据不算。
+- 无对象写「无（原因）」，不写「通过」；0 对象等于本档未验证。
+- 常驻服务不跑前台，改成探活（`curl -fsS` 或 `--help`）。
+- 可能挂起的命令外层加超时；本机无 `timeout`，替代方案见 AGENTS §1.3。
+- 没在本表声明环境真跑过的命令不进这里，只进 AGENTS §1.3。
+- 四档按环境分别收口：0 = 该环境全过；1 = 有失败；2 = 有未验证档。交付说明写清哪个环境的哪档未验证。

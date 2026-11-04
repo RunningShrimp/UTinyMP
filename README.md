@@ -37,6 +37,18 @@ uv run ftflow distill status demo
 uv run ftflow distill build demo --version v001 # 打成可训练数据集
 ```
 
+数据画像与 Agent 提案（只读数据、只写提案，不执行）：
+
+```bash
+uv run ftflow new demo --data raw.jsonl        # 导入数据并自动出画像
+uv run ftflow data profile demo                # 数据变了就刷新画像
+uv run ftflow agent data demo --dry-run        # schema 提案 → proposals/schema-v1.yaml
+uv run ftflow agent data demo --plan           # 清洗提案 + diff → proposals/cleaning-v1.yaml
+```
+
+提案落在 `proposals/`，每条结论都带证据路径（`源文件:行号#字段路径`）；含删除类步骤时标
+`requires_approval: true` 并给影响行数估算。提案**不执行**，人工看 diff 后再决定要不要落管线。
+
 控制面与前端：
 
 ```bash
@@ -46,13 +58,14 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 ```
 
 `ftflow web` 自动托管仓库里的 `web/dist`；也可用 `--static <dir>` 指定。没构建时只提供 API。
-控制台目前是**只读**的：看工程、Spec 与任务；写操作走 CLI。
+控制台能看工程、Spec 与任务，也能一键启动（数据构建 / 训练）、停止任务、SSE 实时跟日志；
+每个按钮都给出等价 CLI 命令预览。危险动作（删数据、批量付费生成）仍走 CLI 审批。
 
 全部命令支持 `--json`，输出 `{ok, code, message, hint, data}`；退出码见 PRD §10.4。
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `remote` / `web` / `status` / `logs` / `retry` / `stop` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan` / `remote` / `web` / `status` / `logs` / `retry` / `stop` / `save` / `archive` / `image build`
 
 ## 开发
 
