@@ -144,6 +144,18 @@ def is_clean(target: Path) -> bool:
     return not _git(target, ["status", "--porcelain"]).stdout.strip()
 
 
+def last_commit(target: Path) -> dict[str, str] | None:
+    """最近一次提交：短哈希与提交时间；不是仓库或还没有提交返回 None。"""
+    if not is_repo(target):
+        return None
+    completed = _git(target, ["log", "-1", "--format=%h%x09%cI"], check=False)
+    line = completed.stdout.strip()
+    if completed.returncode != 0 or not line:
+        return None
+    commit, _, when = line.partition("\t")
+    return {"hash": commit, "date": when}
+
+
 def archive(target: Path) -> str:
     """给当前 HEAD 打 archive-<时间> tag；要求工作树干净且 tag 不重名。"""
     if not is_repo(target):

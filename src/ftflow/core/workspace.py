@@ -7,10 +7,11 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import yaml
 
-from ftflow.core import vcs
+from ftflow.core import jobs, vcs
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import generate_files
 from ftflow.core.spec import load_project
@@ -250,3 +251,66 @@ def validate_project_file(path: Path) -> list[str]:
     """给 CLI 用：返回可读的错误行。"""
     _, errors = load_project(path)
     return [str(error) for error in errors]
+
+
+# 工程阶段：按目录里实际存在的东西推出来，不猜。
+STAGE_INVALID = "invalid"
+STAGE_EMPTY = "empty"
+STAGE_DATA = "data"
+STAGE_TRAINED = "trained"
+STAGE_EVALUATED = "evaluated"
+# 一次最多看多少条任务来填「最近 run」；工程数再多也就几十个。
+MAX_STATUS_JOBS = 200
+
+
+def project_stage(project_dir: Path, *, valid: bool) -> str:
+    """工程阶段：数据 → 训练 → 评测，按实际产物推进。"""
+    if not valid:
+        return STAGE_INVALID
+    if (project_dir / "reports" / "evaluation.json").is_file():
+        return STAGE_EVALUATED
+    adapters = project_dir / "artifacts" / "adapters"
+    if adapters.is_dir() and any(adapters.iterdir()):
+        return STAGE_TRAINED
+    validated = project_dir / "datasets" / "validated"
+    if validated.is_dir() and any(validated.glob("*.jsonl")):
+        return STAGE_DATA
+    if (project_dir / "datasets" / "source" / "raw.jsonl").is_file():
+        return STAGE_DATA
+    return STAGE_EMPTY
+
+
+def project_disk_bytes(project_dir: Path) -> int:
+    """工程目录占用：所有文件字节之和（含 .git 与数据；数字大是事实，不是 bug）。"""
+    total = 0
+    for path in project_dir.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            total += path.stat().st_size
+    return total
+
+
+def project_health(project_dir: Path, *, valid: bool = True) -> dict[str, Any]:
+    """工程健康摘要：阶段、磁盘占用、git 是否干净、最近提交。"""
+    git_state = "-"
+    if vcs.is_repo(project_dir):
+        git_state = "clean" if vcs.is_clean(project_dir) else "dirty"
+    return {
+        "stage": project_stage(project_dir, valid=valid),
+        "disk_bytes": project_disk_bytes(project_dir),
+        "git": git_state,
+        "last_commit": vcs.last_commit(project_dir),
+    }
+
+
+def list_project_status(root: Path) -> list[dict[str, Any]]:
+    """工程状态行（PRD US-MGR-004）：名称、阶段、最近 run、磁盘、git、最近提交。"""
+    latest: dict[str, str] = {}
+    if jobs.store_path(root).is_file():
+        for job in jobs.list_jobs(root, limit=MAX_STATUS_JOBS):
+            latest.setdefault(job.project, f"{job.kind} {job.status}")
+    rows: list[dict[str, Any]] = []
+    for row in list_projects(root):
+        project_dir = Path(row["path"])
+        health = project_health(project_dir, valid=row["status"] == "ok")
+        rows.append({**row, **health, "last_run": latest.get(row["name"], "-")})
+    return rows

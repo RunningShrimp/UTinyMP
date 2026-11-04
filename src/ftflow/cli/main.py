@@ -32,6 +32,7 @@ from ftflow.core.spec import load_project
 from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
 from ftflow.core.workspace import (
     init_workspace,
+    list_project_status,
     list_projects,
     new_project,
     validate_project_file,
@@ -87,6 +88,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument("--data", default=None, help="数据文件，导入为 datasets/source/raw.jsonl")
 
     add("list", "列出 workspace 内的工程")
+
+    # PRD US-MGR-004 的工程状态表：`project list` 是契约名，`ftflow list` 是同一个入口。
+    p_project = add("project", "工程管理：工程状态表")
+    psub = p_project.add_subparsers(dest="project_command", required=True)
+    psub.add_parser("list", help="列出工程与 git 状态", parents=[common])
 
     p_val = add("validate", "校验 project.yaml")
     p_val.add_argument("names", nargs="*", help="工程名；缺省校验全部")
@@ -293,19 +299,46 @@ def _write_profile(project_dir: Path, name: str) -> list[str]:
     ]
 
 
+def _human_bytes(size: int) -> str:
+    """字节数给人看：MiB 起步，别让人去数 0。"""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KiB"
+    return f"{size / (1024 * 1024):.1f} MiB"
+
+
+def _commit_time(commit: dict[str, str] | None) -> str:
+    """最近提交时间：截到分钟，表格里够用。"""
+    if not commit:
+        return "-"
+    return commit["date"][:16].replace("T", " ")
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
-    rows = list_projects(_project_root())
+    """工程状态表（US-MGR-004）：名称、阶段、最近 run、磁盘、git、最近提交。"""
+    rows = list_project_status(_project_root())
     if not rows:
         _emit(args.as_json, ok=True, code=EXIT_OK, message="还没有工程", data=rows,
               lines=["还没有工程；用 ftflow new <name> 生成一个"])
         return EXIT_OK
-    lines = [f"{'NAME':<24}{'VERSION':<10}STATUS"] + [
-        f"{row['name']:<24}{row['version']:<10}{row['status']}" for row in rows
+    header = f"{'NAME':<20}{'STAGE':<10}{'LAST RUN':<24}{'DISK':>10}  {'GIT':<6}LAST COMMIT"
+    lines = [header] + [
+        f"{row['name']:<20}{row['stage']:<10}{row['last_run']:<24}"
+        f"{_human_bytes(int(row['disk_bytes'])):>10}  {row['git']:<6}"
+        f"{_commit_time(row['last_commit'])}"
+        for row in rows
     ]
     _emit(
         args.as_json, ok=True, code=EXIT_OK, message=f"{len(rows)} 个工程", data=rows, lines=lines
     )
     return EXIT_OK
+
+
+def _cmd_project(args: argparse.Namespace) -> int:
+    if args.project_command == "list":
+        return _cmd_list(args)
+    raise FtwError(f"未知动作：{args.project_command}", hint="当前只支持 list")
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
@@ -1016,6 +1049,7 @@ def main(argv: list[str] | None = None) -> int:
         "init": _cmd_init,
         "new": _cmd_new,
         "list": _cmd_list,
+        "project": _cmd_project,
         "validate": _cmd_validate,
         "show": _cmd_show,
         "verify": _cmd_verify,

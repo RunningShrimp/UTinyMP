@@ -8,7 +8,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from ftflow.core import workspace
+from ftflow.cli.main import main
+from ftflow.core import jobs, workspace
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import Metadata
 from ftflow.core.workspace import init_workspace, new_project, validate_project_name
@@ -170,3 +171,58 @@ def test_git_failure_reason_is_recorded(
     body = note.read_text(encoding="utf-8")
     assert "失败" in body
     assert "git" in body
+
+
+def test_project_stage_follows_real_artifacts(tmp_path: Path) -> None:
+    """阶段按目录里实际有什么推：骨架 → 数据 → 训练 → 评测；Spec 坏了是 invalid。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    project = new_project(root, "demo", "客服售后", None)
+    assert workspace.project_stage(project, valid=True) == workspace.STAGE_EMPTY
+    (project / "datasets" / "source" / "raw.jsonl").write_text("{}\n", encoding="utf-8")
+    assert workspace.project_stage(project, valid=True) == workspace.STAGE_DATA
+    (project / "artifacts" / "adapters" / "exp-001").mkdir(parents=True)
+    assert workspace.project_stage(project, valid=True) == workspace.STAGE_TRAINED
+    (project / "reports" / "evaluation.json").write_text("{}", encoding="utf-8")
+    assert workspace.project_stage(project, valid=True) == workspace.STAGE_EVALUATED
+    assert workspace.project_stage(project, valid=False) == workspace.STAGE_INVALID
+
+
+def test_project_health_reports_git_and_disk(tmp_path: Path) -> None:
+    """健康摘要：git 干不干净、占多少、最近提交是谁。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    project = new_project(root, "demo", "客服售后", None)
+    health = workspace.project_health(project)
+    assert health["git"] == "clean"
+    assert health["disk_bytes"] > 0
+    assert health["last_commit"] and health["last_commit"]["hash"]
+    (project / "README.md").write_text("改过了\n", encoding="utf-8")
+    assert workspace.project_health(project)["git"] == "dirty"
+
+
+def test_project_status_rows_include_last_run(tmp_path: Path) -> None:
+    """最近 run 状态要真的从任务库里取。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    new_project(root, "demo", "客服售后", None)
+    jobs.create_job(root, "job-1", "demo", "data.build", "python build_data.py", "state/logs/1.log")
+    jobs.mark_running(root, "job-1")
+    rows = workspace.list_project_status(root)
+    assert rows[0]["name"] == "demo"
+    assert rows[0]["last_run"] == "data.build running"
+
+
+def test_project_list_cli_shows_stage_and_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """US-MGR-004：`ftflow project list` 要能看到阶段与 git 状态（M2 出口判据）。"""
+    monkeypatch.chdir(tmp_path)
+    assert main(["init"]) == 0
+    assert main(["new", "demo", "--goal", "客服售后"]) == 0
+    capsys.readouterr()
+    assert main(["project", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "STAGE" in out
+    assert "demo" in out
+    assert "clean" in out
