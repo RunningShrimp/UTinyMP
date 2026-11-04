@@ -1,6 +1,7 @@
-"""`ftflow web` 的只读控制面 API（M7 第一段）。
+"""`ftflow web` 控制面 API（M7 第一、二段）。
 
-只做查询：工程、Spec、Job、日志摘要。写操作走 CLI，等审批与幂等键定稿再开。
+读：工程、Spec、Job、日志摘要与 SSE 实时日志。
+写：起一次运行、停止任务（US-UI-004），必须带 Idempotency-Key；危险动作仍走 CLI。
 默认只绑 127.0.0.1；带 token 时校验 Authorization: Bearer。
 
 四条硬约束（AGENTS §2.4 信任边界校验、§3.4 接口与事件 #4）：
@@ -12,24 +13,30 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hmac
 import json
 import sqlite3
+import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Annotated, Any
 
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ftflow import __version__
-from ftflow.core import jobs
+from ftflow.core import jobs, runner
+from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
+from ftflow.supervisor import service
 
 API_PREFIX = "/api"
 MAX_JOBS = 200
@@ -37,12 +44,43 @@ DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 100
 MAX_LIST_BYTES = 256 * 1024
 SORT_FIELDS = ("name", "-name")
+RUN_KINDS = ("data.build", "train")
+IDEMPOTENCY_MAX_CHARS = 64
+
+# 页面上能点的动作与等价 CLI（US-UI-006 命令预览）：
+# CLI 形态放在后端是唯一事实源，前端只渲染这里给出的字符串。
+RUN_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("data.build", "ftflow run {name}"),
+    ("train", "ftflow train {name}"),
+)
+
+# SSE 日志：先补最近一段历史，再增量跟到任务终态。
+LOG_TAIL_BYTES = 64 * 1024
+LOG_POLL_SECONDS = 0.5
+LOG_PING_SECONDS = 15.0
+TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
+
+
+def _run_cli(name: str, kind: str) -> str:
+    """动作 → 等价 CLI 命令。命令预览与真实 CLI 同源，不在前端另写一套。"""
+    for action, template in RUN_ACTIONS:
+        if action == kind:
+            return template.format(name=name)
+    return f"ftflow run {name}"
+
+
+class RunRequest(BaseModel):
+    """起一次运行：kind 只开数据构建与训练，其余动作仍走 CLI。"""
+
+    kind: str = "data.build"
+    container: bool = False
 
 # Problem Details 的错误分类：type 用稳定 URN 指明错误类别（RFC 9457 §3.1）。
 PROBLEM_TYPES: dict[int, str] = {
     400: "urn:ftflow:error:bad-request",
     401: "urn:ftflow:error:unauthorized",
     404: "urn:ftflow:error:not-found",
+    409: "urn:ftflow:error:conflict",
     422: "urn:ftflow:error:validation",
     500: "urn:ftflow:error:internal",
 }
@@ -50,6 +88,7 @@ PROBLEM_TITLES: dict[int, str] = {
     400: "请求不合法",
     401: "未授权",
     404: "资源不存在",
+    409: "请求冲突",
     422: "参数校验失败",
     500: "服务内部错误",
 }
@@ -176,6 +215,9 @@ def _spec_payload(root: Path, name: str) -> dict[str, Any]:
             for error in errors
         ],
         "spec": project.model_dump(mode="json") if not errors else None,
+        "actions": [
+            {"id": action, "cli": _run_cli(name, action)} for action, _ in RUN_ACTIONS
+        ],
     }
 
 
@@ -295,6 +337,93 @@ def _read_job(root: Path, project: str, job_id: str) -> dict[str, Any] | None:
     return _row_to_job(row) if row is not None else None
 
 
+def _job_payload(root: Path, name: str, job_id: str) -> dict[str, Any]:
+    """按工程取一条任务；不存在时 404，避免跨工程读别人的 job。"""
+    row = _read_job(root, name, job_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"job 不存在：{job_id}")
+    return row
+
+
+def _idempotency_key(request: Request) -> str:
+    """写操作必须带键：缺键直接 400，不让客户端用「重试即新建」的默认语义。"""
+    raw = request.headers.get("idempotency-key", "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="写操作必须带 Idempotency-Key 头")
+    if len(raw) > IDEMPOTENCY_MAX_CHARS:
+        raise HTTPException(
+            status_code=400, detail=f"Idempotency-Key 最长 {IDEMPOTENCY_MAX_CHARS} 字符"
+        )
+    return raw
+
+
+# ---------------------------------------------------------------- 日志流
+
+
+def _safe_log_path(root: Path, raw: object) -> Path:
+    """日志路径来自任务库，是外部数据：确认落在工作区内才给读。"""
+    text = str(raw or "")
+    if not text:
+        raise HTTPException(status_code=404, detail="任务还没有日志")
+    resolved = (root / text).resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise HTTPException(status_code=404, detail="日志不存在")
+    return resolved
+
+
+def _tail_start(path: Path) -> int:
+    """从文件尾往回留一段：历史太长时只推最近的内容，不一次灌满浏览器。"""
+    if not path.is_file():
+        return 0
+    return max(0, path.stat().st_size - LOG_TAIL_BYTES)
+
+
+def _read_new(path: Path, position: int) -> tuple[str, int]:
+    """读文件新增部分，返回 (文本, 新字节位置)。按字节记位置，多字节字符不会错位。"""
+    if not path.is_file():
+        return "", position
+    with path.open("rb") as handle:
+        handle.seek(position)
+        data = handle.read()
+    return data.decode("utf-8", errors="replace"), position + len(data)
+
+
+def _job_status(root: Path, job_id: str) -> str | None:
+    """取任务状态；任务行不见了返回 None，流据此收尾而不是一直挂着。"""
+    try:
+        return jobs.get_job(root, job_id).status
+    except FtwError:
+        return None
+
+
+def _sse(payload: dict[str, Any]) -> str:
+    """一条 SSE 帧：data 行 + 空行分隔。"""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+async def _stream_log(root: Path, job_id: str, log_path: Path) -> AsyncIterator[str]:
+    """SSE 帧流：先补历史尾巴，再按增量跟到任务终态。
+
+    轮询而不是 inotify：日志是本机普通文件，轮询 0.5 秒足够，也省一个依赖。
+    """
+    position = _tail_start(log_path)
+    last_ping = time.monotonic()
+    while True:
+        chunk, position = _read_new(log_path, position)
+        if chunk:
+            yield _sse({"type": "log", "text": chunk})
+            last_ping = time.monotonic()
+            continue
+        status = await asyncio.to_thread(_job_status, root, job_id)
+        if status is None or status in TERMINAL_STATUSES:
+            yield _sse({"type": "done", "status": status or "gone"})
+            return
+        if time.monotonic() - last_ping >= LOG_PING_SECONDS:
+            yield ": ping\n\n"
+            last_ping = time.monotonic()
+        await asyncio.sleep(LOG_POLL_SECONDS)
+
+
 # ---------------------------------------------------------------- 应用装配
 
 
@@ -402,6 +531,83 @@ def create_app(
         if row is None:
             raise HTTPException(status_code=404, detail=f"job 不存在：{job_id}")
         return row
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/logs")
+    def project_job_logs(name: str, job_id: str) -> StreamingResponse:
+        """SSE 实时日志（US-UI-004）：增量追加，任务终态后收流。"""
+        _project_dir(root, name)
+        row = _job_payload(root, name, job_id)
+        log_path = _safe_log_path(root, row.get("log_path"))
+        return StreamingResponse(
+            _stream_log(root, job_id, log_path),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    # ------------------------------------------------------------ 写操作
+    #
+    # 写操作只开「起一次运行」和「停止」，且必须带 Idempotency-Key：
+    # 请求体/查询参数都经 Pydantic 与 FastAPI 校验，错误统一成 Problem Details。
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/runs", status_code=202)
+    def start_run(name: str, payload: RunRequest, request: Request) -> JSONResponse:
+        """一键启动（US-UI-004）：命令与 CLI 同源，同键重放返回同一个任务。"""
+        project_dir = _project_dir(root, name)
+        if payload.kind not in RUN_KINDS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"不支持的 kind：{payload.kind}（可选 {' / '.join(RUN_KINDS)}）",
+            )
+        key = _idempotency_key(request)
+        # 作用域带 kind：同一个键换一种动作时不能回放成另一种任务。
+        scope = f"run:{name}:{payload.kind}"
+        found, job_id = jobs.idempotency_lookup(root, scope, key)
+        if found and job_id is not None:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "job": _job_payload(root, name, job_id),
+                    "replayed": True,
+                    "cli": _run_cli(name, payload.kind),
+                },
+            )
+        if found or not jobs.idempotency_claim(root, scope, key):
+            return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        try:
+            if payload.kind == "train":
+                kind, command, argv = runner.describe_train(project_dir)
+            else:
+                kind, command, argv = runner.describe_build(project_dir, payload.container)
+            job = service.start_detached(root, name, kind, command, argv=argv)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return _problem_response(request, 409, _scrub(root, str(exc)))
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, job.id)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job": job.to_dict(),
+                "replayed": False,
+                "command": command,
+                "cli": _run_cli(name, payload.kind),
+            },
+        )
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/stop")
+    def stop_job(
+        name: str, job_id: str, grace: Annotated[int, Query(ge=0, le=30)] = 5
+    ) -> dict[str, Any]:
+        """停止（US-UI-004）：SIGTERM 进程组，宽限期到了再 SIGKILL。"""
+        _project_dir(root, name)
+        _job_payload(root, name, job_id)
+        try:
+            result = service.stop_job(root, job_id, grace_s=grace)
+        except FtwError as exc:
+            raise HTTPException(status_code=409, detail=_scrub(root, str(exc))) from exc
+        return {"ok": True, "cli": f"ftflow stop {job_id}", **result}
 
     # 静态前端挂在最后：/api/* 先匹配，其余路径交给 SPA 的 index.html。
     if static_dir is not None:

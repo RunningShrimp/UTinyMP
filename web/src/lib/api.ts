@@ -122,11 +122,17 @@ export type Spec = {
   data: { pipeline: PipelineStep[] };
 };
 
+export type ProjectAction = {
+  id: string;
+  cli: string;
+};
+
 export type ProjectDetail = {
   name: string;
   valid: boolean;
   errors: SpecError[];
   spec: Spec | null;
+  actions: ProjectAction[];
 };
 
 function parseTrainingStep(value: unknown): TrainingStep | null {
@@ -189,11 +195,22 @@ function parseDetail(value: unknown): ProjectDetail | null {
       return { loc, message };
     })
     .filter((error): error is SpecError => error !== null);
+  const actions = readArray(obj, "actions")
+    .map((item): ProjectAction | null => {
+      const action = asObject(item);
+      if (!action) return null;
+      const id = readString(action, "id");
+      const cli = readString(action, "cli");
+      if (id === null || cli === null) return null;
+      return { id, cli };
+    })
+    .filter((action): action is ProjectAction => action !== null);
   return {
     name,
     valid: obj.valid === true,
     errors,
     spec: parseSpec(obj.spec),
+    actions,
   };
 }
 
@@ -234,8 +251,7 @@ function authHeaders(token: string): HeadersInit {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-async function getJson(path: string, token: string): Promise<unknown> {
-  const response = await fetch(`${BASE}${path}`, { headers: authHeaders(token) });
+async function readJson(response: Response): Promise<unknown> {
   if (!response.ok) {
     let body: unknown = null;
     try {
@@ -248,6 +264,32 @@ async function getJson(path: string, token: string): Promise<unknown> {
     throw new ApiError(response.status, detail ? `${response.status} ${detail}` : String(response.status));
   }
   return (await response.json()) as unknown;
+}
+
+async function getJson(path: string, token: string): Promise<unknown> {
+  const response = await fetch(`${BASE}${path}`, { headers: authHeaders(token) });
+  return readJson(response);
+}
+
+/** 写操作一律带 Idempotency-Key：重试不会多起一个训练。 */
+function idempotencyKey(): string {
+  const cryptoApi = globalThis.crypto;
+  if (cryptoApi && typeof cryptoApi.randomUUID === "function") return cryptoApi.randomUUID();
+  return `ft-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+async function postJson(path: string, token: string, body?: unknown): Promise<unknown> {
+  const headers: Record<string, string> = {
+    ...(authHeaders(token) as Record<string, string>),
+    "Idempotency-Key": idempotencyKey(),
+  };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const response = await fetch(`${BASE}${path}`, {
+    method: "POST",
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return readJson(response);
 }
 
 export function fetchHealth(token: string): Promise<Health | null> {
@@ -285,4 +327,102 @@ export async function fetchJobs(name: string, token: string): Promise<Job[]> {
   return readArray(obj, "jobs")
     .map(parseJob)
     .filter((job): job is Job => job !== null);
+}
+
+export type RunResult = {
+  job: Job;
+  replayed: boolean;
+  command: string | null;
+  cli: string | null;
+};
+
+/** 一键启动：与 `ftflow run` / `ftflow train` 走同一个 describe 与 supervisor。 */
+export async function startRun(
+  name: string,
+  kind: string,
+  token: string,
+): Promise<RunResult> {
+  const body = await postJson(`/projects/${encodeURIComponent(name)}/runs`, token, { kind });
+  const obj = asObject(body);
+  const job = obj ? parseJob(obj.job) : null;
+  if (!obj || !job) throw new ApiError(500, "启动响应不合法");
+  return {
+    job,
+    replayed: obj.replayed === true,
+    command: readString(obj, "command"),
+    cli: readString(obj, "cli"),
+  };
+}
+
+export type StopResult = {
+  cli: string | null;
+};
+
+export async function stopJob(
+  name: string,
+  jobId: string,
+  token: string,
+): Promise<StopResult> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/stop`,
+    token,
+  );
+  const obj = asObject(body);
+  return { cli: obj ? readString(obj, "cli") : null };
+}
+
+export type LogHandlers = {
+  onText: (text: string) => void;
+  onDone: (status: string) => void;
+};
+
+/** 解析一条 SSE 帧：只认 data 帧，ping 注释帧直接跳过。 */
+function handleFrame(frame: string, handlers: LogHandlers): void {
+  if (!frame.startsWith("data:")) return;
+  const obj = asObject(JSON.parse(frame.slice(5).trim()) as unknown);
+  if (!obj) return;
+  const type = readString(obj, "type");
+  if (type === "log") {
+    const text = readString(obj, "text");
+    if (text) handlers.onText(text);
+  } else if (type === "done") {
+    handlers.onDone(readString(obj, "status") ?? "unknown");
+  }
+}
+
+/** SSE 日志：用 fetch 读流而不是 EventSource。
+ *  EventSource 不能带 Authorization 头，token 只能进 URL，而 URL 会进浏览器历史与日志。
+ */
+export async function streamJobLogs(
+  name: string,
+  jobId: string,
+  token: string,
+  handlers: LogHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const response = await fetch(
+    `${BASE}/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/logs`,
+    { headers: authHeaders(token), signal },
+  );
+  if (!response.ok) {
+    await readJson(response);
+    return;
+  }
+  const body = response.body;
+  if (!body) throw new ApiError(500, "浏览器不支持流式读取");
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary >= 0) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      handleFrame(frame, handlers);
+      boundary = buffer.indexOf("\n\n");
+    }
+  }
 }

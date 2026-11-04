@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +63,20 @@ CREATE TABLE IF NOT EXISTS job_events (
     at          TEXT NOT NULL
 )
 """
+
+# 幂等键：写操作带 Idempotency-Key，同一个键只落一个任务（AGENTS §3.4 #4）。
+# job_id 先留空再回填：抢到行才算这个请求负责起任务，避免并发重复启动。
+IDEMPOTENCY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS idempotency (
+    scope      TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    job_id     TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (scope, key)
+)
+"""
+
+IDEMPOTENCY_TTL_HOURS = 24
 
 # 老库缺的列用 ALTER 补齐：SQLite 的 ADD COLUMN 要求带默认值，否则老行填不出值。
 MIGRATIONS: dict[str, dict[str, str]] = {
@@ -156,6 +170,7 @@ def _connect(root: Path) -> sqlite3.Connection:
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute(JOBS_SCHEMA)
     connection.execute(EVENTS_SCHEMA)
+    connection.execute(IDEMPOTENCY_SCHEMA)
     _ensure_columns(connection)
     return connection
 
@@ -403,6 +418,57 @@ def cancel(root: Path, job_id: str, reason: str, *, actor: str = ACTOR_HUMAN) ->
         )
         _insert_event(connection, Event(job_id, previous, "cancelled", actor, reason))
     return get_job(root, job_id)
+
+
+def idempotency_lookup(
+    root: Path, scope: str, key: str, *, ttl_hours: int = IDEMPOTENCY_TTL_HOURS
+) -> tuple[bool, str | None]:
+    """查一个幂等键：返回 (是否存在, 已绑定的 job_id)。job_id 为 None 表示还在处理中。"""
+    cutoff = (datetime.now(UTC) - timedelta(hours=ttl_hours)).isoformat(timespec="seconds")
+    connection = _connect(root)
+    try:
+        row = connection.execute(
+            "SELECT job_id FROM idempotency WHERE scope = ? AND key = ? AND created_at >= ?",
+            (scope, key, cutoff),
+        ).fetchone()
+    finally:
+        connection.close()
+    if row is None:
+        return False, None
+    return True, None if row["job_id"] is None else str(row["job_id"])
+
+
+def idempotency_claim(
+    root: Path, scope: str, key: str, *, ttl_hours: int = IDEMPOTENCY_TTL_HOURS
+) -> bool:
+    """抢占一个幂等键：抢到返回 True，已有（含处理中）返回 False。"""
+    cutoff = (datetime.now(UTC) - timedelta(hours=ttl_hours)).isoformat(timespec="seconds")
+    with _transaction(root) as connection:
+        connection.execute("DELETE FROM idempotency WHERE created_at < ?", (cutoff,))
+        existing = connection.execute(
+            "SELECT 1 FROM idempotency WHERE scope = ? AND key = ?", (scope, key)
+        ).fetchone()
+        if existing is not None:
+            return False
+        connection.execute(
+            "INSERT INTO idempotency (scope, key, job_id, created_at) VALUES (?, ?, NULL, ?)",
+            (scope, key, _now()),
+        )
+    return True
+
+
+def idempotency_bind(root: Path, scope: str, key: str, job_id: str) -> None:
+    """把抢到的幂等键绑到实际任务上；之后同键请求直接回放这个任务。"""
+    _write(
+        root,
+        "UPDATE idempotency SET job_id = ? WHERE scope = ? AND key = ?",
+        (job_id, scope, key),
+    )
+
+
+def idempotency_release(root: Path, scope: str, key: str) -> None:
+    """启动失败时释放幂等键，允许客户端修正后重试。"""
+    _write(root, "DELETE FROM idempotency WHERE scope = ? AND key = ?", (scope, key))
 
 
 def append_event(root: Path, event: Event) -> None:

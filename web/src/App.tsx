@@ -1,17 +1,30 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   fetchHealth,
   fetchJobs,
   fetchProject,
   fetchProjects,
+  startRun,
+  stopJob,
+  streamJobLogs,
   type Health,
   type Job,
   type JsonObject,
+  type ProjectAction,
   type ProjectDetail,
   type ProjectSummary,
 } from "./lib/api";
 
 const TOKEN_KEY = "ftflow.token";
+
+/** 动作 id → 按钮文案：文案是展示层的事，动作集合由后端给。 */
+const ACTION_LABELS: Record<string, string> = {
+  "data.build": "构建数据",
+  train: "开始训练",
+};
+
+/** 日志缓冲上限：训练日志能很大，浏览器里只留尾巴。 */
+const MAX_LOG_CHARS = 200_000;
 
 function formatTime(iso: string | null): string {
   if (!iso) return "—";
@@ -41,6 +54,11 @@ export default function App() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [logJob, setLogJob] = useState<string | null>(null);
+  const [logText, setLogText] = useState("");
+  const logAbort = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -99,13 +117,84 @@ export default function App() {
   const spec = detail?.spec ?? null;
   const step = spec?.training.steps[0] ?? null;
   const pipeline = spec?.data.pipeline ?? [];
+  const actions: ProjectAction[] = detail?.actions ?? [];
+
+  async function reloadJobs(name: string): Promise<void> {
+    setJobs(await fetchJobs(name, token));
+  }
+
+  async function runAction(action: ProjectAction): Promise<void> {
+    if (!summary) return;
+    setBusy(action.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await startRun(summary.name, action.id, token);
+      setNotice(
+        `${result.replayed ? "复用已有任务" : "已启动"} ${result.job.id}（${result.job.status}）· ${
+          result.cli ?? action.cli
+        }`,
+      );
+      await reloadJobs(summary.name);
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function stopRunning(job: Job): Promise<void> {
+    if (!summary) return;
+    if (!window.confirm(`停止 ${job.id}？会向进程组发 SIGTERM，宽限期后强杀。`)) return;
+    setBusy(job.id);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await stopJob(summary.name, job.id, token);
+      setNotice(`已停止 ${job.id}${result.cli ? `（${result.cli}）` : ""}`);
+      await reloadJobs(summary.name);
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  /** 跟一条任务的日志（SSE）：任务终态后服务端收流，这里刷新任务表。 */
+  async function watchLog(job: Job): Promise<void> {
+    if (!summary) return;
+    logAbort.current?.abort();
+    const controller = new AbortController();
+    logAbort.current = controller;
+    setLogJob(job.id);
+    setLogText("");
+    try {
+      await streamJobLogs(
+        summary.name,
+        job.id,
+        token,
+        {
+          onText: (text) => setLogText((prev) => (prev + text).slice(-MAX_LOG_CHARS)),
+          onDone: (status) => {
+            setNotice(`任务 ${job.id} 结束：${status}`);
+            void reloadJobs(summary.name);
+          },
+        },
+        controller.signal,
+      );
+    } catch (caught) {
+      if (!controller.signal.aborted) setError(errorText(caught));
+    }
+  }
+
+  useEffect(() => () => logAbort.current?.abort(), []);
 
   return (
     <>
       <header className="topbar">
         <div className="brand">
           ftflow
-          <small>控制面 · 只读</small>
+          <small>控制面</small>
         </div>
         <div className="spacer" />
         <span className={`dot ${health?.ok ? "ok" : "bad"}`} />
@@ -148,15 +237,20 @@ export default function App() {
 
         <main className="content">
           {error ? <p className="banner" style={{ color: "var(--bad)" }}>{error}</p> : null}
+          {notice ? (
+            <p className="banner" style={{ color: "var(--ok)" }}>
+              {notice}
+            </p>
+          ) : null}
 
           {!summary ? (
-            <div className="empty">选择左侧工程查看 Spec 与任务；写操作仍走 CLI。</div>
+            <div className="empty">选择左侧工程查看 Spec 与任务，或在工程页启动数据管线/训练。</div>
           ) : (
             <>
               <h1>{summary.name}</h1>
               <p className="banner">
                 {health?.root ? `控制面根目录 ${health.root} · ` : ""}
-                只读视图，运行/训练请在终端执行
+                启动/停止会创建真实任务；危险操作请先在 CLI 里确认参数
               </p>
 
               <section className="card">
@@ -177,6 +271,25 @@ export default function App() {
                   <dt>apiVersion</dt>
                   <dd className="mono">{spec?.apiVersion || "—"}</dd>
                 </dl>
+              </section>
+
+              <section className="card">
+                <h3>操作</h3>
+                {actions.length === 0 ? (
+                  <p className="muted">没有可用动作。</p>
+                ) : (
+                  <div className="actions">
+                    {actions.map((action) => (
+                      <div className="action" key={action.id}>
+                        <button onClick={() => void runAction(action)} disabled={busy !== null}>
+                          {ACTION_LABELS[action.id] ?? action.id}
+                        </button>
+                        <code className="cli">{action.cli}</code>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <p className="banner">命令预览即等价 CLI；写操作带 Idempotency-Key，重试不会多起一次。</p>
               </section>
 
               <section className="card">
@@ -227,6 +340,7 @@ export default function App() {
                         <th>状态</th>
                         <th>退出码</th>
                         <th>命令</th>
+                        <th>操作</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -243,12 +357,30 @@ export default function App() {
                               ? `${job.command.slice(0, 72)}…`
                               : job.command}
                           </td>
+                          <td>
+                            {job.status === "running" || job.status === "queued" ? (
+                              <button
+                                onClick={() => void stopRunning(job)}
+                                disabled={busy !== null}
+                              >
+                                停止
+                              </button>
+                            ) : null}
+                            <button onClick={() => void watchLog(job)}>看日志</button>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 )}
               </section>
+
+              {logJob ? (
+                <section className="card">
+                  <h3>日志 · {logJob}</h3>
+                  <pre className="log">{logText || "（暂无输出）"}</pre>
+                </section>
+              ) : null}
             </>
           )}
         </main>
