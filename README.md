@@ -52,6 +52,10 @@ uv run ftflow daemon stop                       # 只停 supervisor，在跑的�
 supervisor 被误杀（`kill -9`）后再 `ftflow daemon start`：它会扫 `state/` 重新接管，
 **已在跑的容器不重启**，只重新挂心跳。
 
+训练挂了会自愈：日志命中 OOM 时只改白名单内的超参（`batch_size` 减半、
+`grad_accum` 翻倍、`cutoff_len` 降到上限内），改动写进 `recovery.json` 与 `git diff`；
+白名单内没得改了就停下等人工审批（退出码 6），不擅自改方法/精度/模型。
+
 数据画像与 Agent 提案（只读数据、只写提案，不执行）：
 
 ```bash
