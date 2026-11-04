@@ -166,11 +166,26 @@ def test_git_failure_reason_is_recorded(
 
     monkeypatch.setattr(workspace.subprocess, "run", fake_run)
     project = new_project(root, "demo", "客服售后", None)
-    note = project / "GIT-INIT-FAILED.txt"
+    note = project / "GIT-SETUP-FAILED.txt"
     assert note.is_file()
     body = note.read_text(encoding="utf-8")
     assert "失败" in body
     assert "git" in body
+
+
+def test_pre_commit_install_failure_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """钩子装不上不阻断生成，但要把原因写进提示文件。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    monkeypatch.setattr(workspace, "TEMPLATE_PRE_COMMIT", tmp_path / "missing-hook")
+
+    project = new_project(root, "demo", "客服售后", None)
+
+    note = project / "GIT-SETUP-FAILED.txt"
+    assert note.is_file()
+    assert "pre-commit" in note.read_text(encoding="utf-8")
 
 
 def test_project_stage_follows_real_artifacts(tmp_path: Path) -> None:

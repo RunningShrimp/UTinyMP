@@ -38,6 +38,9 @@ PROJECT_DIRS = (
 )
 TEMPLATE_YAML = Path(__file__).resolve().parents[3] / "templates" / "project" / "project.yaml"
 TEMPLATE_GITIGNORE = Path(__file__).resolve().parents[3] / "templates" / "project" / "gitignore"
+TEMPLATE_PRE_COMMIT = (
+    Path(__file__).resolve().parents[3] / "templates" / "project" / "hooks" / "pre-commit"
+)
 
 # 工程名规则，与 Canonical Spec 的 Metadata.name 同一条（src/ftflow/core/spec.py）。
 # 名字会拼进 root/projects/<name>，所以落盘前必须先校验，否则就是路径穿越。
@@ -45,7 +48,7 @@ PROJECT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,38}$")
 # 生成期间的临时目录前缀：写完再原子改名，避免留下半成品工程（US-GEN-001）。
 TEMP_PROJECT_PREFIX = ".tmp-"
 # git 不可用时的提示文件名；失败原因一并写进去，不吞错误。
-GIT_NOTE_FILE = "GIT-INIT-FAILED.txt"
+GIT_NOTE_FILE = "GIT-SETUP-FAILED.txt"
 
 
 def workspace_root(start: Path) -> Path:
@@ -214,6 +217,22 @@ def _git_init(path: Path) -> None:
         subprocess.run(["git", "init", "-q"], cwd=path, check=True, capture_output=True, text=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         _record_git_failure(path, "git init", _failure_reason(exc))
+        return
+    _install_pre_commit(path)
+
+
+def _install_pre_commit(path: Path) -> None:
+    """装 pre-commit 钩子：权重与大文件不进版本库（PRD US-MGR-005）。
+
+    钩子装不上不阻断生成：工程照样能用，只是少了这层保险，记录原因即可。
+    """
+    target = path / ".git" / "hooks" / "pre-commit"
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(TEMPLATE_PRE_COMMIT.read_text(encoding="utf-8"), encoding="utf-8")
+        target.chmod(0o755)
+    except OSError as exc:
+        _record_git_failure(path, "安装 pre-commit 钩子", _failure_reason(exc))
 
 
 def _git_commit(path: Path, message: str) -> None:

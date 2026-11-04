@@ -1,0 +1,39 @@
+#!/bin/sh
+# ftflow 生成工程的 pre-commit 钩子（PRD US-MGR-005）。
+#
+# 权重与大数据不进版本库：它们该落在 artifacts/，或走内容寻址缓存。
+# 上限与平台一致（core/vcs.py 的 MAX_STAGE_BYTES = 1 MiB）。
+#
+# 量的是暂存区里的内容（git cat-file -s），不是磁盘上的文件：
+# 入库的是暂存的那一份，工作区后来改成什么样都不算数。
+#
+# 变量一律写成 ${name}：非 UTF-8 locale 下 bash 会把全角字节并进变量名。
+set -eu
+
+MAX_BYTES=1048576
+WEIGHT_SUFFIXES="safetensors bin pt pth gguf ckpt onnx npz h5 msgpack parquet arrow"
+
+reject() {
+    echo "pre-commit 拒绝：${1}" >&2
+    echo "  权重与产物请放 artifacts/（不入库），或改走内容寻址缓存。" >&2
+    exit 1
+}
+
+# 用 here-doc 而不是管道：管道里的 while 跑在子 shell，exit 1 只退子 shell。
+while IFS= read -r file; do
+    [ -n "${file}" ] || continue
+    size=$(git cat-file -s ":${file}" 2>/dev/null || echo 0)
+    if [ "${size}" -gt "${MAX_BYTES}" ]; then
+        reject "${file} 太大（${size} 字节，上限 ${MAX_BYTES}）"
+    fi
+    suffix=${file##*.}
+    for known in ${WEIGHT_SUFFIXES}; do
+        if [ "${suffix}" = "${known}" ]; then
+            reject "${file} 是权重/二进制大文件"
+        fi
+    done
+done <<EOF
+$(git diff --cached --name-only --diff-filter=ACMR)
+EOF
+
+exit 0

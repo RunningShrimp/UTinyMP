@@ -123,3 +123,60 @@ def test_archive_refuses_dirty_tree(tmp_path: Path) -> None:
         vcs.archive(project)
     assert caught.value.code == 2
     assert "未提交" in caught.value.message
+
+
+def commit(project: Path, message: str) -> subprocess.CompletedProcess[str]:
+    """在工程里直接 git commit（带钩子）：返回结果自己看退出码与输出。"""
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@local", "commit", "-m", message],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_new_project_installs_pre_commit_hook(tmp_path: Path) -> None:
+    """生成工程时装上 pre-commit 钩子（PRD US-MGR-005）。"""
+    project = make(tmp_path)
+    hook = project / ".git" / "hooks" / "pre-commit"
+    assert hook.is_file()
+    assert hook.stat().st_mode & 0o111
+
+
+def test_pre_commit_rejects_large_file(tmp_path: Path) -> None:
+    """大文件被拒绝进版本库，并提示放 artifacts/。"""
+    project = make(tmp_path)
+    (project / "big.bin").write_bytes(b"0" * (vcs.MAX_STAGE_BYTES + 1))
+    git(project, "add", "-f", "big.bin")
+
+    result = commit(project, "加个大文件")
+
+    assert result.returncode != 0
+    assert "pre-commit 拒绝" in result.stderr
+    assert "artifacts/" in result.stderr
+    assert "big.bin" not in git(project, "show", "--name-only", "--pretty=format:", "HEAD")
+
+
+def test_pre_commit_rejects_weight_suffix(tmp_path: Path) -> None:
+    """权重文件即使很小也不该进版本库。"""
+    project = make(tmp_path)
+    (project / "model.safetensors").write_text("fake\n", encoding="utf-8")
+    git(project, "add", "-f", "model.safetensors")
+
+    result = commit(project, "加个权重")
+
+    assert result.returncode != 0
+    assert "pre-commit 拒绝" in result.stderr
+
+
+def test_pre_commit_allows_small_text(tmp_path: Path) -> None:
+    """普通文本照常提交：钩子不能拦住正常改动。"""
+    project = make(tmp_path)
+    (project / "notes.md").write_text("写点东西\n", encoding="utf-8")
+    git(project, "add", "-f", "notes.md")
+
+    result = commit(project, "写点东西")
+
+    assert result.returncode == 0
+    assert "notes.md" in git(project, "show", "--name-only", "--pretty=format:", "HEAD")
