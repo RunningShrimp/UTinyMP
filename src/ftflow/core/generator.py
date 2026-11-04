@@ -238,6 +238,32 @@ def generate_files(target: Path, project: Project) -> list[Path]:
     return written
 
 
+def patch_lock(project_dir: Path, runtime: dict[str, Any]) -> Path | None:
+    """同步 ftflow.lock 的 runtime 段（如钉了镜像 digest）。
+
+    锁文件是生成物，但镜像引用是运行事实：钉完 digest 不同步，锁里还写着旧镜像。
+    只改 runtime 段，生成器版本与模板 hash 仍归生成器管。
+    """
+    path = project_dir / LOCK_PATH
+    if not path.is_file():
+        return None
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    section = raw.get("runtime")
+    if not isinstance(section, dict):
+        section = {}
+        raw["runtime"] = section
+    section.update(runtime)
+    path.write_text(
+        yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    return path
+
+
 def plan_regeneration(target: Path, project: Project) -> Regeneration:
     """对比磁盘与当前 Spec 渲染结果；不写文件，供 `ftflow regenerate` 出 diff。"""
     added: dict[str, str] = {}

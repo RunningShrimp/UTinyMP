@@ -59,7 +59,8 @@ def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
     if job.kind.endswith(".container"):
         from ftflow.adapters import container
 
-        return container.build_command(project_dir)
+        settings = runner.runtime_settings(project_dir)
+        return container.build_command(project_dir, settings.image_ref(), settings.gpu)
     if job.kind == "eval.compare":
         return [_python(), "eval.py"]
     if job.kind == "serve.http":

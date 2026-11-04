@@ -12,6 +12,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ftflow.core.errors import FtwError
+
 
 class SpecError(BaseModel):
     """一条校验失败：loc 用 JSON Pointer 风格，便于定位到字段。"""
@@ -286,6 +288,35 @@ def _semantic_errors(project: Project) -> list[SpecError]:
     errors += _data_step_errors(project)
     errors += _training_errors(project)
     return errors
+
+
+def patch_spec(project_dir: Path, sections: dict[str, dict[str, Any]]) -> Path:
+    """改 project.yaml 的若干段（如 runtime）：只动给的字段，其余保持原样。
+
+    改完必须仍然合法——不合法的 Spec 写回去会让工程直接跑不起来。
+    """
+    path = project_dir / "project.yaml"
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise FtwError(f"读取 project.yaml 失败：{exc}", code=2) from exc
+    if not isinstance(raw, dict):
+        raise FtwError("project.yaml 顶层必须是映射", code=2)
+    for name, values in sections.items():
+        section = raw.get(name)
+        if not isinstance(section, dict):
+            section = {}
+            raw[name] = section
+        section.update(values)
+    errors = validate_mapping(raw)
+    if errors:
+        raise FtwError(
+            f"改动落不进 Spec：{errors[0].message}", code=2, hint=f"位置 {errors[0].loc}"
+        )
+    path.write_text(
+        yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    return path
 
 
 def validate_mapping(raw: dict[str, Any]) -> list[SpecError]:

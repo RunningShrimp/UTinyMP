@@ -42,9 +42,9 @@ from ftflow.core import (
 )
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
-from ftflow.core.generator import plan_regeneration
+from ftflow.core.generator import patch_lock, plan_regeneration
 from ftflow.core.profile import GENERATION_PATH, PROFILE_PATH, generate_profile
-from ftflow.core.spec import load_project
+from ftflow.core.spec import load_project, patch_spec
 from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
 from ftflow.core.workspace import (
     init_workspace,
@@ -289,6 +289,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_image = add("image", "管理运行镜像")
     p_image.add_argument("action", choices=["build"], help="build：构建 ftflow-runtime 镜像")
+    p_image.add_argument(
+        "name",
+        nargs="?",
+        help="工程名；给了就把镜像 digest 钉进这个工程的 Spec（runtime.image_digest）",
+    )
 
     p_status = add("status", "查看最近任务")
     p_status.add_argument("--limit", type=int, default=20, help="条数，默认 20")
@@ -1146,8 +1151,22 @@ def _cmd_report(args: argparse.Namespace) -> int:
 def _cmd_image(args: argparse.Namespace) -> int:
     if args.action == "build":
         image = container.build_image()
+        digest = container.image_digest(image)
+        lines = [f"镜像已构建：{image}"]
+        if digest:
+            lines.append(f"digest：{digest}")
+        else:
+            lines.append("拿不到 digest：这个镜像没被钉住，跑起来可能不是同一份")
+        name = getattr(args, "name", "")
+        if name and digest:
+            project_dir = _project_dir(name)
+            patch_spec(project_dir, {"runtime": {"image": image, "image_digest": digest}})
+            patch_lock(project_dir, {"image": image, "image_digest": digest})
+            lines.append(f"已把 digest 钉进 {name} 的 Spec（runtime.image_digest）")
+        elif name:
+            lines.append(f"没拿到 digest，{name} 的 Spec 没有改动")
         _emit(args.as_json, ok=True, code=EXIT_OK, message=f"镜像已构建：{image}",
-              data={"image": image}, lines=[f"镜像已构建：{image}"])
+              data={"image": image, "digest": digest, "project": name or None}, lines=lines)
         return EXIT_OK
     raise FtwError(f"未知动作：{args.action}", hint="当前只支持 build")
 
@@ -1284,12 +1303,15 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
     use_container = bool(getattr(args, "container", False))
     kind, command, argv = runner.describe_build(project_dir, use_container)
+    notice = container.gpu_notice() if use_container else ""
     if args.detach:
         job = start_detached(root, args.name, kind, command)
         lines = [
             f"job {job.id}  {job.status}",
             f"查看：ftflow status；日志：ftflow logs {job.id}",
         ]
+        if notice:
+            lines.append(f"提示：{notice}")
         _emit(args.as_json, ok=True, code=EXIT_OK, message="已在后台启动",
               data=job.to_dict(), lines=lines)
         return EXIT_OK
@@ -1300,6 +1322,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"job {job.id}  {job.status}  exit={exit_code}",
         f"日志：{job.log_path}（ftflow logs {job.id}）",
     ]
+    if notice:
+        lines.append(f"提示：{notice}")
     _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"任务 {job.status}",
           data=job.to_dict(), lines=lines)
     return exit_code

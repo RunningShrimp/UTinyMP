@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import os
+import platform
 import shutil
 import subprocess
 from pathlib import Path
@@ -22,6 +23,9 @@ WORK_DIR = "/work"
 # 训练镜像里引擎二进制的位置；可用 FTFLOW_TRAIN_BINARY 覆盖。
 ENGINE_BINARY = "llamafactory-cli"
 ENV_TRAIN_BINARY = "FTFLOW_TRAIN_BINARY"
+# GPU 用 CDI 映射（ADR-0002）：设备清单可版本化，比 --device 串可审计。
+CDI_GPU_ALL = "nvidia.com/gpu=all"
+GPU_OFF = "none"
 
 
 def podman() -> str:
@@ -60,17 +64,57 @@ def build_image(image: str = IMAGE) -> str:
     return image
 
 
-def build_command(project_dir: Path, image: str = IMAGE) -> list[str]:
-    """在工程目录内跑 build_data.py；只挂载工程目录，不挂宿主其它路径。"""
+def image_digest(image: str = IMAGE) -> str | None:
+    """镜像 digest（sha256:…）：钉住它才谈得上「跑的就是校验过的那个镜像」。"""
+    completed = subprocess.run(
+        [podman(), "image", "inspect", "--format", "{{.Digest}}", image],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        return None
+    digest = completed.stdout.strip()
+    return digest or None
+
+
+def gpu_args(gpu: str) -> list[str]:
+    """GPU 映射参数：Linux + NVIDIA 用 CDI；别的主机不给 GPU（ADR-0002）。"""
+    if platform.system() != "Linux" or not gpu or gpu == GPU_OFF:
+        return []
+    device = CDI_GPU_ALL if gpu == "all" else f"nvidia.com/gpu={gpu}"
+    return ["--device", device]
+
+
+def gpu_notice() -> str:
+    """macOS 上容器只有 CPU：MPS 透不进去，冒烟要走宿主模式。"""
+    if platform.system() == "Darwin":
+        return (
+            "容器内只有 CPU（MPS 不可透传）；要跑 MPS 冒烟请用宿主模式："
+            "ftflow run <name>（不加 --container）"
+        )
+    return ""
+
+
+def _run_args(project_dir: Path, gpu: str) -> list[str]:
+    """podman run 的公共参数：GPU 映射 + 只挂工程目录。"""
     return [
-        podman(),
-        "run",
+        *gpu_args(gpu),
         "--rm",
         "--userns=keep-id",
         "-v",
         f"{project_dir}:{WORK_DIR}",
         "-w",
         WORK_DIR,
+    ]
+
+
+def build_command(project_dir: Path, image: str = IMAGE, gpu: str = "") -> list[str]:
+    """在工程目录内跑 build_data.py；只挂载工程目录，不挂宿主其它路径。"""
+    return [
+        podman(),
+        "run",
+        *_run_args(project_dir, gpu),
         image,
         "python",
         "build_data.py",
@@ -82,7 +126,9 @@ def train_binary() -> str:
     return os.environ.get(ENV_TRAIN_BINARY) or ENGINE_BINARY
 
 
-def train_command(project_dir: Path, recipe_path: Path, image: str = IMAGE) -> list[str]:
+def train_command(
+    project_dir: Path, recipe_path: Path, image: str = IMAGE, gpu: str = ""
+) -> list[str]:
     """在镜像里跑引擎 CLI：只挂工程目录，配方走工程内相对路径。
 
     配方在工程目录内（experiments/exp-NNN/recipe.yaml），所以容器里用 /work 下的相对路径；
@@ -92,12 +138,7 @@ def train_command(project_dir: Path, recipe_path: Path, image: str = IMAGE) -> l
     return [
         podman(),
         "run",
-        "--rm",
-        "--userns=keep-id",
-        "-v",
-        f"{project_dir}:{WORK_DIR}",
-        "-w",
-        WORK_DIR,
+        *_run_args(project_dir, gpu),
         image,
         train_binary(),
         "train",

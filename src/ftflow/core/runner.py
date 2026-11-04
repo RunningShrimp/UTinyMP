@@ -182,7 +182,7 @@ def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, li
         raise FtwError(
             f"运行镜像不存在：{settings.image_ref()}", hint="先运行 ftflow image build"
         )
-    argv = container.build_command(project_dir, settings.image_ref())
+    argv = container.build_command(project_dir, settings.image_ref(), settings.gpu)
     return KIND_BUILD_CONTAINER, " ".join(argv), argv
 
 
@@ -192,7 +192,7 @@ def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
     if settings.mode == "container":
         container.podman()
         recipe = llamafactory.recipe_path(project_dir)
-        argv = container.train_command(project_dir, recipe, settings.image_ref())
+        argv = container.train_command(project_dir, recipe, settings.image_ref(), settings.gpu)
         return KIND_TRAIN, " ".join(argv), argv
     argv = llamafactory.train_argv(project_dir)
     return KIND_TRAIN, " ".join(argv), argv
@@ -335,7 +335,7 @@ def _read_recipe(path: Path) -> dict[str, Any]:
 def _train_argv(project_dir: Path, recipe: Path, settings: RuntimeSettings) -> list[str]:
     """训练命令：容器模式走 podman，host 模式直接调引擎 CLI。"""
     if settings.mode == "container":
-        return container.train_command(project_dir, recipe, settings.image_ref())
+        return container.train_command(project_dir, recipe, settings.image_ref(), settings.gpu)
     return llamafactory.train_argv(project_dir, recipe)
 
 
