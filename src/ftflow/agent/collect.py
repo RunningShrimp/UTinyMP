@@ -1,0 +1,511 @@
+"""数据收集：按清单把来源拉齐，登记来源清单与跨来源重复率。
+
+对应 PRD US-AGENT-003：
+- 三类来源（本地目录、HTTP URL、ModelScope id）都落进 `datasets/source/<id>/`。
+- 收完写 `sources.lock` 与来源清单（带许可证字段），跨来源重叠只报不删。
+- 单次拉取 > 2 GB 或涉及付费 API 时必须先 `--approve`（AGENTS §2.6 R4）。
+
+边界：Agent 只负责「拉齐 + 登记 + 报重叠」，不改清洗逻辑，也不自动删重复行——
+删哪部分是人的决定（PRD US-AGENT-003 明确要求不自动删除）。
+
+清单在 `datasets/source/collect.yaml`（默认）或 `--sources` 指的地方，
+只放来源元信息（路径/URL/许可证），不放数据本身。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import subprocess
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import yaml
+
+from ftflow.core.errors import FtwError
+from ftflow.core.importer import write_sources_lock
+
+SOURCE_DIR = "datasets/source"
+INPUT_MANIFEST = "collect.yaml"
+OUTPUT_MANIFEST = "manifest.yaml"
+LOCK_PATH = f"{SOURCE_DIR}/sources.lock"
+REPORT_PATH = "reports/collect.json"
+AUDIT_PATH = "experiments/agent/audit.jsonl"
+# 单次拉取的体积上限：超过就是高成本动作，要先审批（PRD US-AGENT-003）。
+SIZE_LIMIT_BYTES = 2 * 1024**3
+CHUNK_BYTES = 65536
+# 重复率保留 4 位小数：够看趋势，又不假装精确。
+RATE_DECIMALS = 4
+HTTP_TIMEOUT_S = 60
+EXIT_CONFIG = 2
+EXIT_SOURCE = 4
+EXIT_APPROVAL = 6
+SOURCE_TYPES = ("local", "http", "modelscope")
+SOURCE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+# raw 是导入数据的保留 id，收集来源不能占用。
+RESERVED_IDS = frozenset({"raw"})
+
+
+@dataclass(frozen=True)
+class SourceSpec:
+    """清单里的一个来源：字段与清单 YAML 一一对应。"""
+
+    id: str
+    type: str
+    origin: str
+    license: str = "unknown"
+    paid: bool = False
+    path: str = ""
+    url: str = ""
+    dataset_id: str = ""
+    sha256: str = ""
+
+
+@dataclass(frozen=True)
+class CollectPlan:
+    """收集前预检：每个来源多大、哪些要先审批。"""
+
+    specs: tuple[SourceSpec, ...]
+    sizes: dict[str, int | None]
+    approvals: tuple[tuple[str, str], ...]
+
+
+def _now() -> str:
+    """ISO8601 本地时间：来源清单与审计要能和日志对上。"""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _sha256_file(path: Path) -> str:
+    """文件摘要：登记与审计要能证明是哪一版内容。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _human_bytes(size: int) -> str:
+    """字节数给人看：审批理由得让人一眼知道多大。"""
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024**2:
+        return f"{size / 1024:.1f} KiB"
+    if size < 1024**3:
+        return f"{size / 1024**2:.1f} MiB"
+    return f"{size / 1024**3:.2f} GiB"
+
+
+def _spec_from_entry(entry: dict[str, Any]) -> SourceSpec:
+    """清单条目 → SourceSpec；字段缺失或类型不对直接报配置错误。"""
+    source_id = str(entry.get("id", ""))
+    if not SOURCE_ID_PATTERN.match(source_id):
+        raise FtwError(
+            f"来源 id 不合法：{source_id!r}",
+            code=EXIT_CONFIG,
+            hint="id 用小写字母开头，可含数字与下划线",
+        )
+    if source_id in RESERVED_IDS:
+        raise FtwError(
+            f"来源 id 不能用 {source_id}",
+            code=EXIT_CONFIG,
+            hint="raw 是导入数据的保留 id",
+        )
+    kind = str(entry.get("type", ""))
+    if kind not in SOURCE_TYPES:
+        raise FtwError(
+            f"来源类型不支持：{kind}",
+            code=EXIT_CONFIG,
+            hint=f"支持：{'、'.join(SOURCE_TYPES)}",
+        )
+    path = str(entry.get("path", "") or "")
+    url = str(entry.get("url", "") or "")
+    dataset_id = str(entry.get("dataset_id", "") or "")
+    if kind == "local" and not path:
+        raise FtwError(f"来源 {source_id} 缺 path", code=EXIT_CONFIG)
+    if kind == "http" and not url:
+        raise FtwError(f"来源 {source_id} 缺 url", code=EXIT_CONFIG)
+    if kind == "modelscope" and not dataset_id:
+        raise FtwError(f"来源 {source_id} 缺 dataset_id", code=EXIT_CONFIG)
+    origin = {"local": path, "http": url, "modelscope": dataset_id}[kind]
+    return SourceSpec(
+        id=source_id,
+        type=kind,
+        origin=origin,
+        license=str(entry.get("license", "") or "unknown"),
+        paid=bool(entry.get("paid", False)),
+        path=path,
+        url=url,
+        dataset_id=dataset_id,
+        sha256=str(entry.get("sha256", "") or ""),
+    )
+
+
+def load_manifest(path: Path) -> list[SourceSpec]:
+    """读收集清单。清单只放来源元信息，不放数据本身。"""
+    if not path.is_file():
+        raise FtwError(
+            f"收集清单不存在：{path}",
+            code=EXIT_CONFIG,
+            hint=f"默认位置 {SOURCE_DIR}/{INPUT_MANIFEST}",
+        )
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise FtwError(f"收集清单无法解析：{exc}", code=EXIT_CONFIG) from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("sources"), list):
+        raise FtwError(
+            "收集清单顶层要有 sources 列表",
+            code=EXIT_CONFIG,
+            hint="sources 每项含 id/type 与对应地址（path/url/dataset_id）",
+        )
+    specs = []
+    for entry in payload["sources"]:
+        if not isinstance(entry, dict):
+            raise FtwError("sources 里每一项都要是映射", code=EXIT_CONFIG)
+        specs.append(_spec_from_entry(entry))
+    if not specs:
+        raise FtwError("收集清单是空的", code=EXIT_CONFIG)
+    return specs
+
+
+def _resolve(base: Path, value: str) -> Path:
+    """清单里的相对路径相对工程根解析，和 Spec 的路径口径一致。"""
+    candidate = Path(value).expanduser()
+    return candidate if candidate.is_absolute() else base / candidate
+
+
+def _local_size(path: Path) -> int:
+    """本地来源体积：目录算所有文件之和。"""
+    if path.is_file():
+        return path.stat().st_size
+    return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+
+
+def _http_size(url: str) -> int | None:
+    """HTTP 头里的 Content-Length；拿不到就是未知，不猜。"""
+    request = urllib.request.Request(url, method="HEAD")
+    try:
+        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+            length = response.headers.get("Content-Length")
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        return None
+    return int(length) if length and length.isdigit() else None
+
+
+def estimate_size(spec: SourceSpec, base: Path) -> int | None:
+    """预估单个来源的体积；None 表示无法预估。"""
+    if spec.type == "local":
+        source = _resolve(base, spec.path)
+        if not source.exists():
+            raise FtwError(f"来源不可达：{spec.path}", code=EXIT_SOURCE)
+        return _local_size(source)
+    if spec.type == "http":
+        return _http_size(spec.url)
+    return None
+
+
+def plan_collect(specs: list[SourceSpec], base: Path) -> CollectPlan:
+    """预检：算出每个来源多大、哪些要先审批。
+
+    体积未知也算要先审批：估不出成本的动作不擅自做（AGENTS §2.6 R4）。
+    """
+    sizes: dict[str, int | None] = {}
+    approvals: list[tuple[str, str]] = []
+    for spec in specs:
+        size = estimate_size(spec, base)
+        sizes[spec.id] = size
+        reasons: list[str] = []
+        if spec.paid:
+            reasons.append("涉及付费 API")
+        if size is None:
+            reasons.append("体积未知，无法预估成本")
+        elif size > SIZE_LIMIT_BYTES:
+            reasons.append(f"单次拉取 {_human_bytes(size)}，超过 2 GB")
+        if reasons:
+            approvals.append((spec.id, "；".join(reasons)))
+    return CollectPlan(specs=tuple(specs), sizes=sizes, approvals=tuple(approvals))
+
+
+def _collect_local(spec: SourceSpec, target: Path, base: Path) -> None:
+    """本地来源：文件或整个目录拷进 datasets/source/<id>/。"""
+    source = _resolve(base, spec.path)
+    if not source.exists():
+        raise FtwError(f"来源不可达：{spec.path}", code=EXIT_SOURCE)
+    target.mkdir(parents=True, exist_ok=True)
+    if source.is_dir():
+        shutil.copytree(source, target, dirs_exist_ok=True)
+    else:
+        shutil.copy2(source, target / source.name)
+
+
+def _collect_http(spec: SourceSpec, target: Path, limit: int) -> None:
+    """HTTP 来源：流式下载，边下边卡上限，超了就中止并删半成品。"""
+    target.mkdir(parents=True, exist_ok=True)
+    name = Path(urlparse(spec.url).path).name or "download.bin"
+    destination = target / name
+    total = 0
+    overflow = False
+    try:
+        with urllib.request.urlopen(spec.url, timeout=HTTP_TIMEOUT_S) as response:
+            with destination.open("wb") as handle:
+                while True:
+                    chunk = response.read(CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > limit:
+                        overflow = True
+                        break
+                    handle.write(chunk)
+    except urllib.error.HTTPError as exc:
+        destination.unlink(missing_ok=True)
+        raise FtwError(
+            f"来源不可达（HTTP {exc.code}）：{spec.url}", code=EXIT_SOURCE
+        ) from exc
+    except urllib.error.URLError as exc:
+        destination.unlink(missing_ok=True)
+        raise FtwError(f"来源不可达：{spec.url}", code=EXIT_SOURCE) from exc
+    if overflow:
+        destination.unlink(missing_ok=True)
+        raise FtwError(
+            f"下载超过 {_human_bytes(limit)}：{spec.url}",
+            code=EXIT_APPROVAL,
+            hint="加 --approve 继续",
+        )
+    if spec.sha256 and _sha256_file(destination) != spec.sha256:
+        destination.unlink(missing_ok=True)
+        raise FtwError(
+            f"下载内容与清单里的 sha256 不一致：{spec.url}",
+            code=EXIT_SOURCE,
+            hint="清单里的 sha256 可能过期，或源站换了内容",
+        )
+
+
+def _collect_modelscope(spec: SourceSpec, target: Path) -> None:
+    """ModelScope 来源：调官方 CLI 拉数据集；本机没装就报不可达。"""
+    binary = shutil.which("modelscope")
+    if binary is None:
+        raise FtwError(
+            "本机没有 modelscope 命令，拉不了 ModelScope 数据集",
+            code=EXIT_SOURCE,
+            hint="pip install modelscope 后重试",
+        )
+    target.mkdir(parents=True, exist_ok=True)
+    result = subprocess.run(
+        [binary, "download", "--dataset", spec.dataset_id, "--local_dir", str(target)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()[-200:]
+        raise FtwError(
+            f"ModelScope 拉取失败：{spec.dataset_id}",
+            code=EXIT_SOURCE,
+            hint=detail or "看 modelscope download 的输出",
+        )
+
+
+def _file_entries(target: Path, project_dir: Path) -> list[dict[str, Any]]:
+    """收集到的文件清单：工程内相对路径 + 大小 + sha256。"""
+    entries = []
+    for path in sorted(target.rglob("*")):
+        if not path.is_file():
+            continue
+        entries.append(
+            {
+                "path": path.relative_to(project_dir).as_posix(),
+                "bytes": path.stat().st_size,
+                "sha256": _sha256_file(path),
+            }
+        )
+    return entries
+
+
+def _digest(files: list[dict[str, Any]]) -> str:
+    """收集物摘要：文件清单的指纹，用来判断「是不是同一份」。"""
+    digest = hashlib.sha256()
+    for item in files:
+        digest.update(f"{item['path']}:{item['sha256']}\n".encode())
+    return digest.hexdigest()
+
+
+def _collect_one(project_dir: Path, spec: SourceSpec) -> dict[str, Any]:
+    """收一个来源并登记：落到 datasets/source/<id>/，回一份锁表条目。"""
+    target = project_dir / SOURCE_DIR / spec.id
+    if spec.type == "local":
+        _collect_local(spec, target, project_dir)
+    elif spec.type == "http":
+        _collect_http(spec, target, SIZE_LIMIT_BYTES)
+    else:
+        _collect_modelscope(spec, target)
+    files = _file_entries(target, project_dir)
+    if not files:
+        raise FtwError(f"来源 {spec.id} 没收集到任何文件", code=EXIT_SOURCE)
+    return {
+        "id": spec.id,
+        "type": spec.type,
+        # kind=collected：这是收集来的来源，不是导入目标，导入器别拿它当「已导入」。
+        "kind": "collected",
+        "path": f"{SOURCE_DIR}/{spec.id}",
+        "origin": spec.origin,
+        "license": spec.license,
+        "paid": spec.paid,
+        "bytes": sum(item["bytes"] for item in files),
+        "sha256": _digest(files),
+        "files": files,
+        "registered_at": _now(),
+    }
+
+
+def _row_hashes(target: Path) -> list[str]:
+    """jsonl 行摘要：跨来源重复率按行算，行内空白先去掉。"""
+    hashes: list[str] = []
+    for path in sorted(target.rglob("*.jsonl")):
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                text = line.strip()
+                if text:
+                    hashes.append(hashlib.sha256(text.encode("utf-8")).hexdigest())
+    return hashes
+
+
+def analyze_duplicates(project_dir: Path, entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """跨来源重复率：只报不删，删哪部分由人决定（US-AGENT-003）。"""
+    owners: dict[str, set[str]] = {}
+    per_source: dict[str, list[str]] = {}
+    for entry in entries:
+        hashes = _row_hashes(project_dir / entry["path"])
+        per_source[entry["id"]] = hashes
+        for digest in set(hashes):
+            owners.setdefault(digest, set()).add(entry["id"])
+    rows: list[dict[str, Any]] = []
+    total_rows = 0
+    total_duplicate = 0
+    for entry in entries:
+        hashes = per_source[entry["id"]]
+        duplicated = sum(1 for digest in hashes if len(owners[digest]) > 1)
+        total_rows += len(hashes)
+        total_duplicate += duplicated
+        rows.append(
+            {
+                "id": entry["id"],
+                "rows": len(hashes),
+                "duplicate_rows": duplicated,
+                "duplicate_rate": round(duplicated / len(hashes), RATE_DECIMALS) if hashes else 0.0,
+            }
+        )
+    file_owners: dict[str, set[str]] = {}
+    for entry in entries:
+        for item in entry["files"]:
+            file_owners.setdefault(item["sha256"], set()).add(entry["id"])
+    overlaps = [
+        {"sha256": digest, "sources": sorted(ids)}
+        for digest, ids in file_owners.items()
+        if len(ids) > 1
+    ]
+    return {
+        "method": "jsonl 行去空白后 sha256；文件级另按 sha256 比对",
+        "total_rows": total_rows,
+        "duplicate_rows": total_duplicate,
+        "duplicate_rate": round(total_duplicate / total_rows, RATE_DECIMALS) if total_rows else 0.0,
+        "per_source": rows,
+        "file_overlaps": overlaps,
+        "deleted": False,
+    }
+
+
+def _write_manifest(project_dir: Path, entries: list[dict[str, Any]]) -> Path:
+    """来源清单：带许可证字段，写在 datasets/source/manifest.yaml。"""
+    payload = {"version": 1, "updated_at": _now(), "sources": entries}
+    path = project_dir / SOURCE_DIR / OUTPUT_MANIFEST
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    return path
+
+
+def _write_report(project_dir: Path, payload: dict[str, Any]) -> Path:
+    """收集报告写 reports/collect.json：JSON 不参与 G3 路径检查。"""
+    path = project_dir / REPORT_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path
+
+
+def _append_audit(project_dir: Path, payload: dict[str, Any]) -> None:
+    """收集也要留审批痕迹：批没批、拉了什么、产物哈希（AGENTS §2.6 R4）。"""
+    record = {
+        "ts": payload["collected_at"],
+        "action": "collect",
+        "actor": "human",
+        "approved_at": payload["collected_at"] if payload["approved"] else None,
+        "approved": payload["approved"],
+        "command": payload["command"],
+        "sources": [
+            {
+                "id": item["id"],
+                "type": item["type"],
+                "bytes": item["bytes"],
+                "sha256": item["sha256"],
+            }
+            for item in payload["sources"]
+        ],
+        "artifacts": payload["artifacts"],
+    }
+    path = project_dir / AUDIT_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def collect_sources(
+    project_dir: Path,
+    manifest_path: Path,
+    *,
+    approve: bool = False,
+    command: list[str] | None = None,
+) -> dict[str, Any]:
+    """按清单收集来源：预检 → 收集 → 登记 → 报重复率。
+
+    审批没过就抛 FtwError(code=6)，此时一个字节都还没落地。
+    """
+    specs = load_manifest(manifest_path)
+    plan = plan_collect(specs, project_dir)
+    if plan.approvals and not approve:
+        reasons = "；".join(f"{source_id}：{reason}" for source_id, reason in plan.approvals)
+        raise FtwError(
+            f"以下来源需要审批：{reasons}",
+            code=EXIT_APPROVAL,
+            hint="确认成本后加 --approve 重跑",
+        )
+    entries = [_collect_one(project_dir, spec) for spec in plan.specs]
+    write_sources_lock(project_dir, entries)
+    _write_manifest(project_dir, entries)
+    duplicates = analyze_duplicates(project_dir, entries)
+    payload = {
+        "apiVersion": "ftflow.dev/v1",
+        "kind": "CollectReport",
+        "collected_at": _now(),
+        "approved": approve,
+        "approval_required": bool(plan.approvals),
+        "approvals": [{"id": source_id, "reason": reason} for source_id, reason in plan.approvals],
+        "sizes": plan.sizes,
+        "sources": entries,
+        "duplicates": duplicates,
+        "manifest": f"{SOURCE_DIR}/{OUTPUT_MANIFEST}",
+        "sources_lock": LOCK_PATH,
+        "command": list(command or []),
+        "artifacts": [item for entry in entries for item in entry["files"]],
+    }
+    _write_report(project_dir, payload)
+    _append_audit(project_dir, payload)
+    return payload

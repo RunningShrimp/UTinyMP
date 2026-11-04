@@ -17,6 +17,7 @@ from typing import Any
 from ftflow import __version__
 from ftflow.adapters import container
 from ftflow.agent import apply as apply_module
+from ftflow.agent.collect import INPUT_MANIFEST, SOURCE_DIR, collect_sources
 from ftflow.agent.proposals import (
     CLEANING_DIFF,
     CLEANING_PROPOSAL,
@@ -218,6 +219,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent_data.add_argument("name", help="工程名")
     p_agent_data.add_argument("--dry-run", action="store_true", help="产出 schema 提案")
     p_agent_data.add_argument("--plan", action="store_true", help="产出清洗提案与 diff")
+    p_agent_data.add_argument(
+        "--collect", action="store_true", help="按清单收集数据来源（US-AGENT-003）"
+    )
+    p_agent_data.add_argument(
+        "--sources", default="", help=f"收集清单路径，默认 {SOURCE_DIR}/{INPUT_MANIFEST}"
+    )
+    p_agent_data.add_argument(
+        "--approve", action="store_true", help="批准 >2GB 或付费来源（不加就退 6）"
+    )
     p_agent_apply = agent_sub.add_parser(
         "apply", help="执行已批准的清洗提案（要确认）", parents=[common]
     )
@@ -951,13 +961,20 @@ def _cmd_agent_apply(args: argparse.Namespace) -> int:
 
 
 def _cmd_agent_data(args: argparse.Namespace) -> int:
-    """Agent 只出提案：不执行、不改数据集（AGENTS §3.5）。"""
-    if args.dry_run and args.plan:
-        raise FtwError("--dry-run 与 --plan 只能选一个",
-                       hint="--dry-run 出 schema 提案；--plan 出清洗提案")
-    if not args.dry_run and not args.plan:
-        raise FtwError("agent data 需要 --dry-run 或 --plan",
-                       hint="--dry-run 出 schema 提案；--plan 出清洗提案")
+    """Agent 数据动作：出提案（只读数据、只写 proposals/）或按清单收集来源。"""
+    modes = [args.dry_run, args.plan, args.collect]
+    if sum(1 for mode in modes if mode) > 1:
+        raise FtwError(
+            "--dry-run / --plan / --collect 只能选一个",
+            hint="--dry-run 出 schema 提案；--plan 出清洗提案；--collect 收数据来源",
+        )
+    if not any(modes):
+        raise FtwError(
+            "agent data 需要 --dry-run / --plan / --collect",
+            hint="--dry-run 出 schema 提案；--plan 出清洗提案；--collect 收数据来源",
+        )
+    if args.collect:
+        return _cmd_agent_collect(args)
     project_dir = _project_dir(args.name)
     if args.dry_run:
         payload = schema_proposal(project_dir)
@@ -986,6 +1003,32 @@ def _cmd_agent_data(args: argparse.Namespace) -> int:
     ]
     _emit(args.as_json, ok=True, code=EXIT_OK, message=f"清洗提案已生成：{CLEANING_PROPOSAL}",
           data=payload, lines=lines)
+    return EXIT_OK
+
+
+def _cmd_agent_collect(args: argparse.Namespace) -> int:
+    """按清单收集来源：体积超线或付费来源没 --approve 就退 6（US-AGENT-003）。"""
+    project_dir = _project_dir(args.name)
+    manifest_path = project_dir / (args.sources or f"{SOURCE_DIR}/{INPUT_MANIFEST}")
+    command = ["ftflow", "agent", "data", args.name, "--collect"]
+    if args.approve:
+        command.append("--approve")
+    payload = collect_sources(
+        project_dir, manifest_path, approve=args.approve, command=command
+    )
+    duplicates = payload["duplicates"]
+    lines = [
+        f"已收集 {len(payload['sources'])} 个来源 → {payload['manifest']}",
+        f"跨来源重复率 {duplicates['duplicate_rate']:.2%}"
+        f"（重复行 {duplicates['duplicate_rows']}/{duplicates['total_rows']}，未自动删除）",
+    ]
+    for source in payload["sources"]:
+        lines.append(
+            f"  - {source['id']}（{source['type']}）：{source['bytes']} 字节，"
+            f"许可证 {source['license']}"
+        )
+    _emit(args.as_json, ok=True, code=EXIT_OK,
+          message=f"已收集 {len(payload['sources'])} 个来源", data=payload, lines=lines)
     return EXIT_OK
 
 

@@ -1,0 +1,234 @@
+"""数据收集：按清单拉齐来源，登记来源清单与审批门。
+
+对应 US-AGENT-003：
+- 本地 / HTTP / ModelScope 三类来源落进 `datasets/source/<id>/`，写 sources.lock 与来源清单。
+- 跨来源重叠只报重复率，不自动删除。
+- 单次拉取 > 2 GB 或付费来源没 `--approve` 就退 6；来源不可达退 4。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from ftflow.agent import collect
+from ftflow.cli.main import main
+
+EXIT_OK = 0
+EXIT_CONFIG = 2
+EXIT_SOURCE = 4
+EXIT_APPROVAL = 6
+
+
+def _write_manifest(project_dir: Path, sources: list[dict]) -> Path:
+    """把收集清单写到工程默认位置。"""
+    path = project_dir / "datasets" / "source" / collect.INPUT_MANIFEST
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump({"sources": sources}, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _source_dir(tmp_path: Path, name: str, rows: list[str]) -> Path:
+    """造一个本地来源目录：一行一条 jsonl。"""
+    directory = tmp_path / name
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "data.jsonl").write_text("".join(rows), encoding="utf-8")
+    return directory
+
+
+def test_collect_local_sources_registers_manifest_and_lock(demo: Path, tmp_path: Path) -> None:
+    """本地来源落进 datasets/source/<id>/，来源清单与 sources.lock 都带许可证。"""
+    first = _source_dir(tmp_path, "src_a", ['{"messages": [{"role": "user", "content": "a"}]}\n'])
+    second = _source_dir(tmp_path, "src_b", ['{"messages": [{"role": "user", "content": "a"}]}\n'])
+    _write_manifest(
+        demo,
+        [
+            {"id": "alpha", "type": "local", "path": str(first), "license": "MIT"},
+            {"id": "beta", "type": "local", "path": str(second), "license": "Apache-2.0"},
+        ],
+    )
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
+
+    assert (demo / "datasets" / "source" / "alpha" / "data.jsonl").is_file()
+    assert (demo / "datasets" / "source" / "beta" / "data.jsonl").is_file()
+
+    manifest = yaml.safe_load(
+        (demo / "datasets" / "source" / collect.OUTPUT_MANIFEST).read_text(encoding="utf-8")
+    )
+    licenses = {item["id"]: item["license"] for item in manifest["sources"]}
+    assert licenses == {"alpha": "MIT", "beta": "Apache-2.0"}
+
+    lock = yaml.safe_load(
+        (demo / "datasets" / "source" / "sources.lock").read_text(encoding="utf-8")
+    )
+    entries = {item["id"]: item for item in lock["sources"]}
+    assert {"alpha", "beta"} <= set(entries)
+    assert all(entries[key]["kind"] == "collected" for key in ("alpha", "beta"))
+
+
+def test_collect_reports_cross_source_duplicate_rate_without_deleting(
+    demo: Path, tmp_path: Path
+) -> None:
+    """两个来源内容重叠：报重复率，一个字节都不能删（US-AGENT-003）。"""
+    shared = '{"messages": [{"role": "user", "content": "same"}]}\n'
+    first = _source_dir(tmp_path, "dup_a", [shared, shared.replace("same", "x")])
+    second = _source_dir(tmp_path, "dup_b", [shared])
+    _write_manifest(
+        demo,
+        [
+            {"id": "alpha", "type": "local", "path": str(first)},
+            {"id": "beta", "type": "local", "path": str(second)},
+        ],
+    )
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
+
+    report = json.loads((demo / "reports" / "collect.json").read_text(encoding="utf-8"))
+    duplicates = report["duplicates"]
+    assert duplicates["total_rows"] == 3
+    assert duplicates["duplicate_rows"] == 2
+    assert duplicates["duplicate_rate"] > 0
+    assert duplicates["deleted"] is False
+    # 重复行还在原地：只报不删。
+    assert len((demo / "datasets" / "source" / "alpha" / "data.jsonl").read_text()) > 0
+
+
+def test_collect_large_source_requires_approve(
+    demo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """单次拉取超上限：没 --approve 就退 6，且一个文件都不能落地。"""
+    monkeypatch.setattr(collect, "SIZE_LIMIT_BYTES", 10)
+    source = _source_dir(tmp_path, "big", ["x" * 100])
+    _write_manifest(demo, [{"id": "big", "type": "local", "path": str(source)}])
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_APPROVAL
+    assert not (demo / "datasets" / "source" / "big").exists()
+
+
+def test_collect_approve_allows_large_source(
+    demo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """加了 --approve 才继续：收完登记来源并留审批审计。"""
+    monkeypatch.setattr(collect, "SIZE_LIMIT_BYTES", 10)
+    source = _source_dir(tmp_path, "big", ["x" * 100])
+    _write_manifest(demo, [{"id": "big", "type": "local", "path": str(source)}])
+
+    assert main(["agent", "data", "demo", "--collect", "--approve"]) == EXIT_OK
+    assert (demo / "datasets" / "source" / "big" / "data.jsonl").is_file()
+
+    audit = [
+        json.loads(line)
+        for line in (demo / "experiments" / "agent" / "audit.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    record = next(item for item in audit if item["action"] == "collect")
+    assert record["approved"] is True
+    assert record["approved_at"]
+    assert record["sources"][0]["id"] == "big"
+
+
+def test_collect_paid_source_requires_approve(demo: Path, tmp_path: Path) -> None:
+    """付费来源没 --approve 就退 6。"""
+    source = _source_dir(tmp_path, "paid_src", ['{"a": 1}\n'])
+    _write_manifest(
+        demo,
+        [{"id": "paid_src", "type": "local", "path": str(source), "paid": True}],
+    )
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_APPROVAL
+    assert not (demo / "datasets" / "source" / "paid_src").exists()
+
+
+def test_collect_unreachable_source_exits_4(demo: Path, tmp_path: Path) -> None:
+    """来源不可达退 4，不留半成品目录。"""
+    _write_manifest(
+        demo,
+        [{"id": "gone", "type": "local", "path": str(tmp_path / "not-here")}],
+    )
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_SOURCE
+    assert not (demo / "datasets" / "source" / "gone").exists()
+
+
+def test_collect_http_source_downloads_to_source_dir(demo: Path, tmp_path: Path) -> None:
+    """HTTP 来源：流式下载落盘，sha256 对不上就删掉重来。"""
+    payload = tmp_path / "remote.jsonl"
+    payload.write_text('{"messages": [{"role": "user", "content": "hi"}]}\n', encoding="utf-8")
+    _write_manifest(
+        demo,
+        [{"id": "web", "type": "http", "url": payload.as_uri(), "license": "CC-BY-4.0"}],
+    )
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
+    assert (demo / "datasets" / "source" / "web" / "remote.jsonl").is_file()
+
+
+def test_collect_http_source_with_wrong_sha256_exits_4(demo: Path, tmp_path: Path) -> None:
+    """清单里的 sha256 与下载内容不符：删半成品并退 4。"""
+    payload = tmp_path / "remote.jsonl"
+    payload.write_text("{}\n", encoding="utf-8")
+    _write_manifest(
+        demo,
+        [{"id": "web", "type": "http", "url": payload.as_uri(), "sha256": "0" * 64}],
+    )
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_SOURCE
+    assert not (demo / "datasets" / "source" / "web" / "remote.jsonl").exists()
+
+
+def test_collect_modelscope_without_cli_exits_4(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ModelScope 体积估不出，按高成本动作处理：没 --approve 先退 6。"""
+    monkeypatch.setattr(collect.shutil, "which", lambda name: None)
+    _write_manifest(
+        demo,
+        [{"id": "ms", "type": "modelscope", "dataset_id": "owner/name"}],
+    )
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_APPROVAL
+    assert main(["agent", "data", "demo", "--collect", "--approve"]) == EXIT_SOURCE
+
+
+def test_collect_missing_manifest_exits_2(demo: Path) -> None:
+    """清单不存在：退 2 并指出默认位置。"""
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_CONFIG
+
+
+def test_collect_does_not_block_later_import(demo: Path, tmp_path: Path) -> None:
+    """收集来的来源不算「已导入」：同一份文件之后照样能 import。"""
+    row = (
+        '{"messages": [{"role": "user", "content": "z"},'
+        ' {"role": "assistant", "content": "ok"}]}\n'
+    )
+    source = _source_dir(tmp_path, "again", [row])
+    _write_manifest(demo, [{"id": "again", "type": "local", "path": str(source)}])
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
+
+    collected = demo / "datasets" / "source" / "again" / "data.jsonl"
+    assert main(["import", "demo", "--source", str(collected)]) == EXIT_OK
+    assert (demo / "datasets" / "source" / "raw.jsonl").is_file()
+
+
+def test_collect_resolves_relative_path_against_project_root(demo: Path) -> None:
+    """清单里的相对路径相对工程根解析，和 Spec 的路径口径一致。"""
+    seed = demo / "datasets" / "seed"
+    seed.mkdir(parents=True, exist_ok=True)
+    (seed / "s.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
+    _write_manifest(demo, [{"id": "inside", "type": "local", "path": "datasets/seed"}])
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
+    assert (demo / "datasets" / "source" / "inside" / "s.jsonl").is_file()
+
+
+def test_agent_data_modes_are_mutually_exclusive(demo: Path) -> None:
+    """三个模式只能选一个，别让人以为两个都跑了。"""
+    assert main(["agent", "data", "demo", "--dry-run", "--collect"]) == EXIT_CONFIG

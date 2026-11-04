@@ -286,6 +286,10 @@ def snapshot_raw(project_dir: Path) -> str | None:
 
 def _find_registered(project_dir: Path, digest: str) -> dict[str, Any] | None:
     for item in read_sources_lock(project_dir):
+        # kind=collected 是收集来的来源（Agent 的 collect），不是导入目标；
+        # 拿它当「已导入」会让新文件永远进不了 raw.jsonl。
+        if item.get("kind") == "collected":
+            continue
         if item.get("sha256") == digest:
             return item
     return None
