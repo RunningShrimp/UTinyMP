@@ -9,13 +9,7 @@ from pathlib import Path
 import pytest
 
 from ftflow.cli.main import main
-
-
-@pytest.fixture()
-def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.chdir(tmp_path)
-    assert main(["init"]) == 0
-    return tmp_path
+from ftflow.core import jobs
 
 
 def test_init_creates_skeleton(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -229,3 +223,57 @@ def test_eval_runs_generated_script(
     payload = json.loads(capsys.readouterr().out)
     assert payload["data"]["kind"] == "eval.compare"
     assert (workspace / "projects" / "demo" / "reports" / "evaluation.json").is_file()
+
+
+def test_logs_follow_prints_new_lines_until_terminal(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """US-MGR-002：`ftflow logs <id> -f` 要跟出新行，任务终态后自己结束。"""
+    assert main(["new", "demo"]) == 0
+    job_id = "job-follow"
+    log_relative = f"state/logs/{job_id}.log"
+    jobs.create_job(workspace, job_id, "demo", "data.build", "python build_data.py", log_relative)
+    jobs.mark_running(workspace, job_id)
+    log_path = workspace / log_relative
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("第一行\n", encoding="utf-8")
+
+    def fake_sleep(seconds: float) -> None:
+        """假装等了一会儿：这段时间日志多了一行，任务也跑完了。"""
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write("第二行\n")
+        jobs.mark_finished(workspace, job_id, 0)
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    assert main(["logs", job_id, "-f"]) == 0
+    out = capsys.readouterr().out
+    assert "第一行" in out
+    assert "第二行" in out
+
+
+def test_status_watch_refreshes_until_interrupt(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`ftflow status --watch` 反复刷新任务表，Ctrl-C 当正常结束。"""
+    assert main(["new", "demo"]) == 0
+    ticks = {"n": 0}
+
+    def fake_sleep(seconds: float) -> None:
+        ticks["n"] += 1
+        if ticks["n"] >= 2:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    assert main(["status", "--watch"]) == 0
+    assert capsys.readouterr().out.count("STATUS") >= 2
+
+
+def test_json_envelope_conflicts_with_streaming(
+    workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """连续输出装不进一个 JSON 信封：--json 与 -f/--watch 同用要退 2。"""
+    assert main(["new", "demo"]) == 0
+    assert main(["--json", "logs", "job-x", "-f"]) == 2
+    assert "不能与" in capsys.readouterr().out
+    assert main(["--json", "status", "--watch"]) == 2
+    assert "不能与" in capsys.readouterr().out

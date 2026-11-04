@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,7 @@ from ftflow.agent.proposals import (
     cleaning_proposal,
     schema_proposal,
 )
-from ftflow.core import audit, export, importer, jobs, report, runner, sweep, vcs
+from ftflow.core import audit, export, importer, jobs, logs, report, runner, sweep, vcs
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import plan_regeneration
@@ -47,6 +48,9 @@ EXIT_INTERNAL = 9
 EXIT_CONFIG = 2
 EXIT_LEAK = 11
 EXIT_VERIFY = 12
+# 实时跟随的节奏：日志 0.5 秒读一次，状态表 2 秒刷一次。
+FOLLOW_POLL_SECONDS = 0.5
+WATCH_INTERVAL_SECONDS = 2.0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -231,10 +235,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_status = add("status", "查看最近任务")
     p_status.add_argument("--limit", type=int, default=20, help="条数，默认 20")
+    p_status.add_argument("--watch", action="store_true", help="持续刷新任务表，Ctrl-C 退出")
 
     p_logs = add("logs", "查看任务日志")
     p_logs.add_argument("job_id", help="任务 id")
     p_logs.add_argument("-n", "--lines", type=int, default=50, help="末尾行数，默认 50")
+    p_logs.add_argument(
+        "-f", "--follow", action="store_true", help="跟出新行；任务结束或 Ctrl-C 退出"
+    )
     return parser
 
 
@@ -1009,7 +1017,48 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _status_lines(rows: list[jobs.Job], reaped: int) -> list[str]:
+    """任务表：一眼看清每个任务跑到哪了。"""
+    lines: list[str] = []
+    if reaped:
+        lines.append(f"回收 {reaped} 个失联任务（进程已退出但未收尾）")
+    lines.append(f"{'ID':<26}{'PROJECT':<18}{'KIND':<20}{'STATUS':<11}EXIT")
+    if not rows:
+        lines.append("还没有任务；用 ftflow run <name> 跑一次")
+    lines += [
+        f"{row.id:<26}{row.project:<18}{row.kind:<20}{row.status:<11}"
+        f"{'' if row.exit_code is None else row.exit_code}"
+        for row in rows
+    ]
+    return lines
+
+
+def _watch_status(args: argparse.Namespace) -> int:
+    """持续刷新任务表：终端里清屏重画，接到管道里就一行行追加。"""
+    root = _project_root()
+    try:
+        while True:
+            reaped = reap(root)
+            rows = jobs.list_jobs(root, args.limit)
+            if sys.stdout.isatty():
+                sys.stdout.write("\033[2J\033[H")
+            for line in _status_lines(rows, len(reaped)):
+                sys.stdout.write(line + "\n")
+            sys.stdout.flush()
+            time.sleep(WATCH_INTERVAL_SECONDS)
+    except KeyboardInterrupt:
+        return EXIT_OK
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
+    if args.watch and args.as_json:
+        raise FtwError(
+            "--json 不能与 --watch 同用：监视是连续输出，没法装进一个信封",
+            code=EXIT_CONFIG,
+        )
+    if args.watch:
+        # 监视模式不看有没有任务：任务可能是刚开始跑的。
+        return _watch_status(args)
     root = _project_root()
     reaped = reap(root)
     rows = jobs.list_jobs(root, args.limit)
@@ -1017,29 +1066,53 @@ def _cmd_status(args: argparse.Namespace) -> int:
         _emit(args.as_json, ok=True, code=EXIT_OK, message="还没有任务", data=[],
               lines=["还没有任务；用 ftflow run <name> 跑一次"])
         return EXIT_OK
-    lines = []
-    if reaped:
-        lines.append(f"回收 {len(reaped)} 个失联任务（进程已退出但未收尾）")
-    lines.append(f"{'ID':<26}{'PROJECT':<18}{'KIND':<20}{'STATUS':<11}EXIT")
-    lines += [
-        f"{row.id:<26}{row.project:<18}{row.kind:<20}{row.status:<11}"
-        f"{'' if row.exit_code is None else row.exit_code}"
-        for row in rows
-    ]
+    lines = _status_lines(rows, len(reaped))
     _emit(args.as_json, ok=True, code=EXIT_OK, message=f"{len(rows)} 个任务",
           data=[row.to_dict() for row in rows], lines=lines)
     return EXIT_OK
 
 
+def _follow_log(root: Path, job: jobs.Job, path: Path) -> int:
+    """跟日志：按字节增量读，任务终态后自己收尾；Ctrl-C 也算正常结束。"""
+    position = path.stat().st_size
+    buffer = ""
+    try:
+        while True:
+            text, position = logs.read_new(path, position)
+            if text:
+                buffer += text
+                *complete, buffer = buffer.split("\n")
+                for line in complete:
+                    sys.stdout.write(line + "\n")
+                sys.stdout.flush()
+                continue
+            try:
+                current = jobs.get_job(root, job.id)
+            except FtwError:
+                return EXIT_OK
+            if current.status in jobs.TERMINAL_STATUSES:
+                return EXIT_OK
+            time.sleep(FOLLOW_POLL_SECONDS)
+    except KeyboardInterrupt:
+        return EXIT_OK
+
+
 def _cmd_logs(args: argparse.Namespace) -> int:
+    if args.follow and args.as_json:
+        raise FtwError(
+            "--json 不能与 -f 同用：跟随是连续输出，没法装进一个信封",
+            code=EXIT_CONFIG,
+        )
     root = _project_root()
     job = jobs.get_job(root, args.job_id)
     path = root / job.log_path
     if not path.is_file():
         raise FtwError(f"日志还没写：{job.log_path}", hint=f"任务状态 {job.status}")
-    tail = path.read_text(encoding="utf-8").splitlines()[-args.lines:]
+    tail = logs.tail_lines(path, args.lines)
     _emit(args.as_json, ok=True, code=EXIT_OK, message=job.log_path,
           data={"job": job.to_dict(), "lines": tail}, lines=tail)
+    if args.follow:
+        return _follow_log(root, job, path)
     return EXIT_OK
 
 

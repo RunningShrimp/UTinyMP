@@ -23,6 +23,8 @@ from typing import Any
 from ftflow.core.errors import FtwError
 
 STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
+# 终态：任务不会再变。跟随日志与状态监视都以它为准（AGENTS §3.4 #2）。
+TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
 # actor 区分谁发起的迁移：系统自动迁移 vs 人工重试 vs supervisor 重启。
 ACTOR_SYSTEM = "system"

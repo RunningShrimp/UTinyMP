@@ -33,7 +33,7 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ftflow import __version__
-from ftflow.core import jobs, runner
+from ftflow.core import jobs, logs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
 from ftflow.supervisor import service
@@ -55,10 +55,8 @@ RUN_ACTIONS: tuple[tuple[str, str], ...] = (
 )
 
 # SSE 日志：先补最近一段历史，再增量跟到任务终态。
-LOG_TAIL_BYTES = 64 * 1024
 LOG_POLL_SECONDS = 0.5
 LOG_PING_SECONDS = 15.0
-TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
 
 def _run_cli(name: str, kind: str) -> str:
@@ -371,23 +369,6 @@ def _safe_log_path(root: Path, raw: object) -> Path:
     return resolved
 
 
-def _tail_start(path: Path) -> int:
-    """从文件尾往回留一段：历史太长时只推最近的内容，不一次灌满浏览器。"""
-    if not path.is_file():
-        return 0
-    return max(0, path.stat().st_size - LOG_TAIL_BYTES)
-
-
-def _read_new(path: Path, position: int) -> tuple[str, int]:
-    """读文件新增部分，返回 (文本, 新字节位置)。按字节记位置，多字节字符不会错位。"""
-    if not path.is_file():
-        return "", position
-    with path.open("rb") as handle:
-        handle.seek(position)
-        data = handle.read()
-    return data.decode("utf-8", errors="replace"), position + len(data)
-
-
 def _job_status(root: Path, job_id: str) -> str | None:
     """取任务状态；任务行不见了返回 None，流据此收尾而不是一直挂着。"""
     try:
@@ -406,16 +387,16 @@ async def _stream_log(root: Path, job_id: str, log_path: Path) -> AsyncIterator[
 
     轮询而不是 inotify：日志是本机普通文件，轮询 0.5 秒足够，也省一个依赖。
     """
-    position = _tail_start(log_path)
+    position = logs.tail_start(log_path)
     last_ping = time.monotonic()
     while True:
-        chunk, position = _read_new(log_path, position)
+        chunk, position = logs.read_new(log_path, position)
         if chunk:
             yield _sse({"type": "log", "text": chunk})
             last_ping = time.monotonic()
             continue
         status = await asyncio.to_thread(_job_status, root, job_id)
-        if status is None or status in TERMINAL_STATUSES:
+        if status is None or status in jobs.TERMINAL_STATUSES:
             yield _sse({"type": "done", "status": status or "gone"})
             return
         if time.monotonic() - last_ping >= LOG_PING_SECONDS:
