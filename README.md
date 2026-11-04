@@ -16,6 +16,7 @@ uv run ftflow validate demo
 uv run ftflow show demo --plan        # 看数据管线的计划与缓存键
 uv run ftflow run demo                # 建数据（本机直接跑；加 --container 走 podman）
 uv run ftflow verify demo --standalone
+uv run ftflow project list            # 工程状态表：阶段、最近 run、磁盘、git 状态
 ```
 
 训练与评测（本机 MPS 冒烟，先按 [docs/guide/local-training-smoke.md](docs/guide/local-training-smoke.md) 配好本地模型）：
@@ -68,7 +69,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan` / `agent apply <name> <proposal> [--yes]` / `remote` / `web` / `status` / `logs` / `retry` / `stop` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status` / `logs` / `retry` / `stop` / `save` / `archive` / `image build`
 
 ## 开发
 
