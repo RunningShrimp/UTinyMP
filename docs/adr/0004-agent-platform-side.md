@@ -15,7 +15,7 @@ REQ: US-AGENT-001、US-AGENT-002、US-AGENT-004
 - 生成物 Spec 不再有 `agent` 字段；出现即校验失败（Strict 模型 extra=forbid）。
 - 平台侧 Agent 的产物写到 workspace：`agent/proposals/<name>/`、`agent/audit/<name>.jsonl`、`agent/snapshots/<name>/`。
 - 生成物契约新增 G6：`project.yaml` 不得含 `agent` 段；工程内不得出现 `proposals/` 或 `experiments/agent/`。
-- `runtime.agent_fix` 改名 `auto_fix`（确定性重启自愈策略，不是 LLM Agent），旧键通过 Pydantic 别名兼容。
+- `runtime.agent_fix` 改名 `auto_fix`（确定性重启自愈策略，不是 LLM Agent）；不做向后兼容，旧键直接报字段错误（2026-11-04 用户决定）。
 
 ## 后果
 

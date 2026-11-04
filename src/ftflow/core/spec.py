@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ftflow.core.errors import FtwError
 
@@ -132,9 +132,7 @@ class RuntimeSpec(Strict):
     image_digest: str | None = None
     gpu: str = "all"
     restart: Restart = Field(default_factory=Restart)
-    auto_fix: AutoFix = Field(
-        default_factory=AutoFix, validation_alias=AliasChoices("auto_fix", "agent_fix")
-    )
+    auto_fix: AutoFix = Field(default_factory=AutoFix)
 
 
 class ModelSpec(Strict):

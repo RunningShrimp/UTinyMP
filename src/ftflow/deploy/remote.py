@@ -87,12 +87,12 @@ def add_remote(
     key: str | None = None,
 ) -> dict[str, Any]:
     if not host:
-        raise FtwError("host 不能为空", hint="ftflow remote add <alias> --host <host>")
+        raise FtwError("host 不能为空", hint="ftflow target add <alias> --host <host>")
     if not 1 <= port <= 65535:
         raise FtwError(f"端口非法：{port}", hint="端口范围 1–65535")
     data = _read(root)
     if alias in data:
-        raise FtwError(f"远程目标已存在：{alias}", hint="先 ftflow remote remove，或换个别名")
+        raise FtwError(f"远程目标已存在：{alias}", hint="先 ftflow target remove，或换个别名")
     record = {"host": host, "user": user, "port": port,
               "key": str(Path(key).expanduser()) if key else None,
               "added_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
@@ -108,14 +108,14 @@ def list_remotes(root: Path) -> dict[str, dict[str, Any]]:
 def get_remote(root: Path, alias: str) -> dict[str, Any]:
     data = _read(root)
     if alias not in data:
-        raise FtwError(f"远程目标不存在：{alias}", hint="ftflow remote list 查看已有目标")
+        raise FtwError(f"远程目标不存在：{alias}", hint="ftflow target list 查看已有目标")
     return data[alias]
 
 
 def remove_remote(root: Path, alias: str) -> None:
     data = _read(root)
     if alias not in data:
-        raise FtwError(f"远程目标不存在：{alias}", hint="ftflow remote list 查看已有目标")
+        raise FtwError(f"远程目标不存在：{alias}", hint="ftflow target list 查看已有目标")
     del data[alias]
     _write(root, data)
 

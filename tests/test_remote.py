@@ -153,8 +153,8 @@ def test_probe_host_key_failure_uses_exit_code_18(
 
 
 def test_cli_remote_add_and_list(workspace: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert main(["remote", "add", "lab", "--host", "10.0.0.5", "--user", "rs"]) == 0
-    assert main(["remote", "list"]) == 0
+    assert main(["target", "add", "lab", "--host", "10.0.0.5", "--user", "rs"]) == 0
+    assert main(["target", "list"]) == 0
     out = capsys.readouterr().out
     assert "rs@10.0.0.5:22" in out
 
@@ -162,7 +162,7 @@ def test_cli_remote_add_and_list(workspace: Path, capsys: pytest.CaptureFixture[
 def test_cli_remote_unknown_alias(
     workspace: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert main(["remote", "probe", "nope"]) == 2
+    assert main(["target", "test", "nope"]) == 2
     assert "远程目标不存在" in capsys.readouterr().out
 
 

@@ -95,6 +95,12 @@ def test_agent_section_is_rejected() -> None:
     assert [e.loc for e in errors] == ["/agent"]
 
 
+def test_legacy_agent_fix_is_rejected() -> None:
+    """不做向后兼容：旧的 runtime.agent_fix 必须报字段错误，不能静默映射。"""
+    errors = validate_mapping(minimal(runtime={"agent_fix": {"enabled": True}}))
+    assert [e.loc for e in errors] == ["/runtime/agent_fix"]
+
+
 def test_unknown_top_level_field_is_reported() -> None:
     errors = validate_mapping(minimal(unknown_key=1))
     assert [e.loc for e in errors] == ["/unknown_key"]

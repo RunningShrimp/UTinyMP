@@ -277,3 +277,13 @@ def test_json_envelope_conflicts_with_streaming(
     assert "不能与" in capsys.readouterr().out
     assert main(["--json", "status", "--watch"]) == 2
     assert "不能与" in capsys.readouterr().out
+
+
+def test_target_add_list_remove(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """远程目标登记走 PRD 的 `target` 子命令，增删查一次走完。"""
+    monkeypatch.chdir(tmp_path)
+    assert main(["init"]) == 0
+    assert main(["target", "add", "lab", "--host", "10.0.0.5", "--user", "rs"]) == 0
+    assert main(["target", "list"]) == 0
+    assert main(["target", "remove", "lab"]) == 0
+    assert main(["target", "list"]) == 0

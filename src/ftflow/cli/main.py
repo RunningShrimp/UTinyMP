@@ -229,8 +229,8 @@ def build_parser() -> argparse.ArgumentParser:
     d_build.add_argument("name", help="工程名")
     d_build.add_argument("--version", default="v001", help="数据集版本号，默认 v001")
 
-    p_remote = add("remote", "远程目标：SSH 探测与 agent 安装")
-    p_remote.add_argument("action", choices=["add", "list", "probe", "remove", "plan"])
+    p_remote = add("target", "远程目标：SSH 探测与 agent 安装")
+    p_remote.add_argument("action", choices=["add", "list", "test", "remove", "plan"])
     p_remote.add_argument("alias", nargs="?", help="目标别名（list 时忽略）")
     p_remote.add_argument("--host", default="", help="主机名或 IP")
     p_remote.add_argument("--user", default="root", help="SSH 用户，默认 root")
@@ -1048,7 +1048,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
         targets = remote.list_remotes(root)
         if not targets:
             _emit(args.as_json, ok=True, code=EXIT_OK, message="还没有远程目标",
-                  data={}, lines=["还没有远程目标；ftflow remote add <alias> --host <host>"])
+                  data={}, lines=["还没有远程目标；ftflow target add <alias> --host <host>"])
             return EXIT_OK
         rows = [f"{alias}  {self_['user']}@{self_['host']}:{self_['port']}"
                 for alias, self_ in targets.items()]
@@ -1057,8 +1057,8 @@ def _cmd_remote(args: argparse.Namespace) -> int:
         return EXIT_OK
     if not args.alias:
         raise FtwError(
-            f"remote {args.action} 需要别名",
-            hint="ftflow remote add lab --host 10.0.0.5",
+            f"target {args.action} 需要别名",
+            hint="ftflow target add lab --host 10.0.0.5",
         )
     if args.action == "add":
         record = remote.add_remote(root, args.alias, args.host, args.user, args.port,
@@ -1071,7 +1071,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
         remote.remove_remote(root, args.alias)
         _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已删除：{args.alias}")
         return EXIT_OK
-    if args.action == "probe":
+    if args.action == "test":
         result = remote.probe(root, args.alias)
         lines = [f"{result['alias']}  {result['host']}  {result['system']}",
                  f"python：{result['python']}",
@@ -1502,7 +1502,7 @@ def main(argv: list[str] | None = None) -> int:
         "eval": _cmd_eval,
         "serve": _cmd_serve,
         "sweep": _cmd_sweep,
-        "remote": _cmd_remote,
+        "target": _cmd_remote,
         "import": _cmd_import,
         "export": _cmd_export,
         "distill": _cmd_distill,
