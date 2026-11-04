@@ -19,6 +19,17 @@ uv run ftflow verify demo --standalone
 uv run ftflow project list            # 工程状态表：阶段、最近 run、磁盘、git 状态
 ```
 
+容器里跑（镜像版本钉死）：
+
+```bash
+uv run ftflow image build demo         # 构建运行镜像；带工程名就把 digest 钉进 Spec
+uv run ftflow run demo --container     # 容器内建数据；GPU 走 CDI，仅 Linux+NVIDIA
+```
+
+`image build demo` 会把 `podman image inspect` 的 digest 写进 `project.yaml` 的
+`runtime.image_digest`，运行时镜像引用变成 `image@sha256:…`——跑的就是校验过的那个镜像。
+macOS 上容器内只有 CPU（MPS 透不进去），要跑 MPS 冒烟就用宿主模式（不加 `--container`）。
+
 训练与评测（本机 MPS 冒烟，先按 [docs/guide/local-training-smoke.md](docs/guide/local-training-smoke.md) 配好本地模型）：
 
 ```bash
@@ -109,7 +120,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `project list|show|archive|unarchive|restore` / `retry` / `stop` / `save` / `archive` / `image build`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `project list|show|archive|unarchive|restore` / `retry` / `stop` / `save` / `archive` / `image build [name]`
 
 ## 开发
 
