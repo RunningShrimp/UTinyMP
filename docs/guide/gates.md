@@ -10,6 +10,7 @@
 | 测试 | `uv run pytest` | 退出码 0；446 passed、1 skipped | 每次提交前 |
 | 架构 fitness check | `scripts/fitness_check.sh` | 退出码 0；core 无反向依赖、无引擎名字面量 | 每次提交前 |
 | 前端构建与类型检查 | `pnpm -C web install && pnpm -C web build` | 退出码 0；生成 `web/dist/index.html` | 改 `web/` 后 |
+| 前端折线自检 | `node web/scripts/check_chart.mjs` | 退出码 0；bounds/toPolyline 符合预期 | 改 `web/src/lib/chart.ts` 后 |
 | 引用与依赖 | `uv lock --check` | 退出码 0 | 改依赖后 |
 
 > 沙箱里 `~/.cache/uv` 不可写时，先 `export UV_CACHE_DIR=$PWD/.cache/uv UV_PYTHON_INSTALL_DIR=$PWD/.cache/uv-python`。
