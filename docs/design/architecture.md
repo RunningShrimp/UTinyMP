@@ -439,21 +439,26 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
   autonumber
-  participant C as 控制面
+  participant C as 控制面（本机）
   participant T as 目标机
-  participant A as ftflow-agent
-  participant R as runtime
-  participant K as 本机控制面
+  participant A as ftflow-agent（127.0.0.1）
+  participant R as runtime（远端进程）
 
-  C->>T: SSH 建连并校验 known_hosts 指纹
-  C->>A: 下发 Spec 片段 + 数据引用 + 镜像 digest
-  A->>R: 在本机执行（同一份 runtime 包）
-  R-->>A: 事件 + 产物哈希
-  A-->>K: 增量事件（断线续传，保留游标）
-  K->>K: 合并事件，更新 run 状态
+  C->>T: SSH 连通性探测 + 预检（磁盘、容器、GPU）
+  C->>T: scp 同步工程（代码、配方、数据版本）到 ~/.ftflow/runs/<job-id>/
+  C->>A: ssh + 远端 python urllib：POST /jobs
+  A->>R: 起任务（独立进程组），日志落 state/jobs/<id>.log
+  loop 轮询
+    C->>A: GET /jobs/<id> 与 GET /jobs/<id>/log
+    A-->>C: 状态、日志尾巴
+  end
+  C->>A: GET /jobs/<id>/manifest
+  A-->>C: 相对路径 + sha256 + 大小
+  C->>T: scp 拉回产物并校验 sha256（已有不覆盖）
+  C->>C: 写本地 JobStore（queued→running→succeeded/failed）
 ```
 
-约束：控制面只发声明式 Spec，不拼 shell；远端只跑训练运行时，不装控制面；版本不匹配拒绝派发（退出码 18）。
+约束：控制面只发声明式 Spec，不拼 shell；远端只跑训练运行时，不装控制面；版本不匹配拒绝派发（退出码 18）。平台不持有远端进程（R1）：断线时远端继续跑，重连后用 `ftflow target collect` 补收；心跳与事件补发未做（ADR-0005、AGENTS §1.3）。
 
 ### 7.5 离线蒸馏
 
@@ -674,6 +679,7 @@ flowchart LR
 | 数据集 | 路径穿越 / 超大文件 | 路径白名单；单文件上限；流式读 |
 | 容器 | 宿主逃逸 | rootless Podman；只挂载工程、缓存、模型目录 |
 | Agent | 越权执行 | 只调结构化工具；写操作三档；审批门（R4） |
+| 远端 agent | 越权执行 / 拉回任意文件 | 只绑 `127.0.0.1`、经 ssh 调；产物清单只认工作目录内的相对路径，越出即丢弃 |
 
 ## 13 可观测性
 
@@ -707,7 +713,7 @@ flowchart LR
 | M2 | `src/ftflow/core/{jobs,runner,locks}.py`、`src/ftflow/supervisor/`、容器执行、`src/ftflow/adapters/llamafactory.py` | 0.5B 10 步；`--detach` 断终端不中断；重启 3 次生效 | 部分：本机 MPS 10 步与「重启 3 次」有测试与代码支撑，真实训练机未跑 |
 | M3 | `templates/project/{eval.py.tpl,serve/app.py.tpl}`、`src/ftflow/core/{audit,report}.py` | 基座对比报告；`/health` 200 | 已达成（代码路径成立，真实模型前向待训练机复验） |
 | M4 | `src/ftflow/core/{importer,sweep}.py`、`templates/project/train/` | 导入脚本可跑；2×1 对比报告 | 已达成（`import --from` 包装 + sweep 对比表） |
-| M5 | `src/ftflow/deploy/remote.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 未达成：只做到目标登记与连通性探测，安装命令仅预览 |
+| M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 部分：目标登记、探测、agent 安装自启、版本握手、任务派发与产物回收已实现（本机 ssh 目标全链路验通，ADR-0005）；断线心跳、事件补发与容器化派发未做，真实 GPU 机上的训练未验 |
 | M6 | `src/ftflow/runtime/distill.py`、`templates/project/distill/` | 20 条合成 + 入训冒烟；成本报告可查 | 部分：引擎、缓存续跑、质量闸门、打包已实现并有测试；真实教师 API 未验 |
 | M7 | `web/`、`src/ftflow/api/app.py` | 主路径全在页面点通，e2e 通过 | 部分：只读控制面（分页 + Problem Details + 令牌守卫），写操作与 e2e 未做 |
 
@@ -720,9 +726,11 @@ M1 开工前的三项已裁决并落 ADR；其余按表中时点冻结。
 | [ADR-0001](../adr/0001-monolith-subprocess.md) | 模块化单体与子进程边界（D1） | 全局 | 已接受 2026-11-03 |
 | [ADR-0002](../adr/0002-container-boundary.md) | 容器为训练边界 + GPU 用 CDI（D4 / Q1） | 执行 | 已接受 2026-11-03 |
 | [ADR-0003](../adr/0003-artifact-contract.md) | 生成物契约 G1–G5 与 `verify --standalone`（D9 / §3.6） | 交付 | 已接受 2026-11-03 |
-| ADR-0004 | 元数据 SQLite → PostgreSQL 的切换条件（D7） | 服务化 | M5 前 |
-| ADR-0005 | MLflow file store 作为唯一实验记录（D8） | 评测/交付 | M3 前 |
+| [ADR-0004](../adr/0004-agent-platform-side.md) | Agent 在平台侧，生成工程只运行与训练 | 生成物 | 已接受 2026-11-04 |
+| [ADR-0005](../adr/0005-remote-dispatch-protocol.md) | 远端派发协议：agent 起任务，平台只发指令与回收 | 远程 | 已接受 2026-11-05 |
 | ADR-0006 | 事件表 + SSE（D6） | GUI 实时性 | M2 前 |
+| ADR-0007 | 元数据 SQLite → PostgreSQL 的切换条件（D7） | 服务化 | M5 前 |
+| ADR-0008 | MLflow file store 作为唯一实验记录（D8） | 评测/交付 | M3 前 |
 | Q1 | ~~Podman GPU 映射用 CDI 还是 `--device`~~ → CDI（ADR-0002） | 训练机兼容 | 已裁决 2026-11-03 |
 | Q2 | 容器内写 MLflow 用挂载还是 sidecar | 指标落盘 | M3 首日 |
 | Q3 | 远端 agent 升级的原子性（旧进程退出时机） | 远程可用性 | M5 首日 |

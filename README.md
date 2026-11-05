@@ -66,6 +66,26 @@ uv run ftflow distill status demo
 uv run ftflow distill build demo --version v001 # 打成可训练数据集
 ```
 
+远端派发（本机生成、远端训练；远端跑的是工程自带薄封装，平台不持有远端进程）：
+
+```bash
+uv run ftflow target add gpu-01 --host 10.0.0.5 --user rs   # 登记目标
+uv run ftflow target test gpu-01                           # 连通性探测
+uv run ftflow target deploy gpu-01                         # 装 agent 并自启（systemd --user，回退 nohup）
+uv run ftflow train demo --target gpu-01                   # 同步 → 派发 → 等远端跑完 → 回收产物
+uv run ftflow train demo --target gpu-01 --detach          # 派完就回；远端继续跑
+uv run ftflow target collect gpu-01 <job-id>               # 重连：远端跑完后把产物收回来
+uv run ftflow target status gpu-01                         # agent 是否在跑、端口与版本
+```
+
+远端在 `~/.ftflow/runs/<job-id>/` 建同构目录：代码、配方、数据版本（`datasets/validated`
+与 `datasets/processed`）和本次运行的配方副本都同步过去，训练产物按 manifest（相对路径 +
+sha256）拉回本地并校验；已有的产物不覆盖，缺的重传。本机断线不影响远端任务，重连后
+`target collect` 补收。
+
+远端任务用**目标登记的解释器**跑，模型由远端自己解析（配方里不留本机快照路径）；
+引擎装在独立 venv 时，平台把该 venv 的 `bin` 加进任务 PATH，薄封装才找得到 `llamafactory-cli`。
+
 盯着后台任务（不用另开 tmux）：
 
 ```bash
@@ -144,7 +164,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `project list|show|archive|unarchive|restore` / `retry` / `stop` / `save` / `archive` / `image build [name]`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
 
 ## 开发
 

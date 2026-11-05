@@ -23,8 +23,8 @@
 
 | 面 | 契约 |
 | --- | --- |
-| CLI | `ftflow target add|list|test|remove|plan|deploy|status`；`ftflow deploy <target> [--python] [--force] [--unit auto|systemd|nohup]` 安装并自启；派发经 `run --target`（v0.2） |
-| 契约 | 只部署训练运行时；agent 绑 localhost，经 SSH 隧道；systemd --user 回退 nohup |
+| CLI | `ftflow target add|list|test|remove|plan|deploy|status|collect`；`ftflow deploy <target> [--python] [--force] [--unit auto|systemd|nohup]` 安装并自启；`ftflow train <name> --target <alias> [--detach]` 派发，`ftflow target collect <alias> <job-id>` 回收 |
+| 契约 | 只部署训练运行时；agent 绑 localhost，控制面不开隧道，用「ssh + 远端 python urllib」调 agent；systemd --user 回退 nohup；平台不持有远端进程 |
 | 退出码 | 远程目标不可达 13；部署或主机指纹校验失败 18；版本不匹配拒绝派发并给升级命令 |
 
 ## 验收
@@ -35,6 +35,7 @@
 | 探测与安装（已达成） | 本机 sshd：`target test` 退出 0；`deploy local` → ready，status 显示 pid/port/0.1.0，`/health` ok；版本不符退 18，端口 2222 退 13。Linux（gpu198，训练中）：`deploy --unit systemd` → 单元 active，MainPID 与 `/health` 一致，agent 0.3% CPU / 23 MB，不占 GPU。2026-11-05 复核：同一台机 `target test` 退出 0（Linux / Python 3.14.4 / nvidia-smi 在位 / agent 目录存在），单元仍 active、端口 44251 |
 | 凭据 | 密码只进 keyring；token 600 |
 | 回收 | 断连后远端任务可回收/接管 |
+| 派发与回收（已达成，2026-11-05） | 本机 ssh 到 localhost 当目标：`target deploy local` → ready（nohup，端口 58273）；`train demo --target local` 退出 0，任务表 KIND `train.remote`，`LOSS` 0.42 从回传的日志解析；远端 `~/.ftflow/runs/<job-id>/` 有同构目录（`train/`、`datasets/`、`experiments/exp-NNN/`）；`artifacts/adapters/exp-NNN/adapter_model.safetensors` 本地与远端 sha256 一致（f38804da…a8c67）；`--detach` 后 `target collect local <job-id>` 回收 2/2 个文件并把日志写回 `state/logs/`。未验：真实 GPU 机上的训练、断线心跳与事件补发、容器化派发 |
 
 ## 用户故事（原文）
 
