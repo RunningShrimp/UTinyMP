@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -12,9 +13,10 @@ import yaml
 
 from ftflow.adapters import llamafactory
 from ftflow.cli.main import main
-from ftflow.core import models, runner
+from ftflow.core import jobs, models, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.workspace import new_project
+from ftflow.supervisor.service import start_detached
 
 MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
 
@@ -144,6 +146,35 @@ def test_cmd_json_marks_unresolved_model(
     assert credentials["model"]["id"] == MODEL_ID
     assert credentials["model"]["path"] == MODEL_ID
     assert credentials["model"]["local"] is False
+
+
+def wait_finished(root: Path, job_id: str, timeout: float = 15.0) -> None:
+    """等后台任务收尾（detached 的 worker 自己结束 Job）。"""
+    deadline = time.time() + timeout
+    job = jobs.get_job(root, job_id)
+    while job.status == "running" and time.time() < deadline:
+        time.sleep(0.1)
+        job = jobs.get_job(root, job_id)
+    assert job.status != "running", "后台任务没在超时内结束"
+
+
+def test_detached_method_override(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--detach 也要带上方法覆盖：后台训练用的是同一套配方副本规则。"""
+    project = make_project(workspace)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_python_engine(tmp_path)))
+    monkeypatch.setattr(llamafactory, "_has_module", lambda interpreter, module: False)
+
+    kind, command, _ = runner.describe_train(project)
+    job = start_detached(workspace, "demo", kind, command, method="lora")
+    wait_finished(workspace, job.id)
+
+    recipe = yaml.safe_load(
+        (project / "experiments" / "exp-001" / "recipe.yaml").read_text(encoding="utf-8")
+    )
+    assert recipe["finetuning_type"] == "lora"
+    assert "quantization_bit" not in recipe
 
 
 def test_qlora_without_bitsandbytes_is_blocked(

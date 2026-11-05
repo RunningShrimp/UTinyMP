@@ -405,9 +405,9 @@ def prepare_run(
     method: str | None = None,
 ) -> RunContext:
     """准备本次运行的目录、配方与命令（调用方须已持有工程锁）。"""
-    effective_method = method or _spec_method(project_dir)
+    # 预检要在分配运行目录之前：拦下来就不留空目录。
     if kind.startswith("train."):
-        preflight_method(project_dir, effective_method)
+        preflight_method(project_dir, method or _spec_method(project_dir))
     run_dir = allocate_run_dir(project_dir)
     recipe: Path | None = None
     final_argv = list(argv or [])
