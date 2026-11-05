@@ -578,8 +578,11 @@ def _dataset_reference(project_dir: Path) -> dict[str, Any]:
         except (OSError, json.JSONDecodeError):
             payload = {}
         hashes = payload.get("hashes") if isinstance(payload, dict) else None
+        version = payload.get("version") if isinstance(payload, dict) else None
         reference["report"] = "reports/data_quality.json"
         reference["hashes"] = hashes if isinstance(hashes, dict) else {}
+        # 数据版本：这次实验指回确切的那一版数据（AGENTS §2.5 #3）。
+        reference["version"] = version
     return reference
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -288,7 +289,36 @@ def list_projects(root: Path) -> list[dict[str, str]]:
 def validate_project_file(path: Path) -> list[str]:
     """给 CLI 用：返回可读的错误行。"""
     _, errors = load_project(path)
-    return [str(error) for error in errors]
+    lines = [str(error) for error in errors]
+    lines += dataset_version_errors(path.parent)
+    return lines
+
+
+def data_version(project_dir: Path) -> str:
+    """当前数据版本（记在质量报告里）；没有就返回空串。"""
+    report = project_dir / "reports" / "data_quality.json"
+    if not report.is_file():
+        return ""
+    try:
+        payload = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("version") or "")
+
+
+def dataset_version_errors(project_dir: Path) -> list[str]:
+    """训练用的数据版本不在了就说清楚：起跑前不该拿缺的数据开跑（PRD US-DATA-005）。
+
+    版本号记在质量报告里（构建时写的），报告不在就查不了——不猜。
+    """
+    version = data_version(project_dir)
+    if not version:
+        return []
+    if not (project_dir / "datasets" / "processed" / version).is_dir():
+        return [f"数据版本 {version} 不在了：datasets/processed/{version} 被删了"]
+    return []
 
 
 # 工程阶段：按目录里实际存在的东西推出来，不猜。

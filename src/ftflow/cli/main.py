@@ -51,6 +51,7 @@ from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
 from ftflow.core.workspace import (
     agent_audit_path,
     agent_home,
+    data_version,
     init_workspace,
     list_project_status,
     list_projects,
@@ -1477,6 +1478,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"job {job.id}  {job.status}  exit={exit_code}",
         f"日志：{job.log_path}（ftflow logs {job.id}）",
     ]
+    version = data_version(project_dir)
+    if version:
+        lines.append(f"数据版本：{version}（datasets/processed/{version}）")
     diagnosis = _diagnosis_line(project_dir, job, exit_code)
     if diagnosis:
         lines.append(diagnosis)

@@ -4,6 +4,10 @@
 只依赖标准库与 PyYAML；不 import ftflow（生成物契约 G1）。
 参数从同目录 project.yaml 读取，改配置后重跑即可。
 
+每次构建产出一个不可变版本 datasets/processed/vNNN/（splits + dataset.yaml），
+并同步到 datasets/validated/ 作为训练入口；同一输入与同一参数重跑命中缓存，
+产物哈希不变（PRD US-DATA-004/005）。
+
 两类「少掉的行」要分清（PRD §12）：
 - 坏行：normalize 转不出来的行（缺字段、角色不全、内容为空），落
   datasets/source/rejects.jsonl，坏行率 > 5% 中止（退出码 5）；
@@ -15,13 +19,16 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parent
+PROCESSED = ROOT / "datasets" / "processed"
 VALIDATED = ROOT / "datasets" / "validated"
 SOURCE = ROOT / "datasets" / "source"
 REJECTS = SOURCE / "rejects.jsonl"
@@ -33,6 +40,9 @@ EXIT_QUALITY = 5
 BAD_ROW_LIMIT = 0.05
 REQUIRED_ROLES = ("user", "assistant")
 KNOWN_ROLES = ("system", "user", "assistant")
+# 工具版本进构建键：模板变了就是另一份产物，不能拿旧缓存糊弄。
+TOOL_VERSION = "ftflow-build-data {{VERSION}}"
+VERSION_PATTERN = re.compile(r"^v(\d{3})$")
 
 
 def load_spec() -> dict:
@@ -220,6 +230,81 @@ def write_report(report: dict) -> None:
     )
 
 
+def file_hash(path: Path) -> str:
+    """源文件内容哈希：构建键的一部分。"""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def build_key(source_hash: str, steps: list) -> str:
+    """构建键：输入内容 + 步骤参数 + 工具版本。
+
+    键一样就是同一份产物，重跑直接复用旧版本（PRD US-DATA-004）。
+    """
+    payload = json.dumps(
+        {"source": source_hash, "steps": steps, "tool": TOOL_VERSION},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def version_number(name: str) -> int:
+    """版本目录名 vNNN 的序号；不是这个格式就当没有。"""
+    match = VERSION_PATTERN.match(name)
+    return int(match.group(1)) if match else 0
+
+
+def existing_versions() -> list[str]:
+    """已有的数据版本目录，按序号排。"""
+    if not PROCESSED.is_dir():
+        return []
+    names = [
+        path.name
+        for path in PROCESSED.iterdir()
+        if path.is_dir() and version_number(path.name)
+    ]
+    return sorted(names, key=version_number)
+
+
+def read_yaml(path: Path) -> dict:
+    """读一个 yaml；读不出来就当没有，不让坏文件卡住构建。"""
+    if not path.is_file():
+        return {}
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def read_report() -> dict:
+    """读上次的质量报告；读不出来就当没有。"""
+    path = REPORTS / "data_quality.json"
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def find_cached(key: str) -> tuple[str, dict] | None:
+    """找构建键相同的旧版本：命中就复用，产物哈希不变。"""
+    for name in existing_versions():
+        meta = read_yaml(PROCESSED / name / "dataset.yaml")
+        if meta.get("build_key") == key:
+            return name, meta
+    return None
+
+
+def next_version() -> str:
+    """下一个版本号：已有目录与上次报告里的都算，别把删掉的号再用一遍。"""
+    highest = max((version_number(name) for name in existing_versions()), default=0)
+    current = version_number(str(read_report().get("version") or ""))
+    return f"v{max(highest, current) + 1:03d}"
+
+
 @dataclass
 class Counts:
     """清洗过程的三类计数：坏行、去重、过滤。"""
@@ -227,6 +312,22 @@ class Counts:
     rejects: list[dict]
     deduped: int = 0
     filtered: int = 0
+
+
+@dataclass
+class Build:
+    """一次构建的输入：哪一版、源是什么、跑了哪些步骤、留下多少行。"""
+
+    version: str
+    parent: str
+    key: str
+    source_path: Path
+    source_hash: str
+    steps: list
+    counts: Counts
+    stats: dict[str, int]
+    input_rows: int
+    kept_rows: int
 
 
 def run_pipeline(
@@ -324,7 +425,124 @@ def build_report(
     }
 
 
-def write_dataset_info(splits: dict[str, list[dict]]) -> None:
+def split_seed(steps: list) -> int:
+    """划分用的随机种子：记进版本，换台机器重跑才能复现。"""
+    for step in steps:
+        if isinstance(step, dict) and step.get("id") == "split":
+            return int((step.get("with") or {}).get("seed", 42))
+    return 42
+
+
+def build_meta(build: "Build") -> dict:
+    """dataset.yaml 的内容：这一版是什么、从哪来、怎么来的。"""
+    counts = build.counts
+    return {
+        "version": build.version,
+        "parent": build.parent or None,
+        "build_key": build.key,
+        "tool": TOOL_VERSION,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "source": {
+            "path": str(build.source_path.relative_to(ROOT)),
+            "sha256": build.source_hash,
+        },
+        "rows": {
+            "input": build.input_rows,
+            "normalized": build.input_rows - len(counts.rejects),
+            "kept": build.kept_rows,
+            "rejected": len(counts.rejects),
+            "deduped": counts.deduped,
+            "filtered": counts.filtered,
+        },
+        "steps": build.steps,
+        "step_counts": build.stats,
+        "seed": split_seed(build.steps),
+    }
+
+
+def write_version(version: str, meta: dict, splits: dict[str, list[dict]]) -> dict:
+    """把这一版产物写进 datasets/processed/<version>/；返回补全后的 meta。"""
+    out_dir = PROCESSED / version
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hashes = {
+        name: write_jsonl(out_dir / f"{name}.jsonl", items)
+        for name, items in splits.items()
+    }
+    write_dataset_info(splits, out_dir)
+    meta = dict(meta)
+    meta["hashes"] = hashes
+    meta["splits"] = {name: len(items) for name, items in splits.items()}
+    (out_dir / "dataset.yaml").write_text(
+        yaml.safe_dump(meta, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    return meta
+
+
+def publish(version: str, meta: dict) -> None:
+    """把这一版同步成训练入口，并写质量报告与一页结论。"""
+    source_dir = PROCESSED / version
+    VALIDATED.mkdir(parents=True, exist_ok=True)
+    for path in sorted(source_dir.iterdir()):
+        if path.is_file():
+            (VALIDATED / path.name).write_bytes(path.read_bytes())
+    write_report(build_report_from_meta(meta))
+    write_summary(meta)
+
+
+def build_report_from_meta(meta: dict) -> dict:
+    """质量报告：从版本元数据拼，三类计数分开，别让去重混进坏行率。"""
+    rows = meta["rows"]
+    input_rows = rows["input"]
+    normalized = rows["normalized"]
+    return {
+        "version": meta["version"],
+        "build_key": meta["build_key"],
+        "source": meta["source"]["path"],
+        "status": "ok",
+        "input_rows": input_rows,
+        "normalized_rows": normalized,
+        "rejected_rows": rows["rejected"],
+        "deduped_rows": rows["deduped"],
+        "filtered_rows": rows["filtered"],
+        "kept_rows": rows["kept"],
+        "bad_ratio": round(ratio(rows["rejected"], input_rows), 4),
+        "dedupe_ratio": round(ratio(rows["deduped"], normalized), 4),
+        "filter_ratio": round(ratio(rows["filtered"], normalized - rows["deduped"]), 4),
+        "rejects_path": str(REJECTS.relative_to(ROOT)),
+        "splits": meta["splits"],
+        "hashes": meta["hashes"],
+        "steps": meta["step_counts"],
+    }
+
+
+def write_summary(meta: dict) -> None:
+    """一页结论：这份数据能不能训，训的是哪一版。"""
+    rows = meta["rows"]
+    splits = meta["splits"]
+    steps = " → ".join(
+        str(step.get("id")) for step in meta["steps"] if isinstance(step, dict)
+    )
+    hashes = "、".join(f"{name}={value}" for name, value in meta["hashes"].items())
+    lines = [
+        f"# 数据质量：{meta['version']}",
+        "",
+        f"- 输入：{meta['source']['path']}（{rows['input']} 行，"
+        f"sha256 {meta['source']['sha256'][:12]}）",
+        f"- 产出：保留 {rows['kept']} 行；坏行 {rows['rejected']}、"
+        f"去重 {rows['deduped']}、过滤 {rows['filtered']}",
+        f"- 划分：train {splits.get('train', 0)} / valid {splits.get('valid', 0)}"
+        f" / test {splits.get('test', 0)}",
+        f"- 步骤：{steps}（seed {meta['seed']}）",
+        f"- 产物哈希：{hashes}",
+        f"- 版本目录：datasets/processed/{meta['version']}"
+        f"（不可变；父版本 {meta['parent'] or '无'}）",
+        f"- 工具版本：{meta['tool']}；构建键 {meta['build_key']}",
+    ]
+    REPORTS.mkdir(parents=True, exist_ok=True)
+    (REPORTS / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_dataset_info(splits: dict[str, list[dict]], target: Path) -> None:
     """LLaMA-Factory 的 sharegpt 转换器默认找 from/value；声明 tags 才认 role/content。"""
     tags = {
         "role_tag": "role",
@@ -342,7 +560,8 @@ def write_dataset_info(splits: dict[str, list[dict]]) -> None:
         }
         for name in splits
     }
-    (VALIDATED / "dataset_info.json").write_text(
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "dataset_info.json").write_text(
         json.dumps(dataset_info, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
@@ -351,8 +570,20 @@ def main() -> int:
     spec = load_spec()
     data = spec.get("data") or {}
     source_path = resolve_source(data)
-
+    steps = data.get("pipeline") or []
+    # 先读源：源不在就直接退 4，别让哈希计算先炸。
     numbered = read_numbered_jsonl(source_path)
+    source_hash = file_hash(source_path)
+    key = build_key(source_hash, steps)
+
+    # 同一输入与同一参数：直接复用旧版本，产物哈希不变（PRD US-DATA-004）。
+    cached = find_cached(key)
+    if cached is not None:
+        version, meta = cached
+        publish(version, meta)
+        print(f"命中缓存：数据版本 {version}（产物哈希不变）")
+        return 0
+
     rows = [row for _, row in numbered]
     line_numbers = [number for number, _ in numbered]
     input_rows = len(rows)
@@ -372,14 +603,24 @@ def main() -> int:
         print(f"坏行 {len(counts.rejects)} 行 → {rejects_path}", file=sys.stderr)
         return EXIT_QUALITY
 
-    hashes = {name: write_jsonl(VALIDATED / f"{name}.jsonl", items)
-              for name, items in splits.items()}
-    write_dataset_info(splits)
-    write_report(
-        build_report(source_path, input_rows, splits, counts, stats, hashes, "ok")
+    version = next_version()
+    build = Build(
+        version=version,
+        parent=str(read_report().get("version") or ""),
+        key=key,
+        source_path=source_path,
+        source_hash=source_hash,
+        steps=steps,
+        counts=counts,
+        stats=stats,
+        input_rows=input_rows,
+        kept_rows=sum(len(items) for items in splits.values()),
     )
-    print(f"数据构建完成：{sum(len(i) for i in splits.values())}/{input_rows} 行，"
+    meta = write_version(version, build_meta(build), splits)
+    publish(version, meta)
+    print(f"数据构建完成：{build.kept_rows}/{input_rows} 行，"
           f"train/valid/test = {len(splits['train'])}/{len(splits['valid'])}/{len(splits['test'])}")
+    print(f"数据版本 {version} → datasets/processed/{version}")
     print(f"坏行 {len(counts.rejects)} 行 → {rejects_path}；"
           f"去重 {counts.deduped} 行；过滤 {counts.filtered} 行")
     return 0

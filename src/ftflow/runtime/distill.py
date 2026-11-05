@@ -542,6 +542,14 @@ def package_dataset(
     kept, excluded = _filter_records(records, cfg)
     version = _normalize_version(dataset_version)
     out_dir = project_dir / PROCESSED_DIR / version
+    # 数据版本不可变：同名版本已经在了就别覆盖（清洗管线也用这个目录，
+    # 覆盖会把别人的版本改掉，AGENTS §2.3 #1）。
+    if out_dir.exists():
+        raise FtwError(
+            f"数据版本 {version} 已存在",
+            code=EXIT_CONFIG,
+            hint="换个版本号（版本不可变，不原地覆盖）",
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
     body = "".join(
         json.dumps(_to_chat_row(row), ensure_ascii=False) + "\n" for row in kept
