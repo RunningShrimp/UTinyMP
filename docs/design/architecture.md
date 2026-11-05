@@ -348,7 +348,7 @@ erDiagram
 | --- | --- | --- | --- |
 | Workspace | 长期 | `ftflow init` | 一个用户一份；有 `ftflow.yaml` |
 | Project | 长期 | `new/plan/import` | 目录即边界；自己 git |
-| Run | 一次执行 | `run/sweep/distill` | 对应 `experiments/exp-<NNN>/`，不可复用 |
+| Run | 一次执行 | `run/sweep/distill` | 训练落 `experiments/exp-<NNN>/`，sweep 落 `experiments/sweeps/<key>/exp-<NNN>/`，不可复用 |
 | Job | 一次调度单位 | JobManager | 一个 run 可含数据/训练/评测多个 job |
 | Step | 管线节点 | compiler | 可单独重跑，带缓存键 |
 | DatasetVersion | 不可变 | 数据构建 | 旧版本只读 |
