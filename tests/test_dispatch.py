@@ -36,10 +36,26 @@ class FakeRemote:
         self.fetched: list[dict[str, Any]] = []
         self.sync_error: Exception | None = None
         self.stopped: list[str] = []
+        self.image = ""
+        self.gpu_checked: tuple[str, str] = ("", "")
 
     def get_remote(self, root: Path, alias: str) -> dict[str, Any]:
         return {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None,
                 "agent_port": 41000, "python": "python3"}
+
+    def ensure_remote_image(self, target: dict[str, Any], image: str,
+                            pinned_digest: str = "") -> str:
+        self.image = image
+        return pinned_digest or "sha256:test"
+
+    def remote_home(self, target: dict[str, Any]) -> str:
+        return "/home/rs"
+
+    def remote_system(self, target: dict[str, Any]) -> str:
+        return "Linux"
+
+    def require_remote_gpu(self, target: dict[str, Any], image: str, gpu: str) -> None:
+        self.gpu_checked = (image, gpu)
 
     def status(self, root: Path, alias: str) -> dict[str, Any]:
         return {"running": self.running, "pid": 4321, "port": 41000,
@@ -86,7 +102,9 @@ class FakeRemote:
 
 def _patch(monkeypatch: pytest.MonkeyPatch, fake: FakeRemote) -> None:
     for name in ("get_remote", "status", "sync_project", "dispatch_job", "job_status",
-                 "job_log", "job_manifest", "fetch_artifacts", "stop_remote_job"):
+                 "job_log", "job_manifest", "fetch_artifacts", "stop_remote_job",
+                 "ensure_remote_image", "remote_home", "remote_system",
+                 "require_remote_gpu"):
         monkeypatch.setattr(remote, name, getattr(fake, name))
 
 
@@ -210,6 +228,34 @@ def test_stale_agent_code_is_refused_before_dispatch(
     assert caught.value.code == 18
     assert "不是一份" in caught.value.message
     assert "deploy" in (caught.value.hint or "")
+
+
+def test_container_mode_dispatches_a_podman_command(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """runtime.mode=container 时派的是 podman 命令：挂远端运行目录、GPU 按远端给。
+
+    GPU 参数按远端算，不是按控制面这台（本机是 macOS，按本机算就什么都不给）。
+    """
+    import yaml
+
+    spec_path = project / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["runtime"] = {"mode": "container", "image": "ftflow-runtime:0.1", "gpu": "all"}
+    spec_path.write_text(yaml.safe_dump(spec, allow_unicode=True, sort_keys=False),
+                         encoding="utf-8")
+
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    argv = fake.specs[0]["command"]
+    assert argv[0] == "podman" and argv[1] == "run"
+    assert "/home/rs/.ftflow/runs/" in " ".join(argv)
+    assert "nvidia.com/gpu=all" in argv
+    assert fake.image == "ftflow-runtime:0.1"
+    # GPU 映射要在派发前验：映射不通就退 10，不静悄悄退回 CPU。
+    assert fake.gpu_checked == ("ftflow-runtime:0.1", "all")
 
 
 def test_detach_returns_immediately_and_collect_finishes(

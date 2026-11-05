@@ -78,16 +78,26 @@ def _path_prefix(target: dict[str, Any]) -> str:
     return str(Path(python).parent)
 
 
-def _remote_argv(project_dir: Path, run: runner.RunContext, target: dict[str, Any]) -> list[str]:
-    """远端训练命令：工程自带薄封装，配方路径相对工程根（契约 G3）。"""
+def _remote_argv(project_dir: Path, run: runner.RunContext, target: dict[str, Any],
+                 settings: runner.RuntimeSettings, job_id: str) -> list[str]:
+    """远端训练命令。
+
+    容器模式：podman 起容器，挂远端运行目录，配方走容器内路径。
+    宿主模式：工程自带薄封装，配方路径相对工程根（契约 G3）。
+    """
     if run.recipe is None:
         raise FtwError(
             "远端派发只支持训练任务（需要配方）",
             code=runner.PREFLIGHT_EXIT,
             hint="先 ftflow regenerate",
         )
-    return [_remote_python(target), "train/train.py", "--recipe",
-            runner.relative_path(run.recipe, project_dir)]
+    relative = runner.relative_path(run.recipe, project_dir)
+    if settings.mode == "container":
+        home = remote.remote_home(target)
+        host_is_linux = remote.remote_system(target) == "Linux"
+        return remote.container_train_argv(target, job_id, relative, settings.image,
+                                           settings.gpu, home, host_is_linux=host_is_linux)
+    return [_remote_python(target), "train/train.py", "--recipe", relative]
 
 
 def _job_spec(
@@ -256,12 +266,17 @@ def dispatch_train(
     target = _require_ready(root, alias)
     options = runner.RunOptions(method=method, remote=True)
     settings = runner.runtime_settings(project_dir)
+    if settings.mode == "container":
+        # 镜像要先在远端就位：没有就在目标机上构建，digest 对不上就拒派。
+        remote.ensure_remote_image(target, settings.image, settings.image_digest or "")
+        # GPU 映射要提前验：映射不通就退 10，别让训练静悄悄退回 CPU。
+        remote.require_remote_gpu(target, settings.image, settings.gpu)
     with locks.acquire(root, (runner.project_lock(name),)):
         runner.reject_concurrent(root, name)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"
         run = runner.prepare_run(project_dir, REMOTE_KIND, None, settings, options=options)
-        argv = _remote_argv(project_dir, run, target)
+        argv = _remote_argv(project_dir, run, target, settings, job_id)
         run = replace(run, argv=argv)
         run_relative = runner.relative_path(run.run_dir, project_dir)
         command = f"远端 {alias}：{' '.join(argv)}"

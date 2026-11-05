@@ -78,9 +78,15 @@ def image_digest(image: str = IMAGE) -> str | None:
     return digest or None
 
 
-def gpu_args(gpu: str) -> list[str]:
-    """GPU 映射参数：Linux + NVIDIA 用 CDI；别的主机不给 GPU（ADR-0002）。"""
-    if platform.system() != "Linux" or not gpu or gpu == GPU_OFF:
+def gpu_args(gpu: str, *, host_is_linux: bool | None = None) -> list[str]:
+    """GPU 映射参数：Linux + NVIDIA 用 CDI；别的主机不给 GPU（ADR-0002）。
+
+    host_is_linux 显式给出时按它算：远端容器跑在远端机上，参数按远端算。
+    不给就按本机算——控制面是 macOS 时按本机算会什么都不给，远端就白拿不到 GPU。
+    """
+    if host_is_linux is None:
+        host_is_linux = platform.system() == "Linux"
+    if not host_is_linux or not gpu or gpu == GPU_OFF:
         return []
     device = CDI_GPU_ALL if gpu == "all" else f"nvidia.com/gpu={gpu}"
     return ["--device", device]
@@ -96,14 +102,17 @@ def gpu_notice() -> str:
     return ""
 
 
-def _run_args(project_dir: Path, gpu: str) -> list[str]:
-    """podman run 的公共参数：GPU 映射 + 只挂工程目录。"""
+def run_args(mount_source: str, gpu: str, *, host_is_linux: bool | None = None) -> list[str]:
+    """podman run 的公共参数：GPU 映射 + 只挂工程目录。
+
+    mount_source 是宿主上的工程目录：本机传本地路径，远端传远端运行目录。
+    """
     return [
-        *gpu_args(gpu),
+        *gpu_args(gpu, host_is_linux=host_is_linux),
         "--rm",
         "--userns=keep-id",
         "-v",
-        f"{project_dir}:{WORK_DIR}",
+        f"{mount_source}:{WORK_DIR}",
         "-w",
         WORK_DIR,
     ]
@@ -114,7 +123,7 @@ def build_command(project_dir: Path, image: str = IMAGE, gpu: str = "") -> list[
     return [
         podman(),
         "run",
-        *_run_args(project_dir, gpu),
+        *run_args(str(project_dir), gpu),
         image,
         "python",
         "build_data.py",
@@ -138,7 +147,7 @@ def train_command(
     return [
         podman(),
         "run",
-        *_run_args(project_dir, gpu),
+        *run_args(str(project_dir), gpu),
         image,
         train_binary(),
         "train",

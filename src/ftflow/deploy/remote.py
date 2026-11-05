@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import ftflow
+from ftflow.adapters import container
 from ftflow.agent.service import build_hash
 from ftflow.core.errors import FtwError
 
@@ -846,6 +847,138 @@ def remote_run_dir(job_id: str) -> str:
 def remote_run_dir_sftp(job_id: str) -> str:
     """远端任务目录（SFTP 形式，用 ~）：scp 不展开 $HOME。"""
     return f"{REMOTE_RUNS_DIR_SFTP}/{job_id}"
+
+
+# ---------------------------------------------------------------------------
+# M5：远端容器（镜像在目标机上构建，CDI 参数按远端算）
+# ---------------------------------------------------------------------------
+
+REMOTE_BUILD_DIR = "$HOME/.ftflow/build"
+REMOTE_BUILD_DIR_SFTP = "~/.ftflow/build"
+IMAGE_BUILD_TIMEOUT = 1800
+
+
+def remote_system(target: dict[str, Any]) -> str:
+    """远端系统名：容器参数按远端算（CDI 只在 Linux 上有）。"""
+    return (_run(ssh_argv(target, "uname -s")).stdout or "").strip()
+
+
+def remote_home(target: dict[str, Any]) -> str:
+    """远端用户的家目录：容器挂载要用绝对路径。
+
+    任务命令由 agent 直接 exec，不走 shell，$HOME 不会展开。
+    """
+    home = (_run(ssh_argv(target, 'echo "$HOME"')).stdout or "").strip()
+    if not home.startswith("/"):
+        raise FtwError("拿不到远端家目录", code=EXIT_ENV_PRECHECK,
+                       hint="确认远端 shell 环境正常")
+    return home
+
+
+def remote_image_digest(target: dict[str, Any], image: str) -> str:
+    """远端镜像的 digest；远端没有这个镜像时返回空串。"""
+    completed = _run(ssh_argv(
+        target, f"podman image inspect --format '{{{{.Digest}}}}' {shlex.quote(image)}"))
+    if completed.returncode != 0:
+        return ""
+    return (completed.stdout or "").strip()
+
+
+def build_remote_image(target: dict[str, Any], image: str, context_dir: Path,
+                       dockerfile: str = "ftflow-runtime.Dockerfile") -> str:
+    """在远端构建镜像并返回 digest。
+
+    控制面是 macOS/arm64、远端是 x86_64：本机构建的镜像架构不对，搬不过去，
+    所以镜像必须在目标机上构建。没有跨机 registry，构建上下文直接 scp 过去。
+    """
+    tag = image.replace("/", "_").replace(":", "_")
+    remote_ctx = f"{REMOTE_BUILD_DIR}/{tag}/{context_dir.name}"
+    _remote_call(target, f"mkdir -p {remote_ctx}")
+    completed = _run(scp_argv(target, context_dir, f"{REMOTE_BUILD_DIR_SFTP}/{tag}/"),
+                     timeout=INSTALL_TIMEOUT)
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        message = detail[-1] if detail else "scp 失败"
+        raise FtwError(f"同步构建上下文失败：{message}", code=EXIT_ENV_PRECHECK,
+                       hint="检查远端磁盘与网络")
+    completed = _run(
+        ssh_argv(target,
+                 f"podman build -t {shlex.quote(image)} "
+                 f"-f {remote_ctx}/{shlex.quote(dockerfile)} {remote_ctx}"),
+        timeout=IMAGE_BUILD_TIMEOUT)
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        message = detail[-1] if detail else f"exit={completed.returncode}"
+        raise FtwError(f"远端构建镜像失败：{message}", code=EXIT_ENV_PRECHECK,
+                       hint="看远端 podman build 的完整输出")
+    return remote_image_digest(target, image)
+
+
+def ensure_remote_image(target: dict[str, Any], image: str, pinned_digest: str = "") -> str:
+    """远端要有这个镜像，且 digest 对得上 Spec 钉的那个。
+
+    远端没有就在目标机上构建；digest 对不上就退 18：跑的就是校验过的那个镜像，
+    不是「看起来差不多」的那个。
+    """
+    digest = remote_image_digest(target, image)
+    if not digest:
+        digest = build_remote_image(target, image, container.DOCKERFILE.parent)
+    if pinned_digest and digest != pinned_digest:
+        raise FtwError(
+            f"远端镜像 digest 不符：{image} 钉的是 {pinned_digest}，远端是 {digest}",
+            code=EXIT_REMOTE_VERIFY,
+            hint="在远端重建镜像并更新 Spec 的 runtime.image_digest",
+        )
+    return digest
+
+
+def require_remote_gpu(target: dict[str, Any], image: str, gpu: str) -> None:
+    """远端容器要有 GPU：映射不通就明确报错，不静默退回 CPU 跑训练。
+
+    只 create 不算：podman create 认得设备名，run 时才注入设备；
+    目标机缺 nvidia-cdi-hook（nvidia-container-toolkit）时正是 run 才报
+    「unresolvable CDI devices」。所以这里真的起一个立刻退出的容器试。
+    """
+    if not gpu or gpu == container.GPU_OFF:
+        return
+    if remote_system(target) != "Linux":
+        raise FtwError(
+            f"远端不是 Linux，容器拿不到 GPU（gpu={gpu}）",
+            code=EXIT_ENV_PRECHECK,
+            hint="把工程的 runtime.gpu 改成 none，或换一台 Linux 目标机",
+        )
+    args = container.gpu_args(gpu, host_is_linux=True)
+    completed = _run(ssh_argv(
+        target, f"podman run --rm {' '.join(args)} {shlex.quote(image)} true"))
+    if completed.returncode == 0:
+        return
+    detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+    message = detail[-1] if detail else f"exit={completed.returncode}"
+    raise FtwError(
+        f"远端容器映射不了 GPU：{message}",
+        code=EXIT_ENV_PRECHECK,
+        hint="目标机缺 nvidia-container-toolkit 的 nvidia-cdi-hook 时 CDI 设备用不了；"
+             "装上 toolkit，或先用 gpu: none 把容器链路跑通",
+    )
+
+
+def container_train_argv(target: dict[str, Any], job_id: str, recipe_relative: str,
+                         image: str, gpu: str, home: str,
+                         host_is_linux: bool = True) -> list[str]:
+    """远端容器训练命令：挂远端运行目录，配方走容器内路径。
+
+    挂载源是远端那台机的绝对路径：命令由 agent 直接 exec，不走 shell，$HOME 不展开。
+    引擎用镜像里的默认名字（镜像就是契约）；本机的 FTFLOW_TRAIN_BINARY 管不到远端。
+    """
+    mount = f"{home}/.ftflow/runs/{job_id}"
+    return [
+        "podman", "run",
+        *container.run_args(mount, gpu, host_is_linux=host_is_linux),
+        image,
+        container.ENGINE_BINARY,
+        "train",
+        f"{container.WORK_DIR}/{recipe_relative}",
+    ]
 
 
 def sync_project(
