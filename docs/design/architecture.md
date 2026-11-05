@@ -674,7 +674,7 @@ flowchart LR
 | 边界 | 威胁 | 控制 |
 | --- | --- | --- |
 | 浏览器 → API | 本机其他进程调用 | 只绑 `127.0.0.1`；Bearer token；CORS 关闭 |
-| CLI → 远端 | 中间人 / 错误主机 | `known_hosts` 指纹钉死；不提供 `--insecure` |
+| CLI → 远端 | 中间人 / 错误主机 | 平台自管 `~/.ftflow/known_hosts`：首次展示指纹要人工确认，确认后只认已钉指纹，变了退 18（ADR-0009）；不提供 `--insecure` |
 | 教师 API | key 泄漏 | 只从 env / keyring 读；日志脱敏（`sk-`、Bearer） |
 | 数据集 | 路径穿越 / 超大文件 | 路径白名单；单文件上限；流式读 |
 | 容器 | 宿主逃逸 | rootless Podman；只挂载工程、缓存、模型目录 |
@@ -713,7 +713,7 @@ flowchart LR
 | M2 | `src/ftflow/core/{jobs,runner,locks}.py`、`src/ftflow/supervisor/`、容器执行、`src/ftflow/adapters/llamafactory.py` | 0.5B 10 步；`--detach` 断终端不中断；重启 3 次生效 | 部分：本机 MPS 10 步与「重启 3 次」有测试与代码支撑，真实训练机未跑 |
 | M3 | `templates/project/{eval.py.tpl,serve/app.py.tpl}`、`src/ftflow/core/{audit,report}.py` | 基座对比报告；`/health` 200 | 已达成（代码路径成立，真实模型前向待训练机复验） |
 | M4 | `src/ftflow/core/{importer,sweep}.py`、`templates/project/train/` | 导入脚本可跑；2×1 对比报告 | 已达成（`import --from` 包装 + sweep 对比表） |
-| M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 部分：目标登记、探测、agent 安装自启、版本握手、任务派发与产物回收已实现（本机 ssh 目标全链路验通，ADR-0005）；断线心跳、事件补发与容器化派发未做，真实 GPU 机上的训练未验 |
+| M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 部分：目标登记、探测、agent 安装自启、版本握手、任务派发与产物回收、主机指纹钉死已实现（本机 ssh 目标全链路验通，ADR-0005/0009）；断线心跳、事件补发与容器化派发未做，真实 GPU 机上的训练未验 |
 | M6 | `src/ftflow/runtime/distill.py`、`templates/project/distill/` | 20 条合成 + 入训冒烟；成本报告可查 | 部分：引擎、缓存续跑、质量闸门、打包已实现并有测试；真实教师 API 未验 |
 | M7 | `web/`、`src/ftflow/api/app.py` | 主路径全在页面点通，e2e 通过 | 部分：只读控制面（分页 + Problem Details + 令牌守卫），写操作与 e2e 未做 |
 
@@ -731,6 +731,7 @@ M1 开工前的三项已裁决并落 ADR；其余按表中时点冻结。
 | ADR-0006 | 事件表 + SSE（D6） | GUI 实时性 | M2 前 |
 | ADR-0007 | 元数据 SQLite → PostgreSQL 的切换条件（D7） | 服务化 | M5 前 |
 | ADR-0008 | MLflow file store 作为唯一实验记录（D8） | 评测/交付 | M3 前 |
+| [ADR-0009](../adr/0009-host-key-pinning.md) | 主机指纹钉死：平台自管 known_hosts，首次连接人工确认 | 远程 | 已接受 2026-11-05 |
 | Q1 | ~~Podman GPU 映射用 CDI 还是 `--device`~~ → CDI（ADR-0002） | 训练机兼容 | 已裁决 2026-11-03 |
 | Q2 | 容器内写 MLflow 用挂载还是 sidecar | 指标落盘 | M3 首日 |
 | Q3 | 远端 agent 升级的原子性（旧进程退出时机） | 远程可用性 | M5 首日 |

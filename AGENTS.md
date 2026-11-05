@@ -59,7 +59,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路 | `ftflow train` 10 步冒烟退出码 0（步骤见 `docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1 | `find . -maxdepth 2 -type d` |
-| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；2026-11-05 本机 ssh 目标全链路验通（同步→派发→回传，sha256 一致）；失联 60s 标 lost、重连补收、远端 stop 已做 | 本机 ssh 目标跑一次 `ftflow train --target` |
+| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；2026-11-05 本机 ssh 目标全链路验通（同步→派发→回传，sha256 一致）；失联 60s 标 lost、重连补收、远端 stop 已做；主机指纹钉在 ~/.ftflow/known_hosts，首次要人工确认，变了退 18 | 本机 ssh 目标跑一次 `ftflow train --target` |
 
 训练运行时版本以训练镜像为准（见 §1.3）。
 
@@ -115,6 +115,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 2 | 跨服务/进程调用 | 校验响应状态与载荷结构 | 失败有明确错误码 | 契约测试 |
 | 3 | 渲染用户/数据集内容 | 转义或结构化渲染 | 无注入路径 | 前端组件测试 |
 | 4 | 读外部文件/URL | 限制大小与协议，拒绝路径穿越 | 白名单外直接失败 | 单元测试 |
+| 5 | 连远端主机 | 首次展示指纹要人确认，之后只认已钉指纹 | 指纹变了退 18 | `target test --accept-new-host-key` |
 
 ### 2.5 可观测
 | # | 当 | 做 | 判据 | 检查 |

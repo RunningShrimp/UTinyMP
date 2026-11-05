@@ -70,7 +70,8 @@ uv run ftflow distill build demo --version v001 # 打成可训练数据集
 
 ```bash
 uv run ftflow target add gpu-01 --host 10.0.0.5 --user rs   # 登记目标
-uv run ftflow target test gpu-01                           # 连通性探测
+uv run ftflow target test gpu-01                           # 首次连接要确认主机指纹，退出码 18
+uv run ftflow target test gpu-01 --accept-new-host-key      # 核对指纹无误后确认，指纹写进目标记录
 uv run ftflow target deploy gpu-01                         # 装 agent 并自启（systemd --user，回退 nohup）
 uv run ftflow train demo --target gpu-01                   # 同步 → 派发 → 等远端跑完 → 回收产物
 uv run ftflow train demo --target gpu-01 --detach          # 派完就回；远端继续跑
@@ -169,7 +170,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
 
 ## 开发
 
