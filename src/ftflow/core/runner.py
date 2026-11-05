@@ -127,10 +127,12 @@ class Check:
 
 @dataclass(frozen=True)
 class RunOptions:
-    """本次运行的选项：微调方式覆盖与是否允许没有 GPU。"""
+    """本次运行的选项：微调方式覆盖、是否允许没有 GPU、是否跑在远端。"""
 
     method: str | None = None
     allow_cpu: bool = False
+    # 远端训练不在本机跑：本机的引擎与 GPU 跟它无关，预检与模型快照都只对本地起跑有意义。
+    remote: bool = False
 
 
 def _as_text(chunk: str | bytes | None) -> str:
@@ -183,12 +185,17 @@ def is_gpu_kind(kind: str) -> bool:
     return kind.startswith(("train.", "eval.", "export."))
 
 
+def project_lock(project: str) -> str:
+    """同工程锁的名字：同一个工程同时只允许一个任务（PRD 退出码 17）。"""
+    return f"project-{project}"
+
+
 def lock_resources(kind: str, project: str, gpu: str) -> tuple[str, ...]:
     """任务要拿的锁：同工程锁 + GPU 锁（GPU 类任务才拿）。
 
     顺序固定（先工程后 GPU），避免两个任务互相等锁。
     """
-    resources = [f"project-{project}"]
+    resources = [project_lock(project)]
     if is_gpu_kind(kind):
         resources.append(f"gpu-{gpu}")
     return tuple(resources)
@@ -360,12 +367,13 @@ def _apply_method(recipe: dict[str, Any], method: str) -> None:
         recipe["quantization_bit"] = quantization_bit
 
 
-def write_run_recipe(project_dir: Path, run_dir: Path, method: str | None = None) -> Path:
+def write_run_recipe(project_dir: Path, run_dir: Path, options: RunOptions | None = None) -> Path:
     """把工程配方复制进运行目录，output_dir 指向本次实验的 adapter 目录。
 
     引擎读的是副本：第二次训练不会覆盖第一次的 adapter（AGENTS §6.7 #3）。
     副本里还落两件事：模型 id 解析成本地快照、--method 覆盖微调方式。
     """
+    opts = options or RunOptions()
     source = llamafactory.recipe_path(project_dir)
     if not source.is_file():
         raise FtwError(f"缺少训练配方：{llamafactory.RECIPE_PATH}", hint="先 ftflow regenerate")
@@ -373,9 +381,11 @@ def write_run_recipe(project_dir: Path, run_dir: Path, method: str | None = None
     if not recipe:
         raise FtwError(f"训练配方不是映射：{source.name}", hint="检查 recipes/ 下的 yaml")
     recipe["output_dir"] = adapter_dir(run_dir)
-    _apply_model_snapshot(project_dir, recipe)
-    if method:
-        _apply_method(recipe, method)
+    # 远端训练不写本机快照路径：那个路径远端没有，远端按模型 id 自己解析。
+    if not opts.remote:
+        _apply_model_snapshot(project_dir, recipe)
+    if opts.method:
+        _apply_method(recipe, opts.method)
     target = run_dir / "recipe.yaml"
     target.write_text(yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return target
@@ -498,14 +508,16 @@ def prepare_run(
     """准备本次运行的目录、配方与命令（调用方须已持有工程锁）。"""
     opts = options or RunOptions()
     # 预检要在分配运行目录之前：拦下来就不留空目录。
-    if kind.startswith("train."):
+    # 远端训练不在本机跑，本机预检（引擎/GPU）与它无关，跳过。
+    if kind.startswith("train.") and not opts.remote:
         _require_preflight(project_dir, opts)
     run_dir = allocate_run_dir(project_dir)
     recipe: Path | None = None
     final_argv = list(argv or [])
     if kind.startswith("train."):
-        recipe = write_run_recipe(project_dir, run_dir, opts.method)
-        final_argv = _train_argv(project_dir, recipe, settings)
+        recipe = write_run_recipe(project_dir, run_dir, opts)
+        if not opts.remote:
+            final_argv = _train_argv(project_dir, recipe, settings)
     return RunContext(
         run_dir=run_dir,
         exp_id=run_dir.name,
@@ -753,7 +765,7 @@ def error_summary(project_dir: Path, job: jobs.Job) -> str | None:
     return "；".join(parts)
 
 
-def _elapsed_seconds(started_at: str | None) -> float:
+def elapsed_seconds(started_at: str | None) -> float:
     """这个任务已跑多少秒；没开始或时间戳坏了按 0 算。"""
     if not started_at:
         return 0.0
@@ -808,7 +820,7 @@ def job_metrics(root: Path, source: MetricSource) -> dict[str, Any]:
     epoch = metrics.get("epoch")
     if not isinstance(epoch, (int, float)):
         return metrics
-    elapsed = _elapsed_seconds(source.started_at)
+    elapsed = elapsed_seconds(source.started_at)
     total = _spec_epochs(root / "projects" / source.project)
     done = float(metrics.get("epoch_index") or 0) + float(epoch)
     progress = min(1.0, done / total)

@@ -3,18 +3,21 @@
 不做容器模拟：远端就是一台能 ssh 的机器（本机开 Remote Login 也算）。
 所有命令走 ssh 的 BatchMode，绝不交互式要密码；失败即报错，不自动重试。
 
-能力边界（模块 09 / PRD §10.4）：连通性探测、preflight、agent 安装与版本握手已实现；
-`target plan` 仍只打印命令不执行。主机指纹确认流程（`--accept-new-host-key`）与远程派发属后续。
+能力边界（模块 09 / PRD §10.4）：连通性探测、preflight、agent 安装与版本握手、
+任务派发与产物回收已实现；`target plan` 仍只打印命令不执行。
+主机指纹确认流程（`--accept-new-host-key`）属后续。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import ftflow
@@ -574,3 +577,208 @@ def status(root: Path, alias: str) -> dict[str, Any]:
     payload["alias"] = alias
     payload["unit"] = target.get("unit") or "nohup"
     return payload
+
+
+# ---------------------------------------------------------------------------
+# M5：任务派发与回收（US-DEPLOY-003）
+# ---------------------------------------------------------------------------
+
+# 远端任务目录：ssh 走 shell（$HOME 会展开），scp 走 SFTP（用 ~）。
+REMOTE_RUNS_DIR = "$HOME/.ftflow/runs"
+REMOTE_RUNS_DIR_SFTP = "~/.ftflow/runs"
+AGENT_TIMEOUT = 30
+POLL_INTERVAL_S = 5.0
+
+# 同步到远端的工程内容：代码、配方与数据版本（产物与实验目录不带过去）。
+SYNC_PATHS = (
+    "project.yaml",
+    "ftflow.lock",
+    "requirements.txt",
+    "build_data.py",
+    "eval.py",
+    "pipelines",
+    "recipes",
+    "train",
+    "serve",
+    "datasets/validated",
+    "datasets/processed",
+)
+
+
+def scp_from_argv(target: dict[str, Any], remote_source: str, local_destination: Path) -> list[str]:
+    """从远端拷回：选项与 ssh 一致，方向相反。"""
+    argv = ["scp", *_ssh_options(), "-P", str(target["port"])]
+    if target.get("key"):
+        argv += ["-i", target["key"]]
+    argv += ["-r", f"{target['user']}@{target['host']}:{remote_source}", str(local_destination)]
+    return argv
+
+
+def agent_call(
+    target: dict[str, Any],
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    timeout: int = AGENT_TIMEOUT,
+) -> dict[str, Any]:
+    """经 ssh 调远端 agent 的 HTTP 接口。
+
+    agent 只绑 127.0.0.1，控制面不开隧道：一条远端命令把请求打过去。
+    远端不一定有 curl，用它自己的 python + urllib。
+    """
+    port = int(target.get("agent_port") or 0)
+    if port <= 0:
+        raise FtwError(
+            "目标还没有 agent 端口",
+            code=EXIT_REMOTE_UNREACHABLE,
+            hint="先 ftflow deploy <target>",
+        )
+    url = f"http://127.0.0.1:{port}/{path.lstrip('/')}"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    script = (
+        "import json, urllib.error, urllib.request\n"
+        "try:\n"
+        f"    request = urllib.request.Request({url!r}, data={body!r}, method={method!r})\n"
+        "    print(urllib.request.urlopen(request, timeout=20).read().decode())\n"
+        "except urllib.error.HTTPError as exc:\n"
+        "    print(exc.read().decode())\n"
+        "except Exception as exc:\n"
+        "    print(json.dumps({'error': str(exc)}))\n"
+    )
+    python = str(target.get("python") or "python3")
+    completed = _run(
+        ssh_argv(target, f"{shlex.quote(python)} -c {shlex.quote(script)}"), timeout=timeout
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise FtwError(
+            f"远端 agent 调用失败：{detail[:120]}",
+            code=EXIT_REMOTE_UNREACHABLE,
+            hint=_failure_hint(EXIT_REMOTE_UNREACHABLE),
+        )
+    data = _parse_json(completed.stdout, "agent 调用")
+    if data.get("error"):
+        raise FtwError(
+            f"远端 agent 报错：{str(data['error'])[:120]}",
+            code=EXIT_REMOTE_VERIFY,
+            hint="看远端 agent 日志",
+        )
+    return data
+
+
+def dispatch_job(target: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    """派一个任务给远端 agent；进程在远端起，平台不持有它。"""
+    return agent_call(target, "POST", "/jobs", spec)
+
+
+def job_status(target: dict[str, Any], job_id: str) -> dict[str, Any]:
+    return agent_call(target, "GET", f"/jobs/{job_id}")
+
+
+def job_log(target: dict[str, Any], job_id: str, tail: int = 200_000) -> str:
+    return str(agent_call(target, "GET", f"/jobs/{job_id}/log?tail={tail}").get("log") or "")
+
+
+def job_manifest(target: dict[str, Any], job_id: str) -> list[dict[str, Any]]:
+    files = agent_call(target, "GET", f"/jobs/{job_id}/manifest").get("files")
+    return list(files) if isinstance(files, list) else []
+
+
+def stop_remote_job(target: dict[str, Any], job_id: str) -> dict[str, Any]:
+    return agent_call(target, "POST", f"/jobs/{job_id}/stop")
+
+
+# 任务 id 会进远端路径与 shell 命令：只放平台自己生成的字符，不接受外部拼接。
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def remote_run_dir(job_id: str) -> str:
+    """远端任务目录（shell 形式，$HOME 会展开）。"""
+    if not JOB_ID_RE.match(job_id):
+        raise FtwError(f"任务 id 非法：{job_id}", code=EXIT_ENV_PRECHECK,
+                       hint="任务 id 由平台生成，不接受外部拼接")
+    return f"{REMOTE_RUNS_DIR}/{job_id}"
+
+
+def remote_run_dir_sftp(job_id: str) -> str:
+    """远端任务目录（SFTP 形式，用 ~）：scp 不展开 $HOME。"""
+    return f"{REMOTE_RUNS_DIR_SFTP}/{job_id}"
+
+
+def sync_project(
+    target: dict[str, Any], project_dir: Path, job_id: str, extra: tuple[str, ...] = ()
+) -> list[str]:
+    """把工程同步到远端：同构目录 + 代码 + 数据版本（US-DEPLOY-003）。
+
+    每项按「先建父目录、再 scp 到父目录」走：scp 会把源的 basename 放进目标目录，
+    这样 datasets/processed 这类嵌套目录才能落到同样的相对位置。
+    """
+    synced: list[str] = []
+    for relative in (*SYNC_PATHS, *extra):
+        source = project_dir / relative
+        if not source.exists():
+            continue
+        parent = PurePosixPath(relative).parent.as_posix()
+        remote_parent = remote_run_dir(job_id) + ("" if parent == "." else f"/{parent}")
+        sftp_parent = remote_run_dir_sftp(job_id) + ("" if parent == "." else f"/{parent}")
+        # 双引号：$HOME 要展开；job id 已校验过，不含引号。
+        _remote_call(target, f'mkdir -p "{remote_parent}"')
+        completed = _run(
+            scp_argv(target, source, f"{sftp_parent}/"), timeout=INSTALL_TIMEOUT
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+            message = detail[-1] if detail else "scp 失败"
+            raise FtwError(
+                f"同步 {relative} 失败：{message}",
+                code=_failure_code(message),
+                hint=_failure_hint(_failure_code(message)),
+            )
+        synced.append(relative)
+    return synced
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fetch_artifacts(
+    target: dict[str, Any],
+    job_id: str,
+    project_dir: Path,
+    files: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """按 manifest 把产物拉回本地并校验 sha256。
+
+    缺失的重传；已有的不覆盖——哈希一致算已到位，不一致如实报冲突（AGENTS §2.3 #1）。
+    """
+    results: list[dict[str, Any]] = []
+    for row in files:
+        relative = str(row.get("path") or "")
+        expected = str(row.get("sha256") or "")
+        if not relative or not expected or relative.startswith("logs/"):
+            continue
+        local = project_dir / relative
+        if local.is_file():
+            actual = _sha256(local)
+            status = "skipped" if actual == expected else "conflict"
+            results.append({"path": relative, "status": status, "sha256": actual})
+            continue
+        local.parent.mkdir(parents=True, exist_ok=True)
+        completed = _run(
+            scp_from_argv(target, f"{remote_run_dir_sftp(job_id)}/{relative}", local),
+            timeout=INSTALL_TIMEOUT,
+        )
+        actual = _sha256(local) if local.is_file() else ""
+        results.append(
+            {
+                "path": relative,
+                "status": "ok" if completed.returncode == 0 and actual == expected else "mismatch",
+                "sha256": actual,
+            }
+        )
+    return results

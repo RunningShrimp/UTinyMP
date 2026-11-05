@@ -1,0 +1,282 @@
+"""远端派发与回收：同步、派发、轮询、拉产物与本地 JobStore（US-DEPLOY-003）。
+
+不碰真 ssh：远端那一侧用假实现替掉，断言平台这一侧做了什么。
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import ftflow
+from ftflow.core import jobs
+from ftflow.core.errors import FtwError
+from ftflow.core.workspace import new_project
+from ftflow.deploy import dispatch, remote
+
+
+class FakeRemote:
+    """假远端：按剧本回状态与产物，并记录平台发了什么。"""
+
+    def __init__(self, job_state: str = "succeeded", exit_code: int = 0) -> None:
+        self.job_state = job_state
+        self.exit_code = exit_code
+        self.running = True
+        self.version = ftflow.__version__
+        self.synced: list[str] = []
+        self.specs: list[dict[str, Any]] = []
+        self.log = "[train] fake\n{'loss': 0.5}\n"
+        self.files: list[dict[str, Any]] = []
+        self.fetched: list[dict[str, Any]] = []
+        self.sync_error: Exception | None = None
+
+    def get_remote(self, root: Path, alias: str) -> dict[str, Any]:
+        return {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None,
+                "agent_port": 41000, "python": "python3"}
+
+    def status(self, root: Path, alias: str) -> dict[str, Any]:
+        return {"running": self.running, "pid": 4321, "port": 41000,
+                "version": self.version}
+
+    def sync_project(self, target: dict[str, Any], project_dir: Path, job_id: str,
+                     extra: tuple[str, ...] = ()) -> list[str]:
+        if self.sync_error is not None:
+            raise self.sync_error
+        self.synced = [*remote.SYNC_PATHS, *extra]
+        return self.synced
+
+    def dispatch_job(self, target: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+        self.specs.append(spec)
+        return spec
+
+    def job_status(self, target: dict[str, Any], job_id: str) -> dict[str, Any]:
+        return {"id": job_id, "status": self.job_state, "exit_code": self.exit_code}
+
+    def job_log(self, target: dict[str, Any], job_id: str, tail: int = 0) -> str:
+        return self.log
+
+    def job_manifest(self, target: dict[str, Any], job_id: str) -> list[dict[str, Any]]:
+        return self.files
+
+    def fetch_artifacts(self, target: dict[str, Any], job_id: str, project_dir: Path,
+                        files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self.fetched = files
+        return [{"path": row["path"], "status": "ok"} for row in files]
+
+
+def _patch(monkeypatch: pytest.MonkeyPatch, fake: FakeRemote) -> None:
+    for name in ("get_remote", "status", "sync_project", "dispatch_job", "job_status",
+                 "job_log", "job_manifest", "fetch_artifacts"):
+        monkeypatch.setattr(remote, name, getattr(fake, name))
+
+
+@pytest.fixture()
+def project(workspace: Path) -> Path:
+    return new_project(workspace, "demo", "客服售后", None)
+
+
+def test_dispatch_syncs_dispatches_and_collects(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    assert job.status == "succeeded" and job.exit_code == 0
+    # 同步：代码、数据版本与本次运行目录都要上远端。
+    assert "datasets/validated" in fake.synced
+    assert "experiments/exp-001" in fake.synced
+    # 派发：命令是工程自带的薄封装，路径相对工程根（契约 G3）。
+    spec = fake.specs[0]
+    assert spec["command"] == [
+        "python3", "train/train.py", "--recipe", "experiments/exp-001/recipe.yaml"
+    ]
+    assert spec["workdir"].endswith(spec["id"])
+    assert spec["artifacts"] == ["artifacts/adapters/exp-001"]
+    # 回收：日志落到本地约定位置，远端上下文也留了痕。
+    log = (workspace / "state" / "logs" / f"{job.id}.log").read_text(encoding="utf-8")
+    assert "fake" in log
+    note = json.loads((project / "experiments" / "exp-001" / "remote.json").read_text(
+        encoding="utf-8"))
+    assert note["alias"] == "gpu" and note["remote_job_id"] == job.id
+    summary = json.loads((project / "experiments" / "exp-001" / "summary.json").read_text(
+        encoding="utf-8"))
+    assert summary["status"] == "succeeded"
+
+
+def test_remote_recipe_keeps_model_id_not_local_snapshot(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本机快照路径远端没有：配方里留模型 id，远端自己解析。"""
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+
+    dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    recipe = (project / "experiments" / "exp-001" / "recipe.yaml").read_text(encoding="utf-8")
+    assert "model_name_or_path" in recipe
+    assert str(workspace) not in recipe
+
+
+def test_failed_remote_job_marks_local_job_failed(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeRemote(job_state="failed", exit_code=3)
+    _patch(monkeypatch, fake)
+
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    assert job.status == "failed" and job.exit_code == 3
+    error = json.loads((project / "experiments" / "exp-001" / "error.json").read_text(
+        encoding="utf-8"))
+    assert error["exit_code"] == 3
+
+
+def test_sync_failure_does_not_leave_a_stuck_job(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """派不出去就别留一个永远 running 的任务：状态要如实。"""
+    fake = FakeRemote()
+    fake.sync_error = FtwError("scp 失败", code=13)
+    _patch(monkeypatch, fake)
+
+    with pytest.raises(FtwError):
+        dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    assert all(job.status != "running" for job in jobs.list_jobs(workspace))
+
+
+def test_agent_not_running_is_refused(workspace: Path, project: Path,
+                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeRemote()
+    fake.running = False
+    _patch(monkeypatch, fake)
+
+    with pytest.raises(FtwError) as caught:
+        dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    assert caught.value.code == 13
+    assert "deploy" in (caught.value.hint or "")
+
+
+def test_version_mismatch_is_refused(workspace: Path, project: Path,
+                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """协议不兼容就早失败，别把任务派过去。"""
+    fake = FakeRemote()
+    fake.version = "9.9.9"
+    _patch(monkeypatch, fake)
+
+    with pytest.raises(FtwError) as caught:
+        dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    assert caught.value.code == 18
+
+
+def test_detach_returns_immediately_and_collect_finishes(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeRemote()
+    fake.files = [{"path": "artifacts/adapters/exp-001/adapter_model.safetensors",
+                   "sha256": "abc", "size": 3}]
+    _patch(monkeypatch, fake)
+
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+
+    assert job.status == "running"
+    assert fake.specs and fake.specs[0]["id"] == job.id
+    # 还没收：远端产物没动过。
+    assert fake.fetched == []
+
+    fake.job_state = "succeeded"
+    result = dispatch.collect(workspace, "gpu", job.id)
+
+    assert result["status"] == "succeeded" and result["exit_code"] == 0
+    assert jobs.get_job(workspace, job.id).status == "succeeded"
+    assert fake.fetched[0]["path"].startswith("artifacts/adapters/")
+    # 日志也要拉回来：本地指标与折线都从它算。
+    log = (workspace / "state" / "logs" / f"{job.id}.log").read_text(encoding="utf-8")
+    assert "fake" in log
+
+
+def test_collect_while_running_keeps_job_running(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeRemote(job_state="running")
+    _patch(monkeypatch, fake)
+
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+    result = dispatch.collect(workspace, "gpu", job.id)
+
+    assert result["status"] == "running"
+    assert jobs.get_job(workspace, job.id).status == "running"
+
+
+def test_collect_fetches_missing_artifacts_only(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """缺的重传、有的不覆盖（AGENTS §2.3 #1）。"""
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    adapter = project / "artifacts" / "adapters" / "exp-001" / "adapter_model.safetensors"
+    adapter.parent.mkdir(parents=True, exist_ok=True)
+    adapter.write_text("old", encoding="utf-8")
+
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+    fake.job_state = "succeeded"
+    fake.files = [{"path": "artifacts/adapters/exp-001/adapter_model.safetensors",
+                   "sha256": "deadbeef", "size": 3}]
+    dispatch.collect(workspace, "gpu", job.id)
+
+    # 本地已有的没被动过：不覆盖已有产物。
+    assert adapter.read_text(encoding="utf-8") == "old"
+
+
+def test_cli_train_target_dispatches(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str]
+) -> None:
+    """一条命令派到远端：ftflow train <name> --target <alias>。"""
+    from ftflow.cli.main import main
+
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+
+    assert main(["train", "demo", "--target", "gpu"]) == 0
+
+    out = capsys.readouterr().out
+    assert "远端" in out and "succeeded" in out
+    assert fake.specs and fake.specs[0]["kind"] == "train"
+
+
+def test_cli_train_target_reports_remote_failure(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str]
+) -> None:
+    """远端失败要把退出码带回来，不要一律报成功。"""
+    from ftflow.cli.main import main
+
+    fake = FakeRemote(job_state="failed", exit_code=1)
+    _patch(monkeypatch, fake)
+
+    assert main(["train", "demo", "--target", "gpu"]) == 1
+    assert "failed" in capsys.readouterr().out
+
+
+def test_cli_target_collect(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ftflow.cli.main import main
+
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+    fake.job_state = "succeeded"
+
+    assert main(["target", "collect", "gpu", job.id]) == 0
+
+    assert "succeeded" in capsys.readouterr().out

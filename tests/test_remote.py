@@ -351,3 +351,134 @@ def test_unchanged_fast_path_respects_running_unit(workspace: Path,
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
     result = remote.deploy(workspace, "gpu", unit="nohup")
     assert result["action"] == "started" and result["unit"] == "nohup"
+
+
+# ---------------------------------------------------------------------------
+# M5：任务派发与回收
+# ---------------------------------------------------------------------------
+
+
+def _fake_scp(calls: list[list[str]], payload: bytes = b"payload"):
+    """假的 _run：记录调用；scp 拉回时把内容写到本地。"""
+
+    def fake_run(argv, timeout=None):
+        calls.append(argv)
+        if argv[0] == "scp" and len(argv) > 1 and argv[1].startswith("-"):
+            pass
+        if argv[0] == "scp" and ":" in argv[-2]:
+            local = Path(argv[-1])
+            local.parent.mkdir(parents=True, exist_ok=True)
+            local.write_bytes(payload)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    return fake_run
+
+
+def test_sync_project_keeps_relative_layout(tmp_path: Path,
+                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """同步后远端目录结构与本地一致：数据集还得在 datasets/ 下面。"""
+    project = tmp_path / "proj"
+    (project / "datasets" / "processed" / "v001").mkdir(parents=True)
+    (project / "train").mkdir()
+    (project / "experiments" / "exp-001").mkdir(parents=True)
+    (project / "project.yaml").write_text("x", encoding="utf-8")
+    calls: list[list[str]] = []
+    monkeypatch.setattr("ftflow.deploy.remote._run", _fake_scp(calls))
+
+    synced = remote.sync_project(
+        {"host": "h", "user": "u", "port": 22, "key": None},
+        project, "job-1", extra=("experiments/exp-001",),
+    )
+
+    assert "datasets/processed" in synced and "experiments/exp-001" in synced
+    destinations = [argv[-1] for argv in calls if argv[0] == "scp"]
+    assert any(item.endswith("~/.ftflow/runs/job-1/") for item in destinations)
+    assert any(item.endswith("~/.ftflow/runs/job-1/datasets/") for item in destinations)
+    assert any(item.endswith("~/.ftflow/runs/job-1/experiments/") for item in destinations)
+    # 远端建目录走 shell：$HOME 要展开，不能被单引号钉住。
+    mkdirs = [argv[-1] for argv in calls if argv[-1].startswith("mkdir -p")]
+    assert any('"$HOME/.ftflow/runs/job-1/datasets"' in command for command in mkdirs)
+
+
+def test_fetch_artifacts_keeps_existing_and_fetches_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """缺的重传、有的不覆盖：产物不能被远端版本悄悄顶掉（AGENTS §2.3 #1）。"""
+    calls: list[list[str]] = []
+    monkeypatch.setattr("ftflow.deploy.remote._run", _fake_scp(calls))
+    import hashlib
+
+    digest = hashlib.sha256(b"payload").hexdigest()
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "artifacts").mkdir()
+    (project / "artifacts" / "old.txt").write_text("keep", encoding="utf-8")
+    files = [
+        {"path": "artifacts/old.txt", "sha256": digest, "size": 7},
+        {"path": "artifacts/new.txt", "sha256": digest, "size": 7},
+    ]
+
+    results = remote.fetch_artifacts(
+        {"host": "h", "user": "u", "port": 22, "key": None}, "job-1", project, files
+    )
+
+    by_path = {row["path"]: row["status"] for row in results}
+    assert by_path["artifacts/old.txt"] == "conflict"
+    assert by_path["artifacts/new.txt"] == "ok"
+    assert (project / "artifacts" / "old.txt").read_text(encoding="utf-8") == "keep"
+    assert (project / "artifacts" / "new.txt").read_text(encoding="utf-8") == "payload"
+
+
+def test_fetch_artifacts_skips_matching_file(tmp_path: Path,
+                                             monkeypatch: pytest.MonkeyPatch) -> None:
+    """哈希一致说明已经到位：不重复拉。"""
+    import hashlib
+
+    calls: list[list[str]] = []
+    monkeypatch.setattr("ftflow.deploy.remote._run", _fake_scp(calls))
+    project = tmp_path / "proj"
+    (project / "artifacts").mkdir(parents=True)
+    (project / "artifacts" / "a.bin").write_bytes(b"payload")
+    digest = hashlib.sha256(b"payload").hexdigest()
+
+    results = remote.fetch_artifacts(
+        {"host": "h", "user": "u", "port": 22, "key": None}, "job-1", project,
+        [{"path": "artifacts/a.bin", "sha256": digest, "size": 7}],
+    )
+
+    assert results[0]["status"] == "skipped"
+    assert not [argv for argv in calls if argv[0] == "scp"]
+
+
+def test_agent_call_goes_through_remote_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    """agent 只绑 127.0.0.1：用远端自己的 python 打过去，不开隧道。"""
+    calls: list[list[str]] = []
+
+    def fake_run(argv, timeout=None):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout='{"id": "job-1"}', stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    payload = remote.dispatch_job(
+        {"host": "h", "user": "u", "port": 22, "key": None, "agent_port": 41000,
+         "python": "python3.12"},
+        {"id": "job-1", "command": ["python3", "train/train.py"]},
+    )
+
+    assert payload["id"] == "job-1"
+    command = calls[0][-1]
+    assert "python3.12" in command and "urllib.request.Request" in command
+    assert "http://127.0.0.1:41000/jobs" in command
+
+
+def test_agent_call_without_port_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(FtwError) as caught:
+        remote.job_status({"host": "h", "user": "u", "port": 22, "key": None}, "job-1")
+    assert caught.value.code == 13
+
+
+def test_remote_run_dir_rejects_injected_job_id() -> None:
+    """任务 id 会进远端路径与 shell 命令：外来字符直接拒。"""
+    with pytest.raises(FtwError):
+        remote.remote_run_dir("job-1; rm -rf /")
+    assert remote.remote_run_dir("job-20260101-120000-abcd").endswith("job-20260101-120000-abcd")

@@ -1,4 +1,4 @@
-"""远端 agent 运行时：版本、状态与 HTTP /health。"""
+"""远端 agent 运行时：版本、状态、HTTP /health 与任务派发接口。"""
 
 from __future__ import annotations
 
@@ -7,11 +7,29 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
+import pytest
+
 import ftflow
 from ftflow.agent import service
+
+
+def _sha256(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def _wait_for(predicate, timeout: float = 10.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def test_version_payload() -> None:
@@ -52,3 +70,166 @@ def test_serve_writes_state_and_answers_health(tmp_path: Path) -> None:
         process.terminate()
         process.wait(timeout=10)
     assert not (tmp_path / "agent.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# M5：任务派发接口
+# ---------------------------------------------------------------------------
+
+
+def test_job_runs_and_records_status_log_and_manifest(tmp_path: Path) -> None:
+    """起一个任务：状态、日志与产物清单都要能查回来。"""
+    workdir = tmp_path / "run"
+    workdir.mkdir()
+    payload = service.start_job(tmp_path, {
+        "id": "job-1",
+        "kind": "train",
+        "command": [sys.executable, "-c", "print('hello'); open('out.txt','w').write('x')"],
+        "workdir": str(workdir),
+        "artifacts": ["out.txt"],
+    })
+    assert payload["status"] == "running"
+
+    def finished() -> bool:
+        return service.job_status(tmp_path, "job-1").get("status") == "succeeded"
+
+    assert _wait_for(finished)
+    status = service.job_status(tmp_path, "job-1")
+    assert status["exit_code"] == 0
+    assert "hello" in service.read_log(tmp_path, "job-1")
+
+    manifest = service.job_manifest(tmp_path, "job-1")
+    rows = {row["path"]: row for row in manifest}
+    assert "out.txt" in rows
+    assert rows["out.txt"]["sha256"] == _sha256(b"x")
+    # 日志也在清单里，控制面据此把日志拉回去。
+    assert "logs/job-1.log" in rows
+
+
+def test_job_manifest_skips_paths_outside_workdir(tmp_path: Path) -> None:
+    """越出工作目录的产物不进清单：不能把远端任意文件拉回去。"""
+    workdir = tmp_path / "run"
+    workdir.mkdir()
+    (tmp_path / "secret.txt").write_text("s", encoding="utf-8")
+    service.start_job(tmp_path, {
+        "id": "job-2",
+        "command": [sys.executable, "-c", "pass"],
+        "workdir": str(workdir),
+        "artifacts": ["../secret.txt"],
+    })
+    manifest = service.job_manifest(tmp_path, "job-2")
+    assert all(not row["path"].endswith("secret.txt") for row in manifest)
+
+
+def test_stop_job_kills_a_running_task(tmp_path: Path) -> None:
+    """停任务：先 SIGTERM 整个进程组，宽限到了再强杀。"""
+    service.start_job(tmp_path, {
+        "id": "job-3",
+        "command": [sys.executable, "-c", "import time; time.sleep(120)"],
+        "workdir": str(tmp_path),
+    })
+    status = service.stop_job(tmp_path, "job-3")
+    assert status["status"] in {"failed", "succeeded"}
+    assert service.job_status(tmp_path, "job-3")["status"] != "running"
+
+
+def test_start_job_requires_id_and_command(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        service.start_job(tmp_path, {"command": []})
+    with pytest.raises(ValueError):
+        service.start_job(tmp_path, {"id": "x"})
+
+
+def test_path_prefix_prepends_to_path(tmp_path: Path) -> None:
+    """PATH_PREFIX 给 PATH 加前缀：引擎在独立 venv 里时，任务自己找得到。"""
+    service.start_job(tmp_path, {
+        "id": "job-env",
+        "command": [sys.executable, "-c", "import os; print(os.environ['PATH'])"],
+        "workdir": str(tmp_path),
+        "env": {"PATH_PREFIX": "/opt/venv/bin"},
+    })
+
+    def done() -> bool:
+        return service.job_status(tmp_path, "job-env").get("status") == "succeeded"
+
+    assert _wait_for(done)
+    assert service.read_log(tmp_path, "job-env").startswith("/opt/venv/bin")
+
+
+@pytest.fixture()
+def agent_port(tmp_path: Path):
+    """起一个真的 agent（子进程），产出它的端口。"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(ftflow.__file__).resolve().parents[1])
+    process = subprocess.Popen(
+        [sys.executable, "-m", "ftflow.agent.service", "--state", str(tmp_path),
+         "--serve", "--port", "0"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+    )
+    state_file = tmp_path / "agent.json"
+    assert _wait_for(state_file.is_file), "agent 没起来"
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    try:
+        yield int(state["port"])
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+def _call(port: int, path: str, payload: dict | None = None) -> tuple[int, dict]:
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(url, data=data, method="POST" if data else "GET")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            return response.status, json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read().decode())
+
+
+def test_http_job_api_round_trip(agent_port: int, tmp_path: Path) -> None:
+    """HTTP 接口：派任务、查状态、查日志、查清单、停任务。"""
+    code, job = _call(agent_port, "/jobs", {
+        "id": "job-http",
+        "command": [sys.executable, "-c", "print('http-job')"],
+        "workdir": str(tmp_path),
+        "artifacts": [],
+    })
+    assert code == 202 and job["id"] == "job-http"
+
+    def done() -> bool:
+        _, payload = _call(agent_port, "/jobs/job-http")
+        return payload.get("status") == "succeeded"
+
+    assert _wait_for(done)
+    _, status = _call(agent_port, "/jobs/job-http")
+    assert status["exit_code"] == 0
+    _, log = _call(agent_port, "/jobs/job-http/log")
+    assert "http-job" in log["log"]
+    _, manifest = _call(agent_port, "/jobs/job-http/manifest")
+    assert isinstance(manifest["files"], list)
+    _, listing = _call(agent_port, "/jobs")
+    assert any(row["id"] == "job-http" for row in listing["jobs"])
+    _, missing = _call(agent_port, "/jobs/nope")
+    assert missing == {"error": "job 不存在"}
+
+
+def test_http_stop_job(agent_port: int, tmp_path: Path) -> None:
+    _, job = _call(agent_port, "/jobs", {
+        "id": "job-stop",
+        "command": [sys.executable, "-c", "import time; time.sleep(120)"],
+        "workdir": str(tmp_path),
+    })
+    assert job["status"] == "running"
+    code, stopped = _call(agent_port, "/jobs/job-stop/stop", {})
+    assert code == 200
+    assert stopped["status"] != "running"
+
+
+def test_http_rejects_bad_body(agent_port: int) -> None:
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{agent_port}/jobs", data=b"not json", method="POST"
+    )
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        urllib.request.urlopen(request, timeout=5)
+    assert caught.value.code == 400

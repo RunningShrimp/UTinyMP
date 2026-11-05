@@ -59,7 +59,7 @@ from ftflow.core.workspace import (
     validate_project_file,
     workspace_root,
 )
-from ftflow.deploy import remote
+from ftflow.deploy import dispatch, remote
 from ftflow.supervisor import daemon as daemon_module
 from ftflow.supervisor import service
 from ftflow.supervisor.service import reap, start_detached
@@ -181,6 +181,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument(
         "--allow-cpu", action="store_true", help="没有 GPU 时也允许起跑（只做 CPU 冒烟）"
     )
+    p_train.add_argument(
+        "--target", default="", help="派到远程目标（别名）：ftflow target list 查看"
+    )
 
     p_save = add("save", "提交工程内的文本改动")
     p_save.add_argument("name", help="工程名")
@@ -245,10 +248,12 @@ def build_parser() -> argparse.ArgumentParser:
     d_build.add_argument("--to-training", action="store_true",
                          help="同时写 datasets/validated，训练可直接读")
 
-    p_remote = add("target", "远程目标：SSH 探测与 agent 安装")
+    p_remote = add("target", "远程目标：SSH 探测、agent 安装与产物回收")
     p_remote.add_argument("action",
-                          choices=["add", "list", "test", "remove", "plan", "deploy", "status"])
+                          choices=["add", "list", "test", "remove", "plan", "deploy", "status",
+                                   "collect"])
     p_remote.add_argument("alias", nargs="?", help="目标别名（list 时忽略）")
+    p_remote.add_argument("job_id", nargs="?", help="任务 id（collect 时用）")
     p_remote.add_argument("--host", default="", help="主机名或 IP")
     p_remote.add_argument("--user", default="root", help="SSH 用户，默认 root")
     p_remote.add_argument("--port", type=int, default=22, help="SSH 端口，默认 22")
@@ -796,6 +801,9 @@ def _cmd_train(args: argparse.Namespace) -> int:
         method=getattr(args, "method", None),
         allow_cpu=bool(getattr(args, "allow_cpu", False)),
     )
+    target_alias = getattr(args, "target", "")
+    if target_alias:
+        return _cmd_train_remote(args, root, project_dir, target_alias, options)
     kind, command, argv = runner.describe_train(project_dir)
     if getattr(args, "preflight", False):
         checks = runner.preflight(project_dir, options)
@@ -824,6 +832,32 @@ def _cmd_train(args: argparse.Namespace) -> int:
     if diagnosis:
         lines.append(diagnosis)
     _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"训练 {job.status}",
+          data=job.to_dict(), lines=lines)
+    return exit_code
+
+
+def _cmd_train_remote(
+    args: argparse.Namespace,
+    root: Path,
+    project_dir: Path,
+    alias: str,
+    options: runner.RunOptions,
+) -> int:
+    """远端派发：同步工程、派任务、收产物（US-DEPLOY-003）。"""
+    job = dispatch.dispatch_train(
+        root, project_dir, args.name, alias,
+        method=options.method, detach=bool(args.detach),
+    )
+    if args.detach:
+        lines = [f"job {job.id}  {job.status}", f"远端：{alias}",
+                 f"远端跑完后回收产物：ftflow target collect {alias} {job.id}"]
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="已派到远端",
+              data=job.to_dict(), lines=lines)
+        return EXIT_OK
+    exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
+    lines = [f"job {job.id}  {job.status}  exit={exit_code}", f"远端：{alias}",
+             f"日志：{job.log_path}（ftflow logs {job.id}）"]
+    _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"远端训练 {job.status}",
           data=job.to_dict(), lines=lines)
     return exit_code
 
@@ -1190,6 +1224,23 @@ def _cmd_remote(args: argparse.Namespace) -> int:
                  f"容器 {pre['runtime'] or '无'}  GPU {pre['gpu'] or '无'}"]
         _emit(args.as_json, ok=True, code=EXIT_OK, message=f"agent {result['status']}",
               data=result, lines=lines)
+        return EXIT_OK
+    if args.action == "collect":
+        if not args.job_id:
+            raise FtwError(
+                "collect 需要任务 id",
+                hint=f"ftflow target collect {args.alias} <job-id>",
+            )
+        result = dispatch.collect(root, args.alias, args.job_id)
+        files = result.get("files") or []
+        fetched = sum(1 for row in files if row.get("status") == "ok")
+        lines = [f"job {result['job_id']}  {result['status']}  exit={result['exit_code']}",
+                 f"回传产物：{fetched}/{len(files)} 个文件"]
+        for row in files:
+            if row.get("status") != "ok":
+                lines.append(f"  {row.get('status')}  {row.get('path')}")
+        _emit(args.as_json, ok=result["status"] != "failed", code=EXIT_OK,
+              message=f"远端任务 {result['status']}", data=result, lines=lines)
         return EXIT_OK
     target = remote.get_remote(root, args.alias)
     commands = remote.install_plan(target, Path.cwd())
