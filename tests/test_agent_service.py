@@ -121,6 +121,24 @@ def test_job_manifest_skips_paths_outside_workdir(tmp_path: Path) -> None:
     assert all(not row["path"].endswith("secret.txt") for row in manifest)
 
 
+def test_exit_code_survives_an_agent_restart(tmp_path: Path) -> None:
+    """agent 重启后拿不到子进程退出码：靠落盘的退出文件还原终态。"""
+    service.start_job(tmp_path, {
+        "id": "job-restart",
+        "command": [sys.executable, "-c", "import sys; sys.exit(3)"],
+        "workdir": str(tmp_path),
+    })
+
+    def done() -> bool:
+        return service.job_status(tmp_path, "job-restart").get("status") == "failed"
+
+    assert _wait_for(done)
+    # 模拟 agent 重启：进程表空了，只能看 pid 与退出文件。
+    service._PROCS.clear()
+    status = service.job_status(tmp_path, "job-restart")
+    assert status["status"] == "failed" and status["exit_code"] == 3
+
+
 def test_stop_job_kills_a_running_task(tmp_path: Path) -> None:
     """停任务：先 SIGTERM 整个进程组，宽限到了再强杀。"""
     service.start_job(tmp_path, {

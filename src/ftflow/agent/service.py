@@ -98,6 +98,15 @@ def status_payload(state_dir: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _wrapped_argv(job_id: str, state_dir: Path, command: list[str]) -> list[str]:
+    """用一层 sh 包住命令：退出码落盘，agent 重启后仍读得到。
+
+    子进程的退出码只有它的父进程拿得到；agent 挂了重启就拿不到了。
+    """
+    wrapper = '"$@"; code=$?; printf "%s" "$code" > "$0"; exit $code'
+    return ["/bin/sh", "-c", wrapper, str(_exit_file(state_dir, job_id)), *command]
+
+
 def _job_file(state_dir: Path, job_id: str) -> Path:
     return state_dir / JOBS_DIR / f"{job_id}.json"
 
@@ -138,6 +147,22 @@ def _job_env(spec: dict[str, Any]) -> dict[str, str]:
     return env
 
 
+def _exit_file(state_dir: Path, job_id: str) -> Path:
+    return state_dir / JOBS_DIR / f"{job_id}.exit"
+
+
+def _read_exit_code(state_dir: Path, job_id: str) -> int | None:
+    """任务的真实退出码：agent 重启后子进程没了，只能从落盘的文件读。"""
+    path = _exit_file(state_dir, job_id)
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
 def start_job(state_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
     """起一个任务：独立进程组，日志落盘，状态记在 jobs/<id>.json。"""
     job_id = str(spec.get("id") or "").strip()
@@ -152,7 +177,7 @@ def start_job(state_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
     handle = log_path.open("wb")
     try:
         process = subprocess.Popen(
-            [str(part) for part in command],
+            _wrapped_argv(job_id, state_dir, [str(part) for part in command]),
             cwd=str(workdir),
             env=env,
             stdout=handle,
@@ -196,9 +221,19 @@ def job_status(state_dir: Path, job_id: str) -> dict[str, Any]:
             payload["finished_at"] = payload.get("finished_at") or _now()
             _write_job(state_dir, job_id, payload)
         return payload
-    # agent 重启过：只认 pid 还在不在，退出码不猜。
+    # agent 重启过：进程还在就还在；退出了就按落盘的退出码算终态。
     if payload.get("status") == "running":
-        payload["status"] = "running" if _pid_alive(int(payload.get("pid") or 0)) else "lost"
+        if _pid_alive(int(payload.get("pid") or 0)):
+            payload["status"] = "running"
+        else:
+            code = _read_exit_code(state_dir, job_id)
+            if code is None:
+                payload["status"] = "lost"
+            else:
+                payload["status"] = "succeeded" if code == 0 else "failed"
+                payload["exit_code"] = code
+                payload["finished_at"] = payload.get("finished_at") or _now()
+                _write_job(state_dir, job_id, payload)
     return payload
 
 
