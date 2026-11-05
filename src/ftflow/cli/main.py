@@ -1217,7 +1217,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
         pre = result["preflight"]
         lines = [f"{args.alias}：{result['status']}（{result['action']}）",
                  f"python：{result['python']}",
-                 f"agent：127.0.0.1:{result['port']}（经 SSH 隧道访问，不对外监听）",
+                 f"agent：127.0.0.1:{result['port']}（控制面经 ssh 远端命令访问，不对外监听）",
                  f"托管：{result.get('unit', 'nohup')}",
                  f"环境：{pre['system']} {pre['arch']}  "
                  f"磁盘 {pre['disk_kb'] // 1024} MiB  "
