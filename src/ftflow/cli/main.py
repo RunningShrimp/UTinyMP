@@ -33,6 +33,7 @@ from ftflow.core import (
     importer,
     jobs,
     logs,
+    models,
     overview,
     registry,
     report,
@@ -269,6 +270,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_audit = add("audit", "训练集与评测集重叠审计，重叠时退出码 11")
     p_audit.add_argument("name", help="工程名")
+
+    p_pull = add("pull", "下载模型到工作区缓存")
+    p_pull.add_argument("name", help="工程名")
+    p_pull.add_argument(
+        "--model", action="store_true", help="下载 Spec 里 model.id 指向的模型（US-DATA-006）"
+    )
 
     p_data = add("data", "数据：画像")
     data_sub = p_data.add_subparsers(dest="data_command", required=True)
@@ -1237,6 +1244,33 @@ def _cmd_image(args: argparse.Namespace) -> int:
     raise FtwError(f"未知动作：{args.action}", hint="当前只支持 build")
 
 
+def _cmd_pull(args: argparse.Namespace) -> int:
+    """把模型下到工作区缓存：训练前解析模型快照时找的就是这里。"""
+    if not args.model:
+        raise FtwError(
+            "当前只支持 --model",
+            code=EXIT_CONFIG,
+            hint="ftflow pull <name> --model",
+        )
+    project_dir = _project_dir(args.name)
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        raise FtwError(f"工程 Spec 校验不过：{errors[0].message}", code=EXIT_CONFIG)
+    cache_root = _project_root() / "cache"
+    result = models.pull(project.model.id, project.model.source, cache_root)
+    size_mb = round(result["bytes"] / 1024 / 1024, 1)
+    lines = [
+        f"模型已就位：{result['path']}",
+        f"{result['files']} 个文件、{size_mb} MiB；缓存根 {result['cache_dir']}",
+        f"下一步：ftflow train {args.name}",
+    ]
+    if result["skipped"]:
+        lines.insert(1, "缓存里已有（ModelScope 校验后跳过下载）")
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"模型已就位：{result['path']}",
+          data=result, lines=lines)
+    return EXIT_OK
+
+
 def _cmd_data(args: argparse.Namespace) -> int:
     if args.data_command == "profile":
         return _cmd_data_profile(args)
@@ -1575,6 +1609,7 @@ def main(argv: list[str] | None = None) -> int:
         "audit": _cmd_audit,
         "report": _cmd_report,
         "data": _cmd_data,
+        "pull": _cmd_pull,
         "agent": _cmd_agent,
         "save": _cmd_save,
         "archive": _cmd_archive,

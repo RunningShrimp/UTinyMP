@@ -4,6 +4,10 @@ Spec 里写的是模型 id（如 `Qwen/Qwen2.5-0.5B-Instruct`），但训练真�
 一份确定的权重。解析到本地快照后，实验目录里的配方副本写的是路径，
 命令凭证也记下这份路径——事后能说清「这次跑的是哪份权重」。
 
+两条来源：
+- 平台 pull 出来的缓存（`<workspace>/cache`，布局与 ModelScope 缓存一致）
+- 工具自己的缓存（ModelScope / HuggingFace）
+
 解析不到不拦：本地没有就让引擎自己去下载（模型源不可达由引擎报错），
 命令凭证里 `local: false` 如实记着。
 """
@@ -11,13 +15,21 @@ Spec 里写的是模型 id（如 `Qwen/Qwen2.5-0.5B-Instruct`），但训练真�
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 from pathlib import Path
+from typing import Any
+
+from ftflow.core.errors import FtwError
 
 MODELSCOPE_CACHE_ENV = "MODELSCOPE_CACHE"
 HF_HOME_ENV = "HF_HOME"
 HF_HUB_CACHE_ENV = "HF_HUB_CACHE"
 DEFAULT_MODELSCOPE_CACHE = "~/.cache/modelscope"
 DEFAULT_HF_HOME = "~/.cache/huggingface"
+# 来源不可达（PRD §10.4 的 4）。
+EXIT_SOURCE = 4
+DOWNLOAD_TIMEOUT_S = 3600
 
 
 def _modelscope_cache() -> Path:
@@ -52,10 +64,20 @@ def _newest_snapshot(snapshots: Path) -> Path | None:
     return max(candidates, key=_mtime)
 
 
-def resolve_snapshot(model_id: str, source: str) -> Path | None:
+def platform_cache(project_dir: Path) -> Path | None:
+    """工程所在工作区的 pull 缓存根（`<workspace>/cache`）；不在工作区里就返回 None。"""
+    if project_dir.parent.name != "projects":
+        return None
+    return project_dir.parent.parent / "cache"
+
+
+def resolve_snapshot(
+    model_id: str, source: str, pull_cache: Path | None = None
+) -> Path | None:
     """把模型 id 解析成本地快照目录；本地没有就返回 None。
 
     已经是本地路径的 id 原样返回；其余按来源去对应缓存里找。
+    pull_cache 是平台 pull 出来的缓存根（`<workspace>/cache`），优先于工具自己的缓存。
     """
     candidate = Path(model_id).expanduser()
     if candidate.is_dir():
@@ -63,7 +85,74 @@ def resolve_snapshot(model_id: str, source: str) -> Path | None:
     # 缓存目录用 Org--Name 命名（两个来源都是这个约定）。
     slug = model_id.replace("/", "--")
     if source == "modelscope":
-        return _newest_snapshot(_modelscope_cache() / "models" / slug / "snapshots")
+        roots = [_modelscope_cache() / "models"]
+        if pull_cache is not None:
+            roots.insert(0, pull_cache / "models")
+        for root in roots:
+            found = _newest_snapshot(root / slug / "snapshots")
+            if found is not None:
+                return found
+        return None
     if source == "hf":
         return _newest_snapshot(_hf_cache() / f"models--{slug}" / "snapshots")
     return None
+
+
+def _snapshot_stats(snapshot: Path) -> dict[str, Any]:
+    """快照里的文件数与总大小：给用户看落了多少东西。"""
+    files = [path for path in snapshot.rglob("*") if path.is_file()]
+    return {"files": len(files), "bytes": sum(path.stat().st_size for path in files)}
+
+
+def pull(model_id: str, source: str, cache_root: Path) -> dict[str, Any]:
+    """把模型拉到平台缓存（`<workspace>/cache`），返回落点与统计。
+
+    断点续传与「已在缓存就校验后跳过」都交给 ModelScope 官方 CLI：
+    它自己按缓存校验文件，缺什么补什么。
+    """
+    if source != "modelscope":
+        hint = (
+            "模型已经是本机路径，不用 pull"
+            if source == "local"
+            else "把 Spec 的 model.source 改成 modelscope，或手动把权重放到本地缓存里"
+        )
+        raise FtwError(f"暂不支持从 {source} 拉模型", code=EXIT_SOURCE, hint=hint)
+    binary = shutil.which("modelscope")
+    if binary is None:
+        raise FtwError(
+            "本机没有 modelscope 命令，拉不了模型",
+            code=EXIT_SOURCE,
+            hint="pip install modelscope 后重试",
+        )
+    slug = model_id.replace("/", "--")
+    existed = (cache_root / "models" / slug / "snapshots").is_dir()
+    completed = subprocess.run(
+        [binary, "download", "--model", model_id, "--cache-dir", str(cache_root)],
+        capture_output=True,
+        text=True,
+        timeout=DOWNLOAD_TIMEOUT_S,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()[-200:]
+        raise FtwError(
+            f"ModelScope 拉取失败：{model_id}",
+            code=EXIT_SOURCE,
+            hint=detail or "看 modelscope download 的输出",
+        )
+    snapshot = _newest_snapshot(cache_root / "models" / slug / "snapshots")
+    if snapshot is None:
+        raise FtwError(
+            f"拉完了但找不到快照：{model_id}",
+            code=EXIT_SOURCE,
+            hint="看 modelscope download 的输出，确认缓存目录",
+        )
+    stats = _snapshot_stats(snapshot)
+    return {
+        "id": model_id,
+        "source": source,
+        "path": str(snapshot),
+        "cache_dir": str(cache_root),
+        "skipped": existed,
+        **stats,
+    }

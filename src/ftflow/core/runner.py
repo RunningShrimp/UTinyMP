@@ -313,12 +313,15 @@ def adapter_dir(run_dir: Path) -> str:
 def _apply_model_snapshot(project_dir: Path, recipe: dict[str, Any]) -> None:
     """把 Spec 里的模型 id 解析成本地快照，解析到了就写进配方副本。
 
+    先找平台 pull 出来的缓存（<workspace>/cache），再找工具自己的缓存。
     解析不到就保留原 id，交给引擎自己下载——本地没缓存不是错误。
     """
     project, errors = load_project(project_dir / "project.yaml")
     if errors:
         return
-    snapshot = models.resolve_snapshot(project.model.id, project.model.source)
+    snapshot = models.resolve_snapshot(
+        project.model.id, project.model.source, models.platform_cache(project_dir)
+    )
     if snapshot is not None:
         recipe["model_name_or_path"] = str(snapshot)
 

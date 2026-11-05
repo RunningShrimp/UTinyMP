@@ -1,0 +1,182 @@
+"""ftflow pull --model：把模型下到工作区缓存，训练解析时找的就是这里（US-DATA-006）。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from ftflow.cli.main import main
+from ftflow.core import models
+
+MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
+SLUG = MODEL_ID.replace("/", "--")
+
+
+def fake_modelscope(tmp_path: Path, exit_code: int = 0) -> Path:
+    """假的 modelscope CLI：按 --cache-dir 造出 ModelScope 那套缓存布局。"""
+    path = tmp_path / "modelscope"
+    path.write_text(
+        "#!/bin/sh\n"
+        'cache=""; model=""\n'
+        'while [ $# -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    --cache-dir) cache="$2"; shift 2 ;;\n'
+        '    --model) model="$2"; shift 2 ;;\n'
+        '    *) shift ;;\n'
+        "  esac\n"
+        "done\n"
+        'slug=$(echo "$model" | sed "s|/|--|")\n'
+        'mkdir -p "$cache/models/$slug/snapshots/master"\n'
+        'echo "{}" > "$cache/models/$slug/snapshots/master/config.json"\n'
+        f"exit {exit_code}\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def make_project(workspace: Path) -> Path:
+    assert main(["new", "demo"]) == 0
+    return workspace / "projects" / "demo"
+
+
+def test_pull_downloads_into_workspace_cache(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """模型下到 <workspace>/cache/models/<Org>--<Name>/snapshots/ 下。"""
+    make_project(workspace)
+    monkeypatch.setattr(models.shutil, "which", lambda name: str(fake_modelscope(tmp_path)))
+
+    assert main(["pull", "demo", "--model"]) == 0
+
+    snapshot = workspace / "cache" / "models" / SLUG / "snapshots" / "master"
+    assert (snapshot / "config.json").is_file()
+
+
+def test_pull_reports_snapshot_path(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """输出要给用户看得见的落点路径。"""
+    make_project(workspace)
+    monkeypatch.setattr(models.shutil, "which", lambda name: str(fake_modelscope(tmp_path)))
+
+    assert main(["pull", "demo", "--model"]) == 0
+
+    out = capsys.readouterr().out
+    assert "snapshots/master" in out
+    assert "ftflow train demo" in out
+
+
+def test_pull_makes_model_resolvable_for_training(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pull 出来的模型，训练解析时要能找到它（工具自己的缓存里没有）。"""
+    project = make_project(workspace)
+    monkeypatch.setattr(models.shutil, "which", lambda name: str(fake_modelscope(tmp_path)))
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "empty"))
+
+    assert main(["pull", "demo", "--model"]) == 0
+
+    found = models.resolve_snapshot(
+        MODEL_ID, "modelscope", models.platform_cache(project)
+    )
+    assert found is not None
+    assert found.name == "master"
+
+
+def test_pull_without_model_flag_is_rejected(workspace: Path) -> None:
+    make_project(workspace)
+
+    assert main(["pull", "demo"]) != 0
+
+
+def test_pull_without_modelscope_cli_fails(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本机没装 modelscope 就退 4，并说清怎么装。"""
+    make_project(workspace)
+    monkeypatch.setattr(models.shutil, "which", lambda name: None)
+
+    assert main(["pull", "demo", "--model"]) == 4
+
+
+def test_pull_reports_download_failure(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """下载失败退 4，不留半个快照当成功。"""
+    make_project(workspace)
+    monkeypatch.setattr(
+        models.shutil, "which", lambda name: str(fake_modelscope(tmp_path, exit_code=1))
+    )
+
+    assert main(["pull", "demo", "--model"]) == 4
+
+
+def test_pull_supports_only_modelscope_source(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """hf 源还没接：说清楚，不装成下过了。"""
+    project = make_project(workspace)
+    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
+    spec["model"]["source"] = "hf"
+    (project / "project.yaml").write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    monkeypatch.setattr(models.shutil, "which", lambda name: str(fake_modelscope(tmp_path)))
+
+    assert main(["pull", "demo", "--model"]) == 4
+
+
+def test_training_uses_the_pulled_model(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_engine: Path
+) -> None:
+    """pull 之后，训练用的就是工作区缓存里那一份（工具自己的缓存是空的）。"""
+    project = make_project(workspace)
+    monkeypatch.setattr(models.shutil, "which", lambda name: str(fake_modelscope(tmp_path)))
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "empty"))
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_engine))
+
+    assert main(["pull", "demo", "--model"]) == 0
+    assert main(["train", "demo"]) == 0
+
+    recipe = yaml.safe_load(
+        (project / "experiments" / "exp-001" / "recipe.yaml").read_text(encoding="utf-8")
+    )
+    assert recipe["model_name_or_path"].endswith("snapshots/master")
+    assert str(workspace / "cache") in recipe["model_name_or_path"]
+
+
+def test_pull_local_source_says_no_need(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """source: local 的模型本来就在本机：说清不用 pull，别教人改 source。"""
+    project = make_project(workspace)
+    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
+    spec["model"]["source"] = "local"
+    (project / "project.yaml").write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    monkeypatch.setattr(models.shutil, "which", lambda name: str(fake_modelscope(tmp_path)))
+
+    assert main(["pull", "demo", "--model"]) == 4
+    assert "不用 pull" in capsys.readouterr().err
+
+
+def test_pull_json_output_has_path(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """--json 给结构化字段，方便脚本接。"""
+    make_project(workspace)
+    capsys.readouterr()  # 清掉 new 的输出，只留 pull 的信封
+    monkeypatch.setattr(models.shutil, "which", lambda name: str(fake_modelscope(tmp_path)))
+
+    assert main(["--json", "pull", "demo", "--model"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["id"] == MODEL_ID
+    assert payload["data"]["path"].endswith("snapshots/master")
+    assert payload["data"]["files"] >= 1

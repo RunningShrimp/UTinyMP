@@ -42,6 +42,18 @@ def raw_file(tmp_path: Path) -> Path:
 
 
 @pytest.fixture()
+def fake_engine(tmp_path: Path) -> Path:
+    """假的 llamafactory-cli：打印参数后按约定退出。
+
+    shebang 是 /bin/sh（不是 python）：引擎解释器查不到，方法预检不拦。
+    """
+    path = tmp_path / "llamafactory-cli"
+    path.write_text('#!/bin/sh\necho "fake-train $@"\nexit 0\n', encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+@pytest.fixture()
 def demo(workspace: Path, raw_file: Path) -> Path:
     """带数据的工程：ftflow new --data 之后画像与生成说明已经在位。"""
     assert main(["new", "demo", "--goal", "客服问答", "--data", str(raw_file)]) == 0
