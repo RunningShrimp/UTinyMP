@@ -112,6 +112,24 @@ class ResumePlan:
     detail: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class Check:
+    """一项预检结果：过没过、为什么、怎么办。"""
+
+    code: str
+    ok: bool
+    message: str
+    hint: str = ""
+
+
+@dataclass(frozen=True)
+class RunOptions:
+    """本次运行的选项：微调方式覆盖与是否允许没有 GPU。"""
+
+    method: str | None = None
+    allow_cpu: bool = False
+
+
 def _as_text(chunk: str | bytes | None) -> str:
     if chunk is None:
         return ""
@@ -389,20 +407,22 @@ def _effective_method(project_dir: Path, override: str | None) -> str | None:
     return llamafactory.method_of_recipe(_read_recipe(llamafactory.recipe_path(project_dir)))
 
 
-def preflight_method(project_dir: Path, method: str | None) -> None:
+def _method_check(project_dir: Path, options: RunOptions) -> Check:
     """方法预检：这个微调方式在当前环境里跑不起来就提前说清楚。
 
     别等引擎跑到一半才炸——qlora 缺 bitsandbytes 这类问题，几分钟起步的
     训练跑到量化那步才报错，白等（PRD US-RUN-004 预检）。
     """
+    method = _effective_method(project_dir, options.method)
     if not method:
-        return
+        return Check("METHOD", True, "认不出微调方式，跳过方法预检")
     problem = llamafactory.method_problem(method)
     if not problem:
-        return
-    raise FtwError(
+        return Check("METHOD", True, f"微调方式 {method} 在当前环境里可用")
+    return Check(
+        "METHOD",
+        False,
         problem,
-        code=PREFLIGHT_EXIT,
         hint=(
             f"装 {llamafactory.QLORA_PACKAGE}（CUDA 轮子），"
             f"或改用 lora：ftflow train {project_dir.name} --method lora"
@@ -410,22 +430,78 @@ def preflight_method(project_dir: Path, method: str | None) -> None:
     )
 
 
+def _engine_check(project_dir: Path) -> Check:
+    """引擎检查：版本要与工程钉的一致，对不上就拒并给安装命令。"""
+    name, locked = generator.locked_engine(project_dir)
+    status, message = llamafactory.version_status(name, locked)
+    if status == "mismatch":
+        return Check("ENGINE_MISMATCH", False, message, llamafactory.install_command(locked))
+    if status == "missing":
+        return Check(
+            "NO_ENGINE",
+            False,
+            message,
+            "在训练环境安装 LLaMA-Factory，或设置 FTFLOW_LLAMAFACTORY 指向可执行文件",
+        )
+    return Check("ENGINE", True, message)
+
+
+def _gpu_check(options: RunOptions) -> Check:
+    """没有加速器就别起跑：CPU 冒烟要显式 --allow-cpu（PRD §10.4 退出码 10）。"""
+    available = llamafactory.has_gpu()
+    if available is None:
+        return Check("NO_GPU", True, "查不到加速器信息，跳过 GPU 检查")
+    if available:
+        return Check("NO_GPU", True, "有可用加速器")
+    if options.allow_cpu:
+        return Check("NO_GPU", True, "没有加速器，按 --allow-cpu 只做 CPU 冒烟")
+    return Check(
+        "NO_GPU",
+        False,
+        "没有可用 GPU（CUDA 与 Apple MPS 都不可用）",
+        "换到有卡的机器，或加 --allow-cpu 只做 CPU 冒烟",
+    )
+
+
+def preflight(project_dir: Path, options: RunOptions | None = None) -> list[Check]:
+    """起跑前预检：方法、引擎、GPU 三项（PRD US-RUN-004）。
+
+    顺序按「便宜且致命」排：先看方法与引擎，再看硬件。
+    """
+    opts = options or RunOptions()
+    return [
+        _method_check(project_dir, opts),
+        _engine_check(project_dir),
+        _gpu_check(opts),
+    ]
+
+
+def _require_preflight(project_dir: Path, options: RunOptions) -> None:
+    """预检不过就别起跑：环境不够时早失败比跑一半炸好。"""
+    failed = [check for check in preflight(project_dir, options) if not check.ok]
+    if not failed:
+        return
+    first = failed[0]
+    raise FtwError(f"{first.code}：{first.message}", code=PREFLIGHT_EXIT, hint=first.hint)
+
+
 def prepare_run(
     project_dir: Path,
     kind: str,
     argv: list[str] | None,
     settings: RuntimeSettings,
-    method: str | None = None,
+    options: RunOptions | None = None,
 ) -> RunContext:
     """准备本次运行的目录、配方与命令（调用方须已持有工程锁）。"""
+    opts = options or RunOptions()
     # 预检要在分配运行目录之前：拦下来就不留空目录。
     if kind.startswith("train."):
-        preflight_method(project_dir, _effective_method(project_dir, method))
+        _require_preflight(project_dir, opts)
     run_dir = allocate_run_dir(project_dir)
     recipe: Path | None = None
     final_argv = list(argv or [])
     if kind.startswith("train."):
-        recipe = write_run_recipe(project_dir, run_dir, method)
+        recipe = write_run_recipe(project_dir, run_dir, opts.method)
         final_argv = _train_argv(project_dir, recipe, settings)
     return RunContext(
         run_dir=run_dir,
@@ -805,7 +881,7 @@ def execute(
     kind: str,
     command: str,
     argv: list[str],
-    method: str | None = None,
+    options: RunOptions | None = None,
 ) -> jobs.Job:
     """跑一次子进程，收输出、落日志、透传退出码。
 
@@ -817,7 +893,7 @@ def execute(
         reject_concurrent(root, name)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"
-        run = prepare_run(project_dir, kind, argv, settings, method=method)
+        run = prepare_run(project_dir, kind, argv, settings, options=options)
         jobs.create_job(
             root,
             job_id,
@@ -1036,9 +1112,14 @@ def run_build(root: Path, project_dir: Path, name: str, use_container: bool = Fa
     return execute(root, project_dir, name, kind, command, argv)
 
 
-def run_train(root: Path, project_dir: Path, name: str) -> jobs.Job:
+def run_train(
+    root: Path,
+    project_dir: Path,
+    name: str,
+    options: RunOptions | None = None,
+) -> jobs.Job:
     kind, command, argv = describe_train(project_dir)
-    return execute(root, project_dir, name, kind, command, argv)
+    return execute(root, project_dir, name, kind, command, argv, options=options)
 
 
 def run_eval(root: Path, project_dir: Path, name: str) -> jobs.Job:

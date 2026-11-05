@@ -132,7 +132,7 @@ def start_detached(
     *,
     argv: list[str] | None = None,
     port: int | None = None,
-    method: str | None = None,
+    options: runner.RunOptions | None = None,
 ) -> jobs.Job:
     """起一个独立会话的后台 Worker；立即返回 running 的 Job。
 
@@ -153,7 +153,7 @@ def start_detached(
         port_value = port if port is not None else runner.port_from_command(command)
         if kind == runner.KIND_SERVE and port_value is not None:
             base_argv = runner.serve_argv(project_dir, port_value)
-        run = runner.prepare_run(project_dir, kind, base_argv, settings, method=method)
+        run = runner.prepare_run(project_dir, kind, base_argv, settings, options=options)
         jobs.create_job(
             root,
             job_id,

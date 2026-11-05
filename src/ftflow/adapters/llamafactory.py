@@ -25,6 +25,8 @@ VERSION_TIMEOUT_S = 10
 # QLoRA 的 4 位量化由 bitsandbytes 提供；缺它引擎会在跑到一半时才炸。
 QLORA_PACKAGE = "bitsandbytes"
 MODULE_CHECK_TIMEOUT_S = 30
+# 探测加速器与引擎安装状态的超时：只是问一句，不该卡住预检。
+PROBE_TIMEOUT_S = 20
 
 
 def binary() -> str:
@@ -191,6 +193,92 @@ def method_problem(method: str) -> str | None:
         f"qlora 需要 {QLORA_PACKAGE}（4 位量化），"
         f"但训练环境 {interpreter} 里没有装"
     )
+
+
+def engine_present() -> bool:
+    """引擎可执行文件在不在：override 指到了不存在的文件也算不在。"""
+    override = os.environ.get(ENV_BINARY)
+    if override:
+        return Path(override).is_file()
+    return shutil.which(BINARY) is not None
+
+
+def _lists_gpu() -> bool:
+    """nvidia-smi 能不能列出至少一块卡（驱动在但没卡也要认出来）。"""
+    try:
+        completed = subprocess.run(
+            ["nvidia-smi", "-L"],
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0 and bool(completed.stdout.strip())
+
+
+def has_gpu() -> bool | None:
+    """这台机器有没有可用加速器：True 有、False 确定没有、None 查不出来。
+
+    nvidia-smi 能列出卡就是有 CUDA；否则问引擎解释器里的 torch——CUDA 与
+    Apple MPS 都算加速器。查不出来返回 None：探测失败不该拦下训练。
+    """
+    if shutil.which("nvidia-smi") and _lists_gpu():
+        return True
+    interpreter = engine_python()
+    if interpreter is None:
+        return None
+    code = (
+        "import torch;"
+        "mps=getattr(torch.backends,'mps',None);"
+        "print(int(bool(torch.cuda.is_available()) or bool(mps and mps.is_available())))"
+    )
+    try:
+        completed = subprocess.run(
+            [interpreter, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    answer = completed.stdout.strip()
+    # 只有明确答 0/1 才算数；输出看不懂就是「查不到」，不能当成没有卡。
+    if answer not in {"0", "1"}:
+        return None
+    return answer == "1"
+
+
+def version_status(engine_name: str, locked_version: str | None) -> tuple[str, str]:
+    """比对工程钉的引擎版本与本机装的：返回 (状态, 说明)。
+
+    状态：ok 一致 / mismatch 不一致 / missing 引擎没装 / unknown 比不了。
+    """
+    if engine_name != KIND:
+        return "unknown", f"锁文件钉的引擎是 {engine_name}，本平台只认 {KIND}，跳过版本比对"
+    if not locked_version:
+        return "unknown", "锁文件没钉引擎版本，跳过版本比对"
+    if not engine_present():
+        return "missing", f"没找到 {BINARY}：训练环境里没装 {KIND}"
+    current = version()
+    if current is None:
+        return "unknown", "认不出本机引擎版本，跳过版本比对"
+    if current != locked_version:
+        return "mismatch", (
+            f"引擎版本不符：工程钉 {KIND} {locked_version}，本机装的是 {current}"
+        )
+    return "ok", f"引擎版本一致（{KIND} {current}）"
+
+
+def install_command(locked_version: str) -> str:
+    """按工程钉的版本装引擎的命令：优先用引擎解释器自己的 pip。"""
+    interpreter = engine_python()
+    pip = f"{interpreter} -m pip" if interpreter else "pip"
+    return f"{pip} install {KIND}=={locked_version}"
 
 
 # 引擎每个 logging step 往 stdout 打一行 dict：loss/learning_rate/epoch/grad_norm。

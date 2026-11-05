@@ -215,6 +215,21 @@ def _lock(project: Project) -> dict[str, Any]:
     }
 
 
+def locked_engine(project_dir: Path) -> tuple[str, str]:
+    """锁文件里钉的引擎名与版本；读不到就返回空串（预检据此跳过比对）。"""
+    path = project_dir / LOCK_PATH
+    if not path.is_file():
+        return "", ""
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return "", ""
+    engine = payload.get("engine") if isinstance(payload, dict) else None
+    if not isinstance(engine, dict):
+        return "", ""
+    return str(engine.get("name") or ""), str(engine.get("version") or "")
+
+
 def render_files(project: Project) -> dict[str, str]:
     """按工程相对路径返回全部生成物内容；不读写磁盘。"""
     values = {

@@ -11,6 +11,7 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -172,6 +173,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--method",
         choices=["full", "lora", "qlora"],
         help="覆盖这次的微调方式（只改本次运行的配方副本，不动 Spec）",
+    )
+    p_train.add_argument(
+        "--preflight", action="store_true", help="只做起跑前检查（方法/引擎/GPU），不起跑"
+    )
+    p_train.add_argument(
+        "--allow-cpu", action="store_true", help="没有 GPU 时也允许起跑（只做 CPU 冒烟）"
     )
 
     p_save = add("save", "提交工程内的文本改动")
@@ -769,20 +776,46 @@ def _cmd_regenerate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _preflight_lines(checks: list[runner.Check]) -> list[str]:
+    """预检结果行：过了打勾，不过打叉并给下一步。"""
+    lines = []
+    for check in checks:
+        lines.append(f"{'✓' if check.ok else '✗'} {check.code}  {check.message}")
+        if not check.ok and check.hint:
+            lines.append(f"    → {check.hint}")
+    return lines
+
+
 def _cmd_train(args: argparse.Namespace) -> int:
     root = _project_root()
     project_dir = root / "projects" / args.name
     if not (project_dir / "project.yaml").is_file():
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
-    method = getattr(args, "method", None)
+    options = runner.RunOptions(
+        method=getattr(args, "method", None),
+        allow_cpu=bool(getattr(args, "allow_cpu", False)),
+    )
     kind, command, argv = runner.describe_train(project_dir)
+    if getattr(args, "preflight", False):
+        checks = runner.preflight(project_dir, options)
+        failed = [check for check in checks if not check.ok]
+        code = EXIT_OK if not failed else runner.PREFLIGHT_EXIT
+        _emit(
+            args.as_json,
+            ok=not failed,
+            code=code,
+            message="预检通过" if not failed else "预检未过",
+            data={"checks": [asdict(check) for check in checks]},
+            lines=_preflight_lines(checks),
+        )
+        return code
     if args.detach:
-        job = start_detached(root, args.name, kind, command, method=method)
+        job = start_detached(root, args.name, kind, command, options=options)
         lines = [f"job {job.id}  {job.status}", f"查看：ftflow status；日志：ftflow logs {job.id}"]
         _emit(args.as_json, ok=True, code=EXIT_OK, message="训练已在后台启动",
               data=job.to_dict(), lines=lines)
         return EXIT_OK
-    job = runner.execute(root, project_dir, args.name, kind, command, argv, method=method)
+    job = runner.execute(root, project_dir, args.name, kind, command, argv, options=options)
     exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
     lines = [f"job {job.id}  {job.status}  exit={exit_code}",
              f"日志：{job.log_path}（ftflow logs {job.id}）"]

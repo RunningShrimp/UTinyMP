@@ -12,6 +12,7 @@ train.log、cmd.json、result.json、adapter/。组合键由 models+recipes 内�
 - 每个组合是一个任务（JobStore 里能查到、能看日志），并落 cmd.json 与 summary.json；
 - 模型 id 先解析成本地快照，解析不到就保留 id，交给引擎自己下载；
 - 训练前做方法预检：这个方式在当前环境跑不起来就别白等 GPU 时间。
+- 起跑前查一次 GPU：没有卡就别占着工程锁空跑（退出码 10）。
 """
 
 from __future__ import annotations
@@ -391,6 +392,13 @@ def run(
     key = sweep_key(model_ids, recipes)
     sweep_dir = project_dir / SWEEPS_DIR / key
     sweep_dir.mkdir(parents=True, exist_ok=True)
+    # 整轮都要 GPU：没有卡就别占着工程锁空跑（PRD §10.4 退出码 10）。
+    if llamafactory.has_gpu() is False:
+        raise FtwError(
+            "NO_GPU：没有可用 GPU（CUDA 与 Apple MPS 都不可用）",
+            code=runner.PREFLIGHT_EXIT,
+            hint="换到有卡的机器再跑 sweep",
+        )
 
     settings = runner.runtime_settings(project_dir)
     resources = runner.lock_resources(runner.KIND_TRAIN, project_dir.name, settings.gpu)

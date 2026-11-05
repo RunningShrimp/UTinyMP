@@ -167,7 +167,9 @@ def test_detached_method_override(
     monkeypatch.setattr(llamafactory, "_has_module", lambda interpreter, module: False)
 
     kind, command, _ = runner.describe_train(project)
-    job = start_detached(workspace, "demo", kind, command, method="lora")
+    job = start_detached(
+        workspace, "demo", kind, command, options=runner.RunOptions(method="lora")
+    )
     wait_finished(workspace, job.id)
 
     recipe = yaml.safe_load(
