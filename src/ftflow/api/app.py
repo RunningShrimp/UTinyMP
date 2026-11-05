@@ -297,21 +297,23 @@ def _has_table(connection: sqlite3.Connection, table: str) -> bool:
     return row is not None
 
 
+def _metric_source(project: str, data: dict[str, Any]) -> runner.MetricSource:
+    """从任务行建一份指标来源：日志、状态与 run 目录。"""
+    return runner.MetricSource(
+        log_path=str(data.get("log_path") or ""),
+        status=str(data.get("status") or ""),
+        started_at=data.get("started_at"),
+        project=project,
+        run_dir=str(data.get("run_dir") or ""),
+    )
+
+
 def _with_metrics(root: Path, project: str, data: dict[str, Any]) -> dict[str, Any]:
     """给任务行补上进度指标（阶段、步数、loss、lr）。
 
     与 CLI 的 ftflow status 同一套口径：都从引擎日志读（PRD US-RUN-002）。
     """
-    data["metrics"] = runner.job_metrics(
-        root,
-        runner.MetricSource(
-            log_path=str(data.get("log_path") or ""),
-            status=str(data.get("status") or ""),
-            started_at=data.get("started_at"),
-            project=project,
-            run_dir=str(data.get("run_dir") or ""),
-        ),
-    )
+    data["metrics"] = runner.job_metrics(root, _metric_source(project, data))
     return data
 
 
@@ -525,10 +527,15 @@ def create_app(
 
     @app.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}")
     def project_job(name: str, job_id: str) -> dict[str, Any]:
+        """单个任务详情：进度指标 + 折线序列（US-UI-004）。
+
+        序列只在这里给：列表接口每次带 200 个点会撑爆响应。
+        """
         _project_dir(root, name)
         row = _read_job(root, name, job_id)
         if row is None:
             raise HTTPException(status_code=404, detail=f"job 不存在：{job_id}")
+        row["series"] = runner.job_series(root, _metric_source(name, row))
         return row
 
     @app.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/logs")

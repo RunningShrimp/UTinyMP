@@ -225,6 +225,11 @@ table {
   border-collapse: collapse;
 }
 
+/* 任务表列多：让它自己横向滚，别把整页撑宽。 */
+.table-scroll {
+  overflow-x: auto;
+}
+
 th,
 td {
   text-align: left;
@@ -328,4 +333,35 @@ tr:last-child td {
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+/* 折线图：自绘 SVG，两个指标并排。 */
+.charts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.chart {
+  flex: 1 1 320px;
+  min-width: 280px;
+}
+
+.chart h4 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
+.chart svg {
+  width: 100%;
+  height: 120px;
+  color: var(--accent, #6aa9ff);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.chart p {
+  margin: 6px 0 0;
+  font-size: 12px;
 }

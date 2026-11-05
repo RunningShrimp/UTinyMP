@@ -65,6 +65,9 @@ DEFAULT_TIMEOUT = 3600
 # output_dir 与续训指针是每次运行自己决定的，不算超参。
 IGNORED_RECIPE_KEYS = frozenset({"output_dir", "resume_from_checkpoint"})
 
+# 折线的点数上限：前端画的是趋势，太密的点只是拖慢响应。
+SERIES_MAX_POINTS = 200
+
 # 只用于兼容还没传结构化 port 的老调用方（CLI 的 --detach 分支）。
 PORT_COMMAND_RE = re.compile(r"--port\s+(\d+)")
 
@@ -813,6 +816,57 @@ def job_metrics(root: Path, source: MetricSource) -> dict[str, Any]:
     metrics["elapsed_s"] = round(elapsed, 1)
     metrics["eta_s"] = round(eta, 1) if eta is not None else None
     return metrics
+
+
+def job_series(root: Path, source: MetricSource) -> dict[str, Any]:
+    """任务的指标序列：loss 与显存折线（PRD US-UI-004）。
+
+    x 是步数（loss）或秒（显存）。点太多就等距抽样——折线看的是趋势；
+    查不到的序列就缺，不补 0。
+    """
+    return {
+        "loss": _loss_series(root, source),
+        "vram": _vram_series(root, source),
+    }
+
+
+def _loss_series(root: Path, source: MetricSource) -> list[dict[str, Any]]:
+    """loss 折线：日志里的每个 logging step 一点。"""
+    if not source.log_path:
+        return []
+    points = llamafactory.parse_metric_series(root / source.log_path)
+    series: list[dict[str, Any]] = []
+    for index, point in _sample_indices(points, SERIES_MAX_POINTS):
+        value = point.get("loss")
+        if isinstance(value, (int, float)):
+            series.append({"x": index + 1, "y": float(value)})
+    return series
+
+
+def _vram_series(root: Path, source: MetricSource) -> list[dict[str, Any]]:
+    """显存折线：采样文件里的每个点一点。"""
+    run_dir = root / "projects" / source.project / source.run_dir
+    points = vram.read_series(run_dir)
+    series: list[dict[str, Any]] = []
+    for _, point in _sample_indices(points, SERIES_MAX_POINTS):
+        seconds, mib = point.get("t"), point.get("mib")
+        if isinstance(seconds, (int, float)) and isinstance(mib, (int, float)):
+            series.append({"x": float(seconds), "y": float(mib)})
+    return series
+
+
+def _sample_indices(items: list[Any], limit: int) -> list[tuple[int, Any]]:
+    """等距抽样并保留原序号；点比上限少就全给。"""
+    if not items:
+        return []
+    if len(items) <= limit:
+        return list(enumerate(items))
+    stride = len(items) / limit
+    picked: list[tuple[int, Any]] = []
+    for index in range(limit):
+        position = int(index * stride)
+        picked.append((position, items[position]))
+    return picked
 
 
 def port_from_argv(argv: list[str]) -> int | None:

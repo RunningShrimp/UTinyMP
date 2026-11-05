@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -183,3 +185,100 @@ def test_api_job_payload_carries_metrics(
     train_rows = [row for row in rows if str(row.get("kind", "")).startswith("train")]
     assert train_rows
     assert train_rows[0]["metrics"]["loss"] == pytest.approx(1.2)
+
+
+def test_metric_series_has_one_point_per_step(tmp_path: Path) -> None:
+    """折线序列：每个 logging step 一点，x 是步号。"""
+    log = write_log(tmp_path, METRIC_LINES)
+
+    points = llamafactory.parse_metric_series(log)
+
+    assert [point["loss"] for point in points] == [pytest.approx(1.664), pytest.approx(1.2)]
+
+
+def test_job_series_returns_loss_points(tmp_path: Path) -> None:
+    """任务序列：loss 折线按步号给点；没有日志就缺，不补 0。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    new_project(root, "demo", "客服售后", None)
+    log = root / "state" / "logs" / "job-1.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(METRIC_LINES, encoding="utf-8")
+
+    series = runner.job_series(
+        root,
+        runner.MetricSource(
+            log_path="state/logs/job-1.log",
+            status="succeeded",
+            started_at=None,
+            project="demo",
+        ),
+    )
+
+    assert series["loss"] == [
+        {"x": 1, "y": pytest.approx(1.664)},
+        {"x": 2, "y": pytest.approx(1.2)},
+    ]
+    assert series["vram"] == []
+
+
+def test_job_series_samples_dense_points(tmp_path: Path) -> None:
+    """点太多就等距抽样：折线看趋势，别把响应撑爆。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    log = root / "state" / "logs" / "job-1.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        "".join(f"{{'loss': '{index / 10:.3f}'}}\n" for index in range(1000)),
+        encoding="utf-8",
+    )
+
+    series = runner.job_series(
+        root,
+        runner.MetricSource(
+            log_path="state/logs/job-1.log",
+            status="running",
+            started_at=None,
+            project="demo",
+        ),
+    )
+
+    assert len(series["loss"]) == runner.SERIES_MAX_POINTS
+    assert series["loss"][0]["x"] == 1
+
+
+def test_api_job_detail_carries_the_series(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """任务详情带折线序列；列表接口不带（那么多点会撑爆响应）。"""
+    from fastapi.testclient import TestClient
+
+    from ftflow.api.app import create_app
+
+    assert main(["new", "demo"]) == 0
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_training_engine(tmp_path)))
+    assert main(["train", "demo"]) == 0
+
+    client = TestClient(create_app(workspace))
+    rows = client.get("/api/projects/demo/jobs").json()["jobs"]
+    train_row = next(row for row in rows if str(row.get("kind", "")).startswith("train"))
+
+    detail = client.get(f"/api/projects/demo/jobs/{train_row['id']}")
+    assert detail.status_code == 200
+    series = detail.json()["series"]
+    assert [point["y"] for point in series["loss"]] == [
+        pytest.approx(1.664),
+        pytest.approx(1.2),
+    ]
+    assert "series" not in rows[0]
+
+
+def test_web_chart_self_check_passes() -> None:
+    """前端折线几何的自检脚本要绿（node 没有就跳过）。"""
+    script = Path(__file__).resolve().parents[1] / "web" / "scripts" / "check_chart.mjs"
+    if shutil.which("node") is None:
+        pytest.skip("没有 node，跳过前端自检")
+    result = subprocess.run(
+        ["node", str(script)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

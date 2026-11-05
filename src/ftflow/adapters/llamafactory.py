@@ -317,27 +317,24 @@ def _number(value: Any) -> Any:
         return value
 
 
-def parse_metrics(log_path: Path) -> dict[str, Any]:
-    """从引擎日志里读出训练指标（PRD US-RUN-002）。
-
-    日志行是 Python dict 的字面量，用 ast.literal_eval 解析（不用 eval）。
-    没有指标行就返回空 dict 或只带 error，不猜。
-    """
+def _read_log(log_path: Path) -> str:
+    """读日志文本；读不到返回空串。"""
     if not log_path.is_file():
-        return {}
+        return ""
     try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
+        return log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return {}
-    steps = 0
-    last: dict[str, Any] = {}
-    epoch_index = 0
-    previous: float | None = None
-    error = ""
+        return ""
+
+
+def _metric_points(text: str) -> list[dict[str, Any]]:
+    """日志里的指标点：每个 logging step 一行。
+
+    行是 Python dict 的字面量，用 ast.literal_eval 解析（不用 eval）。
+    """
+    points: list[dict[str, Any]] = []
     for line in text.splitlines():
         stripped = line.strip()
-        if any(marker in stripped for marker in ERROR_MARKERS):
-            error = stripped[:200]
         if not stripped.startswith("{") or "loss" not in stripped:
             continue
         try:
@@ -346,14 +343,54 @@ def parse_metrics(log_path: Path) -> dict[str, Any]:
             continue
         if not isinstance(payload, dict) or "loss" not in payload:
             continue
-        steps += 1
-        last = {key: _number(payload[key]) for key in METRIC_KEYS if key in payload}
-        epoch = last.get("epoch")
-        if isinstance(epoch, float):
-            # epoch 分数回绕就是进了下一个 epoch（引擎每轮从头记）。
-            if previous is not None and epoch < previous:
-                epoch_index += 1
-            previous = epoch
-    if not steps:
+        points.append({key: _number(payload[key]) for key in METRIC_KEYS if key in payload})
+    return points
+
+
+def _error_line(text: str) -> str:
+    """日志里的报错行：取最后一条（后面那句通常最具体）。"""
+    error = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if any(marker in stripped for marker in ERROR_MARKERS):
+            error = stripped[:200]
+    return error
+
+
+def _epoch_index(points: list[dict[str, Any]]) -> int:
+    """epoch 分数回绕了几次（引擎每轮从头记 epoch）。"""
+    index = 0
+    previous: float | None = None
+    for point in points:
+        epoch = point.get("epoch")
+        if not isinstance(epoch, float):
+            continue
+        if previous is not None and epoch < previous:
+            index += 1
+        previous = epoch
+    return index
+
+
+def parse_metrics(log_path: Path) -> dict[str, Any]:
+    """从引擎日志里读出训练指标（PRD US-RUN-002）。
+
+    没有指标行就返回空 dict 或只带 error，不猜。
+    """
+    text = _read_log(log_path)
+    if not text:
+        return {}
+    points = _metric_points(text)
+    error = _error_line(text)
+    if not points:
         return {"error": error} if error else {}
-    return {**last, "steps": steps, "epoch_index": epoch_index, "error": error}
+    return {
+        **points[-1],
+        "steps": len(points),
+        "epoch_index": _epoch_index(points),
+        "error": error,
+    }
+
+
+def parse_metric_series(log_path: Path) -> list[dict[str, Any]]:
+    """日志里的指标序列：每个 logging step 一点，给折线用（PRD US-UI-004）。"""
+    return _metric_points(_read_log(log_path))

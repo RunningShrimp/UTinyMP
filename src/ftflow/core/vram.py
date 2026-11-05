@@ -14,11 +14,15 @@ import json
 import shutil
 import subprocess
 import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 BINARY = "nvidia-smi"
 FILE_NAME = "vram.json"
+# 采样序列单独一个文件：峰值文件每次重写，序列只追加不重写。
+SAMPLES_FILE = "vram_samples.jsonl"
 # 采样间隔：1 秒一次足够抓住峰值，nvidia-smi 本身是轻量查询。
 SAMPLE_INTERVAL_S = 1.0
 SAMPLE_TIMEOUT_S = 5.0
@@ -57,6 +61,24 @@ def read_peak(path: Path) -> int | None:
     return int(value) if isinstance(value, int) else None
 
 
+def read_series(run_dir: Path) -> list[dict[str, Any]]:
+    """采样序列（秒 + MiB）：显存折线用；没有记录就返回空列表。"""
+    path = run_dir / SAMPLES_FILE
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict):
+            rows.append(payload)
+    return rows
+
+
 class sampler:
     """训练期间的显存采样器：定期采样，把峰值写进 <run_dir>/vram.json。
 
@@ -69,6 +91,7 @@ class sampler:
         self.peak_mib: int | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._started = time.monotonic()
 
     def __enter__(self) -> sampler:
         if shutil.which(BINARY) is None:
@@ -96,6 +119,14 @@ class sampler:
         if self.peak_mib is None or value > self.peak_mib:
             self.peak_mib = value
             self._write()
+        self._append_sample(value)
+
+    def _append_sample(self, value: int) -> None:
+        """采样点追加一行：折线要的是过程，不只是峰值。"""
+        elapsed = round(time.monotonic() - self._started, 1)
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+        with (self.run_dir / SAMPLES_FILE).open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"t": elapsed, "mib": value}) + "\n")
 
     def _write(self) -> None:
         if self.peak_mib is None:

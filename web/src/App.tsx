@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { MetricChart } from "./components/MetricChart";
 import {
   fetchHealth,
+  fetchJobSeries,
   fetchJobs,
   fetchProject,
   fetchProjects,
@@ -13,6 +15,7 @@ import {
   type ProjectAction,
   type ProjectDetail,
   type ProjectSummary,
+  type Series,
 } from "./lib/api";
 
 const TOKEN_KEY = "ftflow.token";
@@ -37,6 +40,20 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 指标里的数字：没有就显示破折号，不显示 0（0 会被误读成「没占显存」）。 */
+function formatNumber(value: number | null | undefined, digits: number): string {
+  if (value === null || value === undefined) return "—";
+  return value.toFixed(digits);
+}
+
+/** 秒 → 人看的时长。 */
+function formatDuration(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined) return "—";
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const minutes = Math.floor(seconds / 60);
+  return `${minutes}m${Math.round(seconds % 60)}s`;
+}
+
 /** 管线步骤的参数原样展示：参数是 dict，键值对拼成一行即可。 */
 function paramsText(params: JsonObject | null): string {
   if (!params) return "";
@@ -58,6 +75,8 @@ export default function App() {
   const [notice, setNotice] = useState<string | null>(null);
   const [logJob, setLogJob] = useState<string | null>(null);
   const [logText, setLogText] = useState("");
+  const [seriesJob, setSeriesJob] = useState<string | null>(null);
+  const [series, setSeries] = useState<Series | null>(null);
   const logAbort = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
@@ -121,6 +140,21 @@ export default function App() {
 
   async function reloadJobs(name: string): Promise<void> {
     setJobs(await fetchJobs(name, token));
+  }
+
+  /** 看一条任务的 loss / 显存折线（US-UI-004）。 */
+  async function showSeries(job: Job): Promise<void> {
+    if (!summary) return;
+    setBusy(job.id);
+    setError(null);
+    try {
+      setSeries(await fetchJobSeries(summary.name, job.id, token));
+      setSeriesJob(job.id);
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setBusy(null);
+    }
   }
 
   async function runAction(action: ProjectAction): Promise<void> {
@@ -332,12 +366,17 @@ export default function App() {
                 {jobs.length === 0 ? (
                   <p className="muted">还没有任务。`ftflow run {summary.name}` 后会出现在这里。</p>
                 ) : (
-                  <table>
+                  <div className="table-scroll">
+                    <table>
                     <thead>
                       <tr>
                         <th>时间</th>
                         <th>类型</th>
                         <th>状态</th>
+                        <th>步数</th>
+                        <th>loss</th>
+                        <th>显存(MiB)</th>
+                        <th>ETA</th>
                         <th>退出码</th>
                         <th>命令</th>
                         <th>操作</th>
@@ -351,6 +390,10 @@ export default function App() {
                           <td>
                             <span className={`pill ${job.status}`}>{job.status}</span>
                           </td>
+                          <td className="mono">{job.metrics?.steps ?? "—"}</td>
+                          <td className="mono">{formatNumber(job.metrics?.loss, 4)}</td>
+                          <td className="mono">{job.metrics?.vram_mib ?? "—"}</td>
+                          <td className="mono">{formatDuration(job.metrics?.eta_s)}</td>
                           <td className="mono">{job.exit_code ?? "—"}</td>
                           <td className="mono" title={job.command}>
                             {job.command.length > 72
@@ -367,13 +410,35 @@ export default function App() {
                               </button>
                             ) : null}
                             <button onClick={() => void watchLog(job)}>看日志</button>
+                            <button
+                              onClick={() => void showSeries(job)}
+                              disabled={busy !== null}
+                            >
+                              看曲线
+                            </button>
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
+                  </div>
                 )}
               </section>
+
+              {seriesJob && series ? (
+                <section className="card">
+                  <h3>曲线 · {seriesJob}</h3>
+                  <div className="charts">
+                    <MetricChart title="loss" unit="" xLabel="步" points={series.loss} />
+                    <MetricChart
+                      title="显存"
+                      unit=" MiB"
+                      xLabel="秒"
+                      points={series.vram}
+                    />
+                  </div>
+                </section>
+              ) : null}
 
               {logJob ? (
                 <section className="card">

@@ -1,3 +1,5 @@
+import type { Point } from "./chart";
+
 const BASE = "/api";
 
 // 列表翻页上限：后端游标异常时前端不能无限拉下去。
@@ -214,6 +216,32 @@ function parseDetail(value: unknown): ProjectDetail | null {
   };
 }
 
+export type Metrics = {
+  phase: string | null;
+  steps: number | null;
+  loss: number | null;
+  learning_rate: number | null;
+  epoch: number | null;
+  vram_mib: number | null;
+  elapsed_s: number | null;
+  eta_s: number | null;
+};
+
+function parseMetrics(value: unknown): Metrics | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  return {
+    phase: readString(obj, "phase"),
+    steps: readNumber(obj, "steps"),
+    loss: readNumber(obj, "loss"),
+    learning_rate: readNumber(obj, "learning_rate"),
+    epoch: readNumber(obj, "epoch"),
+    vram_mib: readNumber(obj, "vram_mib"),
+    elapsed_s: readNumber(obj, "elapsed_s"),
+    eta_s: readNumber(obj, "eta_s"),
+  };
+}
+
 export type Job = {
   id: string;
   project: string;
@@ -225,6 +253,7 @@ export type Job = {
   started_at: string | null;
   finished_at: string | null;
   exit_code: number | null;
+  metrics: Metrics | null;
 };
 
 function parseJob(value: unknown): Job | null {
@@ -244,6 +273,7 @@ function parseJob(value: unknown): Job | null {
     started_at: readString(obj, "started_at"),
     finished_at: readString(obj, "finished_at"),
     exit_code: readNumber(obj, "exit_code"),
+    metrics: parseMetrics(obj.metrics),
   };
 }
 
@@ -327,6 +357,43 @@ export async function fetchJobs(name: string, token: string): Promise<Job[]> {
   return readArray(obj, "jobs")
     .map(parseJob)
     .filter((job): job is Job => job !== null);
+}
+
+export type Series = {
+  loss: Point[];
+  vram: Point[];
+};
+
+function parsePoints(source: JsonObject | null, key: string): Point[] {
+  const points: Point[] = [];
+  if (!source) return points;
+  for (const item of readArray(source, key)) {
+    const obj = asObject(item);
+    if (!obj) continue;
+    const x = readNumber(obj, "x");
+    const y = readNumber(obj, "y");
+    if (x === null || y === null) continue;
+    points.push({ x, y });
+  }
+  return points;
+}
+
+/** 任务详情里的折线序列：loss（按步数）与显存（按秒）。 */
+export async function fetchJobSeries(
+  name: string,
+  jobId: string,
+  token: string,
+): Promise<Series> {
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}`,
+    token,
+  );
+  const obj = asObject(body);
+  const series = obj ? readObject(obj, "series") : null;
+  return {
+    loss: parsePoints(series, "loss"),
+    vram: parsePoints(series, "vram"),
+  };
 }
 
 export type RunResult = {
