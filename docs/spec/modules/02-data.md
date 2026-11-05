@@ -23,7 +23,7 @@
 
 | 面 | 契约 |
 | --- | --- |
-| CLI | `ftflow data register|inspect|map|build|report|pull` |
+| CLI | `ftflow data register|inspect|map|build|report|pull`；本平台的数据构建入口是 `ftflow run`（PRD 的 `ftflow data build`） |
 | 契约 | `datasets/{source,processed,validated}/` + `dataset.yaml`；快照不可变 |
 | 退出码 | 数据解析失败 3；来源不可达 4；质量门未过 5；配置错误 2 |
 
@@ -33,7 +33,7 @@
 | --- | --- |
 | M1 | DATA-001…005 跑通，生成质量报告（§13） |
 | 流式 | 大文件不整表入内存，DuckDB 外部排序 |
-| 可追溯 | 每版记输入版本/参数/哈希 |
+| 可追溯 | 每版记输入版本/参数/哈希（**已达成**：每次 `ftflow run` 产出不可变的 `datasets/processed/vNNN/`（splits + `dataset.yaml`：父版本、步骤、参数、seed、工具版本、哈希、行数）并同步到 `datasets/validated/` 作训练入口；同一输入与同一参数重跑命中缓存、产物哈希不变；改了输入出 v002，v001 原样不动；`reports/summary.md` 是一页结论（≤40 行）；数据版本记进 `cmd.json`；版本目录被删时 `ftflow validate` 报错） |
 | 模型 | 模型 id 在起跑前解析到本地快照（平台 pull 缓存、modelscope/hf 缓存），解析结果写进实验目录的配方副本与命令凭证；`ftflow pull <name> --model` 已实现（下到 `<workspace>/cache/models/`，重复执行校验后跳过）；**HTTP 直链 `--url` 与 hf 源未实现**（本地没有就让引擎自己下载） |
 
 ## 用户故事（原文）
@@ -78,6 +78,8 @@
 - Given 首次 build，When 完成，Then 生成 `datasets/processed/v001/` 与 `dataset.yaml`（父版本、步骤、参数、seed、工具版本、哈希、行数），并写 `reports/data_quality.json` 与 `summary.md`（≤ 40 行）。
 - Given 已有 v001，When 改一条规则再 build，Then 生成 v002，v001 不变。
 - Given 训练引用 v002，When v002 被删，Then 启动前 validate 报错。
+
+> 口径说明：本平台的数据构建是 `ftflow run <name>`（PRD 的 `ftflow data build`）；数据版本记在 `reports/data_quality.json` 的 `version` 字段，`ftflow validate` 据此查版本目录还在不在。
 
 #### US-DATA-006 模型与数据下载器（P0）
 

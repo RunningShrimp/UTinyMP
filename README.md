@@ -19,6 +19,12 @@ uv run ftflow verify demo --standalone
 uv run ftflow project list            # 工程状态表：阶段、最近 run、磁盘、git 状态
 ```
 
+`ftflow run` 每次产出一个不可变的数据版本 `datasets/processed/vNNN/`（splits +
+`dataset.yaml`：父版本、步骤、参数、seed、工具版本、哈希、行数），并同步到
+`datasets/validated/` 作训练入口；同一输入与同一参数重跑命中缓存、产物哈希不变，
+改了输入就出下一版，旧版原样留着。结论看 `reports/summary.md`（一页），
+`ftflow validate` 会查当前数据版本还在不在。
+
 容器里跑（镜像版本钉死）：
 
 ```bash

@@ -49,7 +49,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | 已落地：Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；前端 React 19.3 + TS 5.9 + Vite 8.3（`web/`）；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman 6.1.4；远程 OpenSSH；教师 OpenAI 兼容 + Anthropic Messages（2026-11-05 实测 2 条，reasoning_content 已捕获）；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：428 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：446 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit` | 重跑看退出码 |
 | 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run\|--plan\|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `deploy <target> [--python] [--force]` / `target add|list|test|remove|plan|deploy|status` / `project list\|show\|archive\|unarchive\|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6；起跑预检不过 10） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
@@ -65,7 +65,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 ### 1.2 门禁四档
 完整命令、判据与通则在 `docs/guide/gates.md`（按环境分档，命令可直接复制执行）；本节只留必跑范围。
 
-- 本机每次提交前必过：构建+静态检查、测试（428 passed、1 skipped，退出码 0）；改了 `web/` 再加前端构建。
+- 本机每次提交前必过：构建+静态检查、测试（446 passed、1 skipped，退出码 0）；改了 `web/` 再加前端构建。
 - 按改动范围另跑冒烟（档名见 gates.md）：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测与审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。
 - 某档没在本机跑过就写「未验证」并进 §1.3；门禁没跑过不算交付。
 
@@ -212,7 +212,7 @@ G1 不 `import ftflow`｜G2 `README` 三条命令在干净 venv 跑通｜G3 路�
 | --- | --- | --- | --- |
 | 1 | 命名 | 文件/模块 snake_case；类 PascalCase；常量 CONSTANT_CASE | 同类文件一致 |
 | 2 | 写函数 | 单一职责；参数 ≤5，超出用请求对象；函数 ≤50 行 | 一眼能读完 |
-| 3 | 写类型（Python） | 公开函数必须有参数与返回注解；Pydantic 模型做边界类型 | 静态检查无 error（待转真） |
+| 3 | 写类型（Python） | 公开函数必须有参数与返回注解；Pydantic 模型做边界类型 | 静态检查无 error |
 | 4 | 写类型（TS） | `strict: true`；禁 `any` 逃逸，未知用 `unknown` 再收窄 | `tsc --noEmit` 无 error |
 | 5 | 写注释与常量 | 注释只写「为什么」与坑；魔法数提取为具名常量或配置 | 注释不重复代码；无裸数字 |
 | 6 | 留 TODO | 写成 `TODO(shortcut): 原因 + 触发条件` | 可 grep |
@@ -317,7 +317,7 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
   eval.py                           # 基座 vs adapter 评测
   train/{train.py,recipe.yaml}      # 薄封装训练入口（只拼 argv、起子进程、转发日志）
   serve/app.py                      # 推理服务
-  datasets/{source,processed,validated}/
+  datasets/{source,processed,validated}/（processed/vNNN 不可变版本 + dataset.yaml）
   pipelines/data_pipeline.yaml
   distill/{teacher.yaml,prompts,tasks,cache,traces,reports}/
   recipes/llamafactory_sft.yaml
@@ -377,7 +377,7 @@ Agent 不属于生成物：提案、审计与快照都写在 workspace 的 `agen
 ## 模块 B 动态类型
 | # | 当 | 做 | 判据 | 检查 |
 | --- | --- | --- | --- | --- |
-| B1 | 写公开函数/方法 | 参数与返回值都要类型注解；跨模块边界用 Pydantic/dataclass | 注解齐全 | mypy/pyright（待转真） |
+| B1 | 写公开函数/方法 | 参数与返回值都要类型注解；跨模块边界用 Pydantic/dataclass | 注解齐全 | mypy（已转真） |
 | B2 | 收外部数据 | 在边界做运行时校验（Pydantic、显式断言） | 非法输入明确失败 | 边界测试 |
 | B3 | 处理金额/权限/持久化/危险操作 | 写显式失败分支，不吞异常 | 失败路径有测试 | 分支覆盖 |
 | B4 | 判断「类型对不对」 | 不靠运行没报错；靠注解 + 校验 + 测试 | 静态检查无 error | CI 门禁 |
