@@ -199,6 +199,8 @@ class FakeRemote:
     def __init__(self, version: str = ftflow.__version__, linger: str = "no") -> None:
         self.version = version
         self.linger = linger
+        # 远端 agent 自报的代码指纹：默认与本机一致，改了就代表远端跑的是旧代码。
+        self.build = remote.local_build()
         self.calls: list[list[str]] = []
         self.running = False
 
@@ -243,7 +245,7 @@ class FakeRemote:
             if not self.running:
                 return done(json.dumps({"running": False, "pid": 0, "port": 0}))
             return done(json.dumps({"running": True, "pid": 4321, "port": 41234,
-                                    "version": self.version}))
+                                    "version": self.version, "build": self.build}))
         if "urllib.request" in command:
             return done('{"ok": true, "version": "0.1.0"}')
         if "nohup" in command:
@@ -361,6 +363,61 @@ def test_unchanged_fast_path_respects_running_unit(workspace: Path,
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
     result = remote.deploy(workspace, "gpu", unit="nohup")
     assert result["action"] == "started" and result["unit"] == "nohup"
+
+
+def test_deploy_keeps_the_agent_when_the_code_matches(workspace: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """远端 agent 的代码指纹和本机一样：不重启。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote()
+    fake.running = True
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+    result = remote.deploy(workspace, "gpu")
+    assert result["action"] == "unchanged"
+
+
+def test_status_reports_the_real_unit_not_the_recorded_one(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """登记里没写 unit，但 systemd 明明在管：status 要说实话。
+
+    照登记判断会把 systemd 管的 agent 当成 nohup 杀掉再降级——真机上就这么
+    把远端 agent 从 systemd 降成了 nohup。
+    """
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote()
+    fake.running = True
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+    payload = remote.status(workspace, "gpu")
+    assert payload["unit"] == "systemd"
+
+
+def test_deploy_does_not_downgrade_a_systemd_agent(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """auto 不该把 systemd 管的 agent 降级成 nohup。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote(linger="no")
+    fake.running = True
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+    result = remote.deploy(workspace, "gpu", unit="auto")
+    assert result["unit"] == "systemd"
+
+
+def test_deploy_restarts_an_agent_running_stale_code(workspace: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    """版本号一样但代码不同：远端跑的是旧 agent，必须重启换新的。
+
+    版本号在开发周期里一直不变，只比版本号发现不了这种漂移——真机实测就是这么
+    踩到的：deploy 说「unchanged」，派发时老 agent 没有任务接口，POST 直接 501。
+    """
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote()
+    fake.running = True
+    fake.build = "0000000000000000"  # 远端跑的是另一份代码
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+    result = remote.deploy(workspace, "gpu")
+    assert result["action"] == "started"
 
 
 # ---------------------------------------------------------------------------
@@ -572,6 +629,38 @@ def test_known_fingerprint_passes_without_connecting(
     remote._write(workspace, data)
 
     assert remote.ensure_host_key(workspace, "lab") == fingerprint
+
+
+def test_recognised_fingerprint_survives_a_wiped_known_hosts(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """known_hosts 被清掉但登记里的指纹没变：不必再让人确认一次。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    _host_key_env(monkeypatch, tmp_path)
+    fingerprint = remote.fingerprint_of(KEY_LINE)
+    data = remote._read(workspace)
+    data["lab"]["fingerprint"] = fingerprint
+    remote._write(workspace, data)
+
+    # known_hosts 是空的，只能重新抓；抓到的还是同一把钥匙 → 放行。
+    assert remote.ensure_host_key(workspace, "lab") == fingerprint
+
+
+def test_wiped_known_hosts_still_refuses_a_swapped_host(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """known_hosts 被清掉也不能放松：主机换了照样退 18。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    _host_key_env(monkeypatch, tmp_path, line=KEY_LINE.replace("c3No", "d3Ro"))
+    data = remote._read(workspace)
+    data["lab"]["fingerprint"] = remote.fingerprint_of(KEY_LINE)
+    remote._write(workspace, data)
+
+    with pytest.raises(FtwError) as caught:
+        remote.ensure_host_key(workspace, "lab")
+
+    assert caught.value.code == 18
+    assert "指纹变了" in caught.value.message
 
 
 def test_changed_fingerprint_is_refused(

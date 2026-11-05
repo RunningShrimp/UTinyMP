@@ -27,6 +27,8 @@ class FakeRemote:
         self.running = True
         self.reachable = True
         self.version = ftflow.__version__
+        # 远端 agent 自报的代码指纹：默认与本机一致，改了就代表远端跑的是旧代码。
+        self.build = remote.local_build()
         self.synced: list[str] = []
         self.specs: list[dict[str, Any]] = []
         self.log = "[train] fake\n{'loss': 0.5}\n"
@@ -41,7 +43,7 @@ class FakeRemote:
 
     def status(self, root: Path, alias: str) -> dict[str, Any]:
         return {"running": self.running, "pid": 4321, "port": 41000,
-                "version": self.version}
+                "version": self.version, "build": self.build}
 
     def sync_project(self, target: dict[str, Any], project_dir: Path, job_id: str,
                      extra: tuple[str, ...] = ()) -> list[str]:
@@ -189,6 +191,25 @@ def test_version_mismatch_is_refused(workspace: Path, project: Path,
         dispatch.dispatch_train(workspace, project, "demo", "gpu")
 
     assert caught.value.code == 18
+
+
+def test_stale_agent_code_is_refused_before_dispatch(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """版本号一样但代码不同：远端 agent 是旧的，协议会错配，派发前就挡住。
+
+    真机实测踩到的：老 agent 没有任务接口，POST 直接 501，错误信息还是一段 HTML。
+    """
+    fake = FakeRemote()
+    fake.build = "0000000000000000"  # 远端跑的是另一份代码
+    _patch(monkeypatch, fake)
+
+    with pytest.raises(FtwError) as caught:
+        dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    assert caught.value.code == 18
+    assert "不是一份" in caught.value.message
+    assert "deploy" in (caught.value.hint or "")
 
 
 def test_detach_returns_immediately_and_collect_finishes(

@@ -50,6 +50,14 @@ def _require_ready(root: Path, alias: str) -> dict[str, Any]:
             code=remote.EXIT_REMOTE_VERIFY,
             hint=f"ftflow target deploy {alias}（用同版本重新部署）",
         )
+    # 版本号一样不代表代码一样：远端 agent 可能是上一轮部署留下的旧代码，
+    # 协议会错配（比如老 agent 没有任务接口，POST 直接 501）。
+    if state.get("build") != remote.local_build():
+        raise FtwError(
+            f"远端 agent 代码和本机不是一份：{alias}",
+            code=remote.EXIT_REMOTE_VERIFY,
+            hint=f"ftflow target deploy {alias}（按代码指纹升级远端 agent）",
+        )
     # agent 自己报的端口最准：手工起的 agent 可能没进登记表。
     merged = dict(target)
     merged["agent_port"] = state.get("port") or target.get("agent_port")

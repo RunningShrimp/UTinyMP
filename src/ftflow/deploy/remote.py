@@ -23,6 +23,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import ftflow
+from ftflow.agent.service import build_hash
 from ftflow.core.errors import FtwError
 
 STATE_DIR = "state"
@@ -153,12 +154,15 @@ def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
             code=EXIT_REMOTE_VERIFY,
             hint="确认远端 sshd 在跑，或清掉旧的 known_hosts 记录再试",
         )
-    if recorded and actual != recorded:
-        raise FtwError(
-            f"主机指纹变了：{alias} 记录 {recorded}，现在是 {actual}",
-            code=EXIT_REMOTE_VERIFY,
-            hint="确认是换机器了，用 --accept-new-host-key 重录指纹",
-        )
+    if recorded:
+        if actual != recorded:
+            raise FtwError(
+                f"主机指纹变了：{alias} 记录 {recorded}，现在是 {actual}",
+                code=EXIT_REMOTE_VERIFY,
+                hint="确认是换机器了，用 --accept-new-host-key 重录指纹",
+            )
+        # 登记里的指纹就是平台自己的信任锚：known_hosts 被清过也不必再让人确认一次。
+        return recorded
     if not accept_new:
         raise FtwError(
             f"首次连接要确认主机指纹：{alias} = {actual}",
@@ -348,6 +352,14 @@ def probe(root: Path, alias: str) -> dict[str, Any]:
     }
 
 
+def local_build() -> str:
+    """本地 agent 代码的指纹：远端 agent 自报同一个值，用来发现代码漂移。
+
+    跟 _package_dir 同一处取值：控制面拿到的包和远端装的是同一个目录树。
+    """
+    return build_hash(_package_dir(Path.cwd()) / "agent")
+
+
 def _package_dir(source_dir: Path) -> Path:
     """要拷到远端的平台包目录。
 
@@ -432,10 +444,16 @@ def systemd_unit(python_path: str, port: int) -> str:
     )
 
 
-def _unit_mode(target: dict[str, Any], requested: str) -> str:
-    """auto：systemd 可用且开了 linger 才用 unit，否则退回 nohup。"""
+def _unit_mode(target: dict[str, Any], requested: str,
+               current: dict[str, Any] | None = None) -> str:
+    """auto：systemd 可用且开了 linger 才用 unit，否则退回 nohup。
+
+    已经在 systemd 管的 agent 继续用 systemd：auto 不该把在跑的守护降级成 nohup。
+    """
     if requested in {"systemd", "nohup"}:
         return requested
+    if current and current.get("unit") == "systemd":
+        return "systemd"
     if _remote_call(target, SYSTEMD_PROBE).stdout.strip() != "yes":
         return "nohup"
     linger = _remote_call(target, LINGER_PROBE).stdout.strip().lower()
@@ -561,14 +579,16 @@ def deploy(root: Path, alias: str, python: str | None = None, port: int = 0,
             hint="用同版本的 ftflow 重新 deploy；不要跨版本混用协议",
         )
 
-    mode = _unit_mode(target, unit)
+    current = status(root, alias)
+    mode = _unit_mode(target, unit, current)
     if mode == "systemd" and port == 0:
         port = _free_port(target, python_path)
 
-    current = status(root, alias)
     current_unit = current.get("unit") or "nohup"
+    # 代码指纹也要对上：版本号在开发周期里一直不变，只比版本号发现不了
+    # 「远端跑着旧 agent」，那样协议会错配还不报错。
     if (current["running"] and current["version"] == ftflow.__version__ and not force
-            and current_unit == mode):
+            and current_unit == mode and current.get("build") == local_build()):
         _save_deploy(root, alias, target, python_path, current["port"], "ready", unit=current_unit)
         return {"alias": alias, "status": "ready", "action": "unchanged", "unit": current_unit,
                 "python": python_path, "port": current["port"], "preflight": preflight}
@@ -677,13 +697,15 @@ def _health_ok(target: dict[str, Any], python_path: str, port: int) -> bool:
 def status(root: Path, alias: str) -> dict[str, Any]:
     """远端 agent 的运行状态；连不上时按 PRD 退 13，不假装「没在跑」。"""
     target = get_remote(root, alias)
-    if target.get("unit") == "systemd":
-        active = _run(ssh_argv(target, f"systemctl --user is-active {UNIT_NAME}"))
-        state = (active.stdout or "").strip() or (active.stderr or "").strip()
-        if state != "active":
-            return {"alias": alias, "running": False, "installed": True, "pid": 0,
-                    "port": target.get("agent_port", 0), "version": target.get("version"),
-                    "unit": "systemd", "state": state}
+    # 单元归谁管要问 systemd 本人：登记里可能压根没写 unit，
+    # 照登记判断会把 systemd 管的 agent 误当成 nohup 杀掉再降级。
+    active = _run(ssh_argv(target, f"systemctl --user is-active {UNIT_NAME}"))
+    state = (active.stdout or "").strip() or (active.stderr or "").strip()
+    systemd_managed = state == "active"
+    if target.get("unit") == "systemd" and not systemd_managed:
+        return {"alias": alias, "running": False, "installed": True, "pid": 0,
+                "port": target.get("agent_port", 0), "version": target.get("version"),
+                "unit": "systemd", "state": state}
     completed = _run(ssh_argv(target, f"{AGENT_LAUNCHER} --status"))
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
@@ -695,7 +717,8 @@ def status(root: Path, alias: str) -> dict[str, Any]:
         raise FtwError(f"查询 agent 状态失败：{message}", code=code, hint=_failure_hint(code))
     payload = _parse_json(completed.stdout, "状态查询")
     payload["alias"] = alias
-    payload["unit"] = target.get("unit") or "nohup"
+    payload["unit"] = "systemd" if systemd_managed else "nohup"
+    payload["state"] = state
     return payload
 
 

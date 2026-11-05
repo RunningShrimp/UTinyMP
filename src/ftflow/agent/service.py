@@ -79,6 +79,22 @@ def version_payload() -> dict[str, Any]:
     }
 
 
+def build_hash(root: Path) -> str:
+    """装在盘上的 agent 代码指纹：文件清单 + 内容。
+
+    版本号在开发周期里一直不变，只比版本号发现不了「代码变了但版本没变」，
+    远端就会跑着旧 agent 还以为一切正常。控制面用同一个函数算本地那份，
+    两边的值可以直接比。
+
+    只算 agent 自己的子树：core 改动不该把远端 agent 拖着重启。
+    """
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*.py")):
+        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()[:16]
+
+
 def status_payload(state_dir: Path) -> dict[str, Any]:
     state = read_state(state_dir)
     pid = int(state.get("pid", 0) or 0)
@@ -88,6 +104,7 @@ def status_payload(state_dir: Path) -> dict[str, Any]:
         "pid": pid if running else 0,
         "port": int(state.get("port", 0) or 0) if running else 0,
         "version": state.get("version") if running else None,
+        "build": state.get("build") if running else None,
         "started_at": state.get("started_at") if running else None,
         "state_dir": str(state_dir),
     }
@@ -429,6 +446,8 @@ def serve(state_dir: Path, port: int) -> int:
         "pid": os.getpid(),
         "port": actual_port,
         "version": version_payload()["version"],
+        # 启动时算一次就定住：之后盘上的源码被换掉，跑着的这份仍是旧的。
+        "build": build_hash(Path(__file__).resolve().parents[0]),
         "started_at": _now(),
     })
     stop = threading.Event()

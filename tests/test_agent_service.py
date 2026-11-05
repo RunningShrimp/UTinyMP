@@ -38,6 +38,17 @@ def test_version_payload() -> None:
     assert payload["python"].count(".") == 2
 
 
+def test_build_hash_follows_the_code(tmp_path: Path) -> None:
+    """代码指纹跟着内容走：改一个字节指纹就变（版本号不变时靠它发现漂移）。"""
+    package = tmp_path / "agent"
+    package.mkdir()
+    (package / "service.py").write_text("x = 1\n", encoding="utf-8")
+    first = service.build_hash(package)
+    assert first == service.build_hash(package)
+    (package / "service.py").write_text("x = 2\n", encoding="utf-8")
+    assert service.build_hash(package) != first
+
+
 def test_status_when_not_running(tmp_path: Path) -> None:
     payload = service.status_payload(tmp_path)
     assert payload["running"] is False
@@ -66,6 +77,8 @@ def test_serve_writes_state_and_answers_health(tmp_path: Path) -> None:
         assert payload["ok"] is True
         assert payload["version"] == ftflow.__version__
         assert service.status_payload(tmp_path)["running"] is True
+        # 启动时算一次就定住：盘上的源码后来被换掉，跑着的这份仍是旧的。
+        assert state["build"] == service.build_hash(Path(service.__file__).resolve().parents[0])
     finally:
         process.terminate()
         process.wait(timeout=10)
