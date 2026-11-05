@@ -109,11 +109,6 @@ def recipe_method(method: str) -> tuple[str, int | None]:
     return "lora", None
 
 
-def training_method(project: Project) -> str:
-    """工程的微调方式；多段训练直接报错，与配方生成用同一条规则。"""
-    return _single_step(project).method
-
-
 def _recipe_values(project: Project) -> dict[str, str]:
     """把 Spec 的超参与引擎配置翻成配方模板的占位符值。
 

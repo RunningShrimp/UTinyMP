@@ -216,3 +216,41 @@ def test_method_override_rewrites_run_recipe(
         (project / "recipes" / "llamafactory_sft.yaml").read_text(encoding="utf-8")
     )
     assert engineering["quantization_bit"] == 4
+
+
+def _strip_quantization(project: Path) -> None:
+    """把工程配方改成 lora（删掉 quantization_bit）；Spec 保持 qlora 不动。"""
+    path = project / "recipes" / "llamafactory_sft.yaml"
+    recipe = yaml.safe_load(path.read_text(encoding="utf-8"))
+    recipe.pop("quantization_bit", None)
+    path.write_text(yaml.safe_dump(recipe, allow_unicode=True), encoding="utf-8")
+
+
+def test_hand_edited_recipe_is_not_blocked(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """预检看的是实际配方：Spec 还写 qlora、配方已改成 lora 时不该被拦下。"""
+    project = make_project(workspace)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_python_engine(tmp_path)))
+    monkeypatch.setattr(llamafactory, "_has_module", lambda interpreter, module: False)
+    _strip_quantization(project)
+
+    job = runner.run_train(workspace, project, "demo")
+
+    assert job.status == "succeeded"
+    recipe = yaml.safe_load(
+        (project / "experiments" / "exp-001" / "recipe.yaml").read_text(encoding="utf-8")
+    )
+    assert "quantization_bit" not in recipe
+
+
+def test_method_override_wins_over_recipe(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--method 覆盖优先：手改成 lora 的配方上点名 qlora，照样拦。"""
+    project = make_project(workspace)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_python_engine(tmp_path)))
+    monkeypatch.setattr(llamafactory, "_has_module", lambda interpreter, module: False)
+    _strip_quantization(project)
+
+    assert main(["train", "demo", "--method", "qlora"]) == runner.PREFLIGHT_EXIT

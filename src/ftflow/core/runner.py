@@ -371,12 +371,19 @@ def _train_argv(project_dir: Path, recipe: Path, settings: RuntimeSettings) -> l
     return llamafactory.train_argv(project_dir, recipe)
 
 
-def _spec_method(project_dir: Path) -> str | None:
-    """Spec 里的微调方式；读不到 Spec 就按没指定处理。"""
-    project, errors = load_project(project_dir / "project.yaml")
-    if errors:
-        return None
-    return generator.training_method(project)
+def _effective_method(project_dir: Path, override: str | None) -> str | None:
+    """这次运行真正用的微调方式：--method 覆盖优先，否则看工程配方本身。
+
+    引擎读的是配方副本，不是 Spec——手改过配方时，Spec 里的方式已经不准了，
+    拿它去预检会误拦（Spec 说 qlora、配方里已改成 lora）。
+    """
+    if override:
+        finetuning_type, quantization_bit = generator.recipe_method(override)
+        recipe: dict[str, Any] = {"finetuning_type": finetuning_type}
+        if quantization_bit is not None:
+            recipe["quantization_bit"] = quantization_bit
+        return llamafactory.method_of_recipe(recipe)
+    return llamafactory.method_of_recipe(_read_recipe(llamafactory.recipe_path(project_dir)))
 
 
 def preflight_method(project_dir: Path, method: str | None) -> None:
@@ -410,7 +417,7 @@ def prepare_run(
     """准备本次运行的目录、配方与命令（调用方须已持有工程锁）。"""
     # 预检要在分配运行目录之前：拦下来就不留空目录。
     if kind.startswith("train."):
-        preflight_method(project_dir, method or _spec_method(project_dir))
+        preflight_method(project_dir, _effective_method(project_dir, method))
     run_dir = allocate_run_dir(project_dir)
     recipe: Path | None = None
     final_argv = list(argv or [])

@@ -129,6 +129,20 @@ def _has_module(interpreter: str, module: str) -> bool | None:
     return None
 
 
+def method_of_recipe(recipe: dict[str, Any]) -> str | None:
+    """配方实际用的微调方式；认不出就返回 None。
+
+    引擎看的是配方字段，不是 Spec 里的方式名：用户手改过配方时，
+    Spec 可能还写着 qlora，配方里却已经没有 quantization_bit 了。
+    """
+    if recipe.get("quantization_bit") is not None:
+        return "qlora"
+    finetuning_type = recipe.get("finetuning_type")
+    if finetuning_type in {"full", "lora"}:
+        return str(finetuning_type)
+    return None
+
+
 def method_problem(method: str) -> str | None:
     """这个微调方式在当前引擎环境里跑不了就说清楚；没问题返回 None。
 
