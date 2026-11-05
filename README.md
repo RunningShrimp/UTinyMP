@@ -39,16 +39,17 @@ FTFLOW_PYTHON="$PWD/.cache/train-venv/bin/python" uv run ftflow eval demo
 uv run ftflow audit demo && uv run ftflow report demo
 ```
 
-训练前平台做两件事：**把模型 id 解析到本地快照**（ModelScope/HF 缓存里找，找到就把路径写进
-`experiments/exp-NNN/recipe.yaml` 与 `cmd.json` 的 `model` 段）；**预检微调方式**
-（qlora 缺 bitsandbytes 就退 10 并提示 `--method lora`，不等引擎报错）。
-`--method` 只改这次运行的配方副本，不动 `project.yaml`。
+训练前平台做两件事：**把模型 id 解析到本地快照**（先找 `ftflow pull` 下到 `cache/models/`
+的，再找 ModelScope/HF 缓存；找到就把路径写进 `experiments/exp-NNN/recipe.yaml` 与
+`cmd.json` 的 `model` 段）；**预检微调方式**（qlora 缺 bitsandbytes 就退 10 并提示
+`--method lora`，不等引擎报错）。`--method` 只改这次运行的配方副本，不动 `project.yaml`。
 
 交付与蒸馏：
 
 ```bash
 uv run ftflow export demo --to ./deliverable   # 拷出可交付目录（不带数据与产物）
 uv run ftflow import wrapped --from ./train.sh  # 接管已有训练脚本，原脚本不改
+uv run ftflow pull demo --model                # 把模型下到 workspace 的 cache/models/
 uv run ftflow distill plan demo                 # 估算成本（不发请求）
 uv run ftflow distill run demo --limit 3        # 合成；无 key 时用 --fixture 回放
 uv run ftflow distill status demo
