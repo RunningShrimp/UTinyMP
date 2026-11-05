@@ -824,6 +824,20 @@ def _previous_credentials(run_dir: Path | None) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _model_unchanged(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+    """当前配方里的模型，还是记录时那一份吗。
+
+    配方副本里的 model_name_or_path 往往是解析出来的本地快照路径，工程配方里
+    还是模型 id：id 没变就不算改了配置，否则 retry 永远被拒（模型解析上线后必现）。
+    真换了模型 id 则仍算改配置，照旧拒绝续训。
+    """
+    recorded = previous.get("model")
+    if not isinstance(recorded, dict):
+        return False
+    value = str(current.get("model_name_or_path") or "")
+    return value in {str(recorded.get("id") or ""), str(recorded.get("path") or "")}
+
+
 def _resume_plan(project_dir: Path, job: jobs.Job) -> ResumePlan:
     """决定重试怎么跑：配置是否兼容、从哪个 checkpoint 续。
 
@@ -838,6 +852,8 @@ def _resume_plan(project_dir: Path, job: jobs.Job) -> ResumePlan:
     current = _read_recipe(llamafactory.recipe_path(project_dir)) if _is_train(job.kind) else {}
     # 没有基线（老任务没有 cmd.json）就无从比对，不拿「没记录」当「配置变了」。
     differing = _hyperparameter_diff(recorded, current) if recorded else []
+    if "model_name_or_path" in differing and _model_unchanged(previous, current):
+        differing.remove("model_name_or_path")
     if differing:
         raise FtwError(
             f"断点与配置不兼容：{', '.join(differing)}",

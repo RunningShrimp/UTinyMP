@@ -166,6 +166,55 @@ def test_resume_refuses_incompatible_config(
     assert "learning_rate" in caught.value.message
 
 
+def snapshot_dir(cache: Path) -> Path:
+    """在缓存里造一份模型快照。"""
+    path = cache / "models" / "Qwen--Qwen2.5-0.5B-Instruct" / "snapshots" / "master"
+    path.mkdir(parents=True)
+    (path / "config.json").write_text("{}", encoding="utf-8")
+    return path
+
+
+def test_resume_accepts_model_resolved_to_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """模型解析成本地快照后不该判「配置不兼容」：id 没变，只是路径换了。"""
+    root = tmp_path / "ws"
+    project = make_project(root)
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "ms"))
+    snapshot_dir(tmp_path / "ms")
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_engine(tmp_path, exit_code=1)))
+    failed = runner.run_train(root, project, "demo")
+    assert failed.status == "failed"
+
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_engine(tmp_path, exit_code=0)))
+    again = runner.resume_job(root, project, failed.id)
+
+    assert again.status == "succeeded"
+
+
+def test_resume_refuses_changed_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真换了模型 id 仍要拒：换了权重还从旧断点续，结果不可复现。"""
+    root = tmp_path / "ws"
+    project = make_project(root)
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "ms"))
+    snapshot_dir(tmp_path / "ms")
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_engine(tmp_path, exit_code=1)))
+    failed = runner.run_train(root, project, "demo")
+    assert failed.status == "failed"
+
+    recipe_path = project / "recipes" / "llamafactory_sft.yaml"
+    recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
+    recipe["model_name_or_path"] = "other/Model-1B"
+    recipe_path.write_text(yaml.safe_dump(recipe, allow_unicode=True), encoding="utf-8")
+
+    with pytest.raises(FtwError) as caught:
+        runner.resume_job(root, project, failed.id)
+    assert caught.value.code == 7
+    assert "model_name_or_path" in caught.value.message
+
+
 def test_resume_starts_from_latest_checkpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
