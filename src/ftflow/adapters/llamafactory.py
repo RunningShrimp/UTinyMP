@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -58,12 +59,42 @@ def train_argv(project_dir: Path, recipe: Path | None = None) -> list[str]:
     return [binary(), "train", str(target)]
 
 
+# 引擎 CLI 的欢迎横幅里版本号长这样：| Welcome to LLaMA Factory, version 0.9.5 |
+VERSION_PATTERN = re.compile(r"version\s+([0-9][0-9A-Za-z.+-]*)")
+
+
+def installed_version(interpreter: str) -> str | None:
+    """引擎解释器里装的引擎包版本；取不到返回 None。"""
+    code = "import llamafactory; print(llamafactory.__version__)"
+    try:
+        completed = subprocess.run(
+            [interpreter, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=MODULE_CHECK_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return completed.stdout.strip() or None
+
+
 def version() -> str | None:
     """引擎版本；取不到返回 None，不阻断运行。
+
+    优先问引擎解释器里的包版本（准）；解释器认不出再从 CLI 的欢迎横幅里认版本号
+    ——`llamafactory-cli version` 打的是横幅，第一行是分隔线，不是版本。
 
     控制面机器上可能根本没装引擎，硬失败会让「只调度不训练」的机器不可用；
     版本写进命令凭证是为了复现，不是为了卡流程。
     """
+    interpreter = engine_python()
+    if interpreter is not None:
+        found = installed_version(interpreter)
+        if found:
+            return found
     override = os.environ.get(ENV_BINARY)
     resolved = override if override and Path(override).is_file() else shutil.which(BINARY)
     if resolved is None:
@@ -80,8 +111,8 @@ def version() -> str | None:
         return None
     if completed.returncode != 0:
         return None
-    text = (completed.stdout + completed.stderr).strip()
-    return text.splitlines()[0].strip() if text else None
+    match = VERSION_PATTERN.search(completed.stdout + completed.stderr)
+    return match.group(1) if match else None
 
 
 def engine_python() -> str | None:

@@ -254,3 +254,20 @@ def test_method_override_wins_over_recipe(
     _strip_quantization(project)
 
     assert main(["train", "demo", "--method", "qlora"]) == runner.PREFLIGHT_EXIT
+
+
+def test_engine_version_reads_the_version_not_the_banner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """引擎版本要从欢迎横幅里认版本号：第一行是分隔线，不是版本。"""
+    engine = tmp_path / "llamafactory-cli"
+    engine.write_text(
+        "#!/bin/sh\n"
+        "echo '----------------------------------------------------------'\n"
+        "echo '| Welcome to LLaMA Factory, version 0.9.5                |'\n",
+        encoding="utf-8",
+    )
+    engine.chmod(0o755)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(engine))
+
+    assert llamafactory.version() == "0.9.5"
