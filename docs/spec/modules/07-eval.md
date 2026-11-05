@@ -25,7 +25,7 @@
 | --- | --- |
 | CLI | `ftflow eval` / `report` / `sweep` / `serve` / `export` |
 | 契约 | 评测走服务化 API，不解析 CLI stdout；报告 JSON 落 `reports/` |
-| sweep | 整轮持有工程锁与 GPU 锁（AGENTS R6）；每个组合一个 run 目录，落 `recipe.yaml`、`cmd.json`、`result.json`；模型 id 先解析本地快照，解析不到保留 id |
+| sweep | 整轮持有工程锁与 GPU 锁（AGENTS R6）；每个组合一个 run 目录与一个任务（`ftflow status` 可见、`ftflow logs <job-id>` 可读），落 `recipe.yaml`、`cmd.json`、`summary.json`、`result.json`；模型 id 先解析本地快照，解析不到保留 id |
 | 退出码 | 运行失败（含 OOM）9；导出失败 8；生成物不满足独立运行契约 12；sweep 方法预检不过 10；同工程并发 17 |
 
 ## 验收

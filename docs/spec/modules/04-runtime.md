@@ -32,7 +32,7 @@
 | 判据 | 证据 |
 | --- | --- |
 | M2 | 本机 0.5B 跑 10 步（§13） |
-| 恢复 | resume 不改超参，从最新 checkpoint 起 |
+| 恢复 | resume 不改超参，从最新 checkpoint 起；模型解析成本地快照路径不算改配置（模型 id 真变了仍拒，退 7） |
 | 观测 | `ftflow status --json` 与 API 的 job 载荷都带 `metrics`：阶段、步数、loss、lr、epoch、grad_norm、已跑秒数与 ETA（**已达成**：从引擎日志的指标行解析，CLI 与 API 同一套口径）；**显存未做**——引擎日志里没有这项数据，不猜 |
 | 预检 | 缺 GPU 退出码 10，`--allow-cpu` 可冒烟；qlora 缺 bitsandbytes 退出码 10，提示 `--method lora`（已达成：起跑前就拦，不等引擎报错） |
 

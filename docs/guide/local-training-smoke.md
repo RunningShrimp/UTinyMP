@@ -110,7 +110,9 @@ M=<repo>/.cache/modelscope/models/Qwen--Qwen2.5-0.5B-Instruct/snapshots/master
 <repo>/.venv/bin/ftflow sweep cs --report <key>
 ```
 
-实测：`exp-001` 31.5 s、`succeeded`、train_loss 2.199；同一命令重跑输出「跳过（已完成）」。每组产出一个 `experiments/sweeps/<key>/exp-<NNN>/`（`recipe.yaml`、`cmd.json`、`train.log`、`result.json`、`adapter/`），汇总与对比表在 `experiments/sweeps/<key>/`。组合键是 models+recipes 的 sha256 前 8 位，换参数就是新一次 sweep。
+实测：`exp-001` 31.5 s、`succeeded`、train_loss 2.199；同一命令重跑输出「跳过（已完成）」。每组产出一个 `experiments/sweeps/<key>/exp-<NNN>/`（`recipe.yaml`、`cmd.json`、`summary.json`、`train.log`、`result.json`、`adapter/`），汇总与对比表在 `experiments/sweeps/<key>/`。组合键是 models+recipes 的 sha256 前 8 位，换参数就是新一次 sweep。
+
+每个组合在任务库里有一条任务（KIND `train.sweep.llamafactory`）：`ftflow status` 看得到，`ftflow logs <job-id>` 读得到该组的 `train.log`。sweep 的组合不单独 retry——重跑同一条 sweep 命令即可，已成功的组合会跳过、只补没跑完的。
 
 sweep 的执行纪律：整轮持有工程锁与 GPU 锁（同工程并发退 17）；模型 id 先解析成本地快照，解析不到就保留 id 交给引擎下载；每组训练前做方法预检——这个方式在当前环境跑不起来（qlora 缺 bitsandbytes）时该组记为失败并写明原因，全组都没过预检时命令退 10。
 
