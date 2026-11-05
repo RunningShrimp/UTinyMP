@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 import ftflow
-from ftflow.core import jobs
+from ftflow.core import jobs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.workspace import new_project
 from ftflow.deploy import dispatch, remote
@@ -280,3 +280,17 @@ def test_cli_target_collect(
     assert main(["target", "collect", "gpu", job.id]) == 0
 
     assert "succeeded" in capsys.readouterr().out
+
+
+def test_remote_job_cannot_be_retried_locally(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """远端任务不在本机重试：进程在目标机上，重试要重新派发。"""
+    fake = FakeRemote(job_state="failed", exit_code=1)
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    with pytest.raises(FtwError) as caught:
+        runner.resume_job(workspace, project, job.id)
+
+    assert "远端" in caught.value.message

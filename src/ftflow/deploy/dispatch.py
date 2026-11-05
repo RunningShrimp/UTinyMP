@@ -1,8 +1,9 @@
 """远端派发与回收：同步 → 派发 → 轮询 → 拉产物 → 本地 JobStore（US-DEPLOY-003）。
 
 平台不持有远端进程：进程由远端 agent 起，平台只发指令、轮询状态、拉回产物。
-远端任务用工程自带薄封装 `python3 train/train.py --recipe <相对路径>`，
+远端任务用工程自带薄封装 `<解释器> train/train.py --recipe <相对路径>`，
 路径全相对工程根（契约 G3）；模型由远端自己解析，本机快照路径不写进配方。
+解释器用目标登记的那个：引擎装在独立 venv 时，它的 bin 目录会进任务 PATH。
 
 平台侧只拿同工程锁，不拿 GPU 锁：远端用的是目标机的显卡，
 本机显卡空着不代表可以同时起本地训练。
@@ -23,7 +24,7 @@ from ftflow.core.errors import FtwError
 from ftflow.deploy import remote
 
 # 本地任务类型：与本地训练区分开，`ftflow retry` 不会误在本机重跑远端任务。
-REMOTE_KIND = "train.remote"
+REMOTE_KIND = runner.KIND_TRAIN_REMOTE
 # 轮询间隔：远端训练可能跑几小时，5 秒一次够看状态，又不压 ssh。
 POLL_INTERVAL_S = 5.0
 # 一次拉多少日志回来：够看最近一段就行。

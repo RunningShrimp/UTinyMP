@@ -33,6 +33,8 @@ from ftflow.core.spec import load_project
 KIND_BUILD = "data.build"
 KIND_BUILD_CONTAINER = "data.build.container"
 KIND_TRAIN = f"train.{llamafactory.KIND}"
+# 远端派发的训练：跑在目标机上，本机不持有进程（deploy/dispatch.py）。
+KIND_TRAIN_REMOTE = "train.remote"
 # sweep 的每个组合也算一次训练：占 GPU 锁、引擎与超时口径都跟训练一样。
 KIND_SWEEP = f"train.sweep.{llamafactory.KIND}"
 KIND_EVAL = "eval.compare"
@@ -306,6 +308,11 @@ def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]
         return describe_eval(project_dir)
     if kind == KIND_SERVE:
         return describe_serve(project_dir)
+    if kind == KIND_TRAIN_REMOTE:
+        raise FtwError(
+            "远端任务不能在本机重试",
+            hint="重新派发：ftflow train <name> --target <alias>（或 target collect 收产物）",
+        )
     raise FtwError(f"未知任务类型：{kind}", hint="看 ftflow status 里该任务的 KIND")
 
 
@@ -1089,6 +1096,14 @@ def _resume_plan(project_dir: Path, job: jobs.Job) -> ResumePlan:
             "sweep 的组合不单独重试",
             code=RESUME_EXIT,
             hint="重跑同一条 sweep 命令即可：已成功的组合会跳过，只补没跑完的",
+        )
+    if job.kind == KIND_TRAIN_REMOTE:
+        # 远端任务的进程在目标机上：在本机重跑等于偷偷把训练搬回本机。
+        raise FtwError(
+            "远端任务不能在本机重试",
+            code=RESUME_EXIT,
+            hint="重新派发：ftflow train <name> --target <alias>；"
+                 "或 ftflow target collect 收产物",
         )
     previous = _previous_credentials(run_dir)
     recorded = previous.get("recipe")
