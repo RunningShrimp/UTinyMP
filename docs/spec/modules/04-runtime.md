@@ -34,7 +34,8 @@
 | M2 | 本机 0.5B 跑 10 步（§13） |
 | 恢复 | resume 不改超参，从最新 checkpoint 起；模型解析成本地快照路径不算改配置（模型 id 真变了仍拒，退 7） |
 | 观测 | `ftflow status --json` 与 API 的 job 载荷都带 `metrics`：阶段、步数、loss、lr、epoch、grad_norm、已跑秒数、ETA 与显存 MiB（**已达成**：指标从引擎日志的指标行解析，显存由训练期间采样 `nvidia-smi` 取整卡峰值，CLI 与 API 同一套口径）；查不到就缺该字段，不猜 |
-| 预检 | 缺 GPU 退出码 10，`--allow-cpu` 可冒烟；qlora 缺 bitsandbytes 退出码 10，提示 `--method lora`（已达成：起跑前就拦，不等引擎报错） |
+| 预检 | qlora 缺 bitsandbytes 退出码 10、提示 `--method lora`（**已达成**：起跑前就拦，不等引擎报错）；缺 GPU 报 `NO_GPU`、`--allow-cpu` 可冒烟**未实现** |
+| 诊断 | 训练失败落 run 目录的 `error.json`：`code`（OOM / ENGINE_ERROR）、峰值显存、调参建议（batch_size / cutoff_len）、最近 checkpoint；命令行与 sweep 报告都直接给出诊断（**已达成**） |
 
 ## 用户故事（原文）
 
