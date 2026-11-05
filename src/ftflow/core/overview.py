@@ -66,13 +66,11 @@ def lock_drift(project_dir: Path) -> dict[str, Any]:
     engine = payload.get("engine") or {}
     engine_name = str(engine.get("name", ""))
     locked_version = str(engine.get("version") or "")
-    note = ""
-    if engine_name == "llamafactory":
-        current_version = llamafactory.version()
-        if not current_version:
-            note = "本机没有 llamafactory-cli，引擎版本比不了"
-        elif locked_version and locked_version != current_version:
-            drift.append(f"引擎 {engine_name} {locked_version} → 当前 {current_version}")
+    # 引擎比对交给适配器：core 里不按引擎名分支（AGENTS §3.3 #1 的 fitness check）。
+    status, message = llamafactory.version_status(engine_name, locked_version)
+    note = message if status in {"missing", "unknown"} else ""
+    if status == "mismatch":
+        drift.append(message)
     return {"present": True, "lock": payload, "drift": drift, "note": note}
 
 
