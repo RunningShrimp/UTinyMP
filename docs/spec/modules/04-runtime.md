@@ -23,7 +23,7 @@
 
 | 面 | 契约 |
 | --- | --- |
-| CLI | `ftflow run` / `status` / `logs` / `metrics` / `diagnose` |
+| CLI | `ftflow run` / `status` / `logs` / `metrics` / `diagnose`；训练侧 `ftflow train [--preflight] [--allow-cpu]` |
 | 事件 | Job 状态机 queued→running→succeeded/failed/cancelled；failed 只人工 retry |
 | 契约 | 命令凭证（命令+版本+git hash）落盘 |
 
@@ -34,7 +34,7 @@
 | M2 | 本机 0.5B 跑 10 步（§13） |
 | 恢复 | resume 不改超参，从最新 checkpoint 起；模型解析成本地快照路径不算改配置（模型 id 真变了仍拒，退 7） |
 | 观测 | `ftflow status --json` 与 API 的 job 载荷都带 `metrics`：阶段、步数、loss、lr、epoch、grad_norm、已跑秒数、ETA 与显存 MiB（**已达成**：指标从引擎日志的指标行解析，显存由训练期间采样 `nvidia-smi` 取整卡峰值，CLI 与 API 同一套口径）；查不到就缺该字段，不猜 |
-| 预检 | qlora 缺 bitsandbytes 退出码 10、提示 `--method lora`（**已达成**：起跑前就拦，不等引擎报错）；缺 GPU 报 `NO_GPU`、`--allow-cpu` 可冒烟**未实现** |
+| 预检 | 起跑前查三件事：方法（qlora 缺 bitsandbytes 退 10，提示 `--method lora`）、引擎（版本与 `ftflow.lock` 不符就拒并给 `pip install` 命令；没装引擎报 `NO_ENGINE`）、GPU（没有加速器报 `NO_GPU`，`--allow-cpu` 可只做 CPU 冒烟）（**已达成**：`ftflow train <name> --preflight` 只检查不起跑，全过退 0、不过退 10；起跑时同一套预检自动跑，sweep 整轮也查一次） |
 | 诊断 | 训练失败落 run 目录的 `error.json`：`code`（OOM / ENGINE_ERROR）、峰值显存、调参建议（batch_size / cutoff_len）、最近 checkpoint；命令行与 sweep 报告都直接给出诊断（**已达成**） |
 
 ## 用户故事（原文）
@@ -69,6 +69,8 @@
 - Given 无 GPU，When `ftflow run cs-bot --preflight`，Then 报 `NO_GPU`；`--allow-cpu` 可继续冒烟。
 - Given OOM 失败，When 结束，Then `error.json` 含 `code: OOM`、峰值显存、建议（batch → N、cutoff_len → M），保留最近 checkpoint。
 - Given 引擎版本不符，When preflight，Then 拒绝并给安装命令。
+
+> 口径说明：PRD 写的 `ftflow run <name> --preflight` 在本平台是 `ftflow train <name> --preflight`——本平台的 `run` 是数据构建，预检属于训练（模块 04）。
 
 ## 风险
 

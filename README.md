@@ -35,14 +35,18 @@ macOS 上容器内只有 CPU（MPS 透不进去），要跑 MPS 冒烟就用宿�
 ```bash
 FTFLOW_LLAMAFACTORY="$PWD/.cache/train-venv/bin/llamafactory-cli" uv run ftflow train demo
 FTFLOW_LLAMAFACTORY="$PWD/.cache/train-venv/bin/llamafactory-cli" uv run ftflow train demo --method lora
+FTFLOW_LLAMAFACTORY="$PWD/.cache/train-venv/bin/llamafactory-cli" uv run ftflow train demo --preflight
 FTFLOW_PYTHON="$PWD/.cache/train-venv/bin/python" uv run ftflow eval demo
 uv run ftflow audit demo && uv run ftflow report demo
 ```
 
 训练前平台做两件事：**把模型 id 解析到本地快照**（先找 `ftflow pull` 下到 `cache/models/`
 的，再找 ModelScope/HF 缓存；找到就把路径写进 `experiments/exp-NNN/recipe.yaml` 与
-`cmd.json` 的 `model` 段）；**预检微调方式**（qlora 缺 bitsandbytes 就退 10 并提示
-`--method lora`，不等引擎报错）。`--method` 只改这次运行的配方副本，不动 `project.yaml`。
+`cmd.json` 的 `model` 段）；**起跑前预检**（微调方式、引擎版本、有没有卡：qlora 缺
+bitsandbytes 退 10 并提示 `--method lora`，引擎版本与 `ftflow.lock` 不符就拒并给安装命令，
+没有加速器报 `NO_GPU`）。`--preflight` 只检查不起跑（全过退 0、不过退 10），
+`--allow-cpu` 是显式选择：没卡时只做 CPU 冒烟。`--method` 只改这次运行的配方副本，
+不动 `project.yaml`。
 
 交付与蒸馏：
 
@@ -134,7 +138,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `project list|show|archive|unarchive|restore` / `retry` / `stop` / `save` / `archive` / `image build [name]`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `project list` / `remote` / `web` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `project list|show|archive|unarchive|restore` / `retry` / `stop` / `save` / `archive` / `image build [name]`
 
 ## 开发
 
