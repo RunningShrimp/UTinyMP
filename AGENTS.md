@@ -49,7 +49,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | 已落地：Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；前端 React 19.3 + TS 5.9 + Vite 8.3（`web/`）；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman 6.1.4；远程 OpenSSH；教师 OpenAI 兼容 + Anthropic Messages（2026-11-05 实测 2 条，reasoning_content 已捕获）；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：415 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：422 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit` | 重跑看退出码 |
 | 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run\|--plan\|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `deploy <target> [--python] [--force]` / `target add|list|test|remove|plan|deploy|status` / `project list\|show\|archive\|unarchive\|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
@@ -58,14 +58,14 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 运行镜像 | `ftflow-runtime:0.1`（python:3.12-slim + pyyaml）；容器内构建跑通；digest 可钉进 Spec（`runtime.image_digest`） | `ftflow image build [name]` 退出码 0；`podman image exists ftflow-runtime:0.1` |
 | 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路 | `ftflow train` 10 步冒烟退出码 0（步骤见 `docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
-| 分层 | 见 §3.1；当前 `docs/{spec,design,adr,guide}`、`src/`、`web/`、`tests/`、`templates/`、`examples/` | `find . -maxdepth 2 -type d` |
+| 分层 | 见 §3.1 | `find . -maxdepth 2 -type d` |
 
 训练运行时版本以训练镜像为准（见 §1.3）。
 
 ### 1.2 门禁四档
 完整命令、判据与通则在 `docs/guide/gates.md`（按环境分档，命令可直接复制执行）；本节只留必跑范围。
 
-- 本机每次提交前必过：构建+静态检查、测试（415 passed、1 skipped，退出码 0）；改了 `web/` 再加前端构建。
+- 本机每次提交前必过：构建+静态检查、测试（422 passed、1 skipped，退出码 0）；改了 `web/` 再加前端构建。
 - 按改动范围另跑冒烟（档名见 gates.md）：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测与审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。
 - 某档没在本机跑过就写「未验证」并进 §1.3；门禁没跑过不算交付。
 
@@ -77,6 +77,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 训练镜像（目标环境） | 两引擎未装，镜像 Python 版本未定 | 目标环境 `nvidia-smi` + `python -V` + 固定版本一次 SFT 冒烟 | 首轮真实训练前 |
 | `timeout` 命令 | 本机无（macOS 不自带） | 装 coreutils 用 `gtimeout`，或用 python `subprocess.run(timeout=)` 包裹 | 首次写门禁命令时 |
 | 架构 fitness check | 未选工具 | import-linter 或 grep 依赖方向 | 首次拆分包时 |
+| 显存采样 | 整卡口径，未在训练机实测 | 训练机跑 10 步，比对 status 的 VRAM 与 nvidia-smi | 首轮真实训练前 |
 | 远端 agent 的 systemd 与 sudo | Linux 目标机（gpu198）systemd --user 单元已跑通：active，MainPID 与 /health 一致；linger=no、sudo 白名单未验 | 开 linger 后注销重登看单元是否存活；白名单逐条显示 | M5 收尾前 |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
 | 容器内训练 | `runtime.mode: container` 时训练走 podman，但运行镜像内无引擎；CDI GPU 参数只在 Linux 生成，本机 macOS 未实测；digest 只对本地构建的镜像有效；方法预检看不到镜像内的依赖，只在宿主引擎环境里做 | 训练镜像里装 LLaMA-Factory 后跑一次 10 步，并确认 `--device nvidia.com/gpu=all` 能拿到 GPU | 首个训练镜像落地后 |
@@ -144,7 +145,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 
 ### 3.1 分层与依赖方向
 三平面：控制面 `web/` 与 `src/ftflow/{api,core,supervisor}`，执行面 `src/ftflow/{runtime,adapters}`，支撑层 `src/ftflow/deploy`。不跨平面直连；`templates/` 属平台本体，`projects/` 下是生成物。
-已落地：`src/ftflow/{cli,core,api,supervisor,adapters,runtime,agent,deploy}`、`web/`、`tests/`。**未落地（规划中）**：`src/ftflow/infra/`（PostgreSQL/MLflow，v0.2）。
+**未落地（规划中）**：`src/ftflow/infra/`（PostgreSQL/MLflow，v0.2）。
 
 ```text
 web/                    React GUI（TS 独立构建）：只经 HTTP API 访问控制面
@@ -321,7 +322,7 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
   pipelines/data_pipeline.yaml
   distill/{teacher.yaml,prompts,tasks,cache,traces,reports}/
   recipes/llamafactory_sft.yaml
-  experiments/exp-<NNN>/            # 每次运行一个目录（cmd.json / summary.json / status.json）
+  experiments/exp-<NNN>/            # 每次运行一个目录（cmd.json / summary.json / status.json / vram.json）
   artifacts/{checkpoints,adapters,exports}/
   reports/{data_quality,evaluation,leakage,distill}.json
   reports/{profile.json,generation.md}   # 数据画像与生成说明

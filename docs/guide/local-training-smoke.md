@@ -123,3 +123,4 @@ sweep 的执行纪律：整轮持有工程锁与 GPU 锁（同工程并发退 17
 - MPS 不支持 `pin_memory`，日志里会有一条 warning，属预期。
 - 训练在宿主上跑是「冒烟」，正式训练必须走容器（AGENTS R11）。
 - 训练日志在 workspace 的 `state/logs/job-*.log`，用 `ftflow logs <job-id>` 看。
+- 显存采样靠 `nvidia-smi`：macOS 没有，status 的 `VRAM(MiB)` 列留空、sweep 报告标 `n/a`（查不到不猜）；训练机上才有真值。
