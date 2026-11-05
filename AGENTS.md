@@ -59,7 +59,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路 | `ftflow train` 10 步冒烟退出码 0（步骤见 `docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1 | `find . -maxdepth 2 -type d` |
-| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；2026-11-05 本机 ssh 目标全链路验通（同步→派发→回传，sha256 一致）；失联 60s 标 lost、重连补收、远端 stop 已做；主机指纹钉在 ~/.ftflow/known_hosts，首次要人工确认，变了退 18 | 本机 ssh 目标跑一次 `ftflow train --target` |
+| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；2026-11-05 本机 ssh 目标全链路验通（同步→派发→回传，sha256 一致）；失联 60s 标 lost、重连补收、远端 stop 已做；主机指纹钉在 ~/.ftflow/known_hosts，首次要人工确认，变了退 18；agent 代码指纹发现代码漂移并自动升级 | 本机 ssh 目标跑一次 `ftflow train --target` |
 
 训练运行时版本以训练镜像为准（见 §1.3）。
 
@@ -77,7 +77,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | --- | --- | --- | --- |
 | 训练镜像（目标环境） | 宿主无引擎、系统 python 3.14.4、驱动 615.71.09、RTX 4070 Ti 12G；镜像 python 版本仍未定 | 卡空后固定版本一次 SFT 冒烟 | 首轮真实训练前 |
 | 显存采样 | 采样通路已在目标机验证（python 3.14.4 读真机 nvidia-smi=9037 MiB）；真实峰值待卡空 | 卡空后跑 10 步，比对 status 的 VRAM 与 nvidia-smi | 首轮真实训练前 |
-| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-05 复核：active、MainPID 与 /health 的 pid 一致、v0.1.0、端口 44251；linger=no、sudo 白名单仍列不出；派发已通（本机 ssh 目标验过），失联判 lost 与重连补收已做；事件补发未做 | 开 linger 后注销重登看单元是否存活；白名单逐条显示 | M5 收尾前 |
+| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-06 复核：systemd 单元 active、/health ok、v0.1.0、python 3.14.4；真实远端机全链路验通（假引擎，不占 GPU）；linger=no、sudo 白名单仍列不出；事件补发未做 | 开 linger 后注销重登看单元是否存活；白名单逐条显示 | M5 收尾前 |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
 | 容器内训练 | `runtime.mode: container` 时训练走 podman，但运行镜像内无引擎；CDI GPU 参数只在 Linux 生成，本机 macOS 未实测；digest 只对本地构建的镜像有效；方法预检看不到镜像内的依赖，只在宿主引擎环境里做；远端派发走宿主进程，未拉镜像起容器 | 训练镜像里装 LLaMA-Factory 后跑一次 10 步，并确认 `--device nvidia.com/gpu=all` 能拿到 GPU | 首个训练镜像落地后 |
 

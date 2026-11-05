@@ -713,7 +713,7 @@ flowchart LR
 | M2 | `src/ftflow/core/{jobs,runner,locks}.py`、`src/ftflow/supervisor/`、容器执行、`src/ftflow/adapters/llamafactory.py` | 0.5B 10 步；`--detach` 断终端不中断；重启 3 次生效 | 部分：本机 MPS 10 步与「重启 3 次」有测试与代码支撑，真实训练机未跑 |
 | M3 | `templates/project/{eval.py.tpl,serve/app.py.tpl}`、`src/ftflow/core/{audit,report}.py` | 基座对比报告；`/health` 200 | 已达成（代码路径成立，真实模型前向待训练机复验） |
 | M4 | `src/ftflow/core/{importer,sweep}.py`、`templates/project/train/` | 导入脚本可跑；2×1 对比报告 | 已达成（`import --from` 包装 + sweep 对比表） |
-| M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 部分：目标登记、探测、agent 安装自启、版本握手、任务派发与产物回收、主机指纹钉死已实现（本机 ssh 目标全链路验通，ADR-0005/0009）；断线心跳、事件补发与容器化派发未做，真实 GPU 机上的训练未验 |
+| M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 部分：目标登记、探测、agent 安装自启、版本握手与代码指纹升级、任务派发与产物回收、主机指纹钉死已实现（真实远端机 gpu198 全链路验通，假引擎不占 GPU，ADR-0005/0009/0010）；断线心跳、事件补发与容器化派发未做，真实 GPU 训练未验（等卡空） |
 | M6 | `src/ftflow/runtime/distill.py`、`templates/project/distill/` | 20 条合成 + 入训冒烟；成本报告可查 | 部分：引擎、缓存续跑、质量闸门、打包已实现并有测试；真实教师 API 未验 |
 | M7 | `web/`、`src/ftflow/api/app.py` | 主路径全在页面点通，e2e 通过 | 部分：只读控制面（分页 + Problem Details + 令牌守卫），写操作与 e2e 未做 |
 
@@ -732,6 +732,7 @@ M1 开工前的三项已裁决并落 ADR；其余按表中时点冻结。
 | ADR-0007 | 元数据 SQLite → PostgreSQL 的切换条件（D7） | 服务化 | M5 前 |
 | ADR-0008 | MLflow file store 作为唯一实验记录（D8） | 评测/交付 | M3 前 |
 | [ADR-0009](../adr/0009-host-key-pinning.md) | 主机指纹钉死：平台自管 known_hosts，首次连接人工确认 | 远程 | 已接受 2026-11-05 |
+| [ADR-0010](../adr/0010-agent-code-fingerprint.md) | agent 代码指纹：版本号不变也发现代码漂移 | 远程 | 已接受 2026-11-06 |
 | Q1 | ~~Podman GPU 映射用 CDI 还是 `--device`~~ → CDI（ADR-0002） | 训练机兼容 | 已裁决 2026-11-03 |
 | Q2 | 容器内写 MLflow 用挂载还是 sidecar | 指标落盘 | M3 首日 |
 | Q3 | 远端 agent 升级的原子性（旧进程退出时机） | 远程可用性 | M5 首日 |

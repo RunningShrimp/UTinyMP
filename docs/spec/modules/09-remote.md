@@ -24,7 +24,7 @@
 | 面 | 契约 |
 | --- | --- |
 | CLI | `ftflow target add|list|test|remove|plan|deploy|status|collect`；`ftflow deploy <target> [--python] [--force] [--unit auto|systemd|nohup] [--accept-new-host-key]` 安装并自启；`ftflow train <name> --target <alias> [--detach]` 派发，`ftflow target collect <alias> <job-id>` 回收，`ftflow stop <job-id>` 停远端任务 |
-| 契约 | 只部署训练运行时；agent 绑 localhost，控制面不开隧道，用「ssh + 远端 python urllib」调 agent；systemd --user 回退 nohup；平台不持有远端进程；联系不上 60 秒标 `lost`（仍算在跑，不重复启动），重连后可落终态；主机公钥钉在平台自管的 `~/.ftflow/known_hosts`，首次连接展示指纹要人工确认，确认后指纹写进目标记录，指纹变了退 18 |
+| 契约 | 只部署训练运行时；agent 绑 localhost，控制面不开隧道，用「ssh + 远端 python urllib」调 agent；systemd --user 回退 nohup；平台不持有远端进程；联系不上 60 秒标 `lost`（仍算在跑，不重复启动），重连后可落终态；主机公钥钉在平台自管的 `~/.ftflow/known_hosts`，首次连接展示指纹要人工确认，确认后指纹写进目标记录，指纹变了退 18；agent 自报代码指纹，deploy 靠它发现远端跑着旧代码并升级，派发前指纹不一致就拒派 |
 | 退出码 | 远程目标不可达 13；部署或主机指纹校验失败 18；版本不匹配拒绝派发并给升级命令 |
 
 ## 验收
@@ -38,6 +38,9 @@
 | 派发与回收（已达成，2026-11-05） | 本机 ssh 到 localhost 当目标：`target deploy local` → ready（nohup，端口 58273）；`train demo --target local` 退出 0，任务表 KIND `train.remote`，`LOSS` 0.42 从回传的日志解析；远端 `~/.ftflow/runs/<job-id>/` 有同构目录（`train/`、`datasets/`、`experiments/exp-NNN/`）；`artifacts/adapters/exp-NNN/adapter_model.safetensors` 本地与远端 sha256 一致（f38804da…a8c67）；`--detach` 后 `target collect local <job-id>` 回收 2/2 个文件并把日志写回 `state/logs/`。未验：真实 GPU 机上的训练、断线心跳与事件补发、容器化派发 |
 | 失联与恢复（已达成，2026-11-05） | 联系不上远端 60 秒后任务标 `lost`（退出码 13）：不算成功也不算失败，本机保留最后日志，同工程不再起第二个（不重复启动）；`target collect` 重连后远端跑完就把产物收回来，状态从 `lost` 落回终态；`ftflow stop <job-id>` 对远端任务走 agent（SIGTERM→宽限→SIGKILL），远端联系不上时人工取消本地任务并说明远端可能还在跑。证据：`tests/test_dispatch.py` 的失联用例 + `tests/test_jobs.py` 的状态迁移用例 |
 | 主机指纹（已达成，2026-11-05） | 首次 `target test local` 退 18 并显示 `SHA256:<redacted>`（与 `ssh-keygen -lf` 输出一致）；加 `--accept-new-host-key` 后连通，指纹写进 `state/remotes.json` 的 `fingerprint`/`fingerprint_at`，之后不用再确认；改了 known_hosts 公钥后退 18 并同时打出两个指纹；对 gpu198 未确认指纹时 `target status` 退 18 且未在远端执行任何命令。证据：`tests/test_remote.py` 的 6 个指纹用例 + ADR-0009 |
+
+| 派发全链路（真实远端机，已达成，2026-11-06） | gpu198（他人长训占着 GPU，全程只读 + 假引擎，不碰 CUDA）：`target test lab198` 首次退 18 展示 `SHA256:<redacted>`（与本机既有 `~/.ssh/known_hosts` 交叉验证逐字一致），加 `--accept-new-host-key` 后连通；改 known_hosts 公钥后退 18 并同时打出两个指纹。用不加载 torch 的假引擎（经 PATH_PREFIX 指向隔离目录 `~/.ftflow/fake-bin/`，测完已删）跑通 `train demo --target lab198`：退出码 0、14 秒、任务表 KIND `train.remote`、LOSS 0.4200、本地与远端 adapter 的 sha256 一致（f38804da…a8c67）、远端 `~/.ftflow/runs/<job-id>/` 同构；派发前后 GPU 占用不变（9033 MiB），`nvidia-smi` 进程列表里没有本任务 |
+| 代码漂移（已达成，2026-11-06） | 远端 agent 停在旧代码时 `deploy` 从 `unchanged` 变成 `started`（按代码指纹重启升级）；派发前指纹不一致则拒派退 18 并指路 `deploy`，不再把协议错配报成「输出不是 JSON」。单元归谁管改问 systemd 本人：登记里没写 unit 也不再把 systemd 管的 agent 降级成 nohup。证据：`tests/test_remote.py` 4 个用例 + `tests/test_dispatch.py` 1 个用例 + ADR-0010 |
 
 ## 用户故事（原文）
 
