@@ -52,6 +52,7 @@ CACHE_DIR = "distill/cache"
 TRACES_DIR = "distill/traces"
 REPORT_FILE = "reports/distill.json"
 PROCESSED_DIR = "datasets/processed"
+TRAINING_DIR = "datasets/validated"
 
 # 调用参数。
 REQUEST_TIMEOUT_S = 60
@@ -525,7 +526,9 @@ def render_report(project_dir: Path) -> str:
     return "\n".join(lines)
 
 
-def package_dataset(project_dir: Path, dataset_version: str) -> dict[str, Any]:
+def package_dataset(
+    project_dir: Path, dataset_version: str, *, to_training: bool = False
+) -> dict[str, Any]:
     """把通过的 traces 打成可入训的数据集版本（US-DISTILL-006）。"""
     cfg = load_teacher(project_dir)
     trace_path = _latest_trace_path(project_dir)
@@ -555,13 +558,85 @@ def package_dataset(project_dir: Path, dataset_version: str) -> dict[str, Any]:
     )
     _write_dataset_info(out_dir)
     _update_report(project_dir, excluded, len(kept), version)
-    return {
+    result = {
         "version": version,
         "path": str((out_dir / "dataset.jsonl").relative_to(project_dir)),
         "rows": len(kept),
         "excluded": excluded,
         "input_hash": input_hash,
     }
+    if to_training:
+        result["training"] = _write_training_split(project_dir, kept)
+    return result
+
+
+def _write_training_split(project_dir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """把蒸馏通过的行写成 LLaMA-Factory 可直读的 datasets/validated（US-DISTILL-006）。"""
+    validated = project_dir / TRAINING_DIR
+    validated.mkdir(parents=True, exist_ok=True)
+    total = len(rows)
+    if total >= 3:
+        valid_count = max(1, total // 10)
+        test_count = max(1, total // 10)
+    elif total == 2:
+        valid_count, test_count = 1, 0
+    else:
+        valid_count, test_count = 0, 0
+    counts = {
+        "train": total - valid_count - test_count,
+        "valid": valid_count,
+        "test": test_count,
+    }
+    splits = {
+        "train": rows[: counts["train"]],
+        "valid": rows[counts["train"] : counts["train"] + valid_count],
+        "test": rows[counts["train"] + valid_count :],
+    }
+    written: dict[str, int] = {}
+    for name, items in splits.items():
+        body = "".join(
+            json.dumps(_to_sharegpt_row(row), ensure_ascii=False) + "\n" for row in items
+        )
+        (validated / f"{name}.jsonl").write_text(body, encoding="utf-8")
+        written[name] = len(items)
+    _write_training_dataset_info(validated)
+    return {"dir": str(validated.relative_to(project_dir)), "splits": written}
+
+
+def _to_sharegpt_row(record: dict[str, Any]) -> dict[str, Any]:
+    """trace → sharegpt：思考链放进 assistant 内容，避免训练器丢字段。"""
+    reasoning = str(record.get("reasoning_content") or "").strip()
+    answer = str(record.get("content") or "").strip()
+    combined = f"<think>{reasoning}</think>\n{answer}" if reasoning else answer
+    return {
+        "messages": [
+            {"role": "user", "content": str(record.get("input") or "")},
+            {"role": "assistant", "content": combined},
+        ]
+    }
+
+
+def _write_training_dataset_info(validated: Path) -> None:
+    """sharegpt 转换器默认找 from/value；声明 tags 才认 role/content。"""
+    tags = {
+        "role_tag": "role",
+        "content_tag": "content",
+        "user_tag": "user",
+        "assistant_tag": "assistant",
+        "system_tag": "system",
+    }
+    info = {
+        name: {
+            "file_name": f"{name}.jsonl",
+            "formatting": "sharegpt",
+            "columns": {"messages": "messages"},
+            "tags": tags,
+        }
+        for name in ("train", "valid", "test")
+    }
+    (validated / "dataset_info.json").write_text(
+        json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
 
 # --- 配置读取 -----------------------------------------------------------------

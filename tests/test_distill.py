@@ -869,3 +869,30 @@ def test_anthropic_provider_uses_messages_api(
     body = json.loads(request.content)
     assert body["system"] == "你是教师。"
     assert body["thinking"] == {"type": "enabled"}
+
+
+def test_build_to_training_writes_sharegpt_splits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """build --to-training 写 datasets/validated 三个分片与 tags（US-DISTILL-006）。"""
+    monkeypatch.setenv(KEY_ENV, "sk-test-secret")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={
+            "enabled": True,
+            "tasks": {"path": "distill/tasks/seeds.jsonl", "limit": 12},
+        },
+        seeds=_seeds(12),
+    )
+    distill.run(project, limit=12)
+    result = distill.package_dataset(project, "v001", to_training=True)
+    training = result["training"]
+    assert training["splits"] == {"train": 10, "valid": 1, "test": 1}
+    validated = project / "datasets" / "validated"
+    row = json.loads((validated / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert row["messages"][1]["content"].startswith("<think>先这样想，再那样想</think>")
+    info = json.loads((validated / "dataset_info.json").read_text(encoding="utf-8"))
+    assert info["train"]["tags"]["role_tag"] == "role"
+    assert info["train"]["file_name"] == "train.jsonl"

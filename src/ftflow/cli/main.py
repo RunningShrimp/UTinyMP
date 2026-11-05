@@ -228,6 +228,8 @@ def build_parser() -> argparse.ArgumentParser:
     d_build = dadd("build", "把通过的 traces 打成可训练数据集")
     d_build.add_argument("name", help="工程名")
     d_build.add_argument("--version", default="v001", help="数据集版本号，默认 v001")
+    d_build.add_argument("--to-training", action="store_true",
+                         help="同时写 datasets/validated，训练可直接读")
 
     p_remote = add("target", "远程目标：SSH 探测与 agent 安装")
     p_remote.add_argument("action",
@@ -1031,11 +1033,20 @@ def _cmd_distill(args: argparse.Namespace) -> int:
               data={"report": text}, lines=text.splitlines())
         return EXIT_OK
 
-    result = distill.package_dataset(project_dir, args.version)
+    result = distill.package_dataset(
+        project_dir, args.version, to_training=args.to_training
+    )
     lines = [
         f"{result['version']}：{result['rows']} 行 → {result['path']}",
         f"剔除 {result['excluded']} 条",
     ]
+    training = result.get("training")
+    if isinstance(training, dict):
+        splits = training.get("splits") or {}
+        lines.append(
+            f"入训分片：{training.get('dir')} train/valid/test = "
+            f"{splits.get('train')}/{splits.get('valid')}/{splits.get('test')}"
+        )
     _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已生成 {result['path']}",
           data=result, lines=lines)
     return EXIT_OK
