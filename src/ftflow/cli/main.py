@@ -167,6 +167,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_train = add("train", "用 LLaMA-Factory 执行训练配方")
     p_train.add_argument("name", help="工程名")
     p_train.add_argument("--detach", action="store_true", help="后台执行，立即返回")
+    p_train.add_argument(
+        "--method",
+        choices=["full", "lora", "qlora"],
+        help="覆盖这次的微调方式（只改本次运行的配方副本，不动 Spec）",
+    )
 
     p_save = add("save", "提交工程内的文本改动")
     p_save.add_argument("name", help="工程名")
@@ -762,14 +767,15 @@ def _cmd_train(args: argparse.Namespace) -> int:
     project_dir = root / "projects" / args.name
     if not (project_dir / "project.yaml").is_file():
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
+    method = getattr(args, "method", None)
     kind, command, argv = runner.describe_train(project_dir)
     if args.detach:
-        job = start_detached(root, args.name, kind, command)
+        job = start_detached(root, args.name, kind, command, method=method)
         lines = [f"job {job.id}  {job.status}", f"查看：ftflow status；日志：ftflow logs {job.id}"]
         _emit(args.as_json, ok=True, code=EXIT_OK, message="训练已在后台启动",
               data=job.to_dict(), lines=lines)
         return EXIT_OK
-    job = runner.execute(root, project_dir, args.name, kind, command, argv)
+    job = runner.execute(root, project_dir, args.name, kind, command, argv, method=method)
     exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
     lines = [f"job {job.id}  {job.status}  exit={exit_code}",
              f"日志：{job.log_path}（ftflow logs {job.id}）"]

@@ -25,7 +25,7 @@ from typing import Any
 import yaml
 
 from ftflow.adapters import container, llamafactory
-from ftflow.core import jobs, locks
+from ftflow.core import generator, jobs, locks, models
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
 
@@ -40,6 +40,8 @@ EVAL_PYTHON_ENV = "FTFLOW_PYTHON"
 
 INTERNAL_EXIT = 9
 RESUME_EXIT = 7
+# 环境预检不过（PRD §10.4 的 10）：方法在这个环境里跑不起来就别起跑。
+PREFLIGHT_EXIT = 10
 GIT_TIMEOUT = 10
 # 容器名前缀：容器名带任务 id，daemon status 才能把托管任务对到容器 ID。
 CONTAINER_PREFIX = "ftflow-"
@@ -308,10 +310,34 @@ def adapter_dir(run_dir: Path) -> str:
     return f"artifacts/adapters/{run_dir.name}"
 
 
-def write_run_recipe(project_dir: Path, run_dir: Path) -> Path:
+def _apply_model_snapshot(project_dir: Path, recipe: dict[str, Any]) -> None:
+    """把 Spec 里的模型 id 解析成本地快照，解析到了就写进配方副本。
+
+    解析不到就保留原 id，交给引擎自己下载——本地没缓存不是错误。
+    """
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        return
+    snapshot = models.resolve_snapshot(project.model.id, project.model.source)
+    if snapshot is not None:
+        recipe["model_name_or_path"] = str(snapshot)
+
+
+def _apply_method(recipe: dict[str, Any], method: str) -> None:
+    """按 --method 覆盖副本里的微调方式；只改这次运行，Spec 不动。"""
+    finetuning_type, quantization_bit = generator.recipe_method(method)
+    recipe["finetuning_type"] = finetuning_type
+    if quantization_bit is None:
+        recipe.pop("quantization_bit", None)
+    else:
+        recipe["quantization_bit"] = quantization_bit
+
+
+def write_run_recipe(project_dir: Path, run_dir: Path, method: str | None = None) -> Path:
     """把工程配方复制进运行目录，output_dir 指向本次实验的 adapter 目录。
 
     引擎读的是副本：第二次训练不会覆盖第一次的 adapter（AGENTS §6.7 #3）。
+    副本里还落两件事：模型 id 解析成本地快照、--method 覆盖微调方式。
     """
     source = llamafactory.recipe_path(project_dir)
     if not source.is_file():
@@ -320,6 +346,9 @@ def write_run_recipe(project_dir: Path, run_dir: Path) -> Path:
     if not recipe:
         raise FtwError(f"训练配方不是映射：{source.name}", hint="检查 recipes/ 下的 yaml")
     recipe["output_dir"] = adapter_dir(run_dir)
+    _apply_model_snapshot(project_dir, recipe)
+    if method:
+        _apply_method(recipe, method)
     target = run_dir / "recipe.yaml"
     target.write_text(yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return target
@@ -339,15 +368,51 @@ def _train_argv(project_dir: Path, recipe: Path, settings: RuntimeSettings) -> l
     return llamafactory.train_argv(project_dir, recipe)
 
 
+def _spec_method(project_dir: Path) -> str | None:
+    """Spec 里的微调方式；读不到 Spec 就按没指定处理。"""
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        return None
+    return generator.training_method(project)
+
+
+def preflight_method(project_dir: Path, method: str | None) -> None:
+    """方法预检：这个微调方式在当前环境里跑不起来就提前说清楚。
+
+    别等引擎跑到一半才炸——qlora 缺 bitsandbytes 这类问题，几分钟起步的
+    训练跑到量化那步才报错，白等（PRD US-RUN-004 预检）。
+    """
+    if not method:
+        return
+    problem = llamafactory.method_problem(method)
+    if not problem:
+        return
+    raise FtwError(
+        problem,
+        code=PREFLIGHT_EXIT,
+        hint=(
+            f"装 {llamafactory.QLORA_PACKAGE}（CUDA 轮子），"
+            f"或改用 lora：ftflow train {project_dir.name} --method lora"
+        ),
+    )
+
+
 def prepare_run(
-    project_dir: Path, kind: str, argv: list[str] | None, settings: RuntimeSettings
+    project_dir: Path,
+    kind: str,
+    argv: list[str] | None,
+    settings: RuntimeSettings,
+    method: str | None = None,
 ) -> RunContext:
     """准备本次运行的目录、配方与命令（调用方须已持有工程锁）。"""
+    effective_method = method or _spec_method(project_dir)
+    if kind.startswith("train."):
+        preflight_method(project_dir, effective_method)
     run_dir = allocate_run_dir(project_dir)
     recipe: Path | None = None
     final_argv = list(argv or [])
     if kind.startswith("train."):
-        recipe = write_run_recipe(project_dir, run_dir)
+        recipe = write_run_recipe(project_dir, run_dir, method)
         final_argv = _train_argv(project_dir, recipe, settings)
     return RunContext(
         run_dir=run_dir,
@@ -429,6 +494,24 @@ def _dataset_reference(project_dir: Path) -> dict[str, Any]:
     return reference
 
 
+def _model_reference(project_dir: Path, recipe: dict[str, Any] | None) -> dict[str, Any]:
+    """这次训练用的模型：Spec 写的 id 与来源，加上配方副本里实际用的路径。
+
+    path 是引擎真拿到的那个（解析到快照就是快照路径，没解析到还是 id）；
+    local 说明这份权重是不是已经在本机。
+    """
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        return {}
+    path = str((recipe or {}).get("model_name_or_path") or "")
+    return {
+        "id": project.model.id,
+        "source": project.model.source,
+        "path": path,
+        "local": bool(path) and Path(path).is_dir(),
+    }
+
+
 def command_credentials(
     project_dir: Path, argv: list[str], kind: str, *, recipe: Path | None = None
 ) -> dict[str, Any]:
@@ -436,6 +519,7 @@ def command_credentials(
 
     有了它，事后能逐字复现这次运行。
     """
+    recipe_data = _read_recipe(recipe) if recipe else {}
     return {
         "kind": kind,
         "argv": list(argv),
@@ -443,7 +527,8 @@ def command_credentials(
         "engine": _engine_info(kind),
         "git": _git_state(project_dir),
         "hyperparameters": _spec_hyperparameters(project_dir),
-        "recipe": _read_recipe(recipe) if recipe else {},
+        "recipe": recipe_data,
+        "model": _model_reference(project_dir, recipe_data) if kind.startswith("train.") else {},
         "dataset": _dataset_reference(project_dir),
         "created_at": timestamp(),
     }
@@ -561,7 +646,13 @@ def relative_path(path: Path, base: Path) -> str:
 
 
 def execute(
-    root: Path, project_dir: Path, name: str, kind: str, command: str, argv: list[str]
+    root: Path,
+    project_dir: Path,
+    name: str,
+    kind: str,
+    command: str,
+    argv: list[str],
+    method: str | None = None,
 ) -> jobs.Job:
     """跑一次子进程，收输出、落日志、透传退出码。
 
@@ -573,7 +664,7 @@ def execute(
         reject_concurrent(root, name)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"
-        run = prepare_run(project_dir, kind, argv, settings)
+        run = prepare_run(project_dir, kind, argv, settings, method=method)
         jobs.create_job(
             root,
             job_id,

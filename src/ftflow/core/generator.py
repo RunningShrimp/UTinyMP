@@ -97,6 +97,23 @@ def _scalar(value: str | int | float | bool) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def recipe_method(method: str) -> tuple[str, int | None]:
+    """微调方式 → (finetuning_type, quantization_bit)。
+
+    生成配方与按 --method 覆盖配方副本共用这一条规则，别写两套。
+    """
+    if method == "full":
+        return "full", None
+    if method == "qlora":
+        return "lora", 4
+    return "lora", None
+
+
+def training_method(project: Project) -> str:
+    """工程的微调方式；多段训练直接报错，与配方生成用同一条规则。"""
+    return _single_step(project).method
+
+
 def _recipe_values(project: Project) -> dict[str, str]:
     """把 Spec 的超参与引擎配置翻成配方模板的占位符值。
 
@@ -105,9 +122,10 @@ def _recipe_values(project: Project) -> dict[str, str]:
     step = _single_step(project)
     hyper = project.training.hyperparameters
     options = project.training.backend_options
+    finetuning_type, quantization_bit = recipe_method(step.method)
     extra: list[str] = []
-    if step.method == "qlora":
-        extra.append("quantization_bit: 4")
+    if quantization_bit is not None:
+        extra.append(f"quantization_bit: {quantization_bit}")
     if "max_steps" in options:
         extra.append(f"max_steps: {int(options['max_steps'])}")
     return {
@@ -118,7 +136,7 @@ def _recipe_values(project: Project) -> dict[str, str]:
         "RECIPE_GRAD_ACCUM": _scalar(int(hyper.get("grad_accum", 8))),
         "RECIPE_LR": _scalar(float(hyper.get("lr", 1.0e-4))),
         "RECIPE_EPOCHS": _scalar(int(hyper.get("epochs", 1))),
-        "RECIPE_FINETUNING_TYPE": _scalar("full" if step.method == "full" else "lora"),
+        "RECIPE_FINETUNING_TYPE": _scalar(finetuning_type),
         "RECIPE_EXTRA": "\n".join(extra),
     }
 
