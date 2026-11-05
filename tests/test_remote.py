@@ -57,9 +57,19 @@ def test_ssh_and_scp_share_the_same_options(workspace: Path) -> None:
     ssh = remote.ssh_argv(target, "uname -s")
     scp = remote.scp_argv(target, Path("/src/ftflow"), "~/.ftflow/agent/src/")
     assert _options(scp) == _options(ssh)
-    assert "StrictHostKeyChecking=accept-new" in _options(scp)
+    # 主机公钥钉在平台自己的 known_hosts 上，默认只认已确认的指纹。
+    assert "StrictHostKeyChecking=yes" in _options(scp)
+    assert any(option.startswith("UserKnownHostsFile=") for option in _options(scp))
     assert "BatchMode=yes" in _options(scp)
     assert any(option.startswith("ConnectTimeout=") for option in _options(scp))
+
+
+def test_accept_new_is_only_for_capturing_the_key() -> None:
+    """accept-new 只在「抓一次公钥」时用；抓完要让人确认。"""
+    target = {"host": "h", "user": "u", "port": 22, "key": None}
+    argv = remote.ssh_argv(target, "true", accept_new=True)
+    assert "StrictHostKeyChecking=accept-new" in _options(argv)
+    assert "StrictHostKeyChecking=yes" in _options(remote.ssh_argv(target, "uname -s"))
 
 
 def test_scp_remote_path_uses_tilde_form(workspace: Path) -> None:
@@ -482,3 +492,114 @@ def test_remote_run_dir_rejects_injected_job_id() -> None:
     with pytest.raises(FtwError):
         remote.remote_run_dir("job-1; rm -rf /")
     assert remote.remote_run_dir("job-20260101-120000-abcd").endswith("job-20260101-120000-abcd")
+
+
+# ---------------------------------------------------------------------------
+# M5：主机指纹钉死与确认（US-DEPLOY-001）
+# ---------------------------------------------------------------------------
+
+KEY_LINE = "10.0.0.5 ssh-ed25519 c3NoLWVkMjU1MTktdGVzdC1rZXktbWF0ZXJpYWwtMzJieXRlcw=="
+
+
+def _host_key_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, line: str = KEY_LINE) -> Path:
+    """known_hosts 指到临时文件；假的 _run 在 accept-new 时写入主机公钥。"""
+    known = tmp_path / "known_hosts"
+    monkeypatch.setattr(remote, "_known_hosts_path", lambda: known)
+
+    def fake_run(argv, timeout=None):
+        if "accept-new" in " ".join(argv):
+            known.write_text(line + "\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="Linux\n", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    return known
+
+
+def test_fingerprint_uses_openssh_sha256_format() -> None:
+    """指纹格式跟 ssh-keygen -lf 一致：SHA256:前缀 + base64 无填充。"""
+    import base64
+    import hashlib
+
+    fingerprint = remote.fingerprint_of(KEY_LINE)
+    raw = base64.b64decode(KEY_LINE.split()[2])
+    expected = "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+    assert fingerprint == expected
+    assert fingerprint.startswith("SHA256:")
+    assert "=" not in fingerprint
+
+
+def test_first_connect_asks_to_confirm_the_fingerprint(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """首次连接要人确认指纹：不给 --accept-new-host-key 就不连。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    _host_key_env(monkeypatch, tmp_path)
+
+    with pytest.raises(FtwError) as caught:
+        remote.ensure_host_key(workspace, "lab")
+
+    assert caught.value.code == 18
+    assert "SHA256:" in caught.value.message
+    assert "--accept-new-host-key" in (caught.value.hint or "")
+    # 还没确认：登记里没有指纹。
+    assert "fingerprint" not in remote.list_remotes(workspace)["lab"]
+
+
+def test_accept_new_records_the_fingerprint(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """确认过的指纹写进目标登记（PRD：指纹写进目标记录）。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    _host_key_env(monkeypatch, tmp_path)
+
+    fingerprint = remote.ensure_host_key(workspace, "lab", accept_new=True)
+
+    record = remote.list_remotes(workspace)["lab"]
+    assert record["fingerprint"] == fingerprint
+    assert fingerprint.startswith("SHA256:")
+
+
+def test_known_fingerprint_passes_without_connecting(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """指纹对得上就直接走，不重新抓。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    known = _host_key_env(monkeypatch, tmp_path)
+    known.write_text(KEY_LINE + "\n", encoding="utf-8")
+    fingerprint = remote.fingerprint_of(KEY_LINE)
+    data = remote._read(workspace)
+    data["lab"]["fingerprint"] = fingerprint
+    remote._write(workspace, data)
+
+    assert remote.ensure_host_key(workspace, "lab") == fingerprint
+
+
+def test_changed_fingerprint_is_refused(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """指纹变了要拒：换机器是人的决定，平台不自己改记录。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    known = _host_key_env(monkeypatch, tmp_path)
+    known.write_text(KEY_LINE + "\n", encoding="utf-8")
+    data = remote._read(workspace)
+    data["lab"]["fingerprint"] = "SHA256:0000000000000000000000000000000000000000000"
+    remote._write(workspace, data)
+
+    with pytest.raises(FtwError) as caught:
+        remote.ensure_host_key(workspace, "lab")
+
+    assert caught.value.code == 18
+    assert "指纹变了" in caught.value.message
+
+
+def test_cli_target_test_asks_for_confirmation(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CLI 走同一条确认流程：没确认过就退 18。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    _host_key_env(monkeypatch, tmp_path)
+
+    assert main(["target", "test", "lab"]) == 18
+
+    assert "SHA256:" in capsys.readouterr().out

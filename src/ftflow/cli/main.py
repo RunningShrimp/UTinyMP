@@ -262,6 +262,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("--agent-port", type=int, default=0,
                           help="远端 agent 监听端口，0 表示由系统分配")
     p_remote.add_argument("--force", action="store_true", help="版本一致也重启 agent")
+    p_remote.add_argument("--accept-new-host-key", action="store_true",
+                           help="首次连接时确认并钉住主机指纹（确认后指纹变了就拒）")
     p_remote.add_argument("--unit", choices=["auto", "systemd", "nohup"], default="auto",
                           help="自启方式：auto 有 linger 用 systemd，否则 nohup")
 
@@ -271,6 +273,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_deploy.add_argument("--agent-port", type=int, default=0,
                           help="远端 agent 监听端口，0 表示由系统分配")
     p_deploy.add_argument("--force", action="store_true", help="版本一致也重启 agent")
+    p_deploy.add_argument("--accept-new-host-key", action="store_true",
+                          help="首次连接时确认并钉住主机指纹")
     p_deploy.add_argument("--unit", choices=["auto", "systemd", "nohup"], default="auto",
                           help="自启方式：auto 有 linger 用 systemd，否则 nohup")
 
@@ -1207,6 +1211,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
         _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已删除：{args.alias}")
         return EXIT_OK
     if args.action == "test":
+        remote.ensure_host_key(root, args.alias, accept_new=bool(args.accept_new_host_key))
         result = remote.probe(root, args.alias)
         lines = [f"{result['alias']}  {result['host']}  {result['system']}",
                  f"python：{result['python']}",
@@ -1228,6 +1233,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
               data=payload, lines=lines)
         return EXIT_OK
     if args.action == "deploy":
+        remote.ensure_host_key(root, args.alias, accept_new=bool(args.accept_new_host_key))
         result = remote.deploy(root, args.alias, python=args.python or None,
                                port=args.agent_port, force=args.force, unit=args.unit)
         pre = result["preflight"]

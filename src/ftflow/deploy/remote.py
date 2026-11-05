@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -37,7 +39,6 @@ AGENT_DIR_SFTP = "~/.ftflow/agent"
 # ssh 与 scp 共用同一套选项：策略必须一致，不能一个严一个松。
 SSH_OPTIONS = (
     "BatchMode=yes",
-    "StrictHostKeyChecking=accept-new",
     f"ConnectTimeout={CONNECT_TIMEOUT}",
 )
 
@@ -57,6 +58,108 @@ PROBE_SCRIPT = (
     'printf "%s|%s|%s|%s" "$(uname -s)" "$(python3 -V 2>&1)" '
     '"$(command -v nvidia-smi || echo none)" "$(test -d ' + AGENT_DIR + ' && echo yes || echo no)"'
 )
+
+
+def _known_hosts_path() -> Path:
+    """平台自己的 known_hosts：指纹钉在这里，不动用户的 ~/.ssh/known_hosts。"""
+    return Path(os.path.expanduser("~/.ftflow/known_hosts"))
+
+
+def fingerprint_of(line: str) -> str:
+    """OpenSSH 指纹：SHA256 + base64(sha256(公钥本体))，去掉尾部填充。"""
+    parts = line.split()
+    if len(parts) < 3:
+        return ""
+    try:
+        raw = base64.b64decode(parts[2])
+    except (ValueError, binascii.Error):
+        return ""
+    digest = hashlib.sha256(raw).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def _host_key_line(host: str, port: int, path: Path) -> str:
+    """known_hosts 里这台机器的公钥行；没有就空串。"""
+    if not path.is_file():
+        return ""
+    names = {host, f"[{host}]:{port}"}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = stripped.split()
+        if len(parts) >= 3 and parts[0] in names:
+            return stripped
+    return ""
+
+
+def capture_host_key(target: dict[str, Any]) -> str:
+    """连一次（只跑 true）把主机公钥写进平台自己的 known_hosts，返回指纹。
+
+    这一步只确认「这台机器的公钥是什么」，不跑任何有副作用的命令。
+    """
+    path = _known_hosts_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    completed = _run(ssh_argv(target, "true", accept_new=True))
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        message = detail[-1] if detail else f"exit={completed.returncode}"
+        code = _failure_code(message)
+        raise FtwError(
+            f"连不上 {target['host']}：{message}", code=code, hint=_failure_hint(code)
+        )
+    line = _host_key_line(str(target["host"]), int(target["port"]), path)
+    return fingerprint_of(line) if line else ""
+
+
+def _save_fingerprint(root: Path, alias: str, fingerprint: str) -> None:
+    """把确认过的指纹写进目标登记（PRD：指纹写进目标记录）。"""
+    data = _read(root)
+    record = dict(data[alias])
+    record["fingerprint"] = fingerprint
+    record["fingerprint_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    data[alias] = record
+    _write(root, data)
+
+
+def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
+    """首次连接要确认主机指纹；确认后钉住，之后指纹变了就拒（退出码 18）。
+
+    返回确认过的指纹。指纹对不上时不给「重录」以外的出路：换机器是人的决定。
+    """
+    record = get_remote(root, alias)
+    recorded = str(record.get("fingerprint") or "")
+    line = _host_key_line(str(record["host"]), int(record["port"]), _known_hosts_path())
+    if recorded and line:
+        actual = fingerprint_of(line)
+        if actual != recorded:
+            raise FtwError(
+                f"主机指纹变了：{alias} 记录 {recorded}，现在是 {actual}",
+                code=EXIT_REMOTE_VERIFY,
+                hint="确认是同一台机器后重试；确认是换机器了，用 --accept-new-host-key 重录",
+            )
+        return recorded
+    actual = capture_host_key(record)
+    if not actual:
+        raise FtwError(
+            f"拿不到 {alias} 的主机公钥",
+            code=EXIT_REMOTE_VERIFY,
+            hint="确认远端 sshd 在跑，或清掉旧的 known_hosts 记录再试",
+        )
+    if recorded and actual != recorded:
+        raise FtwError(
+            f"主机指纹变了：{alias} 记录 {recorded}，现在是 {actual}",
+            code=EXIT_REMOTE_VERIFY,
+            hint="确认是换机器了，用 --accept-new-host-key 重录指纹",
+        )
+    if not accept_new:
+        raise FtwError(
+            f"首次连接要确认主机指纹：{alias} = {actual}",
+            code=EXIT_REMOTE_VERIFY,
+            hint="核对无误后加 --accept-new-host-key 重试；确认后指纹钉住，之后变了就拒",
+        )
+    _save_fingerprint(root, alias, actual)
+    return actual
 
 
 def _path(root: Path) -> Path:
@@ -123,17 +226,24 @@ def remove_remote(root: Path, alias: str) -> None:
     _write(root, data)
 
 
-def _ssh_options() -> list[str]:
-    """ssh/scp 共用的选项，顺序固定，便于逐条断言。"""
+def _ssh_options(accept_new: bool = False) -> list[str]:
+    """ssh/scp 共用的选项，顺序固定，便于逐条断言。
+
+    主机公钥钉在平台自己的 known_hosts 上：正常连接只认已确认的指纹；
+    accept_new 只用于「抓一次公钥」，抓完必须让人确认。
+    """
     argv: list[str] = []
     for option in SSH_OPTIONS:
         argv += ["-o", option]
+    strict = "accept-new" if accept_new else "yes"
+    argv += ["-o", f"StrictHostKeyChecking={strict}"]
+    argv += ["-o", f"UserKnownHostsFile={_known_hosts_path()}"]
     return argv
 
 
-def ssh_argv(target: dict[str, Any], remote_command: str) -> list[str]:
+def ssh_argv(target: dict[str, Any], remote_command: str, *, accept_new: bool = False) -> list[str]:
     """ssh 的 argv；用户输入只进参数，不进 shell 串。"""
-    argv = ["ssh", *_ssh_options(), "-p", str(target["port"])]
+    argv = ["ssh", *_ssh_options(accept_new), "-p", str(target["port"])]
     if target.get("key"):
         argv += ["-i", target["key"]]
     destination = f"{target['user']}@{target['host']}"
@@ -189,7 +299,10 @@ def _failure_message(host: str, detail: str, code: int) -> str:
 
 def _failure_hint(code: int) -> str:
     if code == EXIT_REMOTE_VERIFY:
-        return "确认主机指纹后再连（指纹确认流程尚未实现，见 PRD US-DEPLOY-001）"
+        return (
+            "先 ftflow target test <alias> --accept-new-host-key 确认主机指纹；"
+            "指纹变了要先确认是换机器了"
+        )
     return "确认远端 sshd 已开、公钥已进 authorized_keys；本机 macOS 可开「远程登录」"
 
 
