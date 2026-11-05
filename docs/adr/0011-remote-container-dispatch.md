@@ -5,6 +5,7 @@ REQ: US-DEPLOY-003、US-DEPLOY-004
 - 状态：已接受（2026-11-06）
 - 决策者：rs + AI 审查
 - 影响范围：`adapters/container.py`、`deploy/remote.py`、`deploy/dispatch.py`、模块 09、AGENTS §1.1/§1.3
+- 相关：ADR-0012（CDI 用不了时退回显式设备绑定）
 
 ## 背景
 
@@ -29,7 +30,7 @@ ADR-0002 定的是「容器为训练边界，GPU 用 CDI」。但远端派发一
 ## 后果
 
 - 远端容器链路已通（2026-11-06 在 gpu198 真机验证）：远端构建镜像 → digest 核对 → 容器起 → 引擎在容器里跑 → 产物回传，sha256 与远端一致。
-- **CDI 在这台目标机上不可用**：缺 `nvidia-cdi-hook`。要么装 nvidia-container-toolkit（要 sudo，走 §2.6 R4 审批），要么改用显式设备绑定（那是另一个决策，会改 ADR-0002）。在那之前远端只能用 `gpu: none` 跑通链路。
+- **CDI 在这台目标机上不可用**：缺 `nvidia-cdi-hook`。平台已加显式设备绑定回退（ADR-0012），实测回退能真正拿到 GPU；装上 nvidia-container-toolkit 后 CDI 就会自动接管。
 - 运行镜像里仍然没有引擎（AGENTS §1.3）：平台镜像只是数据段镜像。真训练镜像要另装 LLaMA-Factory。
 - 构建上下文留在远端 `~/.ftflow/build/`：下次构建会复用缓存，也留着排查现场用。
 - 远端派发与容器模式是两条路：工程的 `runtime.mode` 决定，`host` 仍是薄封装 + 远端解释器。

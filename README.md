@@ -92,7 +92,9 @@ sha256）拉回本地并校验；已有的产物不覆盖，缺的重传。本�
 远端任务用**目标登记的解释器**跑，模型由远端自己解析（配方里不留本机快照路径）；
 引擎装在独立 venv 时，平台把该 venv 的 `bin` 加进任务 PATH，薄封装才找得到 `llamafactory-cli`。
 
-工程的 `runtime.mode` 写成 `container` 时，远端起 podman 容器而不是宿主进程：镜像在**目标机上**构建（控制面是 macOS/arm64、目标机是 x86_64，本机镜像搬不过去），digest 钉在 Spec 的 `runtime.image_digest`，派发前核对；GPU 映射在远端预检，映射不通就退 10，不静悄悄退回 CPU（ADR-0011）。
+工程的 `runtime.mode` 写成 `container` 时，远端起 podman 容器而不是宿主进程：镜像在**目标机上**构建（控制面是 macOS/arm64、目标机是 x86_64，本机镜像搬不过去），digest 钉在 Spec 的 `runtime.image_digest`，派发前核对；GPU 映射先试 CDI，不通就退到显式设备绑定（设备节点 + 宿主驱动库只读挂），两种都不通才退 10——不静悄悄退回 CPU（ADR-0011、ADR-0012）。
+
+镜像名就是 Dockerfile 名：`docker/<name>.Dockerfile`。`ftflow-runtime` 是数据段镜像（跑数据管线），`ftflow-train` 是训练镜像（python:3.12-slim + torch 2.15.0 CPU 轮子 + LLaMA-Factory 0.9.5）。远端连不上 huggingface.co，模型统一从 ModelScope 拉，缓存挂在远端 `~/.ftflow/cache`；目标机没有能用的 GPU 时把 `runtime.gpu` 写 `none`，容器在远端 CPU 上真训练，链路一样通（ADR-0013）。
 
 agent 自报**代码指纹**（`ftflow/agent/` 子树的内容哈希）：版本号在开发周期里一直不变，只比版本号发现不了远端跑着旧代码。`target deploy` 靠指纹判断要不要重启升级，派发前指纹对不上就退 18 并指路去 `deploy`（ADR-0010）。
 
