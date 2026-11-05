@@ -884,13 +884,14 @@ def remote_image_digest(target: dict[str, Any], image: str) -> str:
     return (completed.stdout or "").strip()
 
 
-def build_remote_image(target: dict[str, Any], image: str, context_dir: Path,
-                       dockerfile: str = "ftflow-runtime.Dockerfile") -> str:
+def build_remote_image(target: dict[str, Any], image: str) -> str:
     """在远端构建镜像并返回 digest。
 
     控制面是 macOS/arm64、远端是 x86_64：本机构建的镜像架构不对，搬不过去，
     所以镜像必须在目标机上构建。没有跨机 registry，构建上下文直接 scp 过去。
     """
+    dockerfile = container.dockerfile_for(image)
+    context_dir = dockerfile.parent
     tag = image.replace("/", "_").replace(":", "_")
     remote_ctx = f"{REMOTE_BUILD_DIR}/{tag}/{context_dir.name}"
     _remote_call(target, f"mkdir -p {remote_ctx}")
@@ -904,7 +905,7 @@ def build_remote_image(target: dict[str, Any], image: str, context_dir: Path,
     completed = _run(
         ssh_argv(target,
                  f"podman build -t {shlex.quote(image)} "
-                 f"-f {remote_ctx}/{shlex.quote(dockerfile)} {remote_ctx}"),
+                 f"-f {remote_ctx}/{shlex.quote(dockerfile.name)} {remote_ctx}"),
         timeout=IMAGE_BUILD_TIMEOUT)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
@@ -922,7 +923,7 @@ def ensure_remote_image(target: dict[str, Any], image: str, pinned_digest: str =
     """
     digest = remote_image_digest(target, image)
     if not digest:
-        digest = build_remote_image(target, image, container.DOCKERFILE.parent)
+        digest = build_remote_image(target, image)
     if pinned_digest and digest != pinned_digest:
         raise FtwError(
             f"远端镜像 digest 不符：{image} 钉的是 {pinned_digest}，远端是 {digest}",
@@ -932,48 +933,117 @@ def ensure_remote_image(target: dict[str, Any], image: str, pinned_digest: str =
     return digest
 
 
-def require_remote_gpu(target: dict[str, Any], image: str, gpu: str) -> None:
-    """远端容器要有 GPU：映射不通就明确报错，不静默退回 CPU 跑训练。
+# 容器要用的驱动库：CUDA 驱动 API、工具与 torch 的 JIT 链。
+# 只列常用几个，不整目录挂——整目录会把宿主的 glibc 盖到容器上。
+GPU_LIBS = (
+    "libcuda.so",
+    "libcuda.so.1",
+    "libnvidia-ml.so.1",
+    "libnvidia-ptxjitcompiler.so.1",
+    "libnvidia-nvvm.so.1",
+    "libnvidia-gpucomp.so.1",
+)
+
+
+def remote_gpu_devices(target: dict[str, Any], gpu: str) -> list[str]:
+    """远端可用的 NVIDIA 设备节点。"""
+    if gpu == "all":
+        pattern = "nvidia*"
+    else:
+        pattern = f"nvidia{gpu} nvidiactl nvidia-uvm nvidia-uvm-tools"
+    # 只取字符设备：ls 会把目录标成 "名字:"，混进去 podman 会当成 src:dst 语法。
+    out = _run(ssh_argv(
+        target, f"find /dev -maxdepth 1 -name '{pattern}' -type c 2>/dev/null")).stdout
+    return sorted({line for line in out.splitlines() if line.startswith("/dev/nvidia")})
+
+
+def remote_gpu_libs(target: dict[str, Any]) -> list[str]:
+    """宿主上要挂进容器的驱动库：容器得看见它们才认得 GPU。"""
+    names = " ".join(f"/usr/lib/*/{name}" for name in GPU_LIBS)
+    out = _run(ssh_argv(target, f"ls -1 {names} 2>/dev/null")).stdout
+    return sorted({line for line in out.splitlines() if line.startswith("/usr/lib/")})
+
+
+def _gpu_probe(target: dict[str, Any], image: str, device_args: list[str]) -> str:
+    """真的起一个立刻退出的容器试映射；返回空串表示通了。
 
     只 create 不算：podman create 认得设备名，run 时才注入设备；
-    目标机缺 nvidia-cdi-hook（nvidia-container-toolkit）时正是 run 才报
-    「unresolvable CDI devices」。所以这里真的起一个立刻退出的容器试。
+    目标机缺 nvidia-cdi-hook 时正是 run 才报「unresolvable CDI devices」。
+    """
+    completed = _run(ssh_argv(
+        target, f"podman run --rm {' '.join(device_args)} {shlex.quote(image)} true"))
+    if completed.returncode == 0:
+        return ""
+    detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+    return detail[-1] if detail else f"exit={completed.returncode}"
+
+
+def gpu_plan(target: dict[str, Any], image: str, gpu: str) -> list[str]:
+    """远端容器怎么拿 GPU：先试 CDI，不通就退回显式设备绑定（ADR-0012）。
+
+    两种都不通就退 10：宁可早失败，也不让训练静悄悄退回 CPU。
     """
     if not gpu or gpu == container.GPU_OFF:
-        return
+        return []
     if remote_system(target) != "Linux":
         raise FtwError(
             f"远端不是 Linux，容器拿不到 GPU（gpu={gpu}）",
             code=EXIT_ENV_PRECHECK,
             hint="把工程的 runtime.gpu 改成 none，或换一台 Linux 目标机",
         )
-    args = container.gpu_args(gpu, host_is_linux=True)
-    completed = _run(ssh_argv(
-        target, f"podman run --rm {' '.join(args)} {shlex.quote(image)} true"))
-    if completed.returncode == 0:
-        return
-    detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-    message = detail[-1] if detail else f"exit={completed.returncode}"
+    cdi_args = container.gpu_args(gpu, host_is_linux=True)
+    cdi_error = _gpu_probe(target, image, cdi_args)
+    if not cdi_error:
+        return cdi_args
+    devices = remote_gpu_devices(target, gpu)
+    libs = remote_gpu_libs(target)
+    bind_args = container.gpu_bind_args(devices, libs)
+    if devices and not _gpu_probe(target, image, bind_args):
+        return bind_args
     raise FtwError(
-        f"远端容器映射不了 GPU：{message}",
+        f"远端容器映射不了 GPU：CDI 报「{cdi_error}」，显式设备绑定也不通",
         code=EXIT_ENV_PRECHECK,
-        hint="目标机缺 nvidia-container-toolkit 的 nvidia-cdi-hook 时 CDI 设备用不了；"
+        hint="目标机缺 nvidia-container-toolkit（CDI 规格与驱动库都靠它）；"
              "装上 toolkit，或先用 gpu: none 把容器链路跑通",
     )
 
 
+def remote_cache_path(home: str) -> str:
+    """远端模型缓存目录：容器把模型缓存挂在这里。"""
+    return f"{home}/.ftflow/cache"
+
+
+def ensure_remote_cache(target: dict[str, Any]) -> str:
+    """远端缓存目录要先建出来。
+
+    podman 不会自动创建不存在的挂载源：挂不上直接退 125（容器都没起）。
+    """
+    path = remote_cache_path(remote_home(target))
+    _remote_call(target, f'mkdir -p "{path}"')
+    return path
+
+
 def container_train_argv(target: dict[str, Any], job_id: str, recipe_relative: str,
-                         image: str, gpu: str, home: str,
-                         host_is_linux: bool = True) -> list[str]:
+                         image: str, extra_args: list[str]) -> list[str]:
     """远端容器训练命令：挂远端运行目录，配方走容器内路径。
 
     挂载源是远端那台机的绝对路径：命令由 agent 直接 exec，不走 shell，$HOME 不展开。
     引擎用镜像里的默认名字（镜像就是契约）；本机的 FTFLOW_TRAIN_BINARY 管不到远端。
     """
+    home = remote_home(target)
+    cache_host = remote_cache_path(home)
     mount = f"{home}/.ftflow/runs/{job_id}"
     return [
         "podman", "run",
-        *container.run_args(mount, gpu, host_is_linux=host_is_linux),
+        *container.run_args(mount, extra_args),
+        # 模型缓存单独挂一个目录：容器里 HOME 不可写，缓存只能落在挂进来的地方，
+        # 跨任务复用也不用每次重下模型。
+        "-v",
+        f"{cache_host}:/cache",
+        "-e",
+        "MODELSCOPE_CACHE=/cache/modelscope",
+        "-e",
+        "HF_HOME=/cache/hf",
         image,
         container.ENGINE_BINARY,
         "train",

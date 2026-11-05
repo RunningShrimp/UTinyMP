@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from ftflow.adapters import container
+from ftflow.core.errors import FtwError
 from ftflow.core.workspace import init_workspace, new_project
 
 integration = pytest.mark.skipif(
@@ -24,6 +25,26 @@ def test_build_command_mounts_only_project(tmp_path: Path) -> None:
     assert f"{tmp_path}:/work" in argv
     assert argv[-2:] == ["python", "build_data.py"]
     assert container.IMAGE in argv
+
+
+def test_dockerfile_for_follows_the_image_name() -> None:
+    """镜像名就是 Dockerfile 名：ftflow-train → 训练镜像，ftflow-runtime → 数据段镜像。"""
+    assert container.dockerfile_for("ftflow-train:0.1").name == "ftflow-train.Dockerfile"
+    assert container.dockerfile_for("ftflow-runtime:0.1").name == "ftflow-runtime.Dockerfile"
+    assert container.dockerfile_for("reg.io/x/ftflow-train:0.1").name == "ftflow-train.Dockerfile"
+
+
+def test_dockerfile_for_reports_a_missing_definition() -> None:
+    """没有对应 Dockerfile 就说清楚缺哪个文件，不默默拿别的镜像顶上。"""
+    with pytest.raises(FtwError) as caught:
+        container.dockerfile_for("ftflow-nope:0.1")
+    assert "ftflow-nope.Dockerfile" in caught.value.message
+
+
+def test_hub_env_points_the_engine_at_modelscope() -> None:
+    """远端连不上 huggingface.co，模型统一从 ModelScope 拉。"""
+    assert container.hub_env("modelscope") == ["-e", "USE_MODELSCOPE_HUB=1"]
+    assert container.hub_env("hf") == []
 
 
 @integration

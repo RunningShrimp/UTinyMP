@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import ftflow
+from ftflow.adapters import container
 from ftflow.cli.main import main
 from ftflow.core.errors import FtwError
 from ftflow.deploy import remote
@@ -203,8 +204,9 @@ class FakeRemote:
         self.build = remote.local_build()
         # 远端镜像的 digest；空串表示远端还没这个镜像。
         self.image_digest = "sha256:1111111111111111"
-        # 远端能不能把 GPU 映射进容器。
-        self.gpu_ok = True
+        # 远端能不能把 GPU 映射进容器：CDI 与显式绑定分开控。
+        self.cdi_ok = True
+        self.bind_ok = True
         self.calls: list[list[str]] = []
         self.running = False
 
@@ -220,10 +222,19 @@ class FakeRemote:
         if "podman build" in command:
             return done()
         if "podman run --rm --device" in command:
-            if self.gpu_ok:
+            if "nvidia.com/gpu" in command:
+                if self.cdi_ok:
+                    return done()
+                return done("Error: setting up CDI devices: unresolvable CDI devices "
+                            "nvidia.com/gpu=all", rc=125)
+            if self.bind_ok:
                 return done()
-            return done("Error: setting up CDI devices: unresolvable CDI devices "
-                        "nvidia.com/gpu=all", rc=125)
+            return done("Error: cannot set up device /dev/nvidia0", rc=125)
+        if "find /dev -maxdepth 1" in command:
+            return done("/dev/nvidia-uvm\n/dev/nvidia-uvm-tools\n/dev/nvidia0\n/dev/nvidiactl\n")
+        if "ls -1 /usr/lib" in command:
+            return done("/usr/lib/x86_64-linux-gnu/libcuda.so.1\n"
+                        "/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1\n")
         if 'echo "$HOME"' in command:
             return done("/home/rs")
         if "uname -s" in command:
@@ -455,23 +466,37 @@ def test_remote_image_digest_is_empty_when_the_image_is_missing(
 
 
 def test_build_remote_image_syncs_the_context_and_builds(
-    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """镜像在目标机上构建：控制面与远端架构不同，搬不过去。"""
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
-    context = tmp_path / "docker"
-    context.mkdir()
-    (context / "ftflow-runtime.Dockerfile").write_text("FROM python:3.12-slim\n", encoding="utf-8")
     fake = FakeRemote()
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
 
     digest = remote.build_remote_image(remote.get_remote(workspace, "gpu"),
-                                       "ftflow-runtime:0.1", context)
+                                       "ftflow-runtime:0.1")
 
     assert digest == fake.image_digest
     joined = [" ".join(call) for call in fake.calls]
     assert any("podman build -t ftflow-runtime:0.1" in c for c in joined)
     assert any("scp" in c and "build/" in c for c in joined)
+    # Dockerfile 按镜像 tag 选：ftflow-runtime 用数据段那张。
+    assert any("ftflow-runtime.Dockerfile" in c for c in joined)
+
+
+def test_build_remote_image_picks_the_training_dockerfile(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """换训练镜像就换 Dockerfile：镜像名 ftflow-train → ftflow-train.Dockerfile。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote()
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+
+    remote.build_remote_image(remote.get_remote(workspace, "gpu"), "ftflow-train:0.1")
+
+    joined = [" ".join(call) for call in fake.calls]
+    assert any("podman build -t ftflow-train:0.1" in c for c in joined)
+    assert any("ftflow-train.Dockerfile" in c for c in joined)
 
 
 def test_ensure_remote_image_refuses_a_digest_mismatch(
@@ -516,57 +541,103 @@ def test_ensure_remote_image_builds_when_missing(
     assert any("podman build" in " ".join(argv) for argv in calls)
 
 
-def test_require_remote_gpu_refuses_when_the_target_cannot_map_it(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """远端映射不了 GPU 就退 10：别让训练静悄悄退回 CPU 跑完。"""
+def test_gpu_plan_prefers_cdi(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """CDI 能用就用 CDI（ADR-0002 的首选）。"""
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
     fake = FakeRemote()
-    fake.gpu_ok = False
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+
+    args = remote.gpu_plan(remote.get_remote(workspace, "gpu"), "ftflow-runtime:0.1", "all")
+
+    assert args == ["--device", "nvidia.com/gpu=all"]
+
+
+def test_gpu_plan_falls_back_to_explicit_binds(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CDI 不通就退到显式设备绑定：设备节点与驱动库都从宿主挂进去。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote()
+    fake.cdi_ok = False
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+
+    args = remote.gpu_plan(remote.get_remote(workspace, "gpu"), "ftflow-runtime:0.1", "all")
+
+    assert "--device" in args and "/dev/nvidia0" in args
+    lib = "/usr/lib/x86_64-linux-gnu/libcuda.so.1"
+    assert f"{lib}:{lib}:ro" in args
+    assert "nvidia.com/gpu" not in " ".join(args)
+
+
+def test_gpu_plan_refuses_when_both_fail(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """两种映射都不通就退 10：别让训练静悄悄退回 CPU 跑完。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote()
+    fake.cdi_ok = False
+    fake.bind_ok = False
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
 
     with pytest.raises(FtwError) as caught:
-        remote.require_remote_gpu(remote.get_remote(workspace, "gpu"),
-                                   "ftflow-runtime:0.1", "all")
+        remote.gpu_plan(remote.get_remote(workspace, "gpu"), "ftflow-runtime:0.1", "all")
 
     assert caught.value.code == 10
-    assert "CDI" in caught.value.message or "GPU" in caught.value.message
+    assert "CDI" in caught.value.message
 
 
-def test_require_remote_gpu_passes_without_gpu_requested(
+def test_gpu_plan_is_empty_without_gpu_requested(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """gpu=none 就不探：没有 GPU 要映射。"""
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
     fake = FakeRemote()
-    fake.gpu_ok = False
+    fake.cdi_ok = False
+    fake.bind_ok = False
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
 
-    remote.require_remote_gpu(remote.get_remote(workspace, "gpu"), "ftflow-runtime:0.1", "none")
+    assert remote.gpu_plan(remote.get_remote(workspace, "gpu"), "ftflow-runtime:0.1", "none") == []
 
 
-def test_container_train_argv_mounts_the_remote_run_dir() -> None:
-    """容器命令：挂远端运行目录、CDI 设备按远端 Linux 给、配方走容器内路径。"""
+def test_ensure_remote_cache_creates_the_mount_source(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """容器挂载源要先存在：podman 不建不存在的挂载源，会退 125。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    fake = FakeRemote()
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+
+    path = remote.ensure_remote_cache(remote.get_remote(workspace, "gpu"))
+
+    assert path == "/home/rs/.ftflow/cache"
+    assert any("mkdir -p" in " ".join(call) and path in " ".join(call) for call in fake.calls)
+
+
+def test_container_train_argv_mounts_the_remote_run_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """容器命令：挂远端运行目录与模型缓存，配方走容器内路径。"""
+    fake = FakeRemote()
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
     argv = remote.container_train_argv(
         {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None},
         "job-20260101-120000-abcd", "experiments/exp-001/recipe.yaml",
-        "ftflow-runtime:0.1", "all", "/home/rs")
+        "ftflow-runtime:0.1", ["--device", "nvidia.com/gpu=all"])
 
     assert argv[0] == "podman" and argv[1] == "run"
     assert "/home/rs/.ftflow/runs/job-20260101-120000-abcd:/work" in argv
+    # 模型缓存得落在挂进来的目录：容器里 HOME 不可写。
+    assert "/home/rs/.ftflow/cache:/cache" in argv
+    assert "MODELSCOPE_CACHE=/cache/modelscope" in argv
     assert "--device" in argv and "nvidia.com/gpu=all" in argv
     assert "ftflow-runtime:0.1" in argv
     assert "/work/experiments/exp-001/recipe.yaml" in argv
 
 
-def test_container_train_argv_gives_no_gpu_on_a_non_linux_host() -> None:
-    """远端不是 Linux 就不给 GPU（ADR-0002 的规则按远端算）。"""
-    argv = remote.container_train_argv(
-        {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None},
-        "job-20260101-120000-abcd", "experiments/exp-001/recipe.yaml",
-        "ftflow-runtime:0.1", "all", "/Users/rs", host_is_linux=False)
-
-    assert "--device" not in argv
+def test_gpu_args_gives_no_device_on_a_non_linux_host() -> None:
+    """远端不是 Linux 就不给 GPU（ADR-0002 的规则按跑容器的那台机算）。"""
+    assert container.gpu_args("all", host_is_linux=False) == []
+    assert container.gpu_args("all", host_is_linux=True) == ["--device", "nvidia.com/gpu=all"]
 
 
 # ---------------------------------------------------------------------------

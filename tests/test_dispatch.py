@@ -54,8 +54,12 @@ class FakeRemote:
     def remote_system(self, target: dict[str, Any]) -> str:
         return "Linux"
 
-    def require_remote_gpu(self, target: dict[str, Any], image: str, gpu: str) -> None:
+    def ensure_remote_cache(self, target: dict[str, Any]) -> str:
+        return "/home/rs/.ftflow/cache"
+
+    def gpu_plan(self, target: dict[str, Any], image: str, gpu: str) -> list[str]:
         self.gpu_checked = (image, gpu)
+        return ["--device", "nvidia.com/gpu=all"]
 
     def status(self, root: Path, alias: str) -> dict[str, Any]:
         return {"running": self.running, "pid": 4321, "port": 41000,
@@ -103,8 +107,8 @@ class FakeRemote:
 def _patch(monkeypatch: pytest.MonkeyPatch, fake: FakeRemote) -> None:
     for name in ("get_remote", "status", "sync_project", "dispatch_job", "job_status",
                  "job_log", "job_manifest", "fetch_artifacts", "stop_remote_job",
-                 "ensure_remote_image", "remote_home", "remote_system",
-                 "require_remote_gpu"):
+                 "ensure_remote_image", "remote_home", "remote_system", "gpu_plan",
+                 "ensure_remote_cache"):
         monkeypatch.setattr(remote, name, getattr(fake, name))
 
 
@@ -253,6 +257,8 @@ def test_container_mode_dispatches_a_podman_command(
     assert argv[0] == "podman" and argv[1] == "run"
     assert "/home/rs/.ftflow/runs/" in " ".join(argv)
     assert "nvidia.com/gpu=all" in argv
+    # 模型从 ModelScope 拉：目标机连不上 huggingface.co。
+    assert "USE_MODELSCOPE_HUB=1" in argv
     assert fake.image == "ftflow-runtime:0.1"
     # GPU 映射要在派发前验：映射不通就退 10，不静悄悄退回 CPU。
     assert fake.gpu_checked == ("ftflow-runtime:0.1", "all")

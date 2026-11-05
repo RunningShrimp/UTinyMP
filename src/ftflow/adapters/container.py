@@ -16,7 +16,7 @@ from pathlib import Path
 from ftflow.core.errors import FtwError
 
 IMAGE = "ftflow-runtime:0.1"
-DOCKERFILE = Path(__file__).resolve().parents[3] / "docker" / "ftflow-runtime.Dockerfile"
+DOCKER_DIR = Path(__file__).resolve().parents[3] / "docker"
 BUILD_TIMEOUT = 900
 EXIT_NO_RUNTIME = 16
 WORK_DIR = "/work"
@@ -49,12 +49,26 @@ def image_exists(image: str = IMAGE) -> bool:
     return completed.returncode == 0
 
 
+def dockerfile_for(image: str = IMAGE) -> Path:
+    """镜像 tag 决定用哪张 Dockerfile：ftflow-train:0.1 → ftflow-train.Dockerfile。
+
+    约定优于配置：镜像名就是 Dockerfile 名，少一处要同步的地方（ADR-0013）。
+    """
+    name = image.rsplit("/", 1)[-1].split(":", 1)[0]
+    path = DOCKER_DIR / f"{name}.Dockerfile"
+    if not path.is_file():
+        raise FtwError(
+            f"缺镜像定义：{path}",
+            hint=f"在 {DOCKER_DIR} 放 {name}.Dockerfile，或把 runtime.image 改成已有的镜像",
+        )
+    return path
+
+
 def build_image(image: str = IMAGE) -> str:
     """从仓库内 Dockerfile 构建运行镜像；输出直接透传给用户。"""
-    if not DOCKERFILE.is_file():
-        raise FtwError(f"缺少 Dockerfile：{DOCKERFILE}", hint="检查仓库是否完整")
+    dockerfile = dockerfile_for(image)
     completed = subprocess.run(
-        [podman(), "build", "-t", image, "-f", str(DOCKERFILE), str(DOCKERFILE.parent)],
+        [podman(), "build", "-t", image, "-f", str(dockerfile), str(dockerfile.parent)],
         text=True,
         check=False,
         timeout=BUILD_TIMEOUT,
@@ -102,13 +116,39 @@ def gpu_notice() -> str:
     return ""
 
 
-def run_args(mount_source: str, gpu: str, *, host_is_linux: bool | None = None) -> list[str]:
-    """podman run 的公共参数：GPU 映射 + 只挂工程目录。
+def gpu_bind_args(devices: list[str], libs: list[str]) -> list[str]:
+    """显式绑定：CDI 用不了时的回退（ADR-0012）。
+
+    设备节点与驱动库都从宿主 bind 进去——这正是 nvidia-container-toolkit 的 hook
+    干的事。目标机没装 toolkit 时平台自己做：驱动库只读挂，版本天然对得上。
+    """
+    args: list[str] = []
+    for device in devices:
+        args += ["--device", device]
+    for lib in libs:
+        args += ["-v", f"{lib}:{lib}:ro"]
+    return args
+
+
+def hub_env(source: str) -> list[str]:
+    """模型来源决定引擎从哪个 hub 拉模型。
+
+    远端训练走 ModelScope：目标机到 huggingface.co 不通（实测超时），
+    配方里留模型 id，引擎自己解析（ADR-0013）。
+    """
+    if source == "modelscope":
+        return ["-e", "USE_MODELSCOPE_HUB=1"]
+    return []
+
+
+def run_args(mount_source: str, extra_args: list[str]) -> list[str]:
+    """podman run 的公共参数：额外参数 + 只挂工程目录。
 
     mount_source 是宿主上的工程目录：本机传本地路径，远端传远端运行目录。
+    extra_args 是调用方定好的 podman 参数（设备映射、引擎环境变量）。
     """
     return [
-        *gpu_args(gpu, host_is_linux=host_is_linux),
+        *extra_args,
         "--rm",
         "--userns=keep-id",
         "-v",
@@ -123,7 +163,7 @@ def build_command(project_dir: Path, image: str = IMAGE, gpu: str = "") -> list[
     return [
         podman(),
         "run",
-        *run_args(str(project_dir), gpu),
+        *run_args(str(project_dir), gpu_args(gpu)),
         image,
         "python",
         "build_data.py",
@@ -147,7 +187,7 @@ def train_command(
     return [
         podman(),
         "run",
-        *run_args(str(project_dir), gpu),
+        *run_args(str(project_dir), gpu_args(gpu)),
         image,
         train_binary(),
         "train",

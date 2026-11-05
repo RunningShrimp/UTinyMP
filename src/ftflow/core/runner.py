@@ -82,6 +82,7 @@ class RuntimeSettings:
     image: str = container.IMAGE
     image_digest: str | None = None
     gpu: str = "all"
+    model_source: str = "modelscope"
     restart_max: int = 3
     restart_backoff_s: tuple[int, ...] = (10, 30, 60)
 
@@ -164,6 +165,7 @@ def runtime_settings(project_dir: Path) -> RuntimeSettings:
         image=runtime.image or container.IMAGE,
         image_digest=runtime.image_digest,
         gpu=runtime.gpu,
+        model_source=project.model.source,
         restart_max=runtime.restart.max,
         restart_backoff_s=tuple(runtime.restart.backoff_s),
     )
