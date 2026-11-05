@@ -92,6 +92,8 @@ sha256）拉回本地并校验；已有的产物不覆盖，缺的重传。本�
 远端任务用**目标登记的解释器**跑，模型由远端自己解析（配方里不留本机快照路径）；
 引擎装在独立 venv 时，平台把该 venv 的 `bin` 加进任务 PATH，薄封装才找得到 `llamafactory-cli`。
 
+工程的 `runtime.mode` 写成 `container` 时，远端起 podman 容器而不是宿主进程：镜像在**目标机上**构建（控制面是 macOS/arm64、目标机是 x86_64，本机镜像搬不过去），digest 钉在 Spec 的 `runtime.image_digest`，派发前核对；GPU 映射在远端预检，映射不通就退 10，不静悄悄退回 CPU（ADR-0011）。
+
 agent 自报**代码指纹**（`ftflow/agent/` 子树的内容哈希）：版本号在开发周期里一直不变，只比版本号发现不了远端跑着旧代码。`target deploy` 靠指纹判断要不要重启升级，派发前指纹对不上就退 18 并指路去 `deploy`（ADR-0010）。
 
 盯着后台任务（不用另开 tmux）：
