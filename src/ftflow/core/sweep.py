@@ -1,11 +1,17 @@
 """M4：sweep —— 固定 Spec，换模型或配方跑多组，失败不阻塞，重跑跳过成功组合。
 
 每组一个 experiments/sweeps/<key>/exp-<NNN>/：recipe.yaml（改 model 与 output_dir）、
-train.log、result.json、adapter/。组合键由 models+recipes 内容算 sha256 前 8 位。
+train.log、cmd.json、result.json、adapter/。组合键由 models+recipes 内容算 sha256 前 8 位。
 
 两处隔离（别让结果串味）：
 - 目录放在 experiments/sweeps/<key>/ 下，不与正常训练的 experiments/exp-<NNN>/ 撞号；
 - 跳过与否看「模型 + 配方」是否与当前组合一致，只看槽位编号会把别的模型的结果当自己的。
+
+执行纪律（AGENTS R6、§2.5 #3）：
+- 整轮持有工程锁与 GPU 锁：sweep 是 GPU 类任务，不与别的训练并跑；
+- 每个组合落命令凭证 cmd.json，事后能逐字复现；
+- 模型 id 先解析成本地快照，解析不到就保留 id，交给引擎自己下载；
+- 训练前做方法预检：这个方式在当前环境跑不起来就别白等 GPU 时间。
 """
 
 from __future__ import annotations
@@ -22,12 +28,15 @@ from typing import Any
 import yaml
 
 from ftflow.adapters import llamafactory
+from ftflow.core import locks, runner
 from ftflow.core.errors import FtwError
+from ftflow.core.models import platform_cache, resolve_snapshot
+from ftflow.core.spec import load_project
 
-BASE_RECIPE = "recipes/llamafactory_sft.yaml"
 SWEEPS_DIR = "experiments/sweeps"
 RESULT_FILE = "result.json"
 REPORT_FILE = "report.md"
+COMMANDS_FILE = "cmd.json"
 
 
 @dataclass
@@ -71,14 +80,73 @@ def plan(project_dir: Path, models: list[str], recipes: list[str]) -> list[Combo
     return combos
 
 
-def _write_recipe(project_dir: Path, combo: Combo) -> Path:
-    source = project_dir / "recipes" / f"{combo.recipe}.yaml"
-    recipe = yaml.safe_load(source.read_text(encoding="utf-8")) or {}
-    recipe["model_name_or_path"] = combo.model
+def _source_recipe(project_dir: Path, name: str) -> dict[str, Any]:
+    """读工程里的源配方：sweep 每个组合都从它出发改。"""
+    path = project_dir / "recipes" / f"{name}.yaml"
+    recipe = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return recipe if isinstance(recipe, dict) else {}
+
+
+def _model_source(project_dir: Path) -> str:
+    """模型来源：按工程 Spec 的 model.source 去找对应缓存里的快照。"""
+    project, _errors = load_project(project_dir / "project.yaml")
+    return project.model.source
+
+
+def _resolve_model(project_dir: Path, model: str, source: str) -> str:
+    """模型 id → 本地快照路径；本机没有就保留 id，交给引擎自己下载。"""
+    snapshot = resolve_snapshot(model, source, platform_cache(project_dir))
+    return str(snapshot) if snapshot is not None else model
+
+
+def _preflight(project_dir: Path, combo: Combo) -> str | None:
+    """这个组合在当前训练环境里跑不起来就说清楚；没问题返回 None。"""
+    method = llamafactory.method_of_recipe(_source_recipe(project_dir, combo.recipe))
+    if method is None:
+        return None
+    return llamafactory.method_problem(method)
+
+
+def _write_recipe(project_dir: Path, combo: Combo, model_path: str) -> Path:
+    recipe = _source_recipe(project_dir, combo.recipe)
+    recipe["model_name_or_path"] = model_path
     recipe["output_dir"] = str(combo.exp_dir.relative_to(project_dir) / "adapter")
     target = combo.exp_dir / "recipe.yaml"
     target.write_text(yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return target
+
+
+def _write_credentials(combo: Combo, argv: list[str], source: str) -> None:
+    """命令凭证：这次组合的完整命令、模型与方式（AGENTS §2.5 #3）。"""
+    recipe = _read_recipe(combo.exp_dir / "recipe.yaml")
+    path = str(recipe.get("model_name_or_path") or "")
+    local = bool(path) and Path(path).is_dir()
+    payload = {
+        "kind": runner.KIND_TRAIN,
+        "argv": list(argv),
+        "command": " ".join(argv),
+        "engine": {"name": llamafactory.KIND, "version": llamafactory.version()},
+        "model": {
+            "id": combo.model,
+            # 本机路径就是本地权重，不必再说是从哪个缓存找的。
+            "source": "local" if local else source,
+            "path": path,
+            "local": local,
+        },
+        "method": llamafactory.method_of_recipe(recipe),
+        "recipe": recipe,
+        "created_at": runner.timestamp(),
+    }
+    (combo.exp_dir / COMMANDS_FILE).write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _read_recipe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return loaded if isinstance(loaded, dict) else {}
 
 
 def _train_loss(combo: Combo) -> float | None:
@@ -116,6 +184,96 @@ def _read_result(path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def _write_result(path: Path, record: dict[str, Any]) -> None:
+    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _train(project_dir: Path, combo: Combo, source: str, fds: tuple[int, ...]) -> dict[str, Any]:
+    """跑一个组合：落 recipe.yaml、cmd.json、train.log，返回这次的记录。"""
+    model_path = _resolve_model(project_dir, combo.model, source)
+    recipe_file = _write_recipe(project_dir, combo, model_path)
+    argv = [llamafactory.binary(), "train", str(recipe_file)]
+    _write_credentials(combo, argv, source)
+    started = time.time()
+    with (combo.exp_dir / "train.log").open("w", encoding="utf-8") as handle:
+        handle.write(f"model={combo.model}\npath={model_path}\nrecipe={combo.recipe}\n")
+        handle.flush()
+        completed = subprocess.run(
+            argv,
+            cwd=project_dir,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            check=False,
+            pass_fds=fds,
+        )
+    duration = round(time.time() - started, 1)
+    return {
+        "exp_id": combo.exp_id,
+        "model": combo.model,
+        "recipe": combo.recipe,
+        "status": "succeeded" if completed.returncode == 0 else "failed",
+        "exit_code": completed.returncode,
+        "duration_s": duration,
+        "train_loss": _train_loss(combo),
+    }
+
+
+def _preflight_failed(combo: Combo, reason: str) -> dict[str, Any]:
+    """预检没过：这个组合没跑起来，记下原因，矩阵继续。"""
+    return {
+        "exp_id": combo.exp_id,
+        "model": combo.model,
+        "recipe": combo.recipe,
+        "status": "failed",
+        "exit_code": None,
+        "duration_s": 0.0,
+        "train_loss": None,
+        "reason": reason,
+        "preflight": True,
+    }
+
+
+def _run_combos(
+    project_dir: Path,
+    combos: list[Combo],
+    fail_fast: bool,
+    log: Callable[[str], None],
+    fds: tuple[int, ...],
+) -> list[dict[str, Any]]:
+    """逐个组合跑：已完成的跳过，跑挂的记下来不阻塞其余。"""
+    source = _model_source(project_dir)
+    records: list[dict[str, Any]] = []
+    for combo in combos:
+        combo.exp_dir.mkdir(parents=True, exist_ok=True)
+        result_path = combo.exp_dir / RESULT_FILE
+        previous = _read_result(result_path)
+        if previous.get("status") == "succeeded" and _same_combo(previous, combo):
+            log(f"{combo.exp_id}  跳过（已完成）")
+            records.append(previous)
+            continue
+        problem = _preflight(project_dir, combo)
+        if problem:
+            record = _preflight_failed(combo, problem)
+            _write_result(result_path, record)
+            records.append(record)
+            log(f"{combo.exp_id}  预检未过：{problem}")
+            if fail_fast:
+                log("--fail-fast：停止剩余组合")
+                break
+            continue
+        record = _train(project_dir, combo, source, fds)
+        _write_result(result_path, record)
+        records.append(record)
+        log(
+            f"{combo.exp_id}  {combo.model} + {combo.recipe}  "
+            f"{record['status']}  {record['duration_s']}s"
+        )
+        if record["status"] == "failed" and fail_fast:
+            log("--fail-fast：停止剩余组合")
+            break
+    return records
+
+
 def render_report(summary: dict[str, Any]) -> str:
     combos = summary["combos"]
     best = min(
@@ -139,6 +297,10 @@ def render_report(summary: dict[str, Any]) -> str:
             f"| {combo['exp_id']} | {short_model(combo['model'])} | {combo['recipe']} | "
             f"{combo['status']} | {combo['duration_s']:.1f} | {loss} | {mark} |"
         )
+    reasons = [combo for combo in combos if combo.get("reason")]
+    if reasons:
+        lines += ["", "## 失败原因"]
+        lines += [f"- {combo['exp_id']}：{combo['reason']}" for combo in reasons]
     if best is not None:
         lines += [
             "",
@@ -158,62 +320,31 @@ def run(
     fail_fast: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, Any]:
-    models, recipes = _split(models_value), _split(recipes_value)
-    combos = plan(project_dir, models, recipes)
-    key = sweep_key(models, recipes)
+    """跑一轮 sweep：先拿锁（拒绝同工程并发），再逐组训练，最后落汇总与对比表。"""
+    model_ids, recipes = _split(models_value), _split(recipes_value)
+    combos = plan(project_dir, model_ids, recipes)
+    key = sweep_key(model_ids, recipes)
     sweep_dir = project_dir / SWEEPS_DIR / key
     sweep_dir.mkdir(parents=True, exist_ok=True)
 
-    records: list[dict[str, Any]] = []
-    for combo in combos:
-        combo.exp_dir.mkdir(parents=True, exist_ok=True)
-        result_path = combo.exp_dir / RESULT_FILE
-        previous = _read_result(result_path)
-        if previous.get("status") == "succeeded" and _same_combo(previous, combo):
-            log(f"{combo.exp_id}  跳过（已完成）")
-            records.append(previous)
-            continue
-        recipe_file = _write_recipe(project_dir, combo)
-        started = time.time()
-        with (combo.exp_dir / "train.log").open("w", encoding="utf-8") as handle:
-            handle.write(f"model={combo.model}\nrecipe={combo.recipe}\n")
-            handle.flush()
-            completed = subprocess.run(
-                [llamafactory.binary(), "train", str(recipe_file)],
-                cwd=project_dir,
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-        duration = round(time.time() - started, 1)
-        record = {
-            "exp_id": combo.exp_id,
-            "model": combo.model,
-            "recipe": combo.recipe,
-            "status": "succeeded" if completed.returncode == 0 else "failed",
-            "exit_code": completed.returncode,
-            "duration_s": duration,
-            "train_loss": _train_loss(combo),
-        }
-        result_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        records.append(record)
-        log(f"{combo.exp_id}  {combo.model} + {combo.recipe}  {record['status']}  {duration}s")
-        if record["status"] == "failed" and fail_fast:
-            log("--fail-fast：停止剩余组合")
-            break
+    settings = runner.runtime_settings(project_dir)
+    resources = runner.lock_resources(runner.KIND_TRAIN, project_dir.name, settings.gpu)
+    # 整轮持锁：sweep 是 GPU 类任务，中途不能被别的训练抢走同一块卡（AGENTS R6）。
+    with locks.acquire(root, resources) as held:
+        runner.reject_concurrent(root, project_dir.name)
+        records = _run_combos(project_dir, combos, fail_fast, log, held.fds())
 
     summary = {
         "key": key,
-        "models": models,
+        "models": model_ids,
         "recipes": recipes,
         "combos": records,
         "succeeded": sum(1 for record in records if record["status"] == "succeeded"),
         "failed": sum(1 for record in records if record["status"] == "failed"),
+        "preflight_failed": sum(1 for record in records if record.get("preflight")),
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
-    (sweep_dir / "sweep.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _write_result(sweep_dir / "sweep.json", summary)
     (sweep_dir / REPORT_FILE).write_text(render_report(summary), encoding="utf-8")
     return summary
 

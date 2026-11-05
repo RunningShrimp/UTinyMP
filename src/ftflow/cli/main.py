@@ -1174,9 +1174,20 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
     lines = [f"sweep {key}：{summary['succeeded']} 成功 / {summary['failed']} 失败",
              f"报告：experiments/sweeps/{key}/report.md",
              f"复看：ftflow sweep {args.name} --report {key}"]
-    code = EXIT_OK if summary["succeeded"] else EXIT_INTERNAL
+    if summary.get("preflight_failed"):
+        lines.append(f"{summary['preflight_failed']} 组没过方法预检：训练环境缺依赖")
+    # 全军覆没且都是预检没过，就是环境问题（PRD §10.4 的 10），不是运行失败。
+    if summary["succeeded"]:
+        code = EXIT_OK
+    elif summary.get("preflight_failed"):
+        code = runner.PREFLIGHT_EXIT
+    else:
+        code = EXIT_INTERNAL
+    hint = None
+    if code == runner.PREFLIGHT_EXIT:
+        hint = "按报告里的失败原因补依赖，或换一个不带量化配方的组合"
     _emit(args.as_json, ok=code == EXIT_OK, code=code, message="sweep 完成",
-          data=summary, lines=lines)
+          hint=hint, data=summary, lines=lines)
     return code
 
 
