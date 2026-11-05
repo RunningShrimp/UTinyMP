@@ -124,3 +124,4 @@ sweep 的执行纪律：整轮持有工程锁与 GPU 锁（同工程并发退 17
 - 训练在宿主上跑是「冒烟」，正式训练必须走容器（AGENTS R11）。
 - 训练日志在 workspace 的 `state/logs/job-*.log`，用 `ftflow logs <job-id>` 看。
 - 显存采样靠 `nvidia-smi`：macOS 没有，status 的 `VRAM(MiB)` 列留空、sweep 报告标 `n/a`（查不到不猜）；训练机上才有真值。
+- 显存是**整卡口径**：目标机实测整卡 9037 MiB，而训练进程自身占 8134 MiB，差的 425 MiB 是同机的桌面程序——卡上还有别的进程时读数会偏高，独占的机器上偏差接近 0。

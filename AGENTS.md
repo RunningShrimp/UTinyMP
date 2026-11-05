@@ -74,11 +74,10 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
-| 训练镜像（目标环境） | 两引擎未装，镜像 Python 版本未定 | 目标环境 `nvidia-smi` + `python -V` + 固定版本一次 SFT 冒烟 | 首轮真实训练前 |
-| `timeout` 命令 | 本机无（macOS 不自带） | 装 coreutils 用 `gtimeout`，或用 python `subprocess.run(timeout=)` 包裹 | 首次写门禁命令时 |
+| 训练镜像（目标环境） | 宿主无引擎、系统 python 3.14.4、驱动 615.71.09、RTX 4070 Ti 12G；镜像 python 版本仍未定 | 卡空后固定版本一次 SFT 冒烟 | 首轮真实训练前 |
 | 架构 fitness check | 未选工具 | import-linter 或 grep 依赖方向 | 首次拆分包时 |
-| 显存采样 | 整卡口径，未在训练机实测 | 训练机跑 10 步，比对 status 的 VRAM 与 nvidia-smi | 首轮真实训练前 |
-| 远端 agent 的 systemd 与 sudo | Linux 目标机（gpu198）systemd --user 单元已跑通：active，MainPID 与 /health 一致；linger=no、sudo 白名单未验 | 开 linger 后注销重登看单元是否存活；白名单逐条显示 | M5 收尾前 |
+| 显存采样 | 采样通路已在目标机验证（python 3.14.4 读真机 nvidia-smi=9037 MiB）；真实峰值待卡空 | 卡空后跑 10 步，比对 status 的 VRAM 与 nvidia-smi | 首轮真实训练前 |
+| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-05 复核：active、MainPID 与 /health 的 pid 一致、v0.1.0、端口 44251；linger=no、sudo 白名单仍列不出 | 开 linger 后注销重登看单元是否存活；白名单逐条显示 | M5 收尾前 |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
 | 容器内训练 | `runtime.mode: container` 时训练走 podman，但运行镜像内无引擎；CDI GPU 参数只在 Linux 生成，本机 macOS 未实测；digest 只对本地构建的镜像有效；方法预检看不到镜像内的依赖，只在宿主引擎环境里做 | 训练镜像里装 LLaMA-Factory 后跑一次 10 步，并确认 `--device nvidia.com/gpu=all` 能拿到 GPU | 首个训练镜像落地后 |
 

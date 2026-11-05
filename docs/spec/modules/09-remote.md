@@ -32,7 +32,7 @@
 | 判据 | 证据 |
 | --- | --- |
 | M5 | 一台远端装好 agent 并跑完一次训练（§13） |
-| 探测与安装（已达成） | 本机 sshd：`target test` 退出 0；`deploy local` → ready，status 显示 pid/port/0.1.0，`/health` ok；版本不符退 18，端口 2222 退 13。Linux（gpu198，训练中）：`deploy --unit systemd` → 单元 active，MainPID 与 `/health` 一致，agent 0.3% CPU / 23 MB，不占 GPU |
+| 探测与安装（已达成） | 本机 sshd：`target test` 退出 0；`deploy local` → ready，status 显示 pid/port/0.1.0，`/health` ok；版本不符退 18，端口 2222 退 13。Linux（gpu198，训练中）：`deploy --unit systemd` → 单元 active，MainPID 与 `/health` 一致，agent 0.3% CPU / 23 MB，不占 GPU。2026-11-05 复核：同一台机 `target test` 退出 0（Linux / Python 3.14.4 / nvidia-smi 在位 / agent 目录存在），单元仍 active、端口 44251 |
 | 凭据 | 密码只进 keyring；token 600 |
 | 回收 | 断连后远端任务可回收/接管 |
 
