@@ -132,6 +132,13 @@ def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
     line = _host_key_line(str(record["host"]), int(record["port"]), _known_hosts_path())
     if recorded and line:
         actual = fingerprint_of(line)
+        if not actual:
+            # 公钥行读不懂就说读不懂，别报「指纹变了」把人引到错误的排查方向。
+            raise FtwError(
+                f"known_hosts 里 {alias} 的公钥行看不懂",
+                code=EXIT_REMOTE_VERIFY,
+                hint="删掉 ~/.ftflow/known_hosts 里这台机器的行，重新确认指纹",
+            )
         if actual != recorded:
             raise FtwError(
                 f"主机指纹变了：{alias} 记录 {recorded}，现在是 {actual}",

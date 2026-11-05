@@ -592,6 +592,24 @@ def test_changed_fingerprint_is_refused(
     assert "指纹变了" in caught.value.message
 
 
+def test_unreadable_host_key_line_says_so(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """公钥行读不懂就说读不懂：别报「指纹变了」把人引到错误的排查方向。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    known = _host_key_env(monkeypatch, tmp_path)
+    known.write_text("10.0.0.5 ssh-ed25519 not-base64\n", encoding="utf-8")
+    data = remote._read(workspace)
+    data["lab"]["fingerprint"] = "SHA256:0000000000000000000000000000000000000000000"
+    remote._write(workspace, data)
+
+    with pytest.raises(FtwError) as caught:
+        remote.ensure_host_key(workspace, "lab")
+
+    assert caught.value.code == 18
+    assert "看不懂" in caught.value.message
+
+
 def test_cli_target_test_asks_for_confirmation(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str]
