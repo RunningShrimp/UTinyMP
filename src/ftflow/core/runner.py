@@ -596,6 +596,81 @@ def write_summary(
     )
 
 
+def _oom_suggestions(project_dir: Path) -> list[str]:
+    """OOM 之后怎么调：按 Spec 的超参给具体数值（PRD US-RUN-004）。"""
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        return []
+    hyper = project.training.hyperparameters
+    options = project.training.backend_options
+    batch = _int_or(hyper.get("batch_size"), 1)
+    cutoff = _int_or(options.get("cutoff_len"), 1024)
+    suggestions = []
+    if batch > 1:
+        suggestions.append(f"batch_size {batch} → {batch // 2}")
+    else:
+        suggestions.append("batch_size 已是 1，改 cutoff_len 或换更小的基座")
+    suggestions.append(f"cutoff_len {cutoff} → {max(256, cutoff // 2)}")
+    return suggestions
+
+
+def _int_or(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def write_error_report(
+    project_dir: Path, run_dir: Path, output: str, exit_code: int
+) -> dict[str, Any]:
+    """失败诊断：写 run 目录的 error.json（code、峰值显存、调参建议、最近 checkpoint）。
+
+    PRD US-RUN-004：OOM 失败要说得清为什么、峰值多少、怎么调；最近 checkpoint
+    要留着，好从断点接着跑。
+    """
+    reason = llamafactory.diagnose(output)
+    peak = vram.read_peak(run_dir / vram.FILE_NAME)
+    checkpoint = _latest_checkpoint(project_dir, run_dir)
+    payload = {
+        "code": reason["code"],
+        "message": reason["message"],
+        "exit_code": exit_code,
+        "peak_vram_mib": peak,
+        "suggestions": _oom_suggestions(project_dir) if reason["code"] == "OOM" else [],
+        "latest_checkpoint": relative_path(checkpoint, project_dir) if checkpoint else None,
+        "created_at": timestamp(),
+    }
+    _write_json(run_dir / "error.json", payload)
+    return payload
+
+
+def error_summary(project_dir: Path, job: jobs.Job) -> str | None:
+    """失败任务的一句话诊断；没有 error.json 就返回 None。"""
+    if not job.run_dir:
+        return None
+    path = project_dir / job.run_dir / "error.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    parts = [f"诊断：{payload.get('code') or 'UNKNOWN'}"]
+    peak = payload.get("peak_vram_mib")
+    if isinstance(peak, int):
+        parts.append(f"峰值显存 {peak} MiB")
+    suggestions = payload.get("suggestions") or []
+    if suggestions:
+        parts.append("建议 " + "、".join(str(item) for item in suggestions))
+    checkpoint = payload.get("latest_checkpoint")
+    if checkpoint:
+        parts.append(f"最近 checkpoint {checkpoint}")
+    return "；".join(parts)
+
+
 def _elapsed_seconds(started_at: str | None) -> float:
     """这个任务已跑多少秒；没开始或时间戳坏了按 0 算。"""
     if not started_at:
@@ -762,6 +837,8 @@ def execute(
             output, exit_code = _capture(run.argv, project_dir, kind, held.fds())
         _write_log(root, log_relative, output)
         write_summary(run, job_id, log_relative, exit_code, time.monotonic() - started)
+        if exit_code != 0:
+            write_error_report(project_dir, run.run_dir, output, exit_code)
         write_run_state(run.run_dir, job_id, "done", "finished")
         jobs.mark_finished(root, job_id, exit_code)
     return jobs.get_job(root, job_id)
@@ -805,6 +882,7 @@ def _latest_checkpoint(project_dir: Path, run_dir: Path | None) -> Path | None:
     bases: list[Path] = []
     if run_dir is not None:
         bases.append(run_dir)
+        bases.append(run_dir / "adapter")
         bases.append(project_dir / "artifacts" / "adapters" / run_dir.name)
     best: tuple[int, Path] | None = None
     for base in bases:
@@ -928,6 +1006,8 @@ def resume_job(root: Path, project_dir: Path, job_id: str) -> jobs.Job:
         _append_log(root, job.log_path, " ".join(plan.argv), exit_code, output)
         if run is not None:
             write_summary(run, job.id, job.log_path, exit_code, time.monotonic() - started)
+            if exit_code != 0:
+                write_error_report(project_dir, run.run_dir, output, exit_code)
             write_run_state(run.run_dir, job.id, "done", "finished")
         jobs.mark_finished(root, job_id, exit_code)
     return jobs.get_job(root, job_id)

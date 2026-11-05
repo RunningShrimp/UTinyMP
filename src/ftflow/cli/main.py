@@ -786,6 +786,9 @@ def _cmd_train(args: argparse.Namespace) -> int:
     exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
     lines = [f"job {job.id}  {job.status}  exit={exit_code}",
              f"日志：{job.log_path}（ftflow logs {job.id}）"]
+    diagnosis = _diagnosis_line(project_dir, job, exit_code)
+    if diagnosis:
+        lines.append(diagnosis)
     _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"训练 {job.status}",
           data=job.to_dict(), lines=lines)
     return exit_code
@@ -874,6 +877,9 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     exit_code = job.exit_code if job.exit_code is not None else EXIT_INTERNAL
     lines = [f"job {job.id}  {job.status}  exit={exit_code}",
              f"报告：reports/evaluation.json；日志：ftflow logs {job.id}"]
+    diagnosis = _diagnosis_line(project_dir, job, exit_code)
+    if diagnosis:
+        lines.append(diagnosis)
     _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"评测 {job.status}",
           data=job.to_dict(), lines=lines)
     return exit_code
@@ -1438,11 +1444,21 @@ def _cmd_run(args: argparse.Namespace) -> int:
         f"job {job.id}  {job.status}  exit={exit_code}",
         f"日志：{job.log_path}（ftflow logs {job.id}）",
     ]
+    diagnosis = _diagnosis_line(project_dir, job, exit_code)
+    if diagnosis:
+        lines.append(diagnosis)
     if notice:
         lines.append(f"提示：{notice}")
     _emit(args.as_json, ok=exit_code == 0, code=exit_code, message=f"任务 {job.status}",
           data=job.to_dict(), lines=lines)
     return exit_code
+
+
+def _diagnosis_line(project_dir: Path, job: jobs.Job, exit_code: int) -> str:
+    """失败任务补一行诊断：OOM、峰值显存、怎么调（PRD US-RUN-004）。"""
+    if exit_code == 0:
+        return ""
+    return runner.error_summary(project_dir, job) or ""
 
 
 def _job_metrics(root: Path, job: jobs.Job) -> dict[str, Any]:

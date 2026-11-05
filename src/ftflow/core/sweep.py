@@ -155,6 +155,16 @@ def _write_credentials(
     )
 
 
+def _read_log(path: Path) -> str:
+    """读引擎日志；读不到就当空，不让诊断卡住。"""
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def _train_loss(combo: Combo) -> float | None:
     path = combo.exp_dir / "adapter" / "train_results.json"
     if not path.is_file():
@@ -243,6 +253,13 @@ def _train(ctx: Context, combo: Combo) -> dict[str, Any]:
     duration = round(time.time() - started, 1)
     peak = vram.read_peak(combo.exp_dir / vram.FILE_NAME)
     jobs.mark_finished(ctx.root, job_id, completed.returncode)
+    reason = ""
+    if completed.returncode != 0:
+        report = runner.write_error_report(
+            ctx.project_dir, combo.exp_dir, _read_log(combo.exp_dir / "train.log"),
+            completed.returncode,
+        )
+        reason = str(report["message"])
     run = runner.RunContext(
         run_dir=combo.exp_dir,
         exp_id=combo.exp_id,
@@ -262,6 +279,7 @@ def _train(ctx: Context, combo: Combo) -> dict[str, Any]:
         "duration_s": duration,
         "train_loss": _train_loss(combo),
         "vram_mib": peak,
+        "reason": reason,
     }
 
 

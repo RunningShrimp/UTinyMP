@@ -166,6 +166,28 @@ def method_problem(method: str) -> str | None:
 METRIC_KEYS = ("loss", "learning_rate", "epoch", "grad_norm")
 # 报错行：平台要能说清「这次为什么挂了」。
 ERROR_MARKERS = ("Traceback (most recent call last)", "Error:", "error:", "Exception:")
+# OOM 的特征行：引擎分配显存时炸。
+OOM_MARKERS = (
+    "CUDA out of memory",
+    "OutOfMemoryError",
+    "out of memory",
+    "CUBLAS_STATUS_ALLOC_FAILED",
+)
+
+
+def diagnose(output: str) -> dict[str, Any]:
+    """引擎输出里的失败原因：OOM 还是别的引擎错误。
+
+    认不出具体原因就说引擎错误，不编：诊断是用来指路的，不是用来猜的。
+    """
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    for line in lines:
+        if any(marker in line for marker in OOM_MARKERS):
+            return {"code": "OOM", "message": line[:300]}
+    for line in reversed(lines):
+        if any(marker in line for marker in ERROR_MARKERS):
+            return {"code": "ENGINE_ERROR", "message": line[:300]}
+    return {"code": "ENGINE_ERROR", "message": "引擎退出但日志里没有报错行"}
 
 
 def _number(value: Any) -> Any:
