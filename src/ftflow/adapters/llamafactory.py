@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import ast
 import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from ftflow.core.errors import FtwError
 
@@ -144,3 +146,59 @@ def method_problem(method: str) -> str | None:
         f"qlora 需要 {QLORA_PACKAGE}（4 位量化），"
         f"但训练环境 {interpreter} 里没有装"
     )
+
+
+# 引擎每个 logging step 往 stdout 打一行 dict：loss/learning_rate/epoch/grad_norm。
+METRIC_KEYS = ("loss", "learning_rate", "epoch", "grad_norm")
+# 报错行：平台要能说清「这次为什么挂了」。
+ERROR_MARKERS = ("Traceback (most recent call last)", "Error:", "error:", "Exception:")
+
+
+def _number(value: Any) -> Any:
+    """引擎把数字打成字符串（'5e-05'）；能转就转，转不了原样留着。"""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return value
+
+
+def parse_metrics(log_path: Path) -> dict[str, Any]:
+    """从引擎日志里读出训练指标（PRD US-RUN-002）。
+
+    日志行是 Python dict 的字面量，用 ast.literal_eval 解析（不用 eval）。
+    没有指标行就返回空 dict 或只带 error，不猜。
+    """
+    if not log_path.is_file():
+        return {}
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+    steps = 0
+    last: dict[str, Any] = {}
+    epoch_index = 0
+    previous: float | None = None
+    error = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if any(marker in stripped for marker in ERROR_MARKERS):
+            error = stripped[:200]
+        if not stripped.startswith("{") or "loss" not in stripped:
+            continue
+        try:
+            payload = ast.literal_eval(stripped)
+        except (ValueError, SyntaxError):
+            continue
+        if not isinstance(payload, dict) or "loss" not in payload:
+            continue
+        steps += 1
+        last = {key: _number(payload[key]) for key in METRIC_KEYS if key in payload}
+        epoch = last.get("epoch")
+        if isinstance(epoch, float):
+            # epoch 分数回绕就是进了下一个 epoch（引擎每轮从头记）。
+            if previous is not None and epoch < previous:
+                epoch_index += 1
+            previous = epoch
+    if not steps:
+        return {"error": error} if error else {}
+    return {**last, "steps": steps, "epoch_index": epoch_index, "error": error}

@@ -297,6 +297,21 @@ def _has_table(connection: sqlite3.Connection, table: str) -> bool:
     return row is not None
 
 
+def _with_metrics(root: Path, project: str, data: dict[str, Any]) -> dict[str, Any]:
+    """给任务行补上进度指标（阶段、步数、loss、lr）。
+
+    与 CLI 的 ftflow status 同一套口径：都从引擎日志读（PRD US-RUN-002）。
+    """
+    data["metrics"] = runner.job_metrics(
+        root,
+        log_path=str(data.get("log_path") or ""),
+        status=str(data.get("status") or ""),
+        started_at=data.get("started_at"),
+        project=project,
+    )
+    return data
+
+
 def _read_jobs(root: Path, project: str, limit: int) -> list[dict[str, Any]]:
     """按工程查任务。
 
@@ -316,7 +331,7 @@ def _read_jobs(root: Path, project: str, limit: int) -> list[dict[str, Any]]:
         ).fetchall()
     finally:
         connection.close()
-    return [_row_to_job(row) for row in rows]
+    return [_with_metrics(root, project, _row_to_job(row)) for row in rows]
 
 
 def _read_job(root: Path, project: str, job_id: str) -> dict[str, Any] | None:
@@ -332,7 +347,7 @@ def _read_job(root: Path, project: str, job_id: str) -> dict[str, Any] | None:
         ).fetchone()
     finally:
         connection.close()
-    return _row_to_job(row) if row is not None else None
+    return _with_metrics(root, project, _row_to_job(row)) if row is not None else None
 
 
 def _job_payload(root: Path, name: str, job_id: str) -> dict[str, Any]:

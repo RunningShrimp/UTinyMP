@@ -586,6 +586,59 @@ def write_summary(
     )
 
 
+def _elapsed_seconds(started_at: str | None) -> float:
+    """这个任务已跑多少秒；没开始或时间戳坏了按 0 算。"""
+    if not started_at:
+        return 0.0
+    try:
+        started = datetime.fromisoformat(started_at)
+    except ValueError:
+        return 0.0
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return max(0.0, (datetime.now(UTC) - started).total_seconds())
+
+
+def _spec_epochs(project_dir: Path) -> int:
+    """Spec 里的训练轮数：ETA 要它算总进度；读不到按 1 轮算。"""
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        return 1
+    try:
+        return max(1, int(project.training.hyperparameters.get("epochs", 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def job_metrics(
+    root: Path,
+    *,
+    log_path: str,
+    status: str,
+    started_at: str | None,
+    project: str,
+) -> dict[str, Any]:
+    """一个任务的进度：阶段、步数、loss、lr 与 ETA（PRD US-RUN-002）。
+
+    引擎日志给指标，任务状态给阶段；都没有就只给阶段，不猜。
+    """
+    metrics: dict[str, Any] = {"phase": status}
+    path = root / log_path if log_path else None
+    if path is not None and path.is_file():
+        metrics.update(llamafactory.parse_metrics(path))
+    epoch = metrics.get("epoch")
+    if not isinstance(epoch, (int, float)):
+        return metrics
+    elapsed = _elapsed_seconds(started_at)
+    total = _spec_epochs(root / "projects" / project)
+    done = float(metrics.get("epoch_index") or 0) + float(epoch)
+    progress = min(1.0, done / total)
+    eta = elapsed * (1 - progress) / progress if progress > 0 else None
+    metrics["elapsed_s"] = round(elapsed, 1)
+    metrics["eta_s"] = round(eta, 1) if eta is not None else None
+    return metrics
+
+
 def port_from_argv(argv: list[str]) -> int | None:
     """从结构化 argv 里取服务端口；不再从展示字符串里正则抠（AGENTS §4 #8）。"""
     for index, item in enumerate(argv):

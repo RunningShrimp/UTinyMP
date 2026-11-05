@@ -1434,19 +1434,38 @@ def _cmd_run(args: argparse.Namespace) -> int:
     return exit_code
 
 
-def _status_lines(rows: list[jobs.Job], reaped: int) -> list[str]:
+def _job_metrics(root: Path, job: jobs.Job) -> dict[str, Any]:
+    """一个任务的进度指标（PRD US-RUN-002）。"""
+    return runner.job_metrics(
+        root,
+        log_path=job.log_path,
+        status=job.status,
+        started_at=job.started_at,
+        project=job.project,
+    )
+
+
+def _status_lines(
+    rows: list[jobs.Job], reaped: int, metrics: dict[str, dict[str, Any]]
+) -> list[str]:
     """任务表：一眼看清每个任务跑到哪了。"""
     lines: list[str] = []
     if reaped:
         lines.append(f"回收 {reaped} 个失联任务（进程已退出但未收尾）")
-    lines.append(f"{'ID':<26}{'PROJECT':<18}{'KIND':<20}{'STATUS':<11}EXIT")
+    lines.append(f"{'ID':<26}{'PROJECT':<18}{'KIND':<20}{'STATUS':<11}{'STEP':<8}{'LOSS':<10}EXIT")
     if not rows:
         lines.append("还没有任务；用 ftflow run <name> 跑一次")
-    lines += [
-        f"{row.id:<26}{row.project:<18}{row.kind:<20}{row.status:<11}"
-        f"{'' if row.exit_code is None else row.exit_code}"
-        for row in rows
-    ]
+    for row in rows:
+        item = metrics.get(row.id, {})
+        loss = item.get("loss")
+        step = item.get("steps")
+        loss_text = f"{loss:.4f}" if isinstance(loss, (int, float)) else ""
+        step_text = str(step) if isinstance(step, int) else ""
+        lines.append(
+            f"{row.id:<26}{row.project:<18}{row.kind:<20}{row.status:<11}"
+            f"{step_text:<8}{loss_text:<10}"
+            f"{'' if row.exit_code is None else row.exit_code}"
+        )
     return lines
 
 
@@ -1457,9 +1476,10 @@ def _watch_status(args: argparse.Namespace) -> int:
         while True:
             reaped = reap(root)
             rows = jobs.list_jobs(root, args.limit)
+            metrics = {row.id: _job_metrics(root, row) for row in rows}
             if sys.stdout.isatty():
                 sys.stdout.write("\033[2J\033[H")
-            for line in _status_lines(rows, len(reaped)):
+            for line in _status_lines(rows, len(reaped), metrics):
                 sys.stdout.write(line + "\n")
             sys.stdout.flush()
             time.sleep(WATCH_INTERVAL_SECONDS)
@@ -1530,9 +1550,15 @@ def _cmd_status(args: argparse.Namespace) -> int:
         _emit(args.as_json, ok=True, code=EXIT_OK, message="还没有任务", data=[],
               lines=["还没有任务；用 ftflow run <name> 跑一次"])
         return EXIT_OK
-    lines = _status_lines(rows, len(reaped))
+    metrics = {row.id: _job_metrics(root, row) for row in rows}
+    lines = _status_lines(rows, len(reaped), metrics)
+    data = []
+    for row in rows:
+        payload = row.to_dict()
+        payload["metrics"] = metrics.get(row.id, {})
+        data.append(payload)
     _emit(args.as_json, ok=True, code=EXIT_OK, message=f"{len(rows)} 个任务",
-          data=[row.to_dict() for row in rows], lines=lines)
+          data=data, lines=lines)
     return EXIT_OK
 
 

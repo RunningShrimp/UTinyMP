@@ -1,0 +1,182 @@
+"""训练进度指标：从引擎日志读出步数、loss、lr 与 ETA（PRD US-RUN-002）。"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from ftflow.adapters import llamafactory
+from ftflow.cli.main import main
+from ftflow.core import runner
+from ftflow.core.workspace import init_workspace, new_project
+
+METRIC_LINES = (
+    "{'loss': '1.664', 'grad_norm': '10.81', 'learning_rate': '5e-05', 'epoch': '0.4324'}\n"
+    "{'loss': '1.200', 'grad_norm': '9.10', 'learning_rate': '4e-05', 'epoch': '0.6000'}\n"
+)
+
+
+def fake_training_engine(tmp_path: Path) -> Path:
+    """假的 llamafactory-cli：打两行引擎指标后退出。"""
+    path = tmp_path / "llamafactory-cli"
+    path.write_text(
+        "#!/bin/sh\n"
+        f"echo \"{METRIC_LINES.splitlines()[0]}\"\n"
+        f"echo \"{METRIC_LINES.splitlines()[1]}\"\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    path.chmod(0o755)
+    return path
+
+
+def write_log(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "job.log"
+    path.write_text(body, encoding="utf-8")
+    return path
+
+
+def test_parse_metrics_reads_loss_and_lr(tmp_path: Path) -> None:
+    """引擎每个 step 一行指标：解析出步数、loss 与 lr。"""
+    log = write_log(tmp_path, METRIC_LINES)
+
+    metrics = llamafactory.parse_metrics(log)
+
+    assert metrics["steps"] == 2
+    assert metrics["loss"] == pytest.approx(1.2)
+    assert metrics["learning_rate"] == pytest.approx(4e-05)
+    assert metrics["epoch"] == pytest.approx(0.6)
+    assert metrics["grad_norm"] == pytest.approx(9.1)
+
+
+def test_parse_metrics_skips_the_final_summary(tmp_path: Path) -> None:
+    """收尾那行汇总里没有 loss，不该被当成一步。"""
+    log = write_log(
+        tmp_path,
+        METRIC_LINES
+        + "{'train_runtime': '3.04', 'train_loss': '1.864', 'epoch': '0.6000'}\n",
+    )
+
+    assert llamafactory.parse_metrics(log)["steps"] == 2
+
+
+def test_parse_metrics_counts_epoch_wrap(tmp_path: Path) -> None:
+    """epoch 分数回绕就是进了下一轮，进位数要算对。"""
+    log = write_log(
+        tmp_path,
+        "{'loss': '1.0', 'epoch': '0.9'}\n"
+        "{'loss': '0.8', 'epoch': '0.1'}\n"
+        "{'loss': '0.5', 'epoch': '0.3'}\n",
+    )
+
+    metrics = llamafactory.parse_metrics(log)
+
+    assert metrics["epoch_index"] == 1
+    assert metrics["epoch"] == pytest.approx(0.3)
+
+
+def test_parse_metrics_keeps_the_error_line(tmp_path: Path) -> None:
+    """失败时要说清最后那句报错。"""
+    log = write_log(
+        tmp_path,
+        "Traceback (most recent call last):\n  File \"x\", line 1\nValueError: bad input\n",
+    )
+
+    assert "ValueError" in llamafactory.parse_metrics(log)["error"]
+
+
+def test_parse_metrics_without_log_is_empty(tmp_path: Path) -> None:
+    assert llamafactory.parse_metrics(tmp_path / "missing.log") == {}
+
+
+def test_job_metrics_reports_phase_and_eta(tmp_path: Path) -> None:
+    """阶段来自任务状态，ETA 按已跑的 epoch 比例推。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    new_project(root, "demo", "客服售后", None)
+    log = root / "state" / "logs" / "job-1.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(METRIC_LINES, encoding="utf-8")
+
+    metrics = runner.job_metrics(
+        root,
+        log_path="state/logs/job-1.log",
+        status="running",
+        started_at="2026-11-05T00:00:00+00:00",
+        project="demo",
+    )
+
+    assert metrics["phase"] == "running"
+    assert metrics["steps"] == 2
+    assert metrics["loss"] == pytest.approx(1.2)
+    assert metrics["eta_s"] is not None
+    assert metrics["elapsed_s"] > 0
+
+
+def test_job_metrics_without_log_only_has_phase(tmp_path: Path) -> None:
+    """没有日志就只给阶段，不猜指标。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+
+    metrics = runner.job_metrics(
+        root, log_path="", status="queued", started_at=None, project="demo"
+    )
+
+    assert metrics == {"phase": "queued"}
+
+
+def test_status_json_carries_metrics(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """ftflow status --json 的每个任务带 metrics。"""
+    assert main(["new", "demo"]) == 0
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_training_engine(tmp_path)))
+    assert main(["train", "demo"]) == 0
+    capsys.readouterr()
+
+    assert main(["--json", "status"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    row = next(item for item in payload["data"] if item["kind"].startswith("train"))
+    assert row["metrics"]["steps"] == 2
+    assert row["metrics"]["loss"] == pytest.approx(1.2)
+    assert row["metrics"]["phase"] == "succeeded"
+
+
+def test_status_table_shows_loss(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """人看的表里也能一眼看到 loss 与步数。"""
+    assert main(["new", "demo"]) == 0
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_training_engine(tmp_path)))
+    assert main(["train", "demo"]) == 0
+
+    capsys.readouterr()
+    assert main(["status"]) == 0
+
+    out = capsys.readouterr().out
+    assert "LOSS" in out
+    assert "1.2000" in out
+
+
+def test_api_job_payload_carries_metrics(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """API 的 job 载荷与 CLI 同一套口径。"""
+    from fastapi.testclient import TestClient
+
+    from ftflow.api.app import create_app
+
+    assert main(["new", "demo"]) == 0
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_training_engine(tmp_path)))
+    assert main(["train", "demo"]) == 0
+
+    client = TestClient(create_app(workspace))
+    response = client.get("/api/projects/demo/jobs")
+    assert response.status_code == 200
+    rows = response.json()["jobs"]
+    train_rows = [row for row in rows if str(row.get("kind", "")).startswith("train")]
+    assert train_rows
+    assert train_rows[0]["metrics"]["loss"] == pytest.approx(1.2)
