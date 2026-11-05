@@ -47,6 +47,11 @@ def fake_run(
     codes = codes or [0] * len(losses)
 
     def run(argv, **kwargs):
+        # 假引擎只接训练与版本查询；git 之类别的命令给个空结果，不进训练分支。
+        if not str(argv[0]).endswith("llamafactory-cli"):
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if len(argv) > 1 and argv[1] == "version":
+            return SimpleNamespace(returncode=0, stdout="fake 0.0.1", stderr="")
         index = len(calls)
         calls.append(list(argv))
         if hook is not None:
@@ -308,3 +313,67 @@ def test_cli_sweep_exits_10_when_preflight_fails(
     body = next(report.glob("*/report.md")).read_text(encoding="utf-8")
     assert "失败原因" in body
     assert llamafactory.QLORA_PACKAGE in body
+
+
+def test_sweep_registers_a_job_per_combo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """每个组合在任务库里有账：status 看得到，跑挂的也留记录。"""
+    project = make(tmp_path)
+    fake, _ = fake_run([1.5, 0.5], codes=[0, 1])
+    monkeypatch.setattr("ftflow.core.sweep.subprocess.run", fake)
+
+    summary = sweep.run(tmp_path, project, "modelA,modelB", "llamafactory_sft")
+
+    by_exp = {record["exp_id"]: record for record in summary["combos"]}
+    ok = jobs.get_job(tmp_path, by_exp["exp-001"]["job_id"])
+    bad = jobs.get_job(tmp_path, by_exp["exp-002"]["job_id"])
+    assert ok.status == "succeeded"
+    assert bad.status == "failed"
+    assert ok.kind == runner.KIND_SWEEP
+    assert ok.log_path.endswith("train.log")
+
+
+def test_sweep_job_log_is_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ftflow logs 能读到组合的日志。"""
+    monkeypatch.chdir(tmp_path)
+    project = make(tmp_path)
+    fake, _ = fake_run([1.0])
+    monkeypatch.setattr("ftflow.core.sweep.subprocess.run", fake)
+
+    summary = sweep.run(tmp_path, project, "modelA", "llamafactory_sft")
+
+    assert main(["logs", summary["combos"][0]["job_id"]]) == 0
+
+
+def test_sweep_writes_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """每个组合落 summary.json（AGENTS §6.7 #5 的五件套之一）。"""
+    project = make(tmp_path)
+    fake, _ = fake_run([1.0])
+    monkeypatch.setattr("ftflow.core.sweep.subprocess.run", fake)
+
+    summary = sweep.run(tmp_path, project, "modelA", "llamafactory_sft")
+
+    combo_dir = project / "experiments" / "sweeps" / summary["key"] / "exp-001"
+    payload = json.loads((combo_dir / "summary.json").read_text(encoding="utf-8"))
+    assert payload["status"] == "succeeded"
+    assert payload["exit_code"] == 0
+    assert payload["job_id"] == summary["combos"][0]["job_id"]
+
+
+def test_retry_on_sweep_job_points_back_to_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """sweep 的组合不单独重试：提示重跑 sweep 命令（已成功的会跳过）。"""
+    project = make(tmp_path)
+    fake, _ = fake_run([1.0], codes=[1])
+    monkeypatch.setattr("ftflow.core.sweep.subprocess.run", fake)
+
+    summary = sweep.run(tmp_path, project, "modelA", "llamafactory_sft")
+
+    with pytest.raises(FtwError) as caught:
+        runner.resume_job(tmp_path, project, summary["combos"][0]["job_id"])
+    assert caught.value.code == 7
+    assert "sweep" in (caught.value.hint or "")

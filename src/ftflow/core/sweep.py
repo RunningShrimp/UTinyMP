@@ -9,7 +9,7 @@ train.log、cmd.json、result.json、adapter/。组合键由 models+recipes 内�
 
 执行纪律（AGENTS R6、§2.5 #3）：
 - 整轮持有工程锁与 GPU 锁：sweep 是 GPU 类任务，不与别的训练并跑；
-- 每个组合落命令凭证 cmd.json，事后能逐字复现；
+- 每个组合是一个任务（JobStore 里能查到、能看日志），并落 cmd.json 与 summary.json；
 - 模型 id 先解析成本地快照，解析不到就保留 id，交给引擎自己下载；
 - 训练前做方法预检：这个方式在当前环境跑不起来就别白等 GPU 时间。
 """
@@ -28,7 +28,7 @@ from typing import Any
 import yaml
 
 from ftflow.adapters import llamafactory
-from ftflow.core import locks, runner
+from ftflow.core import jobs, locks, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.models import platform_cache, resolve_snapshot
 from ftflow.core.spec import load_project
@@ -37,6 +37,16 @@ SWEEPS_DIR = "experiments/sweeps"
 RESULT_FILE = "result.json"
 REPORT_FILE = "report.md"
 COMMANDS_FILE = "cmd.json"
+
+
+@dataclass(frozen=True)
+class Context:
+    """一轮 sweep 的执行上下文：工作区、工程、模型来源与锁住的 fd。"""
+
+    root: Path
+    project_dir: Path
+    source: str
+    fds: tuple[int, ...]
 
 
 @dataclass
@@ -116,37 +126,33 @@ def _write_recipe(project_dir: Path, combo: Combo, model_path: str) -> Path:
     return target
 
 
-def _write_credentials(combo: Combo, argv: list[str], source: str) -> None:
-    """命令凭证：这次组合的完整命令、模型与方式（AGENTS §2.5 #3）。"""
-    recipe = _read_recipe(combo.exp_dir / "recipe.yaml")
-    path = str(recipe.get("model_name_or_path") or "")
+def _write_credentials(
+    ctx: Context, combo: Combo, argv: list[str], job_id: str, log_relative: str
+) -> None:
+    """命令凭证：这个组合的完整命令、模型与方式（AGENTS §2.5 #3）。
+
+    复用 runner 的凭证（带引擎版本、git hash、超参与数据版本），
+    只把模型段换成这次组合的模型——Spec 里的模型不是这个组合用的那份。
+    """
+    recipe_file = combo.exp_dir / "recipe.yaml"
+    payload = runner.command_credentials(
+        ctx.project_dir, argv, runner.KIND_SWEEP, recipe=recipe_file
+    )
+    path = str(payload["recipe"].get("model_name_or_path") or "")
     local = bool(path) and Path(path).is_dir()
-    payload = {
-        "kind": runner.KIND_TRAIN,
-        "argv": list(argv),
-        "command": " ".join(argv),
-        "engine": {"name": llamafactory.KIND, "version": llamafactory.version()},
-        "model": {
-            "id": combo.model,
-            # 本机路径就是本地权重，不必再说是从哪个缓存找的。
-            "source": "local" if local else source,
-            "path": path,
-            "local": local,
-        },
-        "method": llamafactory.method_of_recipe(recipe),
-        "recipe": recipe,
-        "created_at": runner.timestamp(),
+    payload["model"] = {
+        "id": combo.model,
+        # 本机路径就是本地权重，不必再说是从哪个缓存找的。
+        "source": "local" if local else ctx.source,
+        "path": path,
+        "local": local,
     }
+    payload["method"] = llamafactory.method_of_recipe(payload["recipe"])
+    payload["job_id"] = job_id
+    payload["log_path"] = log_relative
     (combo.exp_dir / COMMANDS_FILE).write_text(
         json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
     )
-
-
-def _read_recipe(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-    return loaded if isinstance(loaded, dict) else {}
 
 
 def _train_loss(combo: Combo) -> float | None:
@@ -188,29 +194,65 @@ def _write_result(path: Path, record: dict[str, Any]) -> None:
     path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _train(project_dir: Path, combo: Combo, source: str, fds: tuple[int, ...]) -> dict[str, Any]:
-    """跑一个组合：落 recipe.yaml、cmd.json、train.log，返回这次的记录。"""
-    model_path = _resolve_model(project_dir, combo.model, source)
-    recipe_file = _write_recipe(project_dir, combo, model_path)
+def _finish_failed(root: Path, job_id: str) -> None:
+    """把任务收成 failed；状态已经被人改过就别再动（别盖掉原来的异常）。"""
+    try:
+        jobs.mark_finished(root, job_id, runner.INTERNAL_EXIT)
+    except FtwError:
+        return
+
+
+def _train(ctx: Context, combo: Combo) -> dict[str, Any]:
+    """跑一个组合：登记任务，落 recipe.yaml、cmd.json、summary.json 与 train.log。"""
+    model_path = _resolve_model(ctx.project_dir, combo.model, ctx.source)
+    recipe_file = _write_recipe(ctx.project_dir, combo, model_path)
     argv = [llamafactory.binary(), "train", str(recipe_file)]
-    _write_credentials(combo, argv, source)
+    job_id = jobs.next_id()
+    log_relative = runner.relative_path(combo.exp_dir / "train.log", ctx.root)
+    jobs.create_job(
+        ctx.root,
+        job_id,
+        ctx.project_dir.name,
+        runner.KIND_SWEEP,
+        " ".join(argv),
+        log_relative,
+        argv=argv,
+    )
+    jobs.mark_running(ctx.root, job_id)
+    _write_credentials(ctx, combo, argv, job_id, log_relative)
     started = time.time()
-    with (combo.exp_dir / "train.log").open("w", encoding="utf-8") as handle:
-        handle.write(f"model={combo.model}\npath={model_path}\nrecipe={combo.recipe}\n")
-        handle.flush()
-        completed = subprocess.run(
-            argv,
-            cwd=project_dir,
-            stdout=handle,
-            stderr=subprocess.STDOUT,
-            check=False,
-            pass_fds=fds,
-        )
+    try:
+        with (combo.exp_dir / "train.log").open("w", encoding="utf-8") as handle:
+            handle.write(f"model={combo.model}\npath={model_path}\nrecipe={combo.recipe}\n")
+            handle.flush()
+            completed = subprocess.run(
+                argv,
+                cwd=ctx.project_dir,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                check=False,
+                pass_fds=ctx.fds,
+            )
+    except BaseException:
+        # Ctrl-C 或引擎起不来：任务不能留在 running（没人会再收它）。
+        _finish_failed(ctx.root, job_id)
+        raise
     duration = round(time.time() - started, 1)
+    jobs.mark_finished(ctx.root, job_id, completed.returncode)
+    run = runner.RunContext(
+        run_dir=combo.exp_dir,
+        exp_id=combo.exp_id,
+        kind=runner.KIND_SWEEP,
+        argv=argv,
+        recipe=recipe_file,
+        adapter_dir=runner.relative_path(combo.exp_dir / "adapter", ctx.project_dir),
+    )
+    runner.write_summary(run, job_id, log_relative, completed.returncode, duration)
     return {
         "exp_id": combo.exp_id,
         "model": combo.model,
         "recipe": combo.recipe,
+        "job_id": job_id,
         "status": "succeeded" if completed.returncode == 0 else "failed",
         "exit_code": completed.returncode,
         "duration_s": duration,
@@ -234,14 +276,12 @@ def _preflight_failed(combo: Combo, reason: str) -> dict[str, Any]:
 
 
 def _run_combos(
-    project_dir: Path,
+    ctx: Context,
     combos: list[Combo],
     fail_fast: bool,
     log: Callable[[str], None],
-    fds: tuple[int, ...],
 ) -> list[dict[str, Any]]:
     """逐个组合跑：已完成的跳过，跑挂的记下来不阻塞其余。"""
-    source = _model_source(project_dir)
     records: list[dict[str, Any]] = []
     for combo in combos:
         combo.exp_dir.mkdir(parents=True, exist_ok=True)
@@ -251,7 +291,7 @@ def _run_combos(
             log(f"{combo.exp_id}  跳过（已完成）")
             records.append(previous)
             continue
-        problem = _preflight(project_dir, combo)
+        problem = _preflight(ctx.project_dir, combo)
         if problem:
             record = _preflight_failed(combo, problem)
             _write_result(result_path, record)
@@ -261,7 +301,7 @@ def _run_combos(
                 log("--fail-fast：停止剩余组合")
                 break
             continue
-        record = _train(project_dir, combo, source, fds)
+        record = _train(ctx, combo)
         _write_result(result_path, record)
         records.append(record)
         log(
@@ -332,7 +372,13 @@ def run(
     # 整轮持锁：sweep 是 GPU 类任务，中途不能被别的训练抢走同一块卡（AGENTS R6）。
     with locks.acquire(root, resources) as held:
         runner.reject_concurrent(root, project_dir.name)
-        records = _run_combos(project_dir, combos, fail_fast, log, held.fds())
+        ctx = Context(
+            root=root,
+            project_dir=project_dir,
+            source=_model_source(project_dir),
+            fds=held.fds(),
+        )
+        records = _run_combos(ctx, combos, fail_fast, log)
 
     summary = {
         "key": key,

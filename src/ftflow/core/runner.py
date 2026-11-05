@@ -32,6 +32,8 @@ from ftflow.core.spec import load_project
 KIND_BUILD = "data.build"
 KIND_BUILD_CONTAINER = "data.build.container"
 KIND_TRAIN = f"train.{llamafactory.KIND}"
+# sweep 的每个组合也算一次训练：占 GPU 锁、引擎与超时口径都跟训练一样。
+KIND_SWEEP = f"train.sweep.{llamafactory.KIND}"
 KIND_EVAL = "eval.compare"
 KIND_SERVE = "serve.http"
 SERVE_HOST = "127.0.0.1"
@@ -845,6 +847,12 @@ def _resume_plan(project_dir: Path, job: jobs.Job) -> ResumePlan:
     AGENTS R9 要求先 merge 旧 adapter 再新训。
     """
     run_dir = project_dir / job.run_dir if job.run_dir else None
+    if job.kind == KIND_SWEEP:
+        raise FtwError(
+            "sweep 的组合不单独重试",
+            code=RESUME_EXIT,
+            hint="重跑同一条 sweep 命令即可：已成功的组合会跳过，只补没跑完的",
+        )
     previous = _previous_credentials(run_dir)
     recorded = previous.get("recipe")
     recorded = recorded if isinstance(recorded, dict) else {}
