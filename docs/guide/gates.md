@@ -7,7 +7,8 @@
 | 档 | 命令 | 通过判据 | 何时跑 |
 | --- | --- | --- | --- |
 | 构建 + 静态检查 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
-| 测试 | `uv run pytest` | 退出码 0；415 passed、1 skipped | 每次提交前 |
+| 测试 | `uv run pytest` | 退出码 0；446 passed、1 skipped | 每次提交前 |
+| 架构 fitness check | `scripts/fitness_check.sh` | 退出码 0；core 无反向依赖、无引擎名字面量 | 每次提交前 |
 | 前端构建与类型检查 | `pnpm -C web install && pnpm -C web build` | 退出码 0；生成 `web/dist/index.html` | 改 `web/` 后 |
 | 引用与依赖 | `uv lock --check` | 退出码 0 | 改依赖后 |
 

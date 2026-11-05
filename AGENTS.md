@@ -50,7 +50,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
 | 测试 | `uv run pytest`：446 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
-| 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit` | 重跑看退出码 |
+| 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit`；`scripts/fitness_check.sh`：退出码 0 | 重跑看退出码 |
 | 运行 | `uv run ftflow --version` / `init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan\|run\|status\|report\|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run\|--plan\|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `deploy <target> [--python] [--force]` / `target add|list|test|remove|plan|deploy|status` / `project list\|show\|archive\|unarchive\|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`：退出码 0（契约破坏时 `verify` 为 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6；起跑预检不过 10） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
@@ -65,7 +65,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 ### 1.2 门禁四档
 完整命令、判据与通则在 `docs/guide/gates.md`（按环境分档，命令可直接复制执行）；本节只留必跑范围。
 
-- 本机每次提交前必过：构建+静态检查、测试（446 passed、1 skipped，退出码 0）；改了 `web/` 再加前端构建。
+- 本机每次提交前必过：构建+静态检查、测试（446 passed、1 skipped，退出码 0）、`scripts/fitness_check.sh`（退出码 0）；改了 `web/` 再加前端构建。
 - 按改动范围另跑冒烟（档名见 gates.md）：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测与审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。
 - 某档没在本机跑过就写「未验证」并进 §1.3；门禁没跑过不算交付。
 
@@ -75,7 +75,6 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
 | 训练镜像（目标环境） | 宿主无引擎、系统 python 3.14.4、驱动 615.71.09、RTX 4070 Ti 12G；镜像 python 版本仍未定 | 卡空后固定版本一次 SFT 冒烟 | 首轮真实训练前 |
-| 架构 fitness check | 未选工具 | import-linter 或 grep 依赖方向 | 首次拆分包时 |
 | 显存采样 | 采样通路已在目标机验证（python 3.14.4 读真机 nvidia-smi=9037 MiB）；真实峰值待卡空 | 卡空后跑 10 步，比对 status 的 VRAM 与 nvidia-smi | 首轮真实训练前 |
 | 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-05 复核：active、MainPID 与 /health 的 pid 一致、v0.1.0、端口 44251；linger=no、sudo 白名单仍列不出 | 开 linger 后注销重登看单元是否存活；白名单逐条显示 | M5 收尾前 |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
@@ -181,7 +180,7 @@ projects/               生成物（不入库，各自 git 仓库）
 ### 3.3 插件与后端适配
 | # | 当 | 做 | 判据 | 检查 |
 | --- | --- | --- | --- | --- |
-| 1 | 接入新训练引擎 | 新增 adapter + 能力声明 + 契约测试；不改 core | core 无引擎分支 | `grep -rn "llamafactory\|unsloth" src/ftflow/core/` 只命中 `core/spec.py` 的 `backend` 字面量与 `core/{runner,sweep}.py` 的 `llamafactory.<属性>`；core 内不得有引擎分支 |
+| 1 | 接入新训练引擎 | 新增 adapter + 能力声明 + 契约测试；不改 core | core 无引擎分支 | `scripts/fitness_check.sh` 退出码 0（core 无反向依赖、无引擎字面量） |
 | 2 | 选择后端 | 只依据能力声明（task/method/精度/多卡/量化）与版本 | 不匹配时给出候选与原因 | 选择器单测 |
 | 3 | 调用训练引擎 | 固定版本 CLI 或独立进程，不 import 内部实现 | 版本在 lock/镜像里钉死 | 命令凭证 |
 | 4 | 引擎升级 | 先跑契约测试与冒烟，再更新版本串 | 契约测试全绿 | 版本变更记录 |
