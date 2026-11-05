@@ -7,7 +7,7 @@
 | 档 | 命令 | 通过判据 | 何时跑 |
 | --- | --- | --- | --- |
 | 构建 + 静态检查 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
-| 测试 | `uv run pytest` | 退出码 0；479 passed、1 skipped | 每次提交前 |
+| 测试 | `uv run pytest` | 退出码 0；490 passed、1 skipped | 每次提交前 |
 | 架构 fitness check | `scripts/fitness_check.sh` | 退出码 0；core 无反向依赖、无引擎名字面量 | 每次提交前 |
 | 前端构建与类型检查 | `pnpm -C web install && pnpm -C web build` | 退出码 0；生成 `web/dist/index.html` | 改 `web/` 后 |
 | 前端折线自检 | `node web/scripts/check_chart.mjs` | 退出码 0；bounds/toPolyline 符合预期 | 改 `web/src/lib/chart.ts` 后 |
@@ -44,6 +44,7 @@
 | 运行冒烟（daemon） | 本机 | `ftflow daemon start` → `ftflow daemon status` → `ftflow daemon stop`；再用 `kill -9 <PID>` 误杀 supervisor 后 `ftflow daemon start` 重接管 | 退出码 0；status 给出 `supervisor 运行中（PID …）` 与 `托管任务：N`；误杀后 status 报「supervisor 已退出（状态文件是残留）」，重新 start 后在跑任务仍是同一个 job id（没重启）；`daemon stop` 后在跑任务仍 running；没有 supervisor 时 `daemon stop` 退 2；容器任务的行里有容器 ID | 改 supervisor、daemon 或托管状态后 |
 | 运行冒烟（Web 写操作） | 本机 | `ftflow web --port 8799 &`（常驻服务，后台起、探活后 kill），再 `curl -fsS http://127.0.0.1:8799/api/projects/demo`、`curl -sN --max-time 5 http://127.0.0.1:8799/api/projects/demo/jobs/<job-id>/logs`、`curl -s -X POST -H 'Idempotency-Key: k1' -H 'content-type: application/json' -d '{"kind":"data.build"}' http://127.0.0.1:8799/api/projects/demo/runs`（同键再放一次） | `actions` 含 `ftflow run demo`；SSE 返回 `text/event-stream` 且含 `"type": "done"`；POST 无幂等键 400、带键 202、同键再放 200 且 job id 相同 | 改 API/前端/SSE 后 |
 | 运行冒烟（远端派发与回收） | 本机（ssh 到 localhost 当远端目标；需能 ssh 自己） | `ftflow target add local --host 127.0.0.1 --user $USER && ftflow target deploy local --python <带引擎的 venv 解释器>`，再 `ftflow train demo --target local`；再 `ftflow train demo --target local --detach` 与 `ftflow target collect local <job-id>` | 退出码 0；`target status` 显示 agent running 与端口；远端 `~/.ftflow/runs/<job-id>/` 有同构目录（`train/`、`datasets/`、`experiments/exp-NNN/`）；本地 `artifacts/adapters/exp-NNN/` 的文件与远端 sha256 一致；`state/logs/<job-id>.log` 有引擎输出，`ftflow status` 的 `LOSS` 列有值；`target collect` 报「回传产物：N/N 个文件」 | 改 agent 接口、deploy、派发或产物回收后 |
+| 运行冒烟（远端失联与恢复） | 本机（ssh 到 localhost 当远端目标） | `ftflow train demo --target local --detach` 派出去；把远端 agent 停掉（或断网）后再 `ftflow target collect local <job-id>`；再把 agent 起回来重跑一次 collect | 第一次 collect 退出码 13 且输出含「已标 lost」；`ftflow status` 里该任务 STATUS 是 `lost`，同工程再 `ftflow train --target local` 退 17（不重复启动）；agent 回来后 collect 退出码 0、任务变 `succeeded`/`failed` 终态、产物回传 N/N；`ftflow stop <job-id>` 停远端任务后本地变 `cancelled` | 改失联判定、lost 状态或回收逻辑后 |
 | 运行冒烟（训练） | 训练机 | 无（尚无镜像） | 无对象，本档未验证 | 首个训练镜像落地后转真 |
 
 ## 门禁通则

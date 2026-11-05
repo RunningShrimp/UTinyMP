@@ -458,7 +458,7 @@ sequenceDiagram
   C->>C: 写本地 JobStore（queued→running→succeeded/failed）
 ```
 
-约束：控制面只发声明式 Spec，不拼 shell；远端只跑训练运行时，不装控制面；版本不匹配拒绝派发（退出码 18）。平台不持有远端进程（R1）：断线时远端继续跑，重连后用 `ftflow target collect` 补收；心跳与事件补发未做（ADR-0005、AGENTS §1.3）。
+约束：控制面只发声明式 Spec，不拼 shell；远端只跑训练运行时，不装控制面；版本不匹配拒绝派发（退出码 18）。平台不持有远端进程（R1）：断线时远端继续跑，联系不上超过 60 秒本地标 `lost`（仍算在跑，不重复启动），重连后用 `ftflow target collect` 补收并落终态；事件增量补发未做（ADR-0005、AGENTS §1.3）。
 
 ### 7.5 离线蒸馏
 

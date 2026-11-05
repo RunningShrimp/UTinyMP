@@ -49,7 +49,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | 已落地：Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；前端 React 19.3 + TS 5.9 + Vite 8.3（`web/`）；训练引擎 LLaMA-Factory（Unsloth 顺延 M8）；容器 Podman 6.1.4；远程 OpenSSH；教师 OpenAI 兼容 + Anthropic Messages（2026-11-05 实测 2 条，reasoning_content 已捕获）；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：479 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：490 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit`；`scripts/fitness_check.sh`：退出码 0 | 重跑看退出码 |
 | 运行 | `uv run ftflow <子命令>`；命令清单与参数见根 `README.md` 与 `--help`；退出码 0（`verify` 契约破坏 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6；起跑预检不过 10；远端不可达 13；并发 17；指纹或版本不符 18） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
@@ -59,14 +59,14 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路 | `ftflow train` 10 步冒烟退出码 0（步骤见 `docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1 | `find . -maxdepth 2 -type d` |
-| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；2026-11-05 本机 ssh 目标全链路验通（同步→派发→回传，sha256 一致） | 本机 ssh 目标跑一次 `ftflow train --target` |
+| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；2026-11-05 本机 ssh 目标全链路验通（同步→派发→回传，sha256 一致）；失联 60s 标 lost、重连补收、远端 stop 已做 | 本机 ssh 目标跑一次 `ftflow train --target` |
 
 训练运行时版本以训练镜像为准（见 §1.3）。
 
 ### 1.2 门禁四档
 完整命令、判据与通则在 `docs/guide/gates.md`（按环境分档，命令可直接复制执行）；本节只留必跑范围。
 
-- 本机每次提交前必过：构建+静态检查、测试（479 passed、1 skipped，退出码 0）、`scripts/fitness_check.sh`（退出码 0）；改了 `web/` 再加前端构建。
+- 本机每次提交前必过：构建+静态检查、测试（490 passed、1 skipped，退出码 0）、`scripts/fitness_check.sh`（退出码 0）；改了 `web/` 再加前端构建。
 - 按改动范围另跑冒烟（档名见 gates.md）：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测与审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。
 - 某档没在本机跑过就写「未验证」并进 §1.3；门禁没跑过不算交付。
 
@@ -77,7 +77,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | --- | --- | --- | --- |
 | 训练镜像（目标环境） | 宿主无引擎、系统 python 3.14.4、驱动 615.71.09、RTX 4070 Ti 12G；镜像 python 版本仍未定 | 卡空后固定版本一次 SFT 冒烟 | 首轮真实训练前 |
 | 显存采样 | 采样通路已在目标机验证（python 3.14.4 读真机 nvidia-smi=9037 MiB）；真实峰值待卡空 | 卡空后跑 10 步，比对 status 的 VRAM 与 nvidia-smi | 首轮真实训练前 |
-| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-05 复核：active、MainPID 与 /health 的 pid 一致、v0.1.0、端口 44251；linger=no、sudo 白名单仍列不出；派发已通（本机 ssh 目标验过），断线心跳与事件补发未做 | 开 linger 后注销重登看单元是否存活；白名单逐条显示 | M5 收尾前 |
+| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-05 复核：active、MainPID 与 /health 的 pid 一致、v0.1.0、端口 44251；linger=no、sudo 白名单仍列不出；派发已通（本机 ssh 目标验过），失联判 lost 与重连补收已做；事件补发未做 | 开 linger 后注销重登看单元是否存活；白名单逐条显示 | M5 收尾前 |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
 | 容器内训练 | `runtime.mode: container` 时训练走 podman，但运行镜像内无引擎；CDI GPU 参数只在 Linux 生成，本机 macOS 未实测；digest 只对本地构建的镜像有效；方法预检看不到镜像内的依赖，只在宿主引擎环境里做；远端派发走宿主进程，未拉镜像起容器 | 训练镜像里装 LLaMA-Factory 后跑一次 10 步，并确认 `--device nvidia.com/gpu=all` 能拿到 GPU | 首个训练镜像落地后 |
 
@@ -190,7 +190,7 @@ projects/               生成物（不入库，各自 git 仓库）
 | # | 当 | 做 | 判据 | 检查 |
 | --- | --- | --- | --- | --- |
 | 1 | 命名 HTTP 接口/事件 | `资源.动作` 或 `<domain>.<subject>.<action>`，名词复数 | 同类命名一致 | 路由清单 |
-| 2 | 定义 Job 状态 | 只经 Job Manager 迁移：queued → running → succeeded/failed/cancelled；failed 只能人工 retry 回 queued（记审计） | 无绕过状态机的写状态 | 状态迁移单测 |
+| 2 | 定义 Job 状态 | 只经 Job Manager 迁移：queued → running → succeeded/failed/cancelled/lost；failed 只能人工 retry 回 queued（记审计）；lost 是联系不上远端，仍算在跑（不重复启动），重连后可落终态 | 无绕过状态机的写状态 | 状态迁移单测 |
 | 3 | 传事件载荷 | 只放值类型与 ID，不放连接/大对象 | 可序列化 | 类型检查 |
 | 4 | 写操作与列表接口 | 写操作支持 `Idempotency-Key`，错误用 Problem Details（RFC 9457）；列表用 cursor 分页，过滤/排序字段白名单 | 重试不重复执行；响应大小有上限 | 接口测试 |
 

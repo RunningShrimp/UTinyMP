@@ -83,6 +83,11 @@ uv run ftflow target status gpu-01                         # agent 是否在跑�
 sha256）拉回本地并校验；已有的产物不覆盖，缺的重传。本机断线不影响远端任务，重连后
 `target collect` 补收。
 
+联系不上远端超过 60 秒，任务标 `lost`（退出码 13）：不算成功也不算失败，本机保留最后日志，
+同工程不再起第二个（不重复启动）。`ftflow status` 能看到 `lost`；agent 回来后
+`target collect` 把产物收回来并落终态；`ftflow stop <job-id>` 停远端任务（agent 先 SIGTERM，
+宽限后 SIGKILL），远端联系不上时只取消本地任务并说明远端可能还在跑。
+
 远端任务用**目标登记的解释器**跑，模型由远端自己解析（配方里不留本机快照路径）；
 引擎装在独立 venv 时，平台把该 venv 的 `bin` 加进任务 PATH，薄封装才找得到 `llamafactory-cli`。
 
