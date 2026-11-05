@@ -60,12 +60,16 @@ uv run ftflow distill build demo --version v001 # 打成可训练数据集
 
 ```bash
 uv run ftflow run demo --detach                 # 丢到后台
+uv run ftflow status                            # 任务表：阶段、步数、loss、退出码
 uv run ftflow status --watch                    # 持续刷新任务表，Ctrl-C 退出
 uv run ftflow logs <job-id> -f                  # 跟日志新行，任务结束就自己收
 uv run ftflow daemon start                      # 常驻 supervisor：接管在跑的任务
 uv run ftflow daemon status                     # PID、托管任务数、容器 ID、最近心跳
 uv run ftflow daemon stop                       # 只停 supervisor，在跑的任务不受影响
 ```
+
+`ftflow status` 的 `STEP`/`LOSS` 列与 `--json` 里的 `metrics` 都从引擎日志解析：
+阶段、步数、loss、lr、epoch、已跑秒数与 ETA。显存没有——引擎日志里没这项数据，不猜。
 
 supervisor 被误杀（`kill -9`）后再 `ftflow daemon start`：它会扫 `state/` 重新接管，
 **已在跑的容器不重启**，只重新挂心跳。
