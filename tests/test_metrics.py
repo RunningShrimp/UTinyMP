@@ -102,10 +102,12 @@ def test_job_metrics_reports_phase_and_eta(tmp_path: Path) -> None:
 
     metrics = runner.job_metrics(
         root,
-        log_path="state/logs/job-1.log",
-        status="running",
-        started_at="2026-11-05T00:00:00+00:00",
-        project="demo",
+        runner.MetricSource(
+            log_path="state/logs/job-1.log",
+            status="running",
+            started_at="2026-11-05T00:00:00+00:00",
+            project="demo",
+        ),
     )
 
     assert metrics["phase"] == "running"
@@ -121,7 +123,8 @@ def test_job_metrics_without_log_only_has_phase(tmp_path: Path) -> None:
     init_workspace(root, "ws")
 
     metrics = runner.job_metrics(
-        root, log_path="", status="queued", started_at=None, project="demo"
+        root,
+        runner.MetricSource(log_path="", status="queued", started_at=None, project="demo"),
     )
 
     assert metrics == {"phase": "queued"}

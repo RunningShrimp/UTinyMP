@@ -28,7 +28,7 @@ from typing import Any
 import yaml
 
 from ftflow.adapters import llamafactory
-from ftflow.core import jobs, locks, runner
+from ftflow.core import jobs, locks, runner, vram
 from ftflow.core.errors import FtwError
 from ftflow.core.models import platform_cache, resolve_snapshot
 from ftflow.core.spec import load_project
@@ -222,22 +222,26 @@ def _train(ctx: Context, combo: Combo) -> dict[str, Any]:
     _write_credentials(ctx, combo, argv, job_id, log_relative)
     started = time.time()
     try:
-        with (combo.exp_dir / "train.log").open("w", encoding="utf-8") as handle:
-            handle.write(f"model={combo.model}\npath={model_path}\nrecipe={combo.recipe}\n")
-            handle.flush()
-            completed = subprocess.run(
-                argv,
-                cwd=ctx.project_dir,
-                stdout=handle,
-                stderr=subprocess.STDOUT,
-                check=False,
-                pass_fds=ctx.fds,
-            )
+        with vram.sampler(combo.exp_dir):
+            with (combo.exp_dir / "train.log").open("w", encoding="utf-8") as handle:
+                handle.write(
+                    f"model={combo.model}\npath={model_path}\nrecipe={combo.recipe}\n"
+                )
+                handle.flush()
+                completed = subprocess.run(
+                    argv,
+                    cwd=ctx.project_dir,
+                    stdout=handle,
+                    stderr=subprocess.STDOUT,
+                    check=False,
+                    pass_fds=ctx.fds,
+                )
     except BaseException:
         # Ctrl-C 或引擎起不来：任务不能留在 running（没人会再收它）。
         _finish_failed(ctx.root, job_id)
         raise
     duration = round(time.time() - started, 1)
+    peak = vram.read_peak(combo.exp_dir / vram.FILE_NAME)
     jobs.mark_finished(ctx.root, job_id, completed.returncode)
     run = runner.RunContext(
         run_dir=combo.exp_dir,
@@ -257,6 +261,7 @@ def _train(ctx: Context, combo: Combo) -> dict[str, Any]:
         "exit_code": completed.returncode,
         "duration_s": duration,
         "train_loss": _train_loss(combo),
+        "vram_mib": peak,
     }
 
 
@@ -327,15 +332,17 @@ def render_report(summary: dict[str, Any]) -> str:
         f"- 模型：{', '.join(summary['models'])}；配方：{', '.join(summary['recipes'])}",
         f"- 完成：{summary['succeeded']}/{len(combos)}；失败 {summary['failed']}",
         "",
-        "| 实验 | 模型 | 配方 | 状态 | 耗时(s) | train_loss | 推荐 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| 实验 | 模型 | 配方 | 状态 | 耗时(s) | train_loss | 显存(MiB) | 推荐 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for combo in combos:
         loss = f"{combo['train_loss']:.4f}" if combo.get("train_loss") is not None else "n/a"
+        peak = combo.get("vram_mib")
+        vram_text = str(peak) if isinstance(peak, int) else "n/a"
         mark = "是" if best is not None and combo["exp_id"] == best["exp_id"] else ""
         lines.append(
             f"| {combo['exp_id']} | {short_model(combo['model'])} | {combo['recipe']} | "
-            f"{combo['status']} | {combo['duration_s']:.1f} | {loss} | {mark} |"
+            f"{combo['status']} | {combo['duration_s']:.1f} | {loss} | {vram_text} | {mark} |"
         )
     reasons = [combo for combo in combos if combo.get("reason")]
     if reasons:

@@ -304,10 +304,13 @@ def _with_metrics(root: Path, project: str, data: dict[str, Any]) -> dict[str, A
     """
     data["metrics"] = runner.job_metrics(
         root,
-        log_path=str(data.get("log_path") or ""),
-        status=str(data.get("status") or ""),
-        started_at=data.get("started_at"),
-        project=project,
+        runner.MetricSource(
+            log_path=str(data.get("log_path") or ""),
+            status=str(data.get("status") or ""),
+            started_at=data.get("started_at"),
+            project=project,
+            run_dir=str(data.get("run_dir") or ""),
+        ),
     )
     return data
 

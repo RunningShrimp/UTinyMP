@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -25,7 +26,7 @@ from typing import Any
 import yaml
 
 from ftflow.adapters import container, llamafactory
-from ftflow.core import generator, jobs, locks, models
+from ftflow.core import generator, jobs, locks, models, vram
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
 
@@ -619,27 +620,39 @@ def _spec_epochs(project_dir: Path) -> int:
         return 1
 
 
-def job_metrics(
-    root: Path,
-    *,
-    log_path: str,
-    status: str,
-    started_at: str | None,
-    project: str,
-) -> dict[str, Any]:
-    """一个任务的进度：阶段、步数、loss、lr 与 ETA（PRD US-RUN-002）。
+@dataclass(frozen=True)
+class MetricSource:
+    """算一个任务的进度要的几样东西（入参超过 5 个就用对象，AGENTS §4 #2）。"""
 
-    引擎日志给指标，任务状态给阶段；都没有就只给阶段，不猜。
+    log_path: str
+    status: str
+    started_at: str | None
+    project: str
+    run_dir: str = ""
+
+    @classmethod
+    def of(cls, job: jobs.Job) -> MetricSource:
+        """从任务记录建一份。"""
+        return cls(job.log_path, job.status, job.started_at, job.project, job.run_dir or "")
+
+
+def job_metrics(root: Path, source: MetricSource) -> dict[str, Any]:
+    """一个任务的进度：阶段、步数、loss、lr、显存与 ETA（PRD US-RUN-002）。
+
+    引擎日志给指标，任务状态给阶段，采样文件给显存；都没有就只给阶段，不猜。
     """
-    metrics: dict[str, Any] = {"phase": status}
-    path = root / log_path if log_path else None
+    metrics: dict[str, Any] = {"phase": source.status}
+    path = root / source.log_path if source.log_path else None
     if path is not None and path.is_file():
         metrics.update(llamafactory.parse_metrics(path))
+    peak = vram.read_peak(root / "projects" / source.project / source.run_dir / vram.FILE_NAME)
+    if peak is not None:
+        metrics["vram_mib"] = peak
     epoch = metrics.get("epoch")
     if not isinstance(epoch, (int, float)):
         return metrics
-    elapsed = _elapsed_seconds(started_at)
-    total = _spec_epochs(root / "projects" / project)
+    elapsed = _elapsed_seconds(source.started_at)
+    total = _spec_epochs(root / "projects" / source.project)
     done = float(metrics.get("epoch_index") or 0) + float(epoch)
     progress = min(1.0, done / total)
     eta = elapsed * (1 - progress) / progress if progress > 0 else None
@@ -745,7 +758,8 @@ def execute(
         write_run_state(run.run_dir, job_id, "running", "running")
         jobs.mark_running(root, job_id)
         started = time.monotonic()
-        output, exit_code = _capture(run.argv, project_dir, kind, held.fds())
+        with vram.sampler(run.run_dir):
+            output, exit_code = _capture(run.argv, project_dir, kind, held.fds())
         _write_log(root, log_relative, output)
         write_summary(run, job_id, log_relative, exit_code, time.monotonic() - started)
         write_run_state(run.run_dir, job_id, "done", "finished")
@@ -908,7 +922,9 @@ def resume_job(root: Path, project_dir: Path, job_id: str) -> jobs.Job:
             write_run_state(run.run_dir, job_id, "running", "running")
         jobs.mark_running(root, job_id)
         started = time.monotonic()
-        output, exit_code = _capture(plan.argv, project_dir, job.kind, held.fds())
+        sampler = vram.sampler(run.run_dir) if run is not None else nullcontext()
+        with sampler:
+            output, exit_code = _capture(plan.argv, project_dir, job.kind, held.fds())
         _append_log(root, job.log_path, " ".join(plan.argv), exit_code, output)
         if run is not None:
             write_summary(run, job.id, job.log_path, exit_code, time.monotonic() - started)

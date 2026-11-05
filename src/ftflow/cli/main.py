@@ -1447,13 +1447,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _job_metrics(root: Path, job: jobs.Job) -> dict[str, Any]:
     """一个任务的进度指标（PRD US-RUN-002）。"""
-    return runner.job_metrics(
-        root,
-        log_path=job.log_path,
-        status=job.status,
-        started_at=job.started_at,
-        project=job.project,
-    )
+    return runner.job_metrics(root, runner.MetricSource.of(job))
 
 
 def _status_lines(
@@ -1463,7 +1457,10 @@ def _status_lines(
     lines: list[str] = []
     if reaped:
         lines.append(f"回收 {reaped} 个失联任务（进程已退出但未收尾）")
-    lines.append(f"{'ID':<26}{'PROJECT':<18}{'KIND':<26}{'STATUS':<11}{'STEP':<8}{'LOSS':<10}EXIT")
+    lines.append(
+        f"{'ID':<26}{'PROJECT':<18}{'KIND':<26}{'STATUS':<11}{'STEP':<8}"
+        f"{'LOSS':<10}{'VRAM(MiB)':<10}EXIT"
+    )
     if not rows:
         lines.append("还没有任务；用 ftflow run <name> 跑一次")
     for row in rows:
@@ -1472,9 +1469,11 @@ def _status_lines(
         step = item.get("steps")
         loss_text = f"{loss:.4f}" if isinstance(loss, (int, float)) else ""
         step_text = str(step) if isinstance(step, int) else ""
+        peak = item.get("vram_mib")
+        vram_text = str(peak) if isinstance(peak, int) else ""
         lines.append(
             f"{row.id:<26}{row.project:<18}{row.kind:<26}{row.status:<11}"
-            f"{step_text:<8}{loss_text:<10}"
+            f"{step_text:<8}{loss_text:<10}{vram_text:<10}"
             f"{'' if row.exit_code is None else row.exit_code}"
         )
     return lines
