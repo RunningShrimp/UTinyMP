@@ -36,12 +36,16 @@ cp <repo>/examples/tutorial/raw.jsonl projects/cs/datasets/source/
 
 ```yaml
 model:
-  id: <repo>/.cache/modelscope/models/Qwen--Qwen2.5-0.5B-Instruct/snapshots/master
+  id: Qwen/Qwen2.5-0.5B-Instruct   # 起跑前自动解析到 .cache/modelscope 里的本地快照
 training:
   steps:
-    - {task: sft, method: lora, backend: llamafactory}   # mac 不能用 qlora：没有 bitsandbytes 轮子
+    - {task: sft, method: qlora, backend: llamafactory}
   backend_options: {max_steps: 10, cutoff_len: 256}
 ```
+
+模型 id 不用手写绝对路径：起跑前平台会在 ModelScope/HF 缓存里找这份模型，
+找到就把快照路径写进 `experiments/exp-NNN/recipe.yaml`，命令凭证 `cmd.json` 的 `model` 段也记着它。
+没找到就保留 id 交给引擎自己下载。
 
 配方是生成物，改 Spec 后要重新生成；已存在的文件不会自动覆盖：
 
@@ -54,9 +58,13 @@ rm projects/cs/recipes/llamafactory_sft.yaml
 
 ```bash
 FTFLOW_LLAMAFACTORY=<repo>/.cache/train-venv/bin/llamafactory-cli \
-HF_HOME=<repo>/.cache/hf WANDB_DISABLED=true \
-<repo>/.venv/bin/ftflow train cs
+MODELSCOPE_CACHE=<repo>/.cache/modelscope HF_HOME=<repo>/.cache/hf WANDB_DISABLED=true \
+<repo>/.venv/bin/ftflow train cs --method lora
 ```
+
+`--method lora` 是给 macOS 用的：默认的 qlora 需要 bitsandbytes，macOS 没有 CUDA 轮子，
+起跑前预检就会退 10 并提示 `--method lora`（不用等引擎跑到量化那步才报错）。
+这个开关只改这次运行的配方副本，不动 `project.yaml`。
 
 实测：退出码 0，10 步耗时 15.4 s，loss 2.745 → 1.427，`train_loss` 2.199；产物在 `projects/cs/artifacts/adapters/`（`adapter_model.safetensors`、`checkpoint-10`、`train_results.json`）。
 
@@ -106,7 +114,8 @@ M=<repo>/.cache/modelscope/models/Qwen--Qwen2.5-0.5B-Instruct/snapshots/master
 
 ## 7 边界
 
-- qlora 需要 bitsandbytes，macOS 无轮子；本机只用 lora / full。
+- qlora 需要 bitsandbytes，macOS 无轮子；本机用 `--method lora`（只改这次运行）或把 Spec 的 method 改成 lora。
+- 方法预检只看得到宿主上的引擎环境：容器模式（`runtime.mode: container`）看不到镜像里的依赖，不做这项检查。
 - MPS 不支持 `pin_memory`，日志里会有一条 warning，属预期。
 - 训练在宿主上跑是「冒烟」，正式训练必须走容器（AGENTS R11）。
 - 训练日志在 workspace 的 `state/logs/job-*.log`，用 `ftflow logs <job-id>` 看。

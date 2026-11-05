@@ -7,7 +7,7 @@
 | 档 | 命令 | 通过判据 | 何时跑 |
 | --- | --- | --- | --- |
 | 构建 + 静态检查 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
-| 测试 | `uv run pytest` | 退出码 0；370 passed、1 skipped | 每次提交前 |
+| 测试 | `uv run pytest` | 退出码 0；379 passed、1 skipped | 每次提交前 |
 | 前端构建与类型检查 | `pnpm -C web install && pnpm -C web build` | 退出码 0；生成 `web/dist/index.html` | 改 `web/` 后 |
 | 引用与依赖 | `uv lock --check` | 退出码 0 | 改依赖后 |
 
@@ -19,6 +19,7 @@
 | --- | --- | --- | --- | --- |
 | 运行冒烟 | 本机 | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" validate demo && "$OLDPWD/.venv/bin/ftflow" show demo --plan && "$OLDPWD/.venv/bin/ftflow" verify demo --standalone` | 退出码 0；输出 `OK   demo`、步骤表与 `PASS demo（standalone）`（G5 会真跑一次数据构建） | 改 CLI/Spec/生成器后 |
 | 运行冒烟（容器） | 本机 podman VM | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && printf '{"instruction":"你好","output":"您好"}\n' > raw.jsonl && "$OLDPWD/.venv/bin/ftflow" new demo --data raw.jsonl && "$OLDPWD/.venv/bin/ftflow" image build demo && "$OLDPWD/.venv/bin/ftflow" run demo --container` | 退出码 0；`image build` 输出 `digest：sha256:…` 且 `project.yaml` 的 `runtime.image_digest` 有值；status 显示 `data.build.container succeeded`；输出含「容器内只有 CPU」提示 | 改容器/镜像/执行器后 |
+| 运行冒烟（训练预检与模型解析） | 本机（需训练环境，见 `docs/guide/local-training-smoke.md`） | `T=$(mktemp -d) && cd "$T" && "$OLDPWD/.venv/bin/ftflow" init && "$OLDPWD/.venv/bin/ftflow" new demo && "$OLDPWD/.venv/bin/ftflow" train demo`；再 `ftflow train demo --method lora` | 第一次退出码 10，输出含 `qlora 需要 bitsandbytes` 与 `--method lora` 提示，且没有新建 `experiments/exp-*`；第二次退出码 0（依赖本机训练环境），`experiments/exp-*/recipe.yaml` 的 `model_name_or_path` 是本地快照绝对路径（`.../snapshots/master`）且没有 `quantization_bit`，`cmd.json` 的 `model` 段含 `id`/`source`/`path`/`local` | 改模型解析、方法预检或训练配方后 |
 | 运行冒烟（训练） | 本机 MPS | 在 workspace 内 `FTFLOW_LLAMAFACTORY="$REPO/.cache/train-venv/bin/llamafactory-cli" "$REPO/.venv/bin/ftflow" train demo`（`REPO` 为仓库根绝对路径；工程先按 `docs/guide/local-training-smoke.md` 配好本地模型与 10 步） | 退出码 0；日志含 `train_loss`，`artifacts/adapters/exp-001/` 下有 adapter 权重 | 改 adapter/配方/生成器后；`sweep` 重跑应输出「跳过（已完成）」 |
 | 运行冒烟（服务） | 本机 MPS | `FTFLOW_PYTHON="$REPO/.cache/train-venv/bin/python" "$REPO/.venv/bin/ftflow" serve demo --port 8123 --detach`，`curl -fsS http://127.0.0.1:8123/health` 后 POST `/v1/chat/completions`；或 `"$REPO/.venv/bin/ftflow" web --port 8010 &` 后 curl `/`、`/api/health`（web 是常驻服务，后台起、探活后 kill） | `/health` 200 且含 `adapter`/`device`；chat 返回 `choices[0].message.content` 与 `usage`；`/` 200 返回 index，`/api/health` 200 | 改 serve/web 命令后 |
 | 运行冒烟（评测） | 本机 MPS | 在 workspace 内 `FTFLOW_PYTHON="$REPO/.cache/train-venv/bin/python" "$REPO/.venv/bin/ftflow" eval demo && "$REPO/.venv/bin/ftflow" audit demo && "$REPO/.venv/bin/ftflow" report demo` | 退出码 0；`audit` 重叠 0（缺分片时 audit 退 11 属阻断，先 `ftflow run demo` 建数据）；`evaluation.json` 有 `base`/`finetuned`；`report.md` ≤60 行 | 改 `eval.py` / 评测与审计命令后 |

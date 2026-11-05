@@ -33,7 +33,7 @@
 | --- | --- |
 | M2 | 本机 0.5B 跑 10 步（§13） |
 | 恢复 | resume 不改超参，从最新 checkpoint 起 |
-| 预检 | 缺 GPU 退出码 10，`--allow-cpu` 可冒烟 |
+| 预检 | 缺 GPU 退出码 10，`--allow-cpu` 可冒烟；qlora 缺 bitsandbytes 退出码 10，提示 `--method lora`（已达成：起跑前就拦，不等引擎报错） |
 
 ## 用户故事（原文）
 
