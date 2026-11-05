@@ -1,6 +1,7 @@
 """JobStore：SQLite 单写入口。状态迁移只在这里发生（AGENTS §3.4）。
 
-queued → running → succeeded / failed / cancelled；failed 只能人工 retry 回 queued。
+queued → running → succeeded / failed / cancelled / lost；failed 只能人工 retry 回 queued。
+lost 是「联系不上远端」：远端任务可能还在跑，所以不重复启动，重连后还能落终态。
 每次迁移都追加一条 job_events 审计行：retry 之前的失败证据（退出码、结束时间）
 留在事件里，不被新一轮覆盖（AGENTS §3.4 #2 要求 retry 记审计）。
 
@@ -22,9 +23,10 @@ from typing import Any
 
 from ftflow.core.errors import FtwError
 
-STATUSES = ("queued", "running", "succeeded", "failed", "cancelled")
+STATUSES = ("queued", "running", "succeeded", "failed", "cancelled", "lost")
 # 终态：任务不会再变。跟随日志与状态监视都以它为准（AGENTS §3.4 #2）。
-TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
+# lost 也算终态：联系不上远端时日志不会再长；重连后由 collect 落最终状态。
+TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "lost"})
 
 # actor 区分谁发起的迁移：系统自动迁移 vs 人工重试 vs supervisor 重启。
 ACTOR_SYSTEM = "system"
@@ -304,11 +306,14 @@ def list_jobs(root: Path, limit: int = 20) -> list[Job]:
 
 
 def running_job(root: Path, project: str) -> Job | None:
-    """该工程当前还在跑的任务；没有则 None（PRD 退出码 17 的判定依据）。"""
+    """该工程当前还在跑的任务；没有则 None（PRD 退出码 17 的判定依据）。
+
+    lost 也算「还在跑」：远端任务可能还活着，同工程不该再起一个（不重复启动）。
+    """
     connection = _connect(root)
     try:
         row = connection.execute(
-            "SELECT * FROM jobs WHERE project = ? AND status = 'running'"
+            "SELECT * FROM jobs WHERE project = ? AND status IN ('running', 'lost')"
             " ORDER BY created_at DESC LIMIT 1",
             (project,),
         ).fetchone()
@@ -342,12 +347,16 @@ def mark_finished(
     actor: str = ACTOR_SYSTEM,
     reason: str | None = None,
 ) -> None:
-    """running → succeeded / failed。同样用条件 UPDATE 做守卫。"""
+    """running / lost → succeeded / failed。同样用条件 UPDATE 做守卫。
+
+    lost 也能落终态：远端断连后重连，拿到真实退出码才算数（US-REMOTE-002）。
+    """
     status = "succeeded" if exit_code == 0 else "failed"
     with _transaction(root) as connection:
+        previous = _status_in(connection, job_id)
         changed = connection.execute(
             "UPDATE jobs SET status = ?, finished_at = ?, exit_code = ?"
-            " WHERE id = ? AND status = 'running'",
+            " WHERE id = ? AND status IN ('running', 'lost')",
             (status, _now(), exit_code, job_id),
         ).rowcount
         if not changed:
@@ -355,7 +364,32 @@ def mark_finished(
             if current is None:
                 raise FtwError(f"任务不存在：{job_id}", hint="用 ftflow status 查看最近任务")
             raise FtwError(f"任务状态不是 running：{current}", hint="状态迁移只走 JobStore")
-        _insert_event(connection, Event(job_id, "running", status, actor, reason))
+        _insert_event(
+            connection, Event(job_id, previous or "running", status, actor, reason)
+        )
+
+
+def mark_lost(
+    root: Path, job_id: str, reason: str, *, actor: str = ACTOR_SYSTEM
+) -> Job:
+    """running → lost：联系不上远端，任务可能还在跑，不能当成功也不能当失败。
+
+    lost 仍算在跑：同工程不该再起一个远端任务（PRD「不重复启动」）。
+    """
+    with _transaction(root) as connection:
+        changed = connection.execute(
+            "UPDATE jobs SET status = 'lost' WHERE id = ? AND status = 'running'",
+            (job_id,),
+        ).rowcount
+        if not changed:
+            current = _status_in(connection, job_id)
+            if current is None:
+                raise FtwError(f"任务不存在：{job_id}", hint="用 ftflow status 查看最近任务")
+            if current == "lost":
+                return get_job(root, job_id)
+            raise FtwError(f"任务状态不是 running：{current}", hint="状态迁移只走 JobStore")
+        _insert_event(connection, Event(job_id, "running", "lost", actor, reason))
+    return get_job(root, job_id)
 
 
 def retry(
@@ -402,20 +436,22 @@ def retry(
 
 
 def cancel(root: Path, job_id: str, reason: str, *, actor: str = ACTOR_HUMAN) -> Job:
-    """queued / running → cancelled。
+    """queued / running / lost → cancelled。
 
     只改任务状态，不动进程：AGENTS R1 禁止平台杀训练，调用方需先确认进程已停。
+    lost 也能取消：那是人工放弃一个联系不上的远端任务的出口。
     """
     with _transaction(root) as connection:
         row = connection.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if row is None:
             raise FtwError(f"任务不存在：{job_id}", hint="用 ftflow status 查看最近任务")
         previous = str(row["status"])
-        if previous not in ("queued", "running"):
-            raise FtwError(f"任务状态不能取消：{previous}", hint="只取消 queued / running 的任务")
+        if previous not in ("queued", "running", "lost"):
+            raise FtwError(f"任务状态不能取消：{previous}",
+                           hint="只取消 queued / running / lost 的任务")
         connection.execute(
             "UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE id = ?"
-            " AND status IN ('queued', 'running')",
+            " AND status IN ('queued', 'running', 'lost')",
             (_now(), job_id),
         )
         _insert_event(connection, Event(job_id, previous, "cancelled", actor, reason))

@@ -931,12 +931,16 @@ def _capture(argv: list[str], cwd: Path, kind: str, fds: tuple[int, ...] = ()) -
 
 
 def reject_concurrent(root: Path, project: str, *, exclude: str | None = None) -> None:
-    """同工程已有 run 在跑就拒绝（PRD 退出码 17）。"""
+    """同工程已有 run 在跑就拒绝（PRD 退出码 17）。
+
+    lost 也算在跑：远端任务可能还活着，不该再起一个（PRD「不重复启动」）。
+    """
     running = jobs.running_job(root, project)
     if running is None or (exclude is not None and running.id == exclude):
         return
+    note = "（远端失联，远端任务可能还在跑）" if running.status == "lost" else ""
     raise FtwError(
-        f"同工程已有 run 在跑：{running.id}（{running.kind}）",
+        f"同工程已有 run 在跑：{running.id}（{running.kind}）{note}",
         code=locks.CONCURRENT_EXIT,
         hint="先 stop 该任务或等它结束",
     )

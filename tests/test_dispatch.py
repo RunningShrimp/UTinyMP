@@ -25,6 +25,7 @@ class FakeRemote:
         self.job_state = job_state
         self.exit_code = exit_code
         self.running = True
+        self.reachable = True
         self.version = ftflow.__version__
         self.synced: list[str] = []
         self.specs: list[dict[str, Any]] = []
@@ -32,6 +33,7 @@ class FakeRemote:
         self.files: list[dict[str, Any]] = []
         self.fetched: list[dict[str, Any]] = []
         self.sync_error: Exception | None = None
+        self.stopped: list[str] = []
 
     def get_remote(self, root: Path, alias: str) -> dict[str, Any]:
         return {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None,
@@ -53,9 +55,15 @@ class FakeRemote:
         return spec
 
     def job_status(self, target: dict[str, Any], job_id: str) -> dict[str, Any]:
+        if not self.reachable:
+            raise FtwError("远端 agent 调用失败：ssh: connect refused",
+                           code=remote.EXIT_REMOTE_UNREACHABLE)
         return {"id": job_id, "status": self.job_state, "exit_code": self.exit_code}
 
     def job_log(self, target: dict[str, Any], job_id: str, tail: int = 0) -> str:
+        if not self.reachable:
+            raise FtwError("远端 agent 调用失败：ssh: connect refused",
+                           code=remote.EXIT_REMOTE_UNREACHABLE)
         return self.log
 
     def job_manifest(self, target: dict[str, Any], job_id: str) -> list[dict[str, Any]]:
@@ -66,10 +74,17 @@ class FakeRemote:
         self.fetched = files
         return [{"path": row["path"], "status": "ok"} for row in files]
 
+    def stop_remote_job(self, target: dict[str, Any], job_id: str) -> dict[str, Any]:
+        if not self.reachable:
+            raise FtwError("远端 agent 调用失败：ssh: connect refused",
+                           code=remote.EXIT_REMOTE_UNREACHABLE)
+        self.stopped.append(job_id)
+        return {"id": job_id, "status": "failed"}
+
 
 def _patch(monkeypatch: pytest.MonkeyPatch, fake: FakeRemote) -> None:
     for name in ("get_remote", "status", "sync_project", "dispatch_job", "job_status",
-                 "job_log", "job_manifest", "fetch_artifacts"):
+                 "job_log", "job_manifest", "fetch_artifacts", "stop_remote_job"):
         monkeypatch.setattr(remote, name, getattr(fake, name))
 
 
@@ -294,3 +309,121 @@ def test_remote_job_cannot_be_retried_locally(
         runner.resume_job(workspace, project, job.id)
 
     assert "远端" in caught.value.message
+
+
+# ---------------------------------------------------------------------------
+# 远端失联与恢复（US-REMOTE-002）
+# ---------------------------------------------------------------------------
+
+
+def test_lost_after_heartbeat_timeout(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """联系不上远端：60 秒后标 lost，既不算成功也不算失败。"""
+    monkeypatch.setattr(dispatch, "LOST_AFTER_S", 0.0)
+    monkeypatch.setattr(dispatch, "POLL_INTERVAL_S", 0.01)
+    fake = FakeRemote()
+    fake.reachable = False
+    _patch(monkeypatch, fake)
+
+    with pytest.raises(FtwError) as caught:
+        dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    assert caught.value.code == remote.EXIT_REMOTE_UNREACHABLE
+    assert "lost" in caught.value.message
+    job = jobs.list_jobs(workspace)[0]
+    assert job.status == "lost"
+    # 远端可能还在跑：同工程不该再起一个。
+    with pytest.raises(FtwError) as blocked:
+        dispatch.dispatch_train(workspace, project, "demo", "gpu")
+    assert blocked.value.code == 17
+
+
+def test_collect_marks_lost_when_unreachable(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """重连时还联系不上：断超过 60 秒就标 lost，本机保留最后日志。"""
+    monkeypatch.setattr(dispatch, "LOST_AFTER_S", 0.0)
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+    log_before = (workspace / "state" / "logs" / f"{job.id}.log").exists()
+
+    fake.reachable = False
+    result = dispatch.collect(workspace, "gpu", job.id)
+
+    assert result["status"] == "lost"
+    assert result["exit_code"] == remote.EXIT_REMOTE_UNREACHABLE
+    assert jobs.get_job(workspace, job.id).status == "lost"
+    assert log_before is False  # detach 时还没拉过日志
+
+
+def test_collect_recovers_a_lost_job(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """失联后重连：远端跑完了就把产物收回来，状态落终态。"""
+    monkeypatch.setattr(dispatch, "LOST_AFTER_S", 0.0)
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+    fake.reachable = False
+    dispatch.collect(workspace, "gpu", job.id)
+    assert jobs.get_job(workspace, job.id).status == "lost"
+
+    fake.reachable = True
+    fake.job_state = "succeeded"
+    result = dispatch.collect(workspace, "gpu", job.id)
+
+    assert result["status"] == "succeeded"
+    assert jobs.get_job(workspace, job.id).status == "succeeded"
+
+
+def test_stop_remote_cancels_when_unreachable(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """人工放弃联系不上的远端任务：本地取消，远端可能还在跑要说清楚。"""
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+    fake.reachable = False
+
+    with pytest.raises(FtwError) as caught:
+        dispatch.stop_remote(workspace, "gpu", job.id)
+
+    assert caught.value.code == remote.EXIT_REMOTE_UNREACHABLE
+    assert "可能还在跑" in caught.value.message
+    assert jobs.get_job(workspace, job.id).status == "cancelled"
+
+
+def test_stop_remote_stops_on_the_agent(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """远端停任务：让 agent 停（SIGTERM→宽限→SIGKILL），产物尽量回收。"""
+    fake = FakeRemote()
+    fake.files = [{"path": "artifacts/adapters/exp-001/adapter_model.safetensors",
+                   "sha256": "abc", "size": 3}]
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+
+    result = dispatch.stop_remote(workspace, "gpu", job.id)
+
+    assert fake.stopped == [job.id]
+    assert len(result["files"]) == 1
+    assert jobs.get_job(workspace, job.id).status == "cancelled"
+
+
+def test_cli_stop_remote_job(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ftflow stop 对远端任务走 agent，不查本机 pid 文件。"""
+    from ftflow.cli.main import main
+
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+
+    assert main(["stop", job.id]) == 0
+
+    assert fake.stopped == [job.id]
+    assert "远端任务" in capsys.readouterr().out

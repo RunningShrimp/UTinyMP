@@ -898,6 +898,9 @@ def _cmd_retry(args: argparse.Namespace) -> int:
 
 def _cmd_stop(args: argparse.Namespace) -> int:
     root = _project_root()
+    job = jobs.get_job(root, args.job_id)
+    if job.kind == runner.KIND_TRAIN_REMOTE:
+        return _cmd_stop_remote(args, root, job)
     result = service.stop_job(root, args.job_id, args.grace)
     how = "已强杀进程组" if result["forced"] else (
         "已发 SIGTERM 并等它退出" if result["signalled"] else "进程已不在"
@@ -906,6 +909,19 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     if result["forced"]:
         lines.append("宽限期内没退出，已升级到 SIGKILL；checkpoint 可能不完整")
     _emit(args.as_json, ok=True, code=EXIT_OK, message="任务已停止", data=result, lines=lines)
+    return EXIT_OK
+
+
+def _cmd_stop_remote(args: argparse.Namespace, root: Path, job: jobs.Job) -> int:
+    """停远端任务：让 agent 停（SIGTERM→宽限→SIGKILL），产物尽量回收。"""
+    project_dir = root / "projects" / job.project
+    alias = dispatch.alias_of(project_dir, job)
+    result = dispatch.stop_remote(root, alias, job.id)
+    files = result.get("files") or []
+    lines = [f"远端任务 {job.id} 已停止（目标 {alias}）",
+             f"回收产物：{len(files)} 个文件"]
+    _emit(args.as_json, ok=True, code=EXIT_OK, message="远端任务已停止",
+          data=result, lines=lines)
     return EXIT_OK
 
 
@@ -1239,9 +1255,12 @@ def _cmd_remote(args: argparse.Namespace) -> int:
         for row in files:
             if row.get("status") != "ok":
                 lines.append(f"  {row.get('status')}  {row.get('path')}")
-        _emit(args.as_json, ok=result["status"] != "failed", code=EXIT_OK,
+        code = int(result.get("exit_code") or 0)
+        if result["status"] == "running":
+            code = EXIT_OK
+        _emit(args.as_json, ok=result["status"] not in {"failed", "lost"}, code=code,
               message=f"远端任务 {result['status']}", data=result, lines=lines)
-        return EXIT_OK
+        return code
     target = remote.get_remote(root, args.alias)
     commands = remote.install_plan(target, Path.cwd())
     _emit(args.as_json, ok=True, code=EXIT_OK, message="agent 安装命令（未执行）",

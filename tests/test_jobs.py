@@ -230,3 +230,41 @@ def test_resume_job_retries_in_place(tmp_path: Path) -> None:
     assert second.id == first.id
     assert second.status == "succeeded"
     assert "[retry]" in (root / second.log_path).read_text(encoding="utf-8")
+
+
+def test_lost_is_recoverable_to_a_terminal_state(tmp_path: Path) -> None:
+    """lost 是「联系不上远端」：重连后拿到真实退出码还能落终态。"""
+    job_id = make_job(tmp_path)
+    jobs.mark_running(tmp_path, job_id)
+    job = jobs.mark_lost(tmp_path, job_id, "远端失联 60s 无心跳")
+    assert job.status == "lost"
+    assert job.exit_code is None
+
+    jobs.mark_finished(tmp_path, job_id, 0)
+    assert jobs.get_job(tmp_path, job_id).status == "succeeded"
+
+
+def test_lost_keeps_blocking_the_same_project(tmp_path: Path) -> None:
+    """远端任务可能还在跑：同工程不该再起一个（不重复启动）。"""
+    job_id = make_job(tmp_path)
+    jobs.mark_running(tmp_path, job_id)
+    jobs.mark_lost(tmp_path, job_id, "远端失联")
+    assert jobs.running_job(tmp_path, "demo") is not None
+
+    jobs.cancel(tmp_path, job_id, "人工放弃")
+    assert jobs.running_job(tmp_path, "demo") is None
+
+
+def test_mark_lost_is_idempotent(tmp_path: Path) -> None:
+    job_id = make_job(tmp_path)
+    jobs.mark_running(tmp_path, job_id)
+    jobs.mark_lost(tmp_path, job_id, "远端失联")
+    assert jobs.mark_lost(tmp_path, job_id, "远端失联").status == "lost"
+
+
+def test_cannot_mark_lost_from_a_terminal_state(tmp_path: Path) -> None:
+    job_id = make_job(tmp_path)
+    jobs.mark_running(tmp_path, job_id)
+    jobs.mark_finished(tmp_path, job_id, 0)
+    with pytest.raises(FtwError):
+        jobs.mark_lost(tmp_path, job_id, "远端失联")

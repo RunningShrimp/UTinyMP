@@ -27,6 +27,8 @@ from ftflow.deploy import remote
 REMOTE_KIND = runner.KIND_TRAIN_REMOTE
 # 轮询间隔：远端训练可能跑几小时，5 秒一次够看状态，又不压 ssh。
 POLL_INTERVAL_S = 5.0
+# PRD US-REMOTE-002：超过 60 秒联系不上远端就标 lost——不无限等，也不重复启动。
+LOST_AFTER_S = 60.0
 # 一次拉多少日志回来：够看最近一段就行。
 LOG_TAIL = 200_000
 
@@ -148,7 +150,7 @@ def _collect(
     """回收：按 manifest 拉产物并校验 sha256，落 summary 与状态。"""
     files = remote.job_manifest(target, job_id)
     fetched = remote.fetch_artifacts(target, job_id, project_dir, files)
-    if jobs.get_job(root, job_id).status != "running":
+    if jobs.get_job(root, job_id).status not in ("running", "lost"):
         # 任务已经收过尾：只补缺失产物，不重写状态。
         return fetched
     runner.write_summary(run, job_id, log_relative, exit_code, duration_s)
@@ -161,6 +163,32 @@ def _collect(
     return fetched
 
 
+def _mark_lost(root: Path, run: runner.RunContext, job_id: str, offline_s: float) -> None:
+    """标 lost：联系不上远端。远端任务可能还在跑，既不算成功也不算失败。"""
+    jobs.mark_lost(root, job_id, reason=f"远端失联 {offline_s:.0f}s 无心跳")
+    runner.write_run_state(run.run_dir, job_id, "lost", "no_heartbeat")
+
+
+def alias_of(project_dir: Path, job: jobs.Job) -> str:
+    """远端任务的目标别名：从运行目录的 remote.json 读（派发时记下的）。"""
+    if not job.run_dir:
+        raise FtwError(f"任务 {job.id} 没有运行目录", hint="用 ftflow status 查看")
+    path = project_dir / job.run_dir / "remote.json"
+    if not path.is_file():
+        raise FtwError(
+            f"任务 {job.id} 不是远端任务（没有 remote.json）",
+            hint="用 ftflow status 看 KIND",
+        )
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise FtwError(f"读不了 {path.name}：{exc}") from exc
+    alias = str(payload.get("alias") or "") if isinstance(payload, dict) else ""
+    if not alias:
+        raise FtwError(f"{path.name} 里没有目标别名")
+    return alias
+
+
 def _wait_and_collect(
     root: Path,
     project_dir: Path,
@@ -169,12 +197,31 @@ def _wait_and_collect(
     run: runner.RunContext,
     log_relative: str,
 ) -> jobs.Job:
-    """轮询远端状态；结束后把日志与产物收回来。"""
+    """轮询远端状态；结束后把日志与产物收回来。
+
+    联系不上远端时先给 60 秒的宽限：超过就标 lost（远端任务可能还在跑，
+    不能当成功也不能当失败，更不能重复启动）。
+    """
     started = time.monotonic()
+    last_contact = time.monotonic()
     while True:
-        status = remote.job_status(target, job_id)
+        try:
+            status = remote.job_status(target, job_id)
+            log = remote.job_log(target, job_id, LOG_TAIL)
+        except FtwError as exc:
+            offline = time.monotonic() - last_contact
+            if offline < LOST_AFTER_S:
+                time.sleep(POLL_INTERVAL_S)
+                continue
+            _mark_lost(root, run, job_id, offline)
+            raise FtwError(
+                f"远端失联 {offline:.0f}s（无心跳），已标 lost：远端任务可能还在跑",
+                code=remote.EXIT_REMOTE_UNREACHABLE,
+                hint="确认远端状态后用 ftflow target collect <alias> <job-id> 收产物",
+            ) from exc
+        last_contact = time.monotonic()
         state = str(status.get("status") or "")
-        _write_log(root, log_relative, remote.job_log(target, job_id, LOG_TAIL))
+        _write_log(root, log_relative, log)
         if state != "running":
             break
         time.sleep(POLL_INTERVAL_S)
@@ -232,8 +279,11 @@ def dispatch_train(
 
 
 def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
-    """重连远端任务：远端跑完了就把日志与产物收回来（detach 之后的补收）。"""
-    target = _require_ready(root, alias)
+    """重连远端任务：远端跑完了就把日志与产物收回来（detach 之后的补收）。
+
+    联系不上时按「上次联系」算断线时长：超过 60 秒就标 lost，保留最后日志。
+    """
+    target = remote.get_remote(root, alias)
     job = jobs.get_job(root, job_id)
     project_dir = root / "projects" / job.project
     run = runner.run_context(project_dir, job)
@@ -242,7 +292,23 @@ def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
             f"任务 {job_id} 没有运行目录，收不了产物",
             hint="用 ftflow status 查看",
         )
-    status = remote.job_status(target, job_id)
+    try:
+        status = remote.job_status(target, job_id)
+    except FtwError as exc:
+        offline = runner.elapsed_seconds(job.started_at)
+        if offline < LOST_AFTER_S:
+            raise FtwError(
+                f"远端暂时联系不上（已断 {offline:.0f}s）",
+                code=remote.EXIT_REMOTE_UNREACHABLE,
+                hint="稍后再试；断超过 60 秒就标 lost",
+            ) from exc
+        _mark_lost(root, run, job_id, offline)
+        return {
+            "job_id": job_id,
+            "status": "lost",
+            "exit_code": remote.EXIT_REMOTE_UNREACHABLE,
+            "files": [],
+        }
     state = str(status.get("status") or "")
     if state == "running":
         return {"job_id": job_id, "status": "running", "exit_code": None, "files": []}
@@ -259,3 +325,26 @@ def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
         "exit_code": exit_code,
         "files": fetched,
     }
+
+
+def stop_remote(root: Path, alias: str, job_id: str) -> dict[str, Any]:
+    """停远端任务：agent 先 SIGTERM 进程组，宽限到了再强杀；产物尽量回收。
+
+    远端联系不上时：人工明确要停，本地就取消，但远端任务可能还在跑，要说清楚。
+    """
+    target = remote.get_remote(root, alias)
+    job = jobs.get_job(root, job_id)
+    project_dir = root / "projects" / job.project
+    try:
+        result = remote.stop_remote_job(target, job_id)
+    except FtwError as exc:
+        jobs.cancel(root, job_id, "人工停止（远端联系不上，远端任务可能还在跑）")
+        raise FtwError(
+            "远端联系不上：本地任务已标 cancelled，远端任务可能还在跑",
+            code=remote.EXIT_REMOTE_UNREACHABLE,
+            hint="确认远端任务已结束后再重跑",
+        ) from exc
+    files = remote.job_manifest(target, job_id)
+    fetched = remote.fetch_artifacts(target, job_id, project_dir, files)
+    jobs.cancel(root, job_id, "人工停止（ftflow stop）")
+    return {"job_id": job_id, "remote": result, "files": fetched}
