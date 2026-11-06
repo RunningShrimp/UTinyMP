@@ -511,8 +511,9 @@ def test_rate_limit_pause_stops_pending_requests(
     with pytest.raises(FtwError) as exc:
         distill.run(project, limit=6, concurrency=4)
     assert exc.value.code == 15
-    # 最多一次请求撞到限流；其余 worker 看到闸门后直接放弃。
-    assert len(calls) <= 2
+    # 最多一整波并发（4 个 worker）已经过了闸门检查——发出去的请求撤不回来；
+    # 闸门一置位，后续 worker 就该直接放弃。
+    assert len(calls) <= 4
 
 
 def test_rate_limit_short_retry_after_retries(
