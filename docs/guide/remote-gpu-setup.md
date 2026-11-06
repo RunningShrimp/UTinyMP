@@ -35,13 +35,21 @@ ssh <user>@<host> 'command -v nvidia-cdi-hook; ls /usr/lib/*/libcuda.so.1 2>/dev
 - `nvidia-cdi-hook` 有输出 → CDI 可用，平台直接走 CDI
 - 没有输出 → 缺 toolkit，按下面装
 
-## 安装（要 sudo，本机要人工执行）
+## 安装（要 sudo）
 
 目标机上的驱动版本要与 toolkit 匹配；`nvidia-ctk cdi generate` 会按当时的驱动
 生成规格，所以顺序是「装 toolkit → 生成规格」。
 
+**先看有没有现成的源**：目标机已经配了 CUDA 源（`/etc/apt/sources.list.d/cuda-*.list`）
+就不用再加 NVIDIA 容器仓库——2026-11-06 在 gpu198 上就是这样装的
+（CUDA 源里已经有 `nvidia-container-toolkit` 1.20.1-1，缺的一直只是
+`nvidia-cdi-hook` 这个二进制）。
+
 ```bash
-# 1) 加 NVIDIA 容器仓库
+# 0) 目标机已有 CUDA 源就直接跳到第 2 步
+apt-cache policy nvidia-container-toolkit | head -3
+
+# 1) 没有源才加 NVIDIA 容器仓库
 curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | \
   sudo gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
 curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
@@ -71,6 +79,11 @@ ssh <user>@<host> 'podman run --rm --device nvidia.com/gpu=all \
 
 打印 `CDI-OK` 就说明 CDI 通了。之后平台的远端容器派发会自动优先用 CDI
 （先试 CDI，不通才退回显式绑定）。
+
+2026-11-06 实测（gpu198）：装完 toolkit 后 `~/.cdi/nvidia.yaml`
+（2026-11-01 就在，规格没变）直接可用——之前不可用的原因就是缺
+`nvidia-cdi-hook` 这个二进制，规格本身是对的。平台侧 `gpu_plan` 随之
+自动改走 CDI：`['--device', 'nvidia.com/gpu=all']`。
 
 ## 平台侧怎么用
 

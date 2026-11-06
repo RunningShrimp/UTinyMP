@@ -77,9 +77,9 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | --- | --- | --- | --- |
 | 训练镜像（目标环境） | 宿主无引擎、系统 python 3.14.4、驱动 615.71.09、RTX 4070 Ti 12G；镜像 python 版本仍未定 | 卡空后固定版本一次 SFT 冒烟 | 首轮真实训练前 |
 | 显存采样 | 采样通路已在目标机验证（python 3.14.4 读真机 nvidia-smi=9037 MiB）；真实峰值待卡空 | 卡空后跑 10 步，比对 status 的 VRAM 与 nvidia-smi | 首轮真实训练前 |
-| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-06 复核：systemd 单元 active、/health ok、v0.1.0、python 3.14.4；真实远端机全链路验通（真引擎，CPU，不占 GPU）；linger=no、sudo 白名单仍列不出；事件补发未做 | 开 linger 后注销重登看单元是否存活；白名单逐条显示 | M5 收尾前 |
+| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-06 复核：systemd 单元 active、/health ok、v0.1.0、python 3.14.4；真实远端机全链路验通（真引擎，CPU，不占 GPU）；linger 已开；sudo 可用（密码在 .env，不入库）；事件补发未做 | 注销重登看单元是否存活 | M5 收尾前 |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
-| 容器内训练 | 远端 CPU 真训练已跑通（训练镜像 `ftflow-train:0.1` 在目标机建，CPU torch + LLaMA-Factory）；GPU 未验：NVIDIA 4070 Ti 被他人训练占着，AMD 核显 gfx1036 无 ROCm 矩阵乘内核（跑不了训练） | 卡空后用 CUDA 镜像 + `gpu: all` 跑 10 步，比对显存与吞吐 | 首轮真实 GPU 训练前 |
+| 容器内训练 | 远端 CPU 真训练已跑通（训练镜像 `ftflow-train:0.1` 在目标机建，CPU torch + LLaMA-Factory）；CDI 已通（2026-11-06 装 toolkit，平台自动改走 CDI）；GPU 未验：NVIDIA 4070 Ti 被他人训练占着，AMD 核显 gfx1036 无 ROCm 矩阵乘内核（跑不了训练） | 卡空后用 CUDA 镜像 + `gpu: all` 跑 10 步，比对显存与吞吐 | 首轮真实 GPU 训练前 |
 
 ## 2 不可妥协底线
 
