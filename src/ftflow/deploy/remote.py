@@ -978,6 +978,15 @@ def _gpu_probe(target: dict[str, Any], image: str, device_args: list[str]) -> st
     return detail[-1] if detail else f"exit={completed.returncode}"
 
 
+def remote_cdi_spec_dir(target: dict[str, Any]) -> str:
+    """远端 CDI 规格目录：rootless 用户的规格通常在 ~/.cdi。
+
+    podman 5.7 的默认搜索路径不含家目录，不显式指明就报
+    「unresolvable CDI devices」（2026-11-06 实测）。
+    """
+    return f"{remote_home(target)}/.cdi"
+
+
 def gpu_plan(target: dict[str, Any], image: str, gpu: str) -> list[str]:
     """远端容器怎么拿 GPU：先试 CDI，不通就退回显式设备绑定（ADR-0012）。
 
@@ -991,7 +1000,8 @@ def gpu_plan(target: dict[str, Any], image: str, gpu: str) -> list[str]:
             code=EXIT_ENV_PRECHECK,
             hint="把工程的 runtime.gpu 改成 none，或换一台 Linux 目标机",
         )
-    cdi_args = container.gpu_args(gpu, host_is_linux=True)
+    cdi_args = container.gpu_args(gpu, host_is_linux=True,
+                                  cdi_spec_dir=remote_cdi_spec_dir(target))
     cdi_error = _gpu_probe(target, image, cdi_args)
     if not cdi_error:
         return cdi_args

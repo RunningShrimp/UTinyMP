@@ -92,18 +92,25 @@ def image_digest(image: str = IMAGE) -> str | None:
     return digest or None
 
 
-def gpu_args(gpu: str, *, host_is_linux: bool | None = None) -> list[str]:
+def gpu_args(gpu: str, *, host_is_linux: bool | None = None,
+             cdi_spec_dir: str | None = None) -> list[str]:
     """GPU 映射参数：Linux + NVIDIA 用 CDI；别的主机不给 GPU（ADR-0002）。
 
     host_is_linux 显式给出时按它算：远端容器跑在远端机上，参数按远端算。
     不给就按本机算——控制面是 macOS 时按本机算会什么都不给，远端就白拿不到 GPU。
+
+    cdi_spec_dir 是 CDI 规格目录：podman 5.7 默认不搜用户家目录，规格放在
+    ~/.cdi 时不指明就解析不了（实测 unresolvable CDI devices）。
     """
     if host_is_linux is None:
         host_is_linux = platform.system() == "Linux"
     if not host_is_linux or not gpu or gpu == GPU_OFF:
         return []
     device = CDI_GPU_ALL if gpu == "all" else f"nvidia.com/gpu={gpu}"
-    return ["--device", device]
+    args = ["--device", device]
+    if cdi_spec_dir:
+        args += ["--cdi-spec-dir", cdi_spec_dir]
+    return args
 
 
 def gpu_notice() -> str:

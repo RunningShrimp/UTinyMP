@@ -549,7 +549,11 @@ def test_gpu_plan_prefers_cdi(workspace: Path, monkeypatch: pytest.MonkeyPatch) 
 
     args = remote.gpu_plan(remote.get_remote(workspace, "gpu"), "ftflow-runtime:0.1", "all")
 
-    assert args == ["--device", "nvidia.com/gpu=all"]
+    assert args[:2] == ["--device", "nvidia.com/gpu=all"]
+    # podman 5.7 默认不搜家目录：规格目录要显式指明，否则 CDI 解析不了（实测）。
+    assert "--cdi-spec-dir" in args and "/home/rs/.cdi" in args
+    # 探针也得带这个参数：否则 CDI 明明可用也会被判成不通，白白退到显式绑定。
+    assert any("--cdi-spec-dir /home/rs/.cdi" in " ".join(call) for call in fake.calls)
 
 
 def test_gpu_plan_falls_back_to_explicit_binds(
@@ -638,6 +642,13 @@ def test_gpu_args_gives_no_device_on_a_non_linux_host() -> None:
     """远端不是 Linux 就不给 GPU（ADR-0002 的规则按跑容器的那台机算）。"""
     assert container.gpu_args("all", host_is_linux=False) == []
     assert container.gpu_args("all", host_is_linux=True) == ["--device", "nvidia.com/gpu=all"]
+
+
+def test_gpu_args_points_podman_at_the_cdi_spec_dir() -> None:
+    """规格目录要显式指给 podman：它默认不搜 ~/.cdi（podman 5.7 实测）。"""
+    args = container.gpu_args("all", host_is_linux=True, cdi_spec_dir="/home/rs/.cdi")
+    assert args == ["--device", "nvidia.com/gpu=all",
+                    "--cdi-spec-dir", "/home/rs/.cdi"]
 
 
 # ---------------------------------------------------------------------------
