@@ -41,9 +41,18 @@ ssh <user>@<host> 'command -v nvidia-cdi-hook; ls /usr/lib/*/libcuda.so.1 2>/dev
 生成规格，所以顺序是「装 toolkit → 生成规格」。
 
 **先看有没有现成的源**：目标机已经配了 CUDA 源（`/etc/apt/sources.list.d/cuda-*.list`）
-就不用再加 NVIDIA 容器仓库——2026-11-06 在 gpu198 上就是这样装的
-（CUDA 源里已经有 `nvidia-container-toolkit` 1.20.1-1，缺的一直只是
-`nvidia-cdi-hook` 这个二进制）。
+就不用再加 NVIDIA 容器仓库。
+
+**先确认「CDI 为什么不通」**：2026-11-06 在 gpu198 上查出的真因不是缺
+hook，而是 **podman 5.7 默认不搜用户家目录**——那台机的 toolkit 是手工解包在
+`~/.local/lib/nvidia-ctk/`（不在 dpkg 里），规格在 `~/.cdi/nvidia.yaml`，
+不显式 `--cdi-spec-dir` 就是「unresolvable CDI devices」。平台现在一律带
+`--cdi-spec-dir=<远端 home>/.cdi`，**这种情况下不需要装任何包**：
+
+```bash
+ssh <user>@<host> 'podman run --rm --cdi-spec-dir=$HOME/.cdi \
+  --device nvidia.com/gpu=all docker.io/library/python:3.12-slim echo CDI-OK'
+```
 
 ```bash
 # 0) 目标机已有 CUDA 源就直接跳到第 2 步
