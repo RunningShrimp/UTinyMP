@@ -39,6 +39,7 @@ KIND_TRAIN_REMOTE = "train.remote"
 KIND_SWEEP = f"train.sweep.{llamafactory.KIND}"
 KIND_EVAL = "eval.compare"
 KIND_SERVE = "serve.http"
+KIND_DISTILL = "distill.run"
 SERVE_HOST = "127.0.0.1"
 SERVE_PORT = 8000
 EVAL_PYTHON_ENV = "FTFLOW_PYTHON"
@@ -233,6 +234,18 @@ def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
         return KIND_TRAIN, " ".join(argv), argv
     argv = llamafactory.train_argv(project_dir)
     return KIND_TRAIN, " ".join(argv), argv
+
+
+def describe_distill(
+    project_dir: Path, *, limit: int | None = None, concurrency: int | None = None
+) -> tuple[str, str, list[str]]:
+    """蒸馏跑批：独立 worker 里起 `python -m ftflow.runtime.distill_cli`。"""
+    argv = [sys.executable, "-m", "ftflow.runtime.distill_cli", str(project_dir)]
+    if limit:
+        argv += ["--limit", str(limit)]
+    if concurrency:
+        argv += ["--concurrency", str(concurrency)]
+    return KIND_DISTILL, " ".join(argv), argv
 
 
 def describe_eval(project_dir: Path, adapter: str = "") -> tuple[str, str, list[str]]:

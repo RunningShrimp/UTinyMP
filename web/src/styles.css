@@ -365,3 +365,15 @@ tr:last-child td {
   margin: 6px 0 0;
   font-size: 12px;
 }
+
+.chip.active {
+  border-color: var(--accent, #4f8cff);
+  color: var(--accent, #4f8cff);
+}
+
+.trace-input {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

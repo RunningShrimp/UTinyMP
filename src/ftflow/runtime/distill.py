@@ -492,6 +492,38 @@ def status(project_dir: Path) -> dict[str, Any]:
     }
 
 
+TRACE_FIELDS = (
+    "id",
+    "input",
+    "status",
+    "trace_source",
+    "tokens_in",
+    "tokens_out",
+    "cost",
+    "truncated",
+    "cache_hit",
+    "teacher_model",
+    "elapsed_ms",
+)
+
+
+def traces(project_dir: Path, *, source: str = "", limit: int = 50) -> list[dict[str, Any]]:
+    """最新 trace 的行，按 trace_source 过滤（US-UI-003 蒸馏台）。"""
+    path = _latest_trace_path(project_dir)
+    if path is None or limit <= 0:
+        return []
+    rows: list[dict[str, Any]] = []
+    for row in _read_trace(path):
+        kind = str(row.get("trace_source") or "none")
+        if source and kind != source:
+            continue
+        item = {name: row.get(name) for name in TRACE_FIELDS}
+        text = str(item.get("input") or "")
+        item["input"] = text[:200] + ("…" if len(text) > 200 else "")
+        rows.append(item)
+    return rows[-limit:]
+
+
 def render_report(project_dir: Path) -> str:
     """把 reports/distill.json 渲染成一页 markdown。"""
     path = project_dir / REPORT_FILE

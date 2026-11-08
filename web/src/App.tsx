@@ -4,12 +4,19 @@ import {
   fetchHealth,
   fetchJobSeries,
   fetchJobs,
+  fetchDistill,
+  fetchDistillTraces,
   fetchProject,
   fetchProjects,
+  planDistill,
+  startDistill,
   startRun,
   stopJob,
   streamJobLogs,
   type Health,
+  type DistillPlan,
+  type DistillStatus,
+  type DistillTrace,
   type Job,
   type JsonObject,
   type ProjectAction,
@@ -77,6 +84,11 @@ export default function App() {
   const [logText, setLogText] = useState("");
   const [seriesJob, setSeriesJob] = useState<string | null>(null);
   const [series, setSeries] = useState<Series | null>(null);
+  const [distill, setDistill] = useState<DistillStatus | null>(null);
+  const [distillPlan, setDistillPlan] = useState<DistillPlan | null>(null);
+  const [distillTraces, setDistillTraces] = useState<DistillTrace[]>([]);
+  const [traceSource, setTraceSource] = useState("");
+  const [distillBusy, setDistillBusy] = useState(false);
   const logAbort = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
@@ -126,6 +138,56 @@ export default function App() {
       alive = false;
     };
   }, [selected, token]);
+
+  useEffect(() => {
+    if (!selected) {
+      setDistill(null);
+      setDistillTraces([]);
+      return;
+    }
+    let alive = true;
+    Promise.all([fetchDistill(selected, token), fetchDistillTraces(selected, token, traceSource)])
+      .then(([nextStatus, nextTraces]) => {
+        if (!alive) return;
+        setDistill(nextStatus);
+        setDistillTraces(nextTraces);
+      })
+      .catch((caught: unknown) => {
+        if (alive) setError(errorText(caught));
+      });
+    return () => {
+      alive = false;
+    };
+  }, [selected, token, traceSource]);
+
+  async function estimateDistill(): Promise<void> {
+    if (!selected) return;
+    setDistillBusy(true);
+    setError(null);
+    try {
+      setDistillPlan(await planDistill(selected, token, 1200));
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setDistillBusy(false);
+    }
+  }
+
+  async function runDistill(): Promise<void> {
+    if (!selected) return;
+    setDistillBusy(true);
+    setError(null);
+    try {
+      const started = await startDistill(selected, token, null);
+      setNotice(`蒸馏任务已启动：${started.job.id}`);
+      setJobs(await fetchJobs(selected, token));
+      setDistill(await fetchDistill(selected, token));
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setDistillBusy(false);
+    }
+  }
 
   function updateToken(value: string): void {
     setToken(value);
@@ -341,6 +403,87 @@ export default function App() {
                       </span>
                     ))}
                   </div>
+                )}
+              </section>
+
+              <section className="card">
+                <h3>蒸馏</h3>
+                {!distill ? (
+                  <p className="muted">读取中…</p>
+                ) : (
+                  <>
+                    <p className="muted">
+                      样本 {distill.samples} · 完成 {distill.done} · 失败 {distill.failed} · 缓存{" "}
+                      {distill.cached} · 截断 {distill.truncated} · 花费 {distill.spend}{" "}
+                      {distill.currency}
+                      {distill.traceFile ? ` · ${distill.traceFile}` : ""}
+                    </p>
+                    <div className="actions">
+                      <div className="action">
+                        <button onClick={() => void estimateDistill()} disabled={distillBusy}>
+                          预估成本
+                        </button>
+                        <code className="cli">ftflow distill plan {summary.name}</code>
+                      </div>
+                      <div className="action">
+                        <button onClick={() => void runDistill()} disabled={distillBusy}>
+                          开始合成
+                        </button>
+                        <code className="cli">ftflow distill run {summary.name}</code>
+                      </div>
+                    </div>
+                    {distillPlan ? (
+                      <p className="banner">
+                        预计 {distillPlan.samples} 条：输入 {distillPlan.tokensIn} / 输出{" "}
+                        {distillPlan.tokensOut} token，合计 {distillPlan.totalCost}{" "}
+                        {distillPlan.currency}
+                        {distillPlan.assumptions.length > 0
+                          ? `（${distillPlan.assumptions.join("；")}）`
+                          : ""}
+                      </p>
+                    ) : null}
+                    <div className="chips">
+                      {["", "raw", "summary", "none"].map((source) => (
+                        <button
+                          key={source || "all"}
+                          className={`chip ${traceSource === source ? "active" : ""}`}
+                          onClick={() => setTraceSource(source)}
+                        >
+                          {source || "全部"}
+                        </button>
+                      ))}
+                    </div>
+                    {distillTraces.length === 0 ? (
+                      <p className="muted">还没有 trace；跑一次合成后会出现在这里。</p>
+                    ) : (
+                      <div className="table-scroll">
+                        <table>
+                          <thead>
+                            <tr>
+                              <th>状态</th>
+                              <th>来源</th>
+                              <th>输入</th>
+                              <th>token 入/出</th>
+                              <th>耗时</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {distillTraces.map((row) => (
+                              <tr key={row.id}>
+                                <td>{row.status}</td>
+                                <td className="mono">{row.traceSource}</td>
+                                <td className="trace-input">{row.input}</td>
+                                <td className="mono">
+                                  {row.tokensIn}/{row.tokensOut}
+                                </td>
+                                <td className="mono">{formatDuration(row.elapsedMs / 1000)}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </>
                 )}
               </section>
 

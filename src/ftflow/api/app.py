@@ -21,6 +21,7 @@ import json
 import sqlite3
 import time
 from collections.abc import AsyncIterator
+from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -29,13 +30,14 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ftflow import __version__
 from ftflow.core import jobs, logs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
+from ftflow.runtime import distill
 from ftflow.supervisor import service
 
 API_PREFIX = "/api"
@@ -72,6 +74,19 @@ class RunRequest(BaseModel):
 
     kind: str = "data.build"
     container: bool = False
+
+
+class DistillPlanRequest(BaseModel):
+    """成本预估：只读种子与单价，不发教师请求（US-UI-003）。"""
+
+    tokens_per_sample: int = Field(default=1200, ge=64, le=8192)
+
+
+class DistillRunRequest(BaseModel):
+    """起一批合成：limit/concurrency 为空时用 Spec 的值。"""
+
+    limit: int | None = Field(default=None, ge=1)
+    concurrency: int | None = Field(default=None, ge=1, le=16)
 
 # Problem Details 的错误分类：type 用稳定 URN 指明错误类别（RFC 9457 §3.1）。
 PROBLEM_TYPES: dict[int, str] = {
@@ -614,6 +629,89 @@ def create_app(
         except FtwError as exc:
             raise HTTPException(status_code=409, detail=_scrub(root, str(exc))) from exc
         return {"ok": True, "cli": f"ftflow stop {job_id}", **result}
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/distill")
+    def distill_status(name: str, request: Request) -> JSONResponse:
+        """蒸馏进度：只读 trace 与缓存，不发网络请求。"""
+        project_dir = _project_dir(root, name)
+        try:
+            payload = distill.status(project_dir)
+        except FtwError as exc:
+            return _problem_response(request, 422, _scrub(root, str(exc)))
+        payload["cli"] = f"ftflow distill status {name}"
+        return JSONResponse(status_code=200, content=payload)
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/distill/plan")
+    def distill_plan(
+        name: str, payload: DistillPlanRequest, request: Request
+    ) -> JSONResponse:
+        """成本预估：不调教师 API，预算超限也如实返回（由提示说明原因）。"""
+        project_dir = _project_dir(root, name)
+        try:
+            plan = distill.estimate(project_dir, payload.tokens_per_sample)
+        except FtwError as exc:
+            return _problem_response(request, 422, _scrub(root, str(exc)))
+        body = asdict(plan)
+        body["assumptions"] = list(plan.assumptions)
+        body["cli"] = (
+            f"ftflow distill plan {name} --tokens-per-sample {payload.tokens_per_sample}"
+        )
+        return JSONResponse(status_code=200, content=body)
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/distill/run", status_code=202)
+    def distill_run(
+        name: str, payload: DistillRunRequest, request: Request
+    ) -> JSONResponse:
+        """开始合成：与 `ftflow distill run` 同源，同键重放同一任务。"""
+        project_dir = _project_dir(root, name)
+        key = _idempotency_key(request)
+        scope = f"distill:{name}"
+        found, job_id = jobs.idempotency_lookup(root, scope, key)
+        if found and job_id is not None:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "job": _job_payload(root, name, job_id),
+                    "replayed": True,
+                    "cli": f"ftflow distill run {name}",
+                },
+            )
+        if found or not jobs.idempotency_claim(root, scope, key):
+            return _problem_response(
+                request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试"
+            )
+        try:
+            kind, command, argv = runner.describe_distill(
+                project_dir, limit=payload.limit, concurrency=payload.concurrency
+            )
+            job = service.start_detached(root, name, kind, command, argv=argv)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return _problem_response(request, 409, _scrub(root, str(exc)))
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, job.id)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job": job.to_dict(),
+                "replayed": False,
+                "command": command,
+                "cli": f"ftflow distill run {name}",
+            },
+        )
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/distill/traces")
+    def distill_traces(
+        name: str,
+        source: Annotated[str, Query(pattern="^(raw|summary|none)?$")] = "",
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    ) -> dict[str, Any]:
+        """trace 表：按 raw / summary / none 过滤（US-UI-003）。"""
+        project_dir = _project_dir(root, name)
+        rows = distill.traces(project_dir, source=source, limit=limit)
+        return {"traces": rows, "count": len(rows)}
 
     # 静态前端挂在最后：/api/* 先匹配，其余路径交给 SPA 的 index.html。
     if static_dir is not None:

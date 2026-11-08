@@ -493,3 +493,129 @@ export async function streamJobLogs(
     }
   }
 }
+
+export type DistillStatus = {
+  samples: number;
+  done: number;
+  failed: number;
+  cached: number;
+  spend: number;
+  currency: string;
+  tokensIn: number;
+  tokensOut: number;
+  degraded: number;
+  truncated: number;
+  traceFile: string | null;
+  cli: string | null;
+};
+
+export type DistillPlan = {
+  samples: number;
+  tokensIn: number;
+  tokensOut: number;
+  totalCost: number;
+  currency: string;
+  assumptions: string[];
+  cli: string | null;
+};
+
+export type DistillTrace = {
+  id: string;
+  input: string;
+  status: string;
+  traceSource: string;
+  tokensIn: number;
+  tokensOut: number;
+  cost: number;
+  truncated: boolean;
+  elapsedMs: number;
+};
+
+function parseDistillStatus(body: unknown): DistillStatus {
+  const obj = asObject(body);
+  return {
+    samples: (obj && readNumber(obj, "samples")) ?? 0,
+    done: (obj && readNumber(obj, "done")) ?? 0,
+    failed: (obj && readNumber(obj, "failed")) ?? 0,
+    cached: (obj && readNumber(obj, "cached")) ?? 0,
+    spend: (obj && readNumber(obj, "spend")) ?? 0,
+    currency: (obj && readString(obj, "currency")) ?? "",
+    tokensIn: (obj && readNumber(obj, "tokens_in")) ?? 0,
+    tokensOut: (obj && readNumber(obj, "tokens_out")) ?? 0,
+    degraded: (obj && readNumber(obj, "degraded")) ?? 0,
+    truncated: (obj && readNumber(obj, "truncated")) ?? 0,
+    traceFile: obj ? readString(obj, "trace_file") : null,
+    cli: obj ? readString(obj, "cli") : null,
+  };
+}
+
+export function fetchDistill(name: string, token: string): Promise<DistillStatus> {
+  return getJson(`/projects/${encodeURIComponent(name)}/distill`, token).then(parseDistillStatus);
+}
+
+export async function planDistill(
+  name: string,
+  token: string,
+  tokensPerSample: number,
+): Promise<DistillPlan> {
+  const body = await postJson(`/projects/${encodeURIComponent(name)}/distill/plan`, token, {
+    tokens_per_sample: tokensPerSample,
+  });
+  const obj = asObject(body);
+  if (!obj) throw new ApiError(500, "预估响应不合法");
+  return {
+    samples: readNumber(obj, "samples") ?? 0,
+    tokensIn: readNumber(obj, "tokens_in_per_sample") ?? 0,
+    tokensOut: readNumber(obj, "tokens_out_per_sample") ?? 0,
+    totalCost: readNumber(obj, "total_cost") ?? 0,
+    currency: readString(obj, "currency") ?? "",
+    assumptions: readArray(obj, "assumptions").map((item) => String(item)),
+    cli: readString(obj, "cli"),
+  };
+}
+
+export async function startDistill(
+  name: string,
+  token: string,
+  limit: number | null,
+): Promise<{ job: Job; cli: string | null }> {
+  const body = await postJson(`/projects/${encodeURIComponent(name)}/distill/run`, token, {
+    limit,
+  });
+  const obj = asObject(body);
+  const job = obj ? parseJob(obj.job) : null;
+  if (!obj || !job) throw new ApiError(500, "蒸馏启动响应不合法");
+  return { job, cli: readString(obj, "cli") };
+}
+
+export async function fetchDistillTraces(
+  name: string,
+  token: string,
+  source: string,
+): Promise<DistillTrace[]> {
+  const query = new URLSearchParams({ limit: "100" });
+  if (source) query.set("source", source);
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/distill/traces?${query.toString()}`,
+    token,
+  );
+  const obj = asObject(body);
+  if (!obj) return [];
+  return readArray(obj, "traces").flatMap((item) => {
+    const row = asObject(item);
+    if (!row) return [];
+    return [
+      {
+        id: readString(row, "id") ?? "",
+        input: readString(row, "input") ?? "",
+        status: readString(row, "status") ?? "",
+        traceSource: readString(row, "trace_source") ?? "none",
+        tokensIn: readNumber(row, "tokens_in") ?? 0,
+        tokensOut: readNumber(row, "tokens_out") ?? 0,
+        cost: readNumber(row, "cost") ?? 0,
+        truncated: row.truncated === true,
+        elapsedMs: readNumber(row, "elapsed_ms") ?? 0,
+      },
+    ];
+  });
+}

@@ -31,11 +31,13 @@ v0.1 主路径全在页面上点通：工程、数据、蒸馏、训练、远程
 
 | 判据 | 证据 | 状态 |
 | --- | --- | --- |
-| M7 | 主路径全部在页面上点通，e2e 通过（§13） | **未达成**：第一段（只读）+ 第二段（写操作）已落地——工程列表（摘要 + cursor 分页）、Spec 详情、任务表、一键启动、停止、SSE 实时日志、命令预览；**训练台折线已落地**：任务表多出步数/loss/显存/ETA 列，任务详情给 loss 与显存序列并画成折线（自绘 SVG，不引图表库），序列取自引擎日志的指标行与显存采样文件，列表接口不带序列（详情接口才带）；e2e、浏览器端视觉回归、蒸馏台与远程页均未做 |
+| M7 | 主路径全部在页面上点通，e2e 通过（§13） | **未达成**：第一段（只读）+ 第二段（写操作）已落地——工程列表（摘要 + cursor 分页）、Spec 详情、任务表、一键启动、停止、SSE 实时日志、命令预览；**训练台折线已落地**：任务表多出步数/loss/显存/ETA 列，任务详情给 loss 与显存序列并画成折线（自绘 SVG，不引图表库），序列取自引擎日志的指标行与显存采样文件，列表接口不带序列（详情接口才带）；**蒸馏台已落地**：进度（样本/完成/失败/缓存/截断/花费）、成本预估按钮（`POST …/distill/plan`，不发教师请求）、开始合成按钮（`POST …/distill/run`，Idempotency-Key）、trace 表按 raw/summary/none 过滤；e2e、浏览器端视觉回归、远程页未做 |
 | 安全 | 默认不暴露公网；非本机监听必须带 token（CLI 层强制） | 已达成：`ftflow web --host 0.0.0.0` 无 token 直接拒（退出码 2）；带 token 时 `/openapi.json` `/docs` `/redoc` 关闭 |
 | 预览 | 每个写操作显示等价 CLI | 已达成：详情接口给 `actions[{id, cli}]`，写操作响应带 `cli`；前端只渲染后端给的命令串 |
 
 **分阶段交付**：M7 第一段（只读）已落地并有 API 测试。第二段（写操作）已落地：`POST /api/projects/{name}/runs`（必须带 `Idempotency-Key`，同键回放同一任务，换动作不共用作用域）、`POST /api/projects/{name}/jobs/{job_id}/stop`（SIGTERM→宽限→SIGKILL）、`GET /api/projects/{name}/jobs/{job_id}/logs`（SSE 增量日志，先补历史尾巴，任务终态后收流）。训练台折线已落地：`GET /api/projects/{name}/jobs/{job_id}` 多给一段 `series`（loss 按步号、显存按秒），前端 `web/src/lib/chart.ts` 算坐标、`web/src/components/MetricChart.tsx` 画线，几何自检跑 `node web/scripts/check_chart.mjs`（pytest 里也过一遍）。e2e、浏览器端视觉回归、蒸馏台与远程页属后续段。接口现状见 `src/ftflow/api/app.py`。
+
+新增接口：`GET …/distill`（进度）、`POST …/distill/plan`（预估）、`POST …/distill/run`（起跑，返回 job）、`GET …/distill/traces?source=&limit=`（trace 表）。后台跑批走 job kind `distill.run`（`python -m ftflow.runtime.distill_cli`），日志与状态和其它任务同一条链路。
 
 ## 用户故事（原文）
 
