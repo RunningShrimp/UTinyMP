@@ -19,6 +19,7 @@ import binascii
 import hmac
 import json
 import sqlite3
+import threading
 import time
 from collections.abc import AsyncIterator
 from dataclasses import asdict
@@ -37,6 +38,7 @@ from ftflow import __version__
 from ftflow.core import jobs, logs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
+from ftflow.deploy import remote
 from ftflow.runtime import distill
 from ftflow.supervisor import service
 
@@ -88,6 +90,31 @@ class DistillRunRequest(BaseModel):
     limit: int | None = Field(default=None, ge=1)
     concurrency: int | None = Field(default=None, ge=1, le=16)
 
+
+class TargetAddRequest(BaseModel):
+    """登记一台远端主机；别名只允许字母数字与 ._-。"""
+
+    alias: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+    host: str = Field(min_length=1, max_length=253)
+    user: str = Field(default="rs", pattern=r"^[A-Za-z0-9._-]{1,32}$")
+    port: int = Field(default=22, ge=1, le=65535)
+    key: str | None = Field(default=None, max_length=4096)
+
+
+class TargetTestRequest(BaseModel):
+    """首次连一台机器要人确认指纹；确认后本次探测才接受新指纹。"""
+
+    accept_new_host_key: bool = False
+
+
+class TargetDeployRequest(BaseModel):
+    """装/升级远端 agent；unit=auto 时由目标机 systemd 与 linger 决定。"""
+
+    python: str | None = Field(default=None, max_length=4096)
+    port: int = Field(default=0, ge=0, le=65535)
+    force: bool = False
+    unit: str = Field(default="auto", pattern="^(auto|systemd|nohup)$")
+
 # Problem Details 的错误分类：type 用稳定 URN 指明错误类别（RFC 9457 §3.1）。
 PROBLEM_TYPES: dict[int, str] = {
     400: "urn:ftflow:error:bad-request",
@@ -96,6 +123,8 @@ PROBLEM_TYPES: dict[int, str] = {
     409: "urn:ftflow:error:conflict",
     422: "urn:ftflow:error:validation",
     500: "urn:ftflow:error:internal",
+    502: "urn:ftflow:error:upstream",
+    507: "urn:ftflow:error:insufficient-storage",
 }
 PROBLEM_TITLES: dict[int, str] = {
     400: "请求不合法",
@@ -104,10 +133,23 @@ PROBLEM_TITLES: dict[int, str] = {
     409: "请求冲突",
     422: "参数校验失败",
     500: "服务内部错误",
+    502: "远端主机不可达",
+    507: "远端资源不足",
 }
 
 
 # ---------------------------------------------------------------- Problem Details
+
+
+def _scrub_obj(root: Path, value: Any) -> Any:
+    """递归脱敏：字符串里的工作区绝对路径压成相对路径。"""
+    if isinstance(value, str):
+        return _scrub(root, value)
+    if isinstance(value, dict):
+        return {key: _scrub_obj(root, item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_obj(root, item) for item in value]
+    return value
 
 
 def _problem_body(
@@ -388,6 +430,34 @@ def _idempotency_key(request: Request) -> str:
             status_code=400, detail=f"Idempotency-Key 最长 {IDEMPOTENCY_MAX_CHARS} 字符"
         )
     return raw
+
+
+# 同一别名的部署串行：双击不会起两个安装进程，也不会抢同一个端口。
+_TARGET_LOCKS: dict[str, threading.Lock] = {}
+_TARGET_LOCKS_GUARD = threading.Lock()
+
+
+def _target_lock(alias: str) -> threading.Lock:
+    with _TARGET_LOCKS_GUARD:
+        return _TARGET_LOCKS.setdefault(alias, threading.Lock())
+
+
+def _target_failure(request: Request, exc: FtwError) -> JSONResponse:
+    """SSH/远端失败是上游问题（502），参数与状态类错误（422/404）分开。"""
+    message = str(exc)
+    code = getattr(exc, "code", 2)
+    if "不存在" in message:
+        status = 404
+    elif code in (13, 18):
+        status = 502
+    elif code == getattr(remote, "EXIT_ENV_PRECHECK", 10):
+        status = 507
+    else:
+        status = 422
+    body = _problem_body(status, message, request.url.path)
+    if getattr(exc, "hint", None):
+        body["hint"] = exc.hint
+    return JSONResponse(status_code=status, content=body)
 
 
 # ---------------------------------------------------------------- 日志流
@@ -712,6 +782,74 @@ def create_app(
         project_dir = _project_dir(root, name)
         rows = distill.traces(project_dir, source=source, limit=limit)
         return {"traces": rows, "count": len(rows)}
+
+    # ------------------------------------------------------------ 远程目标（M7 远程页）
+    @app.get(f"{API_PREFIX}/targets")
+    def targets_list() -> dict[str, Any]:
+        rows = [{"alias": alias, **record}
+                for alias, record in sorted(remote.list_remotes(root).items())]
+        return {"targets": rows, "count": len(rows)}
+
+    @app.post(f"{API_PREFIX}/targets", status_code=201)
+    def targets_add(payload: TargetAddRequest, request: Request) -> JSONResponse:
+        try:
+            record = remote.add_remote(
+                root, payload.alias, payload.host, payload.user, payload.port, payload.key
+            )
+        except FtwError as exc:
+            status = 409 if "已存在" in str(exc) else 422
+            return _problem_response(request, status, _scrub(root, str(exc)))
+        return JSONResponse(status_code=201, content={"alias": payload.alias, **record})
+
+    @app.delete(f"{API_PREFIX}/targets/{{alias}}")
+    def targets_remove(alias: str, request: Request) -> JSONResponse:
+        try:
+            remote.remove_remote(root, alias)
+        except FtwError as exc:
+            return _problem_response(request, 404, _scrub(root, str(exc)))
+        return JSONResponse(status_code=200, content={"alias": alias, "removed": True})
+
+    @app.post(f"{API_PREFIX}/targets/{{alias}}/test")
+    def targets_test(
+        alias: str, request: Request, payload: TargetTestRequest | None = None
+    ) -> JSONResponse:
+        """一次 ssh 往返：内核、Python、GPU 工具、agent 目录是否存在。
+
+        首次连接先要求人工确认指纹（AGENTS §2.4 #5）；确认动作只在本次请求显式传入。
+        """
+        accept_new = bool(payload.accept_new_host_key) if payload else False
+        try:
+            remote.ensure_host_key(root, alias, accept_new=accept_new)
+            result = remote.probe(root, alias)
+        except FtwError as exc:
+            return _target_failure(request, exc)
+        result["cli"] = f"ftflow target test {alias}"
+        return JSONResponse(status_code=200, content=_scrub_obj(root, result))
+
+    @app.get(f"{API_PREFIX}/targets/{{alias}}/status")
+    def targets_status(alias: str, request: Request) -> JSONResponse:
+        try:
+            payload = remote.status(root, alias)
+        except FtwError as exc:
+            return _target_failure(request, exc)
+        payload["cli"] = f"ftflow target status {alias}"
+        return JSONResponse(status_code=200, content=_scrub_obj(root, payload))
+
+    @app.post(f"{API_PREFIX}/targets/{{alias}}/deploy", status_code=202)
+    def targets_deploy(
+        alias: str, payload: TargetDeployRequest, request: Request
+    ) -> JSONResponse:
+        """装/升级 agent 并自启。部署本身幂等：版本一致且健康时回 unchanged。"""
+        with _target_lock(alias):
+            try:
+                result = remote.deploy(
+                    root, alias, python=payload.python, port=payload.port,
+                    force=payload.force, unit=payload.unit,
+                )
+            except FtwError as exc:
+                return _target_failure(request, exc)
+        result["cli"] = f"ftflow target deploy {alias}"
+        return JSONResponse(status_code=202, content=_scrub_obj(root, result))
 
     # 静态前端挂在最后：/api/* 先匹配，其余路径交给 SPA 的 index.html。
     if static_dir is not None:

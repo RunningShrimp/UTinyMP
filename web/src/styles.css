@@ -377,3 +377,26 @@ tr:last-child td {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.target-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0;
+}
+.target-form input {
+  min-width: 130px;
+}
+.target-form input.short {
+  width: 72px;
+  min-width: 72px;
+}
+.row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.row-actions button.danger {
+  color: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 45%, transparent);
+}

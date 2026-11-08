@@ -308,6 +308,14 @@ function idempotencyKey(): string {
   return `ft-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
+async function deleteJson(path: string, token: string): Promise<unknown> {
+  const response = await fetch(`${BASE}${path}`, {
+    method: "DELETE",
+    headers: authHeaders(token),
+  });
+  return readJson(response);
+}
+
 async function postJson(path: string, token: string, body?: unknown): Promise<unknown> {
   const headers: Record<string, string> = {
     ...(authHeaders(token) as Record<string, string>),
@@ -618,4 +626,150 @@ export async function fetchDistillTraces(
       },
     ];
   });
+}
+
+// ---------------------------------------------------------------- 远程目标（M7 远程页）
+
+export type Target = {
+  alias: string;
+  host: string;
+  user: string;
+  port: number;
+  key: string | null;
+  addedAt: string | null;
+  version: string | null;
+  unit: string | null;
+  agentPort: number | null;
+};
+
+export type TargetProbe = {
+  alias: string;
+  host: string;
+  system: string;
+  python: string;
+  gpu: string | null;
+  agentDirExists: boolean;
+  checkedAt: string;
+};
+
+export type TargetStatus = {
+  alias: string;
+  running: boolean;
+  installed: boolean;
+  pid: number;
+  port: number;
+  version: string | null;
+  unit: string | null;
+  state: string | null;
+};
+
+function parseTarget(value: unknown): Target | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const alias = readString(obj, "alias");
+  const host = readString(obj, "host");
+  if (!alias || !host) return null;
+  return {
+    alias,
+    host,
+    user: readString(obj, "user") ?? "",
+    port: readNumber(obj, "port") ?? 22,
+    key: readString(obj, "key"),
+    addedAt: readString(obj, "added_at"),
+    version: readString(obj, "version"),
+    unit: readString(obj, "unit"),
+    agentPort: readNumber(obj, "agent_port"),
+  };
+}
+
+export async function fetchTargets(token: string): Promise<Target[]> {
+  const body = await getJson("/targets", token);
+  const obj = asObject(body);
+  if (!obj) return [];
+  return readArray(obj, "targets").flatMap((item) => {
+    const target = parseTarget(item);
+    return target ? [target] : [];
+  });
+}
+
+export async function addTarget(
+  token: string,
+  payload: { alias: string; host: string; user: string; port: number },
+): Promise<Target> {
+  const body = await postJson("/targets", token, payload);
+  const target = parseTarget(body);
+  if (!target) throw new ApiError(500, "登记响应不合法");
+  return target;
+}
+
+export async function removeTarget(token: string, alias: string): Promise<void> {
+  await deleteJson(`/targets/${encodeURIComponent(alias)}`, token);
+}
+
+export async function testTarget(
+  token: string,
+  alias: string,
+  acceptNewHostKey = false,
+): Promise<TargetProbe> {
+  const body = await postJson(`/targets/${encodeURIComponent(alias)}/test`, token, {
+    accept_new_host_key: acceptNewHostKey,
+  });
+  const obj = asObject(body);
+  if (!obj) throw new ApiError(500, "探测响应不合法");
+  return {
+    alias: readString(obj, "alias") ?? alias,
+    host: readString(obj, "host") ?? "",
+    system: readString(obj, "system") ?? "",
+    python: readString(obj, "python") ?? "",
+    gpu: readString(obj, "gpu"),
+    agentDirExists: obj.agent_dir_exists === true,
+    checkedAt: readString(obj, "checked_at") ?? "",
+  };
+}
+
+export async function fetchTargetStatus(token: string, alias: string): Promise<TargetStatus> {
+  const body = await getJson(`/targets/${encodeURIComponent(alias)}/status`, token);
+  const obj = asObject(body);
+  if (!obj) throw new ApiError(500, "状态响应不合法");
+  return {
+    alias: readString(obj, "alias") ?? alias,
+    running: obj.running === true,
+    installed: obj.installed !== false,
+    pid: readNumber(obj, "pid") ?? 0,
+    port: readNumber(obj, "port") ?? 0,
+    version: readString(obj, "version"),
+    unit: readString(obj, "unit"),
+    state: readString(obj, "state"),
+  };
+}
+
+export type DeployResult = {
+  alias: string;
+  status: string;
+  action: string;
+  pid: number | null;
+  port: number | null;
+  unit: string | null;
+};
+
+export async function deployTarget(
+  token: string,
+  alias: string,
+  options: { python: string | null; unit: string; force: boolean },
+): Promise<DeployResult> {
+  const body = await postJson(`/targets/${encodeURIComponent(alias)}/deploy`, token, {
+    python: options.python,
+    unit: options.unit,
+    force: options.force,
+  });
+  const obj = asObject(body);
+  if (!obj) throw new ApiError(500, "部署响应不合法");
+  return {
+    alias: readString(obj, "alias") ?? alias,
+    status: readString(obj, "status") ?? "",
+    action: readString(obj, "action") ?? "",
+    pid: readNumber(obj, "pid"),
+    port: readNumber(obj, "port"),
+    unit: readString(obj, "unit"),
+  };
 }

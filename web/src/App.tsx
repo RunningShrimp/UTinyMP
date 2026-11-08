@@ -5,6 +5,14 @@ import {
   fetchJobSeries,
   fetchJobs,
   fetchDistill,
+  addTarget,
+  removeTarget,
+  testTarget,
+  fetchTargetStatus,
+  deployTarget,
+  fetchTargets,
+  type Target,
+  type TargetProbe,
   fetchDistillTraces,
   fetchProject,
   fetchProjects,
@@ -89,18 +97,26 @@ export default function App() {
   const [distillTraces, setDistillTraces] = useState<DistillTrace[]>([]);
   const [traceSource, setTraceSource] = useState("");
   const [distillBusy, setDistillBusy] = useState(false);
+  const [targets, setTargets] = useState<Target[]>([]);
+  const [targetForm, setTargetForm] = useState({ alias: "", host: "", user: "rs", port: "22" });
+  const [targetBusy, setTargetBusy] = useState<string | null>(null);
+  const [targetNote, setTargetNote] = useState<string | null>(null);
+  const [targetProbe, setTargetProbe] = useState<TargetProbe | null>(null);
+  const [targetNeedsKey, setTargetNeedsKey] = useState<string | null>(null);
   const logAbort = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [nextHealth, nextProjects] = await Promise.all([
+      const [nextHealth, nextProjects, nextTargets] = await Promise.all([
         fetchHealth(token),
         fetchProjects(token),
+        fetchTargets(token),
       ]);
       setHealth(nextHealth);
       setProjects(nextProjects);
+      setTargets(nextTargets);
       setSelected((previous) =>
         previous && nextProjects.some((entry) => entry.name === previous)
           ? previous
@@ -285,6 +301,102 @@ export default function App() {
 
   useEffect(() => () => logAbort.current?.abort(), []);
 
+  async function handleAddTarget() {
+    setTargetBusy("add");
+    setTargetNote(null);
+    try {
+      const port = Number(targetForm.port);
+      if (!targetForm.alias.trim() || !targetForm.host.trim()) {
+        throw new Error("别名与主机都要填");
+      }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error("端口要在 1–65535");
+      }
+      const created = await addTarget(token, {
+        alias: targetForm.alias.trim(),
+        host: targetForm.host.trim(),
+        user: targetForm.user.trim() || "rs",
+        port,
+      });
+      setTargets((rows) => [...rows, created].sort((a, b) => a.alias.localeCompare(b.alias)));
+      setTargetForm({ alias: "", host: "", user: "rs", port: "22" });
+      setTargetNote(`已登记 ${created.alias}；下一步点「测试」确认能连上`);
+    } catch (caught) {
+      setTargetNote(errorText(caught));
+    } finally {
+      setTargetBusy(null);
+    }
+  }
+
+  async function handleTestTarget(alias: string, acceptNewHostKey = false) {
+    setTargetBusy(`test:${alias}`);
+    setTargetNote(null);
+    try {
+      const probe = await testTarget(token, alias, acceptNewHostKey);
+      setTargetProbe(probe);
+      setTargetNeedsKey(null);
+      setTargetNote(`${alias} 连通：${probe.system}`);
+    } catch (caught) {
+      setTargetProbe(null);
+      const message = errorText(caught);
+      setTargetNeedsKey(message.includes("主机指纹") ? alias : null);
+      setTargetNote(message);
+    } finally {
+      setTargetBusy(null);
+    }
+  }
+
+  async function handleTargetStatus(alias: string) {
+    setTargetBusy(`status:${alias}`);
+    setTargetNote(null);
+    try {
+      const status = await fetchTargetStatus(token, alias);
+      const state = status.running
+        ? `running pid=${status.pid} port=${status.port} v${status.version ?? "?"}`
+        : status.installed
+          ? "已安装但没在跑"
+          : "未安装";
+      setTargetNote(`${alias}：${state}`);
+    } catch (caught) {
+      setTargetNote(errorText(caught));
+    } finally {
+      setTargetBusy(null);
+    }
+  }
+
+  async function handleDeployTarget(alias: string) {
+    setTargetBusy(`deploy:${alias}`);
+    setTargetNote(null);
+    try {
+      const result = await deployTarget(token, alias, { python: null, unit: "auto", force: false });
+      setTargetNote(
+        `${alias}：${result.status}（${result.action}）` +
+          (result.pid ? ` pid=${result.pid}` : "") +
+          (result.port ? ` port=${result.port}` : "") +
+          (result.unit ? ` unit=${result.unit}` : ""),
+      );
+      await refresh();
+    } catch (caught) {
+      setTargetNote(errorText(caught));
+    } finally {
+      setTargetBusy(null);
+    }
+  }
+
+  async function handleRemoveTarget(alias: string) {
+    setTargetBusy(`remove:${alias}`);
+    setTargetNote(null);
+    try {
+      await removeTarget(token, alias);
+      setTargets((rows) => rows.filter((row) => row.alias !== alias));
+      setTargetNote(`已删除 ${alias}（远端 agent 不会自动停，需要时手动 systemctl --user stop）`);
+    } catch (caught) {
+      setTargetNote(errorText(caught));
+    } finally {
+      setTargetBusy(null);
+    }
+  }
+
   return (
     <>
       <header className="topbar">
@@ -338,6 +450,121 @@ export default function App() {
               {notice}
             </p>
           ) : null}
+
+          <section className="card">
+            <h3>远程目标</h3>
+            <p className="muted">
+              登记 SSH 主机 → 测试连通与环境 → 安装/升级远端 agent。安装会在目标机
+              <code> ~/.ftflow/agent </code>
+              下放代码，并按目标机是否有 systemd 决定常驻方式。
+            </p>
+            <div className="target-form">
+              <input
+                placeholder="别名，如 linux101"
+                value={targetForm.alias}
+                onChange={(event) => setTargetForm({ ...targetForm, alias: event.target.value })}
+              />
+              <input
+                placeholder="主机或 IP"
+                value={targetForm.host}
+                onChange={(event) => setTargetForm({ ...targetForm, host: event.target.value })}
+              />
+              <input
+                placeholder="用户"
+                value={targetForm.user}
+                onChange={(event) => setTargetForm({ ...targetForm, user: event.target.value })}
+              />
+              <input
+                className="short"
+                placeholder="22"
+                value={targetForm.port}
+                onChange={(event) => setTargetForm({ ...targetForm, port: event.target.value })}
+              />
+              <button onClick={() => void handleAddTarget()} disabled={targetBusy !== null}>
+                {targetBusy === "add" ? "登记中…" : "登记"}
+              </button>
+            </div>
+            {targetNote ? <p className="banner">{targetNote}</p> : null}
+            {targetNeedsKey ? (
+              <p className="banner">
+                首次连接要确认主机指纹，核对上面的 SHA256 后
+                <button
+                  style={{ marginLeft: 8 }}
+                  onClick={() => void handleTestTarget(targetNeedsKey, true)}
+                  disabled={targetBusy !== null}
+                >
+                  确认指纹并重试
+                </button>
+              </p>
+            ) : null}
+            {targetProbe ? (
+              <p className="muted mono">
+                {targetProbe.alias} · {targetProbe.system} · python {targetProbe.python} · GPU{" "}
+                {targetProbe.gpu ?? "无"} · agent 目录{targetProbe.agentDirExists ? "存在" : "不存在"}
+              </p>
+            ) : null}
+            {targets.length === 0 ? (
+              <p className="muted">还没有登记远程目标。</p>
+            ) : (
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>别名</th>
+                      <th>地址</th>
+                      <th>agent</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {targets.map((entry) => {
+                      const busy = targetBusy?.endsWith(`:${entry.alias}`) ?? false;
+                      return (
+                        <tr key={entry.alias}>
+                          <td className="mono">{entry.alias}</td>
+                          <td className="mono">
+                            {entry.user}@{entry.host}:{entry.port}
+                          </td>
+                          <td className="muted">
+                            {entry.version ? `${entry.version} · ${entry.unit ?? "nohup"}` : "未安装"}
+                          </td>
+                          <td>
+                            <div className="row-actions">
+                              <button
+                                onClick={() => void handleTestTarget(entry.alias)}
+                                disabled={busy || targetBusy !== null}
+                              >
+                                测试
+                              </button>
+                              <button
+                                onClick={() => void handleTargetStatus(entry.alias)}
+                                disabled={busy || targetBusy !== null}
+                              >
+                                状态
+                              </button>
+                              <button
+                                onClick={() => void handleDeployTarget(entry.alias)}
+                                disabled={busy || targetBusy !== null}
+                              >
+                                {busy ? "部署中…" : "安装/升级"}
+                              </button>
+                              <button
+                                className="danger"
+                                onClick={() => void handleRemoveTarget(entry.alias)}
+                                disabled={busy || targetBusy !== null}
+                              >
+                                删除
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
 
           {!summary ? (
             <div className="empty">选择左侧工程查看 Spec 与任务，或在工程页启动数据管线/训练。</div>
