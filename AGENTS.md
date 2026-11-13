@@ -7,7 +7,7 @@
 | 项 | 取值 |
 | --- | --- |
 | 负责人 | rs（单人 + AI 审查） |
-| 基线日期 | 2026-11-06 |
+| 基线日期 | 2026-11-13 |
 | 适用范围 | 本仓库全部代码、测试、文档、配置与生成器模板（`templates/`）；首期为 Python 控制面 + CLI + `ftflow web` 界面 + SSH 远端 agent |
 | 项目定位 | Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程（数据管线、薄封装脚本、recipe、评测、推理服务），负责调度执行、后台托管、SSH 远端执行、教师蒸馏与对比；Agent 负责规划与诊断，确定性 Runtime 执行 |
 | 本文件预算 | ≤400 行 / <32 KiB |
@@ -49,9 +49,9 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；React 19.3 + TS 5.9 + Vite 8.3（`web/`）；LLaMA-Factory（Unsloth 顺延 M8）；Podman 6.1.4；OpenSSH；教师 OpenAI 兼容 + Anthropic Messages（2026-11-05 实测 2 条）；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：531 passed、1 skipped（容器集成需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：708 passed、1 skipped，截至 2026-11-13（容器需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit`；`scripts/fitness_check.sh`：退出码 0 | 重跑看退出码 |
-| 运行 | `uv run ftflow <子命令>`；命令清单与参数见根 `README.md` 与 `--help`；退出码 0（`verify` 契约破坏 12；预算超限 14；教师失败 15；质量门未过 5；需审批 6；起跑预检不过 10；远端不可达 13；并发 17；指纹或版本不符 18） | 重跑看退出码 |
+| 运行 | `uv run ftflow <子命令>`；命令见 `README.md` 与 `--help`；退出码 0（5 质量门未过、6 需审批、10 预检不过、12 verify 契约破坏、13 远端不可达、14 预算超限、15 教师失败、17 并发、18 指纹/版本不符、30 会话不存在、31 状态非法、32 审批已决） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB；python 3.15.1 / node 26.12.0 / uv 0.13.1 / git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |

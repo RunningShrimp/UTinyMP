@@ -160,6 +160,14 @@ uv run ftflow agent data demo --collect --approve   # 单次 > 2 GB 或付费来
 人工确认（或 `--yes`）：改前留快照（旧 Spec、旧管线、旧数据集），改后写审计
 `experiments/agent/audit.jsonl`（提案 id、批准时间、命令、产物哈希）。
 
+对话式工作流（M1，规格与冻结契约见 [docs/spec/modules/11-chat.md](docs/spec/modules/11-chat.md)）：对话框里描述训练诉求，agent 走「澄清 → 简报确认 → 工程生成 → 部署起训」最小闭环，审批红线与 CLI 完全一致。
+
+```bash
+uv run ftflow chat                        # 交互 REPL：首条输入新建会话，接管旧会话加 --cid
+uv run ftflow chat send --new "把客服工单分类微调到 exact-match 0.6 以上"   # 非交互：新建会话并发出首条诉求
+uv run ftflow chat list                   # 列出最近会话（state/stage）
+```
+
 控制面与前端：
 
 ```bash
@@ -176,7 +184,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
 
 ## 开发
 

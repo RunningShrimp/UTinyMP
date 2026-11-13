@@ -15,6 +15,7 @@
 | [08](08-distill.md) | 蒸馏 | 7 | M6 | `src/ftflow/runtime/distill.py` `templates/project/distill/` | 02 数据、00 平台 |
 | [09](09-remote.md) | 远程部署 | 6 | M5 | `src/ftflow/deploy/remote.py` | 04 执行、06 后台 |
 | [10](10-gui.md) | 本地界面 | 6 | M7 | `web/` `src/ftflow/api/app.py` | 全部后端模块 |
+| [11](11-chat.md) | 对话式训练工作流 | — | M1(11e)+后续 | `src/ftflow/core/chat.py` `src/ftflow/agent/planner.py` `src/ftflow/agent/tools.py` `web/src/components/ChatView.tsx` | 全部既有模块（复用执行/生成/部署） |
 
 ```mermaid
 graph LR
@@ -33,6 +34,14 @@ graph LR
   07 --> 10
   08 --> 10
   09 --> 10
+  01 --> 11-chat[11 对话工作流]
+  04 --> 11-chat
+  05 --> 11-chat
+  06 --> 11-chat
+  07 --> 11-chat
+  08 --> 11-chat
+  09 --> 11-chat
+  10 --> 11-chat
 ```
 
 ## 怎么用
