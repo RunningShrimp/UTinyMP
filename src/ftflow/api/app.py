@@ -35,8 +35,17 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ftflow import __version__
-from ftflow.agent import planner
-from ftflow.core import chat, generator, hardware, jobs, logs, runner
+from ftflow.agent import collect as agent_collect
+from ftflow.agent import planner, proposals, search, tools
+from ftflow.agent.apply import EXIT_LEAK
+from ftflow.agent.tools import (
+    TOOL_AUDIT_RUN,
+    TOOL_DATA_COLLECT,
+    TOOL_DATA_SEARCH,
+    TOOL_DATA_SELECT,
+    TOOL_PLAN_CREATE,
+)
+from ftflow.core import chat, generator, hardware, jobs, logs, runner, workspace
 from ftflow.core.chat import (
     EVENT_APPROVAL_REQUESTED,
     EVENT_MESSAGE_APPENDED,
@@ -50,9 +59,13 @@ from ftflow.core.errors import (
     ERROR_HOST_KEY_MISMATCH,
     ERROR_HOST_KEY_UNCONFIRMED,
     ERROR_INVALID_STATE,
+    EXIT_APPROVAL,
     EXIT_APPROVAL_DECIDED,
+    EXIT_CONFIG,
     EXIT_CONVERSATION_NOT_FOUND,
     EXIT_INVALID_STATE,
+    EXIT_PARSE,
+    EXIT_SOURCE,
     FtwError,
 )
 from ftflow.core.spec import SpecError, load_project, validate_mapping
@@ -136,6 +149,52 @@ class TargetDeployRequest(BaseModel):
     port: int = Field(default=0, ge=0, le=65535)
     force: bool = False
     unit: str = Field(default="auto", pattern="^(auto|systemd|nohup)$")
+
+
+class PlanCreateRequest(BaseModel):
+    """新建任务计划（09 §4 plan.create 行；字段约束以 agent/tools 注册表为唯一校验处）。"""
+
+    conversation_id: str
+    brief: dict[str, Any] = Field(default_factory=dict)
+    constraints: dict[str, Any] | None = None
+
+
+class DatasetSearchRequest(BaseModel):
+    """数据集搜索（09 §4 data.search 行；query/limit/来源枚举由注册表校验）。"""
+
+    query: str
+    source: str = "modelscope"
+    limit: int = 20
+    license_allow: list[str] | None = None
+
+
+class DatasetSelectionRequest(BaseModel):
+    """候选勾选（09 §4 data.select 行）。"""
+
+    candidate_ids: list[str]
+
+
+class DatasetCollectRequest(BaseModel):
+    """收集（09 §4 data.collect 行；幂等键走 Idempotency-Key 头，进工具参数）。"""
+
+    manifest_ref: str
+    yes: bool = False
+    max_bytes: int | None = None
+
+
+class DatasetSplitRequest(BaseModel):
+    """划分提案（02-data §4 / ADR-0018；strategy 枚举与 proposals.SPLIT_STRATEGIES 同源）。"""
+
+    strategy: Literal["random", "stratified", "temporal", "by_source"]
+    ratios: dict[str, float] | None = None
+    key_field: str | None = None
+    seed: int = proposals.DEFAULT_SEED
+
+
+class AuditRunRequest(BaseModel):
+    """泄漏审计（09 §4 audit.run 行；阈值未参数化，路由不透出）。"""
+
+    require_splits: bool = True
 
 # Problem Details 的错误分类：type 用稳定 URN 指明错误类别（RFC 9457 §3.1）。
 PROBLEM_TYPES: dict[int, str] = {
@@ -763,6 +822,112 @@ async def _stream_chat_events(root: Path, cid: str, last_id: int) -> AsyncIterat
             yield ": ping\n\n"
             last_ping = time.monotonic()
         await asyncio.sleep(LOG_POLL_SECONDS)
+
+
+# ---------------------------------------------------------------- 数据域（11b）
+#
+# 计划 / 搜索 / 收集 / 划分 / 版本 / 审计的 HTTP 面（00-overview §4.3 计划与数据
+# 清单、02-data §6 命名）。路由体包 agent/tools 注册表工具：参数 schema、档位
+# 与执行逻辑都以注册表为唯一事实源（AGENTS §3.2、§3.5 #2），本层只做协议转换。
+# 两处例外（交付说明已记录）：
+# - data.search 的候选卡片从落盘清单回读（agent/search/ 是事实源，总览 §4.1
+#   双轨），requires_confirm 等字段才不会被工具的消息视图裁掉；
+# - data.split.propose 的路由契约带 seed（02-data §4），09 §4 工具行没有该字段
+#   （注册表 extra=forbid 收不下），经 proposals.split_proposal 直调。
+# 事件发射（plan.task.created 等 02-data §6 清单）归 11d（ADR-0019），本批不实现。
+
+# 数据域错误码 → (HTTP 状态, Problem type URN)（09 §7）：2/3 配置与解析 → 422；
+# 4 来源不可达 → 502 upstream；6 需审批 → 409 专用 URN；11 泄漏 → 409 conflict；
+# 其余码 500 兜底。既有路由的 FtwError 行为不受影响（全局 handler 不改）。
+DATA_PROBLEM_MAP: dict[int, tuple[int, str | None]] = {
+    EXIT_CONFIG: (422, None),
+    EXIT_PARSE: (422, None),
+    EXIT_SOURCE: (502, None),
+    EXIT_APPROVAL: (409, "urn:ftflow:error:approval-required"),
+    EXIT_LEAK: (409, None),
+}
+
+
+def _data_problem(root: Path, request: Request, exc: FtwError) -> JSONResponse:
+    """数据域 FtwError → Problem Details：ToolParamError 的字段级错误随 errors 透出。"""
+    status, type_uri = DATA_PROBLEM_MAP.get(exc.code, (500, None))
+    body = _problem_body(status, _scrub(root, exc.message), request.url.path, type_uri=type_uri)
+    if exc.hint:
+        body["hint"] = exc.hint
+    errors = getattr(exc, "errors", None)
+    if errors:
+        body["errors"] = errors
+    return JSONResponse(status_code=status, content=body)
+
+
+def _plan_payload_at(path: Path) -> dict[str, Any]:
+    """读一份计划 yaml；坏文件是服务端故障，按 422 摊开说，不静默跳过。"""
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise HTTPException(status_code=422, detail=f"计划无法解析：{exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="计划文件顶层必须是映射")
+    return payload
+
+
+def _plan_file(root: Path, name: str, plan_id: str) -> Path:
+    """计划文件定位：id 形状不对或文件不在都按 404（资源寻址口径，同 _project_dir）。"""
+    if not planner.PLAN_NAME_PATTERN.fullmatch(plan_id):
+        raise HTTPException(status_code=404, detail=f"计划不存在：{plan_id}")
+    path = planner.plans_dir(root, name) / f"{plan_id}.yaml"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"计划不存在：{plan_id}")
+    return path
+
+
+def _plan_view(
+    root: Path, path: Path, payload: Mapping[str, Any], *, replayed: bool
+) -> dict[str, Any]:
+    """计划 → create 响应形状（plan_id/path/stages/diff；09 §4 返回列 + 总览 §4.3）。"""
+    stages = payload.get("stages")
+    return {
+        "plan_id": str(payload.get("plan_id") or path.stem),
+        "path": path.relative_to(root).as_posix(),
+        "stages": [
+            str(stage.get("id")) for stage in stages or [] if isinstance(stage, Mapping)
+        ],
+        "diff": None,
+        "replayed": replayed,
+    }
+
+
+def _search_payload(root: Path, search_id: str) -> dict[str, Any]:
+    """候选清单 yaml → 响应：卡片全量透传（含 requires_confirm，02-data §3）。"""
+    _path, payload = search.load_candidates(root, search_id)
+    candidates = [card for card in payload.get("candidates") or [] if isinstance(card, Mapping)]
+    return {
+        "search_id": search_id,
+        "query": payload.get("query"),
+        "source": payload.get("source"),
+        "candidates": [dict(card) for card in candidates],
+        "excluded_deny": [str(item) for item in payload.get("excluded_deny") or []],
+    }
+
+
+def _search_file_or_404(root: Path, search_id: str) -> None:
+    """候选清单寻址检查：id 形状不对或文件不在都 404，越界读不到 agent/search/ 之外。"""
+    if not search.SEARCH_ID_PATTERN.fullmatch(search_id):
+        raise HTTPException(status_code=404, detail=f"候选清单不存在：{search_id}")
+    if not (search.candidate_dir(root) / f"{search_id}.yaml").is_file():
+        raise HTTPException(status_code=404, detail=f"候选清单不存在：{search_id}")
+
+
+def _split_section(path: Path) -> dict[str, Any] | None:
+    """dataset.yaml 的 split 段；文件缺失或没写 split 段返回 None（不猜）。"""
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    split = payload.get("split")
+    return dict(split) if isinstance(split, dict) else None
 
 
 # ---------------------------------------------------------------- 应用装配
@@ -1510,6 +1675,286 @@ def create_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
+
+    # ------------------------------------------------------------ 数据域（11b）
+    #
+    # 计划 / 搜索 / 收集 / 划分 / 版本 / 审计（00-overview §4.3、02-data §6）。
+    # 写口与其他域同一契约：必须带 Idempotency-Key（任务清单指定的四条）；工程
+    # 不存在沿 _project_dir 的 404 口径；工具失败经 _data_problem 按 09 §7 映射。
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/plans", status_code=202)
+    def create_plan(name: str, payload: PlanCreateRequest, request: Request) -> JSONResponse:
+        """新建任务计划（02-data §2 / REQ-TASK-001）：同键重放返回同一份计划。"""
+        _project_dir(root, name)
+        key = _idempotency_key(request)
+        scope = f"plan:create:{name}"
+        found, plan_id = jobs.idempotency_lookup(root, scope, key)
+        if found and plan_id is not None:
+            path = _plan_file(root, name, str(plan_id))
+            view = _plan_view(root, path, _plan_payload_at(path), replayed=True)
+            return JSONResponse(status_code=200, content=view)
+        if found or not jobs.idempotency_claim(root, scope, key):
+            return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        params: dict[str, Any] = {
+            "conversation_id": payload.conversation_id,
+            "project": name,
+            "brief": payload.brief,
+            "constraints": payload.constraints or {},
+        }
+        try:
+            result = tools.run_tool(TOOL_PLAN_CREATE, params, executors={"root": root})
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return _data_problem(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, str(result["plan_id"]))
+        path = root / str(result["path"])
+        return JSONResponse(
+            status_code=202,
+            content=_plan_view(root, path, _plan_payload_at(path), replayed=False),
+        )
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/plans")
+    def list_plans(name: str) -> dict[str, Any]:
+        """计划列表：id/status/created 摘要；全文走详情接口。"""
+        _project_dir(root, name)
+        directory = planner.plans_dir(root, name)
+        rows: list[dict[str, Any]] = []
+        if directory.is_dir():
+            for path in sorted(directory.glob("plan-v*.yaml")):
+                if not planner.PLAN_NAME_PATTERN.fullmatch(path.stem):
+                    continue
+                payload = _plan_payload_at(path)
+                rows.append(
+                    {
+                        "plan_id": path.stem,
+                        "status": str(payload.get("status") or ""),
+                        "created_at": str(payload.get("generated_at") or ""),
+                    }
+                )
+        return {"plans": rows, "count": len(rows)}
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/plans/{{plan_id}}")
+    def plan_detail(name: str, plan_id: str) -> dict[str, Any]:
+        """单份计划全文（02-data §2：阶段卡片渲染的数据源）。"""
+        _project_dir(root, name)
+        path = _plan_file(root, name, plan_id)
+        return _plan_payload_at(path)
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/plans/{{plan_id}}/confirm")
+    def confirm_plan(name: str, plan_id: str, request: Request) -> JSONResponse:
+        """确认计划（09 §4 plan.confirm）：scope=plan:{plan_id}，重放 replayed=true
+        （planner 内建）；已被取代的计划 409，资源不存在 404。
+        直调 planner.confirm_plan：注册表工具的返回形状（09 §4 {plan_id, active}）
+        面向会话消息、不含 replayed，而路由契约要求它（第三处协议转换例外）。"""
+        _project_dir(root, name)
+        _plan_file(root, name, plan_id)
+        current = _plan_payload_at(planner.plans_dir(root, name) / f"{plan_id}.yaml")
+        if str(current.get("status")) == planner.PLAN_STATUS_SUPERSEDED:
+            return _problem_response(request, 409, f"计划 {plan_id} 已被更新版本取代，不能再确认")
+        key = _idempotency_key(request)
+        try:
+            result = planner.confirm_plan(
+                root, project=name, plan_id=plan_id, idempotency_key=key
+            )
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        return JSONResponse(status_code=200, content=result)
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/datasets/searches", status_code=202)
+    def create_dataset_search(
+        name: str, payload: DatasetSearchRequest, request: Request
+    ) -> JSONResponse:
+        """数据集搜索（02-data §3，只读元数据）：同键重放返回同一份候选清单；
+        卡片含 requires_confirm（license unknown 强确认，开放问题 #6 裁决）。"""
+        _project_dir(root, name)
+        key = _idempotency_key(request)
+        scope = f"data:search:{name}"
+        found, search_id = jobs.idempotency_lookup(root, scope, key)
+        if found and search_id is not None:
+            _search_file_or_404(root, str(search_id))
+            body = _search_payload(root, str(search_id))
+            body["replayed"] = True
+            return JSONResponse(status_code=200, content=body)
+        if found or not jobs.idempotency_claim(root, scope, key):
+            return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        params: dict[str, Any] = {
+            "query": payload.query,
+            "source": payload.source,
+            "limit": payload.limit,
+            "license_allow": payload.license_allow,
+        }
+        try:
+            result = tools.run_tool(TOOL_DATA_SEARCH, params, executors={"root": root})
+            # 响应从落盘清单回读：requires_confirm 等卡片字段以文件为准（不裁剪）
+            fresh_id = str(result["search_id"])
+            body = _search_payload(root, fresh_id)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return _data_problem(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, fresh_id)
+        return JSONResponse(status_code=202, content=body)
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/datasets/searches/{{search_id}}")
+    def dataset_search_detail(name: str, search_id: str) -> dict[str, Any]:
+        """候选清单回读（candidates-*.yaml 是事实源，总览 §4.1 双轨）。"""
+        _project_dir(root, name)
+        _search_file_or_404(root, search_id)
+        return _search_payload(root, search_id)
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/datasets/searches/{{search_id}}/selections")
+    def select_dataset_candidates(
+        name: str, search_id: str, payload: DatasetSelectionRequest, request: Request
+    ) -> JSONResponse:
+        """勾选候选 → datasets/source/collect.yaml（沿用现有收集清单格式，02-data §3）；
+        阈值/付费/体积未知只给 advisory 标记，硬审批在 collect 收口。"""
+        _project_dir(root, name)
+        _search_file_or_404(root, search_id)
+        try:
+            result = tools.run_tool(
+                TOOL_DATA_SELECT,
+                {
+                    "search_id": search_id,
+                    "candidate_ids": payload.candidate_ids,
+                    "project": name,
+                },
+                executors={"root": root},
+            )
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        return JSONResponse(status_code=200, content=result)
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/datasets/collect", status_code=202)
+    def collect_datasets(
+        name: str, payload: DatasetCollectRequest, request: Request
+    ) -> JSONResponse:
+        """收集（≤阈值同步执行，M1 口径）：阈值/付费/体积未知且未带 yes →
+        409 + approval-required（码 6 语义，09 §7），带 reason 与 total_est_bytes；
+        结构化字段来自 collect.plan_collect 预检（只读，与执行同一口径）。"""
+        project_dir = _project_dir(root, name)
+        key = _idempotency_key(request)
+        manifest = Path(payload.manifest_ref)
+        if manifest.is_absolute():
+            raise HTTPException(status_code=422, detail="manifest_ref 必须是工程内相对路径")
+        manifest_path = (project_dir / manifest).resolve()
+        if not manifest_path.is_relative_to(project_dir.resolve()):
+            raise HTTPException(
+                status_code=422, detail=f"manifest_ref 越出工程目录：{payload.manifest_ref}"
+            )
+        try:
+            specs = agent_collect.load_manifest(manifest_path)
+            # 预检用执行侧同一阈值（max_bytes 只许收紧 2 GB 红线，collect 同口径）：
+            # 不然收紧后的审批会漏过 409 结构化字段，落进通用错误路径。
+            limit = (
+                min(payload.max_bytes, agent_collect.SIZE_LIMIT_BYTES)
+                if payload.max_bytes is not None and payload.max_bytes > 0
+                else agent_collect.SIZE_LIMIT_BYTES
+            )
+            plan = agent_collect.plan_collect(specs, project_dir, limit=limit)
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        if plan.approvals and not payload.yes:
+            reason = "；".join(f"{source_id}：{reason}" for source_id, reason in plan.approvals)
+            # 体积合计口径同 select_candidates：有未知体积就给 None，不猜一个总数
+            known_sizes = [size for size in plan.sizes.values() if size is not None]
+            body = _problem_body(
+                409,
+                f"以下来源需要审批：{reason}",
+                request.url.path,
+                type_uri="urn:ftflow:error:approval-required",
+            )
+            body["reason"] = reason
+            body["total_est_bytes"] = (
+                sum(known_sizes) if len(known_sizes) == len(plan.sizes) else None
+            )
+            body["hint"] = "确认成本后带 yes=true 重试"
+            return JSONResponse(status_code=409, content=body)
+        try:
+            result = tools.run_tool(
+                TOOL_DATA_COLLECT,
+                {
+                    "project": name,
+                    "manifest_ref": payload.manifest_ref,
+                    "idempotency_key": key,
+                    "yes": payload.yes,
+                    "max_bytes": payload.max_bytes,
+                },
+                executors={"root": root},
+            )
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        body = {**result, "audit_ref": f"agent/audit/{name}.jsonl"}
+        return JSONResponse(status_code=202, content=body)
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/datasets/splits")
+    def propose_split(name: str, payload: DatasetSplitRequest, request: Request) -> JSONResponse:
+        """划分提案（02-data §4 / ADR-0018）：只写 proposals/，datasets/ 一个字节不动
+        （G-CHAT-004 场景 A 的执行侧前提）；ratios/strategy/key_field 校验在
+        proposals._checked_split（与 build_data 模板同口径）。"""
+        project_dir = _project_dir(root, name)
+        ratios = payload.ratios
+        try:
+            proposal = proposals.split_proposal(
+                project_dir,
+                strategy=payload.strategy,
+                ratios=ratios,
+                key_field=payload.key_field,
+                seed=payload.seed,
+            )
+            preview = proposals.split_preview_counts(
+                project_dir, ratios if ratios else dict(proposals.DEFAULT_RATIOS)
+            )
+            diff = (proposals.proposal_dir(project_dir) / proposals.SPLIT_DIFF).read_text(
+                encoding="utf-8"
+            )
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        proposal_path = proposals.proposal_dir(project_dir) / proposals.SPLIT_PROPOSAL
+        return JSONResponse(
+            status_code=200,
+            content={
+                "proposal_id": str(proposal.get("proposal_id") or ""),
+                "path": proposal_path.relative_to(root).as_posix(),
+                "diff": diff,
+                "preview_counts": preview,
+                "requires_approval": True,
+            },
+        )
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/datasets/versions")
+    def list_dataset_versions(name: str) -> dict[str, Any]:
+        """数据版本清单（§6.7 #2 可追溯）：processed/ 下 vNNN + 各 dataset.yaml 的
+        split 段摘要；current 取质量报告登记的版本（不在了返回 None，不猜）。"""
+        project_dir = _project_dir(root, name)
+        base = project_dir / "datasets" / "processed"
+        rows: list[dict[str, Any]] = []
+        if base.is_dir():
+            for path in sorted(base.iterdir()):
+                if not path.is_dir():
+                    continue
+                rows.append({"version": path.name, "split": _split_section(path / "dataset.yaml")})
+        return {"versions": rows, "current": workspace.data_version(project_dir) or None}
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/audits", status_code=202)
+    def run_leakage_audit(name: str, payload: AuditRunRequest, request: Request) -> JSONResponse:
+        """泄漏审计（R2）：审计执行成功但结果不 ok（重叠≠0 / 缺分片）→ 409 conflict
+        ——09 §7 口径：11 是 CLI 退出码，HTTP 用 409 表达冲突，fail-closed 语义不变；
+        解析失败（码 3）→ 422。报告照常落 reports/leakage.json。"""
+        _project_dir(root, name)
+        try:
+            result = tools.run_tool(
+                TOOL_AUDIT_RUN,
+                {"project": name, "require_splits": payload.require_splits},
+                executors={"root": root},
+            )
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        return JSONResponse(status_code=202, content=result)
 
     # 静态前端挂在最后：/api/* 先匹配，其余路径交给 SPA 的 index.html。
     if static_dir is not None:

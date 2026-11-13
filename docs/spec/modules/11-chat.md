@@ -38,7 +38,7 @@
 
 ## 验收
 
-- M1 出口判据与验收四列表：本文件「M1 验收记录」（14 个 REQ：G-CHAT-001/002/003/005部分/006 + REQ-M1-001~009；G-CHAT-004 移 11b），已落定，替代 10-plan §4 预填表
+- M1 出口判据与验收四列表：本文件「M1 验收记录」（15 行：G-CHAT-001/002/003/004（11b 落定）/005部分/006 + REQ-M1-001~009），已落定，替代 10-plan §4 预填表
 - 判据原文：G-CHAT-xxx 见 01-conversation §7；REQ-M1-xxx 见 10-plan §0
 - 任务与批次映射：10-plan §1–§2（批次 0 前置五条 → 批次 1~6 共 16 条）
 - 门禁：每任务跑 §1.2 已转真档；批次出口判据见 10-plan §2 各批次末
@@ -58,6 +58,7 @@
 | G-CHAT-001 | 空会话发一条诉求，3 秒内 state=clarifying 且 ≥1 条 assistant 消息含缺口问题 | ✓ 冒烟复现（2026-11-13） | `tests/test_planner_clarify.py::test_g_chat_001_first_request_clarifies`、`::test_g_chat_001_clarify_rounds_fill_required_slots`；端到端证据见 smoke-m1.md |
 | G-CHAT-002 | briefing 缺 goal 确认返回 422 Problem Details，loc=`/task/brief/goal`，状态不变 | ✓ 单测+代码路径 | `tests/test_api_chat.py::test_g_chat_002_missing_goal_422` |
 | G-CHAT-003 | brief 审批通过后 `project.yaml` 含 `/task/brief`（且 `metadata.goal`/`model.id` 同步落盘）且 validate_mapping 0 错误 | ✓ 冒烟复现（2026-11-13） | `tests/test_spec_task_brief.py`（含 schema 快照断言）；端到端 project.yaml 片段见 smoke-m1.md |
+| G-CHAT-004 | data.apply 提案未决策时前后采样 `datasets/` 哈希相等且 `agent/audit/<name>.jsonl` 无新增行；批准执行后审计新增一条含提案 id 与产物 sha256（重叠注入 fail-closed 随场景 C 覆盖） | ✓（11b 落定） | `tests/test_api_data.py::test_g_chat_004_split_proposal_freezes_datasets_and_audit`、`::test_g_chat_004_confirmed_split_applies_and_audits`、`::test_g_chat_004_overlap_injection_fails_closed` |
 | G-CHAT-005（部分） | deploy failed 后收到 diagnose 结论消息，refs 含日志/`error.json`/`recovery.json` 路径，白名单外 diff 为空（150s 自动重试时限随 08 R3 延后至 11d） | ✓ 单测+代码路径 | `tests/test_chat_job_report.py::test_g_chat_005_*` |
 | G-CHAT-006 | SSE 断开 30 秒带 Last-Event-ID 重连，缺口按 chat_events.seq 补发无重复后恢复增量 | ✓ 单测+代码路径 | `tests/test_api_chat_sse.py::test_stream_reconnect_last_event_id_backfills_gap_then_resumes_increment`、`::test_stream_resumes_after_last_event_id_without_duplicates`（30s 为用户行为口径，测试以游标语义等价覆盖） |
 | REQ-M1-001 | 状态只经 ChatManager 迁移，非法迁移报错，每次迁移 +1 审计行 | ✓ 单测+代码路径 | `tests/test_chat_contract.py`、`tests/test_chat_store.py` |
@@ -70,4 +71,4 @@
 | REQ-M1-008 | deploy 走注入执行器、cmd.json 落盘、终态回填含关键数字与 refs | ✓ 冒烟复现（2026-11-13） | `tests/test_planner_execute.py`、`tests/test_chat_job_report.py`；端到端 cmd.json 见 smoke-m1.md |
 | REQ-M1-009 | 路由/事件/帧格式/task.brief schema 入冻结基线，变更走 ADR | ✓ 单测+代码路径 | 本文件「冻结契约（T-M1-05，2026-11-12）」节 + `tests/test_spec_task_brief.py` schema 快照 |
 
-> 计数勘误：10-plan §4 与本文件旧文写「13 个 REQ」，按枚举实为 14 行（5 G-CHAT + 9 REQ-M1），本表按 14 行落定。
+> 计数勘误：10-plan §4 与本文件旧文写「13 个 REQ」，按枚举实为 15 行（6 G-CHAT + 9 REQ-M1；G-CHAT-004 原移 11b，2026-11-13 随 11b 数据阶段落定入表），本表按 15 行落定。

@@ -1,0 +1,580 @@
+"""数据域 API（11b 接线层）：计划 / 搜索 / 收集 / 划分 / 版本 / 审计路由。
+
+验收面（00-overview §4.3 计划与数据清单、02-data §6）：
+- 计划域：create 202 + Idempotency-Key 重放同计划、列表/详情/confirm（重放
+  replayed=true、已被取代 409）；
+- 搜索/选择/收集：候选 requires_confirm 透传、collect.yaml 落盘、阈值未批
+  409 approval-required（reason + total_est_bytes）、带 yes 放行、重放不重拉；
+- 划分/版本/审计：提案只写 proposals/、版本 split 摘要、审计不 ok → 409
+  （09 §7：11 是 CLI 退出码，HTTP 用 409）、解析失败 422；
+- G-CHAT-004 三场景（11-chat.md M1 验收表移 11b 落定）：
+  A 提案冻结 datasets/ 与审计；B 确认执行后审计含提案 id 与产物 sha256、
+  新版本在位；C 重叠注入 fail-closed（码 11 / HTTP 409 语义）。
+
+apply 的执行入口说明：冻结契约（00 §4.3 / 02-data §6）的数据域路由清单不含
+apply 路由（执行经会话审批流或 CLI），故场景 B/C 经 agent/tools 注册表入口
+run_tool("data.apply") 驱动（批准卡 + yes 双保险），落盘与审计断言一致。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+from ftflow.agent import planner, proposals
+from ftflow.agent.tools import run_tool
+from ftflow.api.app import create_app
+from ftflow.core.errors import FtwError
+
+CID = "conv-20261113-100000-abcd"
+BRIEF = {
+    "background": "客服工单",
+    "goal": "exact-match >= 0.6",
+    "non_goals": ["多语言"],
+    "acceptance": [{"criterion": "exact-match >= 0.6", "how_to_verify": "看 summary.json"}],
+}
+SPLIT_BODY = {"strategy": "random", "ratios": {"train": 0.8, "valid": 0.1, "test": 0.1}}
+KEY_HEADERS = {"Idempotency-Key": "data-key-1"}
+
+
+def _client(root: Path) -> TestClient:
+    return TestClient(create_app(root))
+
+
+def _audit_lines(root: Path, name: str) -> list[dict[str, Any]]:
+    path = root / "agent" / "audit" / f"{name}.jsonl"
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def _hash_tree(base: Path) -> list[tuple[str, str]]:
+    """递归采样：相对路径 + 内容 sha256（G-CHAT-004 场景 A 的冻结断言）。"""
+    out: list[tuple[str, str]] = []
+    for path in sorted(base.rglob("*")):
+        if path.is_file():
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            out.append((path.relative_to(base).as_posix(), digest))
+    return out
+
+
+def _write_source(tmp_path: Path, name: str = "flow.jsonl", size_hint: str = "a") -> Path:
+    source = tmp_path / name
+    source.write_text('{"question": "q", "answer": "' + size_hint * 8 + '"}\n', encoding="utf-8")
+    return source
+
+
+def _search_local(client: TestClient, source: Path) -> dict[str, Any]:
+    response = client.post(
+        "/api/projects/demo/datasets/searches",
+        headers=KEY_HEADERS,
+        json={"query": str(source), "source": "local"},
+    )
+    assert response.status_code == 202
+    return response.json()
+
+
+# --- 计划域（POST/GET /plans、confirm；02-data §2） ------------------------------
+
+
+def test_plan_create_202_and_same_key_replays_same_plan(demo: Path) -> None:
+    """create 202 返回 plan_id/path/stages；同键重放 200 + replayed=true 同计划。"""
+    root = demo.parent.parent
+    client = _client(root)
+    body = {"conversation_id": CID, "brief": BRIEF}
+    first = client.post("/api/projects/demo/plans", headers=KEY_HEADERS, json=body)
+    assert first.status_code == 202
+    payload = first.json()
+    assert payload["plan_id"] == "plan-v001"
+    assert payload["replayed"] is False
+    assert payload["stages"] == ["clarify", "data", "profile", "split-audit", "ready"]
+    assert payload["diff"] is None
+    plan_path = root / payload["path"]
+    assert plan_path.is_file()
+    on_disk = yaml.safe_load(plan_path.read_text(encoding="utf-8"))
+    assert on_disk["kind"] == "TaskPlan" and on_disk["status"] == "draft"
+    assert any(row["action"] == "plan.create" for row in _audit_lines(root, "demo"))
+    replay = client.post("/api/projects/demo/plans", headers=KEY_HEADERS, json=body)
+    assert replay.status_code == 200
+    replayed = replay.json()
+    assert replayed["replayed"] is True
+    assert replayed["plan_id"] == payload["plan_id"]
+    assert replayed["stages"] == payload["stages"]
+
+
+def test_plan_create_requires_key_project_and_goal(demo: Path) -> None:
+    """缺幂等键 400；工程不存在 404；简报缺 goal → 422（码 2 的 validation 语义）。"""
+    client = _client(demo.parent.parent)
+    assert (
+        client.post("/api/projects/demo/plans", json={"conversation_id": CID, "brief": BRIEF})
+        .status_code
+        == 400
+    )
+    missing = client.post(
+        "/api/projects/nope/plans",
+        headers=KEY_HEADERS,
+        json={"conversation_id": CID, "brief": BRIEF},
+    )
+    assert missing.status_code == 404
+    no_goal = client.post(
+        "/api/projects/demo/plans",
+        headers=KEY_HEADERS,
+        json={"conversation_id": CID, "brief": {"background": "没有目标"}},
+    )
+    assert no_goal.status_code == 422
+    assert "goal" in no_goal.json()["detail"]
+
+
+def test_plan_list_and_detail(demo: Path) -> None:
+    """列表给 id/status/created 摘要；详情给全文；不存在 404（含形状非法 id）。"""
+    client = _client(demo.parent.parent)
+    created = client.post(
+        "/api/projects/demo/plans",
+        headers=KEY_HEADERS,
+        json={"conversation_id": CID, "brief": BRIEF},
+    )
+    plan_id = created.json()["plan_id"]
+    listing = client.get("/api/projects/demo/plans").json()
+    assert listing["count"] == 1
+    assert listing["plans"][0]["plan_id"] == plan_id
+    assert listing["plans"][0]["status"] == "draft"
+    assert listing["plans"][0]["created_at"]
+    detail = client.get(f"/api/projects/demo/plans/{plan_id}")
+    assert detail.status_code == 200
+    assert detail.json()["kind"] == "TaskPlan"
+    assert len(detail.json()["stages"]) == 5
+    for stage in detail.json()["stages"]:
+        assert stage["req_id"] and stage["acceptance"].startswith("Given")
+    assert client.get("/api/projects/demo/plans/plan-v999").status_code == 404
+    assert client.get("/api/projects/demo/plans/not-a-plan").status_code == 404
+
+
+def test_plan_confirm_replay_and_superseded_conflict(demo: Path) -> None:
+    """confirm 200 active；同键重放 replayed=true（planner 内建）；已被取代 409。"""
+    root = demo.parent.parent
+    client = _client(root)
+    headers = {"Idempotency-Key": "confirm-1"}
+    first = client.post(
+        "/api/projects/demo/plans",
+        headers=KEY_HEADERS,
+        json={"conversation_id": CID, "brief": BRIEF},
+    ).json()
+    confirmed = client.post(f"/api/projects/demo/plans/{first['plan_id']}/confirm", headers=headers)
+    assert confirmed.status_code == 200
+    assert confirmed.json() == {"plan_id": "plan-v001", "active": True, "replayed": False}
+    assert planner.active_plan(root, "demo")["plan_id"] == "plan-v001"
+    replay = client.post(f"/api/projects/demo/plans/{first['plan_id']}/confirm", headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["replayed"] is True
+    # 再建一份并确认：active 交接，v1 让位 superseded；再确认 v1 → 409
+    second = client.post(
+        "/api/projects/demo/plans",
+        headers={"Idempotency-Key": "plan-key-2"},
+        json={"conversation_id": CID, "brief": BRIEF},
+    ).json()
+    assert second["plan_id"] == "plan-v002"
+    confirmed_v2 = client.post(
+        "/api/projects/demo/plans/plan-v002/confirm", headers={"Idempotency-Key": "confirm-2"}
+    )
+    assert confirmed_v2.status_code == 200
+    assert planner.active_plan(root, "demo")["plan_id"] == "plan-v002"
+    stale = client.post(
+        "/api/projects/demo/plans/plan-v001/confirm", headers={"Idempotency-Key": "confirm-3"}
+    )
+    assert stale.status_code == 409
+    assert stale.json()["type"] == "urn:ftflow:error:conflict"
+    assert client.post(
+        "/api/projects/demo/plans/plan-v042/confirm", headers={"Idempotency-Key": "confirm-4"}
+    ).status_code == 404
+
+
+# --- 搜索 / 选择 / 收集（02-data §3；REQ-DATA-101） -------------------------------
+
+
+def test_dataset_search_local_202_replay_and_detail(demo: Path, tmp_path: Path) -> None:
+    """local 搜索：候选卡 requires_confirm 透传（license unknown 强确认）；同键重放
+    200 同 search_id；详情从落盘清单回读；形状非法 id 404。"""
+    source = _write_source(tmp_path)
+    client = _client(demo.parent.parent)
+    first = client.post(
+        "/api/projects/demo/datasets/searches",
+        headers=KEY_HEADERS,
+        json={"query": str(source), "source": "local"},
+    )
+    assert first.status_code == 202
+    payload = first.json()
+    assert payload["source"] == "local"
+    card = payload["candidates"][0]
+    assert card["requires_confirm"] is True
+    assert card["license"] == "unknown"
+    assert card["est_bytes"] == source.stat().st_size
+    assert "replayed" not in payload  # 202 是首次执行，重放才是 200 + replayed=true
+    replay = client.post(
+        "/api/projects/demo/datasets/searches",
+        headers=KEY_HEADERS,
+        json={"query": str(source), "source": "local"},
+    )
+    assert replay.status_code == 200
+    assert replay.json()["replayed"] is True
+    assert replay.json()["search_id"] == payload["search_id"]
+    assert replay.json()["candidates"] == payload["candidates"]
+    detail = client.get(f"/api/projects/demo/datasets/searches/{payload['search_id']}")
+    assert detail.status_code == 200
+    assert detail.json()["candidates"] == payload["candidates"]
+    ghost = client.get("/api/projects/demo/datasets/searches/candidates-19700101-000000-dead")
+    assert ghost.status_code == 404
+    assert client.get("/api/projects/demo/datasets/searches/%2e%2e").status_code == 404
+
+
+def test_dataset_search_validations(demo: Path) -> None:
+    """缺键 400；工程不存在 404；limit=0 与未知来源 → 422（注册表 schema 收口）。"""
+    client = _client(demo.parent.parent)
+    assert client.post(
+        "/api/projects/demo/datasets/searches", json={"query": "x", "source": "local"}
+    ).status_code == 400
+    assert client.post(
+        "/api/projects/nope/datasets/searches",
+        headers=KEY_HEADERS,
+        json={"query": "x", "source": "local"},
+    ).status_code == 404
+    bad_limit = client.post(
+        "/api/projects/demo/datasets/searches",
+        headers=KEY_HEADERS,
+        json={"query": "x", "source": "local", "limit": 0},
+    )
+    assert bad_limit.status_code == 422
+    assert "limit" in bad_limit.json()["detail"]
+    bad_source = client.post(
+        "/api/projects/demo/datasets/searches",
+        headers=KEY_HEADERS,
+        json={"query": "x", "source": "huggingface"},
+    )
+    assert bad_source.status_code == 422
+
+
+def test_selection_writes_collect_manifest(demo: Path, tmp_path: Path) -> None:
+    """勾选 → datasets/source/collect.yaml（现有收集清单格式）；未知候选 422。"""
+    source = _write_source(tmp_path)
+    client = _client(demo.parent.parent)
+    found = _search_local(client, source)
+    candidate_id = found["candidates"][0]["id"]
+    selected = client.post(
+        f"/api/projects/demo/datasets/searches/{found['search_id']}/selections",
+        json={"candidate_ids": [candidate_id]},
+    )
+    assert selected.status_code == 200
+    body = selected.json()
+    assert body["collect_ref"] == "datasets/source/collect.yaml"
+    assert body["requires_approval"] is False
+    assert body["reason"] is None
+    manifest_path = demo / "datasets" / "source" / "collect.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["search_id"] == found["search_id"]
+    assert manifest["sources"][0]["type"] == "local"
+    missing = client.post(
+        f"/api/projects/demo/datasets/searches/{found['search_id']}/selections",
+        json={"candidate_ids": ["no-such-candidate"]},
+    )
+    assert missing.status_code == 422
+    assert client.post(
+        "/api/projects/demo/datasets/searches/candidates-19700101-000000-dead/selections",
+        json={"candidate_ids": ["x"]},
+    ).status_code == 404
+
+
+def test_collect_runs_sync_replay_and_409_approval(demo: Path, tmp_path: Path) -> None:
+    """收集：≤阈值同步执行（M1 口径）返回 collected 与审计引用；同键重放不重拉；
+    收紧阈值未带 yes → 409 approval-required + reason + total_est_bytes，未落一字节。"""
+    source = _write_source(tmp_path)
+    client = _client(demo.parent.parent)
+    found = _search_local(client, source)
+    selected = client.post(
+        f"/api/projects/demo/datasets/searches/{found['search_id']}/selections",
+        json={"candidate_ids": [found["candidates"][0]["id"]]},
+    ).json()
+    assert selected["total_est_bytes"] == source.stat().st_size
+    denied = client.post(
+        "/api/projects/demo/datasets/collect",
+        headers={"Idempotency-Key": "collect-denied"},
+        json={"manifest_ref": "datasets/source/collect.yaml", "max_bytes": 1},
+    )
+    assert denied.status_code == 409
+    body = denied.json()
+    assert body["type"] == "urn:ftflow:error:approval-required"
+    assert "超过" in body["reason"]
+    assert body["total_est_bytes"] == source.stat().st_size
+    source_dirs = [p for p in (demo / "datasets" / "source").iterdir() if p.is_dir()]
+    assert source_dirs == []  # 审批拒绝：一个字节都没落地
+    before = len(_audit_lines(demo.parent.parent, "demo"))
+    allowed = client.post(
+        "/api/projects/demo/datasets/collect",
+        headers=KEY_HEADERS,
+        json={"manifest_ref": "datasets/source/collect.yaml", "yes": True, "max_bytes": 1},
+    )
+    assert allowed.status_code == 202
+    collected = allowed.json()
+    assert len(collected["collected"]) == 1
+    assert collected["audit_ref"] == "agent/audit/demo.jsonl"
+    target = demo / "datasets" / "source" / collected["collected"][0]
+    assert (target / source.name).is_file()
+    audit_rows = _audit_lines(demo.parent.parent, "demo")
+    assert len(audit_rows) == before + 1  # 收集审计只增一行（勾选已先行审计）
+    assert audit_rows[-1]["action"] == "collect"
+    assert [item["id"] for item in audit_rows[-1]["sources"]] == collected["collected"]
+    replay = client.post(
+        "/api/projects/demo/datasets/collect",
+        headers=KEY_HEADERS,
+        json={"manifest_ref": "datasets/source/collect.yaml", "yes": True, "max_bytes": 1},
+    )
+    assert replay.status_code == 202
+    assert replay.json()["collected"] == collected["collected"]
+    source_dirs = [p for p in (demo / "datasets" / "source").iterdir() if p.is_dir()]
+    assert source_dirs == [target]  # 重放没有第二个来源目录
+
+
+def test_collect_paid_source_needs_approval_and_guard(demo: Path, tmp_path: Path) -> None:
+    """付费来源未批 → 409（reason 含付费）；manifest_ref 绝对路径/越界/缺失 → 422。"""
+    source = _write_source(tmp_path, "paid.jsonl")
+    manifest = demo / "datasets" / "source" / "collect.yaml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(
+        yaml.safe_dump(
+            {"sources": [{"id": "paid", "type": "local", "path": str(source), "paid": True}]},
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    client = _client(demo.parent.parent)
+    denied = client.post(
+        "/api/projects/demo/datasets/collect",
+        headers=KEY_HEADERS,
+        json={"manifest_ref": "datasets/source/collect.yaml"},
+    )
+    assert denied.status_code == 409
+    assert "付费" in denied.json()["reason"]
+    assert denied.json()["total_est_bytes"] == source.stat().st_size
+    for bad_ref in (str(manifest), "../../outside.yaml", "datasets/source/missing.yaml"):
+        response = client.post(
+            "/api/projects/demo/datasets/collect",
+            headers=KEY_HEADERS,
+            json={"manifest_ref": bad_ref, "yes": True},
+        )
+        assert response.status_code == 422, bad_ref
+    assert [p for p in (demo / "datasets" / "source").iterdir() if p.is_dir()] == []
+
+
+# --- 划分 / 版本 / 审计（02-data §4~§5；REQ-DATA-104） ----------------------------
+
+
+def test_split_propose_route_writes_proposal_only(demo: Path) -> None:
+    """划分提案 200：proposal_id/diff/preview_counts 齐全，只写 proposals/。"""
+    client = _client(demo.parent.parent)
+    created = client.post("/api/projects/demo/datasets/splits", json=SPLIT_BODY)
+    assert created.status_code == 200
+    body = created.json()
+    assert body["requires_approval"] is True
+    assert body["preview_counts"]["train"] > 0
+    assert sum(body["preview_counts"].values()) > 0
+    proposal = yaml.safe_load((demo.parent.parent / body["path"]).read_text(encoding="utf-8"))
+    assert proposal["kind"] == "SplitProposal"
+    assert proposal["proposal_id"] == body["proposal_id"]
+    assert body["diff"].startswith("---") or "一致" in body["diff"]
+    bad_ratios = client.post(
+        "/api/projects/demo/datasets/splits",
+        json={"strategy": "random", "ratios": {"train": 0.5, "valid": 0.5, "test": 0.5}},
+    )
+    assert bad_ratios.status_code == 422
+    need_key = client.post(
+        "/api/projects/demo/datasets/splits",
+        json={"strategy": "temporal", "ratios": {"train": 0.8, "valid": 0.1, "test": 0.1}},
+    )
+    assert need_key.status_code == 422
+    assert "key_field" in need_key.json()["detail"]
+    assert client.post("/api/projects/nope/datasets/splits", json=SPLIT_BODY).status_code == 404
+
+
+def test_dataset_versions_lists_split_summary(demo: Path) -> None:
+    """版本清单：processed/ 下 vNNN + dataset.yaml 的 split 段；current 取质量报告。"""
+    processed = demo / "datasets" / "processed" / "v001"
+    processed.mkdir(parents=True, exist_ok=True)
+    (processed / "dataset.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "version": "v001",
+                "parent": None,
+                "seed": 42,
+                "split": {
+                    "strategy": "random",
+                    "ratios": {"train": 0.8, "valid": 0.1, "test": 0.1},
+                },
+            },
+            allow_unicode=True,
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    client = _client(demo.parent.parent)
+    body = client.get("/api/projects/demo/datasets/versions").json()
+    assert [row["version"] for row in body["versions"]] == ["v001"]
+    assert body["versions"][0]["split"]["strategy"] == "random"
+    assert body["current"] is None  # 质量报告不在时不猜
+    quality = demo / "reports" / "data_quality.json"
+    quality.parent.mkdir(parents=True, exist_ok=True)
+    quality.write_text(json.dumps({"version": "v001"}), encoding="utf-8")
+    assert client.get("/api/projects/demo/datasets/versions").json()["current"] == "v001"
+    assert client.get("/api/projects/nope/datasets/versions").status_code == 404
+
+
+def test_audit_route_missing_splits_fails_closed(demo: Path) -> None:
+    """缺分片 + require_splits → 409 conflict（09 §7：码 11 的 HTTP 口径），
+    报告落盘 ok=false 且理由写明缺分片；require_splits=false → 202 放行。"""
+    client = _client(demo.parent.parent)
+    denied = client.post("/api/projects/demo/audits", json={"require_splits": True})
+    assert denied.status_code == 409
+    assert denied.json()["type"] == "urn:ftflow:error:conflict"
+    report = json.loads((demo / "reports" / "leakage.json").read_text(encoding="utf-8"))
+    assert report["ok"] is False
+    assert any("缺少测试集" in reason for reason in report["reasons"])
+    relaxed = client.post("/api/projects/demo/audits", json={"require_splits": False})
+    assert relaxed.status_code == 202
+    assert relaxed.json()["ok"] is True
+    assert relaxed.json()["report_ref"] == "reports/leakage.json"
+    assert client.post("/api/projects/nope/audits", json={}).status_code == 404
+
+
+def test_audit_route_overlap_conflict_and_parse_422(demo: Path) -> None:
+    """有重叠 → 409 且 leakage.overlaps 非空；分片有坏行 → 422（码 3 解析失败）。"""
+    validated = demo / "datasets" / "validated"
+    validated.mkdir(parents=True, exist_ok=True)
+    def _chat_row(prompt: str, answer: str) -> dict[str, Any]:
+        return {
+            "messages": [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": answer},
+            ]
+        }
+
+    row = _chat_row("怎么退货？", "去订单页发起售后")
+    overlap_prompt = _chat_row("发票在哪开？", "个人中心开票")
+    def _write_split(name: str, *rows: dict[str, Any]) -> None:
+        payload = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rows)
+        (validated / f"{name}.jsonl").write_text(payload, encoding="utf-8")
+
+    _write_split("train", row, overlap_prompt)
+    _write_split("valid", row)
+    _write_split("test", overlap_prompt)
+    client = _client(demo.parent.parent)
+    conflict = client.post("/api/projects/demo/audits", json={})
+    assert conflict.status_code == 409
+    assert "重叠" in conflict.json()["detail"]
+    report = json.loads((demo / "reports" / "leakage.json").read_text(encoding="utf-8"))
+    assert len(report["overlaps"]) >= 1
+    (validated / "test.jsonl").write_text("{broken json\n", encoding="utf-8")
+    broken = client.post("/api/projects/demo/audits", json={})
+    assert broken.status_code == 422
+    assert "解析" in broken.json()["detail"] or "无法核查" in broken.json()["detail"]
+
+
+# --- G-CHAT-004（11-chat.md M1 验收表，11b 落定） ---------------------------------
+
+
+def test_g_chat_004_split_proposal_freezes_datasets_and_audit(demo: Path) -> None:
+    """场景 A：提案创建后 datasets/ 逐字节不变，agent/audit/<name>.jsonl 无新增行。"""
+    root = demo.parent.parent
+    client = _client(root)
+    before_files = _hash_tree(demo / "datasets")
+    audit = root / "agent" / "audit" / "demo.jsonl"
+    before_audit = audit.read_text(encoding="utf-8") if audit.is_file() else ""
+    created = client.post("/api/projects/demo/datasets/splits", json=SPLIT_BODY)
+    assert created.status_code == 200
+    assert _hash_tree(demo / "datasets") == before_files
+    after_audit = audit.read_text(encoding="utf-8") if audit.is_file() else ""
+    assert after_audit == before_audit
+
+
+def test_g_chat_004_confirmed_split_applies_and_audits(demo: Path) -> None:
+    """场景 B：确认执行（apply 同步跑完）→ 审计新增一行含提案 id 与产物 sha256，
+    新 processed/vNNN 在位、validated 同步、泄漏审计通过。"""
+    root = demo.parent.parent
+    client = _client(root)
+    created = client.post("/api/projects/demo/datasets/splits", json=SPLIT_BODY)
+    assert created.status_code == 200
+    proposal_id = created.json()["proposal_id"]
+    before = _audit_lines(root, "demo")
+    result = run_tool(
+        "data.apply",
+        {
+            "proposal_id": proposals.SPLIT_PROPOSAL,
+            "project": "demo",
+            "yes": True,
+            "idempotency_key": f"apply-{proposal_id}",
+        },
+        approval={"status": "approved", "kind": "split"},
+        executors={"root": root},
+    )
+    assert result["leakage"]["ok"] is True
+    assert result["version"] == "v001"
+    records = _audit_lines(root, "demo")
+    assert len(records) == len(before) + 1
+    record = records[-1]
+    assert record["action"] == "approved"
+    assert record["proposal_id"] == proposal_id
+    artifacts = [
+        item for item in record["artifacts"] if item["path"].startswith("datasets/validated/")
+    ]
+    assert artifacts and all(item["sha256"] for item in artifacts)
+    assert (demo / "datasets" / "processed" / "v001" / "dataset.yaml").is_file()
+    meta_path = demo / "datasets" / "processed" / "v001" / "dataset.yaml"
+    meta = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
+    assert meta["split"]["ratios"] == SPLIT_BODY["ratios"]
+    assert (demo / "datasets" / "validated" / "test.jsonl").is_file()
+
+
+def test_g_chat_004_overlap_injection_fails_closed(demo: Path) -> None:
+    """场景 C：注入重叠样本（同 prompt 多行，整行哈希不同去重不掉）→
+    apply 码 11（HTTP 409 语义）、执行标 failed、leakage.overlaps 非空、快照可回退。"""
+    root = demo.parent.parent
+    rows = [
+        {"question": "怎么退货？", "answer": f"这是第 {index} 号答案，流程略有差异。"}
+        for index in range(12)
+    ]
+    raw = root / "dup.jsonl"
+    raw.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    from ftflow.cli.main import main as cli_main
+
+    assert cli_main(["new", "dup", "--goal", "重叠注入", "--data", str(raw)]) == 0
+    dup = root / "projects" / "dup"
+    proposals.split_proposal(
+        dup, strategy="random", ratios={"train": 0.8, "valid": 0.1, "test": 0.1}
+    )
+    with pytest.raises(FtwError) as caught:
+        run_tool(
+            "data.apply",
+            {
+                "proposal_id": proposals.SPLIT_PROPOSAL,
+                "project": "dup",
+                "yes": True,
+                "idempotency_key": "apply-overlap",
+            },
+            approval={"status": "approved", "kind": "split"},
+            executors={"root": root},
+        )
+    assert caught.value.code == 11  # fail-closed：HTTP 侧映射 409 conflict（09 §7）
+    leakage = json.loads((dup / "reports" / "leakage.json").read_text(encoding="utf-8"))
+    assert leakage["ok"] is False
+    assert len(leakage["overlaps"]) >= 1
+    record = _audit_lines(root, "dup")[-1]
+    assert record["exit_code"] == 11
+    assert record["leakage"]["overlaps"] >= 1
+    assert record["leakage"]["suggestions"]  # 去重/换 seed/调 ratios 建议回填
+    snapshot = Path(record["snapshot"])
+    assert (snapshot / "project.yaml").is_file()  # 旧 Spec 可回退
