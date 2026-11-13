@@ -22,6 +22,7 @@ EXIT_CONFIG（批次 4/5 装配前的默认桩行为）。
 
 from __future__ import annotations
 
+import io
 import json
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -33,7 +34,11 @@ from typing import Annotated, Any, Literal
 import yaml
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
-from ftflow.core import jobs, logs, profile, runner, spec, workspace
+from ftflow.agent import apply as apply_module
+from ftflow.agent import collect as collect_module
+from ftflow.agent import proposals as proposals_module
+from ftflow.agent import search as search_module
+from ftflow.core import audit, jobs, logs, profile, runner, spec, workspace
 from ftflow.core.chat import Finding, FindingEvidence
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_PARSE, FtwError
 from ftflow.core.runner import MetricSource, job_metrics
@@ -47,6 +52,17 @@ TOOL_TRAIN_DIAGNOSE = "train.diagnose"
 TOOL_CODE_GENERATE = "code.generate"
 TOOL_TRAIN_DEPLOY = "train.deploy"
 TOOL_TRAIN_STOP = "train.stop"
+# 11b 数据阶段（02-data §6 / 09 §4）：plan.*/data.*/audit.run
+TOOL_PLAN_CREATE = "plan.create"
+TOOL_PLAN_REVISE = "plan.revise"
+TOOL_PLAN_CONFIRM = "plan.confirm"
+TOOL_DATA_SEARCH = "data.search"
+TOOL_DATA_SELECT = "data.select"
+TOOL_DATA_COLLECT = "data.collect"
+TOOL_DATA_PROFILE = "data.profile"
+TOOL_DATA_SPLIT_PROPOSE = "data.split.propose"
+TOOL_DATA_APPLY = "data.apply"
+TOOL_AUDIT_RUN = "audit.run"
 
 # --- 注入执行器的映射键（Executors dataclass 的 as_mapping 产物，T-M1-12） ------
 # agent 层不 import supervisor/deploy（分层 grep 门禁）：四个执行体由 api/cli
@@ -165,6 +181,137 @@ class TrainStopParams(BaseModel):
     job_id: JOB_ID
     grace_s: int = Field(default=5, ge=0, le=30)
     idempotency_key: KEY
+
+
+# --- 11b 数据阶段参数模型（09 §4 对应行；一律 extra=forbid） --------------------
+
+
+class BriefAcceptanceItem(BaseModel):
+    """task.brief.acceptance 的一项（ADR-0015 形状）。"""
+
+    model_config = {"extra": "forbid"}
+
+    criterion: str = ""
+    how_to_verify: str = ""
+
+
+class BriefPayload(BaseModel):
+    """plan.create 的 brief 参数：task.brief 形状（09 §4 `brief: Brief`）。"""
+
+    model_config = {"extra": "forbid"}
+
+    background: str | None = None
+    goal: str | None = None
+    non_goals: list[str] = Field(default_factory=list)
+    acceptance: list[BriefAcceptanceItem] = Field(default_factory=list)
+
+
+class PlanConstraints(BaseModel):
+    """plan.create 的 constraints：显存/时限约束，只作记录不参与判定。"""
+
+    model_config = {"extra": "forbid"}
+
+    vram_mib: int | None = Field(default=None, ge=1)
+    deadline_hours: float | None = Field(default=None, gt=0)
+
+
+class PlanCreateParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    conversation_id: Annotated[str, StringConstraints(pattern=CID_PATTERN)]
+    project: Annotated[str | None, StringConstraints(pattern=PROJECT_NAME)] = None
+    brief: BriefPayload
+    constraints: PlanConstraints = Field(default_factory=PlanConstraints)
+
+
+class PlanReviseParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    plan_id: Annotated[str, StringConstraints(pattern=r"^plan-v\d{3}$")]
+    instruction: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
+    scope: list[str] | None = None
+
+
+class PlanConfirmParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    plan_id: Annotated[str, StringConstraints(pattern=r"^plan-v\d{3}$")]
+    idempotency_key: KEY
+
+
+class DataSearchParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    query: Annotated[str, StringConstraints(min_length=1, max_length=200)]
+    source: Literal["local", "workspace", "modelscope"] = "modelscope"
+    limit: int = Field(default=20, ge=1, le=50)
+    license_allow: list[str] | None = None
+
+
+class DataSelectParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    search_id: Annotated[str, StringConstraints(pattern=r"^candidates-\d{8}-\d{6}-[0-9a-f]{4}$")]
+    candidate_ids: list[Annotated[str, StringConstraints(min_length=1)]] = Field(
+        min_length=1, max_length=20
+    )
+    project: Annotated[str | None, StringConstraints(pattern=PROJECT_NAME)] = None
+
+
+class DataCollectParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    manifest_ref: Annotated[str, StringConstraints(min_length=1)]
+    idempotency_key: KEY
+    yes: bool = False
+    max_bytes: int | None = Field(default=None, ge=1)
+
+
+class DataProfileParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    source_path: str | None = None
+    max_depth: int = Field(default=3, ge=1, le=3)
+    sample_rows: int = Field(default=1000, ge=1, le=10000)
+
+
+class SplitRatios(BaseModel):
+    """split 三段比例：和=1 的校验在 handler（字段级 ToolParamError → 422）。"""
+
+    model_config = {"extra": "forbid"}
+
+    train: float = Field(ge=0.0, le=1.0)
+    valid: float = Field(ge=0.0, le=1.0)
+    test: float = Field(ge=0.0, le=1.0)
+
+
+class DataSplitProposeParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    strategy: Literal["random", "stratified", "temporal", "by_source"]
+    ratios: SplitRatios
+    key_field: str | None = None
+
+
+class DataApplyParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    proposal_id: Annotated[str, StringConstraints(min_length=1)]
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    yes: bool = False
+    idempotency_key: KEY
+
+
+class AuditRunParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    require_splits: bool = True
+    # 审计阈值未参数化（core/audit.THRESHOLD=0.8）：默认 0.8，传别的值 handler 显式拒绝
+    threshold: float = Field(default=0.8, ge=0.0, le=1.0)
 
 
 ToolHandler = Callable[..., dict[str, Any]]  # 参数型 handler 各自收窄，注册表层放宽到 ...
@@ -779,6 +926,355 @@ def _train_stop(
     }
 
 
+# --- 11b 数据阶段（02-data §2~§5 / 09 §4 后续里程碑各行） ----------------------
+# plan 产物逻辑在 agent/planner.py、搜索在 agent/search.py；此处惰性 import
+# planner（planner 顶层引本模块，反向引用只能放函数内，防循环）。
+
+
+def _require_project_dir(root: Path | None, name: str, tool_name: str) -> Path:
+    workspace_root = _require_root(root, tool_name)
+    project_dir = workspace_root / "projects" / name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(
+            f"工程不存在或没有 project.yaml：{name}",
+            code=EXIT_CONFIG,
+            hint="先完成工程生成（ftflow new 或会话 staging 链）",
+        )
+    return project_dir
+
+
+def _plan_create(
+    root: Path | None, params: PlanCreateParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """plan.create（L2）：五阶段骨架 + 简报 goal 填槽 → plans/plan-vNNN.yaml。"""
+    from ftflow.agent import planner  # 惰性 import：planner 顶层引本模块，防循环依赖
+
+    del executors
+    workspace_root = _require_root(root, TOOL_PLAN_CREATE)
+    return planner.create_plan(
+        workspace_root,
+        project=params.project,
+        brief=params.brief.model_dump(),
+        constraints=params.constraints.model_dump(exclude_none=True),
+        conversation_id=params.conversation_id,
+    )
+
+
+def _plan_revise(
+    root: Path | None, params: PlanReviseParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """plan.revise（L2）：新版 draft + 相对旧版 unified diff；draft 旧版标 superseded。"""
+    from ftflow.agent import planner  # 惰性 import：planner 顶层引本模块，防循环依赖
+
+    del executors
+    workspace_root = _require_root(root, TOOL_PLAN_REVISE)
+    result = planner.revise_plan(
+        workspace_root,
+        project=None,  # 09 §4 无 project 参数：planner 内部跨工程解析
+        plan_id=params.plan_id,
+        instruction=params.instruction,
+        scope=params.scope,
+    )
+    return {"new_plan_id": result["new_plan_id"], "diff": result["diff"]}
+
+
+def _plan_confirm(
+    root: Path | None, params: PlanConfirmParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """plan.confirm（L2 + 审计）：新版 confirmed 生效为 active，旧 confirmed 让位。"""
+    from ftflow.agent import planner  # 惰性 import：planner 顶层引本模块，防循环依赖
+
+    del executors
+    workspace_root = _require_root(root, TOOL_PLAN_CONFIRM)
+    result = planner.confirm_plan(
+        workspace_root, project=None, plan_id=params.plan_id, idempotency_key=params.idempotency_key
+    )
+    return {"plan_id": result["plan_id"], "active": result["active"]}
+
+
+def _data_search(
+    root: Path | None, params: DataSearchParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """data.search（L1）：只读元数据，候选清单落 agent/search/，datasets/ 不动。"""
+    del executors
+    workspace_root = _require_root(root, TOOL_DATA_SEARCH)
+    payload = search_module.search(
+        workspace_root,
+        query=params.query,
+        source=params.source,
+        limit=params.limit,
+        license_allow=params.license_allow,
+    )
+    candidates: list[dict[str, Any]] = []
+    for card in payload["candidates"]:
+        view = {"id": str(card["id"]), "name": str(card["name"])}
+        if card.get("rows") is not None:
+            view["rows"] = card["rows"]
+        if card.get("license") is not None:
+            view["license"] = card["license"]
+        if card.get("est_bytes") is not None:
+            view["est_bytes"] = card["est_bytes"]
+        candidates.append(view)
+    return {"search_id": str(payload["search_id"]), "candidates": candidates}
+
+
+def _resolve_select_project(root: Path | None, project: str | None) -> Path:
+    """select 的工程定位：project 缺省且 workspace 恰有一个工程时用之，否则报错。"""
+    workspace_root = _require_root(root, TOOL_DATA_SELECT)
+    if project is not None:
+        return workspace_root / "projects" / project
+    rows = [row for row in workspace.list_projects(workspace_root) if row["status"] == "ok"]
+    if len(rows) != 1:
+        raise FtwError(
+            f"data.select 需要指定 project（workspace 里有 {len(rows)} 个工程）",
+            code=EXIT_CONFIG,
+            hint="传 project=工程名，或保证 workspace 只有一个工程",
+        )
+    return workspace_root / "projects" / rows[0]["name"]
+
+
+def _data_select(
+    root: Path | None, params: DataSelectParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """data.select（L2）：按勾选生成 datasets/source/collect.yaml，license 从卡片带入。"""
+    del executors
+    workspace_root = _require_root(root, TOOL_DATA_SELECT)
+    project_dir = _resolve_select_project(root, params.project)
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(
+            f"工程不存在或没有 project.yaml：{project_dir.name}",
+            code=EXIT_CONFIG,
+            hint="先完成工程生成，再勾选候选",
+        )
+    return search_module.select_candidates(
+        workspace_root, project_dir, params.search_id, params.candidate_ids
+    )
+
+
+def _data_collect(
+    root: Path | None, params: DataCollectParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """data.collect（L2；阈值→码 6）：包 collect.collect_sources，scope=collect:{name}。
+
+    阈值审批失败发生在任何数据落地之前，此时释放幂等键，批准后同键可重跑。
+    """
+    del executors
+    workspace_root = _require_root(root, TOOL_DATA_COLLECT)
+    project_dir = _require_project_dir(root, params.project, TOOL_DATA_COLLECT)
+    manifest = Path(params.manifest_ref).expanduser()
+    manifest_path = manifest if manifest.is_absolute() else project_dir / manifest
+    scope = f"collect:{params.project}"
+    claimed, bound = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    if claimed:
+        # 同键重放：收集已完成过，来源清单以落盘报告为准，不重复拉取
+        report = _read_json_file(project_dir / collect_module.REPORT_PATH) or {}
+        collected = bound.split(",") if bound else [
+            str(entry.get("id"))
+            for entry in report.get("sources") or []
+            if isinstance(entry, dict) and entry.get("id")
+        ]
+        return {
+            "job_id": None,
+            "collected": collected,
+            "requires_approval": False,
+            "exit_code": 0,
+        }
+    if not jobs.idempotency_claim(workspace_root, scope, params.idempotency_key):
+        raise FtwError("同一幂等键的收集正在处理", hint="稍后重试，或换一个 Idempotency-Key")
+    try:
+        payload = collect_module.collect_sources(
+            project_dir,
+            manifest_path,
+            approve=params.yes,
+            max_bytes=params.max_bytes,
+        )
+    except FtwError:
+        jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
+        raise
+    collected_ids = ",".join(str(entry["id"]) for entry in payload["sources"])
+    jobs.idempotency_bind(workspace_root, scope, params.idempotency_key, collected_ids)
+    return {
+        "job_id": None,
+        "collected": [str(entry["id"]) for entry in payload["sources"]],
+        "requires_approval": False,
+        "exit_code": 0,
+    }
+
+
+def _data_profile(
+    root: Path | None, params: DataProfileParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """data.profile（L1）：包 profile.generate_profile，幂等覆盖（重跑跟源数据走）。"""
+    del executors
+    _require_root(root, TOOL_DATA_PROFILE)
+    project_dir = _require_project_dir(root, params.project, TOOL_DATA_PROFILE)
+    if params.max_depth != 3 or params.sample_rows != 1000:
+        # 09 §4 占位参数：本版画像不支持自定义（profile.MAX_DEPTH=3），显式拒绝不静默忽略
+        raise FtwError(
+            "画像参数化未实现：max_depth/sample_rows 本版只认默认值（3/1000）",
+            code=EXIT_CONFIG,
+            hint="省略这两个参数；参数化另立 ADR 再放开",
+        )
+    result = profile.generate_profile(project_dir)
+    if params.source_path is not None:
+        declared = (project_dir / str(result.get("source") or "")).resolve()
+        given = Path(params.source_path).expanduser().resolve()
+        if declared != given:
+            raise FtwError(
+                f"source_path 与 Spec 的数据源不一致：{params.source_path}",
+                code=EXIT_CONFIG,
+                hint="画像跟源数据走：先改 project.yaml 的 data.sources 再重跑",
+            )
+    return {
+        "path": profile.PROFILE_PATH,
+        "rows": int(result.get("rows") or 0),
+        "fields": [str(field.get("name")) for field in result.get("fields") or []],
+    }
+
+
+def _data_split_propose(
+    root: Path | None, params: DataSplitProposeParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """data.split.propose（L2）：只写 proposals/split-v1.yaml + diff，不碰 datasets/。"""
+    del executors
+    workspace_root = _require_root(root, TOOL_DATA_SPLIT_PROPOSE)
+    project_dir = _require_project_dir(root, params.project, TOOL_DATA_SPLIT_PROPOSE)
+    ratios = params.ratios.model_dump()
+    if abs(sum(ratios.values()) - 1.0) > proposals_module.RATIO_EPS:
+        raise ToolParamError(
+            "data.split.propose 参数不合法：ratios 和≠1",
+            errors=[{"loc": "/ratios", "message": "train+valid+test 必须等于 1"}],
+            hint="09 §4：ratios 和≠1 按 422 validation 处理",
+        )
+    payload = proposals_module.split_proposal(
+        project_dir,
+        strategy=params.strategy,
+        ratios=ratios,
+        key_field=params.key_field,
+    )
+    proposal_path = proposals_module.proposal_dir(project_dir) / proposals_module.SPLIT_PROPOSAL
+    return {
+        "proposal_id": str(payload["proposal_id"]),
+        "path": proposal_path.relative_to(workspace_root).as_posix(),
+        "preview_counts": proposals_module.split_preview_counts(project_dir, ratios),
+    }
+
+
+def _data_apply(
+    root: Path | None, params: DataApplyParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """data.apply（L3，kind=split）：快照 → 改 Spec → 构建 → 自动泄漏审计（R2 fail-closed）。
+
+    未确认 → 码 6；构建成功但审计不过（重叠≠0 / 缺分片）→ 码 11，快照可回退。
+    scope=apply:{name}:{proposal_id}；审计通过后绑定数据版本，同键重放返回同一版本。
+    """
+    workspace_root = _require_root(root, TOOL_DATA_APPLY)
+    project_dir = _require_project_dir(root, params.project, TOOL_DATA_APPLY)
+    scope = f"apply:{params.project}:{params.proposal_id}"
+    claimed, bound = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    if claimed and bound:
+        leakage = _read_json_file(project_dir / apply_module.LEAKAGE_REPORT) or {}
+        return {
+            "audit_ref": f"agent/audit/{params.project}.jsonl",
+            "snapshot_ref": "",
+            "version": bound,
+            "job_id": "",
+            "leakage": {
+                "ok": bool(leakage.get("ok")),
+                "overlaps": len(leakage.get("overlaps") or []),
+            },
+        }
+    if not params.yes:
+        raise FtwError(
+            "data.apply 属 L3：改 Spec 并重建数据版本，需要显式确认",
+            code=EXIT_APPROVAL,
+            hint="加 yes=true（或先批 kind=split 审批卡）再重试",
+        )
+    if not jobs.idempotency_claim(workspace_root, scope, params.idempotency_key):
+        raise FtwError("同一幂等键的执行正在处理", hint="稍后重试，或换一个 Idempotency-Key")
+    try:
+        plan = apply_module.plan_apply(project_dir, params.proposal_id)
+        result = apply_module.execute_apply(
+            workspace_root,
+            project_dir,
+            plan,
+            apply_module.ApplyOptions(
+                yes=True, stream_in=None, stream_out=io.StringIO()
+            ),
+        )
+    except FtwError:
+        jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
+        raise
+    version = workspace.data_version(project_dir)
+    jobs.idempotency_bind(workspace_root, scope, params.idempotency_key, version)
+    leakage_block = result.get("leakage") or {}
+    exit_code = int(result.get("exit_code") or 0)
+    if exit_code != 0:
+        if leakage_block:
+            samples = "；".join(
+                str(item.get("prompt", ""))[:60] for item in leakage_block.get("samples") or []
+            )
+            message = (
+                f"泄漏审计未过：{leakage_block.get('overlaps')} 处重叠；样例：{samples}"
+                if leakage_block.get("overlaps")
+                else f"泄漏审计未过：{'；'.join(leakage_block.get('reasons') or [])}"
+            )
+        else:
+            message = f"数据构建失败（退出码 {exit_code}）：看 run 日志"
+        raise FtwError(
+            message,
+            code=exit_code,
+            hint=f"修数据后重试；快照可回退：{result.get('audit', {}).get('snapshot') or ''}",
+        )
+    job = result.get("job") or {}
+    return {
+        "audit_ref": f"agent/audit/{params.project}.jsonl",
+        "snapshot_ref": str(result.get("audit", {}).get("snapshot") or ""),
+        "version": version,
+        "job_id": str(job.get("id") or ""),
+        "leakage": {
+            "ok": bool(leakage_block.get("ok")),
+            "overlaps": int(leakage_block.get("overlaps") or 0),
+        },
+    }
+
+
+def _audit_run(
+    root: Path | None, params: AuditRunParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """audit.run（L1）：只读比对 + 写 reports/leakage.json；缺分片且 require → 码 11。"""
+    del executors
+    _require_root(root, TOOL_AUDIT_RUN)
+    project_dir = _require_project_dir(root, params.project, TOOL_AUDIT_RUN)
+    if params.threshold != audit.THRESHOLD:
+        # 审计阈值未参数化（core/audit.THRESHOLD=0.8）：传别的值显式拒绝，不静默用默认
+        raise FtwError(
+            f"审计阈值未参数化：core/audit 固定 {audit.THRESHOLD}",
+            code=EXIT_CONFIG,
+            hint=f"省略 threshold 或传 {audit.THRESHOLD}；参数化另立 ADR",
+        )
+    result = audit.audit_overlaps(project_dir, require_splits=params.require_splits)
+    report_path = project_dir / "reports" / "leakage.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    if not result.get("ok"):
+        overlaps = result.get("overlaps") or []
+        samples = "；".join(str(item.get("prompt", ""))[:60] for item in overlaps[:3])
+        raise FtwError(
+            str(result.get("message") or "泄漏审计未过"),
+            code=int(result.get("exit_code") or apply_module.EXIT_LEAK),
+            hint=f"修数据后重跑（样例：{samples}）" if samples else "按 reasons 补齐后重跑",
+        )
+    return {
+        "ok": True,
+        "checked": {name: int(count) for name, count in (result.get("checked") or {}).items()},
+        "overlaps": [],
+        "report_ref": "reports/leakage.json",
+    }
+
+
 TOOL_REGISTRY: dict[str, ToolSpec] = {
     TOOL_TASK_ANALYZE: ToolSpec(
         name=TOOL_TASK_ANALYZE, tier="L1", params_model=TaskAnalyzeParams, handler=_task_analyze
@@ -820,5 +1316,43 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         params_model=TrainStopParams,
         handler=_train_stop,  # R1 唯一杀进程出口；09 §3 未给 stop 定 kind → 不校验 kind
         approval_kind=None,
+    ),
+    # --- 11b 数据阶段（00-overview §4.2/§4.6 档位） ---------------------------
+    TOOL_PLAN_CREATE: ToolSpec(
+        name=TOOL_PLAN_CREATE, tier="L2", params_model=PlanCreateParams, handler=_plan_create
+    ),
+    TOOL_PLAN_REVISE: ToolSpec(
+        name=TOOL_PLAN_REVISE, tier="L2", params_model=PlanReviseParams, handler=_plan_revise
+    ),
+    TOOL_PLAN_CONFIRM: ToolSpec(
+        name=TOOL_PLAN_CONFIRM, tier="L2", params_model=PlanConfirmParams, handler=_plan_confirm
+    ),
+    TOOL_DATA_SEARCH: ToolSpec(
+        name=TOOL_DATA_SEARCH, tier="L1", params_model=DataSearchParams, handler=_data_search
+    ),
+    TOOL_DATA_SELECT: ToolSpec(
+        name=TOOL_DATA_SELECT, tier="L2", params_model=DataSelectParams, handler=_data_select
+    ),
+    TOOL_DATA_COLLECT: ToolSpec(
+        name=TOOL_DATA_COLLECT, tier="L2", params_model=DataCollectParams, handler=_data_collect
+    ),
+    TOOL_DATA_PROFILE: ToolSpec(
+        name=TOOL_DATA_PROFILE, tier="L1", params_model=DataProfileParams, handler=_data_profile
+    ),
+    TOOL_DATA_SPLIT_PROPOSE: ToolSpec(
+        name=TOOL_DATA_SPLIT_PROPOSE,
+        tier="L2",
+        params_model=DataSplitProposeParams,
+        handler=_data_split_propose,
+    ),
+    TOOL_DATA_APPLY: ToolSpec(
+        name=TOOL_DATA_APPLY,
+        tier="L3",
+        params_model=DataApplyParams,
+        handler=_data_apply,
+        approval_kind="split",  # 09 §1 approvals.kind 枚举；批准卡 + yes 双保险
+    ),
+    TOOL_AUDIT_RUN: ToolSpec(
+        name=TOOL_AUDIT_RUN, tier="L1", params_model=AuditRunParams, handler=_audit_run
     ),
 }

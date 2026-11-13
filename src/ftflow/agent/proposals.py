@@ -1,4 +1,4 @@
-"""数据 Agent 提案：schema 判断与清洗策略。
+"""数据 Agent 提案：schema 判断、清洗策略与划分参数。
 
 边界（AGENTS §3.5、PRD US-AGENT-001/002）：
 - 只写 `proposals/`，不写 `datasets/`，不执行任何清洗步骤，不联网，不调 LLM。
@@ -7,6 +7,9 @@
 
 证据约定：`<源文件相对路径>:<行号>`，嵌套字段再加 `#<字段路径>`
 （如 `datasets/source/raw.jsonl:1#messages[].content`）。
+
+划分提案（kind=SplitProposal，ADR-0018）：steps 只含 split 步骤参数
+（strategy/ratios/key_field/seed），apply 时就地替换现有管线的 split 步骤。
 """
 
 from __future__ import annotations
@@ -28,6 +31,8 @@ from ftflow.core.workspace import agent_home
 SCHEMA_PROPOSAL = "schema-v1.yaml"
 CLEANING_PROPOSAL = "cleaning-v1.yaml"
 CLEANING_DIFF = "cleaning-v1.diff"
+SPLIT_PROPOSAL = "split-v1.yaml"
+SPLIT_DIFF = "split-v1.diff"
 PIPELINE_PATH = "pipelines/data_pipeline.yaml"
 API_VERSION = "ftflow.dev/v1"
 PIPELINE_API_VERSION = "ftflow/v1"
@@ -37,6 +42,12 @@ DELETING_STEPS = frozenset({"dedupe", "quality_filter"})
 # 去重参数只写 build_data.py 真正认的：它按整行 sha256 精确去重，不吃阈值。
 # 编造一个 runtime 不支持的 threshold 会让提案看起来比实际更精细（AGENTS §3.5 #5）。
 DEDUPE_PARAMS = {"method": "exact"}
+# 划分策略与默认比例：与 build_data.py 模板（ADR-0018）同口径，两处一起改。
+SPLIT_STRATEGIES = ("random", "stratified", "temporal", "by_source")
+DEFAULT_RATIOS = {"train": 0.9, "valid": 0.05, "test": 0.05}
+DEFAULT_SEED = 42
+# ratios 浮点容差：和为 1 才算合法（与模板 RATIO_EPS 同值）。
+RATIO_EPS = 1e-6
 CONFIDENCE_BASE = 0.9
 CONFIDENCE_MAX = 0.95
 CONFIDENCE_MIN = 0.1
@@ -228,7 +239,9 @@ def _pipeline_payload(steps: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _write_diff(project_dir: Path, steps: list[dict[str, Any]]) -> None:
+def _write_diff(
+    project_dir: Path, steps: list[dict[str, Any]], *, filename: str = CLEANING_DIFF
+) -> None:
     """写相对现有管线的 unified diff；文件名用工程相对路径，patch 可直接读。"""
     current_path = project_dir / PIPELINE_PATH
     exists = current_path.is_file()
@@ -243,8 +256,7 @@ def _write_diff(project_dir: Path, steps: list[dict[str, Any]]) -> None:
     body = "".join(lines)
     if not body:
         body = f"# 提案与 {PIPELINE_PATH} 一致：没有需要改的步骤。\n"
-    path = proposal_dir(project_dir) / CLEANING_DIFF
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = proposal_dir(project_dir) / filename
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(body, encoding="utf-8")
 
@@ -286,4 +298,153 @@ def cleaning_proposal(project_dir: Path) -> dict[str, Any]:
     }
     _write_yaml(proposal_dir(project_dir) / CLEANING_PROPOSAL, payload)
     _write_diff(project_dir, candidate)
+    return payload
+
+
+# --- 划分提案（02-data §4 / ADR-0018）：steps 只含 split 步骤参数 -------------
+
+
+def _checked_split(
+    strategy: str, ratios: dict[str, float] | None, key_field: str | None, seed: int
+) -> dict[str, Any]:
+    """提案参数校验：与 build_data 模板同口径，非法就报配置错误（AGENTS §3.5 #2）。"""
+    if strategy not in SPLIT_STRATEGIES:
+        raise FtwError(
+            f"划分策略不支持：{strategy}",
+            code=EXIT_CONFIG,
+            hint=f"支持：{'、'.join(SPLIT_STRATEGIES)}",
+        )
+    if strategy != "random" and not key_field:
+        raise FtwError(
+            f"strategy={strategy} 需要 key_field",
+            code=EXIT_CONFIG,
+            hint="分层/时间/来源键：给画像里已有的字段名（点号路径最多 3 层）",
+        )
+    params: dict[str, Any] = {"strategy": strategy, "seed": seed}
+    if ratios:
+        values = {name: float(ratios.get(name, 0.0)) for name in ("train", "valid", "test")}
+        if min(values.values()) < 0 or abs(sum(values.values()) - 1.0) > RATIO_EPS:
+            raise FtwError(
+                "ratios 非法：train/valid/test 都要 >=0 且加起来等于 1",
+                code=EXIT_CONFIG,
+            )
+        params["ratios"] = values
+    if key_field:
+        params["key_field"] = key_field
+    return params
+
+
+def profile_payload_source(project_dir: Path) -> str:
+    """画像里的源文件路径；画像不在就退工程源默认路径（只作展示）。"""
+    profile_path = project_dir / PROFILE_PATH
+    if profile_path.is_file():
+        try:
+            payload = json.loads(profile_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and payload.get("source"):
+            return str(payload["source"])
+    return "datasets/source/raw.jsonl"
+
+
+def _split_candidate(project_dir: Path, params: dict[str, Any]) -> list[dict[str, Any]]:
+    """完整新管线（供 diff 与校验）：现有 Spec 管线换掉 split 步骤，其余保留。"""
+    project = _load_project(project_dir)
+    steps: list[dict[str, Any]] = []
+    for step in project.data.pipeline:
+        if step.id == "split":
+            steps.append({"id": step.id, "params": dict(params), "impact": 0})
+        else:
+            steps.append({"id": step.id, "params": dict(step.params or {}), "impact": 0})
+    if not any(step["id"] == "split" for step in steps):
+        raise FtwError(
+            "现有管线缺少 split 步骤，无法就地替换划分参数",
+            code=EXIT_CONFIG,
+            hint=f"先在 {PIPELINE_PATH} / project.yaml 里补 split 步骤",
+        )
+    return steps
+
+
+def split_row_total(project_dir: Path) -> int | None:
+    """预览用的总行数：画像有就抄画像，没有就数源文件的非空行；都拿不到返回 None。"""
+    profile_path = project_dir / PROFILE_PATH
+    if profile_path.is_file():
+        try:
+            payload = json.loads(profile_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict) and isinstance(payload.get("rows"), int):
+            return payload["rows"]
+    source = project_dir / "datasets" / "source" / "raw.jsonl"
+    if not source.is_file():
+        return None
+    return sum(1 for line in source.read_text(encoding="utf-8").splitlines() if line.strip())
+
+
+def split_preview_counts(project_dir: Path, ratios: dict[str, float]) -> dict[str, int]:
+    """划分预览计数：与 build_data.split_sizes 同口径（每段至少 1 行）；估算值。"""
+    total = split_row_total(project_dir) or 0
+    if total < 3:
+        return {"train": total, "valid": 0, "test": 0}
+    valid = float(ratios.get("valid", 0.0))
+    test = float(ratios.get("test", 0.0))
+    n_valid = max(1, int(total * valid))
+    n_test = max(1, int(total * test))
+    n_train = total - n_valid - n_test
+    if n_train < 1:
+        n_train, n_valid, n_test = total - 2, 1, 1
+    return {"train": n_train, "valid": n_valid, "test": n_test}
+
+
+def split_proposal(
+    project_dir: Path,
+    *,
+    strategy: str = "random",
+    ratios: dict[str, float] | None = None,
+    key_field: str | None = None,
+    seed: int = DEFAULT_SEED,
+) -> dict[str, Any]:
+    """产出划分提案：`proposals/split-v1.yaml`（kind=SplitProposal）+ diff。
+
+    steps 只含 split 步骤参数（ADR-0018）：apply 时按 kind 语义就地替换现有管线的
+    split 步骤，其余步骤不动。划分执行会改 Spec 并重建数据版本，所以固定
+    requires_approval=True（AGENTS §2.6 R4 / 02-data §5）。
+    """
+    params = _checked_split(strategy, ratios, key_field, seed)
+    candidate = _split_candidate(project_dir, params)  # 全管线，供 diff 与存在性校验
+    steps = [
+        {
+            "id": "split",
+            "params": dict(params),
+            "expected_impact": {"rows": 0},
+            "requires_approval": True,
+        }
+    ]
+    body = {
+        "apiVersion": API_VERSION,
+        "kind": "SplitProposal",
+        "mode": MODE,
+        "source": str(profile_payload_source(project_dir)),
+        "requires_approval": True,
+        "evidence": [
+            {
+                "path": PIPELINE_PATH,
+                "note": "现有 split 参数来自当前管线；新参数写入后 build_key 变、产出新版本",
+            }
+        ],
+        "steps": steps,
+    }
+    payload = {
+        "apiVersion": body["apiVersion"],
+        "kind": body["kind"],
+        "proposal_id": _proposal_id(body),
+        "mode": MODE,
+        "generated_at": _now(),
+        "source": body["source"],
+        "requires_approval": body["requires_approval"],
+        "evidence": body["evidence"],
+        "steps": steps,
+    }
+    _write_yaml(proposal_dir(project_dir) / SPLIT_PROPOSAL, payload)
+    _write_diff(project_dir, candidate, filename=SPLIT_DIFF)
     return payload

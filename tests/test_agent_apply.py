@@ -180,3 +180,139 @@ def test_apply_rejects_step_outside_spec(
     capsys.readouterr()
     assert main(["agent", "apply", "demo", PROPOSAL, "--yes"]) == 2
     assert _audit(demo) == []
+
+
+# --- SplitProposal 全链（ADR-0018 / REQ-DATA-102~105） --------------------------
+
+
+def _last_record(demo: Path) -> dict:
+    return _audit(demo)[-1]
+
+
+def test_split_proposal_full_chain_applies_and_audits(
+    demo: Path, workspace: Path
+) -> None:
+    """SplitProposal：提案→确认→构建→自动审计 0 重叠通过（REQ-DATA-102）。"""
+    from ftflow.agent import proposals
+
+    assert main(["run", "demo"]) == 0  # 先有一版基线数据
+    proposals.split_proposal(
+        demo, strategy="random", ratios={"train": 0.8, "valid": 0.1, "test": 0.1}
+    )
+    plan = apply_module.plan_apply(demo, proposals.SPLIT_PROPOSAL)
+    # 其余步骤保留：SplitProposal 只换 split（ADR-0018）
+    assert [step["id"] for step in plan.steps] == ["inspect", "normalize", "dedupe", "split"]
+    result = apply_module.execute_apply(
+        workspace,
+        demo,
+        plan,
+        apply_module.ApplyOptions(yes=True, stream_out=io.StringIO()),
+    )
+    assert result["status"] == "applied"
+    assert result["exit_code"] == 0
+    record = _last_record(demo)
+    assert record["leakage"] is not None
+    assert record["leakage"]["ok"] is True
+    assert record["leakage"]["overlaps"] == 0
+    leakage_report = json.loads((demo / "reports" / "leakage.json").read_text(encoding="utf-8"))
+    assert leakage_report["ok"] is True
+    meta = yaml.safe_load(
+        (demo / "datasets" / "processed" / "v002" / "dataset.yaml").read_text(encoding="utf-8")
+    )
+    assert meta["split"]["strategy"] == "random"
+    assert meta["split"]["ratios"] == {"train": 0.8, "valid": 0.1, "test": 0.1}
+    assert (demo / "datasets" / "validated" / "test.jsonl").is_file()
+
+
+def test_overlap_injection_fails_closed_with_code_11(
+    workspace: Path, tmp_path: Path
+) -> None:
+    """重叠注入：同 prompt 落进 train/test → 退 11、标 failed、样例与建议入审计、快照可回退。"""
+    from ftflow.agent import proposals
+    from ftflow.cli.main import main as cli_main
+
+    rows = [
+        {"question": "怎么退货？", "answer": f"这是第 {index} 号答案，流程略有差异。"}
+        for index in range(12)
+    ]
+    raw = workspace / "dup.jsonl"
+    raw.write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8"
+    )
+    assert cli_main(["new", "dup", "--goal", "重叠注入", "--data", str(raw)]) == 0
+    dup = workspace / "projects" / "dup"
+    assert cli_main(["run", "dup"]) == 0  # 基线版本（random 切分，无重叠）
+    proposals.split_proposal(
+        dup,
+        strategy="stratified",
+        key_field="topic",
+        ratios={"train": 0.8, "valid": 0.1, "test": 0.1},
+    )
+    plan = apply_module.plan_apply(dup, proposals.SPLIT_PROPOSAL)
+    result = apply_module.execute_apply(
+        workspace, dup, plan, apply_module.ApplyOptions(yes=True, stream_out=io.StringIO())
+    )
+    # 同 prompt（答案不同）经 stratified 单组分段后必然跨段 → 审计必须拦下
+    assert result["status"] == "failed"
+    assert result["exit_code"] == 11
+    record = _last_record(dup)
+    assert record["exit_code"] == 11
+    assert record["leakage"]["ok"] is False
+    assert record["leakage"]["overlaps"] >= 1
+    assert record["leakage"]["samples"]  # 样例（prompt 截断）回填
+    assert record["leakage"]["suggestions"]  # 去重/换 seed/调 ratios 建议入审计行
+    # 快照可回退：旧 Spec 与旧 validated（基线版本）都在快照里，仍可读
+    snapshot = Path(record["snapshot"])
+    assert (snapshot / "project.yaml").is_file()
+    old_validated = snapshot / "datasets" / "validated" / "test.jsonl"
+    assert old_validated.is_file()
+    baseline_prompts = [
+        json.loads(line)["messages"][0]["content"]
+        for line in old_validated.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert baseline_prompts  # 旧版本数据完整可读
+
+
+def test_same_params_rerun_hits_build_cache(demo: Path, workspace: Path) -> None:
+    """REQ-DATA-105：同源同 split 参数重跑 apply → 命中构建键缓存，版本与哈希不变。"""
+    from ftflow.agent import proposals
+
+    assert main(["run", "demo"]) == 0
+    proposals.split_proposal(
+        demo, strategy="random", ratios={"train": 0.9, "valid": 0.05, "test": 0.05}
+    )
+    first = apply_module.execute_apply(
+        workspace,
+        demo,
+        apply_module.plan_apply(demo, proposals.SPLIT_PROPOSAL),
+        apply_module.ApplyOptions(yes=True, stream_out=io.StringIO()),
+    )
+    assert first["exit_code"] == 0
+    meta_path = demo / "datasets" / "processed" / "v002" / "dataset.yaml"
+    first_meta = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
+    # 第二次执行（不同幂等键=两次独立确认）：构建键相同 → 缓存命中，v002 哈希不变
+    second = apply_module.execute_apply(
+        workspace,
+        demo,
+        apply_module.plan_apply(demo, proposals.SPLIT_PROPOSAL),
+        apply_module.ApplyOptions(yes=True, stream_out=io.StringIO()),
+    )
+    assert second["exit_code"] == 0
+    second_meta = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
+    assert second_meta["build_key"] == first_meta["build_key"]
+    assert second_meta["hashes"] == first_meta["hashes"]
+    versions = sorted(path.name for path in (demo / "datasets" / "processed").iterdir())
+    assert versions == ["v001", "v002"]  # 没有产生 v003
+
+
+def test_split_proposal_needs_confirmation(demo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """SplitProposal 与清洗提案同一确认流：非交互不确认退 2、不动数据。"""
+    from ftflow.agent import proposals
+
+    proposals.split_proposal(demo, strategy="random")
+    spec_before = (demo / "project.yaml").read_text(encoding="utf-8")
+    capsys.readouterr()
+    assert main(["agent", "apply", "demo", proposals.SPLIT_PROPOSAL]) == 2
+    assert (demo / "project.yaml").read_text(encoding="utf-8") == spec_before
+    assert _audit(demo) == []

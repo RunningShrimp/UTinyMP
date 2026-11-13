@@ -40,6 +40,14 @@ EXIT_QUALITY = 5
 BAD_ROW_LIMIT = 0.05
 REQUIRED_ROLES = ("user", "assistant")
 KNOWN_ROLES = ("system", "user", "assistant")
+# split 策略（ADR-0018）：random 与旧版逐字节等价；其余三种按 key_field 切。
+SPLIT_STRATEGIES = ("random", "stratified", "temporal", "by_source")
+# key_field 点号路径深度上限：与平台画像 MAX_DEPTH=3 对齐（ADR-0018 开放问题 #7）。
+KEY_FIELD_MAX_DEPTH = 3
+# ratios 三段比例的浮点容差：和为 1 才算合法。
+RATIO_EPS = 1e-6
+# key_field 取不到值的行落的组：不崩不丢行，整组归并参与切分。
+MISSING_KEY = ""
 # 工具版本进构建键：模板变了就是另一份产物，不能拿旧缓存糊弄。
 TOOL_VERSION = "ftflow-build-data {{VERSION}}"
 VERSION_PATTERN = re.compile(r"^v(\d{3})$")
@@ -177,7 +185,12 @@ def quality_filter(rows: list[dict], params: dict) -> list[dict]:
     return out
 
 
-def split_rows(rows: list[dict], params: dict) -> dict[str, list[dict]]:
+def _split_random(rows: list[dict], params: dict) -> dict[str, list[dict]]:
+    """随机划分（旧路径，逐字节等价）：seed 洗牌后按比例切三段。
+
+    不认 strategy/ratios/key_field 等新参数——旧工程不带这些键，行为一个字节不变
+    （ADR-0018）。
+    """
     train = float(params.get("train", 0.9))
     valid = float(params.get("valid", 0.05))
     seed = int(params.get("seed", 42))
@@ -200,6 +213,170 @@ def split_rows(rows: list[dict], params: dict) -> dict[str, list[dict]]:
         "valid": shuffled[n_train : n_train + n_valid],
         "test": shuffled[n_train + n_valid :],
     }
+
+
+def split_sizes(total: int, train: float, valid: float, test: float) -> tuple[int, int, int]:
+    """按比例算三段行数：每段至少 1 行（样本够时），否则 valid/test 空文件让评测无数据。"""
+    if total < 3:
+        return total, 0, 0
+    n_valid = max(1, int(total * valid))
+    n_test = max(1, int(total * test))
+    n_train = total - n_valid - n_test
+    if n_train < 1:
+        n_train, n_valid, n_test = total - 2, 1, 1
+    return n_train, n_valid, n_test
+
+
+def key_value(row: dict, key_field: str) -> object:
+    """按点号路径取嵌套字段的值（深度上限 3）；取不到返回 None（不猜不崩）。"""
+    value: object = row
+    for part in key_field.split(".")[:KEY_FIELD_MAX_DEPTH]:
+        if not isinstance(value, dict):
+            return None
+        value = value.get(part)
+    return value
+
+
+def group_key(row: dict, key_field: str) -> str:
+    """分组键的字符串形态：取不到值的行落 MISSING_KEY 组，整组参与切分。"""
+    value = key_value(row, key_field)
+    if value is None or isinstance(value, (dict, list)):
+        return MISSING_KEY
+    return str(value)
+
+
+def split_params_checked(params: dict) -> tuple[float, float, float, int, str]:
+    """校验 split 新参数：返回 (train, valid, test, seed, key_field)，非法退 2。"""
+    ratios = params.get("ratios")
+    if isinstance(ratios, dict) and ratios:
+        train = float(ratios.get("train", 0))
+        valid = float(ratios.get("valid", 0))
+        test = float(ratios.get("test", 0))
+        if min(train, valid, test) < 0 or abs(train + valid + test - 1.0) > RATIO_EPS:
+            print(
+                "ratios 非法：train/valid/test 都要 >=0 且加起来等于 1",
+                file=sys.stderr,
+            )
+            raise SystemExit(EXIT_CONFIG)
+    else:
+        train = float(params.get("train", 0.9))
+        valid = float(params.get("valid", 0.05))
+        if not 0 < train < 1 or not 0 <= valid < 1 or train + valid >= 1:
+            print("split 参数非法：要求 0<train<1、0<=valid<1、train+valid<1", file=sys.stderr)
+            raise SystemExit(EXIT_CONFIG)
+        test = 1.0 - train - valid
+    seed = int(params.get("seed", 42))
+    key_field = str(params.get("key_field", "") or "")
+    return train, valid, test, seed, key_field
+
+
+def _split_stratified(
+    rows: list[dict], key_field: str, train: float, valid: float, test: float, seed: int
+) -> dict[str, list[dict]]:
+    """分层划分：按 key 分组，组内洗牌按比例切，各段按组合并（分布保持一致）。"""
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(group_key(row, key_field), []).append(row)
+    out: dict[str, list[dict]] = {"train": [], "valid": [], "test": []}
+    for name in sorted(groups):  # 组序按名字排：同输入同输出，与 dict 插入序无关
+        items = list(groups[name])
+        random.Random(f"{seed}:{name}").shuffle(items)
+        n_train, n_valid, n_test = split_sizes(len(items), train, valid, test)
+        out["train"].extend(items[:n_train])
+        out["valid"].extend(items[n_train : n_train + n_valid])
+        out["test"].extend(items[n_train + n_valid :])
+    return out
+
+
+def _split_temporal(
+    rows: list[dict], key_field: str, train: float, valid: float, test: float
+) -> dict[str, list[dict]]:
+    """按时间划分：key 排序后切头中尾（train 在前、test 在后），不洗牌。
+
+    全列数值按数值序，其余按字符串序（ISO 时间戳字典序即时间序）。
+    """
+    keyed = [(row, key_value(row, key_field)) for row in rows]
+    values = [value for _, value in keyed]
+    numeric = bool(values) and all(
+        isinstance(value, (int, float)) and not isinstance(value, bool) for value in values
+    )
+    if numeric:
+        ordered = sorted(keyed, key=lambda pair: float(pair[1]))
+    else:
+        ordered = sorted(keyed, key=lambda pair: "" if pair[1] is None else str(pair[1]))
+    items = [row for row, _ in ordered]
+    n_train, n_valid, n_test = split_sizes(len(items), train, valid, test)
+    return {
+        "train": items[:n_train],
+        "valid": items[n_train : n_train + n_valid],
+        "test": items[n_train + n_valid :],
+    }
+
+
+def _split_by_source(
+    rows: list[dict], key_field: str, train: float, valid: float, test: float, seed: int
+) -> dict[str, list[dict]]:
+    """按来源划分：整组装段、组不跨段（防来源泄漏）。
+
+    seed 洗组序后，每组装进「目标行数最欠」的段（并列时 train>valid>test）；
+    组数少于 3 或组远大于段时比例会粗，空段交给构建后的泄漏审计拦（fail-closed）。
+    """
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(group_key(row, key_field), []).append(row)
+    names = sorted(groups)
+    random.Random(seed).shuffle(names)
+    n_train, n_valid, n_test = split_sizes(len(rows), train, valid, test)
+    targets = {"train": n_train, "valid": n_valid, "test": n_test}
+    filled = {"train": 0, "valid": 0, "test": 0}
+    out: dict[str, list[dict]] = {"train": [], "valid": [], "test": []}
+    for name in names:
+        remaining = {seg: targets[seg] - filled[seg] for seg in ("train", "valid", "test")}
+        # max 平列取第一个：固定 train → valid → test 的优先序，结果可复现
+        chosen = max(("train", "valid", "test"), key=lambda seg: remaining[seg])
+        out[chosen].extend(groups[name])
+        filled[chosen] += len(groups[name])
+    return out
+
+
+def split_rows(rows: list[dict], params: dict) -> dict[str, list[dict]]:
+    """按 strategy 划分（ADR-0018）：random|stratified|temporal|by_source。
+
+    random 且未给 ratios 时走旧路径（与旧版逐字节等价）；其余策略要求 key_field。
+    """
+    strategy = str(params.get("strategy", "random"))
+    if strategy == "random" and not isinstance(params.get("ratios"), dict):
+        return _split_random(rows, params)
+    if strategy not in SPLIT_STRATEGIES:
+        print(
+            f"split strategy 不支持：{strategy}（支持：{'、'.join(SPLIT_STRATEGIES)}）",
+            file=sys.stderr,
+        )
+        raise SystemExit(EXIT_CONFIG)
+    train, valid, test, seed, key_field = split_params_checked(params)
+    if strategy != "random" and not key_field:
+        print(f"strategy={strategy} 需要 key_field（分组/排序/来源键）", file=sys.stderr)
+        raise SystemExit(EXIT_CONFIG)
+    if len(key_field.split(".")) > KEY_FIELD_MAX_DEPTH:
+        print(
+            f"key_field 嵌套超深：{key_field}（最多 {KEY_FIELD_MAX_DEPTH} 层，与画像对齐）",
+            file=sys.stderr,
+        )
+        raise SystemExit(EXIT_CONFIG)
+    if strategy == "random":
+        shuffled = list(rows)
+        random.Random(seed).shuffle(shuffled)
+        n_train, n_valid, n_test = split_sizes(len(shuffled), train, valid, test)
+        return {
+            "train": shuffled[:n_train],
+            "valid": shuffled[n_train : n_train + n_valid],
+            "test": shuffled[n_train + n_valid :],
+        }
+    if strategy == "stratified":
+        return _split_stratified(rows, key_field, train, valid, test, seed)
+    if strategy == "temporal":
+        return _split_temporal(rows, key_field, train, valid, test)
+    return _split_by_source(rows, key_field, train, valid, test, seed)
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> str:
@@ -433,6 +610,33 @@ def split_seed(steps: list) -> int:
     return 42
 
 
+def split_meta(steps: list) -> dict:
+    """split 参数摘录进 dataset.yaml：strategy/key_field/ratios 可溯源（ADR-0018）。
+
+    strategy/key_field/ratios 都在 split 的 with 里，build_key 因此把它们一并纳入
+    ——参数变即新构建键、新版本。
+    """
+    params: dict = {}
+    for step in steps:
+        if isinstance(step, dict) and step.get("id") == "split":
+            with_params = step.get("with") or {}
+            if isinstance(with_params, dict):
+                params = with_params
+            break
+    ratios = params.get("ratios")
+    if isinstance(ratios, dict):
+        ratios_out = {name: float(ratios.get(name, 0)) for name in ("train", "valid", "test")}
+    else:
+        train = float(params.get("train", 0.9))
+        valid = float(params.get("valid", 0.05))
+        ratios_out = {"train": train, "valid": valid, "test": round(1.0 - train - valid, 6)}
+    return {
+        "strategy": str(params.get("strategy", "random")),
+        "key_field": str(params.get("key_field", "") or "") or None,
+        "ratios": ratios_out,
+    }
+
+
 def build_meta(build: "Build") -> dict:
     """dataset.yaml 的内容：这一版是什么、从哪来、怎么来的。"""
     counts = build.counts
@@ -457,6 +661,7 @@ def build_meta(build: "Build") -> dict:
         "steps": build.steps,
         "step_counts": build.stats,
         "seed": split_seed(build.steps),
+        "split": split_meta(build.steps),
     }
 
 

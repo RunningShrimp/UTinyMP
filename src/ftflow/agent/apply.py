@@ -1,9 +1,18 @@
-"""执行已批准的清洗提案：改 Spec → 重渲染管线 → 跑构建 → 记审计。
+"""执行已批准的数据提案（清洗/划分）：改 Spec → 重渲染管线 → 跑构建 → 自动审计 → 记审计。
 
 审批与执行分离（PRD US-AGENT-004）：
 - Agent 只出提案；这里是「人确认之后」的那一步，提案本身不会自动生效。
 - 没确认就没有任何数据变更；确认了也要留审计（提案 id、批准时间、命令、产物哈希）。
 - 执行走确定性 Runtime（跑生成物里的 build_data.py），Agent 不自己拼清洗逻辑。
+
+两类提案的落 Spec 语义不同（ADR-0018）：
+- CleaningProposal：steps 是整条管线，整体替换 data.pipeline（既有行为）；
+- SplitProposal：steps 只含 split 步骤参数，就地替换现有管线的 split 步骤，
+  其余步骤原样保留。
+
+泄漏审计衔接（02-data §4 / R2 fail-closed）：构建退出码 0 后自动跑
+`audit.audit_overlaps(require_splits=True)`，结果写 `reports/leakage.json` 并入
+审计行；重叠≠0 或缺分片 → 执行标 failed、退出码 11——审计不过不许说「数据就绪」。
 
 两条底线（AGENTS §2.3 数据不丢、§2.6 R4 先问再做）：
 - 覆盖前先快照：旧 Spec、旧管线、旧数据集都留一份到 experiments/agent/snapshots/。
@@ -26,16 +35,21 @@ from typing import Any, TextIO
 
 import yaml
 
-from ftflow.core import confirm, runner
+from ftflow.core import audit, confirm, runner
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.generator import PIPELINE_PATH, render_files
 from ftflow.core.spec import Project, validate_mapping
 from ftflow.core.workspace import agent_audit_path, agent_home, agent_snapshot_root
 
-PROPOSAL_KIND = "CleaningProposal"
+PROPOSAL_KINDS = frozenset({"CleaningProposal", "SplitProposal"})
+KIND_CLEANING = "CleaningProposal"
+KIND_SPLIT = "SplitProposal"
 SPEC_PATH = "project.yaml"
-# 快照要留的东西：改 Spec 前先留底，改完还能回去。
-SNAPSHOT_FILES = (SPEC_PATH, PIPELINE_PATH, "reports/data_quality.json")
+LEAKAGE_REPORT = "reports/leakage.json"
+# 泄漏审计退出码（PRD §10.4 / R2）：cli/main.py 同值；core/errors.py 未收编，不动 core。
+EXIT_LEAK = 11
+# 快照要留的东西：改 Spec 前先留底，改完还能回去（含旧泄漏报告）。
+SNAPSHOT_FILES = (SPEC_PATH, PIPELINE_PATH, "reports/data_quality.json", LEAKAGE_REPORT)
 SNAPSHOT_DIRS = ("datasets/validated",)
 
 
@@ -92,9 +106,9 @@ def load_proposal(project_dir: Path, relative: str) -> dict[str, Any]:
         payload = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         raise FtwError(f"提案无法解析：{exc}", code=EXIT_CONFIG) from exc
-    if not isinstance(payload, dict) or payload.get("kind") != PROPOSAL_KIND:
+    if not isinstance(payload, dict) or payload.get("kind") not in PROPOSAL_KINDS:
         raise FtwError(
-            f"不是清洗提案（kind 应为 {PROPOSAL_KIND}）：{relative}",
+            f"不是可执行的数据提案（kind 应为 {' 或 '.join(sorted(PROPOSAL_KINDS))}）：{relative}",
             code=EXIT_CONFIG,
         )
     return payload
@@ -113,6 +127,29 @@ def _proposal_steps(proposal: dict[str, Any]) -> list[dict[str, Any]]:
     return steps
 
 
+def _merge_split_steps(raw: dict[str, Any], steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """SplitProposal 落 Spec：就地替换现有管线的 split 步骤，其余步骤原样保留（ADR-0018）。
+
+    CleaningProposal 才是整条管线替换；划分提案只动 split——其余清洗步骤是人的
+    既有决定，划分提案无权改写。
+    """
+    split_steps = [step for step in steps if step.get("id") == "split"]
+    if not split_steps:
+        raise FtwError("划分提案里没有 split 步骤", code=EXIT_CONFIG)
+    current = raw.get("data", {}).get("pipeline") or []
+    if not any(isinstance(step, dict) and step.get("id") == "split" for step in current):
+        raise FtwError(
+            "现有管线缺少 split 步骤，无法就地替换划分参数", code=EXIT_CONFIG
+        )
+    merged: list[dict[str, Any]] = []
+    for step in current:
+        if isinstance(step, dict) and step.get("id") == "split":
+            merged.append(dict(split_steps[0]))
+        else:
+            merged.append(dict(step))
+    return merged
+
+
 def _read_spec_raw(project_dir: Path) -> dict[str, Any]:
     """读 project.yaml 的原始映射：保留原样结构，只改 data.pipeline。"""
     path = project_dir / SPEC_PATH
@@ -129,12 +166,17 @@ def plan_apply(project_dir: Path, relative: str) -> ApplyPlan:
     """算执行计划：提案步骤 → 新的 Spec 管线 → 要写回的管线文件内容。
 
     提案落不进 Spec 时在这里就报错：不让一个非法提案走到确认那一步。
+    SplitProposal 只替换现有管线的 split 步骤（ADR-0018）；CleaningProposal
+    整条替换（既有行为）。
     """
     proposal = load_proposal(project_dir, relative)
+    kind = str(proposal.get("kind"))
     steps = _proposal_steps(proposal)
     if not steps:
         raise FtwError(f"提案里没有步骤：{relative}", code=EXIT_CONFIG)
     raw = _read_spec_raw(project_dir)
+    if kind == KIND_SPLIT:
+        steps = _merge_split_steps(raw, steps)
     raw["data"]["pipeline"] = steps
     errors = validate_mapping(raw)
     if errors:
@@ -256,6 +298,7 @@ def _audit_record(
     exit_code: int | None,
     artifacts: list[dict[str, Any]],
     snapshot: str | None,
+    leakage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     stamp = _now()
     return {
@@ -272,6 +315,42 @@ def _audit_record(
         "exit_code": exit_code,
         "artifacts": artifacts,
         "snapshot": snapshot,
+        "leakage": leakage,
+    }
+
+
+def run_leakage_audit(project_dir: Path) -> dict[str, Any]:
+    """构建后自动审计：`audit_overlaps(require_splits=True)`，报告写 reports/leakage.json。
+
+    fail-closed（R2）：缺分片/重叠/解析失败都 ok=False，退出码 11——不许输出
+    「没有重叠」给缺分片的数据开脱。
+    """
+    result = audit.audit_overlaps(project_dir, require_splits=True)
+    path = project_dir / LEAKAGE_REPORT
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
+def leakage_summary(result: dict[str, Any]) -> dict[str, Any]:
+    """审计行里的 leakage 块：条数、样例、理由与建议（对话回填用，02-data §4）。"""
+    overlaps = result.get("overlaps") or []
+    suggestions: list[str] = []
+    if overlaps:
+        suggestions = [
+            "先跑去重（dedupe exact）再重建",
+            "换一个 seed 重新划分",
+            "调 ratios，或改 strategy=by_source 按来源整组切分防泄漏",
+        ]
+    elif result.get("reasons"):
+        suggestions = ["按 reasons 补齐缺失分片后重跑（缺分片不许说「没有重叠」）"]
+    return {
+        "ok": bool(result.get("ok")),
+        "overlaps": len(overlaps),
+        "samples": overlaps[:3],
+        "checked": dict(result.get("checked") or {}),
+        "reasons": [str(item) for item in result.get("reasons") or []],
+        "suggestions": suggestions,
     }
 
 
@@ -281,9 +360,11 @@ def execute_apply(
     plan: ApplyPlan,
     options: ApplyOptions,
 ) -> dict[str, Any]:
-    """确认 → 快照 → 写 Spec 与管线 → 跑构建 → 记审计。
+    """确认 → 快照 → 写 Spec 与管线 → 跑构建 → 自动泄漏审计 → 记审计。
 
     拒绝也是一种结果：无数据变更，但同样记审计（PRD US-AGENT-004）。
+    构建退出码 0 后自动跑 audit_overlaps（R2 fail-closed）：重叠≠0 或缺分片
+    → 执行标 failed、退出码 11，审计行带重叠条数、样例与建议（02-data §4）。
     """
     out = options.stream_out if options.stream_out is not None else sys.stdout
     _print_plan(out, plan)
@@ -301,6 +382,12 @@ def execute_apply(
     kind, command, argv = runner.describe_build(project_dir, False)
     job = runner.execute(root, project_dir, project_dir.name, kind, command, argv)
     exit_code = job.exit_code if job.exit_code is not None else 1
+    leakage: dict[str, Any] | None = None
+    if exit_code == 0:
+        result = run_leakage_audit(project_dir)
+        leakage = leakage_summary(result)
+        if not result.get("ok"):
+            exit_code = int(result.get("exit_code") or EXIT_LEAK)
     record = _audit_record(
         plan,
         action="approved",
@@ -308,11 +395,13 @@ def execute_apply(
         exit_code=exit_code,
         artifacts=_artifacts(project_dir),
         snapshot=snapshot,
+        leakage=leakage,
     )
     _append_audit(project_dir, record)
     return {
         "status": "applied" if exit_code == 0 else "failed",
         "job": job.to_dict(),
         "audit": record,
+        "leakage": leakage,
         "exit_code": exit_code,
     }

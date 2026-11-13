@@ -10,6 +10,10 @@
 
 清单在 `datasets/source/collect.yaml`（默认）或 `--sources` 指的地方，
 只放来源元信息（路径/URL/许可证），不放数据本身。
+
+下载缓存（ADR-0018 附带裁决 #8）：workspace 级 `<workspace>/cache/datasets/<key16>/`
+只作下载加速——命中后整份**拷贝**进工程（工程内仍是完整拷贝，G3/G5 不破），
+命中前按 cache.json 的 sha256 校验，损坏按未命中处理重新下载；审计行记 cache_hit。
 """
 
 from __future__ import annotations
@@ -32,7 +36,7 @@ import yaml
 
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_SOURCE, FtwError
 from ftflow.core.importer import write_sources_lock
-from ftflow.core.workspace import agent_audit_path
+from ftflow.core.workspace import agent_audit_path, workspace_root
 
 SOURCE_DIR = "datasets/source"
 INPUT_MANIFEST = "collect.yaml"
@@ -49,6 +53,10 @@ SOURCE_TYPES = ("local", "http", "modelscope")
 SOURCE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 # raw 是导入数据的保留 id，收集来源不能占用。
 RESERVED_IDS = frozenset({"raw"})
+# 下载缓存的落点与清单文件名（cache/ 已在 WORKSPACE_DIRS，ADR-0018）。
+CACHE_SUBDIR = "cache/datasets"
+CACHE_INDEX = "cache.json"
+CACHE_KEY_CHARS = 16
 
 
 @dataclass(frozen=True)
@@ -240,10 +248,13 @@ def estimate_size(spec: SourceSpec, base: Path) -> int | None:
     return None
 
 
-def plan_collect(specs: list[SourceSpec], base: Path) -> CollectPlan:
+def plan_collect(
+    specs: list[SourceSpec], base: Path, *, limit: int = SIZE_LIMIT_BYTES
+) -> CollectPlan:
     """预检：算出每个来源多大、哪些要先审批。
 
     体积未知也算要先审批：估不出成本的动作不擅自做（AGENTS §2.6 R4）。
+    limit 只允许由 max_bytes 收紧（默认仍是 2 GB 红线）。
     """
     sizes: dict[str, int | None] = {}
     approvals: list[tuple[str, str]] = []
@@ -255,8 +266,12 @@ def plan_collect(specs: list[SourceSpec], base: Path) -> CollectPlan:
             reasons.append("涉及付费 API")
         if size is None:
             reasons.append("体积未知，无法预估成本")
-        elif size > SIZE_LIMIT_BYTES:
-            reasons.append(f"单次拉取 {_human_bytes(size)}，超过 2 GB")
+        elif size > limit:
+            reasons.append(
+                f"单次拉取 {_human_bytes(size)}，超过 {_human_bytes(limit)}"
+                if limit != SIZE_LIMIT_BYTES
+                else f"单次拉取 {_human_bytes(size)}，超过 2 GB"
+            )
         if reasons:
             approvals.append((spec.id, "；".join(reasons)))
     return CollectPlan(specs=tuple(specs), sizes=sizes, approvals=tuple(approvals))
@@ -367,19 +382,101 @@ def _digest(files: list[dict[str, Any]]) -> str:
     return digest.hexdigest()
 
 
-def _collect_one(project_dir: Path, spec: SourceSpec) -> dict[str, Any]:
-    """收一个来源并登记：落到 datasets/source/<id>/，回一份锁表条目。"""
+# --- 下载缓存（ADR-0018 附带裁决 #8）：只加速下载，不改变工程自包含 ------------
+
+
+def _cache_dir(project_dir: Path, spec: SourceSpec) -> Path | None:
+    """缓存落点：<workspace>/cache/datasets/<sha256(来源标识)[:16]>/；本地来源不缓存。"""
+    if spec.type == "http":
+        key = f"http:{spec.url}"
+    elif spec.type == "modelscope":
+        key = f"modelscope:{spec.dataset_id}"
+    else:
+        return None
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:CACHE_KEY_CHARS]
+    return workspace_root(project_dir) / CACHE_SUBDIR / digest
+
+
+def _read_cache(cache_dir: Path | None) -> list[str] | None:
+    """读缓存清单：文件齐且摘要都对才算命中；损坏按未命中处理（清掉重下）。
+
+    清掉的只是本函数拼出来的、workspace/cache/datasets 下的可再生缓存目录。
+    """
+    if cache_dir is None:
+        return None
+    index_path = cache_dir / CACHE_INDEX
+    if not index_path.is_file():
+        return None
+    try:
+        payload = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    files = payload.get("files") if isinstance(payload, dict) else None
+    if not isinstance(files, dict) or not files:
+        return None
+    for relative, digest in files.items():
+        path = cache_dir / str(relative)
+        if not path.is_file() or _sha256_file(path) != str(digest):
+            shutil.rmtree(cache_dir)  # 可再生缓存：损坏即弃，下次重新下载
+            return None
+    return [str(name) for name in files]
+
+
+def _write_cache(cache_dir: Path | None, target: Path) -> None:
+    """收集成功后回填缓存：文件按 target 内相对名存放 + cache.json 记摘要。"""
+    if cache_dir is None:
+        return
+    files: dict[str, str] = {}
+    for path in sorted(target.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(target).as_posix()
+        destination = cache_dir / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, destination)
+        files[relative] = _sha256_file(path)
+    if files:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        (cache_dir / CACHE_INDEX).write_text(
+            json.dumps({"files": files}, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+
+def _collect_one(
+    project_dir: Path, spec: SourceSpec, *, limit: int = SIZE_LIMIT_BYTES
+) -> tuple[dict[str, Any], bool]:
+    """收一个来源并登记：落到 datasets/source/<id>/，回 (锁表条目, cache_hit)。"""
     target = project_dir / SOURCE_DIR / spec.id
-    if spec.type == "local":
+    cache_dir = _cache_dir(project_dir, spec)
+    cached = _read_cache(cache_dir)
+    cache_hit = cached is not None
+    if cached is not None and cache_dir is not None:
+        # 命中：整份拷进工程（工程内仍是完整拷贝，不引用不软链，G3/G5 不破）
+        for relative in cached:
+            destination = target / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(cache_dir / relative, destination)
+        if spec.sha256:
+            for relative in cached:
+                path = target / relative
+                if path.is_file() and _sha256_file(path) != spec.sha256:
+                    raise FtwError(
+                        f"缓存内容与清单里的 sha256 不一致：{spec.origin}",
+                        code=EXIT_SOURCE,
+                        hint="源站可能换了内容：清掉 workspace 缓存后重试",
+                    )
+    elif spec.type == "local":
         _collect_local(spec, target, project_dir)
     elif spec.type == "http":
-        _collect_http(spec, target, SIZE_LIMIT_BYTES)
+        _collect_http(spec, target, limit)
     else:
         _collect_modelscope(spec, target)
+    if not cache_hit and spec.type != "local":
+        _write_cache(cache_dir, target)  # 下载型来源成功后回填缓存；本地来源不缓存
     files = _file_entries(target, project_dir)
     if not files:
         raise FtwError(f"来源 {spec.id} 没收集到任何文件", code=EXIT_SOURCE)
-    return {
+    entry = {
         "id": spec.id,
         "type": spec.type,
         # kind=collected：这是收集来的来源，不是导入目标，导入器别拿它当「已导入」。
@@ -393,6 +490,7 @@ def _collect_one(project_dir: Path, spec: SourceSpec) -> dict[str, Any]:
         "files": files,
         "registered_at": _now(),
     }
+    return entry, cache_hit
 
 
 def _row_hashes(target: Path) -> list[str]:
@@ -472,7 +570,7 @@ def _write_report(project_dir: Path, payload: dict[str, Any]) -> Path:
 
 
 def _append_audit(project_dir: Path, payload: dict[str, Any]) -> None:
-    """收集也要留审批痕迹：批没批、拉了什么、产物哈希（AGENTS §2.6 R4）。"""
+    """收集也要留审批痕迹：批没批、拉了什么、产物哈希、缓存命中（AGENTS §2.6 R4）。"""
     record = {
         "ts": payload["collected_at"],
         "action": "collect",
@@ -480,6 +578,7 @@ def _append_audit(project_dir: Path, payload: dict[str, Any]) -> None:
         "approved_at": payload["collected_at"] if payload["approved"] else None,
         "approved": payload["approved"],
         "command": payload["command"],
+        "cache_hit": list(payload.get("cache_hits") or []),
         "sources": [
             {
                 "id": item["id"],
@@ -503,13 +602,22 @@ def collect_sources(
     *,
     approve: bool = False,
     command: list[str] | None = None,
+    max_bytes: int | None = None,
 ) -> dict[str, Any]:
     """按清单收集来源：预检 → 收集 → 登记 → 报重复率。
 
     审批没过就抛 FtwError(code=6)，此时一个字节都还没落地。
+    max_bytes 只允许收紧阈值（不能放宽 2 GB 红线）；下载命中 workspace 缓存时
+    不重复下载，审计行记 cache_hit（ADR-0018 附带裁决 #8）。
     """
+    limit = SIZE_LIMIT_BYTES
+    if max_bytes is not None:
+        if int(max_bytes) <= 0:
+            raise FtwError("max_bytes 必须是正整数", code=EXIT_CONFIG)
+        # 只许收紧不许放宽：2 GB 是审批红线，不是可调参数（02-data §3）
+        limit = min(int(max_bytes), SIZE_LIMIT_BYTES)
     specs = load_manifest(manifest_path)
-    plan = plan_collect(specs, project_dir)
+    plan = plan_collect(specs, project_dir, limit=limit)
     if plan.approvals and not approve:
         reasons = "；".join(f"{source_id}：{reason}" for source_id, reason in plan.approvals)
         raise FtwError(
@@ -517,7 +625,13 @@ def collect_sources(
             code=EXIT_APPROVAL,
             hint="确认成本后加 --approve 重跑",
         )
-    entries = [_collect_one(project_dir, spec) for spec in plan.specs]
+    entries: list[dict[str, Any]] = []
+    cache_hits: list[str] = []
+    for spec in plan.specs:
+        entry, cache_hit = _collect_one(project_dir, spec, limit=limit)
+        entries.append(entry)
+        if cache_hit:
+            cache_hits.append(spec.id)
     write_sources_lock(project_dir, entries)
     _write_manifest(project_dir, entries)
     duplicates = analyze_duplicates(project_dir, entries)
@@ -529,6 +643,7 @@ def collect_sources(
         "approval_required": bool(plan.approvals),
         "approvals": [{"id": source_id, "reason": reason} for source_id, reason in plan.approvals],
         "sizes": plan.sizes,
+        "cache_hits": cache_hits,
         "sources": entries,
         "duplicates": duplicates,
         "manifest": f"{SOURCE_DIR}/{OUTPUT_MANIFEST}",

@@ -16,6 +16,7 @@ import yaml
 
 from ftflow.agent import collect
 from ftflow.cli.main import main
+from ftflow.core.errors import FtwError
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
@@ -232,3 +233,72 @@ def test_collect_resolves_relative_path_against_project_root(demo: Path) -> None
 def test_agent_data_modes_are_mutually_exclusive(demo: Path) -> None:
     """三个模式只能选一个，别让人以为两个都跑了。"""
     assert main(["agent", "data", "demo", "--dry-run", "--collect"]) == EXIT_CONFIG
+
+
+# --- 下载缓存（ADR-0018 附带裁决 #8）：只加速下载，工程内仍是完整拷贝 ------------
+
+
+def _audit_records(demo: Path) -> list[dict]:
+    path = demo.parent.parent / "agent" / "audit" / f"{demo.name}.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def test_collect_http_cache_hit_copies_and_records_audit(
+    demo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """第二次收集命中缓存：不再走下载通路，整份拷进工程，审计行记 cache_hit。"""
+    payload = tmp_path / "cached.jsonl"
+    payload.write_text('{"messages": [{"role": "user", "content": "cache"}]}\n', encoding="utf-8")
+    _write_manifest(
+        demo,
+        [{"id": "web", "type": "http", "url": payload.as_uri(), "license": "CC-BY-4.0"}],
+    )
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
+    first_bytes = (demo / "datasets" / "source" / "web" / "cached.jsonl").read_bytes()
+
+    def _boom(spec: collect.SourceSpec, target: Path, limit: int) -> None:
+        raise AssertionError("缓存命中时不应再走下载通路")
+
+    monkeypatch.setattr(collect, "_collect_http", _boom)
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
+    assert (demo / "datasets" / "source" / "web" / "cached.jsonl").read_bytes() == first_bytes
+    assert _audit_records(demo)[-1]["cache_hit"] == ["web"]
+    # 缓存目录在 workspace/cache/datasets/ 下（WORKSPACE_DIRS 已有 cache/）
+    cache_dirs = list((demo.parent.parent / "cache" / "datasets").iterdir())
+    assert len(cache_dirs) == 1
+
+
+def test_collect_corrupted_cache_is_re_downloaded(demo: Path, tmp_path: Path) -> None:
+    """缓存文件被改：sha256 校验不过 → 按未命中处理重新下载（file:// 源还在）。"""
+    payload = tmp_path / "fix.jsonl"
+    payload.write_text('{"messages": [{"role": "user", "content": "v1"}]}\n', encoding="utf-8")
+    _write_manifest(
+        demo,
+        [{"id": "web", "type": "http", "url": payload.as_uri(), "license": "MIT"}],
+    )
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
+    cache_dir = next((demo.parent.parent / "cache" / "datasets").iterdir())
+    cached = next(path for path in cache_dir.iterdir() if path.name != "cache.json")
+    cached.write_text("tampered\n", encoding="utf-8")
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK  # 损坏缓存不挡路
+    assert _audit_records(demo)[-1]["cache_hit"] == []
+    rewritten = (demo / "datasets" / "source" / "web" / "fix.jsonl").read_text(encoding="utf-8")
+    assert rewritten.startswith('{"messages"')
+
+
+def test_collect_sources_max_bytes_only_tightens(demo: Path, tmp_path: Path) -> None:
+    """max_bytes 只许收紧阈值：放宽到 10 GB 不生效，仍是 2 GB 红线。"""
+    source = tmp_path / "tiny.jsonl"
+    source.write_text('{"messages": [{"role": "user", "content": "tiny"}]}\n', encoding="utf-8")
+    manifest = _write_manifest(
+        demo,
+        [{"id": "tiny", "type": "local", "path": str(source), "license": "MIT"}],
+    )
+    # 收紧到 1 字节：非空来源要审批
+    with pytest.raises(FtwError) as caught:
+        collect.collect_sources(demo, manifest, max_bytes=1)
+    assert caught.value.code == EXIT_APPROVAL
+    # 试图放宽：min(10GB, 2GB) 仍是 2 GB，正常来源照常收集
+    payload = collect.collect_sources(demo, manifest, max_bytes=10 * 1024**3)
+    assert payload["sources"][0]["id"] == "tiny"
+    assert payload["cache_hits"] == []  # 本地来源不缓存
