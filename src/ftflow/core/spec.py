@@ -36,6 +36,30 @@ class Metadata(Strict):
     goal: str | None = None
 
 
+class AcceptanceItem(Strict):
+    """一条验收判据：判什么 + 怎么验（09-contracts §3 brief payload）。"""
+
+    criterion: str
+    how_to_verify: str
+
+
+class TaskBrief(Strict):
+    """任务简报（ADR-0015）：对话工作流确认后的第一份事实源。
+
+    字段本身只声明形状；goal/acceptance 的非空要求在 validate_mapping 做
+    字段级校验（仅当 brief 存在时才要求，整段缺省合法）。
+    """
+
+    background: str | None = None
+    goal: str | None = None
+    non_goals: list[str] = Field(default_factory=list)
+    acceptance: list[AcceptanceItem] = Field(default_factory=list)
+
+
+class TaskSpec(Strict):
+    brief: TaskBrief | None = None
+
+
 class Source(Strict):
     id: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
     type: Literal["local", "hf", "s3", "http", "db"]
@@ -130,7 +154,9 @@ class RuntimeSpec(Strict):
     engine: Literal["podman", "docker"] = "podman"
     image: str | None = None
     image_digest: str | None = None
-    gpu: str = "all"
+    # gpu 值会拼进远端 CDI 设备串与 /dev 探测命令（deploy/dispatch → remote.gpu_plan），
+    # 边界上只收 all / none / 卡号列表，引号与 shell 元字符在 Spec 层就拒掉。
+    gpu: str = Field(default="all", pattern=r"^(all|none|[0-9]+(,[0-9]+)*)$")
     restart: Restart = Field(default_factory=Restart)
     auto_fix: AutoFix = Field(default_factory=AutoFix)
 
@@ -175,6 +201,7 @@ class Project(Strict):
     apiVersion: Literal["ftflow/v1"] = "ftflow/v1"
     kind: Literal["TrainingProject"] = "TrainingProject"
     metadata: Metadata
+    task: TaskSpec = Field(default_factory=TaskSpec)
     data: DataSpec
     distill: DistillSpec = Field(default_factory=DistillSpec)
     runtime: RuntimeSpec = Field(default_factory=RuntimeSpec)
@@ -257,6 +284,38 @@ def _training_errors(project: Project) -> list[SpecError]:
     return errors
 
 
+def _brief_errors(project: Project) -> list[SpecError]:
+    """task.brief 的字段级校验（ADR-0015 / G-CHAT-002）：仅当 brief 存在时生效。
+
+    旧 YAML 没有 task 段时零新增错误——简报缺省合法，由对话流在澄清阶段补齐。
+    错误 loc 按 JSON Pointer 指到字段，简报审批（kind=brief）以 0 错误为前置。
+    """
+    brief = project.task.brief
+    if brief is None:
+        return []
+    errors: list[SpecError] = []
+    if brief.goal is None or not brief.goal.strip():
+        errors.append(
+            SpecError(loc="/task/brief/goal", message="目标必填：简报存在时 goal 不能缺省或为空白")
+        )
+    for index, item in enumerate(brief.acceptance):
+        if not item.criterion.strip():
+            errors.append(
+                SpecError(
+                    loc=f"/task/brief/acceptance/{index}/criterion",
+                    message="验收判据必填：criterion 不能为空白",
+                )
+            )
+        if not item.how_to_verify.strip():
+            errors.append(
+                SpecError(
+                    loc=f"/task/brief/acceptance/{index}/how_to_verify",
+                    message="验收判据必填：how_to_verify 不能为空白",
+                )
+            )
+    return errors
+
+
 def _semantic_errors(project: Project) -> list[SpecError]:
     errors: list[SpecError] = []
     seen: set[str] = set()
@@ -282,6 +341,7 @@ def _semantic_errors(project: Project) -> list[SpecError]:
         )
     errors += _data_step_errors(project)
     errors += _training_errors(project)
+    errors += _brief_errors(project)
     return errors
 
 

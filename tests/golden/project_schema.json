@@ -1,0 +1,814 @@
+{
+  "$defs": {
+    "AcceptanceItem": {
+      "additionalProperties": false,
+      "description": "一条验收判据：判什么 + 怎么验（09-contracts §3 brief payload）。",
+      "properties": {
+        "criterion": {
+          "title": "Criterion",
+          "type": "string"
+        },
+        "how_to_verify": {
+          "title": "How To Verify",
+          "type": "string"
+        }
+      },
+      "required": [
+        "criterion",
+        "how_to_verify"
+      ],
+      "title": "AcceptanceItem",
+      "type": "object"
+    },
+    "AutoFix": {
+      "additionalProperties": false,
+      "description": "重启自愈的确定性策略：不是 LLM agent，只按白名单改参数。",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "whitelist": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Whitelist",
+          "type": "array"
+        }
+      },
+      "title": "AutoFix",
+      "type": "object"
+    },
+    "Budget": {
+      "additionalProperties": false,
+      "properties": {
+        "usd": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Usd"
+        },
+        "tokens": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tokens"
+        },
+        "on_exceed": {
+          "default": "stop",
+          "enum": [
+            "stop",
+            "ask"
+          ],
+          "title": "On Exceed",
+          "type": "string"
+        }
+      },
+      "title": "Budget",
+      "type": "object"
+    },
+    "DataSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "sources": {
+          "items": {
+            "$ref": "#/$defs/Source"
+          },
+          "minItems": 1,
+          "title": "Sources",
+          "type": "array"
+        },
+        "pipeline": {
+          "items": {
+            "$ref": "#/$defs/PipelineStep"
+          },
+          "minItems": 1,
+          "title": "Pipeline",
+          "type": "array"
+        }
+      },
+      "required": [
+        "sources",
+        "pipeline"
+      ],
+      "title": "DataSpec",
+      "type": "object"
+    },
+    "DistillExecutable": {
+      "additionalProperties": false,
+      "description": "蒸馏产物的可执行校验：跑一遍产物，看它是不是真的能跑。",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "timeout_s": {
+          "default": 10,
+          "minimum": 1,
+          "title": "Timeout S",
+          "type": "integer"
+        }
+      },
+      "title": "DistillExecutable",
+      "type": "object"
+    },
+    "DistillJudge": {
+      "additionalProperties": false,
+      "description": "蒸馏产物的模型判定：按 rubric 打分，通过率与阈值都过才算合格。",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "rubric": {
+          "default": "correctness_then_format",
+          "title": "Rubric",
+          "type": "string"
+        },
+        "threshold": {
+          "default": 0.8,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Threshold",
+          "type": "number"
+        },
+        "min_pass_rate": {
+          "default": 0.7,
+          "maximum": 1,
+          "minimum": 0,
+          "title": "Min Pass Rate",
+          "type": "number"
+        }
+      },
+      "title": "DistillJudge",
+      "type": "object"
+    },
+    "DistillSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "teacher": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Teacher"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "thinking": {
+          "$ref": "#/$defs/Thinking"
+        },
+        "tasks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DistillTasks"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "budget": {
+          "$ref": "#/$defs/Budget"
+        },
+        "concurrency": {
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "title": "Concurrency",
+          "type": "integer"
+        },
+        "verify": {
+          "$ref": "#/$defs/DistillVerify"
+        },
+        "output": {
+          "additionalProperties": true,
+          "title": "Output",
+          "type": "object"
+        }
+      },
+      "title": "DistillSpec",
+      "type": "object"
+    },
+    "DistillTasks": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "title": "Path",
+          "type": "string"
+        },
+        "limit": {
+          "default": 1000,
+          "minimum": 1,
+          "title": "Limit",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "title": "DistillTasks",
+      "type": "object"
+    },
+    "DistillVerify": {
+      "additionalProperties": false,
+      "description": "蒸馏质量闸门：可执行校验 + 模型判定，两道闸门都过才算合格。",
+      "properties": {
+        "executable": {
+          "$ref": "#/$defs/DistillExecutable"
+        },
+        "judge": {
+          "$ref": "#/$defs/DistillJudge"
+        }
+      },
+      "title": "DistillVerify",
+      "type": "object"
+    },
+    "EvaluationSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": true,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "compare_with_base": {
+          "default": true,
+          "title": "Compare With Base",
+          "type": "boolean"
+        },
+        "metrics": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Metrics",
+          "type": "array"
+        },
+        "judge": {
+          "$ref": "#/$defs/JudgeSpec"
+        }
+      },
+      "title": "EvaluationSpec",
+      "type": "object"
+    },
+    "JudgeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "threshold": {
+          "anyOf": [
+            {
+              "maximum": 1,
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Threshold"
+        }
+      },
+      "title": "JudgeSpec",
+      "type": "object"
+    },
+    "Metadata": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "pattern": "^[a-z][a-z0-9-]{1,38}$",
+          "title": "Name",
+          "type": "string"
+        },
+        "version": {
+          "default": "0.1.0",
+          "title": "Version",
+          "type": "string"
+        },
+        "generated_by": {
+          "default": "ftflow-0.1.0",
+          "title": "Generated By",
+          "type": "string"
+        },
+        "goal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Goal"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "Metadata",
+      "type": "object"
+    },
+    "ModelSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "title": "Id",
+          "type": "string"
+        },
+        "source": {
+          "default": "modelscope",
+          "enum": [
+            "modelscope",
+            "hf",
+            "local",
+            "http"
+          ],
+          "title": "Source",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "ModelSpec",
+      "type": "object"
+    },
+    "PipelineStep": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "with": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "With"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "title": "PipelineStep",
+      "type": "object"
+    },
+    "Restart": {
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "default": 3,
+          "minimum": 0,
+          "title": "Max",
+          "type": "integer"
+        },
+        "backoff_s": {
+          "items": {
+            "type": "integer"
+          },
+          "title": "Backoff S",
+          "type": "array"
+        }
+      },
+      "title": "Restart",
+      "type": "object"
+    },
+    "RuntimeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "default": "container",
+          "enum": [
+            "container",
+            "host"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "engine": {
+          "default": "podman",
+          "enum": [
+            "podman",
+            "docker"
+          ],
+          "title": "Engine",
+          "type": "string"
+        },
+        "image": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image"
+        },
+        "image_digest": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image Digest"
+        },
+        "gpu": {
+          "default": "all",
+          "pattern": "^(all|none|[0-9]+(,[0-9]+)*)$",
+          "title": "Gpu",
+          "type": "string"
+        },
+        "restart": {
+          "$ref": "#/$defs/Restart"
+        },
+        "auto_fix": {
+          "$ref": "#/$defs/AutoFix"
+        }
+      },
+      "title": "RuntimeSpec",
+      "type": "object"
+    },
+    "ServeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "runtime": {
+          "default": "fastapi",
+          "enum": [
+            "fastapi",
+            "vllm"
+          ],
+          "title": "Runtime",
+          "type": "string"
+        },
+        "max_batch_size": {
+          "default": 1,
+          "minimum": 1,
+          "title": "Max Batch Size",
+          "type": "integer"
+        }
+      },
+      "title": "ServeSpec",
+      "type": "object"
+    },
+    "Source": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "pattern": "^[a-z][a-z0-9_]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "local",
+            "hf",
+            "s3",
+            "http",
+            "db"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "path": {
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "path"
+      ],
+      "title": "Source",
+      "type": "object"
+    },
+    "TaskBrief": {
+      "additionalProperties": false,
+      "description": "任务简报（ADR-0015）：对话工作流确认后的第一份事实源。\n\n字段本身只声明形状；goal/acceptance 的非空要求在 validate_mapping 做\n字段级校验（仅当 brief 存在时才要求，整段缺省合法）。",
+      "properties": {
+        "background": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Background"
+        },
+        "goal": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Goal"
+        },
+        "non_goals": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Non Goals",
+          "type": "array"
+        },
+        "acceptance": {
+          "items": {
+            "$ref": "#/$defs/AcceptanceItem"
+          },
+          "title": "Acceptance",
+          "type": "array"
+        }
+      },
+      "title": "TaskBrief",
+      "type": "object"
+    },
+    "TaskSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "brief": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskBrief"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "title": "TaskSpec",
+      "type": "object"
+    },
+    "Teacher": {
+      "additionalProperties": false,
+      "properties": {
+        "provider": {
+          "enum": [
+            "deepseek",
+            "qwen",
+            "openai",
+            "vllm",
+            "ollama"
+          ],
+          "title": "Provider",
+          "type": "string"
+        },
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "base_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Url"
+        },
+        "api_key_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Api Key Env"
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        }
+      },
+      "required": [
+        "provider",
+        "model"
+      ],
+      "title": "Teacher",
+      "type": "object"
+    },
+    "Thinking": {
+      "additionalProperties": false,
+      "properties": {
+        "capture": {
+          "default": true,
+          "title": "Capture",
+          "type": "boolean"
+        },
+        "mode": {
+          "default": "full",
+          "enum": [
+            "full",
+            "answer_only"
+          ],
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "title": "Thinking",
+      "type": "object"
+    },
+    "TrainingSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/TrainingStep"
+          },
+          "minItems": 1,
+          "title": "Steps",
+          "type": "array"
+        },
+        "backend_options": {
+          "additionalProperties": true,
+          "title": "Backend Options",
+          "type": "object"
+        },
+        "hyperparameters": {
+          "additionalProperties": true,
+          "title": "Hyperparameters",
+          "type": "object"
+        }
+      },
+      "required": [
+        "steps"
+      ],
+      "title": "TrainingSpec",
+      "type": "object"
+    },
+    "TrainingStep": {
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "default": "sft",
+          "enum": [
+            "sft",
+            "dpo",
+            "grpo"
+          ],
+          "title": "Task",
+          "type": "string"
+        },
+        "method": {
+          "default": "qlora",
+          "enum": [
+            "full",
+            "lora",
+            "qlora"
+          ],
+          "title": "Method",
+          "type": "string"
+        },
+        "backend": {
+          "default": "llamafactory",
+          "enum": [
+            "llamafactory",
+            "unsloth"
+          ],
+          "title": "Backend",
+          "type": "string"
+        }
+      },
+      "title": "TrainingStep",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "apiVersion": {
+      "const": "ftflow/v1",
+      "default": "ftflow/v1",
+      "title": "Apiversion",
+      "type": "string"
+    },
+    "kind": {
+      "const": "TrainingProject",
+      "default": "TrainingProject",
+      "title": "Kind",
+      "type": "string"
+    },
+    "metadata": {
+      "$ref": "#/$defs/Metadata"
+    },
+    "task": {
+      "$ref": "#/$defs/TaskSpec"
+    },
+    "data": {
+      "$ref": "#/$defs/DataSpec"
+    },
+    "distill": {
+      "$ref": "#/$defs/DistillSpec"
+    },
+    "runtime": {
+      "$ref": "#/$defs/RuntimeSpec"
+    },
+    "model": {
+      "$ref": "#/$defs/ModelSpec"
+    },
+    "training": {
+      "$ref": "#/$defs/TrainingSpec"
+    },
+    "evaluation": {
+      "$ref": "#/$defs/EvaluationSpec"
+    },
+    "serve": {
+      "$ref": "#/$defs/ServeSpec"
+    }
+  },
+  "required": [
+    "metadata",
+    "data",
+    "model",
+    "training"
+  ],
+  "title": "Project",
+  "type": "object"
+}
