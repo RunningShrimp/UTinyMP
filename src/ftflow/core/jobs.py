@@ -156,12 +156,27 @@ def next_id() -> str:
 
 
 def _ensure_columns(connection: sqlite3.Connection) -> None:
-    """按 PRAGMA table_info 补列；已有列不动，老库可以原地升级。"""
-    for table, columns in MIGRATIONS.items():
-        existing = {row["name"] for row in connection.execute(f"PRAGMA table_info({table})")}
-        for name, definition in columns.items():
-            if name not in existing:
-                connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+    """按 PRAGMA table_info 补列；已有列不动，老库可以原地升级。
+
+    表/列全部是模块常量；PRAGMA/ALTER 不支持绑定参数，语句以字面量内联。
+    """
+    for table in MIGRATIONS:
+        if table == "jobs":
+            existing = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
+            if "attempts" not in existing:
+                connection.execute(
+                    "ALTER TABLE jobs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0"
+                )
+            if "argv" not in existing:
+                connection.execute("ALTER TABLE jobs ADD COLUMN argv TEXT")
+            if "port" not in existing:
+                connection.execute("ALTER TABLE jobs ADD COLUMN port INTEGER")
+            if "run_dir" not in existing:
+                connection.execute("ALTER TABLE jobs ADD COLUMN run_dir TEXT")
+        elif table == "job_events":
+            existing = {row["name"] for row in connection.execute("PRAGMA table_info(job_events)")}
+            if "detail" not in existing:
+                connection.execute("ALTER TABLE job_events ADD COLUMN detail TEXT")
 
 
 def _connect(root: Path) -> sqlite3.Connection:
