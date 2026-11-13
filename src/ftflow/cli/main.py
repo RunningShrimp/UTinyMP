@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +21,7 @@ from typing import Any
 from ftflow import __version__
 from ftflow.adapters import container
 from ftflow.agent import apply as apply_module
+from ftflow.agent import planner
 from ftflow.agent.collect import INPUT_MANIFEST, SOURCE_DIR, collect_sources
 from ftflow.agent.proposals import (
     CLEANING_DIFF,
@@ -29,6 +32,7 @@ from ftflow.agent.proposals import (
 )
 from ftflow.core import (
     audit,
+    chat,
     confirm,
     export,
     importer,
@@ -43,10 +47,10 @@ from ftflow.core import (
     vcs,
 )
 from ftflow.core.compiler import compile_plan
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, EXIT_CONVERSATION_NOT_FOUND, FtwError
 from ftflow.core.generator import patch_lock, plan_regeneration
 from ftflow.core.profile import GENERATION_PATH, PROFILE_PATH, generate_profile
-from ftflow.core.spec import load_project, patch_spec
+from ftflow.core.spec import SpecError, load_project, patch_spec, validate_mapping
 from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
 from ftflow.core.workspace import (
     agent_audit_path,
@@ -66,12 +70,14 @@ from ftflow.supervisor.service import reap, start_detached
 
 EXIT_OK = 0
 EXIT_INTERNAL = 9
-EXIT_CONFIG = 2
 EXIT_LEAK = 11
 EXIT_VERIFY = 12
 # 实时跟随的节奏：日志 0.5 秒读一次，状态表 2 秒刷一次。
 FOLLOW_POLL_SECONDS = 0.5
 WATCH_INTERVAL_SECONDS = 2.0
+# 会话域（09 §5）：chat list 默认条数与 REPL 进入时的最近会话预览条数。
+CHAT_LIST_DEFAULT_LIMIT = 20
+CHAT_REPL_PREVIEW = 5
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -353,6 +359,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_logs.add_argument("-n", "--lines", type=int, default=50, help="末尾行数，默认 50")
     p_logs.add_argument(
         "-f", "--follow", action="store_true", help="跟出新行；任务结束或 Ctrl-C 退出"
+    )
+
+    p_chat = add("chat", "会话：交互 REPL、非交互 send 与会话列表（T-M1-16）")
+    p_chat.add_argument("--cid", default="", help="接管已有会话 id；缺省时首条输入新建会话")
+    chat_sub = p_chat.add_subparsers(dest="chat_command")
+    p_chat_send = chat_sub.add_parser(
+        "send", help="非交互补发一条用户消息（--new 先建会话再发）", parents=[common]
+    )
+    p_chat_send.add_argument(
+        "rest", nargs="*", metavar="CID|TEXT", help="<cid> <text>，或 --new <text>"
+    )
+    p_chat_send.add_argument(
+        "--new",
+        action="store_true",
+        help="新建会话并把 text 作为首条诉求（POST /conversations + 首回合等价）",
+    )
+    p_chat_send.add_argument(
+        "--title", default="", help="--new 时的会话标题，缺省取 text 前 40 字"
+    )
+    p_chat_list = chat_sub.add_parser("list", help="列出最近会话", parents=[common])
+    p_chat_list.add_argument(
+        "--limit", type=int, default=CHAT_LIST_DEFAULT_LIMIT,
+        help=f"条数，默认 {CHAT_LIST_DEFAULT_LIMIT}",
     )
     return parser
 
@@ -712,9 +741,6 @@ def _cmd_show(args: argparse.Namespace) -> int:
     _emit(args.as_json, ok=True, code=EXIT_OK, message=f"{len(plan.steps)} 步", data=plan.to_dict(),
           lines=lines)
     return EXIT_OK
-
-
-EXIT_VERIFY = 12
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
@@ -1745,6 +1771,461 @@ def _cmd_logs(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# ---------------------------------------------------------------- 会话域（chat）
+#
+# ftflow chat（T-M1-16，REQ-M1-006）：REPL + send + list。与 api/app.py 同调
+# core/chat.py 与 agent/planner.py，分层 cli → core/agent、不经 HTTP 层
+# （09-contracts §5）。输出沿用 {ok, code, message, hint, data} 信封；会话域错误码
+# 30/31/32 由 FtwError 携带、main 统一捕获后按 code 退出。api 侧的会话装配都是
+# 私有函数且本次不许改 api/app.py，读取兜底两处按同口径在 CLI 内重实现（见各函数注）。
+
+# Job 终态回调的全局注册位：与 api.create_app 同款 once-guard（chat._JOB_LISTENERS
+# 是进程级列表，重复注册会让同一终态被处理多遍；测试里 main 会在同一进程多次调用）。
+_CHAT_JOB_LISTENER_REGISTERED = False
+
+
+def _register_chat_job_listener() -> None:
+    """组合根装配（T-M1-12）：把 planner.on_job_terminal 注册为 Job 终态回调。"""
+    global _CHAT_JOB_LISTENER_REGISTERED
+    if _CHAT_JOB_LISTENER_REGISTERED:
+        return
+    chat.register_job_listener(planner.on_job_terminal)
+    _CHAT_JOB_LISTENER_REGISTERED = True
+
+
+def _chat_runtime(root: Path) -> tuple[planner.ChatBackend, dict[str, Any]]:
+    """chat 域组合根（与 api.create_app 同款）：真 Executors（本机 detached、停止、
+    远端派发与远端停止）+ rule 后端（ADR-0016：provider 配置未定，装配方留引入
+    LLM 后端时接线）+ 终态监听器 once-guard。"""
+    executors = planner.Executors(
+        root=root,
+        start_detached=service.start_detached,
+        stop_job=service.stop_job,
+        dispatch_train=dispatch.dispatch_train,
+        dispatch_stop=dispatch.stop_remote,
+    )
+    _register_chat_job_listener()
+    return planner.build_backend(None), executors.as_mapping()
+
+
+def _connect_readonly(path: Path) -> sqlite3.Connection:
+    """只读打开会话库（api._connect_readonly 同口径：WAL 库缺 -shm 时退普通连接，
+    下面只发 SELECT 不写库）。"""
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+        connection.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+    except sqlite3.OperationalError:
+        if connection is not None:
+            connection.close()
+        connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def _read_conversations(root: Path, limit: int) -> list[dict[str, Any]]:
+    """读 conversations 表最近 limit 行（GET /api/conversations 数据源口径：同表、
+    同排序 updated_at DESC, id DESC；api 私有函数不可复用，这里重实现同口径）。
+    库不存在或表还没建都按空列表处理（init_workspace 已建库，防御旧 workspace）。"""
+    path = chat.store_path(root)
+    if not path.is_file():
+        return []
+    connection = _connect_readonly(path)
+    try:
+        has_table = connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'conversations'"
+        ).fetchone()
+        if has_table is None:
+            return []
+        rows = connection.execute(
+            "SELECT * FROM conversations ORDER BY updated_at DESC, id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    finally:
+        connection.close()
+    return [{key: row[key] for key in row.keys()} for row in rows]
+
+
+def _conversation_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+    """会话摘要七字段（api._conversation_summary 同口径；brief 全文走详情）。"""
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "state": row["state"],
+        "stage": row["stage"],
+        "project": row["project"],
+        "job_id": row["job_id"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _backfill_job_terminal(root: Path, conversation: chat.Conversation) -> None:
+    """跨进程 Job 终态兜底（api._backfill_job_terminal 同口径，09 §8 #9/#10/#11）：
+    worker/supervisor 在独立进程落终态，本进程注册的监听器收不到；读取路径上比对
+    jobs 终态并补调 chat.on_job_terminal——core 按 (job_id, status) 幂等去重，
+    重复调用无副作用。refs 复用 supervisor 的终态证据清单，避免两处口径漂移。"""
+    job_id = conversation.job_id
+    if not job_id:
+        return
+    try:
+        job = jobs.get_job(root, job_id)
+    except FtwError:
+        return
+    if job.status not in jobs.TERMINAL_STATUSES:
+        return
+    try:
+        chat.on_job_terminal(
+            root, job_id=job_id, status=job.status, summary="",
+            refs=service._terminal_refs(job, job.status),
+        )
+    except FtwError:
+        return  # 会话域故障不阻塞读取路径（supervisor 钩子同口径）
+
+
+def _approval_summaries(root: Path, cid: str) -> dict[str, str]:
+    """approval_id → 卡片摘要（摘要存在 approval 消息 content 里，approvals 行没有）。"""
+    summaries: dict[str, str] = {}
+    for message in chat.messages_after(root, cid, 0):
+        content = message.get("content")
+        if message.get("type") == chat.MessageType.APPROVAL.value and isinstance(content, dict):
+            approval_id = content.get("approval_id")
+            if approval_id:
+                summaries[str(approval_id)] = str(content.get("summary") or "")
+    return summaries
+
+
+def _chat_state_lines(root: Path, cid: str) -> list[str]:
+    """/state 输出：state/stage/project/job_id + pending 审批卡片（读取路径先做终态兜底）。"""
+    conversation = chat.get_conversation(root, cid)
+    _backfill_job_terminal(root, conversation)
+    conversation = chat.get_conversation(root, cid)  # 兜底可能推进了状态，重读
+    pending = chat.list_approvals(root, cid, status="pending")
+    summaries = _approval_summaries(root, cid)
+    lines = [
+        f"会话 {conversation.id}",
+        f"state={conversation.state}  stage={conversation.stage}",
+        f"project={conversation.project or '-'}  job_id={conversation.job_id or '-'}",
+    ]
+    if pending:
+        lines.append(f"待审批卡片 {len(pending)} 张：")
+        lines.extend(
+            f"  {record.approval_id}  {record.kind.value}  {record.status}  "
+            f"{summaries.get(record.approval_id, '')}"
+            for record in pending
+        )
+    else:
+        lines.append("待审批卡片：无")
+    return lines
+
+
+def _run_planner_turn(
+    root: Path, cid: str, content: str,
+    backend: planner.ChatBackend, executors_map: dict[str, Any],
+) -> None:
+    """M1 请求内同步执行一回合（08 §0 R4，api._run_planner_turn 同款）。
+
+    与 api 的差别（CLI 退出码契约，09 §7）：FtwError（如 31 状态不允许）向上抛，
+    由 main 按信封码退出；其余兜底外异常落 error 消息不外抛（09 §2 error 形状）。
+    """
+    try:
+        planner.handle_user_message(
+            root, cid, content, backend=backend, executors=executors_map
+        )
+    except FtwError:
+        raise
+    except Exception as exc:  # 兜底外异常：落库给用户看见
+        chat.append_message(
+            root, cid, chat.MessageRole.SYSTEM.value, chat.MessageType.ERROR.value,
+            {"code": 9, "message": str(exc or type(exc).__name__)[:500], "retryable": False},
+        )
+
+
+def _user_message_seq(root: Path, cid: str, text: str) -> int:
+    """本回合 user 消息 seq（api._user_message_seq 同口径：planner 幂等补齐，
+    重复文本复用已有消息）。"""
+    messages = chat.messages_after(root, cid, 0)
+    for message in reversed(messages):
+        content = message.get("content")
+        if (
+            message.get("role") == chat.MessageRole.USER.value
+            and isinstance(content, dict)
+            and content.get("text") == text
+        ):
+            return int(message["seq"])
+    return int(messages[-1]["seq"]) if messages else 0
+
+
+def _chat_turn(
+    root: Path, cid: str, content: str,
+    backend: planner.ChatBackend, executors_map: dict[str, Any],
+) -> tuple[int, list[str]]:
+    """发一条用户消息并同步跑一回合；返回 (user seq, 本轮新增 assistant 文本)。"""
+    before = chat.messages_after(root, cid, 0)
+    since_seq = int(before[-1]["seq"]) if before else 0
+    _run_planner_turn(root, cid, content, backend, executors_map)
+    replies = [
+        str(message["content"].get("text") or "")
+        for message in chat.messages_after(root, cid, since_seq)
+        if message.get("role") == chat.MessageRole.ASSISTANT.value
+        and message.get("type") == chat.MessageType.TEXT.value
+    ]
+    return _user_message_seq(root, cid, content), replies
+
+
+def _brief_compile_errors(root: Path, cid: str, record: chat.ApprovalRecord) -> list[SpecError]:
+    """09 §8 #5 前置：brief 卡 approve 先编译校验（G-CHAT-002：失败不落 approved）。
+    api._brief_compile_errors 同口径：brief 取卡片 payload，缺省回退
+    conversations.brief 与简报 yaml；slots 取 planner 工作态。"""
+    conversation = chat.get_conversation(root, cid)
+    brief = (
+        record.payload.get("brief")
+        or conversation.brief
+        or planner._load_brief_yaml(root, cid)
+        or {}
+    )
+    state = planner._load_planner_state(root, cid)
+    return validate_mapping(planner.draft_spec_mapping(brief, state["slots"]))
+
+
+def _run_decision_consequences(
+    root: Path, cid: str, record: chat.ApprovalRecord, decision: str,
+    executors_map: dict[str, Any],
+) -> None:
+    """已批卡片的同回合执行（api._run_decision_consequences 同口径，09 §8 #4/#5/#6）：
+    失败落 error 消息，不影响已提交的决策（卡片已 approved，修好后可重走）。"""
+    state = planner._load_planner_state(root, cid)
+    try:
+        if record.kind == chat.ApprovalKind.BRIEF:
+            conversation = chat.get_conversation(root, cid)
+            if decision == "approve":
+                if conversation.state == chat.ConversationState.BRIEFING.value:
+                    chat.transition(
+                        root, cid, chat.ConversationState.APPROVED.value,
+                        actor="human", reason="简报审批通过（09 §8 #5）",
+                    )
+                planner._run_staging_chain(root, cid, state, executors_map)
+            elif conversation.state == chat.ConversationState.BRIEFING.value:
+                chat.transition(
+                    root, cid, chat.ConversationState.CLARIFYING.value,
+                    actor="human", reason="简报卡片被拒（09 §8 #4）",
+                )
+        elif record.kind == chat.ApprovalKind.DEPLOY and decision == "approve":
+            if record.payload.get("action") == planner.ACTION_STOP:
+                planner._run_stop(root, cid, state, executors_map)
+            else:
+                planner._run_deploy(root, cid, state, executors_map)
+    except FtwError as exc:
+        try:
+            chat.append_message(
+                root, cid, chat.MessageRole.SYSTEM.value, chat.MessageType.ERROR.value,
+                {
+                    "code": exc.code,
+                    "message": exc.message[:500],
+                    "retryable": True,
+                    "hint": exc.hint,
+                },
+            )
+        except FtwError:
+            pass  # 会话库不可写：决策已提交，执行失败只能进本地日志
+
+
+def _chat_decide(
+    root: Path, cid: str, aid: str, decision: str, note: str | None,
+    executors_map: dict[str, Any],
+) -> list[str]:
+    """审批决策（api decide_conversation_approval 的 CLI 同口径；无 HTTP 幂等键：
+    REPL 逐条人工输入，重放语义由 core 的 pending 条件 UPDATE 兜住）。"""
+    chat.get_conversation(root, cid)  # 会话不存在 → 码 30
+    record = chat.get_approval(root, cid, aid)
+    if record is None:
+        raise FtwError(
+            f"审批不存在：{aid}",
+            code=EXIT_CONVERSATION_NOT_FOUND,
+            hint="核对卡片 id，或用 /state 看当前待审批卡片",
+        )
+    if (
+        decision == "approve"
+        and record.status == "pending"
+        and record.kind == chat.ApprovalKind.BRIEF
+    ):
+        # 编译前置只对 pending 卡生效（09 §8 #5）：失败不落 approved、状态不变。
+        errors = _brief_compile_errors(root, cid, record)
+        if errors:
+            detail = "；".join(f"{error.loc}: {error.message}" for error in errors)
+            return [
+                "简报编译未过（422 语义），卡片保持 pending、状态不变：",
+                f"  {detail}",
+            ]
+    decided = chat.decide_approval(root, cid, aid, decision, note=note)
+    _run_decision_consequences(root, cid, record, decision, executors_map)
+    conversation = chat.get_conversation(root, cid)  # 链/兜底可能推进状态，重读
+    return [f"审批 {aid} → {decided.status}", f"会话状态：{conversation.state}"]
+
+
+def _chat_require_cid(cid: str) -> bool:
+    """REPL 内建命令的会话前置：没有会话就提示继续，不把人踢出 REPL。"""
+    if cid:
+        return True
+    print("当前还没有会话：先发一条诉求新建，或退出后用 ftflow chat --cid <cid> 接管")
+    return False
+
+
+def _cmd_chat_send(args: argparse.Namespace) -> int:
+    """非交互补发消息（09 §5）：--new 先建会话再发首条；退出码 0/30/31/其他按 FtwError。"""
+    root = _project_root()
+    rest = list(args.rest)
+    if args.new:
+        if len(rest) != 1:
+            raise FtwError(
+                "send --new 需要〈text〉一个参数",
+                hint='ftflow chat send --new "你的训练诉求"',
+            )
+        text = rest[0]
+        conversation, _ = chat.create(root, args.title, text)  # POST /conversations 等价
+        cid = conversation.id
+        created = True
+    else:
+        if len(rest) != 2:
+            raise FtwError(
+                "send 需要〈cid〉〈text〉两个参数",
+                hint='ftflow chat send <cid> "<text>"；新建会话用 ftflow chat send --new "<text>"',
+            )
+        cid, text = rest
+        created = False
+    backend, executors_map = _chat_runtime(root)
+    chat.get_conversation(root, cid)  # 不存在 → 码 30，先于回合
+    seq, replies = _chat_turn(root, cid, text, backend, executors_map)
+    conversation = chat.get_conversation(root, cid)
+    lines = []
+    if created:
+        lines.append(f"已创建会话 {cid}")
+    lines.extend(replies)
+    lines.append(f"会话 {cid}：state={conversation.state}")
+    _emit(
+        args.as_json, ok=True, code=EXIT_OK,
+        message=f"消息已送达会话 {cid}" if not created else f"已创建会话 {cid} 并送达首条消息",
+        data={"conversation_id": cid, "seq": seq, "state": conversation.state,
+              "replies": replies},
+        lines=lines,
+    )
+    return EXIT_OK
+
+
+def _cmd_chat_list(args: argparse.Namespace) -> int:
+    """会话列表（GET /api/conversations 数据源口径：同表同排序，直读不经 HTTP）。"""
+    rows = _read_conversations(_project_root(), max(1, int(args.limit)))
+    summaries = [_conversation_summary(row) for row in rows]
+    if not rows:
+        _emit(args.as_json, ok=True, code=EXIT_OK, message="还没有会话", data=[],
+              lines=["还没有会话；ftflow chat 输入诉求新建，或 ftflow chat send --new"])
+        return EXIT_OK
+    lines = [f"{'ID':<26}{'STATE':<12}{'STAGE':<9}TITLE"]
+    lines.extend(
+        f"{row['id']:<26}{row['state']:<12}{row['stage']:<9}{row['title']}"
+        for row in summaries
+    )
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"{len(rows)} 个会话",
+          data=summaries, lines=lines)
+    return EXIT_OK
+
+
+CHAT_HELP_LINES = (
+    "内建命令：/state 看状态与待审批卡片；/approve <aid> [note] 批准；",
+    "/reject <aid> [note] 拒绝；/stop 停止在跑训练；/quit 退出。",
+    "其余文本都作为用户消息发送；空行跳过。",
+)
+
+
+def _cmd_chat_repl(args: argparse.Namespace) -> int:
+    """交互式 REPL（01-conversation §5）：逐行读 stdin，内建命令 + 普通消息。"""
+    if args.as_json:
+        raise FtwError(
+            "--json 不能与交互 REPL 同用：REPL 是连续输出，没法装进一个信封",
+            code=EXIT_CONFIG,
+        )
+    root = _project_root()
+    backend, executors_map = _chat_runtime(root)
+    cid = str(args.cid or "")
+    if cid:
+        chat.get_conversation(root, cid)  # 不存在 → 码 30
+    lines = [f"ftflow chat（{cid or '未选会话'}）", *CHAT_HELP_LINES]
+    recent = _read_conversations(root, CHAT_REPL_PREVIEW)
+    if recent:
+        lines.append(f"最近 {len(recent)} 条会话（id / title / state）：")
+        lines.extend(
+            f"  {row['id']}  {row['title']}  {row['state']}" for row in recent
+        )
+    else:
+        lines.append("还没有会话：直接输入你的训练诉求即可新建。")
+    print("\n".join(lines))
+    while True:
+        try:
+            raw = input("chat> ")
+        except (EOFError, KeyboardInterrupt):
+            return EXIT_OK
+        text = raw.strip()
+        if not text:
+            continue
+        if text == "/quit":
+            return EXIT_OK
+        if text == "/state":
+            if not _chat_require_cid(cid):
+                continue
+            print("\n".join(_chat_state_lines(root, cid)))
+            continue
+        if text.startswith("/approve") or text.startswith("/reject"):
+            if not _chat_require_cid(cid):
+                continue
+            parts = text.split(maxsplit=2)
+            if len(parts) < 2:
+                print("用法：/approve <aid> [note]（/state 看卡片 id）")
+                continue
+            decision = "approve" if parts[0] == "/approve" else "reject"
+            note = parts[2] if len(parts) > 2 else None
+            try:
+                print("\n".join(_chat_decide(root, cid, parts[1], decision, note, executors_map)))
+            except FtwError as exc:
+                # 已决（32）/不存在（30）等：打印信封语义后 REPL 继续。
+                print(f"错误 {exc.code}：{exc.message}")
+                if exc.hint:
+                    print(f"提示：{exc.hint}")
+            continue
+        if text == "/stop":
+            if not _chat_require_cid(cid):
+                continue
+            conversation = chat.get_conversation(root, cid)
+            if conversation.state != chat.ConversationState.RUNNING.value:
+                print(f"会话不在 running（当前 {conversation.state}），无需停止")
+                continue
+            # planner 停止入口（08 §1 第 7 轮）：出停止卡片（L3），/approve 后执行。
+            _, replies = _chat_turn(root, cid, "停止训练", backend, executors_map)
+            print("\n".join(replies))
+            continue
+        # 普通消息：无会话时首条输入新建会话（POST /conversations 等价）再跑回合。
+        if not cid:
+            conversation, _ = chat.create(root, "", text)
+            cid = conversation.id
+            print(f"已创建会话 {cid}")
+        try:
+            _, replies = _chat_turn(root, cid, text, backend, executors_map)
+        except FtwError as exc:
+            print(f"错误 {exc.code}：{exc.message}")
+            if exc.hint:
+                print(f"提示：{exc.hint}")
+            continue
+        for reply in replies:
+            print(reply)
+        conversation = chat.get_conversation(root, cid)
+        print(f"[{conversation.state} · {conversation.stage}]")
+
+
+def _cmd_chat(args: argparse.Namespace) -> int:
+    if args.chat_command == "send":
+        return _cmd_chat_send(args)
+    if args.chat_command == "list":
+        return _cmd_chat_list(args)
+    return _cmd_chat_repl(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     handlers = {
@@ -1780,6 +2261,7 @@ def main(argv: list[str] | None = None) -> int:
         "archive": _cmd_archive,
         "retry": _cmd_retry,
         "stop": _cmd_stop,
+        "chat": _cmd_chat,
     }
     try:
         return handlers[args.command](args)
