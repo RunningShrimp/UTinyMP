@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MetricChart } from "./components/MetricChart";
+import ChatView from "./components/ChatView";
 import {
+  ApiError,
+  errorText,
   fetchHealth,
   fetchJobSeries,
   fetchJobs,
@@ -51,10 +54,6 @@ function formatTime(iso: string | null): string {
   return date.toLocaleString("zh-CN", { hour12: false });
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 /** 指标里的数字：没有就显示破折号，不显示 0（0 会被误读成「没占显存」）。 */
 function formatNumber(value: number | null | undefined, digits: number): string {
   if (value === null || value === undefined) return "—";
@@ -79,6 +78,8 @@ function paramsText(params: JsonObject | null): string {
 
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) ?? "");
+  // 视图切换不引路由库：两块内容互斥渲染（T-M1-18）。
+  const [view, setView] = useState<"workspace" | "chat">("workspace");
   const [health, setHealth] = useState<Health | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -103,6 +104,7 @@ export default function App() {
   const [targetNote, setTargetNote] = useState<string | null>(null);
   const [targetProbe, setTargetProbe] = useState<TargetProbe | null>(null);
   const [targetNeedsKey, setTargetNeedsKey] = useState<string | null>(null);
+  const [targetHint, setTargetHint] = useState<string | null>(null);
   const logAbort = useRef<AbortController | null>(null);
 
   const refresh = useCallback(async () => {
@@ -304,6 +306,8 @@ export default function App() {
   async function handleAddTarget() {
     setTargetBusy("add");
     setTargetNote(null);
+    setTargetNeedsKey(null);
+    setTargetHint(null);
     try {
       const port = Number(targetForm.port);
       if (!targetForm.alias.trim() || !targetForm.host.trim()) {
@@ -335,11 +339,19 @@ export default function App() {
       const probe = await testTarget(token, alias, acceptNewHostKey);
       setTargetProbe(probe);
       setTargetNeedsKey(null);
-      setTargetNote(`${alias} 连通：${probe.system}`);
+      setTargetHint(null);
+      setTargetNote(null);
     } catch (caught) {
       setTargetProbe(null);
-      const message = errorText(caught);
-      setTargetNeedsKey(message.includes("主机指纹") ? alias : null);
+      const message = caught instanceof ApiError ? caught.detail : errorText(caught);
+      // 指纹错误按 type 分族：unconfirmed（首次连接）可确认重试；mismatch（指纹变了）后端无条件
+      // 拒绝，再确认也是死循环，只能走普通提示。文案匹配区分不了这两族。
+      setTargetNeedsKey(
+        caught instanceof ApiError && caught.type === "urn:ftflow:error:host-key-unconfirmed"
+          ? alias
+          : null,
+      );
+      setTargetHint(caught instanceof ApiError ? caught.hint : null);
       setTargetNote(message);
     } finally {
       setTargetBusy(null);
@@ -349,6 +361,8 @@ export default function App() {
   async function handleTargetStatus(alias: string) {
     setTargetBusy(`status:${alias}`);
     setTargetNote(null);
+    setTargetNeedsKey(null);
+    setTargetHint(null);
     try {
       const status = await fetchTargetStatus(token, alias);
       const state = status.running
@@ -367,6 +381,8 @@ export default function App() {
   async function handleDeployTarget(alias: string) {
     setTargetBusy(`deploy:${alias}`);
     setTargetNote(null);
+    setTargetNeedsKey(null);
+    setTargetHint(null);
     try {
       const result = await deployTarget(token, alias, { python: null, unit: "auto", force: false });
       setTargetNote(
@@ -386,6 +402,8 @@ export default function App() {
   async function handleRemoveTarget(alias: string) {
     setTargetBusy(`remove:${alias}`);
     setTargetNote(null);
+    setTargetNeedsKey(null);
+    setTargetHint(null);
     try {
       await removeTarget(token, alias);
       setTargets((rows) => rows.filter((row) => row.alias !== alias));
@@ -444,6 +462,24 @@ export default function App() {
         </aside>
 
         <main className="content">
+          <div className="chips view-tabs">
+            <button
+              className={`chip ${view === "workspace" ? "active" : ""}`}
+              onClick={() => setView("workspace")}
+            >
+              工程工作台
+            </button>
+            <button
+              className={`chip ${view === "chat" ? "active" : ""}`}
+              onClick={() => setView("chat")}
+            >
+              对话工作流
+            </button>
+          </div>
+          {view === "chat" ? (
+            <ChatView token={token} />
+          ) : (
+            <>
           {error ? <p className="banner" style={{ color: "var(--bad)" }}>{error}</p> : null}
           {notice ? (
             <p className="banner" style={{ color: "var(--ok)" }}>
@@ -484,18 +520,21 @@ export default function App() {
                 {targetBusy === "add" ? "登记中…" : "登记"}
               </button>
             </div>
-            {targetNote ? <p className="banner">{targetNote}</p> : null}
+            {targetNote && !targetNeedsKey ? <p className="banner">{targetNote}</p> : null}
             {targetNeedsKey ? (
-              <p className="banner">
-                首次连接要确认主机指纹，核对上面的 SHA256 后
+              <div className="notice error">
+                <p className="mono fingerprint">{targetNote}</p>
+                <p className="muted small">
+                  {targetHint ??
+                    "核对 SHA256 无误后再确认；确认后指纹钉住，之后变了直接拒绝（退出码 18）。"}
+                </p>
                 <button
-                  style={{ marginLeft: 8 }}
                   onClick={() => void handleTestTarget(targetNeedsKey, true)}
                   disabled={targetBusy !== null}
                 >
                   确认指纹并重试
                 </button>
-              </p>
+              </div>
             ) : null}
             {targetProbe ? (
               <p className="muted mono">
@@ -816,6 +855,8 @@ export default function App() {
                   <pre className="log">{logText || "（暂无输出）"}</pre>
                 </section>
               ) : null}
+            </>
+          )}
             </>
           )}
         </main>

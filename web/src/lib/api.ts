@@ -1,33 +1,53 @@
 import type { Point } from "./chart";
 
-const BASE = "/api";
+export const BASE = "/api";
 
 // 列表翻页上限：后端游标异常时前端不能无限拉下去。
 const MAX_LIST_PAGES = 20;
 
 export class ApiError extends Error {
   readonly status: number;
+  /** Problem Details 的 detail 原文；不要带状态码前缀，界面自己决定怎么显示。 */
+  readonly detail: string;
+  /** Problem Details 的 type（如 urn:ftflow:error:host-key-unconfirmed）；老接口没有时为 null。 */
+  readonly type: string | null;
+  /** 后端附加的操作提示；界面直接展示，不再自己写一份。 */
+  readonly hint: string | null;
 
-  constructor(status: number, message: string) {
-    super(message);
+  constructor(
+    status: number,
+    detail: string,
+    type: string | null = null,
+    hint: string | null = null,
+  ) {
+    super(detail);
     this.status = status;
+    this.detail = detail;
+    this.type = type;
+    this.hint = hint;
     this.name = "ApiError";
   }
 }
 
 export type JsonObject = Record<string, unknown>;
 
-function asObject(value: unknown): JsonObject | null {
+/** 统一错误文案：ApiError 带状态码与 Problem detail，其余取 message。视图直接展示。 */
+export function errorText(error: unknown): string {
+  if (error instanceof ApiError) return `${error.status} ${error.detail}`;
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function asObject(value: unknown): JsonObject | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   return value as JsonObject;
 }
 
-function readString(source: JsonObject, key: string): string | null {
+export function readString(source: JsonObject, key: string): string | null {
   const value = source[key];
   return typeof value === "string" ? value : null;
 }
 
-function readNumber(source: JsonObject, key: string): number | null {
+export function readNumber(source: JsonObject, key: string): number | null {
   const value = source[key];
   return typeof value === "number" ? value : null;
 }
@@ -48,6 +68,7 @@ export type ProblemDetails = {
   status: number | null;
   detail: string | null;
   instance: string | null;
+  hint?: string | null;
 };
 
 export function parseProblem(value: unknown): ProblemDetails | null {
@@ -59,6 +80,7 @@ export function parseProblem(value: unknown): ProblemDetails | null {
     status: readNumber(obj, "status"),
     detail: readString(obj, "detail"),
     instance: readString(obj, "instance"),
+    hint: readString(obj, "hint"),
   };
 }
 
@@ -116,12 +138,26 @@ export type PipelineStep = {
   params: JsonObject | null;
 };
 
+// task.brief（ADR-0015）：旧工程没有 task 段，brief 为 null 属正常形态。
+export type AcceptanceItem = {
+  criterion: string;
+  how_to_verify: string;
+};
+
+export type TaskBrief = {
+  background: string | null;
+  goal: string | null;
+  non_goals: string[];
+  acceptance: AcceptanceItem[];
+};
+
 export type Spec = {
   apiVersion: string;
   metadata: { name: string; version: string; goal: string | null };
   model: { id: string };
   training: { steps: TrainingStep[] };
   data: { pipeline: PipelineStep[] };
+  task: { brief: TaskBrief | null };
 };
 
 export type ProjectAction = {
@@ -155,6 +191,30 @@ function parsePipelineStep(value: unknown): PipelineStep | null {
   return { id, params: readObject(obj, "params") };
 }
 
+function parseAcceptanceItem(value: unknown): AcceptanceItem | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const criterion = readString(obj, "criterion");
+  const howToVerify = readString(obj, "how_to_verify");
+  if (criterion === null || howToVerify === null) return null;
+  return { criterion, how_to_verify: howToVerify };
+}
+
+function parseTaskBrief(value: unknown): TaskBrief | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  return {
+    background: readString(obj, "background"),
+    goal: readString(obj, "goal"),
+    non_goals: readArray(obj, "non_goals").filter(
+      (item): item is string => typeof item === "string",
+    ),
+    acceptance: readArray(obj, "acceptance")
+      .map(parseAcceptanceItem)
+      .filter((item): item is AcceptanceItem => item !== null),
+  };
+}
+
 function parseSpec(value: unknown): Spec | null {
   const obj = asObject(value);
   if (!obj) return null;
@@ -169,6 +229,7 @@ function parseSpec(value: unknown): Spec | null {
   const pipeline = readArray(data, "pipeline")
     .map(parsePipelineStep)
     .filter((step): step is PipelineStep => step !== null);
+  const task = readObject(obj, "task");
   return {
     apiVersion: readString(obj, "apiVersion") ?? "",
     metadata: {
@@ -179,6 +240,7 @@ function parseSpec(value: unknown): Spec | null {
     model: { id: readString(model, "id") ?? "" },
     training: { steps },
     data: { pipeline },
+    task: { brief: task ? parseTaskBrief(task.brief) : null },
   };
 }
 
@@ -277,7 +339,7 @@ function parseJob(value: unknown): Job | null {
   };
 }
 
-function authHeaders(token: string): HeadersInit {
+export function authHeaders(token: string): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
@@ -291,7 +353,12 @@ async function readJson(response: Response): Promise<unknown> {
     }
     const problem = parseProblem(body);
     const detail = problem?.detail ?? problem?.title ?? response.statusText;
-    throw new ApiError(response.status, detail ? `${response.status} ${detail}` : String(response.status));
+    throw new ApiError(
+      response.status,
+      detail || "请求失败",
+      problem?.type ?? null,
+      problem?.hint ?? null,
+    );
   }
   return (await response.json()) as unknown;
 }
@@ -301,8 +368,9 @@ async function getJson(path: string, token: string): Promise<unknown> {
   return readJson(response);
 }
 
-/** 写操作一律带 Idempotency-Key：重试不会多起一个训练。 */
-function idempotencyKey(): string {
+/** 写操作一律带 Idempotency-Key：重试不会多起一个训练。
+ *  既有页面用缺省生成；会话域（conversations/messages/approvals）由调用方显式传键。 */
+export function newIdempotencyKey(): string {
   const cryptoApi = globalThis.crypto;
   if (cryptoApi && typeof cryptoApi.randomUUID === "function") return cryptoApi.randomUUID();
   return `ft-${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -316,10 +384,15 @@ async function deleteJson(path: string, token: string): Promise<unknown> {
   return readJson(response);
 }
 
-async function postJson(path: string, token: string, body?: unknown): Promise<unknown> {
+async function postJson(
+  path: string,
+  token: string,
+  body?: unknown,
+  key?: string,
+): Promise<unknown> {
   const headers: Record<string, string> = {
-    ...(authHeaders(token) as Record<string, string>),
-    "Idempotency-Key": idempotencyKey(),
+    ...authHeaders(token),
+    "Idempotency-Key": key ?? newIdempotencyKey(),
   };
   if (body !== undefined) headers["content-type"] = "application/json";
   const response = await fetch(`${BASE}${path}`, {
@@ -420,7 +493,7 @@ export async function startRun(
   const body = await postJson(`/projects/${encodeURIComponent(name)}/runs`, token, { kind });
   const obj = asObject(body);
   const job = obj ? parseJob(obj.job) : null;
-  if (!obj || !job) throw new ApiError(500, "启动响应不合法");
+  if (!obj || !job) throw new Error("启动响应不合法");
   return {
     job,
     replayed: obj.replayed === true,
@@ -484,7 +557,7 @@ export async function streamJobLogs(
     return;
   }
   const body = response.body;
-  if (!body) throw new ApiError(500, "浏览器不支持流式读取");
+  if (!body) throw new Error("浏览器不支持流式读取");
   const reader = body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -570,7 +643,7 @@ export async function planDistill(
     tokens_per_sample: tokensPerSample,
   });
   const obj = asObject(body);
-  if (!obj) throw new ApiError(500, "预估响应不合法");
+  if (!obj) throw new Error("预估响应不合法");
   return {
     samples: readNumber(obj, "samples") ?? 0,
     tokensIn: readNumber(obj, "tokens_in_per_sample") ?? 0,
@@ -592,7 +665,7 @@ export async function startDistill(
   });
   const obj = asObject(body);
   const job = obj ? parseJob(obj.job) : null;
-  if (!obj || !job) throw new ApiError(500, "蒸馏启动响应不合法");
+  if (!obj || !job) throw new Error("蒸馏启动响应不合法");
   return { job, cli: readString(obj, "cli") };
 }
 
@@ -698,7 +771,7 @@ export async function addTarget(
 ): Promise<Target> {
   const body = await postJson("/targets", token, payload);
   const target = parseTarget(body);
-  if (!target) throw new ApiError(500, "登记响应不合法");
+  if (!target) throw new Error("登记响应不合法");
   return target;
 }
 
@@ -715,7 +788,7 @@ export async function testTarget(
     accept_new_host_key: acceptNewHostKey,
   });
   const obj = asObject(body);
-  if (!obj) throw new ApiError(500, "探测响应不合法");
+  if (!obj) throw new Error("探测响应不合法");
   return {
     alias: readString(obj, "alias") ?? alias,
     host: readString(obj, "host") ?? "",
@@ -730,7 +803,7 @@ export async function testTarget(
 export async function fetchTargetStatus(token: string, alias: string): Promise<TargetStatus> {
   const body = await getJson(`/targets/${encodeURIComponent(alias)}/status`, token);
   const obj = asObject(body);
-  if (!obj) throw new ApiError(500, "状态响应不合法");
+  if (!obj) throw new Error("状态响应不合法");
   return {
     alias: readString(obj, "alias") ?? alias,
     running: obj.running === true,
@@ -763,7 +836,7 @@ export async function deployTarget(
     force: options.force,
   });
   const obj = asObject(body);
-  if (!obj) throw new ApiError(500, "部署响应不合法");
+  if (!obj) throw new Error("部署响应不合法");
   return {
     alias: readString(obj, "alias") ?? alias,
     status: readString(obj, "status") ?? "",
@@ -771,5 +844,389 @@ export async function deployTarget(
     pid: readNumber(obj, "pid"),
     port: readNumber(obj, "port"),
     unit: readString(obj, "unit"),
+  };
+}
+
+// ---------------------------------------------------------------- 会话域（chat，T-M1-17/18）
+//
+// 契约源：src/ftflow/api/app.py 五条路由 + core/chat.py 消息协议对象
+// （docs/design/agent-workflow/09-contracts.md §2/§5 为对照稿）。
+// 字段名保持线上形状（snake_case），与 Job 同一口径。
+
+export type ChatDecision = "approve" | "reject";
+
+export type ConversationBrief = {
+  background: string | null;
+  goal: string | null;
+  non_goals: string[];
+  acceptance: AcceptanceItem[];
+};
+
+export type Conversation = {
+  id: string;
+  title: string;
+  state: string;
+  stage: string;
+  project: string | null;
+  job_id: string | null;
+  brief: ConversationBrief | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type ChatTextContent = { text: string };
+
+export type ChatToolCallContent = {
+  call_id: string;
+  name: string;
+  params: JsonObject;
+};
+
+export type ChatToolResultContent = {
+  call_id: string;
+  ok: boolean;
+  summary: string;
+  job_id: string | null;
+  exit_code: number | null;
+};
+
+export type ChatApprovalContent = {
+  approval_id: string;
+  kind: string;
+  summary: string;
+  diff_ref: string | null;
+  expires_at: string;
+};
+
+export type ChatStageContent = {
+  stage: string;
+  from_state: string | null;
+  to_state: string;
+  note: string | null;
+};
+
+export type ChatErrorContent = {
+  code: number;
+  message: string;
+  retryable: boolean;
+  hint: string | null;
+};
+
+export type ChatTrainReportContent = {
+  status: string;
+  elapsed_s: number | null;
+  epochs: number | null;
+  final_loss: number | null;
+  eval_loss: number | null;
+  vram_peak_mib: number | null;
+  tokens_per_s: number | null;
+  findings: JsonObject[];
+  evidence: string[];
+  buttons: string[];
+};
+
+export type ChatMessageType =
+  | "text"
+  | "tool_call"
+  | "tool_result"
+  | "approval"
+  | "stage"
+  | "error"
+  | "train_report";
+
+type ChatMessageFields = {
+  seq: number;
+  role: string;
+  refs: string[];
+  ts: string;
+};
+
+/** 消息协议对象 {seq, role, type, content, refs, ts}；content 按 type 判别（09 §2）。 */
+export type ChatMessage =
+  | (ChatMessageFields & { type: "text"; content: ChatTextContent })
+  | (ChatMessageFields & { type: "tool_call"; content: ChatToolCallContent })
+  | (ChatMessageFields & { type: "tool_result"; content: ChatToolResultContent })
+  | (ChatMessageFields & { type: "approval"; content: ChatApprovalContent })
+  | (ChatMessageFields & { type: "stage"; content: ChatStageContent })
+  | (ChatMessageFields & { type: "error"; content: ChatErrorContent })
+  | (ChatMessageFields & { type: "train_report"; content: ChatTrainReportContent });
+
+export type CreateConversationResult = {
+  conversation: Conversation;
+  message: ChatMessage;
+};
+
+export type ConversationDetail = {
+  conversation: Conversation;
+  messages: ChatMessage[];
+};
+
+export type SendMessageResult = {
+  accepted: boolean;
+  seq: number;
+  replayed: boolean;
+};
+
+export type ApprovalDecisionResult = {
+  approval_id: string;
+  status: string;
+  replayed: boolean;
+};
+
+function parseConversationBrief(value: unknown): ConversationBrief | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  return {
+    background: readString(obj, "background"),
+    goal: readString(obj, "goal"),
+    non_goals: readArray(obj, "non_goals").filter(
+      (item): item is string => typeof item === "string",
+    ),
+    acceptance: readArray(obj, "acceptance")
+      .map(parseAcceptanceItem)
+      .filter((item): item is AcceptanceItem => item !== null),
+  };
+}
+
+function parseConversation(value: unknown): Conversation | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const id = readString(obj, "id");
+  if (id === null) return null;
+  return {
+    id,
+    title: readString(obj, "title") ?? "",
+    state: readString(obj, "state") ?? "",
+    stage: readString(obj, "stage") ?? "",
+    project: readString(obj, "project"),
+    job_id: readString(obj, "job_id"),
+    brief: parseConversationBrief(obj.brief),
+    created_at: readString(obj, "created_at") ?? "",
+    updated_at: readString(obj, "updated_at") ?? "",
+  };
+}
+
+function parseMessageFields(obj: JsonObject): ChatMessageFields | null {
+  const seq = readNumber(obj, "seq");
+  const role = readString(obj, "role");
+  const ts = readString(obj, "ts");
+  if (seq === null || role === null || ts === null) return null;
+  return {
+    seq,
+    role,
+    refs: readArray(obj, "refs").filter((item): item is string => typeof item === "string"),
+    ts,
+  };
+}
+
+function parseTextContent(value: unknown): ChatTextContent | null {
+  const obj = asObject(value);
+  const text = obj ? readString(obj, "text") : null;
+  return text === null ? null : { text };
+}
+
+function parseToolCallContent(value: unknown): ChatToolCallContent | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const callId = readString(obj, "call_id");
+  const name = readString(obj, "name");
+  if (callId === null || name === null) return null;
+  return { call_id: callId, name, params: readObject(obj, "params") ?? {} };
+}
+
+function parseToolResultContent(value: unknown): ChatToolResultContent | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const callId = readString(obj, "call_id");
+  const summary = readString(obj, "summary");
+  const ok = obj.ok;
+  if (callId === null || summary === null || typeof ok !== "boolean") return null;
+  return {
+    call_id: callId,
+    ok,
+    summary,
+    job_id: readString(obj, "job_id"),
+    exit_code: readNumber(obj, "exit_code"),
+  };
+}
+
+function parseApprovalContent(value: unknown): ChatApprovalContent | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const approvalId = readString(obj, "approval_id");
+  const kind = readString(obj, "kind");
+  const summary = readString(obj, "summary");
+  const expiresAt = readString(obj, "expires_at");
+  if (approvalId === null || kind === null || summary === null || expiresAt === null) return null;
+  return {
+    approval_id: approvalId,
+    kind,
+    summary,
+    diff_ref: readString(obj, "diff_ref"),
+    expires_at: expiresAt,
+  };
+}
+
+function parseStageContent(value: unknown): ChatStageContent | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const stage = readString(obj, "stage");
+  const toState = readString(obj, "to_state");
+  if (stage === null || toState === null) return null;
+  return {
+    stage,
+    to_state: toState,
+    from_state: readString(obj, "from_state"),
+    note: readString(obj, "note"),
+  };
+}
+
+function parseErrorContent(value: unknown): ChatErrorContent | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const code = readNumber(obj, "code");
+  const message = readString(obj, "message");
+  const retryable = obj.retryable;
+  if (code === null || message === null || typeof retryable !== "boolean") return null;
+  return { code, message, retryable, hint: readString(obj, "hint") };
+}
+
+function parseTrainReportContent(value: unknown): ChatTrainReportContent | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const status = readString(obj, "status");
+  if (status === null) return null;
+  return {
+    status,
+    elapsed_s: readNumber(obj, "elapsed_s"),
+    epochs: readNumber(obj, "epochs"),
+    final_loss: readNumber(obj, "final_loss"),
+    eval_loss: readNumber(obj, "eval_loss"),
+    vram_peak_mib: readNumber(obj, "vram_peak_mib"),
+    tokens_per_s: readNumber(obj, "tokens_per_s"),
+    findings: readArray(obj, "findings").flatMap((item) => {
+      const finding = asObject(item);
+      return finding ? [finding] : [];
+    }),
+    evidence: readArray(obj, "evidence").filter(
+      (item): item is string => typeof item === "string",
+    ),
+    buttons: readArray(obj, "buttons").filter((item): item is string => typeof item === "string"),
+  };
+}
+
+/** 消息协议对象解析：type 与 content 形状不符时返回 null（服务端写入时已校验，正常不发生）。 */
+export function parseChatMessage(value: unknown): ChatMessage | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const fields = parseMessageFields(obj);
+  const type = readString(obj, "type");
+  if (!fields || type === null) return null;
+  if (type === "text") {
+    const content = parseTextContent(obj.content);
+    return content ? { ...fields, type, content } : null;
+  }
+  if (type === "tool_call") {
+    const content = parseToolCallContent(obj.content);
+    return content ? { ...fields, type, content } : null;
+  }
+  if (type === "tool_result") {
+    const content = parseToolResultContent(obj.content);
+    return content ? { ...fields, type, content } : null;
+  }
+  if (type === "approval") {
+    const content = parseApprovalContent(obj.content);
+    return content ? { ...fields, type, content } : null;
+  }
+  if (type === "stage") {
+    const content = parseStageContent(obj.content);
+    return content ? { ...fields, type, content } : null;
+  }
+  if (type === "error") {
+    const content = parseErrorContent(obj.content);
+    return content ? { ...fields, type, content } : null;
+  }
+  if (type === "train_report") {
+    const content = parseTrainReportContent(obj.content);
+    return content ? { ...fields, type, content } : null;
+  }
+  return null;
+}
+
+/** 新建会话（09 §5 201）：input 必填，title 可选；同键重放返回同一会话与首条消息。 */
+export async function createConversation(
+  token: string,
+  input: string,
+  title: string | null,
+  idempotencyKey: string,
+): Promise<CreateConversationResult> {
+  const body = await postJson("/conversations", token, { input, title }, idempotencyKey);
+  const obj = asObject(body);
+  const conversation = obj ? parseConversation(obj.conversation) : null;
+  const message = obj ? parseChatMessage(obj.message) : null;
+  if (!obj || !conversation || !message) throw new Error("新建会话响应不合法");
+  return { conversation, message };
+}
+
+/** 会话详情：conversation 行 + since_seq 之后的消息（M1 前端全量拉，sinceSeq 留增量口）。 */
+export async function getConversation(
+  token: string,
+  cid: string,
+  sinceSeq = 0,
+): Promise<ConversationDetail> {
+  const query = sinceSeq > 0 ? `?since_seq=${sinceSeq}` : "";
+  const body = await getJson(`/conversations/${encodeURIComponent(cid)}${query}`, token);
+  const obj = asObject(body);
+  const conversation = obj ? parseConversation(obj.conversation) : null;
+  if (!obj || !conversation) throw new Error("会话详情响应不合法");
+  const messages = readArray(obj, "messages")
+    .map(parseChatMessage)
+    .filter((message): message is ChatMessage => message !== null);
+  return { conversation, messages };
+}
+
+/** 追加用户消息（09 §5 202）：M1 在请求内同步跑完一回合，返回即含本回合产物。 */
+export async function sendMessage(
+  token: string,
+  cid: string,
+  content: string,
+  idempotencyKey: string,
+): Promise<SendMessageResult> {
+  const body = await postJson(
+    `/conversations/${encodeURIComponent(cid)}/messages`,
+    token,
+    { content },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("发送消息响应不合法");
+  return {
+    accepted: obj.accepted === true,
+    seq: readNumber(obj, "seq") ?? 0,
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 审批决策（09 §3 200）。已决策 409 码 32：ApiError.type=urn:ftflow:error:approval-decided。 */
+export async function decideApproval(
+  token: string,
+  cid: string,
+  approvalId: string,
+  decision: ChatDecision,
+  note: string | null,
+  idempotencyKey: string,
+): Promise<ApprovalDecisionResult> {
+  const body = await postJson(
+    `/conversations/${encodeURIComponent(cid)}/approvals/${encodeURIComponent(approvalId)}`,
+    token,
+    { decision, note },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("审批决策响应不合法");
+  return {
+    approval_id: readString(obj, "approval_id") ?? approvalId,
+    status: readString(obj, "status") ?? "",
+    replayed: obj.replayed === true,
   };
 }
