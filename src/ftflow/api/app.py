@@ -21,10 +21,10 @@ import json
 import sqlite3
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import yaml
 from fastapi import FastAPI, HTTPException, Query, Request
@@ -35,10 +35,28 @@ from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ftflow import __version__
-from ftflow.core import jobs, logs, runner
-from ftflow.core.errors import FtwError
-from ftflow.core.spec import load_project
-from ftflow.deploy import remote
+from ftflow.agent import planner
+from ftflow.core import chat, jobs, logs, runner
+from ftflow.core.chat import (
+    EVENT_APPROVAL_REQUESTED,
+    EVENT_MESSAGE_APPENDED,
+    EVENT_STAGE_ENTERED,
+    EVENT_STATE_CHANGED,
+    ConversationState,
+)
+from ftflow.core.errors import (
+    ERROR_APPROVAL_DECIDED,
+    ERROR_CONVERSATION_NOT_FOUND,
+    ERROR_HOST_KEY_MISMATCH,
+    ERROR_HOST_KEY_UNCONFIRMED,
+    ERROR_INVALID_STATE,
+    EXIT_APPROVAL_DECIDED,
+    EXIT_CONVERSATION_NOT_FOUND,
+    EXIT_INVALID_STATE,
+    FtwError,
+)
+from ftflow.core.spec import SpecError, load_project, validate_mapping
+from ftflow.deploy import dispatch, remote
 from ftflow.runtime import distill
 from ftflow.supervisor import service
 
@@ -108,9 +126,13 @@ class TargetTestRequest(BaseModel):
 
 
 class TargetDeployRequest(BaseModel):
-    """装/升级远端 agent；unit=auto 时由目标机 systemd 与 linger 决定。"""
+    """装/升级远端 agent；unit=auto 时由目标机 systemd 与 linger 决定。
 
-    python: str | None = Field(default=None, max_length=4096)
+    python 会拼进远端 shell 与 systemd unit：只收解释器路径的常见字符，
+    空格、引号、$ 在边界就拒（remote 层另有 quote 纵深）。
+    """
+
+    python: str | None = Field(default=None, max_length=4096, pattern=r"^[A-Za-z0-9/._~-]+$")
     port: int = Field(default=0, ge=0, le=65535)
     force: bool = False
     unit: str = Field(default="auto", pattern="^(auto|systemd|nohup)$")
@@ -442,11 +464,30 @@ def _target_lock(alias: str) -> threading.Lock:
         return _TARGET_LOCKS.setdefault(alias, threading.Lock())
 
 
-def _target_failure(request: Request, exc: FtwError) -> JSONResponse:
-    """SSH/远端失败是上游问题（502），参数与状态类错误（422/404）分开。"""
-    message = str(exc)
+def _host_key_type(message: str) -> str | None:
+    """三族指纹错误 → Problem type URN；其余失败返回 None（保持 upstream）。
+
+    错误码区分不了三族（都是 18），按 remote 的消息前缀常量匹配；
+    前端据此决定「待确认」可带 --accept-new-host-key 重试，「已变更」绝不自动重试。
+    """
+    if message.startswith(remote.HOST_KEY_CONFIRM_PREFIX):
+        return ERROR_HOST_KEY_UNCONFIRMED
+    if message.startswith(remote.HOST_KEY_MISMATCH_PREFIX):
+        return ERROR_HOST_KEY_MISMATCH
+    if message.startswith(remote.HOST_KEY_VERIFY_FAIL_PREFIX):
+        return ERROR_HOST_KEY_MISMATCH
+    return None
+
+
+def _target_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
+    """SSH/远端失败是上游问题（502），参数与状态类错误（422/404）分开。
+
+    detail 过 _scrub：远端报错里常带本机绝对路径，不能原样回给浏览器。
+    404 只认 RemoteNotFound 类型，不再用消息子串猜。
+    """
+    message = _scrub(root, str(exc))
     code = getattr(exc, "code", 2)
-    if "不存在" in message:
+    if isinstance(exc, remote.RemoteNotFound):
         status = 404
     elif code in (13, 18):
         status = 502
@@ -454,7 +495,7 @@ def _target_failure(request: Request, exc: FtwError) -> JSONResponse:
         status = 507
     else:
         status = 422
-    body = _problem_body(status, message, request.url.path)
+    body = _problem_body(status, message, request.url.path, type_uri=_host_key_type(message))
     if getattr(exc, "hint", None):
         body["hint"] = exc.hint
     return JSONResponse(status_code=status, content=body)
@@ -491,19 +532,233 @@ async def _stream_log(root: Path, job_id: str, log_path: Path) -> AsyncIterator[
     """SSE 帧流：先补历史尾巴，再按增量跟到任务终态。
 
     轮询而不是 inotify：日志是本机普通文件，轮询 0.5 秒足够，也省一个依赖。
+    任何读取异常都发 error 帧后收流，不让连接无声死掉。
     """
     position = logs.tail_start(log_path)
     last_ping = time.monotonic()
     while True:
-        chunk, position = logs.read_new(log_path, position)
+        try:
+            previous = position
+            chunk, position = logs.read_new(log_path, position)
+        except OSError as exc:
+            # 日志文件被删/不可读：给前端一条可见的失败帧，而不是静默断流。
+            yield _sse({"type": "error", "message": f"读取日志失败：{exc}"})
+            return
+        # read_new 约定：进 >0、出 0 表示文件被截断/轮转，位置已重置到头。
+        if previous > 0 and position == 0:
+            yield _sse({"type": "note", "message": "日志被截断，从头跟随"})
+            continue
         if chunk:
             yield _sse({"type": "log", "text": chunk})
             last_ping = time.monotonic()
             continue
-        status = await asyncio.to_thread(_job_status, root, job_id)
+        try:
+            status = await asyncio.to_thread(_job_status, root, job_id)
+        except Exception as exc:  # noqa: BLE001 - 状态查询失败也要让前端看见，不能无声断流
+            yield _sse({"type": "error", "message": f"查询任务状态失败：{exc}"})
+            return
         if status is None or status in jobs.TERMINAL_STATUSES:
             yield _sse({"type": "done", "status": status or "gone"})
             return
+        if time.monotonic() - last_ping >= LOG_PING_SECONDS:
+            yield ": ping\n\n"
+            last_ping = time.monotonic()
+        await asyncio.sleep(LOG_POLL_SECONDS)
+
+
+# ---------------------------------------------------------------- 会话域（chat）
+#
+# 五条路由 + SSE 事件流（T-M1-14/15）。口径逐字对齐
+# docs/design/agent-workflow/09-contracts.md：§5（HTTP 形状）、§6（SSE 帧格式与
+# Last-Event-ID 补发）、§7（错误码 30/31/32）、§8（状态机）。planner 的执行在
+# M1 是请求内同步（08-m1-scope §0 R4），执行体经 Executors 由组合根注入。
+
+# 会话终态（09 §6：终态事件发出即收流）。
+CHAT_TERMINAL_STATES = frozenset({
+    ConversationState.DONE.value,
+    ConversationState.FAILED.value,
+    ConversationState.CANCELLED.value,
+})
+# 会话列表排序白名单：默认最近更新在前（会话列表是工作台视图）。
+CONVERSATION_SORT_FIELDS = ("updated_at", "-updated_at")
+
+# 会话域错误码 → (HTTP 状态, Problem type URN)；其余 FtwError 沿 422 validation 族（09 §7）。
+SESSION_PROBLEM_TYPES: dict[int, tuple[int, str]] = {
+    EXIT_CONVERSATION_NOT_FOUND: (404, ERROR_CONVERSATION_NOT_FOUND),
+    EXIT_INVALID_STATE: (409, ERROR_INVALID_STATE),
+    EXIT_APPROVAL_DECIDED: (409, ERROR_APPROVAL_DECIDED),
+}
+
+
+class ConversationCreateRequest(BaseModel):
+    """新建会话（09 §5）：input 是首条用户诉求原文，title 可选。"""
+
+    input: str = Field(min_length=1, max_length=8000)
+    title: str | None = Field(default=None, max_length=80)
+
+
+class ChatMessageRequest(BaseModel):
+    """追加用户消息（09 §5）：content 长度与 09 §2 text 同源。"""
+
+    content: str = Field(min_length=1, max_length=8000)
+
+
+class ApprovalDecisionRequest(BaseModel):
+    """审批决策（09 §3）：decision 只接受 approve/reject，note ≤500 字。"""
+
+    decision: Literal["approve", "reject"]
+    note: str | None = Field(default=None, max_length=500)
+
+
+# Job 终态回调的全局注册位：create_app 可多次调用，监听器只挂一次
+# （chat._JOB_LISTENERS 是进程级列表，重复注册会让同一终态被处理多遍）。
+_CHAT_JOB_LISTENER_REGISTERED = False
+
+
+def _register_chat_job_listener() -> None:
+    """组合根装配（T-M1-12 收口）：把 planner.on_job_terminal 注册为终态回调。"""
+    global _CHAT_JOB_LISTENER_REGISTERED
+    if _CHAT_JOB_LISTENER_REGISTERED:
+        return
+    chat.register_job_listener(planner.on_job_terminal)
+    _CHAT_JOB_LISTENER_REGISTERED = True
+
+
+def _conversation_summary(row: Mapping[str, Any]) -> dict[str, Any]:
+    """列表摘要（T-M1-14）：七字段；brief 全文走详情接口。"""
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "state": row["state"],
+        "stage": row["stage"],
+        "project": row["project"],
+        "job_id": row["job_id"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def _read_conversations(root: Path, sort: str) -> list[dict[str, Any]]:
+    """读 conversations 全表（只读连接，模式同 _read_jobs）。"""
+    path = chat.store_path(root)
+    if not path.is_file():
+        return []
+    connection = _connect_readonly(path)
+    try:
+        if not _has_table(connection, "conversations"):
+            return []
+        # sort 经白名单收窄成两条常量语句（ORDER BY 不支持绑定参数）。
+        order_sql = (
+            "SELECT * FROM conversations ORDER BY updated_at DESC, id DESC"
+            if sort == "-updated_at"
+            else "SELECT * FROM conversations ORDER BY updated_at ASC, id ASC"
+        )
+        rows = connection.execute(order_sql).fetchall()
+    finally:
+        connection.close()
+    return [{key: row[key] for key in row.keys()} for row in rows]
+
+
+def _backfill_job_terminal(root: Path, conversation: chat.Conversation) -> None:
+    """跨进程兜底（T-M1-14 组合根装配）：worker/supervisor 在独立进程落 Job 终态，
+    API 进程内注册的监听器收不到通知；读取路径上比对 jobs 终态并补调
+    chat.on_job_terminal——core 内按 (job_id, status) 幂等去重，重复调用无副作用。
+    refs 复用 supervisor 的终态证据清单（service._terminal_refs，避免两处口径漂移）。"""
+    job_id = conversation.job_id
+    if not job_id:
+        return
+    try:
+        job = jobs.get_job(root, job_id)
+    except FtwError:
+        return
+    if job.status not in jobs.TERMINAL_STATUSES:
+        return
+    try:
+        chat.on_job_terminal(
+            root, job_id=job_id, status=job.status,
+            summary="", refs=service._terminal_refs(job, job.status),
+        )
+    except FtwError:
+        return  # 会话域故障不阻塞读取路径（supervisor 钩子同口径）
+
+
+def _chat_frame(event_name: str, seq: int, data: Mapping[str, Any]) -> str:
+    """会话 SSE 帧（09 修订 #3）：event:/id:/data: 三行，id = chat_events.seq。"""
+    return (
+        f"event: {event_name}\nid: {seq}\n"
+        f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+    )
+
+
+def _event_frame_text(row: Mapping[str, Any], stage: str) -> str:
+    """chat_events 行 → 一帧文本（09 §6 data 形状表）。
+
+    消息类事件的 data 是 detail 里的完整消息协议对象（events_after 已解析）；
+    state.changed/stage.entered 按表合成行字段，stage 取 conversations 行（当前值）；
+    非迁移事件的 from/to 落库时已填当前态（core.chat.append_message）。
+    """
+    name = str(row["event"])
+    seq = int(row["seq"])
+    detail = row.get("detail")
+    if name in (EVENT_MESSAGE_APPENDED, EVENT_APPROVAL_REQUESTED) and isinstance(detail, dict):
+        return _chat_frame(name, seq, detail)
+    base: dict[str, Any] = {
+        "conversation_id": str(row["conversation_id"]),
+        "seq": seq,
+        "from_state": str(row["from_state"]),
+        "to_state": str(row["to_state"]),
+        "stage": stage,
+        "actor": str(row["actor"]),
+        "at": str(row["at"]),
+    }
+    if name == EVENT_STAGE_ENTERED:
+        subset = ("conversation_id", "seq", "stage", "from_state", "to_state", "at")
+        return _chat_frame(name, seq, {key: base[key] for key in subset})
+    return _chat_frame(name, seq, base)
+
+
+def _collect_chat_events(root: Path, cid: str, last_id: int) -> tuple[str, bool, int]:
+    """读一批事件并合成帧文本；返回 (帧文本, 是否含终态帧, 新游标)。"""
+    rows = chat.events_after(root, cid, last_id)
+    if not rows:
+        return "", False, last_id
+    stage = chat.get_conversation(root, cid).stage
+    text = "".join(_event_frame_text(row, stage) for row in rows)
+    terminal = any(
+        str(row["event"]) == EVENT_STATE_CHANGED
+        and str(row["to_state"]) in CHAT_TERMINAL_STATES
+        for row in rows
+    )
+    return text, terminal, int(rows[-1]["seq"])
+
+
+async def _stream_chat_events(root: Path, cid: str, last_id: int) -> AsyncIterator[str]:
+    """会话事件流（T-M1-15；骨架同 _stream_log）：先补历史 → 0.5s 增量 → 15s ping
+    → 终态收流。数据源 chat.events_after（审计行即事件日志，09 修订 #2）。
+
+    补发语义（09 §6）：从 last_id 之后升序不重复，补完转增量；无头（0）全量重放。
+    """
+    last_ping = time.monotonic()
+    while True:
+        try:
+            text, terminal, last_id = await asyncio.to_thread(
+                _collect_chat_events, root, cid, last_id
+            )
+        except Exception as exc:  # 读取失败也要让前端看见，不能无声断流
+            yield _sse({"type": "error", "message": _scrub(root, str(exc))})
+            return
+        if text:
+            yield text
+            last_ping = time.monotonic()
+            if terminal:
+                return
+            continue
+        try:
+            conversation = await asyncio.to_thread(chat.get_conversation, root, cid)
+        except FtwError:
+            return  # 会话已不存在：直接收流
+        if conversation.state in CHAT_TERMINAL_STATES:
+            return  # 游标越过终态帧的重连：会话已终态，无增量可等
+        _backfill_job_terminal(root, conversation)  # 跨进程终态兜底（09 §8 #9/#10/#11）
         if time.monotonic() - last_ping >= LOG_PING_SECONDS:
             yield ": ping\n\n"
             last_ping = time.monotonic()
@@ -514,13 +769,18 @@ async def _stream_log(root: Path, job_id: str, log_path: Path) -> AsyncIterator[
 
 
 def create_app(
-    root: Path, token: str | None = None, static_dir: Path | None = None
+    root: Path,
+    token: str | None = None,
+    static_dir: Path | None = None,
+    executors: planner.Executors | None = None,
 ) -> FastAPI:
-    """装配只读控制面。
+    """装配控制面（只读 + 会话域 + 写操作）。
 
     带 token 时：关掉 /docs 与 /openapi.json（否则匿名可读接口清单），
     health 不再返回工作区绝对路径，且所有错误都按 Problem Details 返回。
     不带 token 时按 CLI 策略只绑本机，文档路由与绝对路径都保留，便于本地开发。
+    executors 是 planner 执行体的注入点（T-M1-12 组合根）：缺省用真实现
+    （supervisor.service + deploy.dispatch），测试传 stub 不打真实训练。
     """
     guarded = token is not None
     app = FastAPI(
@@ -558,6 +818,143 @@ def create_app(
             for error in exc.errors()
         ]
         return _problem_response(request, 422, "；".join(parts) or "请求参数不合法")
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        # 兜底：任何未处理异常都按 Problem Details 返回 500。
+        # 只给消息文本，绝不把堆栈写进响应（堆栈进服务端日志，不进浏览器）。
+        detail = _scrub(root, str(exc) or type(exc).__name__)
+        return _problem_response(request, 500, detail)
+
+    @app.exception_handler(FtwError)
+    async def ftw_error_handler(request: Request, exc: FtwError) -> JSONResponse:
+        """带码错误 → Problem Details：会话域 30/31/32 用专用 URN（09 §7）。
+
+        其余码维持既有行为（未接本 handler 时走通用 500 兜底）——targets 等
+        既有路由的损坏状态文件是服务端故障，不能因为带码就改判 422。"""
+        mapped = SESSION_PROBLEM_TYPES.get(exc.code)
+        if mapped is None:
+            return _problem_response(request, 500, _scrub(root, exc.message))
+        status, type_uri = mapped
+        body = _problem_body(status, _scrub(root, exc.message), request.url.path, type_uri=type_uri)
+        if exc.hint:
+            body["hint"] = exc.hint
+        return JSONResponse(status_code=status, content=body)
+
+    # ------------------------------------------------------------ 会话域装配
+    #
+    # 组合根（T-M1-12 批次 3 遗留收口）：四个执行体注入 planner（本机 detached、
+    # 停止、远端派发与远端停止）；planner 不 import supervisor/deploy（分层门禁），
+    # 只有这里同时见得到两侧。Job 终态回调挂到 chat（见 _register_chat_job_listener）。
+    if executors is None:
+        executors = planner.Executors(
+            root=root,
+            start_detached=service.start_detached,
+            stop_job=service.stop_job,
+            dispatch_train=dispatch.dispatch_train,
+            dispatch_stop=dispatch.stop_remote,
+        )
+    executors_map = executors.as_mapping()
+    # M1 对话理解走 rule 后端（ADR-0016：workspace 级 provider 配置未定，装配方留
+    # 在引入 LLM 后端时随 distill.teacher 一起接线）。
+    chat_backend = planner.build_backend(None)
+    _register_chat_job_listener()
+
+    def _run_planner_turn(cid: str, content: str) -> None:
+        """M1 请求内同步执行一回合（08 §0 R4）：planner 兜底外的异常落 error 消息
+        （09 §2 error 形状）仍 202，不让请求 5xx。"""
+        try:
+            planner.handle_user_message(
+                root, cid, content, backend=chat_backend, executors=executors_map
+            )
+        except Exception as exc:  # 兜底外异常：落库给用户看见
+            chat.append_message(
+                root,
+                cid,
+                chat.MessageRole.SYSTEM.value,
+                chat.MessageType.ERROR.value,
+                {
+                    "code": 9,
+                    "message": _scrub(root, str(exc) or type(exc).__name__)[:500],
+                    "retryable": False,
+                },
+            )
+
+    def _user_message_seq(cid: str, text: str) -> int:
+        """本回合 user 消息 seq：planner 会幂等补齐，重复文本复用已有消息（09 §5 seq 不变）。"""
+        messages = chat.messages_after(root, cid, 0)
+        for message in reversed(messages):
+            content = message.get("content")
+            if (
+                message.get("role") == chat.MessageRole.USER.value
+                and isinstance(content, dict)
+                and content.get("text") == text
+            ):
+                return int(message["seq"])
+        return int(messages[-1]["seq"]) if messages else 0
+
+    def _brief_compile_errors(cid: str, record: chat.ApprovalRecord) -> list[SpecError]:
+        """09 §8 #5 前置：brief 卡 approve 先编译校验（G-CHAT-002：失败不落 approved）。
+
+        brief 取卡片 payload，缺省回退 conversations.brief 与简报 yaml；slots 取
+        planner 工作态（缺文件时为空表，draft_spec_mapping 落 Spec 默认值）。
+        """
+        conversation = chat.get_conversation(root, cid)
+        brief = (
+            record.payload.get("brief")
+            or conversation.brief
+            or planner._load_brief_yaml(root, cid)
+            or {}
+        )
+        state = planner._load_planner_state(root, cid)
+        return validate_mapping(planner.draft_spec_mapping(brief, state["slots"]))
+
+    def _run_decision_consequences(cid: str, record: chat.ApprovalRecord, decision: str) -> None:
+        """已批卡片的同回合执行（09 §8 #4/#5/#6，M1 08 §0 R4）：失败落 error 消息，
+        不影响已提交的决策（卡片已 approved，修好后可重走）。"""
+        state = planner._load_planner_state(root, cid)
+        try:
+            if record.kind == chat.ApprovalKind.BRIEF:
+                conversation = chat.get_conversation(root, cid)
+                if decision == "approve":
+                    if conversation.state == chat.ConversationState.BRIEFING.value:
+                        chat.transition(
+                            root,
+                            cid,
+                            chat.ConversationState.APPROVED.value,
+                            actor="human",
+                            reason="简报审批通过（09 §8 #5）",
+                        )
+                    planner._run_staging_chain(root, cid, state, executors_map)
+                elif conversation.state == chat.ConversationState.BRIEFING.value:
+                    chat.transition(
+                        root,
+                        cid,
+                        chat.ConversationState.CLARIFYING.value,
+                        actor="human",
+                        reason="简报卡片被拒（09 §8 #4）",
+                    )
+            elif record.kind == chat.ApprovalKind.DEPLOY and decision == "approve":
+                if record.payload.get("action") == planner.ACTION_STOP:
+                    planner._run_stop(root, cid, state, executors_map)
+                else:
+                    planner._run_deploy(root, cid, state, executors_map)
+        except FtwError as exc:
+            try:
+                chat.append_message(
+                    root,
+                    cid,
+                    chat.MessageRole.SYSTEM.value,
+                    chat.MessageType.ERROR.value,
+                    {
+                        "code": exc.code,
+                        "message": _scrub(root, exc.message)[:500],
+                        "retryable": True,
+                        "hint": exc.hint,
+                    },
+                )
+            except FtwError:
+                pass  # 会话库不可写：决策已提交，执行失败只能进服务端日志
 
     @app.get(f"{API_PREFIX}/health")
     def health() -> dict[str, Any]:
@@ -689,16 +1086,46 @@ def create_app(
 
     @app.post(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/stop")
     def stop_job(
-        name: str, job_id: str, grace: Annotated[int, Query(ge=0, le=30)] = 5
-    ) -> dict[str, Any]:
-        """停止（US-UI-004）：SIGTERM 进程组，宽限期到了再 SIGKILL。"""
+        name: str, job_id: str, request: Request, grace: Annotated[int, Query(ge=0, le=30)] = 5
+    ) -> JSONResponse:
+        """停止（US-UI-004）：SIGTERM 进程组，宽限期到了再 SIGKILL。
+
+        与其他写口同一契约：必须带 Idempotency-Key，同键重放返回首次结果，
+        双击「停止」不会对同一任务发两次信号。
+        """
         _project_dir(root, name)
         _job_payload(root, name, job_id)
+        key = _idempotency_key(request)
+        scope = f"stop:{job_id}"
+        found, bound = jobs.idempotency_lookup(root, scope, key)
+        if found and bound is not None:
+            # 重放：任务状态以库为准（此刻已是 cancelled），不再执行 stop。
+            row = _read_job(root, name, job_id)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "ok": True,
+                    "job_id": job_id,
+                    "status": row.get("status") if row else "cancelled",
+                    "replayed": True,
+                    "cli": f"ftflow stop {job_id}",
+                },
+            )
+        if found or not jobs.idempotency_claim(root, scope, key):
+            return _problem_response(
+                request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试"
+            )
         try:
             result = service.stop_job(root, job_id, grace_s=grace)
         except FtwError as exc:
-            raise HTTPException(status_code=409, detail=_scrub(root, str(exc))) from exc
-        return {"ok": True, "cli": f"ftflow stop {job_id}", **result}
+            jobs.idempotency_release(root, scope, key)
+            return _problem_response(request, 409, _scrub(root, str(exc)))
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, job_id)
+        body = {"ok": True, "replayed": False, "cli": f"ftflow stop {job_id}", **result}
+        return JSONResponse(status_code=200, content=body)
 
     @app.get(f"{API_PREFIX}/projects/{{name}}/distill")
     def distill_status(name: str, request: Request) -> JSONResponse:
@@ -784,10 +1211,19 @@ def create_app(
         return {"traces": rows, "count": len(rows)}
 
     # ------------------------------------------------------------ 远程目标（M7 远程页）
+
+    def _public_target(alias: str, record: dict[str, Any]) -> dict[str, Any]:
+        """登记记录 → 响应体：私钥路径只在存储里留，响应不回显（AGENTS §2.1 #1）。"""
+        public = dict(record)
+        public.pop("key", None)
+        return {"alias": alias, **public}
+
     @app.get(f"{API_PREFIX}/targets")
     def targets_list() -> dict[str, Any]:
-        rows = [{"alias": alias, **record}
-                for alias, record in sorted(remote.list_remotes(root).items())]
+        rows = [
+            _public_target(alias, record)
+            for alias, record in sorted(remote.list_remotes(root).items())
+        ]
         return {"targets": rows, "count": len(rows)}
 
     @app.post(f"{API_PREFIX}/targets", status_code=201)
@@ -799,7 +1235,7 @@ def create_app(
         except FtwError as exc:
             status = 409 if "已存在" in str(exc) else 422
             return _problem_response(request, status, _scrub(root, str(exc)))
-        return JSONResponse(status_code=201, content={"alias": payload.alias, **record})
+        return JSONResponse(status_code=201, content=_public_target(payload.alias, record))
 
     @app.delete(f"{API_PREFIX}/targets/{{alias}}")
     def targets_remove(alias: str, request: Request) -> JSONResponse:
@@ -822,7 +1258,7 @@ def create_app(
             remote.ensure_host_key(root, alias, accept_new=accept_new)
             result = remote.probe(root, alias)
         except FtwError as exc:
-            return _target_failure(request, exc)
+            return _target_failure(root, request, exc)
         result["cli"] = f"ftflow target test {alias}"
         return JSONResponse(status_code=200, content=_scrub_obj(root, result))
 
@@ -831,7 +1267,7 @@ def create_app(
         try:
             payload = remote.status(root, alias)
         except FtwError as exc:
-            return _target_failure(request, exc)
+            return _target_failure(root, request, exc)
         payload["cli"] = f"ftflow target status {alias}"
         return JSONResponse(status_code=200, content=_scrub_obj(root, payload))
 
@@ -847,9 +1283,189 @@ def create_app(
                     force=payload.force, unit=payload.unit,
                 )
             except FtwError as exc:
-                return _target_failure(request, exc)
+                return _target_failure(root, request, exc)
         result["cli"] = f"ftflow target deploy {alias}"
         return JSONResponse(status_code=202, content=_scrub_obj(root, result))
+
+    # ------------------------------------------------------------ 会话域（T-M1-14/15）
+    #
+    # 五条路由 + SSE 事件流。会话域错误走全局 FtwError handler（30/31/32 →
+    # 404/409/409 加专用 URN）；写操作与其他写口同一契约：必须带 Idempotency-Key。
+
+    @app.post(f"{API_PREFIX}/conversations", status_code=201)
+    def create_conversation(
+        payload: ConversationCreateRequest, request: Request
+    ) -> JSONResponse:
+        """新建会话（09 §5 201）：同键重放返回首次响应（同一 cid 与首条消息）。"""
+        key = _idempotency_key(request)
+        scope = "chat:create"
+        found, cid = jobs.idempotency_lookup(root, scope, key)
+        if found and cid is not None:
+            conversation = chat.get_conversation(root, cid)
+            message = chat.messages_after(root, cid, 0)[0]
+            return JSONResponse(
+                status_code=201,
+                content={"conversation": conversation.to_dict(), "message": message},
+            )
+        if found or not jobs.idempotency_claim(root, scope, key):
+            return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        try:
+            conversation, message = chat.create(root, payload.title or "", payload.input)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, conversation.id)
+        return JSONResponse(
+            status_code=201,
+            content={"conversation": conversation.to_dict(), "message": message},
+        )
+
+    @app.get(f"{API_PREFIX}/conversations")
+    def list_conversations(
+        limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
+        cursor: str | None = None,
+        sort: str = "-updated_at",
+    ) -> dict[str, Any]:
+        """会话摘要列表（T-M1-14）：cursor 分页，排序白名单，只给摘要。"""
+        if sort not in CONVERSATION_SORT_FIELDS:
+            raise HTTPException(status_code=400, detail=f"不支持的排序字段：{sort}")
+        rows = _read_conversations(root, sort)
+        ids = [str(row["id"]) for row in rows]
+        start = 0
+        if cursor:
+            anchor = _decode_cursor(cursor)
+            if anchor not in ids:
+                raise HTTPException(status_code=400, detail="cursor 无效或已过期")
+            start = ids.index(anchor) + 1
+        window = rows[start : start + limit]
+        summaries = _cap_bytes([_conversation_summary(row) for row in window])
+        more = len(summaries) < len(window) or start + len(window) < len(rows)
+        next_cursor = (
+            _encode_cursor(str(window[len(summaries) - 1]["id"])) if summaries and more else None
+        )
+        return {
+            "conversations": summaries,
+            "count": len(summaries),
+            "total": len(rows),
+            "next_cursor": next_cursor,
+        }
+
+    @app.get(f"{API_PREFIX}/conversations/{{cid}}")
+    def conversation_detail(
+        cid: str, since_seq: Annotated[int, Query(ge=0)] = 0
+    ) -> dict[str, Any]:
+        """会话详情（T-M1-14）：会话行 + since_seq 之后的消息协议对象。
+
+        读取路径顺带做 Job 终态兜底回填（worker 在独立进程落终态，
+        API 进程内注册的监听器收不到通知，见 _backfill_job_terminal）。
+        """
+        conversation = chat.get_conversation(root, cid)
+        _backfill_job_terminal(root, conversation)
+        conversation = chat.get_conversation(root, cid)  # 兜底可能推进了状态，重读
+        messages = _cap_bytes(chat.messages_after(root, cid, since_seq))
+        return {"conversation": conversation.to_dict(), "messages": messages}
+
+    @app.post(f"{API_PREFIX}/conversations/{{cid}}/messages", status_code=202)
+    def post_conversation_message(
+        cid: str, payload: ChatMessageRequest, request: Request
+    ) -> JSONResponse:
+        """用户消息（09 §5 202）：M1 请求内同步执行 planner 一回合（08 §0 R4）。
+
+        同键重放返回同一 seq、不再执行；planner 兜底外的异常落 error 消息仍 202。
+        """
+        chat.get_conversation(root, cid)  # 会话不存在 → 404 码 30
+        key = _idempotency_key(request)
+        scope = f"chat-msg:{cid}"
+        found, bound = jobs.idempotency_lookup(root, scope, key)
+        if found and bound is not None:
+            return JSONResponse(
+                status_code=202,
+                content={"accepted": True, "seq": int(bound), "replayed": True},
+            )
+        if found or not jobs.idempotency_claim(root, scope, key):
+            return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        try:
+            _run_planner_turn(cid, payload.content)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        seq = _user_message_seq(cid, payload.content)
+        jobs.idempotency_bind(root, scope, key, str(seq))
+        return JSONResponse(
+            status_code=202,
+            content={"accepted": True, "seq": seq, "replayed": False},
+        )
+
+    @app.post(f"{API_PREFIX}/conversations/{{cid}}/approvals/{{aid}}")
+    def decide_conversation_approval(
+        cid: str, aid: str, payload: ApprovalDecisionRequest, request: Request
+    ) -> JSONResponse:
+        """审批决策（09 §3 200）。approve 的 brief 卡先编译校验（09 §8 #5）：
+        失败 422 且 approvals 不落 approved、状态不变（G-CHAT-002）；通过后
+        briefing→approved 并同回合触发 staging 链（链失败回 briefing，planner 内收口）。
+        deploy/stop 卡 approve 同回合执行（L3 已批）；已决 409 码 32，不存在 404 码 30。
+        """
+        chat.get_conversation(root, cid)  # 会话不存在 → 404 码 30
+        record = chat.get_approval(root, cid, aid)
+        if record is None:
+            raise FtwError(
+                f"审批不存在：{aid}",
+                code=EXIT_CONVERSATION_NOT_FOUND,
+                hint="核对卡片 id，或用 ftflow chat list 找会话",
+            )
+        key = _idempotency_key(request)
+        scope = f"approval:{aid}"  # 09 §3：幂等 scope=approval:{aid}
+        found, bound = jobs.idempotency_lookup(root, scope, key)
+        if found and bound is not None:
+            return JSONResponse(
+                status_code=200,
+                content={"approval_id": aid, "status": bound, "replayed": True},
+            )
+        if found or not jobs.idempotency_claim(root, scope, key):
+            return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        if (
+            payload.decision == "approve"
+            and record.status == "pending"
+            and record.kind == chat.ApprovalKind.BRIEF
+        ):
+            # 编译前置只对 pending 卡生效（09 §8 #5）：已决卡无论 decision 都走 32。
+            errors = _brief_compile_errors(cid, record)
+            if errors:
+                jobs.idempotency_release(root, scope, key)
+                detail = "；".join(f"{error.loc}: {error.message}" for error in errors)
+                return _problem_response(request, 422, detail)
+        try:
+            decided = chat.decide_approval(root, cid, aid, payload.decision, note=payload.note)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise  # 32 → 409 approval-decided / 30 → 404（全局 FtwError handler）
+        jobs.idempotency_bind(root, scope, key, decided.status)
+        _run_decision_consequences(cid, record, payload.decision)
+        return JSONResponse(
+            status_code=200,
+            content={"approval_id": aid, "status": decided.status, "replayed": False},
+        )
+
+    @app.get(f"{API_PREFIX}/conversations/{{cid}}/events")
+    def conversation_events(
+        cid: str, request: Request, last_event_id: Annotated[str, Query(pattern=r"^\d*$")] = ""
+    ) -> StreamingResponse:
+        """会话事件流（T-M1-15）：帧带 event:/id:/data:（09 修订 #3），游标 =
+        chat_events.seq。Last-Event-ID 头（或 ?last_event_id= 兜底）之后补发、
+        升序不重复；无头全量重放；终态事件发出即收流。响应头同日志流。"""
+        conversation = chat.get_conversation(root, cid)  # 404 先于流
+        _backfill_job_terminal(root, conversation)
+        header = request.headers.get("last-event-id", "").strip()
+        raw = header or last_event_id.strip()
+        try:
+            last_id = int(raw) if raw else 0
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Last-Event-ID 必须是数字") from exc
+        return StreamingResponse(
+            _stream_chat_events(root, cid, last_id),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     # 静态前端挂在最后：/api/* 先匹配，其余路径交给 SPA 的 index.html。
     if static_dir is not None:
