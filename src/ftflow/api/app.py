@@ -38,6 +38,7 @@ from ftflow import __version__
 from ftflow.agent import collect as agent_collect
 from ftflow.agent import planner, proposals, search, tools
 from ftflow.agent.apply import EXIT_LEAK
+from ftflow.agent.code_proposals import is_allowed
 from ftflow.agent.tools import (
     TOOL_AUDIT_RUN,
     TOOL_DATA_COLLECT,
@@ -45,7 +46,7 @@ from ftflow.agent.tools import (
     TOOL_DATA_SELECT,
     TOOL_PLAN_CREATE,
 )
-from ftflow.core import chat, generator, hardware, jobs, logs, runner, workspace
+from ftflow.core import chat, drift, edits, generator, hardware, jobs, logs, runner, workspace
 from ftflow.core.chat import (
     EVENT_APPROVAL_REQUESTED,
     EVENT_MESSAGE_APPENDED,
@@ -195,6 +196,26 @@ class AuditRunRequest(BaseModel):
     """泄漏审计（09 §4 audit.run 行；阈值未参数化，路由不透出）。"""
 
     require_splits: bool = True
+
+
+class FileSaveRequest(BaseModel):
+    """GUI 编辑保存（04-codegen §6 D5 v1）：content 是目标文件的完整新内容。"""
+
+    content: str = Field(min_length=1, max_length=256 * 1024)
+
+
+class DriftResolveRequest(BaseModel):
+    """漂移处置（04-codegen §5）：code_wins 手改迁回 Spec / spec_wins 按 Spec 再生成。"""
+
+    action: Literal["code_wins", "spec_wins"]
+
+
+class RegenerateResolveRequest(BaseModel):
+    """再生成裁决（04-codegen §4）：逐文件 accept_new/keep_mine；
+    accept_new 涉及丢弃手改时必须 confirmed=true（HTTP 请求即人工确认）。"""
+
+    resolutions: dict[str, Literal["accept_new", "keep_mine"]] = Field(min_length=1)
+    confirmed: bool = False
 
 # Problem Details 的错误分类：type 用稳定 URN 指明错误类别（RFC 9457 §3.1）。
 PROBLEM_TYPES: dict[int, str] = {
@@ -1955,6 +1976,239 @@ def create_app(
         except FtwError as exc:
             return _data_problem(root, request, exc)
         return JSONResponse(status_code=202, content=result)
+
+    # ------------------------------------------------------------ 代码域（11c）
+    #
+    # 文件树 / 只读文件 / 受控编辑 / 漂移 / 再生成（00-overview §4.3 代码域清单、
+    # 04-codegen §4–§6）。工程不存在沿 _project_dir 的 404 口径；核心失败经
+    # _data_problem 映射（2/3 → 422、6 → 409 approval-required）。三个裁决口
+    # （drift resolve、regenerate resolve、GUI 保存）没有单独的审批往返：
+    # HTTP 请求本身即人工确认（spec_wins 由路由层传 confirmed=True）。
+
+    def _valid_project(name: str) -> tuple[Path, Any]:
+        """工程目录 + 校验通过的 Spec（代码域前置）：基线/漂移/再生成都跟着
+        Spec 走，Spec 不过就 fail-closed 退 422，不猜。"""
+        project_dir = _project_dir(root, name)
+        project, errors = load_project(project_dir / "project.yaml")
+        if errors:
+            detail = "；".join(f"{error.loc}: {error.message}" for error in errors[:3])
+            raise HTTPException(
+                status_code=422, detail=f"工程 Spec 校验不过：{_scrub(root, detail)}"
+            )
+        return project_dir, project
+
+    def _regeneration_body(
+        name: str, plan: generator.Regeneration, states: Mapping[str, edits.FileState]
+    ) -> dict[str, Any]:
+        """Regeneration → 响应形状：changed 只给路径 + FileState + .ftflow-new
+        引用，文件内容走 GET /files/{path} 与 GET /files/{path}.ftflow-new。"""
+        return {
+            "project": name,
+            "added": sorted(plan.added),
+            "changed": [
+                {
+                    "path": relative,
+                    "state": (
+                        states[relative].value if relative in states else None
+                    ),
+                    "new_ref": f"{relative}{edits.FTFLOW_NEW_SUFFIX}",
+                }
+                for relative in sorted(plan.changed)
+            ],
+            "unchanged": sorted(plan.unchanged),
+            "adopted": sorted(plan.adopted),
+        }
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/files")
+    def project_files(name: str, request: Request) -> JSONResponse:
+        """文件树（04-codegen §6）：可渲染文件 + FileState 徽标 + user_added
+        清单（封顶 MAX_PAGE_SIZE 条，全量数另给）+ .ftflow-new 在场标记 +
+        adopted 清单。"""
+        project_dir, project = _valid_project(name)
+        try:
+            states = edits.classify_files(project_dir, project)
+            plan = generator.plan_regeneration(project_dir, project)
+            renderable = generator.render_files(project)
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        user_added_all = sorted(
+            relative
+            for relative, state in states.items()
+            if state == edits.FileState.USER_ADDED
+        )
+        ftflow_new = sorted(
+            path.relative_to(project_dir).as_posix()[: -len(edits.FTFLOW_NEW_SUFFIX)]
+            for path in project_dir.rglob(f"*{edits.FTFLOW_NEW_SUFFIX}")
+            if path.is_file()
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "project": name,
+                "files": [
+                    {
+                        "path": relative,
+                        "state": (
+                            states[relative].value if relative in states else None
+                        ),
+                        "adopted": relative in plan.adopted,
+                        "editable": is_allowed(relative),
+                    }
+                    for relative in sorted(renderable)
+                ],
+                "user_added": user_added_all[:MAX_PAGE_SIZE],
+                "user_added_total": len(user_added_all),
+                "ftflow_new": ftflow_new,
+                "adopted": sorted(plan.adopted),
+            },
+        )
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/files/{{path:path}}")
+    def project_file(name: str, path: str, request: Request) -> JSONResponse:
+        """只读单文件（00-overview §4.3）：路径白名单 = 工程内且不在
+        FORBIDDEN_FILES，禁改文件拒绝读取退 422 带原因；content 是磁盘内容，
+        rendered 是按当前 Spec 的重渲染（可渲染集内才有，GUI diff 用），
+        editable 按 04 §3 提议白名单给出（GUI 编辑按钮的单一事实源）。"""
+        project_dir, project = _valid_project(name)
+        try:
+            relative = edits.check_target(path)
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        disk = project_dir / relative
+        if not disk.is_file():
+            raise HTTPException(status_code=404, detail=f"文件不存在：{relative}")
+        if disk.stat().st_size > MAX_LIST_BYTES:
+            raise HTTPException(
+                status_code=422, detail=f"文件超过响应上限（{MAX_LIST_BYTES} 字节）：{relative}"
+            )
+        try:
+            content = disk.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise HTTPException(
+                status_code=422, detail=f"不是可读文本文件：{relative}（{exc}）"
+            ) from exc
+        try:
+            rendered = generator.render_files(project).get(relative)
+            states = edits.classify_files(project_dir, project)
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        state = states.get(relative)
+        return JSONResponse(
+            status_code=200,
+            content={
+                "project": name,
+                "path": relative,
+                "state": state.value if state else None,
+                "editable": is_allowed(relative),
+                "content": content,
+                "rendered": rendered,
+            },
+        )
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/files/{{path:path}}")
+    def save_project_file(
+        name: str, path: str, payload: FileSaveRequest, request: Request
+    ) -> JSONResponse:
+        """GUI 编辑保存（04-codegen §6 D5 v1 受控编辑）：只收 04 §3 提议白名单
+        文件；落盘一律走 edits.apply_edit(source=gui)——写前留底 → 完整 verify
+        → 成功 commit + 审计，失败回滚；禁改清单在 check_target 再拦一道
+        （REQ-EDIT-004 双保险）。无自由保存。"""
+        _project_dir(root, name)
+        try:
+            relative = edits.check_target(path)
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        if not is_allowed(relative):
+            raise HTTPException(
+                status_code=422,
+                detail=f"文件不在受控编辑白名单：{relative}"
+                "（project.yaml/recipe/pipeline 的修改走对话改参数或 CLI）",
+            )
+        try:
+            result = edits.apply_edit(
+                root,
+                name,
+                relative,
+                payload.content,
+                source=edits.EditSource.GUI,
+                actor="human",
+            )
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        return JSONResponse(status_code=200, content=result.to_dict())
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/drift")
+    def project_drift(name: str, request: Request) -> JSONResponse:
+        """Spec ↔ 生成物漂移检测（04-codegen §5，只读）：字段级清单。"""
+        project_dir = _project_dir(root, name)
+        try:
+            report = drift.detect_drift(project_dir)
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        return JSONResponse(
+            status_code=200, content={"project": name, **report.to_dict()}
+        )
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/drift/resolve")
+    def resolve_project_drift(
+        name: str, payload: DriftResolveRequest, request: Request
+    ) -> JSONResponse:
+        """漂移处置（04-codegen §5）：code_wins 把手改值无损迁移回 Spec；
+        spec_wins 按 Spec 再生成（手改丢弃属破坏性，confirmed=True 由路由层
+        传入——HTTP 请求即人工确认）。"""
+        project_dir = _project_dir(root, name)
+        try:
+            if payload.action == "code_wins":
+                result = drift.resolve_code_wins(project_dir, actor="human")
+            else:
+                result = drift.resolve_spec_wins(
+                    project_dir, actor="human", confirmed=True
+                )
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        return JSONResponse(
+            status_code=200,
+            content={"project": name, "action": payload.action, **result},
+        )
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/regenerate")
+    def regenerate_project(name: str, request: Request) -> JSONResponse:
+        """再生成暂存（04-codegen §4 / REQ-EDIT-001 的 API 面）：与 CLI 同口径
+        ——added 直接落盘、changed 写 `<file>.ftflow-new` 不覆盖原文件；
+        adopted 文件不落任何东西。返回清单与各 changed 的 FileState。"""
+        project_dir, project = _valid_project(name)
+        try:
+            plan = generator.stage_regeneration(project_dir, project)
+            states = edits.classify_files(project_dir, project)
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        body = _regeneration_body(name, plan, states)
+        body["cli"] = f"ftflow regenerate {name}"
+        return JSONResponse(status_code=200, content=body)
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/regenerate/resolve")
+    def resolve_project_regeneration(
+        name: str, payload: RegenerateResolveRequest, request: Request
+    ) -> JSONResponse:
+        """逐文件裁决再生成差异（04-codegen §4）：accept_new 覆盖并更新基线
+        （丢弃手改须 confirmed=true，缺了 409 码 6）；keep_mine 标 adopted
+        （退出模板追踪），.ftflow-new 保留在场；user_added 永不在清单里。"""
+        _project_dir(root, name)
+        try:
+            plan = generator.resolve_regeneration(
+                root,
+                name,
+                payload.resolutions,
+                actor="human",
+                confirmed=payload.confirmed,
+            )
+            project_dir, project = _valid_project(name)
+            states = edits.classify_files(project_dir, project)
+        except FtwError as exc:
+            return _data_problem(root, request, exc)
+        body = _regeneration_body(name, plan, states)
+        body["resolutions"] = dict(payload.resolutions)
+        return JSONResponse(status_code=200, content=body)
 
     # 静态前端挂在最后：/api/* 先匹配，其余路径交给 SPA 的 index.html。
     if static_dir is not None:

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import re
 import subprocess
@@ -14,10 +15,13 @@ import pytest
 import yaml
 
 from ftflow import __version__
-from ftflow.core.errors import FtwError
+from ftflow.core import edits
+from ftflow.core.errors import EXIT_APPROVAL, FtwError
 from ftflow.core.generator import (
     apply_recommendation,
+    plan_regeneration,
     render_files,
+    resolve_regeneration,
     selector_brief,
     template_hash,
 )
@@ -406,3 +410,103 @@ def test_apply_recommendation_refuses_invalid_spec(tmp_path: Path) -> None:
     path.write_text("metadata: [broken\n", encoding="utf-8")
     with pytest.raises(FtwError):
         apply_recommendation(project_dir, _choice(), "local")
+
+
+# ------------------------------------------------------- 11c 基线与再生成裁决
+
+
+def _spec_of(project: Path) -> Project:
+    parsed, errors = load_project(project / "project.yaml")
+    assert errors == []
+    return parsed
+
+
+def test_new_project_writes_baseline_at_canonical_name(tmp_path: Path) -> None:
+    """生成即记基线（ADR-0017 §2）：new_project 的临时目录态生成后，基线落在
+    正式工程名下，edits.baseline_read 能读到。"""
+    project = make_project(tmp_path)
+    baseline = tmp_path / "agent" / "edits" / "demo" / "baseline.json"
+    assert baseline.is_file()
+    # 临时目录态写的基线已搬到正式名：临时名目录下不留 baseline.json
+    stale = [
+        path
+        for path in (tmp_path / "agent" / "edits").glob(".tmp-*/baseline.json")
+    ]
+    assert stale == []
+    entries = json.loads(baseline.read_text(encoding="utf-8"))["files"]
+    assert "train/recipe.yaml" in entries
+    assert "ftflow.lock" in entries
+    recipe_hash = hashlib.sha256(
+        (project / "train" / "recipe.yaml").read_bytes()
+    ).hexdigest()
+    assert entries["train/recipe.yaml"] == recipe_hash
+    assert edits.baseline_read(project) == entries
+
+
+def test_resolve_regeneration_accept_new_requires_confirmation(tmp_path: Path) -> None:
+    """accept_new 丢弃手改属破坏性：涉及手改文件时 confirmed=False 退 6。"""
+    project = make_project(tmp_path)
+    recipe = project / "train" / "recipe.yaml"
+    recipe.write_text(
+        recipe.read_text(encoding="utf-8").replace(
+            "num_train_epochs: 1", "num_train_epochs: 5"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(FtwError) as excinfo:
+        resolve_regeneration(
+            tmp_path, "demo", {"train/recipe.yaml": "accept_new"}, actor="tester"
+        )
+    assert excinfo.value.code == EXIT_APPROVAL
+    assert "num_train_epochs: 5" in recipe.read_text(encoding="utf-8")  # 未确认不落盘
+
+
+def test_resolve_regeneration_accept_new_overwrites_and_updates_baseline(
+    tmp_path: Path,
+) -> None:
+    project = make_project(tmp_path)
+    recipe = project / "train" / "recipe.yaml"
+    recipe.write_text(
+        recipe.read_text(encoding="utf-8").replace(
+            "num_train_epochs: 1", "num_train_epochs: 5"
+        ),
+        encoding="utf-8",
+    )
+    resolved = resolve_regeneration(
+        tmp_path, "demo", {"train/recipe.yaml": "accept_new"},
+        actor="tester", confirmed=True,
+    )
+    assert "num_train_epochs: 5" not in recipe.read_text(encoding="utf-8")
+    assert recipe.read_text(encoding="utf-8") == render_files(_spec_of(project))[
+        "train/recipe.yaml"
+    ]
+    assert "train/recipe.yaml" in resolved.unchanged  # 覆盖后回到 unchanged
+    entries = json.loads(
+        (tmp_path / "agent" / "edits" / "demo" / "baseline.json").read_text(encoding="utf-8")
+    )["files"]
+    assert entries["train/recipe.yaml"] == hashlib.sha256(
+        recipe.read_bytes()
+    ).hexdigest()  # 基线跟着新内容走
+
+
+def test_resolve_regeneration_keep_mine_adopts_and_exits_tracking(tmp_path: Path) -> None:
+    """keep_mine 标 adopted（退出模板追踪）：.ftflow-new 保留在场，
+    此后 plan_regeneration 不再把它列进 changed。"""
+    project = make_project(tmp_path)
+    recipe = project / "train" / "recipe.yaml"
+    recipe.write_text(
+        recipe.read_text(encoding="utf-8").replace(
+            "num_train_epochs: 1", "num_train_epochs: 5"
+        ),
+        encoding="utf-8",
+    )
+    resolved = resolve_regeneration(
+        tmp_path, "demo", {"train/recipe.yaml": "keep_mine"}, actor="tester"
+    )
+    assert "num_train_epochs: 5" in recipe.read_text(encoding="utf-8")  # 手改保留
+    assert resolved.adopted == ("train/recipe.yaml",)
+    assert resolved.changed == {}  # 采纳后不再出现在 changed
+    assert "train/recipe.yaml" in edits.baseline_read(project)  # baseline.json 未被破坏
+    fresh = plan_regeneration(project, _spec_of(project))
+    assert fresh.adopted == ("train/recipe.yaml",)
+    assert "train/recipe.yaml" not in fresh.changed

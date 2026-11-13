@@ -155,8 +155,13 @@ export type Spec = {
   apiVersion: string;
   metadata: { name: string; version: string; goal: string | null };
   model: { id: string };
-  training: { steps: TrainingStep[] };
+  training: {
+    steps: TrainingStep[];
+    hyperparameters: JsonObject | null;
+    backend_options: JsonObject | null;
+  };
   data: { pipeline: PipelineStep[] };
+  evaluation: { metrics: string[] } | null;
   task: { brief: TaskBrief | null };
 };
 
@@ -230,6 +235,7 @@ function parseSpec(value: unknown): Spec | null {
     .map(parsePipelineStep)
     .filter((step): step is PipelineStep => step !== null);
   const task = readObject(obj, "task");
+  const evaluation = readObject(obj, "evaluation");
   return {
     apiVersion: readString(obj, "apiVersion") ?? "",
     metadata: {
@@ -238,8 +244,19 @@ function parseSpec(value: unknown): Spec | null {
       goal: readString(metadata, "goal"),
     },
     model: { id: readString(model, "id") ?? "" },
-    training: { steps },
+    training: {
+      steps,
+      hyperparameters: readObject(training, "hyperparameters"),
+      backend_options: readObject(training, "backend_options"),
+    },
     data: { pipeline },
+    evaluation: evaluation
+      ? {
+          metrics: readArray(evaluation, "metrics").filter(
+            (item): item is string => typeof item === "string",
+          ),
+        }
+      : null,
     task: { brief: task ? parseTaskBrief(task.brief) : null },
   };
 }
@@ -1432,4 +1449,320 @@ export async function decideApproval(
     status: readString(obj, "status") ?? "",
     replayed: obj.replayed === true,
   };
+}
+
+// ---------------------------------------------------------------- 代码域（11c）
+//
+// 契约源：src/ftflow/api/app.py 代码域六条路由（00-overview §4.3、04-codegen
+// §4–§6）。FileState 五分类与 core/edits.FileState 同名同义；editable 由后端
+// 按 04 §3 提议白名单判定，前端不复制清单。
+
+export type FileState =
+  | "generated_clean"
+  | "generated_modified"
+  | "spec_ahead"
+  | "diverged"
+  | "user_added";
+
+export type FileTreeEntry = {
+  path: string;
+  state: FileState | null;
+  adopted: boolean;
+  editable: boolean;
+};
+
+export type FileTree = {
+  project: string;
+  files: FileTreeEntry[];
+  user_added: string[];
+  user_added_total: number;
+  /** 有 `.ftflow-new` 暂存在场的原文件路径（再生成有改动待裁决）。 */
+  ftflow_new: string[];
+  adopted: string[];
+};
+
+export type ProjectFile = {
+  project: string;
+  path: string;
+  state: FileState | null;
+  /** 是否在受控编辑白名单（后端按 04 §3 清单判定，前端不复制）。 */
+  editable: boolean;
+  content: string;
+  /** 按当前 Spec 的重渲染；可渲染集之外为 null。GUI diff 用。 */
+  rendered: string | null;
+};
+
+/** 一次落盘回执，按后端 applied/rolled_back 判别（EditResult）。 */
+export type EditOutcome =
+  | { kind: "noop"; edit_id: string; file: string }
+  | {
+      kind: "applied";
+      edit_id: string;
+      file: string;
+      commit: string;
+      verify_report: string;
+    }
+  | { kind: "rolled_back"; edit_id: string; file: string; verify_report: string };
+
+export type DriftEntry = {
+  file: string;
+  pointer: string;
+  key: string;
+  spec_value: unknown;
+  code_value: unknown;
+};
+
+export type DriftReport = {
+  project: string;
+  count: number;
+  drifts: DriftEntry[];
+};
+
+export type RegenChangedFile = {
+  path: string;
+  state: FileState | null;
+  new_ref: string;
+};
+
+export type RegenerationPlan = {
+  project: string;
+  added: string[];
+  changed: RegenChangedFile[];
+  unchanged: string[];
+  adopted: string[];
+};
+
+export type RegenerateResolution = "accept_new" | "keep_mine";
+
+export type DriftResolveResult = {
+  project: string;
+  action: "code_wins" | "spec_wins";
+  edit_id: string | null;
+  verify_passed: boolean | null;
+  rolled_back: boolean;
+  commit: string;
+  verify_report: string | null;
+  written: string[];
+  /** 以下按 action 分档：code_wins 给前两个，spec_wins 给后三个。 */
+  patched: string[];
+  unmigrated: string[];
+  overwritten: string[];
+  added: string[];
+  dropped_edits: string[];
+};
+
+function parseFileState(value: unknown): FileState | null {
+  return value === "generated_clean" ||
+    value === "generated_modified" ||
+    value === "spec_ahead" ||
+    value === "diverged" ||
+    value === "user_added"
+    ? value
+    : null;
+}
+
+function stringRows(obj: JsonObject, key: string): string[] {
+  return readArray(obj, key).filter((item): item is string => typeof item === "string");
+}
+
+function parseEditOutcome(value: unknown): EditOutcome | null {
+  const obj = asObject(value);
+  const editId = obj ? readString(obj, "edit_id") : null;
+  const file = obj ? readString(obj, "file") : null;
+  if (!obj || editId === null || file === null) return null;
+  if (obj.applied === true) {
+    return {
+      kind: "applied",
+      edit_id: editId,
+      file,
+      commit: readString(obj, "commit") ?? "",
+      verify_report: readString(obj, "verify_report") ?? "",
+    };
+  }
+  if (obj.rolled_back === true) {
+    return {
+      kind: "rolled_back",
+      edit_id: editId,
+      file,
+      verify_report: readString(obj, "verify_report") ?? "",
+    };
+  }
+  return { kind: "noop", edit_id: editId, file };
+}
+
+/** 文件树（GET /files）：可渲染文件 + FileState 徽标 + user_added/.ftflow-new/adopted。 */
+export async function getFileTree(name: string, token: string): Promise<FileTree> {
+  const body = await getJson(`/projects/${encodeURIComponent(name)}/files`, token);
+  const obj = asObject(body);
+  if (!obj) throw new Error("文件树响应不合法");
+  const files = readArray(obj, "files").flatMap((item) => {
+    const entry = asObject(item);
+    const path = entry ? readString(entry, "path") : null;
+    if (!entry || path === null) return [];
+    return [
+      {
+        path,
+        state: parseFileState(entry.state),
+        adopted: entry.adopted === true,
+        editable: entry.editable === true,
+      },
+    ];
+  });
+  return {
+    project: readString(obj, "project") ?? name,
+    files,
+    user_added: stringRows(obj, "user_added"),
+    user_added_total: readNumber(obj, "user_added_total") ?? 0,
+    ftflow_new: stringRows(obj, "ftflow_new"),
+    adopted: stringRows(obj, "adopted"),
+  };
+}
+
+/** 只读单文件（GET /files/{path}）：content 磁盘内容，rendered 按 Spec 重渲染。 */
+export async function readProjectFile(
+  name: string,
+  path: string,
+  token: string,
+): Promise<ProjectFile> {
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/files/${path
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}`,
+    token,
+  );
+  const obj = asObject(body);
+  const content = obj ? readString(obj, "content") : null;
+  if (!obj || content === null) throw new Error("文件内容响应不合法");
+  return {
+    project: readString(obj, "project") ?? name,
+    path: readString(obj, "path") ?? path,
+    state: parseFileState(obj.state),
+    editable: obj.editable === true,
+    content,
+    rendered: readString(obj, "rendered"),
+  };
+}
+
+/** GUI 受控编辑保存（POST /files/{path}）：落盘走 apply_edit，每次保存即完整 verify。 */
+export async function saveProjectFile(
+  name: string,
+  path: string,
+  content: string,
+  token: string,
+): Promise<EditOutcome> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/files/${path
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}`,
+    token,
+    { content },
+  );
+  const outcome = parseEditOutcome(body);
+  if (!outcome) throw new Error("保存响应不合法");
+  return outcome;
+}
+
+export async function getDrift(name: string, token: string): Promise<DriftReport> {
+  const body = await getJson(`/projects/${encodeURIComponent(name)}/drift`, token);
+  const obj = asObject(body);
+  if (!obj) throw new Error("漂移响应不合法");
+  const drifts = readArray(obj, "drifts").flatMap((item) => {
+    const entry = asObject(item);
+    const file = entry ? readString(entry, "file") : null;
+    const pointer = entry ? readString(entry, "pointer") : null;
+    const key = entry ? readString(entry, "key") : null;
+    if (!entry || file === null || pointer === null || key === null) return [];
+    return [
+      {
+        file,
+        pointer,
+        key,
+        spec_value: entry.spec_value ?? null,
+        code_value: entry.code_value ?? null,
+      },
+    ];
+  });
+  return {
+    project: readString(obj, "project") ?? name,
+    count: readNumber(obj, "count") ?? drifts.length,
+    drifts,
+  };
+}
+
+/** 漂移处置（POST /drift/resolve）：code_wins 手改进 Spec；spec_wins 按 Spec 再生成。 */
+export async function resolveDrift(
+  name: string,
+  action: "code_wins" | "spec_wins",
+  token: string,
+): Promise<DriftResolveResult> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/drift/resolve`,
+    token,
+    { action },
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("漂移处置响应不合法");
+  return {
+    project: readString(obj, "project") ?? name,
+    action: action,
+    edit_id: readString(obj, "edit_id"),
+    verify_passed:
+      obj.verify_passed === true ? true : obj.verify_passed === false ? false : null,
+    rolled_back: obj.rolled_back === true,
+    commit: readString(obj, "commit") ?? "",
+    verify_report: readString(obj, "verify_report"),
+    written: stringRows(obj, "written"),
+    patched: stringRows(obj, "patched"),
+    unmigrated: stringRows(obj, "unmigrated"),
+    overwritten: stringRows(obj, "overwritten"),
+    added: stringRows(obj, "added"),
+    dropped_edits: stringRows(obj, "dropped_edits"),
+  };
+}
+
+function parseRegeneration(value: unknown, fallbackName: string): RegenerationPlan {
+  const obj = asObject(value);
+  if (!obj) throw new Error("再生成响应不合法");
+  const changed = readArray(obj, "changed").flatMap((item) => {
+    const row = asObject(item);
+    const path = row ? readString(row, "path") : null;
+    if (!row || path === null) return [];
+    return [
+      {
+        path,
+        state: parseFileState(row.state),
+        new_ref: readString(row, "new_ref") ?? `${path}.ftflow-new`,
+      },
+    ];
+  });
+  return {
+    project: readString(obj, "project") ?? fallbackName,
+    added: stringRows(obj, "added"),
+    changed,
+    unchanged: stringRows(obj, "unchanged"),
+    adopted: stringRows(obj, "adopted"),
+  };
+}
+
+/** 再生成暂存（POST /regenerate）：与 CLI 同口径，changed 写 .ftflow-new 不覆盖。 */
+export async function postRegenerate(name: string, token: string): Promise<RegenerationPlan> {
+  const body = await postJson(`/projects/${encodeURIComponent(name)}/regenerate`, token);
+  return parseRegeneration(body, name);
+}
+
+/** 逐文件裁决（POST /regenerate/resolve）：accept_new 丢弃手改须 confirmed=true。 */
+export async function resolveRegenerate(
+  name: string,
+  resolutions: Record<string, RegenerateResolution>,
+  confirmed: boolean,
+  token: string,
+): Promise<RegenerationPlan> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/regenerate/resolve`,
+    token,
+    { resolutions, confirmed },
+  );
+  return parseRegeneration(body, name);
 }

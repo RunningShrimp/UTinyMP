@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MetricChart } from "./components/MetricChart";
+import { ProjectCodePage } from "./components/ProjectCodePage";
 import { RecommendCard } from "./components/RecommendCard";
 import ChatView from "./components/ChatView";
 import {
@@ -643,6 +644,13 @@ export default function App() {
                 token={token}
                 name={summary.name}
                 onApplied={() => setDetailTick((tick) => tick + 1)}
+              />
+
+              {/* 工程代码（11c）：文件树/受控编辑/漂移/再生成裁决；Spec 变了刷新详情。 */}
+              <ProjectCodePage
+                token={token}
+                name={summary.name}
+                onSpecChanged={() => setDetailTick((tick) => tick + 1)}
               />
 
               <section className="card">
