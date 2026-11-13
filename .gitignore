@@ -48,3 +48,6 @@ logs/
 
 # 工具产物：mimosa 安全扫描的 hook 状态
 .mimosa/
+
+# 工具产物：v2c 插件根
+.v2c/
