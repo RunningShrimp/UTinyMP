@@ -1,8 +1,10 @@
 """工程生成器：把 Project 渲染成可独立运行的目录（G1–G5，见 AGENTS §3.6）。
 
 生成物不 import ftflow；模板只做占位符替换，所有判定都在 core。
-`render_files` 是纯函数（不进磁盘），`generate_files` 落新工程，
-`plan_regeneration` 只算差异、供 CLI 写 `.ftflow-new`，不覆盖手改。
+`render_files` 是纯函数（不进磁盘），`generate_files` 落新工程（落盘即记
+edits 基线，ADR-0017 §2），`plan_regeneration` 只算差异、供 CLI/API 写
+`.ftflow-new`，不覆盖手改；裁决走 `resolve_regeneration`（accept_new 覆盖
++ 更新基线 / keep_mine 标 adopted 退出模板追踪）。
 
 本模块还承载 11a 选型接线（03-selector §4 三入口一致性）：推荐值 → Spec 字段
 的映射与写入只有一份（`apply_recommendation`），GET /recommend 与 `ftflow select`
@@ -14,14 +16,16 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from ftflow import __version__
-from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
 from ftflow.core.hardware import HardwareProfile
 from ftflow.core.profile import PROFILE_PATH
 from ftflow.core.registry import TRAIN_FILE
@@ -34,12 +38,31 @@ from ftflow.core.selector import (
 )
 from ftflow.core.spec import SUPPORTED_TASKS, Project, TrainingStep, load_project, patch_spec
 
+if TYPE_CHECKING:
+    from ftflow.core import edits
+
 TEMPLATE_DIR = Path(__file__).resolve().parents[3] / "templates" / "project"
 
 PIPELINE_PATH = "pipelines/data_pipeline.yaml"
 RECIPE_PATH = "recipes/llamafactory_sft.yaml"
 TRAIN_RECIPE_PATH = "train/recipe.yaml"
+TEACHER_PATH = "distill/teacher.yaml"
 LOCK_PATH = "ftflow.lock"
+
+# Spec → 配方键的直拷映射（ADR-0017 §5）：11c 漂移检测（core/drift.py）与改参数
+# 路由（agent/code_proposals.py）共用这一份，别再各写一张表。只收「值原样进配方」
+# 的键；method→finetuning_type/quantization_bit 是派生关系不是拷贝，走
+# recipe_method（唯一映射函数），不进本表。双 recipe（train/ + recipes/）同源键
+# 都按本表映射（#15 裁决：不收敛，drift 两处同报）。
+SPEC_PARAM_MAP: dict[str, str] = {
+    "/model/id": "model_name_or_path",
+    "/training/steps/0/task": "stage",
+    "/training/hyperparameters/epochs": "num_train_epochs",
+    "/training/hyperparameters/lr": "learning_rate",
+    "/training/hyperparameters/batch_size": "per_device_train_batch_size",
+    "/training/hyperparameters/grad_accum": "gradient_accumulation_steps",
+    "/training/backend_options/cutoff_len": "cutoff_len",
+}
 
 TEMPLATES = (
     ("README.md.tpl", "README.md"),
@@ -91,11 +114,16 @@ TARGET_MODULES: dict[str, tuple[str, ...]] = {
 
 @dataclass(frozen=True)
 class Regeneration:
-    """一次重新生成的差异：新增、改动（需人工合并）、未变。"""
+    """一次重新生成的差异：新增、改动（需人工合并）、未变、已采纳。
+
+    adopted 是 keep_mine 采纳的文件（ADR-0017 §4）：已退出模板追踪，此后
+    plan_regeneration 不再把它列进 changed，只在 adopted 里点名。
+    """
 
     added: dict[str, str]
     changed: dict[str, tuple[str, str]]
     unchanged: tuple[str, ...]
+    adopted: tuple[str, ...] = ()
 
 
 def _render(template: str, values: dict[str, str], name: str) -> str:
@@ -303,7 +331,15 @@ def render_files(project: Project) -> dict[str, str]:
 
 
 def generate_files(target: Path, project: Project) -> list[Path]:
-    """写全部生成物；仅用于新建工程，已存在的目录由调用方拒绝。"""
+    """写全部生成物；仅用于新建工程，已存在的目录由调用方拒绝。
+
+    落盘即记 edits 基线（11c 接线 / ADR-0017 §2）。edits.baseline_init 按
+    目录名落点，而 new_project 先在临时目录生成再改名——临时目录态下把基线
+    搬到正式工程名下，改名后 edits_home 才找得到。
+    """
+    from ftflow.core import edits
+    from ftflow.core.workspace import TEMP_PROJECT_PREFIX
+
     written: list[Path] = []
     for relative, body in render_files(project).items():
         dest = target / relative
@@ -312,6 +348,11 @@ def generate_files(target: Path, project: Project) -> list[Path]:
         if relative.endswith(".sh"):
             dest.chmod(0o755)
         written.append(dest)
+    baseline = edits.baseline_init(target)
+    if target.name.startswith(TEMP_PROJECT_PREFIX) and target.name != project.metadata.name:
+        canonical = baseline.parent.parent / project.metadata.name / baseline.name
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        baseline.replace(canonical)
     return written
 
 
@@ -342,11 +383,18 @@ def patch_lock(project_dir: Path, runtime: dict[str, Any]) -> Path | None:
 
 
 def plan_regeneration(target: Path, project: Project) -> Regeneration:
-    """对比磁盘与当前 Spec 渲染结果；不写文件，供 `ftflow regenerate` 出 diff。"""
+    """对比磁盘与当前 Spec 渲染结果；不写文件，供 `ftflow regenerate` 出 diff。
+
+    adopted（keep_mine 采纳）的文件退出模板追踪（ADR-0017 §4）：不进 changed，
+    单列在 adopted 里供 UI 点名。
+    """
+    adopted = set(adopted_files(target))
     added: dict[str, str] = {}
     changed: dict[str, tuple[str, str]] = {}
     unchanged: list[str] = []
     for relative, fresh in render_files(project).items():
+        if relative in adopted:
+            continue
         path = target / relative
         if not path.is_file():
             added[relative] = fresh
@@ -356,7 +404,169 @@ def plan_regeneration(target: Path, project: Project) -> Regeneration:
             unchanged.append(relative)
         else:
             changed[relative] = (current, fresh)
-    return Regeneration(added=added, changed=changed, unchanged=tuple(unchanged))
+    return Regeneration(
+        added=added,
+        changed=changed,
+        unchanged=tuple(unchanged),
+        adopted=tuple(sorted(adopted)),
+    )
+
+
+# ---------------------------------------------------------------- 修改回路接线（11c）
+#
+# ADR-0017 §4：生成/再生成落盘处挂基线；再生成差异的逐文件裁决（accept_new /
+# keep_mine）在生成器收口，CLI 与 POST /regenerate 共用同一口径。edits 反向
+# import generator（render_files），本节的 edits 一律函数内导入，避免模块级环。
+
+REGEN_ACCEPT_NEW = "accept_new"
+REGEN_KEEP_MINE = "keep_mine"
+
+
+def adopted_files(project_dir: Path) -> tuple[str, ...]:
+    """keep_mine 采纳（退出模板追踪）的文件清单；无基线或无记录返回空。
+
+    adopted 集合存在 edits 的 baseline.json 里（加 "adopted" 键）：
+    baseline_update 只动 files 键、原样保留其余键，两个写入方互不踩。
+    """
+    rows = _baseline_payload(project_dir).get("adopted")
+    if not isinstance(rows, list):
+        return ()
+    return tuple(sorted({str(row) for row in rows}))
+
+
+def _baseline_payload(project_dir: Path) -> dict[str, Any]:
+    from ftflow.core import edits
+
+    path = edits.baseline_path(project_dir)
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _adopt_files(project_dir: Path, files: list[str]) -> None:
+    """把文件写进 baseline.json 的 adopted 键（其余键原样保留）。"""
+    from ftflow.core import edits
+
+    payload = _baseline_payload(project_dir)
+    rows = payload.get("adopted")
+    known = {str(row) for row in rows} if isinstance(rows, list) else set()
+    payload["adopted"] = sorted(known | set(files))
+    payload.setdefault(
+        "generated_at", datetime.now().astimezone().isoformat(timespec="seconds")
+    )
+    path = edits.baseline_path(project_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def stage_regeneration(target: Path, project: Project) -> Regeneration:
+    """再生成暂存（CLI regenerate 与 POST /regenerate 同口径，REQ-EDIT-001）：
+    added 直接落盘（盘上没有的东西不存在覆盖损失），changed 写
+    `<file>.ftflow-new` 不覆盖原文件；adopted 不落任何东西。added 顺手更新
+    基线——没有基线条目的话，Spec 下次再变它们会被误判成手改。
+    """
+    from ftflow.core import edits
+
+    plan = plan_regeneration(target, project)
+    fresh_baselines: dict[str, str] = {}
+    for relative, body in plan.added.items():
+        dest = target / relative
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(body, encoding="utf-8")
+        if relative.endswith(".sh"):
+            dest.chmod(0o755)
+        fresh_baselines[relative] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    for relative, (_current, fresh) in plan.changed.items():
+        (target / f"{relative}{edits.FTFLOW_NEW_SUFFIX}").write_text(
+            fresh, encoding="utf-8"
+        )
+    if fresh_baselines:
+        edits.baseline_update(target, fresh_baselines)
+    return plan
+
+
+def resolve_regeneration(
+    root: Path,
+    name: str,
+    resolutions: Mapping[str, str],
+    *,
+    actor: str,
+    confirmed: bool = False,
+    source: str | edits.EditSource = "gui",
+) -> Regeneration:
+    """逐文件裁决再生成差异（04-codegen §4 / REQ-EDIT-001 的落盘半边）。
+
+    accept_new：按新渲染覆盖并更新基线——丢弃手改属破坏性（R4 精神），涉及
+    手改文件（generated_modified/diverged）时必须 confirmed=True 否则退 6；
+    覆盖走 edits.apply_regeneration（一批一验一提交），冗余的 .ftflow-new
+    一并清掉。keep_mine：文件标 adopted（退出模板追踪），.ftflow-new 保留在
+    场，合并由用户在 IDE 手工做。user_added 不在 changed 清单里，永不触碰。
+    resolutions 的路径不在 changed 清单时退 2（先跑 regenerate 拿清单）。
+    返回裁决后重算的差异：accept_new 的文件回到 unchanged，keep_mine 进 adopted。
+    """
+    from ftflow.core import edits
+    from ftflow.core.workspace import PROJECT_NAME_PATTERN
+
+    if not PROJECT_NAME_PATTERN.fullmatch(name):
+        raise FtwError(f"工程名非法：{name}", code=EXIT_CONFIG)
+    project_dir = root / "projects" / name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{name}", hint="先 ftflow new 或经会话生成工程")
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        raise FtwError(
+            f"工程 Spec 校验不过：{errors[0]}",
+            code=EXIT_CONFIG,
+            hint="先 ftflow validate <name>",
+        )
+    plan = plan_regeneration(project_dir, project)
+    classify = edits.classify_files(project_dir, project)
+    accept: dict[str, str] = {}
+    keep: list[str] = []
+    for raw_path, action in resolutions.items():
+        relative = edits.check_target(raw_path)  # 禁改清单 + 路径穿越（复用 core 口径）
+        if relative not in plan.changed:
+            raise FtwError(
+                f"{relative} 不在本次再生成的改动清单",
+                code=EXIT_CONFIG,
+                hint="先跑 regenerate（或 POST /regenerate）拿 changed 清单",
+            )
+        if action == REGEN_ACCEPT_NEW:
+            if classify.get(relative) in edits.HAND_EDITED_STATES and not confirmed:
+                raise FtwError(
+                    f"accept_new 将丢弃 {relative} 的手改",
+                    code=EXIT_APPROVAL,
+                    hint="确认丢弃后带 confirmed=true 重试；要保留手改用 keep_mine",
+                )
+            accept[relative] = plan.changed[relative][1]
+        elif action == REGEN_KEEP_MINE:
+            keep.append(relative)
+        else:
+            raise FtwError(
+                f"resolution 只收 {REGEN_ACCEPT_NEW}/{REGEN_KEEP_MINE}：{action}",
+                code=EXIT_CONFIG,
+            )
+    if accept:
+        edits.apply_regeneration(
+            root,
+            name,
+            accept,
+            source=source,
+            actor=actor,
+            reason="regenerate resolve（accept_new 覆盖手改）",
+        )
+        for relative in accept:
+            sidecar = project_dir / f"{relative}{edits.FTFLOW_NEW_SUFFIX}"
+            sidecar.unlink(missing_ok=True)
+    if keep:
+        _adopt_files(project_dir, keep)
+    return plan_regeneration(project_dir, project)
 
 
 # ---------------------------------------------------------------- 选型接线（11a）

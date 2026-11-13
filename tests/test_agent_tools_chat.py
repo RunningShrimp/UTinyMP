@@ -114,9 +114,9 @@ def test_req_m1_005_param_error_extra_and_type() -> None:
 
 
 def test_req_m1_005_unknown_tool_rejected() -> None:
-    # 11b 已注册 plan.*/data.*/audit.run：未注册探针换 11c 的 code.propose
+    # 11c 已注册 code.propose/code.apply：未注册探针换一个尚不存在的名字
     with pytest.raises(FtwError) as caught:
-        run_tool("code.propose", {})
+        run_tool("code.review", {})
     assert "未注册" in caught.value.message
 
 

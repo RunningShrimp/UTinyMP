@@ -1,8 +1,9 @@
-"""工具注册表：M1 的 L1 只读子集与 L3 档位占位（T-M1-10，REQ-M1-005）。
+"""工具注册表：M1 的 L1 只读子集与 L3 档位（T-M1-10，REQ-M1-005）+ 11b/11c 扩展。
 
-依据：docs/design/agent-workflow/09-contracts.md §4（22 工具签名表，本文件实现其中
-M1 的 L1 子集与 L3 占位）、§2（tool_call/tool_result content 形状）、§7（错误码）；
-档位与权限矩阵见 docs/design/agent-workflow/00-overview.md §4.2/§4.6。
+依据：docs/design/agent-workflow/09-contracts.md §4（22 工具签名表；本文件实现
+M1 子集、11b 数据阶段各行与 11c 的 code.propose/code.apply）、§2（tool_call/
+tool_result content 形状）、§7（错误码）；档位与权限矩阵见
+docs/design/agent-workflow/00-overview.md §4.2/§4.6。
 
 边界（AGENTS §3.5、§2.6 R3）：
 - 参数一律 Pydantic ``extra="forbid"``，非法参数在注册表边界抛字段级错误
@@ -35,6 +36,7 @@ import yaml
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
 from ftflow.agent import apply as apply_module
+from ftflow.agent import code_proposals as code_proposals_module
 from ftflow.agent import collect as collect_module
 from ftflow.agent import proposals as proposals_module
 from ftflow.agent import search as search_module
@@ -50,6 +52,8 @@ TOOL_JOB_STATUS = "job.status"
 TOOL_JOB_LOGS = "job.logs"
 TOOL_TRAIN_DIAGNOSE = "train.diagnose"
 TOOL_CODE_GENERATE = "code.generate"
+TOOL_CODE_PROPOSE = "code.propose"
+TOOL_CODE_APPLY = "code.apply"
 TOOL_TRAIN_DEPLOY = "train.deploy"
 TOOL_TRAIN_STOP = "train.stop"
 # 11b 数据阶段（02-data §6 / 09 §4）：plan.*/data.*/audit.run
@@ -163,6 +167,32 @@ class CodeGenerateParams(BaseModel):
     spec: dict[str, Any]
     idempotency_key: KEY
     force: bool = False
+
+
+class CodeProposeParams(BaseModel):
+    """09 §4 code.propose 行（11c 转正）：diff + 预检，只读不落盘。
+
+    外部 diff 内容（开放问题 #13）经 code_proposals.propose_code_change 的
+    new_contents 参数提交，工具签名按 09 §4 保持四参不变。
+    """
+
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    instruction: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
+    files: list[Annotated[str, StringConstraints(min_length=1)]] | None = None
+    base_rev: str | None = None
+
+
+class CodeApplyParams(BaseModel):
+    """09 §4 code.apply 行（11c 转正）：L3（kind=code 卡 + yes 双保险）。"""
+
+    model_config = {"extra": "forbid"}
+
+    proposal_id: Annotated[str, StringConstraints(pattern=r"^code-v1-[0-9a-f]{16}$")]
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    yes: bool = False
+    idempotency_key: KEY
 
 
 class TrainDeployParams(BaseModel):
@@ -761,6 +791,82 @@ def _code_generate(
     }
 
 
+# --- 11c 修改回路（ADR-0017 / 04-codegen §3；09 §4 code.propose/code.apply 转正）
+
+
+def _code_propose(
+    root: Path | None, params: CodeProposeParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """code.propose（L2）：diff + 预检，只读不落盘（REQ-EDIT-002 的入口）。"""
+    del executors
+    workspace_root_dir = _require_root(root, TOOL_CODE_PROPOSE)
+    result = code_proposals_module.propose_code_change(
+        workspace_root_dir,
+        params.project,
+        params.instruction,
+        files=params.files,
+        base_rev=params.base_rev,
+    )
+    return {
+        "proposal_id": result["proposal_id"],
+        "files": result["files"],
+        "diff_ref": result["diff_ref"],
+        # 09 §4 preflight 是 {verify_ok}；issues 是 04 §3「带问题清单回对话」的载体
+        # （加键不加列的扩展，交付说明已记录）。
+        "preflight": {
+            "verify_ok": result["preflight"]["verify_ok"],
+            "issues": result["preflight"]["issues"],
+        },
+    }
+
+
+def _code_apply(
+    root: Path | None, params: CodeApplyParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """code.apply（L3，kind=code）：提案落盘，verify 不过整体回滚（REQ-EDIT-003）。
+
+    幂等 scope=apply_code:{name}:{proposal_id}；同键重放返回同一结论，不重复落盘。
+    """
+    del executors
+    workspace_root_dir = _require_root(root, TOOL_CODE_APPLY)
+    if not params.yes:
+        raise FtwError(
+            "code.apply 属 L3：落盘生成物，需要显式确认",
+            code=EXIT_APPROVAL,
+            hint="加 yes=true（或先批 kind=code 审批卡）再重试",
+        )
+    scope = f"apply_code:{params.project}:{params.proposal_id}"
+    claimed, bound = jobs.idempotency_lookup(workspace_root_dir, scope, params.idempotency_key)
+    if claimed:
+        # 同键重放：以提案元数据重建清单，不再触碰磁盘（09 §4 幂等约定）
+        payload = code_proposals_module.load_proposal(
+            workspace_root_dir, params.project, params.proposal_id
+        )
+        raw_files = payload.get("files")
+        files = [dict(row) for row in raw_files] if isinstance(raw_files, list) else []
+        return {
+            "applied": files,
+            "verify": {"ok": bool(bound)},
+            "rolled_back": False,
+        }
+    if not jobs.idempotency_claim(workspace_root_dir, scope, params.idempotency_key):
+        raise FtwError("同一幂等键的落盘正在处理", hint="稍后重试，或换一个 Idempotency-Key")
+    try:
+        result = code_proposals_module.apply_proposal(
+            workspace_root_dir, params.project, params.proposal_id, actor="planner"
+        )
+    except FtwError:
+        jobs.idempotency_release(workspace_root_dir, scope, params.idempotency_key)
+        raise
+    jobs.idempotency_bind(
+        workspace_root_dir,
+        scope,
+        params.idempotency_key,
+        ",".join(str(row.get("path")) for row in result["applied"]),
+    )
+    return result
+
+
 def _preflight_dicts(project_dir: Path, params: TrainDeployParams) -> list[dict[str, Any]]:
     """预检结果转 dict（09 §3 deploy payload 的 preflight 形状）。
 
@@ -1302,6 +1408,20 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         # M1 例外（09 §4 / 08 §0 R1）：简报批准即含工程创建，无独立 code 卡片
         # → 门禁认 approved 的 kind=brief 卡；11c 增量改码起换 kind=code。
         approval_kind="brief",
+    ),
+    # --- 11c 修改回路（ADR-0017；09 §4 code.propose/code.apply 从占位转正） ------
+    TOOL_CODE_PROPOSE: ToolSpec(
+        name=TOOL_CODE_PROPOSE,
+        tier="L2",  # 可逆写：只写提案目录（agent/proposals/），可删可回退
+        params_model=CodeProposeParams,
+        handler=_code_propose,
+    ),
+    TOOL_CODE_APPLY: ToolSpec(
+        name=TOOL_CODE_APPLY,
+        tier="L3",
+        params_model=CodeApplyParams,
+        handler=_code_apply,
+        approval_kind="code",  # 09 §1 approvals.kind 枚举；批准卡 + yes 双保险
     ),
     TOOL_TRAIN_DEPLOY: ToolSpec(
         name=TOOL_TRAIN_DEPLOY,

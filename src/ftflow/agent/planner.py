@@ -34,6 +34,13 @@ succeeded → running→done，failed → 只读诊断回话后 running→failed
 #10），cancelled → running→cancelled。执行体（supervisor/deploy 函数）经
 ``Executors`` dataclass 注入，本模块不 import supervisor/api 两个执行层
 （分层 grep 门禁）；批次 4/5 在组合根装配。
+
+11c 对话改码（ADR-0017）：RuleChatBackend 意图表加 ``edit_code``——命中
+SPEC_PARAM_MAP 字段词的改参数诉求出 actions=("spec_field", patch)（slot_updates
+保留键 spec_field_patch），代码类诉求出 actions=("code_edit",)；胶水
+``_run_spec_field`` / ``_run_code_edit`` / ``_run_code_apply`` 负责执行，落盘
+全经 core（edits/code_proposals，R3），route 与 patch 由
+code_proposals.route_intent 确定性给出（与漂移检测共用一张表）。
 """
 
 from __future__ import annotations
@@ -51,20 +58,22 @@ from typing import Any, Protocol, runtime_checkable
 
 import yaml
 
-from ftflow.agent import tools
+from ftflow.agent import code_proposals, tools
 from ftflow.agent.tools import (
     EXEC_DISPATCH_STOP,
     EXEC_DISPATCH_TRAIN,
     EXEC_START_DETACHED,
     EXEC_STOP_JOB,
+    TOOL_CODE_APPLY,
     TOOL_CODE_GENERATE,
+    TOOL_CODE_PROPOSE,
     TOOL_TASK_ANALYZE,
     TOOL_TRAIN_DEPLOY,
     TOOL_TRAIN_DIAGNOSE,
     TOOL_TRAIN_STOP,
     run_tool,
 )
-from ftflow.core import audit, chat, importer, jobs, profile, runner, vram, workspace
+from ftflow.core import audit, chat, edits, importer, jobs, profile, runner, vram, workspace
 from ftflow.core.chat import (
     ApprovalKind,
     ConversationStage,
@@ -122,6 +131,16 @@ ACTION_STATUS = "status"
 ACTION_LOGS = "logs"
 ACTION_DIAGNOSE = "diagnose"
 ACTION_ESCALATE = "escalate"
+
+# 11c 对话改码（ADR-0017 / 04-codegen §3）：意图只有 rule 后端会出（LLM 提示词
+# 未扩，LLM 模式遇改码诉求经 fallback 走 rule 同表），执行归 handle_user_message
+# 胶水——backend 只建议，不落盘（R3）。
+INTENT_EDIT = "edit_code"
+ACTION_SPEC_FIELD = "spec_field"
+ACTION_CODE_EDIT = "code_edit"
+# slot_updates 的保留键：spec_field 命中的 Spec patch（由路由规则确定性算出），
+# 与 BRIEF_KEY 同款「保留键绕过槽位合并」。
+SPEC_PATCH_KEY = "spec_field_patch"
 
 # 一次澄清最多问三个缺口（08 §2 澄清剧本）；优先级即 SLOT_KEYS 顺序。
 MAX_QUESTIONS_PER_TURN = 3
@@ -621,6 +640,31 @@ def _off_topic_turn(state: ChatState, gaps: list[str], history: list[dict[str, A
     )
 
 
+def _edit_intent_turn(user_input: str) -> Turn | None:
+    """11c 对话改码意图（ADR-0017）：命中改参数/改代码规则表才给 Turn。
+
+    路由与 patch 由 code_proposals.route_intent 确定性算出（与漂移检测同一张
+    SPEC_PARAM_MAP 表）；宁缺毋滥，未命中返回 None 走既有意图链。混合句（改参数
+    + 给槽位）只处理改码，槽位留待下一轮——规则表不猜。
+    """
+    route = code_proposals.route_intent(user_input)
+    if not route.matched:
+        return None
+    if route.route == "spec_field":
+        return Turn(
+            intent=INTENT_EDIT,
+            slot_updates={SPEC_PATCH_KEY: route.patch},
+            reply=f"识别到改参数诉求：{route.pointer} → {route.value}，正在应用到当前工程。",
+            actions=(ACTION_SPEC_FIELD,),
+        )
+    target = route.file or "（待定文件：请点名白名单文件，如 eval.py）"
+    return Turn(
+        intent=INTENT_EDIT,
+        reply=f"识别到代码修改诉求（目标：{target}）。先出提案与预检，批准后才落盘。",
+        actions=(ACTION_CODE_EDIT,),
+    )
+
+
 class RuleChatBackend:
     """规则后端：确定性规则表，无 IO 无 LLM（风格照 agent/proposals.py 的 rule 模式）。
 
@@ -636,6 +680,10 @@ class RuleChatBackend:
         history: list[dict[str, Any]],
         user_input: str,
     ) -> Turn:
+        # 11c 改码意图最先判（"把 epochs 改成 5" 若走到槽位链会被 revise 词误收）。
+        edit_turn = _edit_intent_turn(user_input)
+        if edit_turn is not None:
+            return edit_turn
         extracted = _extract_slots(user_input)
         merged, changed, conflicts = _merge_slots(slots, extracted)
         gaps = _gaps(merged)
@@ -914,6 +962,8 @@ def _load_planner_state(root: Path, cid: str) -> dict[str, Any]:
         "slots": payload.get("slots") or {},
         "assistant_intents": payload.get("assistant_intents") or [],
         "approval_id": payload.get("approval_id"),
+        # 已消费的 kind=code 审批 id 列表（11c）：防止旧卡在后续每条消息重复触发落盘。
+        "code_applied": payload.get("code_applied") or [],
     }
 
 
@@ -1213,6 +1263,14 @@ def _tool_summary(name: str, result: Mapping[str, Any]) -> str:
         return f"停止完成：status={result.get('status')}，signalled={result.get('signalled')}"
     if name == TOOL_TRAIN_DIAGNOSE:
         return f"只读诊断 findings {len(result.get('findings') or [])} 条"
+    if name == TOOL_CODE_PROPOSE:
+        preflight = result.get("preflight") or {}
+        verdict = "通过" if preflight.get("verify_ok") else "未过"
+        return f"提案 {result.get('proposal_id')} 预检{verdict}"
+    if name == TOOL_CODE_APPLY:
+        if result.get("rolled_back"):
+            return "落盘失败，已整体回滚（verify 未过）"
+        return f"已落盘 {len(result.get('applied') or [])} 个文件，verify 通过"
     return "完成"
 
 
@@ -1525,6 +1583,196 @@ def _run_stop(
     )
 
 
+# ---------------------------------------------------------------------------
+# 11c：对话改码的执行胶水（ADR-0017 / 04-codegen §3、§7）。
+#
+# spec_field → apply_spec_field（改 project.yaml + 再生成 + verify + 审计，L2
+# 可逆写自动）；code_edit → code.propose（L2）→ kind=code 审批卡片 → approved
+# 后 code.apply（L3，R4）。落盘一律经 core（R3），planner 只做消息编排。
+# ---------------------------------------------------------------------------
+
+
+def _no_project_reply(root: Path, cid: str, intent: str, state: dict[str, Any]) -> None:
+    _append_assistant(
+        root,
+        cid,
+        intent,
+        "当前会话还没有关联工程：先确认简报并完成工程生成，再改配置或代码。",
+        [],
+        state,
+    )
+
+
+def _run_spec_field(
+    root: Path,
+    cid: str,
+    conversation: chat.Conversation,
+    turn: Turn,
+    state: dict[str, Any],
+    tool_refs: list[str],
+    user_input: str,
+) -> None:
+    """改参数诉求（L2）：apply_spec_field 全链，回填 diff 摘要消息（REQ-EDIT-006）。"""
+    del user_input  # patch 已由 backend 塞进 slot_updates，无需重算
+    project = conversation.project
+    if not project:
+        _no_project_reply(root, cid, turn.intent, state)
+        return
+    patch = turn.slot_updates.get(SPEC_PATCH_KEY)
+    if not isinstance(patch, dict) or not patch:
+        _append_assistant(
+            root, cid, turn.intent,
+            "没识别出要改的参数值。试一下：「把 epochs 改成 5」「lr 调 2e-5」。",
+            list(tool_refs), state,
+        )
+        return
+    try:
+        result = code_proposals.apply_spec_field(
+            root, project, patch, actor="planner", source=edits.EditSource.AGENT
+        )
+    except FtwError as exc:
+        _append_error(root, cid, exc, retryable=False)
+        return
+    reply = (
+        f"已按 Spec 改完并再生成：写入 {len(result['written'])} 个文件，"
+        f"verify {'通过' if result['verify_passed'] else '未过'}，"
+        f"提交 {result['commit'] or '（无内容变化）'}。"
+    )
+    if result["pending"]:
+        reply += (
+            "有手改保护的文件未覆盖（.ftflow-new 已就位，待人工合并）："
+            + "、".join(result["pending"])
+            + "。"
+        )
+    if conversation.state == ChatState.RUNNING.value:
+        reply += "训练进行中：改动对下一轮启动生效（R7）。"
+    report = str(result.get("verify_report") or "")
+    refs = [ref for ref in [report, *tool_refs] if ref and (root / ref).exists()]
+    _append_assistant(root, cid, turn.intent, reply, refs, state)
+
+
+def _approved_code_card(root: Path, cid: str) -> chat.ApprovalRecord | None:
+    """最新一张 approved 的 kind=code 卡（卡片批准发生在 api/cli 侧）。"""
+    cards = chat.list_approvals(root, cid, kind=ApprovalKind.CODE.value, status="approved")
+    return cards[-1] if cards else None
+
+
+def _run_code_edit(
+    root: Path,
+    cid: str,
+    conversation: chat.Conversation,
+    turn: Turn,
+    state: dict[str, Any],
+    tool_refs: list[str],
+    user_input: str,
+) -> None:
+    """代码类诉求：code.propose（L2）→ 预检过才出 kind=code 卡片（REQ-EDIT-002）。"""
+    project = conversation.project
+    if not project:
+        _no_project_reply(root, cid, turn.intent, state)
+        return
+    route = code_proposals.route_intent(user_input)
+    params: dict[str, Any] = {
+        "project": project,
+        "instruction": user_input,
+        "files": [route.file] if route.file else None,
+        "base_rev": None,
+    }
+    try:
+        result = _tool_pair(
+            root, cid, TOOL_CODE_PROPOSE, params,
+            lambda: run_tool(TOOL_CODE_PROPOSE, params, executors={"root": root}),
+        )
+    except FtwError as exc:
+        _append_error(root, cid, exc, retryable=False)
+        return
+    preflight = result.get("preflight") or {}
+    if not preflight.get("verify_ok"):
+        problems = "；".join(
+            f"{issue.get('check')}: {issue.get('message')}"
+            for issue in (preflight.get("issues") or [])[:5]
+        )
+        _append_assistant(
+            root, cid, turn.intent,
+            f"提案预检未过，不入确认队列：{problems}",
+            list(tool_refs), state,
+        )
+        return
+    payload = {
+        "project": project,
+        "files": result["files"],
+        "diff_ref": result["diff_ref"],
+        "verify_before": True,
+    }
+    summary = f"代码修改提案 {result['proposal_id']}："
+    summary += "、".join(f"{row['path']}({row['action']})" for row in result["files"])
+    summary += "；预检通过，批准后落盘"
+    expires_at = (
+        datetime.now(UTC) + timedelta(minutes=BRIEF_EXPIRES_MINUTES)
+    ).isoformat(timespec="seconds")
+    # 卡片经 list_approvals(kind=code) 消费，不占 state.approval_id（那是简报卡的位置）。
+    chat.create_approval(
+        root, cid, ApprovalKind.CODE.value, payload,
+        summary=summary[:APPROVAL_SUMMARY_MAX],
+        expires_at=expires_at, diff_ref=result["diff_ref"],
+    )
+    note = (
+        "（规则模式未生成代码：可在卡片上编辑 diff 后再批准）"
+        if result.get("awaiting_edit")
+        else ""
+    )
+    _append_assistant(
+        root, cid, turn.intent,
+        f"提案已就绪，待批准落盘。{note}",
+        [ref for ref in [result["diff_ref"], *tool_refs] if ref], state,
+    )
+
+
+def _run_code_apply(root: Path, cid: str, state: dict[str, Any]) -> None:
+    """code 卡已批准（L3，R4）：code.apply 工具对 → 回填落盘/回滚结论。"""
+    card = _approved_code_card(root, cid)
+    if card is None:
+        return
+    consumed = list(state.get("code_applied") or [])
+    if card.approval_id in consumed:
+        return  # 已消费的卡不再重复执行（状态文件记 id，消息不刷屏）
+    payload = card.payload
+    project = str(payload.get("project") or "")
+    proposal_id = Path(str(payload.get("diff_ref") or "")).stem
+    params = {
+        "proposal_id": proposal_id,
+        "project": project,
+        "yes": True,
+        "idempotency_key": f"apply-code-{card.approval_id}",
+    }
+    try:
+        result = _tool_pair(
+            root, cid, TOOL_CODE_APPLY, params,
+            lambda: run_tool(
+                TOOL_CODE_APPLY, params, approval=card, executors={"root": root}
+            ),
+        )
+    except FtwError as exc:
+        _append_error(root, cid, exc, retryable=True)
+        return
+    consumed.append(card.approval_id)
+    state["code_applied"] = consumed
+    _save_planner_state(root, cid, state)
+    files = "、".join(
+        f"{row.get('path')}({row.get('action')})" for row in result.get("applied") or []
+    )
+    if result.get("rolled_back"):
+        reply = (
+            f"提案 {proposal_id} 落盘后 verify 未过，已整体回滚（REQ-EDIT-003）。"
+            f"涉及文件：{files or '（无）'}；"
+            f"原因见 agent/edits/{project}.jsonl 审计与 verify 报告。"
+        )
+    else:
+        applied = result.get("applied") or []
+        reply = f"提案 {proposal_id} 已落盘 {len(applied)} 个文件（{files}），verify 通过。"
+    _append_assistant(root, cid, INTENT_EDIT, reply, [], state)
+
+
 def _existing_refs(root: Path, candidates: list[str]) -> list[str]:
     """候选证据路径里真实存在的（去重保序）：refs 不放不存在的路径。"""
     seen: list[str] = []
@@ -1824,10 +2072,22 @@ def handle_user_message(
     if current == ChatState.RUNNING and _approved_card(root, cid, action=ACTION_STOP) is not None:
         _run_stop(root, cid, state, exec_map)
         return
+    # 11c：已批准的 kind=code 卡先行（任意状态；卡片批准发生在 api/cli 侧，
+    # planner 在下一回合消费它）。已消费过的卡由 code_applied 记录挡住。
+    if _approved_code_card(root, cid) is not None:
+        _run_code_apply(root, cid, state)
+        return
     turn = backend.turn(current, dict(state["slots"]), history, user_input)
     tool_refs = _run_task_analyze(root, cid, conversation, user_input, exec_map)
     merged_slots, _, _ = _merge_slots(state["slots"], turn.slot_updates)
     state["slots"] = merged_slots
+    # 11c：改参数（L2 直做）与改代码（出卡片）两条对话改码回路（ADR-0017）。
+    if ACTION_SPEC_FIELD in turn.actions:
+        _run_spec_field(root, cid, conversation, turn, state, tool_refs, user_input)
+        return
+    if ACTION_CODE_EDIT in turn.actions:
+        _run_code_edit(root, cid, conversation, turn, state, tool_refs, user_input)
+        return
     # briefing 态的 confirm 有两种（rule 后端约定）：带 BRIEF_KEY 是「重出简报」回合
     # （走下方 _enter_briefing 重发卡片），不带才是「确认这张卡」→ 走确认编译。
     is_brief_confirm = (
