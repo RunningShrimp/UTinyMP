@@ -35,6 +35,46 @@ def test_describe_eval_uses_env_python(tmp_path: Path, monkeypatch: pytest.Monke
     assert command == "/fake/python eval.py"
 
 
+def test_describe_eval_resolves_newest_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """训练把 adapter 写进 artifacts/adapters/exp-NNN；不显式给时要解析最新那份。"""
+    project = make(tmp_path)
+    base = project / "artifacts" / "adapters"
+    (base / "exp-001").mkdir(parents=True)
+    (base / "exp-001" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (base / "exp-002").mkdir(parents=True)
+    (base / "exp-002" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("FTFLOW_PYTHON", "/fake/python")
+    _, _, argv = runner.describe_eval(project)
+    assert argv == ["/fake/python", "eval.py", "--adapter", "artifacts/adapters/exp-002"]
+
+
+def test_describe_eval_skips_exp_dir_without_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没有 adapter_config.json 的 exp 目录不算 adapter，不猜。"""
+    project = make(tmp_path)
+    base = project / "artifacts" / "adapters"
+    (base / "exp-001").mkdir(parents=True)
+    monkeypatch.setenv("FTFLOW_PYTHON", "/fake/python")
+    _, _, argv = runner.describe_eval(project)
+    assert argv == ["/fake/python", "eval.py"]
+
+
+def test_describe_eval_explicit_adapter_wins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """显式给的 adapter 路径优先，不做自动解析。"""
+    project = make(tmp_path)
+    base = project / "artifacts" / "adapters"
+    (base / "exp-001").mkdir(parents=True)
+    (base / "exp-001" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("FTFLOW_PYTHON", "/fake/python")
+    _, _, argv = runner.describe_eval(project, "experiments/sweeps/k/exp-001/adapter")
+    assert argv == ["/fake/python", "eval.py", "--adapter", "experiments/sweeps/k/exp-001/adapter"]
+
+
 def test_missing_eval_script_is_config_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

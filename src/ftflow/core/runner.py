@@ -251,15 +251,17 @@ def describe_distill(
 def describe_eval(project_dir: Path, adapter: str = "") -> tuple[str, str, list[str]]:
     """评测脚本是生成物；用 FTFLOW_PYTHON 指定装了 torch/peft 的解释器。
 
-    adapter 是工程内的相对路径；不传就评测默认的 artifacts/adapters。
+    adapter 是工程内的相对路径；不传就自动解析最新一次训练的
+    artifacts/adapters/exp-NNN（newest_adapter），解析不到保持 eval.py 默认。
     """
     script = project_dir / "eval.py"
     if not script.is_file():
         raise FtwError(f"工程缺少 eval.py：{project_dir.name}", hint="先 ftflow regenerate")
     python = os.environ.get(EVAL_PYTHON_ENV) or sys.executable
+    resolved = adapter or newest_adapter(project_dir)
     argv = [python, "eval.py"]
-    if adapter:
-        argv += ["--adapter", adapter]
+    if resolved:
+        argv += ["--adapter", resolved]
     return KIND_EVAL, " ".join(argv), argv
 
 
@@ -361,6 +363,30 @@ def allocate_run_dir(project_dir: Path) -> Path:
 def adapter_dir(run_dir: Path) -> str:
     """adapter 输出目录（相对工程根）：artifacts/adapters/exp-NNN。"""
     return f"artifacts/adapters/{run_dir.name}"
+
+
+def newest_adapter(project_dir: Path) -> str:
+    """最新一次训练的 adapter（相对工程根）：artifacts/adapters 下编号最大的
+    exp-NNN，且目录里真有 adapter_config.json。
+
+    每次训练把 adapter 写进 experiments 目录对应的 exp-NNN（§6.7 #3），
+    eval.py 的默认 artifacts/adapters 永远只是父目录——不解析就拿着父目录
+    去加载，报「找不到 adapter_config.json」。编号单调且不复用
+    （allocate_run_dir 锁内分配），最大号即最新；没有就返回空串。
+    """
+    base = project_dir / "artifacts" / "adapters"
+    if not base.is_dir():
+        return ""
+    best: tuple[int, str] | None = None
+    for entry in base.iterdir():
+        number = _exp_number(entry.name)
+        if number is None or not entry.is_dir():
+            continue
+        if not (entry / "adapter_config.json").is_file():
+            continue
+        if best is None or number > best[0]:
+            best = (number, entry.name)
+    return f"artifacts/adapters/{best[1]}" if best is not None else ""
 
 
 def _apply_model_snapshot(project_dir: Path, recipe: dict[str, Any]) -> None:
