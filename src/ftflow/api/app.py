@@ -36,7 +36,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ftflow import __version__
 from ftflow.agent import planner
-from ftflow.core import chat, jobs, logs, runner
+from ftflow.core import chat, generator, hardware, jobs, logs, runner
 from ftflow.core.chat import (
     EVENT_APPROVAL_REQUESTED,
     EVENT_MESSAGE_APPENDED,
@@ -1031,6 +1031,50 @@ def create_app(
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/recommend")
+    def project_recommend(
+        name: str,
+        request: Request,
+        target: str | None = None,
+        apply: bool = False,
+    ) -> JSONResponse:
+        """硬件感知选型（00-overview §4.3、03-selector §4/§5）。
+
+        默认 dry-run：只出推荐卡（choices/warnings/alternatives/unsupported），
+        不改 Spec；``apply=true`` 走 generator.apply_recommendation 把主推荐写进
+        Spec 并回 spec_diff。两种模式都把卡片落 state/recommend/<name>.json。
+        应用是幂等覆写（同值重放 diff 为空、不建 Job），因此保持 GET 形状、
+        不要求 Idempotency-Key；「应用推荐」按钮/CLI --apply 本身就是人工确认。
+        """
+        project_dir = _project_dir(root, name)
+        chosen = generator.recommend_target(project_dir, target)
+        try:
+            profile = hardware.profile(chosen, root)
+            recommendation = generator.project_recommendation(project_dir, profile)
+            diff = None
+            if apply:
+                if not recommendation.choices:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="没有可写入的主推荐（task 不受支持或候选都放不下）",
+                    )
+                diff = generator.apply_recommendation(
+                    project_dir, recommendation.choices[0], chosen
+                )
+        except HTTPException:
+            raise
+        except FtwError as exc:
+            return _target_failure(root, request, exc)
+        payload: dict[str, Any] = {
+            "project": name,
+            "target": chosen,
+            "applied": apply,
+            **recommendation.model_dump(mode="json"),
+            "spec_diff": diff,
+        }
+        generator.save_recommend_card(root, name, payload)
+        return JSONResponse(status_code=200, content=payload)
 
     # ------------------------------------------------------------ 写操作
     #

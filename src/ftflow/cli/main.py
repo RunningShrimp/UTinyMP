@@ -1,5 +1,6 @@
 """ftflow CLI：工程生命周期（init/new/list/validate/show/verify/regenerate）、
-执行（run/train/status/logs/retry）与工程管理（save/archive/image）。
+执行（run/train/status/logs/retry）与工程管理（save/archive/image）；
+validate 兼做 REQ-SEL-006 的选型体检，`ftflow select` 出硬件感知推荐卡（11a）。
 
 M0 只做骨架与校验；执行、蒸馏、远程等命令按模块 PRD 后续落地。
 输出统一 {ok, code, message, hint, data}，便于 GUI 与脚本复用（见 PRD §10.4）。
@@ -18,6 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from ftflow import __version__
 from ftflow.adapters import container
 from ftflow.agent import apply as apply_module
@@ -35,6 +38,8 @@ from ftflow.core import (
     chat,
     confirm,
     export,
+    generator,
+    hardware,
     importer,
     jobs,
     logs,
@@ -43,6 +48,7 @@ from ftflow.core import (
     registry,
     report,
     runner,
+    selector,
     sweep,
     vcs,
 )
@@ -154,6 +160,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_show = add("show", "查看工程概览或编译后的执行计划")
     p_show.add_argument("name", help="工程名")
     p_show.add_argument("--plan", action="store_true", help="打印编译后的步骤 DAG 与缓存键")
+
+    p_select = add("select", "硬件感知选型：打印推荐卡；--apply 把主推荐写进 Spec")
+    p_select.add_argument("name", help="工程名")
+    p_select.add_argument(
+        "--target", default="", help="目标机别名（默认取 Spec training.target，再退本机）"
+    )
+    p_select.add_argument(
+        "--apply", action="store_true", help="把主推荐的 precision/lora/efficiency/超参写进 Spec"
+    )
 
     p_verify = add("verify", "验收生成物契约 G1–G5（失败退出码 12）")
     p_verify.add_argument("name", nargs="?", help="工程名；缺省验收全部")
@@ -696,6 +711,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     if not names:
         raise FtwError("没有可校验的工程", hint="先运行 ftflow new <name>")
     failures = 0
+    select_warnings = 0
     lines: list[str] = []
     for name in names:
         path = root / "projects" / name / "project.yaml"
@@ -708,11 +724,217 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             lines.extend(f"  {error}" for error in errors)
         else:
             lines.append(f"OK   {name}")
+            check_lines = _selector_check_lines(root, name)
+            select_warnings += sum(1 for item in check_lines if item.startswith("  SEL-WARN"))
+            lines.extend(check_lines)
     code = EXIT_CONFIG if failures else EXIT_OK
     _emit(args.as_json, ok=failures == 0, code=code,
           message=f"{failures} 个工程校验失败" if failures else "全部通过",
-          data={"failed": failures}, lines=lines)
+          data={"failed": failures, "select_warnings": select_warnings}, lines=lines)
     return code
+
+
+# ---------------------------------------------------------------- 选型（11a）
+#
+# `ftflow select` 与 GET /projects/{name}/recommend 同一条写入路径：都调
+# core.generator 的 project_recommendation / apply_recommendation（cli→core 直调，
+# 不经 HTTP 层，09-contracts §5 同款分层约定）。推荐值 → Spec 字段的映射只有一份。
+
+
+def _recommend_lines(name: str, target: str, payload: dict[str, Any]) -> list[str]:
+    """推荐卡人读输出（03-selector §5 五段：主推荐/算式/备选/不支持/一键确认）。"""
+    lines = [f"选型 {name}（目标 {target}）"]
+    for choice in payload["choices"]:
+        hyper = choice["hyperparams"]
+        efficiency = hyper["efficiency"]
+        rank_text = "全参" if hyper["rank"] is None else f"rank{hyper['rank']}/全线性层"
+        lines.append(
+            f"[主推荐] {choice['model']} · {choice['method']} · {choice['precision']} · "
+            f"{rank_text} · lr {hyper['lr']:g} · cutoff {hyper['cutoff_len']} · "
+            f"bs{hyper['bs']}×ga{hyper['grad_accum']}"
+        )
+        lines.append(
+            f"  显存 ≈{choice['vram_est_gb']:g}GB（式：{choice['formula']}）"
+            f"｜依据：{choice['basis']}"
+        )
+        flags = (
+            f"liger {'✓' if efficiency['liger'] else '✗'} "
+            f"fa2 {'✓' if efficiency['flash_attn'] else '✗'} "
+            f"packing {'✓' if efficiency['packing'] else '✗'} "
+            f"optim8bit {'✓' if efficiency['offload_optimizer'] else '✗'}"
+        )
+        lines.append(f"  开关：{flags}（efficient-training §2.3）")
+        lines.extend(f"  {reason}" for reason in choice["reasons"])
+    lines.extend(
+        f"[备选{index}] {note['message']}"
+        for index, note in enumerate(payload["alternatives"], start=1)
+    )
+    lines.extend(f"[警告] {note['message']}" for note in payload["warnings"])
+    lines.extend(f"[不支持] {note['message']}" for note in payload["unsupported"])
+    if payload["choices"] and not payload["applied"]:
+        confirm = f"ftflow select {name} --apply"
+        if target != "local":
+            confirm += f" --target {target}"
+        lines.append(f"[一键确认] {confirm}")
+    diff = payload.get("spec_diff") or {}
+    changes = diff.get("changes") or []
+    if payload["applied"]:
+        lines.append(f"[已写入] project.yaml {len(changes)} 处变更")
+    lines.extend(f"  {change['loc']}: {change['old']} → {change['new']}" for change in changes)
+    return lines
+
+
+def _cmd_select(args: argparse.Namespace) -> int:
+    """硬件感知选型：默认 dry-run 出推荐卡；--apply 写 Spec 并打印 diff。
+
+    简报构造、推荐与写入都走 core.generator（api 同款路径），本函数只做参数
+    解析、信封输出与落盘提示。卡片无论哪种模式都落 state/recommend/<name>.json
+    （03-selector §5 冲突处理）。
+    """
+    root = _project_root()
+    project_dir = _project_dir(args.name)
+    # 工程不存在 / Spec 不过 / 远端不可达等由 FtwError 带码上抛，不在本命令改口径。
+    target = generator.recommend_target(project_dir, args.target or None)
+    profile = hardware.profile(target, root)
+    recommendation = generator.project_recommendation(project_dir, profile)
+    diff: dict[str, Any] | None = None
+    if args.apply:
+        if not recommendation.choices:
+            raise FtwError(
+                "没有可写入的主推荐（task 不受支持或候选都放不下）",
+                hint="先看 dry-run 输出里的警告与不支持行",
+            )
+        diff = generator.apply_recommendation(project_dir, recommendation.choices[0], target)
+    payload: dict[str, Any] = {
+        "project": args.name,
+        "target": target,
+        "applied": bool(args.apply),
+        **recommendation.model_dump(mode="json"),
+        "spec_diff": diff,
+    }
+    card = generator.save_recommend_card(root, args.name, payload)
+    lines = _recommend_lines(args.name, target, payload)
+    lines.append(f"推荐卡：{card.relative_to(root)}")
+    message = (
+        f"已应用推荐（{len((diff or {}).get('changes') or [])} 处变更）"
+        if args.apply
+        else "推荐卡已生成（dry-run，未改 Spec）"
+    )
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=message, data=payload, lines=lines)
+    return EXIT_OK
+
+
+def _selector_check_lines(root: Path, name: str) -> list[str]:
+    """REQ-SEL-006（YAML 直填体检）：对已填 Spec 跑选择器，已显式填的值与推荐
+    不符就输出 SEL-WARN（含显存算式与三条出路），不改文件（AGENTS §3.6 不静默
+    覆盖手改）。警告不影响 validate 的退出码；挂载点选在 `ftflow validate`：
+    直填 YAML 的用户自然路径就是 validate，另有 `ftflow select --dry-run` 出建议。
+
+    口径：体检只对「填了的字段」说话，且以用户自己的基座为唯一候选跑推荐
+    （default_candidates 的全局择基座是 `ftflow select` 的事，validate 不劝换模型，
+    只在用户组合放不下时借 R1 的算式与三条出路说话）。探测失败（远端连不上）
+    降级为一条 SEL-NOTE，不连累退出码。
+    """
+    project_dir = root / "projects" / name
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        return []  # Spec 没过已报 FAIL；体检只对合法 Spec 有意义
+    prefix = "  "
+    try:
+        profile = hardware.profile(generator.recommend_target(project_dir, None), root)
+    except FtwError as exc:
+        return [f"{prefix}SEL-NOTE 选型体检未跑：{exc.message}"]
+    candidate = next(
+        (item for item in selector.DEFAULT_CANDIDATES if item.id == project.model.id), None
+    )
+    if candidate is None:
+        return [
+            f"{prefix}SEL-NOTE 选型体检跳过：{project.model.id} 不在候选白名单，"
+            "显存算式不可复算"
+        ]
+    recommendation = selector.recommend(
+        generator.selector_brief(project, project_dir), profile, candidates=(candidate,)
+    )
+    if not recommendation.choices:
+        lines = [
+            f"{prefix}SEL-{note.rule_id} {note.message}" for note in recommendation.warnings
+        ]
+        return lines or [f"{prefix}SEL-NOTE 选型体检：没有可行组合（见 ftflow select {name}）"]
+    choice = recommendation.choices[0]
+    hyper = choice.hyperparams
+    try:
+        raw = yaml.safe_load((project_dir / "project.yaml").read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return []
+    if not isinstance(raw, dict):
+        return []
+    training_raw = raw.get("training")
+    if not isinstance(training_raw, dict):
+        return []
+    steps_raw = training_raw.get("steps")
+    step_raw = steps_raw[0] if isinstance(steps_raw, list) and steps_raw else {}
+    if not isinstance(step_raw, dict):
+        return []
+    checks: list[tuple[str, object, object, str]] = []
+    if "method" in step_raw:
+        checks.append((
+            "/training/steps/0/method", step_raw["method"], choice.method,
+            "方法按显存可行性定（finetune-research §2.8；efficient-training §3.2）",
+        ))
+    if step_raw.get("precision") is not None:
+        checks.append((
+            "/training/steps/0/precision", step_raw["precision"], choice.precision,
+            "精度按硬件 CC 定（finetune-research §5.3）",
+        ))
+    lora_raw = step_raw.get("lora")
+    if hyper.rank is not None and isinstance(lora_raw, dict):
+        if "rank" in lora_raw:
+            checks.append((
+                "/training/steps/0/lora/rank", lora_raw["rank"], hyper.rank,
+                "rank/alpha 见 efficient-training §3.2",
+            ))
+        if "alpha" in lora_raw:
+            checks.append((
+                "/training/steps/0/lora/alpha", lora_raw["alpha"], hyper.alpha,
+                "rank/alpha 见 efficient-training §3.2",
+            ))
+        if "target_modules" in lora_raw:
+            checks.append((
+                "/training/steps/0/lora/target_modules", lora_raw["target_modules"],
+                "all_linear", "全线性层挂载追平全参（efficient-training §3.2）",
+            ))
+    efficiency_raw = training_raw.get("efficiency")
+    if isinstance(efficiency_raw, dict):
+        recommended = {
+            "liger": hyper.efficiency.liger,
+            "flash_attn": hyper.efficiency.flash_attn,
+            "packing": hyper.efficiency.packing,
+            "offload_optimizer": hyper.efficiency.offload_optimizer,
+        }
+        for key, value in recommended.items():
+            if key in efficiency_raw and efficiency_raw[key] is not None:
+                checks.append((
+                    f"/training/efficiency/{key}", efficiency_raw[key], value,
+                    "开关清单见 efficient-training §2.3",
+                ))
+    lines = [
+        f"{prefix}SEL-WARN {loc}: 填了 {old!r}，推荐 {new!r}（{basis}）"
+        for loc, old, new, basis in checks
+        if old != new
+    ]
+    # 方法/显存硬伤时补 R1 算式与三条出路（REQ-SEL-006：warning 含算式与出路）。
+    if "method" in step_raw and step_raw["method"] != choice.method:
+        fallbacks = [
+            note for note in recommendation.warnings if note.rule_id == "R1" and note.formula
+        ]
+        for note in fallbacks:
+            lines.append(f"{prefix}SEL-WARN {note.message}（{note.basis}）")
+        if not fallbacks and len(choice.reasons) > 2:
+            lines.append(
+                f"{prefix}SEL-WARN {choice.model} 在该目标机上的可行方法是 "
+                f"{choice.method}：{choice.reasons[2]}"
+            )
+    return lines
 
 
 def _cmd_show(args: argparse.Namespace) -> int:
@@ -2234,6 +2456,7 @@ def main(argv: list[str] | None = None) -> int:
         "list": _cmd_list,
         "project": _cmd_project,
         "validate": _cmd_validate,
+        "select": _cmd_select,
         "show": _cmd_show,
         "verify": _cmd_verify,
         "regenerate": _cmd_regenerate,

@@ -1,4 +1,5 @@
-"""工程生成：文件齐、配方与 Spec 一致、数据管线端到端可跑。"""
+"""工程生成：文件齐、配方与 Spec 一致、数据管线端到端可跑；
+11a 选型字段的配方映射与推荐接线（apply_recommendation / selector_brief）。"""
 
 from __future__ import annotations
 
@@ -14,7 +15,13 @@ import yaml
 
 from ftflow import __version__
 from ftflow.core.errors import FtwError
-from ftflow.core.generator import render_files, template_hash
+from ftflow.core.generator import (
+    apply_recommendation,
+    render_files,
+    selector_brief,
+    template_hash,
+)
+from ftflow.core.selector import Choice, EfficiencySwitches, Hyperparams
 from ftflow.core.spec import Project, load_project
 from ftflow.core.workspace import init_workspace, new_project
 
@@ -205,3 +212,197 @@ def test_duplicate_rows_are_deduped(tmp_path: Path) -> None:
     assert run_build(project).returncode == 0
     report = json.loads((project / "reports" / "data_quality.json").read_text("utf-8"))
     assert report["steps"]["dedupe"] == 19
+
+
+# ---------------------------------------------------------------- 11a 选型字段
+
+
+def _spec_variant(tmp_path: Path, **overrides: object) -> Project:
+    """默认工程 Spec 的变体：改 model/training 子树后重新校验。"""
+    project = make_project(tmp_path)
+    spec = yaml.safe_load((project / "project.yaml").read_text("utf-8"))
+    for key, value in overrides.items():
+        spec[key] = value
+    return Project.model_validate(spec)
+
+
+def _recipe_of(project: Path) -> dict:
+    return yaml.safe_load((project / "recipes" / "llamafactory_sft.yaml").read_text("utf-8"))
+
+
+def test_recipe_consumes_precision_lora_efficiency(tmp_path: Path) -> None:
+    """precision/lora/efficiency 进配方（03-selector §4）：bf16 与 fp16 互斥，
+    all_linear 展开成具体线性层，开关只在 true 时写。"""
+    spec_project = _spec_variant(
+        tmp_path,
+        training={
+            "steps": [
+                {
+                    "task": "sft",
+                    "method": "qlora",
+                    "backend": "llamafactory",
+                    "precision": "bf16",
+                    "lora": {"rank": 32, "alpha": 64, "target_modules": "all_linear"},
+                }
+            ],
+            "hyperparameters": {"epochs": 1, "lr": 1.0e-4, "batch_size": 1, "grad_accum": 8},
+            "efficiency": {"liger": True, "flash_attn": True, "packing": True},
+        },
+    )
+    recipe = yaml.safe_load(render_files(spec_project)["recipes/llamafactory_sft.yaml"])
+    assert recipe["bf16"] is True
+    assert "fp16" not in recipe
+    assert recipe["lora_rank"] == 32
+    assert recipe["lora_alpha"] == 64
+    assert recipe["lora_target_modules"] == [
+        "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
+    ]
+    assert recipe["enable_liger_kernel"] is True
+    assert recipe["flash_attn"] == "fa2"
+    assert recipe["packing"] is True
+    assert recipe["neat_packing"] is True
+    assert "optim" not in recipe  # adamw_8bit 仅全参
+
+
+def test_recipe_fp16_and_attention_modules(tmp_path: Path) -> None:
+    spec_project = _spec_variant(
+        tmp_path,
+        training={
+            "steps": [
+                {
+                    "task": "sft",
+                    "method": "lora",
+                    "backend": "llamafactory",
+                    "precision": "fp16",
+                    "lora": {"rank": 8, "alpha": 16, "target_modules": "attention"},
+                }
+            ],
+            "hyperparameters": {"epochs": 1, "lr": 1.0e-4, "batch_size": 1, "grad_accum": 8},
+        },
+    )
+    recipe = yaml.safe_load(render_files(spec_project)["recipes/llamafactory_sft.yaml"])
+    assert recipe["fp16"] is True
+    assert "bf16" not in recipe
+    assert recipe["lora_rank"] == 8
+    assert recipe["lora_target_modules"] == ["q_proj", "k_proj", "v_proj", "o_proj"]
+    assert "enable_liger_kernel" not in recipe
+    assert "flash_attn" not in recipe
+
+
+def test_recipe_adamw_8bit_only_for_full(tmp_path: Path) -> None:
+    for method, expected in (("full", True), ("qlora", False)):
+        step: dict = {"task": "sft", "method": method, "backend": "llamafactory"}
+        if method != "full":
+            step["lora"] = {"rank": 16, "alpha": 32, "target_modules": "all_linear"}
+        spec_project = _spec_variant(
+            tmp_path / f"ws-{method}",
+            training={
+                "steps": [step],
+                "hyperparameters": {
+                    "epochs": 1, "lr": 1.0e-4, "batch_size": 1, "grad_accum": 8,
+                },
+                "efficiency": {"offload_optimizer": True},
+            },
+        )
+        recipe = yaml.safe_load(render_files(spec_project)["recipes/llamafactory_sft.yaml"])
+        assert (recipe.get("optim") == "adamw_8bit") is expected
+
+
+def test_recipe_without_precision_stays_engine_default(tmp_path: Path) -> None:
+    """precision/efficiency 缺省 = 引擎默认：配方零新增行（旧 YAML 零影响除 rank 外）。"""
+    project = make_project(tmp_path)
+    recipe = _recipe_of(project)
+    assert "bf16" not in recipe
+    assert "fp16" not in recipe
+    # LoraSpec 默认值直接进配方（03-selector §1：引擎默认 rank 8 与调研冲突）。
+    assert recipe["lora_rank"] == 16
+    assert recipe["lora_alpha"] == 32
+    assert "lora_target_modules" in recipe
+
+
+# ---------------------------------------------------------------- 选型接线
+
+
+def _choice(method: str = "lora") -> Choice:
+    return Choice(
+        model="Qwen/Qwen3-4B",
+        method=method,  # type: ignore[arg-type]
+        precision="bf16",
+        vram_est_gb=10.0,
+        formula="4×2+2=10GB",
+        hyperparams=Hyperparams(
+            rank=16 if method != "full" else None,
+            alpha=32 if method != "full" else None,
+            lr=1.0e-4,
+            epochs=2,
+            cutoff_len=1280,
+            bs=1,
+            grad_accum=16,
+            efficiency=EfficiencySwitches(
+                liger=True, flash_attn=True, packing=True, offload_optimizer=False
+            ),
+        ),
+    )
+
+
+def test_selector_brief_reads_validated_rows_and_profile_p95(tmp_path: Path) -> None:
+    project_dir = make_project(tmp_path)
+    train = project_dir / "datasets" / "validated" / "train.jsonl"
+    train.parent.mkdir(parents=True, exist_ok=True)
+    train.write_text("".join(json.dumps(ROW) + "\n" for _ in range(7)), encoding="utf-8")
+    profile = project_dir / "reports" / "profile.json"
+    profile.write_text(
+        json.dumps(
+            {
+                "rows": 9,
+                "fields": [
+                    {"name": "q", "tokens": {"p95": 100}},
+                    {"name": "a", "tokens": {"p95": 200}},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    project, errors = load_project(project_dir / "project.yaml")
+    assert errors == []
+    brief = selector_brief(project, project_dir)
+    assert brief.task == "sft"
+    assert brief.sample_count == 7  # validated 行数优先于画像源行数
+    assert brief.p95_tokens == 300  # 逐字段 p95 之和（上界近似）
+    assert brief.goal == "客服售后"
+    assert brief.code_heavy is False
+
+
+def test_apply_recommendation_diff_and_keeps_user_keys(tmp_path: Path) -> None:
+    """apply 写主推荐字段，用户已有的其他键保留，diff 用 JSON Pointer 定位。"""
+    project_dir = make_project(tmp_path)
+    spec = yaml.safe_load((project_dir / "project.yaml").read_text("utf-8"))
+    spec["training"]["hyperparameters"]["lr"] = 5.0e-5
+    spec["training"]["hyperparameters"]["scheduler"] = "cosine"
+    spec["training"].setdefault("backend_options", {})["max_steps"] = 5
+    (project_dir / "project.yaml").write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    diff = apply_recommendation(project_dir, _choice(), "lab")
+    locs = {change["loc"] for change in diff["changes"]}
+    assert "/training/steps/0/method" in locs
+    assert "/training/steps/0/precision" in locs
+    assert "/training/target" in locs
+    updated = yaml.safe_load((project_dir / "project.yaml").read_text("utf-8"))
+    training = updated["training"]
+    assert training["target"] == "lab"
+    assert training["hyperparameters"]["lr"] == 1.0e-4  # 推荐值覆盖
+    assert training["hyperparameters"]["scheduler"] == "cosine"  # 用户键保留
+    assert training["backend_options"]["max_steps"] == 5  # 用户键保留
+    assert training["backend_options"]["cutoff_len"] == 1280
+    assert load_project(project_dir / "project.yaml")[1] == []
+    # 幂等重放：同值重写 diff 为空。
+    assert apply_recommendation(project_dir, _choice(), "lab")["changes"] == []
+
+
+def test_apply_recommendation_refuses_invalid_spec(tmp_path: Path) -> None:
+    project_dir = make_project(tmp_path)
+    path = project_dir / "project.yaml"
+    path.write_text("metadata: [broken\n", encoding="utf-8")
+    with pytest.raises(FtwError):
+        apply_recommendation(project_dir, _choice(), "local")

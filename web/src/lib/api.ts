@@ -519,6 +519,209 @@ export async function stopJob(
   return { cli: obj ? readString(obj, "cli") : null };
 }
 
+// --------------------------------------------------------------- 选型（11a）
+//
+// GET /projects/{name}/recommend 的响应形状（00-overview §4.3、03-selector §5）：
+// choices 为空表示没有可行组合；unsupported 非空表示 task 本版不支持；
+// spec_diff 只在 applied=true 时有值（判别 union 用 applied 收窄）。
+
+export type RecommendEfficiency = {
+  liger: boolean;
+  flash_attn: boolean;
+  packing: boolean;
+  offload_optimizer: boolean;
+};
+
+export type RecommendHyperparams = {
+  rank: number | null;
+  alpha: number | null;
+  lr: number;
+  epochs: number;
+  cutoff_len: number;
+  bs: number;
+  grad_accum: number;
+  scheduler: string;
+  warmup_ratio: number;
+  efficiency: RecommendEfficiency;
+};
+
+export type RecommendChoice = {
+  model: string;
+  method: string;
+  precision: string;
+  vram_est_gb: number;
+  formula: string;
+  rule_id: string;
+  basis: string;
+  reasons: string[];
+  hyperparams: RecommendHyperparams;
+};
+
+export type RecommendNote = {
+  rule_id: string;
+  basis: string;
+  message: string;
+  model: string | null;
+  method: string | null;
+  vram_est_gb: number | null;
+  formula: string | null;
+};
+
+export type SpecDiffChange = {
+  loc: string;
+  old: unknown;
+  new: unknown;
+  changed: boolean;
+};
+
+export type SpecDiff = {
+  path: string;
+  changes: SpecDiffChange[];
+};
+
+export type RecommendResult = {
+  project: string;
+  target: string;
+  choices: RecommendChoice[];
+  warnings: RecommendNote[];
+  alternatives: RecommendNote[];
+  unsupported: RecommendNote[];
+} & (
+  | { applied: false; spec_diff: null }
+  | { applied: true; spec_diff: SpecDiff | null }
+);
+
+function parseEfficiency(value: unknown): RecommendEfficiency {
+  const obj = asObject(value);
+  const bool = (key: string): boolean => obj?.[key] === true;
+  return {
+    liger: bool("liger"),
+    flash_attn: bool("flash_attn"),
+    packing: bool("packing"),
+    offload_optimizer: bool("offload_optimizer"),
+  };
+}
+
+function parseHyperparams(value: unknown): RecommendHyperparams {
+  const obj = asObject(value) ?? {};
+  const efficiency = readObject(obj, "efficiency");
+  return {
+    rank: readNumber(obj, "rank"),
+    alpha: readNumber(obj, "alpha"),
+    lr: readNumber(obj, "lr") ?? 0,
+    epochs: readNumber(obj, "epochs") ?? 0,
+    cutoff_len: readNumber(obj, "cutoff_len") ?? 0,
+    bs: readNumber(obj, "bs") ?? 0,
+    grad_accum: readNumber(obj, "grad_accum") ?? 0,
+    scheduler: readString(obj, "scheduler") ?? "",
+    warmup_ratio: readNumber(obj, "warmup_ratio") ?? 0,
+    efficiency: parseEfficiency(efficiency),
+  };
+}
+
+function parseRecommendChoice(value: unknown): RecommendChoice | null {
+  const obj = asObject(value);
+  const model = obj ? readString(obj, "model") : null;
+  const method = obj ? readString(obj, "method") : null;
+  if (!obj || model === null || method === null) return null;
+  return {
+    model,
+    method,
+    precision: readString(obj, "precision") ?? "",
+    vram_est_gb: readNumber(obj, "vram_est_gb") ?? 0,
+    formula: readString(obj, "formula") ?? "",
+    rule_id: readString(obj, "rule_id") ?? "",
+    basis: readString(obj, "basis") ?? "",
+    reasons: readArray(obj, "reasons").filter(
+      (item): item is string => typeof item === "string",
+    ),
+    hyperparams: parseHyperparams(obj.hyperparams),
+  };
+}
+
+function parseRecommendNote(value: unknown): RecommendNote | null {
+  const obj = asObject(value);
+  const message = obj ? readString(obj, "message") : null;
+  if (!obj || message === null) return null;
+  return {
+    rule_id: readString(obj, "rule_id") ?? "",
+    basis: readString(obj, "basis") ?? "",
+    message,
+    model: readString(obj, "model"),
+    method: readString(obj, "method"),
+    vram_est_gb: readNumber(obj, "vram_est_gb"),
+    formula: readString(obj, "formula"),
+  };
+}
+
+function parseNotes(value: unknown): RecommendNote[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map(parseRecommendNote)
+    .filter((note): note is RecommendNote => note !== null);
+}
+
+function parseSpecDiff(value: unknown): SpecDiff | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const changes = readArray(obj, "changes")
+    .map((item): SpecDiffChange | null => {
+      const change = asObject(item);
+      const loc = change ? readString(change, "loc") : null;
+      if (!change || loc === null) return null;
+      return {
+        loc,
+        old: change.old ?? null,
+        new: change.new ?? null,
+        changed: change.changed === true,
+      };
+    })
+    .filter((change): change is SpecDiffChange => change !== null);
+  return { path: readString(obj, "path") ?? "", changes };
+}
+
+function parseRecommend(value: unknown, apply: boolean): RecommendResult | null {
+  const obj = asObject(value);
+  const project = obj ? readString(obj, "project") : null;
+  if (!obj || project === null) return null;
+  const choices = readArray(obj, "choices")
+    .map(parseRecommendChoice)
+    .filter((choice): choice is RecommendChoice => choice !== null);
+  const base = {
+    project,
+    target: readString(obj, "target") ?? "local",
+    choices,
+    warnings: parseNotes(obj.warnings),
+    alternatives: parseNotes(obj.alternatives),
+    unsupported: parseNotes(obj.unsupported),
+  };
+  // 判别 union 收窄：dry-run 恒无 diff；apply 的 diff 可为 null（无变化）。
+  return apply
+    ? { ...base, applied: true, spec_diff: parseSpecDiff(obj.spec_diff) }
+    : { ...base, applied: false, spec_diff: null };
+}
+
+/** 硬件感知选型（03-selector §5）：默认 dry-run；apply=true 写 Spec 并回 diff。
+ *  应用是幂等覆写，因此保持 GET 形状；确认动作在界面按钮这一侧。 */
+export async function getRecommend(
+  token: string,
+  name: string,
+  target?: string,
+  apply?: boolean,
+): Promise<RecommendResult> {
+  const params = new URLSearchParams();
+  if (target) params.set("target", target);
+  if (apply) params.set("apply", "true");
+  const query = params.toString();
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/recommend${query ? `?${query}` : ""}`,
+    token,
+  );
+  const parsed = parseRecommend(body, apply === true);
+  if (!parsed) throw new Error("推荐响应不合法");
+  return parsed;
+}
+
 export type LogHandlers = {
   onText: (text: string) => void;
   onDone: (status: string) => void;

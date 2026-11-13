@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MetricChart } from "./components/MetricChart";
+import { RecommendCard } from "./components/RecommendCard";
 import ChatView from "./components/ChatView";
 import {
   ApiError,
@@ -106,6 +107,8 @@ export default function App() {
   const [targetNeedsKey, setTargetNeedsKey] = useState<string | null>(null);
   const [targetHint, setTargetHint] = useState<string | null>(null);
   const logAbort = useRef<AbortController | null>(null);
+  // 「应用推荐」会改 Spec：bump 这个计数让工程详情重新拉取（D5 增量，11a）。
+  const [detailTick, setDetailTick] = useState(0);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -155,7 +158,7 @@ export default function App() {
     return () => {
       alive = false;
     };
-  }, [selected, token]);
+  }, [selected, token, detailTick]);
 
   useEffect(() => {
     if (!selected) {
@@ -634,6 +637,13 @@ export default function App() {
                   <dd className="mono">{spec?.apiVersion || "—"}</dd>
                 </dl>
               </section>
+
+              {/* 选型推荐（11a）：只读卡 + 一键应用；可编辑训练表单归 11c。 */}
+              <RecommendCard
+                token={token}
+                name={summary.name}
+                onApplied={() => setDetailTick((tick) => tick + 1)}
+              />
 
               <section className="card">
                 <h3>操作</h3>
