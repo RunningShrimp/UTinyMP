@@ -1,0 +1,824 @@
+"""工具注册表：M1 的 L1 只读子集与 L3 档位占位（T-M1-10，REQ-M1-005）。
+
+依据：docs/design/agent-workflow/09-contracts.md §4（22 工具签名表，本文件实现其中
+M1 的 L1 子集与 L3 占位）、§2（tool_call/tool_result content 形状）、§7（错误码）；
+档位与权限矩阵见 docs/design/agent-workflow/00-overview.md §4.2/§4.6。
+
+边界（AGENTS §3.5、§2.6 R3）：
+- 参数一律 Pydantic ``extra="forbid"``，非法参数在注册表边界抛字段级错误
+  （ToolParamError，errors 属性带 [{loc, message}]，API/CLI 层转 422 validation）；
+- tier=L3 的工具必须持 approved 审批记录才放行（R4），否则抛
+  FtwError(code=EXIT_APPROVAL)，即 09 §7 码 6 语义；
+- 本模块只 import ftflow.core.*；supervisor 与 api 包的执行器经 executors 由组合根
+  注入（T-M1-12 落地注入点），分层 grep 门禁（agent 层禁引两包）保持为空；
+- 无 shell 拼串：注册表与 handler 只做结构化调用，不拼接 shell 命令（R3）。
+
+executors 约定：Mapping，固定键 ``"root"`` = workspace 根目录（L1 读函数需要）；
+L3 执行体按 EXEC_* 键注入（start_detached/stop_job/dispatch_train/dispatch_stop，
+形状即 supervisor.service / deploy.dispatch 同名函数），planner 侧的 Executors
+dataclass（agent/planner.py）负责构造与组合根对接；缺执行器时 handler 抛
+EXIT_CONFIG（批次 4/5 装配前的默认桩行为）。
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+import yaml
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
+
+from ftflow.core import jobs, logs, profile, runner, spec, workspace
+from ftflow.core.chat import Finding, FindingEvidence
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_PARSE, FtwError
+from ftflow.core.runner import MetricSource, job_metrics
+
+# --- 工具名（注册表键的唯一定义处，planner 按此处常量调用） -------------------
+TOOL_TASK_ANALYZE = "task.analyze"
+TOOL_SPEC_VALIDATE = "spec.validate"
+TOOL_JOB_STATUS = "job.status"
+TOOL_JOB_LOGS = "job.logs"
+TOOL_TRAIN_DIAGNOSE = "train.diagnose"
+TOOL_CODE_GENERATE = "code.generate"
+TOOL_TRAIN_DEPLOY = "train.deploy"
+TOOL_TRAIN_STOP = "train.stop"
+
+# --- 注入执行器的映射键（Executors dataclass 的 as_mapping 产物，T-M1-12） ------
+# agent 层不 import supervisor/deploy（分层 grep 门禁）：四个执行体由 api/cli
+# 组合根构造并注入，planner/tools 只见键名与被注入的值。
+EXEC_START_DETACHED = "start_detached"      # supervisor.service.start_detached
+EXEC_STOP_JOB = "stop_job"                  # supervisor.service.stop_job
+EXEC_DISPATCH_TRAIN = "dispatch_train"      # deploy.dispatch.dispatch_train
+EXEC_DISPATCH_STOP = "dispatch_stop"        # deploy.dispatch.stop_remote
+EXECUTOR_KEYS: tuple[str, ...] = (
+    EXEC_START_DETACHED,
+    EXEC_STOP_JOB,
+    EXEC_DISPATCH_TRAIN,
+    EXEC_DISPATCH_STOP,
+)
+
+# 09 §4 参数约束：CID=会话 id、NAME=工程名（复用 workspace 同一常量）、KEY=幂等键。
+CID_PATTERN = r"^conv-\d{8}-\d{6}-[0-9a-f]{4}$"
+PROJECT_NAME = workspace.PROJECT_NAME_PATTERN.pattern
+KEY = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+USER_INPUT_MAX = 8000  # 与 09 §2 text 上限同源
+JOB_ID = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+
+# 诊断只读约定：supervisor/recovery.RECOVERY_FILE 的落盘文件名（不 import supervisor，
+# 只按落盘路径读）；§3.5 #5 自动重试 ≤2 次，用尽即需要审批介入。
+RECOVERY_FILE_NAME = "recovery.json"
+RECOVERY_ATTEMPTS_LIMIT = 2
+EVIDENCE_EXCERPT_CHARS = 200
+JOBS_EVIDENCE_LIMIT = 5
+
+
+class ToolParamError(FtwError):
+    """工具参数非法：字段级错误列表随异常携带（message 里已渲染，API 层转 422）。
+
+    code=EXIT_PARSE（09 §7 码 3，validation 族）；09 未给「参数校验失败」定专用码，
+    取 validation 族最接近值，后续若 09 增补再随迁。
+    """
+
+    def __init__(
+        self, message: str, *, errors: list[dict[str, str]], hint: str | None = None
+    ) -> None:
+        super().__init__(message, code=EXIT_PARSE, hint=hint)
+        self.errors = errors
+
+
+# --- 参数模型（09 §4 各行；一律 extra=forbid，缺/多/类型错都在这里拦） --------
+class TaskAnalyzeParams(BaseModel):
+    """09 §4 task.analyze 行。model_config 禁多余字段。"""
+
+    model_config = {"extra": "forbid"}
+
+    conversation_id: Annotated[str, StringConstraints(pattern=CID_PATTERN)]
+    user_input: Annotated[str, StringConstraints(min_length=1, max_length=USER_INPUT_MAX)]
+    project: Annotated[str | None, StringConstraints(pattern=PROJECT_NAME)] = None
+    max_questions: int = Field(default=3, ge=1, le=3)
+    include_jobs: bool = True
+
+
+class SpecValidateParams(BaseModel):
+    """09 §4 spec.validate 行：三参同缺在 handler 里按 422 语义拒绝。"""
+
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str | None, StringConstraints(pattern=PROJECT_NAME)] = None
+    spec_mapping: dict[str, Any] | None = None
+    patch: dict[str, Any] | None = None
+
+
+class JobStatusParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    job_id: JOB_ID
+    project: Annotated[str | None, StringConstraints(pattern=PROJECT_NAME)] = None
+    with_metrics: bool = True
+
+
+class JobLogsParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    job_id: JOB_ID
+    tail_lines: int = Field(default=50, ge=1, le=5000)
+    follow: bool = False
+    since_bytes: int | None = Field(default=None, ge=0)
+
+
+class TrainDiagnoseParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    job_id: JOB_ID
+    error: str | None = None
+    attempt: int = Field(default=0, ge=0, le=2)
+    auto_heal: bool = True
+
+
+class CodeGenerateParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    spec: dict[str, Any]
+    idempotency_key: KEY
+    force: bool = False
+
+
+class TrainDeployParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    target: str = "local"
+    container: bool = True
+    idempotency_key: KEY
+    preflight_only: bool = False
+
+
+class TrainStopParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    job_id: JOB_ID
+    grace_s: int = Field(default=5, ge=0, le=30)
+    idempotency_key: KEY
+
+
+ToolHandler = Callable[..., dict[str, Any]]  # 参数型 handler 各自收窄，注册表层放宽到 ...
+ApprovalLike = Mapping[str, Any] | object | None
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """一个工具的注册项：名字、档位、参数 schema、handler 与审批 kind。
+
+    handler=None 表示本里程碑 deferred（L3 占位）：档位校验先行，持 approved
+    记录调用到此处会得到「未实现」错误（T-M1-12 接执行链后补 handler）。
+    """
+
+    name: str
+    tier: Literal["L1", "L2", "L3"]
+    params_model: type[BaseModel]
+    handler: ToolHandler | None = None
+    approval_kind: str | None = None  # L3 需要的审批 kind；None=不校验 kind
+
+
+def _pointer(loc: tuple[int | str, ...]) -> str:
+    """Pydantic loc → RFC 6901 JSON Pointer（镜像 spec._loc，口径一致防两处漂移）。"""
+    out = ""
+    for part in loc:
+        token = str(part).replace("~", "~0").replace("/", "~1")
+        out += f"/{token}"
+    return out
+
+
+def validate_tool_params(registry_spec: ToolSpec, params_dict: Any) -> BaseModel:
+    """参数校验入口：缺字段/多余字段/类型错 → ToolParamError（字段级 errors）。"""
+    if not isinstance(params_dict, Mapping):
+        raise ToolParamError(
+            f"工具 {registry_spec.name} 参数必须是对象，得到 {type(params_dict).__name__}",
+            errors=[{"loc": "/", "message": "参数必须是 JSON 对象"}],
+            hint="参数 schema 见 09 §4 对应行",
+        )
+    try:
+        return registry_spec.params_model.model_validate(dict(params_dict))
+    except ValidationError as exc:
+        errors = [
+            {"loc": _pointer(item["loc"]), "message": str(item["msg"])} for item in exc.errors()
+        ]
+        detail = "；".join(f"{item['loc']}: {item['message']}" for item in errors)
+        raise ToolParamError(
+            f"工具 {registry_spec.name} 参数不合法：{detail}",
+            errors=errors,
+            hint="参数 schema 见 09 §4 对应行；多余/缺失/类型错误都在这里拦截",
+        ) from exc
+
+
+def _approval_view(approval: ApprovalLike) -> tuple[str | None, str | None]:
+    """审批记录 → (status, kind)；接受 ApprovalRecord 形状对象或映射。"""
+    if approval is None:
+        return None, None
+    if isinstance(approval, Mapping):
+        status: Any = approval.get("status")
+        kind: Any = approval.get("kind")
+    else:
+        status = getattr(approval, "status", None)
+        kind = getattr(approval, "kind", None)
+    kind_text = str(getattr(kind, "value", kind)) if kind is not None else None
+    return (str(status) if status is not None else None), kind_text
+
+
+def _require_approval(registry_spec: ToolSpec, approval: ApprovalLike) -> None:
+    """档位门禁：L3 必须 approved（R4）；声明了 approval_kind 的还要 kind 匹配。"""
+    if registry_spec.tier != "L3":
+        return
+    status, kind = _approval_view(approval)
+    if status != "approved":
+        raise FtwError(
+            f"工具 {registry_spec.name} 属 L3 档：需要已批准（approved）的审批记录才能执行",
+            code=EXIT_APPROVAL,
+            hint="先在会话审批卡片批准（09 §3），再由 planner 持卡调用",
+        )
+    if registry_spec.approval_kind is not None and kind is not None:
+        if kind != registry_spec.approval_kind:
+            raise FtwError(
+                f"审批种类不符：{registry_spec.name} 需要 kind={registry_spec.approval_kind}，"
+                f"得到 {kind}",
+                code=EXIT_APPROVAL,
+                hint="审批 kind 枚举见 09 §1 approvals.kind CHECK",
+            )
+
+
+def _require_root(root: Path | None, tool_name: str) -> Path:
+    if root is None:
+        raise FtwError(
+            f"工具 {tool_name} 需要 workspace 根：executors['root'] 未提供",
+            code=EXIT_CONFIG,
+            hint="调 run_tool 时在 executors 里传 root",
+        )
+    return root
+
+
+def run_tool(
+    name: str,
+    params_dict: dict[str, Any],
+    *,
+    approval: ApprovalLike = None,
+    executors: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """注册表统一入口：参数校验 → 档位门禁 → handler。
+
+    返回 Pydantic 形状的 dict（09 §4 返回列）；工具内失败抛 FtwError，
+    API/CLI 层按 09 §7 映射。executors 固定键 "root" 传 workspace 根。
+    """
+    registry_spec = TOOL_REGISTRY.get(name)
+    if registry_spec is None:
+        raise FtwError(
+            f"未注册的工具：{name}", hint="工具清单见 agent/tools.py 的 TOOL_REGISTRY（09 §4）"
+        )
+    params = validate_tool_params(registry_spec, params_dict)
+    _require_approval(registry_spec, approval)
+    if registry_spec.handler is None:
+        raise FtwError(
+            f"工具 {name} 本里程碑未实现（注册表占位，档位校验已通过）",
+            code=EXIT_CONFIG,
+            hint="执行链在 T-M1-12 落地：code.generate/train.deploy/train.stop",
+        )
+    executors_map: Mapping[str, Any] = executors or {}
+    return registry_spec.handler(executors_map.get("root"), params, executors_map)
+
+
+# --- L1：task.analyze ----------------------------------------------------------
+
+
+def _collect_evidence(root: Path, params: TaskAnalyzeParams) -> list[str]:
+    """真实读到的文件才进 evidence_refs（相对工作区路径，09 §1 refs_json 口径）。"""
+    evidence: list[str] = []
+    if params.project:
+        relative = f"projects/{params.project}/{profile.PROFILE_PATH}"
+        if (root / relative).is_file():
+            evidence.append(relative)
+    if not params.include_jobs:
+        return evidence
+    for job in jobs.list_jobs(root, limit=JOBS_EVIDENCE_LIMIT):
+        if job.log_path and job.log_path not in evidence and (root / job.log_path).is_file():
+            evidence.append(job.log_path)
+    return evidence
+
+
+def _task_analyze(
+    root: Path | None, params: TaskAnalyzeParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """槽位解析 + workspace 证据（08 §1 第 1 轮：task.analyze 出缺口）。
+
+    槽位规则表与简报合成的唯一实现在 agent/planner.py；此处惰性 import
+    （planner 顶层引本模块，反向引用只能放函数内，防循环）。
+    """
+    from ftflow.agent import planner  # 惰性 import：planner 顶层引本模块，防循环依赖
+
+    workspace_root = _require_root(root, TOOL_TASK_ANALYZE)
+    evidence = _collect_evidence(workspace_root, params)
+    extracted = planner.extract_slots(params.user_input)
+    gaps = [
+        {
+            "key": key,
+            "question": planner.SLOT_QUESTIONS[key],
+            "priority": "required" if key in planner.REQUIRED_SLOTS else "skippable",
+        }
+        for key in planner.slot_gaps(extracted)
+    ]
+    brief_draft = None if gaps else planner.compose_brief(extracted, params.user_input)
+    return {"gaps": gaps, "brief_draft": brief_draft, "evidence_refs": evidence}
+
+
+# --- L1：spec.validate ---------------------------------------------------------
+
+
+def _deep_merge(base: dict[str, Any], patch: Mapping[str, Any]) -> None:
+    """递归合并：patch 覆盖 base；dict 值继续下钻，列表/标量整体替换。"""
+    for key, value in patch.items():
+        if isinstance(value, Mapping) and isinstance(base.get(key), dict):
+            _deep_merge(base[key], value)
+        else:
+            base[key] = value
+
+
+def _load_project_mapping(root: Path, project: str) -> dict[str, Any]:
+    path = root / "projects" / project / "project.yaml"
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise FtwError(
+            f"读取工程 {project} 的 project.yaml 失败：{exc}",
+            code=EXIT_PARSE,
+            hint="确认工程已创建（ftflow new）且 project.yaml 可读",
+        ) from exc
+    if not isinstance(loaded, dict):
+        raise FtwError(f"工程 {project} 的 project.yaml 顶层必须是映射", code=EXIT_PARSE)
+    return loaded
+
+
+def _spec_validate(
+    root: Path | None, params: SpecValidateParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """包 core.spec.validate_mapping：patch 深合并后校验，返回字段级错误列表。"""
+    mapping = params.spec_mapping
+    if mapping is None and params.project is not None:
+        mapping = _load_project_mapping(_require_root(root, TOOL_SPEC_VALIDATE), params.project)
+    if mapping is None and params.patch is None:
+        raise FtwError(
+            "spec.validate 需要三参至少一项：project / spec_mapping / patch",
+            code=EXIT_PARSE,
+            hint="09 §4：三参同缺按 422 validation 处理",
+        )
+    merged: dict[str, Any] = deepcopy(dict(mapping)) if mapping else {}
+    if params.patch:
+        _deep_merge(merged, params.patch)
+    errors = spec.validate_mapping(merged)
+    return {"valid": not errors, "errors": [error.model_dump() for error in errors]}
+
+
+# --- L1：job.status / job.logs -------------------------------------------------
+
+
+def _job_status(
+    root: Path | None, params: JobStatusParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    workspace_root = _require_root(root, TOOL_JOB_STATUS)
+    job = jobs.get_job(workspace_root, params.job_id)
+    if params.project is not None and job.project != params.project:
+        raise FtwError(
+            f"任务 {job.id} 属于工程 {job.project}，不是 {params.project}",
+            hint="核对 job_id 与工程名（job 不存在沿既有 FtwError → 404，09 §4）",
+        )
+    result: dict[str, Any] = dict(job.to_dict())
+    if params.with_metrics:
+        result["metrics"] = job_metrics(workspace_root, MetricSource.of(job))
+    return result
+
+
+def _job_logs(
+    root: Path | None, params: JobLogsParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    workspace_root = _require_root(root, TOOL_JOB_LOGS)
+    job = jobs.get_job(workspace_root, params.job_id)
+    if params.follow:
+        raise FtwError(
+            "job.logs 的 follow 需要 SSE 事件流；M1 工具入口只做同步返回",
+            hint="follow 走 /api/projects/{name}/jobs/{id}/logs 事件流（05 §3）",
+        )
+    path = workspace_root / job.log_path
+    if params.since_bytes is not None:
+        text, position = logs.read_new(path, params.since_bytes)
+    else:
+        text, position = logs.read_new(path, logs.tail_start(path))
+        lines = text.splitlines()
+        if len(lines) > params.tail_lines:
+            text = "\n".join(lines[-params.tail_lines :]) + "\n"
+    return {"text": text, "position": position, "status": job.status}
+
+
+# --- L1：train.diagnose（M1 只读部分，08 §0 R3） --------------------------------
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+def _evidence(path: str, text: str) -> FindingEvidence:
+    """整文件级证据：JSON 报告没有行号，line=0 表示文件级；摘录截断防膨胀。"""
+    return FindingEvidence(path=path, line=0, text=text[:EVIDENCE_EXCERPT_CHARS])
+
+
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    """只读解析；坏文件不写不删，按无材料处理（诊断不改现场）。"""
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _attempts_of(payload: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
+    if not payload:
+        return []
+    attempts = payload.get("attempts")
+    if not isinstance(attempts, list):
+        return []
+    return [entry for entry in attempts if isinstance(entry, Mapping)]
+
+
+def _finding_no_materials(job: jobs.Job) -> Finding:
+    """没有 run 目录或报告时的兜底结论：无证据不出诊断（§3.5 #5）。"""
+    evidence = [_evidence(job.log_path, "任务日志（如存在）")] if job.log_path else []
+    return Finding(
+        id=f"diag-{job.id}-none",
+        signal="NO_ERROR_REPORT",
+        severity="info",
+        evidence=evidence,
+        conclusion="无 error.json/recovery.json：任务未失败或诊断报告未生成（只读，不补写）",
+        at=_now_iso(),
+    )
+
+
+def _finding_from_error(job: jobs.Job, payload: Mapping[str, Any]) -> Finding:
+    error_rel = f"projects/{job.project}/{job.run_dir}/error.json"
+    evidence = [_evidence(error_rel, json.dumps(payload, ensure_ascii=False))]
+    if job.log_path:
+        evidence.append(_evidence(job.log_path, "训练日志（结论以该文件为原始证据）"))
+    suggestions = payload.get("suggestions") or []
+    return Finding(
+        id=f"diag-{job.id}-error",
+        signal=str(payload.get("code") or "UNKNOWN"),
+        severity="error",
+        evidence=evidence,
+        conclusion=str(payload.get("message") or f"失败码 {payload.get('code') or 'UNKNOWN'}"),
+        suggestion="；".join(str(item) for item in suggestions) or None,
+        at=str(payload.get("created_at") or _now_iso()),
+    )
+
+
+def _finding_from_recovery(job: jobs.Job, attempts: list[Mapping[str, Any]]) -> Finding:
+    recovery_rel = f"projects/{job.project}/{job.run_dir}/{RECOVERY_FILE_NAME}"
+    exhausted = len(attempts) >= RECOVERY_ATTEMPTS_LIMIT
+    return Finding(
+        id=f"diag-{job.id}-recovery",
+        signal="AUTO_HEAL_ATTEMPTS",
+        severity="info",
+        evidence=[_evidence(recovery_rel, json.dumps(attempts[-1], ensure_ascii=False))],
+        conclusion=f"白名单自愈已记录 {len(attempts)} 次（recovery.json 只增不删）",
+        suggestion="白名单重试已用尽，需要人工确认后续参数（码 6 语义，出 heal 卡片）"
+        if exhausted
+        else None,
+        at=str(attempts[-1].get("at") or _now_iso()),
+    )
+
+
+def _train_diagnose(
+    root: Path | None, params: TrainDiagnoseParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """只读诊断：汇总 run 目录 error.json + recovery.json（08 §0 R3，不写参数）。
+
+    requires_approval：有失败报告且白名单自愈次数达到上限（§3.5 #5 重试 ≤2）。
+    retried 恒 False：M1 重试回路延后（R3），重试由 planner 后续批次驱动。
+    """
+    del executors  # 只读实现不使用注入执行器
+    workspace_root = _require_root(root, TOOL_TRAIN_DIAGNOSE)
+    job = jobs.get_job(workspace_root, params.job_id)
+    if not job.project or not job.run_dir:
+        return {
+            "findings": [_finding_no_materials(job).model_dump(mode="json")],
+            "heal_plan": None,
+            "requires_approval": False,
+            "retried": False,
+        }
+    project_dir = workspace_root / "projects" / job.project
+    error_payload = _read_json_file(project_dir / job.run_dir / "error.json")
+    recovery_payload = _read_json_file(project_dir / job.run_dir / RECOVERY_FILE_NAME)
+    findings: list[Finding] = []
+    if error_payload:
+        findings.append(_finding_from_error(job, error_payload))
+    else:
+        findings.append(_finding_no_materials(job))
+    attempts = _attempts_of(recovery_payload)
+    if attempts:
+        findings.append(_finding_from_recovery(job, attempts))
+    requires_approval = bool(error_payload) and len(attempts) >= RECOVERY_ATTEMPTS_LIMIT
+    return {
+        # 09 §4 约定：返回 Pydantic 模型 model_dump(mode="json")，消息载荷可直接落库
+        "findings": [finding.model_dump(mode="json") for finding in findings],
+        "heal_plan": None,
+        "requires_approval": requires_approval,
+        "retried": False,
+    }
+
+
+# --- L3 执行链（T-M1-12）：执行体经 executors 注入，本模块不 import 两执行层 ----
+
+
+def _require_executor(
+    executors: Mapping[str, Any], key: str, tool_name: str
+) -> Callable[..., Any]:
+    fn = executors.get(key)
+    if fn is None:
+        raise FtwError(
+            f"工具 {tool_name} 需要执行器 {key}，组合根未注入"
+            "（Executors 装配归 api/cli，批次 4/5）",
+            code=EXIT_CONFIG,
+            hint="组合根构造 planner.Executors 并把它 as_mapping() 进 run_tool",
+        )
+    return fn
+
+
+def _generated_files(project_dir: Path) -> list[str]:
+    """工程内文件清单（相对工程根，排除 .git）；added/unchanged 都用这份口径。"""
+    return sorted(
+        path.relative_to(project_dir).as_posix()
+        for path in project_dir.rglob("*")
+        if path.is_file() and ".git" not in path.parts
+    )
+
+
+def _code_generate(
+    root: Path | None, params: CodeGenerateParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """工程生成（staging 链第①步的独立调用形态；M1 由 kind=brief 审批覆盖，09 §4）。
+
+    - 工程不存在 → workspace.new_project（模板 + git init，G 契约）；幂等键占位，
+      同键重放返回同一结果，不重新生成；
+    - 工程已存在 → created=False，不动任何文件（08 §4：重生成 plan_regeneration
+      M1 不接）；changed 恒为空表。
+    """
+    del executors  # 纯 core 调用，不需要注入执行体
+    workspace_root = _require_root(root, TOOL_CODE_GENERATE)
+    project_dir = workspace_root / "projects" / params.project
+    diff_ref = f"projects/{params.project}/project.yaml"
+    scope = f"codegen:{params.project}"
+    claimed, _ = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    if claimed and not project_dir.is_dir():
+        # 键在而工程没了（被手工清理）：释放键允许重跑，不留在「永远重放」状态
+        jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
+        claimed = False
+    if claimed or project_dir.is_dir():
+        return {
+            "created": False,
+            "added": [],
+            "changed": [],
+            "unchanged": _generated_files(project_dir),
+            "diff_ref": diff_ref,
+        }
+    metadata = params.spec.get("metadata")
+    model = params.spec.get("model")
+    task = params.spec.get("task")
+    goal = str(metadata.get("goal") or "") or None if isinstance(metadata, Mapping) else None
+    model_id = str(model.get("id") or "") or None if isinstance(model, Mapping) else None
+    brief = task.get("brief") if isinstance(task, Mapping) else None
+    # 简报写进工程 Spec（/task/brief，ADR-0015 + T-M1-19 验收）；形状由
+    # load_project 的 TaskBrief 校验兜底，非法映射会在生成时报错。
+    workspace.new_project(
+        workspace_root, params.project, goal, model_id,
+        brief=dict(brief) if isinstance(brief, Mapping) and brief else None,
+    )
+    jobs.idempotency_claim(workspace_root, scope, params.idempotency_key)
+    return {
+        "created": True,
+        "added": _generated_files(project_dir),
+        "changed": [],
+        "unchanged": [],
+        "diff_ref": diff_ref,
+    }
+
+
+def _preflight_dicts(project_dir: Path, params: TrainDeployParams) -> list[dict[str, Any]]:
+    """预检结果转 dict（09 §3 deploy payload 的 preflight 形状）。
+
+    远端目标不在本机预检（runner.prepare_run 对 remote 同样跳过）：预检在目标机执行。
+    """
+    if params.target != "local":
+        return [
+            {
+                "code": "REMOTE",
+                "ok": True,
+                "message": f"远端目标 {params.target}：预检在目标机执行",
+                "hint": "",
+            }
+        ]
+    return [
+        {"code": check.code, "ok": check.ok, "message": check.message, "hint": check.hint}
+        for check in runner.preflight(project_dir)
+    ]
+
+
+def _start_train(
+    workspace_root: Path,
+    project_dir: Path,
+    params: TrainDeployParams,
+    executors: Mapping[str, Any],
+) -> Any:
+    """起训练：本机 start_detached，远端 dispatch_train(detach=True)；返回 Job 形状对象。"""
+    if params.target == "local":
+        start = _require_executor(executors, EXEC_START_DETACHED, TOOL_TRAIN_DEPLOY)
+        kind, command, argv = runner.describe_train(project_dir)
+        return start(workspace_root, params.project, kind, command, argv=argv)
+    dispatch = _require_executor(executors, EXEC_DISPATCH_TRAIN, TOOL_TRAIN_DEPLOY)
+    return dispatch(workspace_root, project_dir, params.project, params.target, detach=True)
+
+
+def _train_deploy(
+    root: Path | None, params: TrainDeployParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """起训（09 §4 train.deploy 行；staging→running 的执行体，R11：容器与否以 Spec
+    runtime.mode 为准，API 的 container 标记 M1 不覆盖 Spec）。
+
+    幂等：scope=deploy:{name}:{target}，同键回放同一 job_id（REQ-OPS-005）；
+    预检不过抛 10；起跑失败释放幂等键允许修好重试。
+    """
+    workspace_root = _require_root(root, TOOL_TRAIN_DEPLOY)
+    project_dir = workspace_root / "projects" / params.project
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(
+            f"工程不存在或没有 project.yaml：{params.project}",
+            hint="先完成工程生成（staging 链第①步）",
+        )
+    checks = _preflight_dicts(project_dir, params)
+    if params.preflight_only:
+        return {
+            "job_id": None,
+            "command": "",
+            "argv": [],
+            "preflight": checks,
+            "target": params.target,
+            "replayed": False,
+        }
+    failed = [check for check in checks if check["ok"] is False]
+    if failed:
+        first = failed[0]
+        raise FtwError(
+            f"预检未过：{first['code']}：{first['message']}",
+            code=runner.PREFLIGHT_EXIT,
+            hint=str(first.get("hint") or "按 checks 逐项修复"),
+        )
+    scope = f"deploy:{params.project}:{params.target}"
+    claimed, bound = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    if claimed and bound:
+        job = jobs.get_job(workspace_root, bound)
+        return {
+            "job_id": job.id,
+            "command": job.command,
+            "argv": list(job.argv or []),
+            "preflight": checks,
+            "target": params.target,
+            "replayed": True,
+        }
+    if not jobs.idempotency_claim(workspace_root, scope, params.idempotency_key):
+        raise FtwError("同一幂等键的部署正在处理", hint="稍后重试，或换一个 Idempotency-Key")
+    try:
+        started = _start_train(workspace_root, project_dir, params, executors)
+    except FtwError:
+        jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
+        raise
+    job_id = str(getattr(started, "id", ""))
+    jobs.idempotency_bind(workspace_root, scope, params.idempotency_key, job_id)
+    return {
+        "job_id": job_id,
+        "command": str(getattr(started, "command", "") or ""),
+        "argv": [str(item) for item in (getattr(started, "argv", None) or [])],
+        "preflight": checks,
+        "target": params.target,
+        "replayed": False,
+    }
+
+
+def _remote_alias(project_dir: Path, job: jobs.Job) -> str:
+    """远端任务的目标别名：派发时写进运行目录的 remote.json（deploy/dispatch 口径）。"""
+    if not job.run_dir:
+        raise FtwError(f"远端任务 {job.id} 没有运行目录", hint="用 ftflow status 查看")
+    path = project_dir / job.run_dir / "remote.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise FtwError(
+            f"读不到远端目标别名：{path}", hint="remote.json 在派发时写入，缺失时重新派发"
+        ) from exc
+    alias = payload.get("alias") if isinstance(payload, dict) else None
+    if not alias:
+        raise FtwError(f"{path.name} 里没有目标别名", hint="重新派发会补写 remote.json")
+    return str(alias)
+
+
+def _dispatch_stop(
+    workspace_root: Path, job: jobs.Job, params: TrainStopParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """停任务：远端任务走 dispatch_stop（按 remote.json 的别名），本机走 stop_job。"""
+    if job.kind == runner.KIND_TRAIN_REMOTE:
+        dispatch = _require_executor(executors, EXEC_DISPATCH_STOP, TOOL_TRAIN_STOP)
+        alias = _remote_alias(workspace_root / "projects" / job.project, job)
+        result = dict(dispatch(workspace_root, alias, job.id))
+        result.setdefault("signalled", True)
+        result.setdefault("forced", False)
+        return result
+    stop = _require_executor(executors, EXEC_STOP_JOB, TOOL_TRAIN_STOP)
+    return dict(stop(workspace_root, params.job_id, params.grace_s))
+
+
+def _train_stop(
+    root: Path | None, params: TrainStopParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """人工停止（R1 唯一杀进程出口）：幂等键 scope=stop:{job_id}，重放不二次发信号。"""
+    workspace_root = _require_root(root, TOOL_TRAIN_STOP)
+    job = jobs.get_job(workspace_root, params.job_id)
+    scope = f"stop:{params.job_id}"
+    claimed, _ = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    if claimed:
+        # 同键重放：任务状态以库为准，绝不再发信号（09 §4 stop 行）
+        current = jobs.get_job(workspace_root, params.job_id)
+        return {
+            "job_id": current.id,
+            "status": current.status,
+            "signalled": False,
+            "forced": False,
+        }
+    if not jobs.idempotency_claim(workspace_root, scope, params.idempotency_key):
+        raise FtwError("同一幂等键的停止正在处理", hint="稍后重试，或换一个 Idempotency-Key")
+    try:
+        result = _dispatch_stop(workspace_root, job, params, executors)
+    except FtwError:
+        jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
+        raise
+    jobs.idempotency_bind(workspace_root, scope, params.idempotency_key, job.id)
+    return {
+        "job_id": job.id,
+        "status": jobs.get_job(workspace_root, job.id).status,
+        "signalled": bool(result.get("signalled", True)),
+        "forced": bool(result.get("forced", False)),
+    }
+
+
+TOOL_REGISTRY: dict[str, ToolSpec] = {
+    TOOL_TASK_ANALYZE: ToolSpec(
+        name=TOOL_TASK_ANALYZE, tier="L1", params_model=TaskAnalyzeParams, handler=_task_analyze
+    ),
+    TOOL_SPEC_VALIDATE: ToolSpec(
+        name=TOOL_SPEC_VALIDATE, tier="L1", params_model=SpecValidateParams, handler=_spec_validate
+    ),
+    TOOL_JOB_STATUS: ToolSpec(
+        name=TOOL_JOB_STATUS, tier="L1", params_model=JobStatusParams, handler=_job_status
+    ),
+    TOOL_JOB_LOGS: ToolSpec(
+        name=TOOL_JOB_LOGS, tier="L1", params_model=JobLogsParams, handler=_job_logs
+    ),
+    TOOL_TRAIN_DIAGNOSE: ToolSpec(
+        name=TOOL_TRAIN_DIAGNOSE,
+        tier="L1",  # M1 只读部分（00 §4.6：diagnose 的评估部分属 L1）；自愈写延后
+        params_model=TrainDiagnoseParams,
+        handler=_train_diagnose,
+    ),
+    TOOL_CODE_GENERATE: ToolSpec(
+        name=TOOL_CODE_GENERATE,
+        tier="L3",
+        params_model=CodeGenerateParams,
+        handler=_code_generate,
+        # M1 例外（09 §4 / 08 §0 R1）：简报批准即含工程创建，无独立 code 卡片
+        # → 门禁认 approved 的 kind=brief 卡；11c 增量改码起换 kind=code。
+        approval_kind="brief",
+    ),
+    TOOL_TRAIN_DEPLOY: ToolSpec(
+        name=TOOL_TRAIN_DEPLOY,
+        tier="L3",
+        params_model=TrainDeployParams,
+        handler=_train_deploy,
+        approval_kind="deploy",
+    ),
+    TOOL_TRAIN_STOP: ToolSpec(
+        name=TOOL_TRAIN_STOP,
+        tier="L3",
+        params_model=TrainStopParams,
+        handler=_train_stop,  # R1 唯一杀进程出口；09 §3 未给 stop 定 kind → 不校验 kind
+        approval_kind=None,
+    ),
+}

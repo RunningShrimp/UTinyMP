@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import jobs, locks, runner
+from ftflow.core import chat, jobs, locks, runner
 from ftflow.core.errors import FtwError
 
 PID_DIR = "state/jobs"
@@ -31,6 +31,10 @@ PS_TIMEOUT = 5
 # 人工停止的宽限期：先 SIGTERM 让它自己收尾（存 checkpoint），超时才升级。
 STOP_GRACE_S = 10
 STOP_POLL_S = 0.2
+# 心跳超过这个年龄就当 worker 已死（worker 每 5 秒刷新，NFR-13 ≤10 秒）。
+HEARTBEAT_STALE_S = 120
+# podman stop 的客户端超时 = 优雅期 + 缓冲：别把 podman 客户端掐死在半路。
+PODMAN_STOP_EXTRA_TIMEOUT_S = 30
 
 
 @dataclass(frozen=True)
@@ -124,6 +128,34 @@ def _child_pgid(child: subprocess.Popen[bytes]) -> int:
         return child.pid
 
 
+def _terminal_refs(job: jobs.Job, status: str) -> list[str]:
+    """终态回填的证据路径（相对工作区）：run 目录五件套优先，日志兜底。"""
+    refs: list[str] = []
+    if job.run_dir:
+        base = f"projects/{job.project}/{job.run_dir}"
+        refs.append(f"{base}/summary.json")
+        if status == "failed":
+            refs.append(f"{base}/error.json")
+    if job.log_path:
+        refs.append(job.log_path)
+    return refs
+
+
+def notify_job_terminal(
+    root: Path, job_id: str, status: str, summary: str = "", refs: list[str] | None = None
+) -> None:
+    """supervisor → 会话域的终态回填钩子（唯一出口，T-M1-13）。
+
+    supervisor→core 是合法方向（§3.1）；钩子异常一律吞掉并记警告——
+    Job 状态迁移已落库，会话回填失败不能反过来影响它（§3.4 #3）。
+    只传值类型与路径，不传连接与大对象。
+    """
+    try:
+        chat.on_job_terminal(root, job_id=job_id, status=status, summary=summary, refs=refs)
+    except Exception as exc:  # 会话域故障（库损坏等）不影响 Job 终态本身
+        print(f"警告：任务 {job_id} 的会话终态回填失败：{exc}", file=sys.stderr)
+
+
 def start_detached(
     root: Path,
     name: str,
@@ -203,13 +235,45 @@ def _spawn_worker(root: Path, job_id: str, fds: tuple[int, ...]) -> subprocess.P
         raise FtwError(f"后台任务启动失败：{exc}", hint="检查 venv 里的 ftflow 是否可用") from exc
 
 
-def _note_orphan(root: Path, job: jobs.Job, info: PidInfo) -> None:
+def _file_age_s(path: Path) -> int | None:
+    """文件距今多少秒；拿不到 mtime 返回 None（不假装新鲜）。
+
+    用 mtime 不用心跳 JSON 里的 at 字段：mtime 由内核在写入时落定，不依赖
+    文件内容可解析（坏文件也能算年龄），同机读写也没有时钟偏差问题。
+    """
+    try:
+        return max(0, int(time.time() - path.stat().st_mtime))
+    except OSError:
+        return None
+
+
+def _heartbeat_says_dead(root: Path, job_id: str, info: PidInfo) -> bool:
+    """pid 复用探测：pid 文件说活、心跳说死时信心跳。
+
+    worker 每 5 秒刷新心跳（NFR-13）；两信号任一命中即按 worker 已死处理：
+    - 心跳里的 pid 与 pid 文件不一致 → pid 已被别的进程复用，旧 worker 没了；
+    - 心跳年龄超过 HEARTBEAT_STALE_S → worker 早就不该静默这么久。
+    心跳缺失但 pid 文件还新鲜时可能是启动竞态（pid 文件先落、首个心跳未写），
+    只有 pid 文件自己也超过容忍期才判死，保守不误杀刚起的任务。
+    """
+    beat = read_heartbeat(root, job_id)
+    if beat is None:
+        pid_file_age = _file_age_s(pid_path(root, job_id))
+        return pid_file_age is not None and pid_file_age > HEARTBEAT_STALE_S
+    beat_pid = beat.get("pid")
+    if isinstance(beat_pid, int) and beat_pid != info.pid:
+        return True
+    age = _file_age_s(heartbeat_path(root, job_id))
+    return age is not None and age > HEARTBEAT_STALE_S
+
+
+def _note_orphan(root: Path, job: jobs.Job, info: PidInfo, pgid: int) -> None:
     """worker 没了但训练进程组还活着：记事件、保持 running，并给出可查的提示。
 
     不杀孤儿（AGENTS R1），也不把任务标失败：训练还在跑，状态必须如实。
     """
     reason = (
-        f"worker 进程 {info.pid} 已消失，但训练进程组 pgid={info.pgid} 仍在运行；"
+        f"worker 进程 {info.pid} 已消失，但训练进程组 pgid={pgid} 仍在运行；"
         "按 R1 不杀进程，等待其自然结束"
     )
     last = jobs.last_event(root, job.id)
@@ -223,12 +287,12 @@ def _note_orphan(root: Path, job: jobs.Job, info: PidInfo) -> None:
             job.status,
             jobs.ACTOR_SYSTEM,
             reason,
-            {"pid": info.pid, "pgid": info.pgid},
+            {"pid": info.pid, "pgid": pgid},
         ),
     )
     print(
-        f"警告：任务 {job.id} 的 worker 已退出，但训练进程组 pgid={info.pgid} 还在跑；"
-        f"用 `ps -o pid,ppid,pgid,stat,command -g {info.pgid}` 查看，平台不会主动杀它。",
+        f"警告：任务 {job.id} 的 worker 已退出，但训练进程组 pgid={pgid} 还在跑；"
+        f"用 `ps -o pid,ppid,pgid,stat,command -g {pgid}` 查看，平台不会主动杀它。",
         file=sys.stderr,
     )
 
@@ -238,6 +302,7 @@ def reap(root: Path) -> list[jobs.Job]:
 
     worker 没了但训练进程组还在时，任务保持 running（只记事件）：
     训练还活着就不能说它失败，更不能杀它（AGENTS R1）。
+    拿不到真实退出码就不许说成功：终态 failed，但事件如实写「退出码未知」。
     """
     reaped: list[jobs.Job] = []
     for job in jobs.list_jobs(root, limit=100):
@@ -250,23 +315,41 @@ def reap(root: Path) -> list[jobs.Job]:
         info = read_pid_file(root, job.id)
         if info is None:
             continue
-        worker_alive = alive(info.pid)
-        group_alive_flag = group_alive(info.pgid) if info.pgid else False
+        # 旧格式 pid 文件只有 pid：worker 是组长（start_new_session），按 pgid=pid 探测。
+        pgid = info.pgid if info.pgid is not None else info.pid
+        worker_alive = alive(info.pid) and not _heartbeat_says_dead(root, job.id, info)
+        group_alive_flag = group_alive(pgid)
         if group_alive_flag and not worker_alive:
-            _note_orphan(root, job, info)
+            _note_orphan(root, job, info, pgid)
             continue
         if worker_alive or group_alive_flag:
             continue
         log_path = root / job.log_path
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as log:
-            log.write("\n[reap] 进程已消失但任务未收尾，标记 failed\n")
+            log.write(
+                "\n[reap] worker 失联且进程组已结束：终态 failed，退出码未知（不能确认成功）\n"
+            )
         try:
-            jobs.mark_finished(root, job.id, INTERNAL_EXIT)
+            # 9 只是 mark_finished 必填的占位值，语义以事件文案为准：退出码未知。
+            jobs.mark_finished(
+                root,
+                job.id,
+                INTERNAL_EXIT,
+                reason="worker 已失联，进程组自行结束，退出码未知（不能确认成功）",
+            )
         except FtwError:
             continue  # worker 刚好自己收尾了，状态已经落地
         path.unlink(missing_ok=True)
-        reaped.append(jobs.get_job(root, job.id))
+        finished = jobs.get_job(root, job.id)
+        notify_job_terminal(
+            root,
+            job.id,
+            finished.status,
+            summary="worker 已失联，进程组自行结束，退出码未知（不能确认成功）",
+            refs=_terminal_refs(finished, finished.status),
+        )
+        reaped.append(finished)
     return reaped
 
 
@@ -297,8 +380,63 @@ def group_members(pgid: int) -> list[int]:
     return members
 
 
+def _run_podman_stop(binary: str, job_id: str, grace_s: int) -> str | None:
+    """调一次 `podman stop --timeout <grace> <name>`；返回失败原因，None 表示成功。
+
+    --timeout 是给容器内进程的优雅期；客户端超时再加缓冲，别把 podman 自己
+    掐死在半路。容器名确定性来自 runner.container_name（与 run 时 --name 一致）。
+    """
+    try:
+        completed = subprocess.run(
+            [binary, "stop", "--timeout", str(max(0, grace_s)), runner.container_name(job_id)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(1, grace_s) + PODMAN_STOP_EXTRA_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"podman stop 失败：{exc}"
+    if completed.returncode != 0:
+        tail = (completed.stderr or completed.stdout or "").strip()[:200]
+        return f"podman stop 退出码 {completed.returncode}：{tail}"
+    return None
+
+
+def _stop_container_gracefully(root: Path, job: jobs.Job, grace_s: int) -> None:
+    """容器任务在发组信号前先让 podman 优雅停：SIGTERM 由运行时代理给容器内进程。
+
+    不先停容器的话，SIGKILL 只能杀掉 podman 客户端，容器里的训练还活着而锁已放。
+    失败不阻断后面的组杀兜底（那仍是最后一道），只留警告事件与日志。
+    真实 podman 行为（SIGTERM 代理、conmon 托管）需目标机验证，本机只保证调用序。
+    """
+    if not job.kind.endswith(".container"):
+        return
+    from ftflow.adapters import container
+
+    failure: str | None
+    try:
+        binary = container.podman()
+    except FtwError as exc:
+        failure = f"podman 不可用：{exc.message}"
+    else:
+        failure = _run_podman_stop(binary, job.id, grace_s)
+    if failure is None:
+        return
+    jobs.append_event(
+        root,
+        jobs.Event(
+            job.id,
+            job.status,
+            job.status,
+            jobs.ACTOR_SYSTEM,
+            f"容器优雅停止失败，继续组杀兜底：{failure}",
+        ),
+    )
+    print(f"警告：任务 {job.id} 的容器优雅停止失败：{failure}", file=sys.stderr)
+
+
 def stop_job(root: Path, job_id: str, grace_s: int = STOP_GRACE_S) -> dict[str, Any]:
-    """人工停一个后台任务：SIGTERM 进程组，宽限期后 SIGKILL，状态记 cancelled。
+    """人工停一个后台任务：容器先优雅停，再 SIGTERM 进程组，宽限期后 SIGKILL。
 
     这是**显式的人工命令**（`ftflow stop`），与 R1 不冲突：R1 禁止的是
     平台自发去杀在跑的训练；这里正是人明确要求停。
@@ -318,6 +456,7 @@ def stop_job(root: Path, job_id: str, grace_s: int = STOP_GRACE_S) -> dict[str, 
             hint="任务可能已结束；用 ftflow status 确认",
         )
     pgid = info.pgid or info.pid
+    _stop_container_gracefully(root, job, grace_s)
     signalled = False
     if group_alive(pgid):
         _signal_group(pgid, signal.SIGTERM)
@@ -329,14 +468,44 @@ def stop_job(root: Path, job_id: str, grace_s: int = STOP_GRACE_S) -> dict[str, 
     if group_alive(pgid):
         _signal_group(pgid, signal.SIGKILL)
         forced = True
+    # 宽限期内 worker 可能已抢先 mark_finished：cancel 只对未终态的任务做，
+    # 撞上终态时如实注明 already_finished，status 回填库里真实终态（别让 CLI 报「已取消」）。
+    final_status = jobs.get_job(root, job_id).status
+    if final_status not in {"queued", "running", "lost"}:
+        # worker 已自己收尾（写了 summary/状态），不能再盖一层 cancelled。
+        pid_path(root, job_id).unlink(missing_ok=True)
+        finished = jobs.get_job(root, job_id)
+        notify_job_terminal(
+            root,
+            job_id,
+            final_status,
+            summary=f"人工停止到达时任务已自行结束（{final_status}）",
+            refs=_terminal_refs(finished, final_status),
+        )
+        return {
+            "job_id": job_id,
+            "pgid": pgid,
+            "signalled": signalled,
+            "forced": forced,
+            "already_finished": True,
+            "status": final_status,
+        }
     jobs.cancel(root, job_id, "人工停止（ftflow stop）")
     pid_path(root, job_id).unlink(missing_ok=True)
     _mark_run_cancelled(root, job)
+    notify_job_terminal(
+        root,
+        job_id,
+        "cancelled",
+        summary="人工停止（ftflow stop）：进程已按宽限策略终止",
+        refs=_terminal_refs(job, "cancelled"),
+    )
     return {
         "job_id": job_id,
         "pgid": pgid,
         "signalled": signalled,
         "forced": forced,
+        "already_finished": False,
         "status": "cancelled",
     }
 

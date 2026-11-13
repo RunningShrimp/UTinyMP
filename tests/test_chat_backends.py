@@ -1,0 +1,333 @@
+"""ChatBackend Protocol + rule/llm 双实现（REQ-M1-003，T-M1-09）。
+
+对照基准：docs/design/agent-workflow/08-m1-scope.md §2/§3 与
+docs/adr/0016-planner-llm-provider.md 三条件分界。
+所有 LLM 路径用注入 stub caller，不打真实网络（门禁约束）。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from ftflow.agent.planner import (
+    ACTION_CONFIRM_BRIEF,
+    ACTION_DEPLOY,
+    ACTION_ESCALATE,
+    ACTION_LOGS,
+    ACTION_STATUS,
+    ACTION_STOP,
+    BRIEF_KEY,
+    DEFAULT_CONSTRAINT,
+    DEFAULT_NON_GOAL,
+    INTENT_ACTION,
+    INTENT_CONFIRM,
+    INTENT_OFF_TOPIC,
+    INTENT_PROVIDE_INFO,
+    INTENT_REVISE,
+    SLOT_ACCEPTANCE,
+    SLOT_BASE_MODEL,
+    SLOT_CONSTRAINT,
+    SLOT_DATA_PATH,
+    SLOT_NON_GOAL,
+    ChatBackend,
+    ChatBackendError,
+    ChatState,
+    LlmChatBackend,
+    RuleChatBackend,
+    build_backend,
+)
+from ftflow.core.errors import EXIT_CONFIG
+
+REQUIRED_THREE: dict[str, Any] = {
+    SLOT_DATA_PATH: "~/data/qa_200.jsonl",
+    SLOT_ACCEPTANCE: "loss < 2.0",
+    SLOT_BASE_MODEL: "Qwen2.5-0.5B",
+}
+ALL_FIVE: dict[str, Any] = {
+    **REQUIRED_THREE,
+    SLOT_CONSTRAINT: "本机跑 1 小时内",
+    SLOT_NON_GOAL: ["多语言"],
+}
+ASK_HISTORY: list[dict[str, Any]] = [{"role": "user", "content": "用客服问答数据微调个小模型"}]
+
+
+def _llm_config() -> dict[str, Any]:
+    return {
+        "provider": "openai",
+        "model": "test-model",
+        "base_url": "http://127.0.0.1:9/v1",
+        "api_key_env": None,
+    }
+
+
+def _failing_caller(prompt: str) -> str:
+    raise RuntimeError("连接失败")
+
+
+# --- 规则后端：澄清剧本 --------------------------------------------------------
+
+
+def test_req_m1_003_rule_backend_clarify_no_key() -> None:
+    """无配置 → 工厂返回 rule 后端；空槽位首轮出澄清问句（≤3 问，问数据位置）。"""
+    backend = build_backend(None, None)
+    assert backend.name == "rule"
+    assert isinstance(backend, ChatBackend)
+    turn = backend.turn(ChatState.DRAFTING, {}, [], "帮我微调一个自己的模型")
+    assert turn.intent == INTENT_OFF_TOPIC
+    assert turn.next_state == ChatState.CLARIFYING
+    assert "数据文件在哪" in turn.reply
+    assert turn.reply.count("？") <= 3
+    assert turn.actions == ()
+
+
+def test_req_m1_003_rule_slot_data_path() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], "数据在 ~/Desktop/service_qa_200.jsonl")
+    assert turn.intent == INTENT_PROVIDE_INFO
+    assert turn.slot_updates[SLOT_DATA_PATH] == "~/Desktop/service_qa_200.jsonl"
+
+
+def test_req_m1_003_rule_slot_base_model() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], "基座用 Qwen2.5-0.5B")
+    assert turn.slot_updates[SLOT_BASE_MODEL] == "Qwen2.5-0.5B"
+
+
+def test_req_m1_003_rule_slot_acceptance() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], "验收判据：loss < 2.0")
+    assert turn.slot_updates[SLOT_ACCEPTANCE] == "loss < 2.0"
+    turn2 = backend.turn(ChatState.CLARIFYING, {}, [], "exact-match>=0.6 就行")
+    assert turn2.slot_updates[SLOT_ACCEPTANCE] == "exact-match >= 0.6"
+
+
+def test_req_m1_003_rule_slot_constraint() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], "本机跑，1 小时内")
+    constraint = turn.slot_updates[SLOT_CONSTRAINT]
+    assert "本机跑" in constraint
+    assert "1 小时内" in constraint
+
+
+def test_req_m1_003_rule_slot_non_goal() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], "不做多语言，不改基座")
+    assert turn.slot_updates[SLOT_NON_GOAL] == ["多语言", "改基座"]
+
+
+# --- 跳过语义（08 §0 R6：只对约束/非目标生效，落显式默认并复述） ----------------
+
+
+def test_req_m1_003_rule_skip_defaults_and_restates() -> None:
+    backend = RuleChatBackend()
+    first = backend.turn(ChatState.CLARIFYING, dict(REQUIRED_THREE), ASK_HISTORY, "跳过")
+    assert first.slot_updates[SLOT_CONSTRAINT] == DEFAULT_CONSTRAINT
+    assert DEFAULT_CONSTRAINT in first.reply  # 复述确认
+    assert "非目标" in first.reply  # 还差非目标，未到 briefing
+    merged = {**REQUIRED_THREE, SLOT_CONSTRAINT: DEFAULT_CONSTRAINT}
+    second = backend.turn(ChatState.CLARIFYING, merged, ASK_HISTORY, "跳过")
+    assert second.slot_updates[SLOT_NON_GOAL] == DEFAULT_NON_GOAL
+    assert DEFAULT_NON_GOAL[0] in second.reply  # 复述确认
+    assert second.next_state == ChatState.BRIEFING
+    assert ACTION_CONFIRM_BRIEF in second.actions
+
+
+def test_req_m1_003_rule_skip_targeted_slot() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.CLARIFYING, dict(REQUIRED_THREE), ASK_HISTORY, "约束跳过")
+    assert turn.slot_updates[SLOT_CONSTRAINT] == DEFAULT_CONSTRAINT
+    merged = {**REQUIRED_THREE, SLOT_CONSTRAINT: DEFAULT_CONSTRAINT}
+    turn2 = backend.turn(ChatState.CLARIFYING, merged, ASK_HISTORY, "非目标：跳过")
+    assert turn2.slot_updates[SLOT_NON_GOAL] == DEFAULT_NON_GOAL
+
+
+def test_req_m1_003_rule_skip_rejected_on_required_slot() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.DRAFTING, {}, [], "跳过")
+    assert turn.intent == INTENT_PROVIDE_INFO
+    assert SLOT_DATA_PATH not in turn.slot_updates
+    assert "不能跳过" in turn.reply
+    assert "数据文件在哪" in turn.reply
+    assert turn.next_state == ChatState.CLARIFYING
+
+
+# --- 简报合成 ------------------------------------------------------------------
+
+
+def test_req_m1_003_rule_all_slots_direct_to_briefing() -> None:
+    backend = RuleChatBackend()
+    text = (
+        "数据在 ~/data/qa_200.jsonl，基座 Qwen2.5-0.5B，验收 loss<2.0，"
+        "本机跑 1 小时内，不做多语言"
+    )
+    turn = backend.turn(ChatState.CLARIFYING, {}, ASK_HISTORY, text)
+    assert turn.next_state == ChatState.BRIEFING
+    assert turn.actions == (ACTION_CONFIRM_BRIEF,)
+    assert "请确认" in turn.reply
+    brief = turn.slot_updates[BRIEF_KEY]
+    assert brief["background"] == "用客服问答数据微调个小模型"
+    assert "~/data/qa_200.jsonl" in brief["goal"]
+    assert "Qwen2.5-0.5B" in brief["goal"]
+    assert brief["non_goals"] == ["多语言"]
+    item = brief["acceptance"][0]
+    assert item["criterion"] == "eval loss < 2.0"
+    assert item["how_to_verify"] == "评测 loss 末值 < 2.0（experiments/exp-NNN/summary.json）"
+    # 08 §2 边界：drafting 一次给全五项也直达 briefing。
+    drafting = backend.turn(ChatState.DRAFTING, {}, ASK_HISTORY, text)
+    assert drafting.next_state == ChatState.BRIEFING
+
+
+def test_req_m1_003_rule_acceptance_unparsed_degrades() -> None:
+    backend = RuleChatBackend()
+    extracted = backend.turn(ChatState.CLARIFYING, {}, [], "验收：效果要好")
+    assert extracted.slot_updates[SLOT_ACCEPTANCE] == "效果要好"
+    slots = {**ALL_FIVE, SLOT_ACCEPTANCE: "效果要好"}
+    turn = backend.turn(ChatState.CLARIFYING, slots, ASK_HISTORY, "验收：效果要好")
+    item = turn.slot_updates[BRIEF_KEY]["acceptance"][0]
+    assert item["criterion"] == "训练成功完成"
+    assert "阈值未解析" in item["how_to_verify"]  # 显式标注
+    assert "效果要好" in item["how_to_verify"]  # 引用原文
+
+
+def test_req_m1_003_rule_conflict_keeps_new_and_notes_old() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(
+        ChatState.CLARIFYING, dict(REQUIRED_THREE), ASK_HISTORY, "改成 loss < 1.5"
+    )
+    assert turn.slot_updates[SLOT_ACCEPTANCE] == "loss < 1.5"
+    assert "以新值为准" in turn.reply
+    assert "loss < 2.0" in turn.reply  # 旧值留痕
+
+
+# --- 意图分流：off_topic / confirm / 动作词 / revise ----------------------------
+
+
+def test_req_m1_003_rule_off_topic_escalates_after_two() -> None:
+    backend = RuleChatBackend()
+    first = backend.turn(ChatState.CLARIFYING, {}, [], "今天天气怎么样")
+    assert first.intent == INTENT_OFF_TOPIC
+    assert first.actions == ()
+    history = [
+        {"role": "user", "content": "今天天气怎么样"},
+        {"role": "assistant", "content": first.reply, "intent": INTENT_OFF_TOPIC},
+    ]
+    second = backend.turn(ChatState.CLARIFYING, {}, history, "今天天气怎么样")
+    assert second.intent == INTENT_OFF_TOPIC
+    assert second.actions == (ACTION_ESCALATE,)
+
+
+def test_req_m1_003_rule_confirm_in_briefing() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.BRIEFING, dict(ALL_FIVE), ASK_HISTORY, "确认，可以")
+    assert turn.intent == INTENT_CONFIRM
+    assert turn.actions == (ACTION_CONFIRM_BRIEF,)
+    assert turn.next_state is None
+    assert BRIEF_KEY not in turn.slot_updates
+
+
+def test_req_m1_003_rule_action_words() -> None:
+    backend = RuleChatBackend()
+    stop = backend.turn(ChatState.RUNNING, {}, [], "停下")
+    assert stop.intent == INTENT_ACTION
+    assert ACTION_STOP in stop.actions
+    deploy = backend.turn(ChatState.CLARIFYING, {}, [], "开始部署吧")
+    assert deploy.actions == (ACTION_DEPLOY,)
+    inspect = backend.turn(ChatState.RUNNING, {}, [], "看下日志和状态")
+    assert ACTION_LOGS in inspect.actions
+    assert ACTION_STATUS in inspect.actions
+
+
+def test_req_m1_003_rule_revise_reopens_clarify() -> None:
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.BRIEFING, dict(ALL_FIVE), ASK_HISTORY, "不对，基座换一个")
+    assert turn.intent == INTENT_REVISE
+    assert turn.next_state == ChatState.CLARIFYING
+    assert "要改哪一项" in turn.reply
+
+
+# --- LlmChatBackend：三条件分界（ADR-0016） -------------------------------------
+
+
+def test_req_m1_003_llm_fallback_on_error() -> None:
+    rule = RuleChatBackend()
+    backend = LlmChatBackend(
+        provider="openai", model="test-model", fallback=rule, caller=_failing_caller
+    )
+    user_input = "数据在 ~/d/qa.jsonl"
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], user_input)
+    fallback_turn = rule.turn(ChatState.CLARIFYING, {}, [], user_input)
+    assert "已降级 rule" in turn.reply
+    assert turn.intent == fallback_turn.intent
+    assert turn.slot_updates == fallback_turn.slot_updates
+    assert turn.next_state == fallback_turn.next_state
+    assert turn.actions == fallback_turn.actions
+
+
+def test_req_m1_003_llm_invalid_schema_degrades() -> None:
+    rule = RuleChatBackend()
+    not_json = LlmChatBackend(
+        provider="p", model="m", fallback=rule, caller=lambda prompt: "好的，我来帮你训练！"
+    )
+    assert "已降级 rule" in not_json.turn(ChatState.CLARIFYING, {}, [], "你好").reply
+    bad_intent = LlmChatBackend(
+        provider="p",
+        model="m",
+        fallback=rule,
+        caller=lambda prompt: '{"intent": "execute_all", "slot_updates": {}, "reply": "好"}',
+    )
+    assert "已降级 rule" in bad_intent.turn(ChatState.CLARIFYING, {}, [], "你好").reply
+    unknown_slot = LlmChatBackend(
+        provider="p",
+        model="m",
+        fallback=rule,
+        caller=lambda prompt: '{"intent": "provide_info", '
+        '"slot_updates": {"hacking": "x"}, "reply": "好"}',
+    )
+    degraded = unknown_slot.turn(ChatState.CLARIFYING, {}, [], "你好")
+    assert "已降级 rule" in degraded.reply
+    assert "hacking" not in degraded.slot_updates
+
+
+def test_req_m1_003_llm_success_uses_llm_understanding() -> None:
+    payload = (
+        '{"intent": "provide_info", "slot_updates": {"base_model": "Qwen2.5-0.5B"}, '
+        '"reply": "已识别基座 Qwen2.5-0.5B"}'
+    )
+    backend = LlmChatBackend(
+        provider="p", model="m", fallback=RuleChatBackend(), caller=lambda prompt: payload
+    )
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], "就微调 Qwen2.5-0.5B 吧")
+    assert turn.intent == INTENT_PROVIDE_INFO
+    assert turn.slot_updates[SLOT_BASE_MODEL] == "Qwen2.5-0.5B"
+    assert "已识别基座" in turn.reply
+    assert "还差" in turn.reply  # 缺口提示由确定性代码补
+    assert "已降级" not in turn.reply
+
+
+# --- 工厂函数：三条件分界 --------------------------------------------------------
+
+
+def test_req_m1_003_factory_unconfigured_returns_rule() -> None:
+    assert build_backend(None).name == "rule"
+    assert build_backend({}).name == "rule"
+    assert build_backend({"provider": "p"}).name == "rule"  # 缺 model 同样视为未配置
+    assert build_backend(_llm_config(), "rule").name == "rule"  # 显式 rule 强制
+
+
+def test_req_m1_003_factory_configured_returns_llm() -> None:
+    backend = build_backend(_llm_config())
+    assert backend.name == "llm"
+    assert isinstance(backend, LlmChatBackend)
+
+
+def test_req_m1_003_llm_backend_unconfigured_error() -> None:
+    with pytest.raises(ChatBackendError) as explicit:
+        build_backend(None, "llm")
+    assert "distill.teacher" in (explicit.value.hint or "")
+    assert explicit.value.code == EXIT_CONFIG
+    with pytest.raises(ChatBackendError):
+        build_backend({"provider": "p"}, "llm")  # provider 有但 model 缺，同样报错
+    with pytest.raises(ChatBackendError):
+        LlmChatBackend(provider="", model="m")  # 直接构造空 provider 也拦

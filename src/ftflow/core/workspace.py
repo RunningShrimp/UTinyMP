@@ -7,12 +7,13 @@ import os
 import re
 import shutil
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from ftflow.core import jobs, vcs
+from ftflow.core import chat, jobs, vcs
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import generate_files
 from ftflow.core.spec import load_project
@@ -104,6 +105,8 @@ def init_workspace(root: Path, name: str, force: bool = False) -> tuple[Path, li
         if not path.exists():
             path.mkdir(parents=True)
             created.append(path)
+    # 会话域库：state/ 已在 WORKSPACE_DIRS，这里幂等建四表（09 §1 / ADR-0014）。
+    chat.init_store(root)
     return root, created
 
 
@@ -160,7 +163,10 @@ def _record_git_failure(path: Path, stage: str, reason: str) -> None:
         pass  # 连提示文件都写不了时不再抛错：生成流程不能因记录失败而中断
 
 
-def _build_project(target: Path, name: str, goal: str | None, model: str | None) -> None:
+def _build_project(
+    target: Path, name: str, goal: str | None, model: str | None,
+    brief: Mapping[str, Any] | None = None,
+) -> None:
     """在 target 下写出工程骨架、校验 Spec，并 git init + 首个 commit。"""
     template = TEMPLATE_YAML.read_text(encoding="utf-8").replace("__MODEL__", DEFAULT_MODEL)
     spec = yaml.safe_load(template)
@@ -168,6 +174,16 @@ def _build_project(target: Path, name: str, goal: str | None, model: str | None)
     spec["metadata"]["goal"] = goal or "未填写：改 project.yaml 的 metadata.goal，再重新生成"
     if model:
         spec["model"]["id"] = model
+    if isinstance(brief, Mapping) and brief:
+        # 简报是确认后的第一份事实源（ADR-0015）：对话流生成的工程要写进 Spec
+        # （§3.2 Spec 唯一事实源、T-M1-19 验收：project.yaml 含 /task/brief）。
+        # 按 Pydantic 字段序把 task 段插在 metadata 之后，YAML 可读。
+        ordered: dict[str, Any] = {}
+        for key, value in spec.items():
+            ordered[key] = value
+            if key == "metadata":
+                ordered["task"] = {"brief": dict(brief)}
+        spec = ordered
 
     for rel in PROJECT_DIRS:
         (target / rel).mkdir(parents=True, exist_ok=True)
@@ -189,10 +205,14 @@ def _build_project(target: Path, name: str, goal: str | None, model: str | None)
     _git_commit(target, "chore: 由 ftflow 生成工程骨架")
 
 
-def new_project(root: Path, name: str, goal: str | None, model: str | None) -> Path:
+def new_project(
+    root: Path, name: str, goal: str | None, model: str | None,
+    brief: Mapping[str, Any] | None = None,
+) -> Path:
     """按模板生成可独立运行的工程并 git init；已存在则拒绝，不覆盖。
 
     先在临时目录里造好再原子改名，任何一步失败都不留半成品工程（US-GEN-001）。
+    brief 是确认后的任务简报（ADR-0015）：给了就写进 /task/brief（§3.2）。
     """
     validate_project_name(name)
     projects_dir = root / "projects"
@@ -203,7 +223,7 @@ def new_project(root: Path, name: str, goal: str | None, model: str | None) -> P
     temp = projects_dir / f"{TEMP_PROJECT_PREFIX}{name}-{os.getpid()}"
     _cleanup_temp(temp, projects_dir)
     try:
-        _build_project(temp, name, goal, model)
+        _build_project(temp, name, goal, model, brief=brief)
         os.replace(temp, target)
     except BaseException:
         _cleanup_temp(temp, projects_dir)
