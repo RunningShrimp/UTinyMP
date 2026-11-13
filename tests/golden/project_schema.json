@@ -261,6 +261,62 @@
       "title": "DistillVerify",
       "type": "object"
     },
+    "EfficiencySpec": {
+      "additionalProperties": false,
+      "description": "效率开关（ADR-0015 增补，11a）：None = 由选型器默认决定，显式值覆盖推荐。",
+      "properties": {
+        "liger": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Liger"
+        },
+        "flash_attn": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Flash Attn"
+        },
+        "packing": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Packing"
+        },
+        "offload_optimizer": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Offload Optimizer"
+        }
+      },
+      "title": "EfficiencySpec",
+      "type": "object"
+    },
     "EvaluationSpec": {
       "additionalProperties": false,
       "properties": {
@@ -324,6 +380,35 @@
         }
       },
       "title": "JudgeSpec",
+      "type": "object"
+    },
+    "LoraSpec": {
+      "additionalProperties": false,
+      "description": "LoRA/QLoRA 的挂载配置（ADR-0015 增补，11a）。\n\n默认 rank=16/alpha=32/all_linear 是 efficient-training §3.2 的实证结论\n（rank 8-16 够用、全线性层挂载追平全参）；ge=1 是边界下限（§2.4）。",
+      "properties": {
+        "rank": {
+          "default": 16,
+          "minimum": 1,
+          "title": "Rank",
+          "type": "integer"
+        },
+        "alpha": {
+          "default": 32,
+          "minimum": 1,
+          "title": "Alpha",
+          "type": "integer"
+        },
+        "target_modules": {
+          "default": "all_linear",
+          "enum": [
+            "all_linear",
+            "attention"
+          ],
+          "title": "Target Modules",
+          "type": "string"
+        }
+      },
+      "title": "LoraSpec",
       "type": "object"
     },
     "Metadata": {
@@ -716,6 +801,21 @@
           "additionalProperties": true,
           "title": "Hyperparameters",
           "type": "object"
+        },
+        "efficiency": {
+          "$ref": "#/$defs/EfficiencySpec"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target"
         }
       },
       "required": [
@@ -755,6 +855,25 @@
           ],
           "title": "Backend",
           "type": "string"
+        },
+        "precision": {
+          "anyOf": [
+            {
+              "enum": [
+                "bf16",
+                "fp16"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Precision"
+        },
+        "lora": {
+          "$ref": "#/$defs/LoraSpec"
         }
       },
       "title": "TrainingStep",

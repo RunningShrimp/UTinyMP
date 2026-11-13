@@ -166,16 +166,45 @@ class ModelSpec(Strict):
     source: Literal["modelscope", "hf", "local", "http"] = "modelscope"
 
 
+class LoraSpec(Strict):
+    """LoRA/QLoRA 的挂载配置（ADR-0015 增补，11a）。
+
+    默认 rank=16/alpha=32/all_linear 是 efficient-training §3.2 的实证结论
+    （rank 8-16 够用、全线性层挂载追平全参）；ge=1 是边界下限（§2.4）。
+    """
+
+    rank: int = Field(default=16, ge=1)
+    alpha: int = Field(default=32, ge=1)
+    target_modules: Literal["all_linear", "attention"] = "all_linear"
+
+
+class EfficiencySpec(Strict):
+    """效率开关（ADR-0015 增补，11a）：None = 由选型器默认决定，显式值覆盖推荐。"""
+
+    liger: bool | None = None
+    flash_attn: bool | None = None
+    packing: bool | None = None
+    offload_optimizer: bool | None = None
+
+
 class TrainingStep(Strict):
     task: Literal["sft", "dpo", "grpo"] = "sft"
     method: Literal["full", "lora", "qlora"] = "qlora"
     backend: Literal["llamafactory", "unsloth"] = "llamafactory"
+    # precision/lora 是 11a 选型器的写入目标（ADR-0015 增补）：缺省 = 未选型，
+    # 旧 YAML 零影响；生成器暂不消费（接线归下一批）。
+    precision: Literal["bf16", "fp16"] | None = None
+    lora: LoraSpec = Field(default_factory=LoraSpec)
 
 
 class TrainingSpec(Strict):
     steps: list[TrainingStep] = Field(min_length=1)
     backend_options: dict[str, Any] = Field(default_factory=dict)
     hyperparameters: dict[str, Any] = Field(default_factory=dict)
+    # efficiency/target 是 11a 选型器的写入目标（ADR-0015 增补）：
+    # target 记选型依据的目标机 alias，None = 本机。
+    efficiency: EfficiencySpec = Field(default_factory=EfficiencySpec)
+    target: str | None = None
 
 
 class JudgeSpec(Strict):

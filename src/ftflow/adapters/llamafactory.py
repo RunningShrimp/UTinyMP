@@ -2,6 +2,10 @@
 
 引擎装在哪个环境由 `FTFLOW_LLAMAFACTORY` 决定；默认从 PATH 找 `llamafactory-cli`。
 引擎名与配方路径都放在这一层：core 不该硬编码引擎名（AGENTS §3.3 #1 的 fitness check）。
+
+能力声明首次落成数据结构 `ADAPTER_CAPABILITIES`（03-selector §3）：
+task×method×precision×quantization×accelerator 的支持矩阵 + 不支持原因模板 +
+跨维组合（如 qlora×mps）的拒绝表；method_problem 等判定消费这张表，不另写分支。
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ import os
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -176,23 +181,109 @@ def method_of_recipe(recipe: dict[str, Any]) -> str | None:
     return None
 
 
+@dataclass(frozen=True)
+class Capability:
+    """能力表的一个格子：支不支持、不支持时的原因模板、依赖哪些包。
+
+    reason_template 里的 {value} 会被替换成具体取值；requires_packages 非空表示
+    该取值还要这些包在训练环境里才能跑（如 QLoRA 的 4 位量化）。
+    """
+
+    supported: bool = True
+    reason_template: str = ""
+    requires_packages: tuple[str, ...] = ()
+    packages_note: str = field(default="")
+
+
+# 能力矩阵（03-selector §3）：本版仅 sft（R6）；QLoRA 需要 bitsandbytes；
+# 引擎本身对 cuda/mps/cpu 都能跑，方法×加速器的冲突在 UNSUPPORTED_COMBINATIONS。
+ADAPTER_CAPABILITIES: dict[str, dict[str, Capability]] = {
+    "task": {
+        "sft": Capability(),
+        "dpo": Capability(
+            supported=False,
+            reason_template="本版 adapter 仅支持 sft：task={value} 走 ADR 另立里程碑"
+                            "（PRD §5.3 #1）",
+        ),
+        "grpo": Capability(
+            supported=False,
+            reason_template="本版 adapter 仅支持 sft：task={value} 走 ADR 另立里程碑"
+                            "（PRD §5.3 #1）",
+        ),
+    },
+    "method": {
+        "full": Capability(),
+        "lora": Capability(),
+        "qlora": Capability(requires_packages=(QLORA_PACKAGE,), packages_note="4 位量化"),
+    },
+    "precision": {
+        # 精度的硬件条件（CC≥8.0 等）由选型器 R3 判；引擎层 bf16/fp16 都接。
+        "bf16": Capability(),
+        "fp16": Capability(),
+    },
+    "quantization": {
+        "none": Capability(),
+        "nf4": Capability(requires_packages=(QLORA_PACKAGE,), packages_note="4 位量化"),
+    },
+    "accelerator": {
+        "cuda": Capability(),
+        "mps": Capability(),
+        "cpu": Capability(),
+    },
+    "backend": {
+        KIND: Capability(),
+        "unsloth": Capability(
+            supported=False,
+            reason_template="backend={value} 排 M8 专项评估（efficient-training §2.3 P2），"
+                            "本版未接入",
+        ),
+    },
+}
+
+# 跨维组合拒绝表（03-selector §3 R2④）：单维都支持、组合起来跑不了的才进这里。
+UNSUPPORTED_COMBINATIONS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("method", "qlora", "accelerator", "mps",
+     "qlora 在 MPS 上不可用：bitsandbytes 无 MPS 后端（03-selector §3 R2④）"),
+    ("backend", "unsloth", "accelerator", "mps",
+     "backend=unsloth 在 MPS 上不可用：无 MPS 后端（03-selector §3 R2④）"),
+)
+
+
+def capability_problem(dimension: str, value: str) -> str | None:
+    """查能力表：不支持给原因；表里没登记的值返回 None（不是本表管的事）。"""
+    entry = ADAPTER_CAPABILITIES.get(dimension, {}).get(value)
+    if entry is None or entry.supported:
+        return None
+    return entry.reason_template.format(value=value)
+
+
+def combination_problem(dimensions: dict[str, str]) -> str | None:
+    """查跨维组合（如 method=qlora × accelerator=mps）；无冲突返回 None。"""
+    for dim_a, value_a, dim_b, value_b, reason in UNSUPPORTED_COMBINATIONS:
+        if dimensions.get(dim_a) == value_a and dimensions.get(dim_b) == value_b:
+            return reason
+    return None
+
+
 def method_problem(method: str) -> str | None:
     """这个微调方式在当前引擎环境里跑不了就说清楚；没问题返回 None。
 
-    只认 QLoRA 缺 bitsandbytes 这一种——它是唯一「方法本身跑不起来」的情况，
-    其余环境问题留给引擎自己报。
+    消费能力表：只有 requires_packages 里缺包的（现只有 QLoRA 缺 bitsandbytes
+    ——唯一「方法本身跑不起来」的情况）报环境问题；表内其余判定（task/组合冲突）
+    属能力边界，由 capability_problem/combination_problem 供组合根调用，
+    不混进这个环境探测，行为与本表引入前一致。
     """
-    if method != "qlora":
+    entry = ADAPTER_CAPABILITIES["method"].get(method)
+    if entry is None or not entry.requires_packages:
         return None
     interpreter = engine_python()
     if interpreter is None:
         return None
-    if _has_module(interpreter, QLORA_PACKAGE) is not False:
+    missing = [pkg for pkg in entry.requires_packages if _has_module(interpreter, pkg) is False]
+    if not missing:
         return None
-    return (
-        f"qlora 需要 {QLORA_PACKAGE}（4 位量化），"
-        f"但训练环境 {interpreter} 里没有装"
-    )
+    note = f"（{entry.packages_note}）" if entry.packages_note else ""
+    return f"{method} 需要 {'、'.join(missing)}{note}，但训练环境 {interpreter} 里没有装"
 
 
 def engine_present() -> bool:

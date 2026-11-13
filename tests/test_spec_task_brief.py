@@ -154,3 +154,72 @@ def test_adr_0015_project_schema_matches_golden() -> None:
         )
     )
     pytest.fail(f"Project schema 与 golden 不一致（变更走 ADR）:\n{diff}")
+
+
+# ---------------------------------------------------------------------------
+# 增补（2026-11-13）：11a Spec 扩展（precision / lora / efficiency / target）
+# ---------------------------------------------------------------------------
+
+
+def with_training(training: dict[str, Any]) -> dict[str, Any]:
+    """换掉 training 段的最小合法 Spec。"""
+    return minimal(training=training)
+
+
+def test_adr_0015_ext_new_fields_default_and_accepted() -> None:
+    """五组新字段全缺省合法；显式值也合法；旧 YAML（不带新字段）零影响。"""
+    assert validate_mapping(minimal()) == []
+    raw = with_training({
+        "steps": [{
+            "task": "sft",
+            "method": "qlora",
+            "backend": "llamafactory",
+            "precision": "bf16",
+            "lora": {"rank": 16, "alpha": 32, "target_modules": "all_linear"},
+        }],
+        "efficiency": {"liger": True, "flash_attn": True, "packing": True},
+        "target": "gpu-box",
+    })
+    assert validate_mapping(raw) == []
+    project = Project.model_validate(raw)
+    step = project.training.steps[0]
+    assert step.precision == "bf16"
+    assert (step.lora.rank, step.lora.alpha, step.lora.target_modules) == (16, 32, "all_linear")
+    assert project.training.efficiency.liger is True
+    assert project.training.efficiency.offload_optimizer is None
+    assert project.training.target == "gpu-box"
+
+
+def test_adr_0015_ext_defaults_when_absent() -> None:
+    """不带新字段的旧 Spec：lora 默认 rank16/alpha32，efficiency 全 None，target None。"""
+    project = Project.model_validate(minimal())
+    step = project.training.steps[0]
+    assert step.precision is None
+    assert (step.lora.rank, step.lora.alpha) == (16, 32)
+    assert project.training.efficiency.model_dump() == {
+        "liger": None,
+        "flash_attn": None,
+        "packing": None,
+        "offload_optimizer": None,
+    }
+    assert project.training.target is None
+
+
+def test_adr_0015_ext_unknown_lora_field_rejected() -> None:
+    """Strict：lora 未知字段按 JSON Pointer 报错，不静默吞掉。"""
+    raw = with_training({"steps": [{"lora": {"rank": 16, "dropout": 0.1}}]})
+    errors = validate_mapping(raw)
+    assert [e.loc for e in errors] == ["/training/steps/0/lora/dropout"]
+
+
+def test_adr_0015_ext_unknown_efficiency_field_rejected() -> None:
+    raw = with_training({"steps": [{}], "efficiency": {"galore": True}})
+    assert [e.loc for e in validate_mapping(raw)] == ["/training/efficiency/galore"]
+
+
+def test_adr_0015_ext_invalid_precision_and_lora_rejected() -> None:
+    """precision 只收 bf16/fp16；rank/alpha 有 ge=1 下限。"""
+    bad_precision = with_training({"steps": [{"precision": "fp8"}]})
+    assert any(e.loc == "/training/steps/0/precision" for e in validate_mapping(bad_precision))
+    bad_rank = with_training({"steps": [{"lora": {"rank": 0}}]})
+    assert any(e.loc == "/training/steps/0/lora/rank" for e in validate_mapping(bad_rank))
