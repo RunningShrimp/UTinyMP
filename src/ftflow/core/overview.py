@@ -22,7 +22,6 @@ from ftflow.core.spec import load_project
 LOW_DISK_BYTES = 10 * 1024**3
 RECENT_RUNS = 5
 JOB_SCAN_LIMIT = 50
-EXIT_CONFIG = 2
 
 
 def _spec_summary(project_dir: Path) -> dict[str, Any]:

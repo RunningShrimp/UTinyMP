@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import time
@@ -92,6 +93,14 @@ def test_daemon_start_is_idempotent(tmp_path: Path) -> None:
         assert again["pid"] == first["pid"]
     finally:
         daemon.stop(root)
+
+
+def test_reap_child_collects_exited_child_without_zombie() -> None:
+    """stop 收尾必须真收尸：WNOHANG 扑空要轮询，不留僵尸让 alive() 永远报活。"""
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.exit(0)"])
+    daemon._reap_child(child.pid)  # 内部轮询到 waitpid 收走为止
+    with pytest.raises(ProcessLookupError):
+        os.kill(child.pid, 0)  # 不是僵尸：pid 已彻底消失
 
 
 def test_daemon_adopts_running_job_without_restart(tmp_path: Path) -> None:

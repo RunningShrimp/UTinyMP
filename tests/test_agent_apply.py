@@ -17,6 +17,8 @@ import yaml
 
 from ftflow.agent import apply as apply_module
 from ftflow.cli.main import main
+from ftflow.core import jobs
+from ftflow.core.errors import FtwError
 
 PROPOSAL = "cleaning-v1.yaml"
 
@@ -115,6 +117,38 @@ def test_apply_snapshots_old_spec_and_dataset(
     snapshot = Path(_audit(demo)[0]["snapshot"])
     assert (snapshot / "project.yaml").is_file()
     assert (snapshot / "datasets" / "validated" / "train.jsonl").is_file()
+
+
+def test_snapshot_same_proposal_twice_keeps_both(demo: Path) -> None:
+    """同一提案重复 apply 不覆盖旧快照：两个快照目录都在、内容各自完整（AGENTS §6.7 #6）。"""
+    assert main(["agent", "data", "demo", "--plan"]) == 0
+    plan = apply_module.plan_apply(demo, PROPOSAL)
+    first = Path(apply_module._snapshot(demo, plan))
+    second = Path(apply_module._snapshot(demo, plan))
+    assert first != second
+    assert first.name == plan.proposal_id
+    assert second.name.startswith(f"{plan.proposal_id}-")
+    assert (first / "project.yaml").is_file()
+    assert (second / "project.yaml").is_file()
+
+
+def test_execute_apply_fails_before_writing_when_concurrent(demo: Path, workspace: Path) -> None:
+    """有 run 在跑时，apply 在动 Spec 之前就失败：project.yaml 一个字节都不变（退出码 17）。"""
+    assert main(["agent", "data", "demo", "--plan"]) == 0
+    job_id = jobs.next_id()
+    jobs.create_job(workspace, job_id, "demo", "data.build", "x", "state/logs/x.log")
+    jobs.mark_running(workspace, job_id)
+    spec_before = (demo / "project.yaml").read_bytes()
+    plan = apply_module.plan_apply(demo, PROPOSAL)
+    with pytest.raises(FtwError) as caught:
+        apply_module.execute_apply(
+            workspace,
+            demo,
+            plan,
+            apply_module.ApplyOptions(yes=True, stream_out=io.StringIO()),
+        )
+    assert caught.value.code == 17
+    assert (demo / "project.yaml").read_bytes() == spec_before
 
 
 def test_apply_unknown_proposal_fails(demo: Path, capsys: pytest.CaptureFixture[str]) -> None:

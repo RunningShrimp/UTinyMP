@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -274,6 +275,9 @@ class FakeRemote:
                 return done(json.dumps({"running": False, "pid": 0, "port": 0}))
             return done(json.dumps({"running": True, "pid": 4321, "port": 41234,
                                     "version": self.version, "build": self.build}))
+        # 健康检查命令（remote._health_ok 的内嵌远端代码）：新实现走 http.client。
+        if "http.client" in command and "/health" in command:
+            return done('{"ok": true, "version": "0.1.0"}')
         if "urllib.request" in command:
             return done('{"ok": true, "version": "0.1.0"}')
         if "nohup" in command:
@@ -765,8 +769,9 @@ def test_agent_call_goes_through_remote_python(monkeypatch: pytest.MonkeyPatch) 
 
     assert payload["id"] == "job-1"
     command = calls[0][-1]
-    assert "python3.12" in command and "urllib.request.Request" in command
-    assert "http://127.0.0.1:41000/jobs" in command
+    # 健康检查/调用脚本统一走 http.client + 字面量回环主机（安全加固后的口径）。
+    assert "python3.12" in command and "http.client.HTTPConnection" in command
+    assert "127.0.0.1" in command and "41000" in command and "'/jobs'" in command
 
 
 def test_agent_call_without_port_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -941,3 +946,131 @@ def test_cli_target_test_asks_for_confirmation(
     assert main(["target", "test", "lab"]) == 18
 
     assert "SHA256:" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# 纵深防御：gpu 值进远端 shell 前必须被 quote（Spec pattern 之外的第二层）
+# ---------------------------------------------------------------------------
+
+
+def test_remote_gpu_devices_quotes_the_pattern(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gpu 值拼进 find 命令前要 shlex.quote：引号 breakout 拼不出第二条命令。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    target = remote.get_remote(workspace, "gpu")
+    seen: list[list[str]] = []
+
+    def fake_run(argv, timeout=None):
+        seen.append(argv)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+
+    evil = "0'; rm -rf /"
+    remote.remote_gpu_devices(target, evil)
+
+    command = seen[0][-1]
+    # 构造性断言：模式整体被 shlex.quote 成单个 shell 词，引号 breakout 不成立。
+    pattern = f"nvidia{evil} nvidiactl nvidia-uvm nvidia-uvm-tools"
+    assert f"-name {shlex.quote(pattern)}" in command
+
+
+def test_remote_gpu_devices_all_stays_unquoted(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """正常值不被 quote 改坏：gpu=all 的探测命令与既有行为一致。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    target = remote.get_remote(workspace, "gpu")
+    seen: list[list[str]] = []
+
+    def fake_run(argv, timeout=None):
+        seen.append(argv)
+        return SimpleNamespace(returncode=0, stdout="/dev/nvidia0\n", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    assert remote.remote_gpu_devices(target, "all") == ["/dev/nvidia0"]
+    # shlex.quote 对 * 会加引号，与旧实现手工加的引号等价。
+    assert f"-name {shlex.quote('nvidia*')}" in seen[0][-1]
+
+
+def test_gpu_probe_quotes_device_args(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CDI 探测命令：device_args 逐个 quote，含引号的 gpu 值拼不出第二条命令。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    target = remote.get_remote(workspace, "gpu")
+    seen: list[list[str]] = []
+
+    def fake_run(argv, timeout=None):
+        seen.append(argv)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    evil_arg = "nvidia.com/gpu=0'; rm -rf /"
+    remote._gpu_probe(target, "ftflow-train:0.1", ["--device", evil_arg])
+
+    command = seen[0][-1]
+    assert f"--device {shlex.quote(evil_arg)}" in command
+    assert shlex.quote("ftflow-train:0.1") in command
+
+
+# ---------------------------------------------------------------------------
+# systemd unit 与登记文件的纵深
+# ---------------------------------------------------------------------------
+
+
+def test_systemd_unit_quotes_python_path() -> None:
+    """python 路径带空格也不被 ExecStart 拆散：API pattern 之外的第二层。"""
+    unit = remote.systemd_unit("/opt/my tools/python3.12", 43210)
+    assert "ExecStart='/opt/my tools/python3.12' -m ftflow.agent.service" in unit
+
+
+def test_corrupt_remotes_file_raises_config_error(workspace: Path) -> None:
+    """损坏的登记文件要报可定位的 FtwError（退 2），不许裸抛 JSONDecodeError。"""
+    path = workspace / "state" / "remotes.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(FtwError) as caught:
+        remote.list_remotes(workspace)
+    assert caught.value.code == 2
+    assert "remotes.json" in caught.value.message
+    assert "remotes.json" in (caught.value.hint or "")
+    with pytest.raises(FtwError):
+        remote.get_remote(workspace, "lab")
+
+
+def test_remotes_file_toplevel_must_be_an_object(workspace: Path) -> None:
+    """合法 JSON 但不是对象（如被写成数组）同样按损坏处理。"""
+    path = workspace / "state" / "remotes.json"
+    path.write_text("[]", encoding="utf-8")
+    with pytest.raises(FtwError) as caught:
+        remote.list_remotes(workspace)
+    assert caught.value.code == 2
+
+
+def test_write_is_atomic_and_leaves_no_temp_files(workspace: Path) -> None:
+    """写完的文件可 json 解析、权限 0600，同目录不残留临时文件。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5", "rs", key="/k")
+    remote.add_remote(workspace, "gpu", "10.0.0.6", "rs")
+    state_dir = workspace / "state"
+    payload = json.loads((state_dir / "remotes.json").read_text(encoding="utf-8"))
+    assert set(payload) == {"lab", "gpu"}
+    mode = (state_dir / "remotes.json").stat().st_mode & 0o777
+    assert mode == 0o600
+    # chat.db（及 WAL 伴生文件）由 workspace init 建的会话域库（ADR-0014），不是写残留
+    leftovers = [
+        p
+        for p in state_dir.iterdir()
+        if p.name not in {"remotes.json", "chat.db", "chat.db-wal", "chat.db-shm"}
+    ]
+    assert leftovers == []
+
+
+def test_unknown_alias_raises_remote_not_found(workspace: Path) -> None:
+    """404 判据换成异常类型：get_remote 是「目标不存在」的类型化抛点。"""
+    with pytest.raises(remote.RemoteNotFound) as caught:
+        remote.get_remote(workspace, "nope")
+    assert isinstance(caught.value, FtwError)
+    assert caught.value.code == 2
+    with pytest.raises(remote.RemoteNotFound):
+        remote.remove_remote(workspace, "nope")

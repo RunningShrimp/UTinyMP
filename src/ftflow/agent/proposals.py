@@ -20,7 +20,7 @@ from typing import Any
 
 import yaml
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.profile import PROFILE_PATH
 from ftflow.core.spec import Project, load_project
 from ftflow.core.workspace import agent_home
@@ -32,7 +32,6 @@ PIPELINE_PATH = "pipelines/data_pipeline.yaml"
 API_VERSION = "ftflow.dev/v1"
 PIPELINE_API_VERSION = "ftflow/v1"
 MODE = "rule"
-EXIT_CONFIG = 2
 # 删除类步骤：会少行，所以必须走审批（AGENTS §2.6 R4）。
 DELETING_STEPS = frozenset({"dedupe", "quality_filter"})
 # 去重参数只写 build_data.py 真正认的：它按整行 sha256 精确去重，不吃阈值。

@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import shutil
@@ -29,7 +30,7 @@ from urllib.parse import urlparse
 
 import yaml
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_SOURCE, FtwError
 from ftflow.core.importer import write_sources_lock
 from ftflow.core.workspace import agent_audit_path
 
@@ -44,9 +45,6 @@ CHUNK_BYTES = 65536
 # 重复率保留 4 位小数：够看趋势，又不假装精确。
 RATE_DECIMALS = 4
 HTTP_TIMEOUT_S = 60
-EXIT_CONFIG = 2
-EXIT_SOURCE = 4
-EXIT_APPROVAL = 6
 SOURCE_TYPES = ("local", "http", "modelscope")
 SOURCE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 # raw 是导入数据的保留 id，收集来源不能占用。
@@ -188,8 +186,39 @@ def _local_size(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
 
 
+def _validate_http_source(url: str) -> None:
+    """SSRF 守卫：网络来源仅允许 http(s) 且拒绝回环/私网/链路本地目标。
+
+    `file://` 走本地读取（无网络面），同样放行；文本校验不覆盖「域名解析到
+    私网 IP」的情况，需要更严的出口管控时在部署层加代理。
+    """
+    parsed = urlparse(url)
+    if parsed.scheme == "file":
+        return
+    if parsed.scheme not in ("http", "https"):
+        raise FtwError(
+            f"HTTP 来源只允许 http/https：{url}",
+            code=EXIT_CONFIG,
+            hint="改用 https 指向公开数据源，或换 modelscope 来源类型",
+        )
+    host = parsed.hostname or ""
+    if host == "localhost" or host.endswith(".local"):
+        raise FtwError(
+            f"HTTP 来源拒绝本机地址：{url}", code=EXIT_CONFIG, hint="本地文件用 local 来源类型"
+        )
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if address.is_loopback or address.is_private or address.is_link_local or address.is_reserved:
+        raise FtwError(
+            f"HTTP 来源拒绝私网地址：{url}", code=EXIT_CONFIG, hint="私网文件用 local 来源类型"
+        )
+
+
 def _http_size(url: str) -> int | None:
     """HTTP 头里的 Content-Length；拿不到就是未知，不猜。"""
+    _validate_http_source(url)
     request = urllib.request.Request(url, method="HEAD")
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
@@ -247,6 +276,7 @@ def _collect_local(spec: SourceSpec, target: Path, base: Path) -> None:
 
 def _collect_http(spec: SourceSpec, target: Path, limit: int) -> None:
     """HTTP 来源：流式下载，边下边卡上限，超了就中止并删半成品。"""
+    _validate_http_source(spec.url)
     target.mkdir(parents=True, exist_ok=True)
     name = Path(urlparse(spec.url).path).name or "download.bin"
     destination = target / name

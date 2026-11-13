@@ -230,6 +230,31 @@ def test_wrap_script_rejects_missing_script(tmp_path: Path) -> None:
     assert caught.value.code == 4
 
 
+def test_wrap_script_rejects_unsafe_script_name(tmp_path: Path) -> None:
+    """文件名要能安全拼进包装器模板：含引号的脚本名直接拒绝，不产出语法坏的 train.py。"""
+    init_workspace(tmp_path, "ws")
+    script = tmp_path / 'in"j.sh'
+    script.write_text(SCRIPT, encoding="utf-8")
+    project = tmp_path / "projects" / "wrapped"
+    with pytest.raises(FtwError) as caught:
+        importer.wrap_script(project, script)
+    assert caught.value.code == 4
+    assert "字母、数字、点、下划线" in (caught.value.hint or "")
+    assert not (project / "train" / "train.py").exists()
+
+
+def test_wrap_script_accepts_safe_special_names(tmp_path: Path) -> None:
+    """合法字符（点、下划线、连字符）照常通过：包装器里的字面量要能 parse。"""
+    init_workspace(tmp_path, "ws")
+    script = tmp_path / "my_train-v2.final.sh"
+    script.write_text(SCRIPT, encoding="utf-8")
+    project = tmp_path / "projects" / "wrapped"
+    importer.wrap_script(project, script)
+    wrapper = (project / "train" / "train.py").read_text(encoding="utf-8")
+    compile(wrapper, "train.py", "exec")
+    assert "original_my_train-v2.final.sh" in wrapper
+
+
 def test_wrap_script_reports_missing_fields(tmp_path: Path) -> None:
     """解析不到的字段要如实记下来，不能瞎填。"""
     init_workspace(tmp_path, "ws")

@@ -21,7 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, EXIT_PARSE, EXIT_SOURCE, FtwError
 from ftflow.core.spec import Project, load_project
 
 PROFILE_PATH = "reports/profile.json"
@@ -39,9 +39,6 @@ MAX_DEPTH = 3
 # 必须和管线用同一把尺子，否则提案的影响行数估算会跟真跑对不上。
 MIN_CHARS = 4
 MAX_CHARS = 2048
-EXIT_CONFIG = 2
-EXIT_PARSE = 3
-EXIT_SOURCE = 4
 # 这些字段名通常是「一段话」，值得问一句单轮还是多轮。
 TEXT_FIELDS = frozenset(
     {"content", "text", "instruction", "question", "prompt", "answer", "response", "output"}

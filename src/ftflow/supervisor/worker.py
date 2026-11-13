@@ -21,6 +21,13 @@ from ftflow.core.errors import FtwError
 from ftflow.supervisor import recovery, service
 
 INTERNAL_EXIT = 9
+
+# 平台自己构造的「可重试」退出码：9 内部错误、125 容器运行时瞬时错误（如镜像拉取失败）。
+# 124（timeout）平台从不构造（runner 明确不自造 124），不收。
+RETRYABLE_EXITS = frozenset({INTERNAL_EXIT, 125})
+# SIGINT/SIGTERM 是蓄意停机（人工或编排器杀的），自动重启等于复活被杀的任务；
+# 其余信号死亡（宿主负数、容器 128+N，如 SIGKILL/SIGSEGV）按瞬时故障重试。
+DELIBERATE_SIGNALS = frozenset({2, 15})
 PYTHON_ENV = "FTFLOW_PYTHON"
 SERVE_PORT = "8000"
 HEARTBEAT_INTERVAL_S = 5.0
@@ -89,6 +96,10 @@ class _Heartbeat:
     def stop(self) -> None:
         self._stop.set()
         self._thread.join(timeout=HEARTBEAT_INTERVAL_S)
+        if self._thread.is_alive():
+            # 线程正卡在一次写入里：unlink 后它再 replace 就会留下「新鲜」心跳，
+            # 让 daemon 误以为任务还活着；再等一轮让它退出再删。
+            self._thread.join(timeout=HEARTBEAT_INTERVAL_S)
         self._path.unlink(missing_ok=True)
 
     def _loop(self) -> None:
@@ -97,6 +108,8 @@ class _Heartbeat:
             self._stop.wait(HEARTBEAT_INTERVAL_S)
 
     def _write(self) -> None:
+        if self._stop.is_set():
+            return
         payload = {
             "job_id": self._job_id,
             "pid": self._pid,
@@ -138,20 +151,26 @@ def _write_diagnosis(
     exit_code: int,
     restarts: int,
     extra: list[str] | None = None,
+    no_retry: bool = False,
 ) -> Path:
     """诊断说明：证据（退出码、重启次数、日志尾部）、结论与建议。
 
-    extra 给了说明这次不是「重启用尽」，而是「白名单内没得救了，要人工审批」。
+    extra 给了说明这次不是「重启用尽」，而是「白名单内没得救了，要人工审批」；
+    no_retry 与 extra 互斥，当前调用方各用其一。
     """
     target = root / job.log_path
     tail: list[str] = []
     if target.is_file():
         tail = target.read_text(encoding="utf-8", errors="replace").splitlines()[-DIAGNOSIS_LINES:]
-    conclusion = (
-        "白名单内的自愈手段已用尽，按 AGENTS §2.6 R4 停下等人工审批，不再自动重启。"
-        if extra
-        else f"按 runtime.restart 的上限重启 {restarts} 次仍失败，任务终态 failed。"
-    )
+    if no_retry:
+        conclusion = (
+            f"退出码 {exit_code} 不在可重试白名单内，按策略不重启；"
+            "任务终态 failed，没有重试。"
+        )
+    elif extra:
+        conclusion = "白名单内的自愈手段已用尽，按 AGENTS §2.6 R4 停下等人工审批，不再自动重启。"
+    else:
+        conclusion = f"按 runtime.restart 的上限重启 {restarts} 次仍失败，任务终态 failed。"
     lines = [
         f"# 任务诊断：{job.id}",
         "",
@@ -282,13 +301,17 @@ def _note_approval(
     log.flush()
 
 
-def _recover(root: Path, job: jobs.Job, log: Any, project_dir: Path, exit_code: int) -> str | None:
+def _recover(
+    root: Path, job: jobs.Job, log: Any, exit_code: int, plan: recovery.Plan | None
+) -> str | None:
     """失败后先问白名单能不能救：能就改并记录，不能就返回要审批的理由。
 
+    plan 由调用方先算好：证据判定必须在 no-retry 门禁之前（OOM 靠日志证据，
+    不靠退出码），这里不再重复算。
     返回 None 表示可以按原策略重启；返回理由表示要停下等人工审批。
     """
+    project_dir = root / "projects" / job.project
     run_dir = project_dir / job.run_dir if job.run_dir else None
-    plan, _ = _heal_plan(root, job, project_dir)
     if plan is None:
         recovery.record_attempt(
             run_dir, job.id, {"exit_code": exit_code, "action": "restart", "evidence": []}
@@ -324,17 +347,43 @@ def _mark_exhausted(
     _write_diagnosis(root, job, exit_code, restarts)
 
 
+def _mark_no_retry(
+    root: Path, job: jobs.Job, project_dir: Path, exit_code: int, restarts: int
+) -> None:
+    """不重启的终态：一次没重启不叫「用尽」，recovery.json 里单独记 no_retry。"""
+    run_dir = project_dir / job.run_dir if job.run_dir else None
+    recovery.record_attempt(
+        run_dir, job.id, {"exit_code": exit_code, "action": "no_retry", "evidence": []}
+    )
+    jobs.append_event(
+        root,
+        jobs.Event(
+            job.id,
+            "running",
+            "failed",
+            jobs.ACTOR_SUPERVISOR,
+            f"退出码 {exit_code} 不在可重试白名单内，不重启，终态 failed",
+            {"exit_code": exit_code},
+        ),
+    )
+    _write_diagnosis(root, job, exit_code, restarts, no_retry=True)
+
+
+def _should_retry(exit_code: int) -> bool:
+    """只有信号死亡（宿主负数、容器 128+N）与白名单瞬时码才重试；蓄意的 SIGINT/SIGTERM 不复活。"""
+    if exit_code < 0:
+        return -exit_code not in DELIBERATE_SIGNALS
+    if exit_code in RETRYABLE_EXITS:
+        return True
+    return 128 < exit_code <= 128 + 31 and (exit_code - 128) not in DELIBERATE_SIGNALS
+
+
 def _run_with_restart(
-    root: Path,
-    job: jobs.Job,
-    argv: list[str],
-    log: Any,
-    heartbeat: _Heartbeat,
+    root: Path, job: jobs.Job, argv: list[str], log: Any, heartbeat: _Heartbeat
 ) -> tuple[int, int]:
     """跑子进程；非零退出按 runtime.restart 上限重启（退避 10/30/60）。
 
-    重启前上一轮的子进程已经被 subprocess.run 回收，不可能还有训练在跑，
-    所以不会打断活着的训练（AGENTS R1）。
+    上一轮子进程已被 subprocess.run 回收才谈重启，不打断活着的训练（AGENTS R1）。
     """
     project_dir = root / "projects" / job.project
     settings = runner.runtime_settings(project_dir)
@@ -347,7 +396,14 @@ def _run_with_restart(
             log.write(f"\n[restart] 进程组里还有活进程 {alive}，不重启，等它们退出\n")
             log.flush()
             break
-        reason = _recover(root, job, log, project_dir, exit_code)
+        # 证据判定在前：有 OOM 证据就走自愈/审批；退出码白名单只拦「救不了、也不值得重试」的失败。
+        plan, _ = _heal_plan(root, job, project_dir)
+        if plan is None and not _should_retry(exit_code):
+            log.write(f"\n[no-retry] 退出码 {exit_code} 不在可重试白名单内，按策略不重启\n")
+            log.flush()
+            _mark_no_retry(root, job, project_dir, exit_code, restarts)
+            return exit_code, restarts
+        reason = _recover(root, job, log, exit_code, plan)
         if reason is not None:
             _write_diagnosis(root, job, recovery.EXIT_APPROVAL, restarts, extra=[reason])
             return recovery.EXIT_APPROVAL, restarts

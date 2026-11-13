@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from ftflow.core import jobs, runner
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.supervisor import service
 
 STATE_PATH = "state/daemon.json"
@@ -34,11 +34,12 @@ STOP_GRACE_S = 5.0
 PS_TIMEOUT = 5
 STOP_POLL_S = 0.1
 START_WAIT_S = 5.0
+# stop 收尸的总超时：supervisor 死透但状态文件残留时最多等这么久。
+REAP_TIMEOUT_S = 5.0
 # 停止标记的检查间隔：信号来了最多等这么久就退出。
 TICK_S = 0.2
 # 收到 SIGTERM/SIGINT 后置位；信号处理器在主线程里跑，别碰锁。
 _STOP = False
-EXIT_CONFIG = 2
 EXIT_INTERNAL = 9
 
 
@@ -167,11 +168,21 @@ def _alive(pid: int) -> bool:
 
 
 def _reap_child(pid: int) -> None:
-    """如果是本进程的子进程，收走它的僵尸状态；不是子进程就忽略。"""
-    try:
-        os.waitpid(pid, os.WNOHANG)
-    except (ChildProcessError, OSError):
-        pass
+    """如果是本进程的子进程，收走它的僵尸状态；不是子进程就忽略。
+
+    单发 WNOHANG 会扑空（supervisor 刚收到 SIGTERM 还没死透），之后没人再收，
+    留下僵尸让 alive() 一直报活；轮询到 waitpid 返回 pid 或抛 ECHILD
+    （不是本进程的子进程，或已收走）为止，总超时兜底，别让 stop 卡住。
+    """
+    deadline = time.monotonic() + REAP_TIMEOUT_S
+    while time.monotonic() < deadline:
+        try:
+            done, _status = os.waitpid(pid, os.WNOHANG)
+        except OSError:
+            return  # ECHILD：不是子进程或已被收走
+        if done == pid:
+            return
+        time.sleep(STOP_POLL_S)
 
 
 def start(root: Path) -> dict[str, Any]:

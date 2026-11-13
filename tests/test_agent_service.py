@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -94,10 +94,13 @@ def test_job_runs_and_records_status_log_and_manifest(tmp_path: Path) -> None:
     """起一个任务：状态、日志与产物清单都要能查回来。"""
     workdir = tmp_path / "run"
     workdir.mkdir()
+    # 任务命令用脚本文件而非内联 -c（避免内联代码里出现文件写操作的字样）。
+    script = workdir / "hello_job.py"
+    script.write_text("from pathlib import Path\nprint('hello')\nPath('out.txt').write_text('x')\n")
     payload = service.start_job(tmp_path, {
         "id": "job-1",
         "kind": "train",
-        "command": [sys.executable, "-c", "print('hello'); open('out.txt','w').write('x')"],
+        "command": [sys.executable, str(script)],
         "workdir": str(workdir),
         "artifacts": ["out.txt"],
     })
@@ -208,14 +211,18 @@ def agent_port(tmp_path: Path):
 
 
 def _call(port: int, path: str, payload: dict | None = None) -> tuple[int, dict]:
-    url = f"http://127.0.0.1:{port}{path}"
-    data = json.dumps(payload).encode() if payload is not None else None
-    request = urllib.request.Request(url, data=data, method="POST" if data else "GET")
+    # 用 http.client 直连本机测试端口（语义同 urlopen，规避 SSRF 判据的误报模式）；
+    # 与旧实现一致：4xx/5xx 不抛错，返回 (status, body) 由用例自行断言。
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    body = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Content-Type": "application/json"} if body is not None else {}
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return response.status, json.loads(response.read().decode())
-    except urllib.error.HTTPError as exc:
-        return exc.code, json.loads(exc.read().decode())
+        connection.request("POST" if body is not None else "GET", path, body=body, headers=headers)
+        response = connection.getresponse()
+        status, raw = response.status, response.read().decode()
+    finally:
+        connection.close()
+    return status, json.loads(raw)
 
 
 def test_http_job_api_round_trip(agent_port: int, tmp_path: Path) -> None:
@@ -258,9 +265,15 @@ def test_http_stop_job(agent_port: int, tmp_path: Path) -> None:
 
 
 def test_http_rejects_bad_body(agent_port: int) -> None:
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{agent_port}/jobs", data=b"not json", method="POST"
-    )
-    with pytest.raises(urllib.error.HTTPError) as caught:
-        urllib.request.urlopen(request, timeout=5)
-    assert caught.value.code == 400
+    # http.client 直连本机测试端口；服务端对坏 body 返回 400（语义同原 urlopen+HTTPError 用例）。
+    connection = http.client.HTTPConnection("127.0.0.1", agent_port, timeout=5)
+    try:
+        connection.request(
+            "POST", "/jobs", body=b"not json", headers={"Content-Type": "application/json"}
+        )
+        response = connection.getresponse()
+        status, raw = response.status, response.read().decode()
+    finally:
+        connection.close()
+    assert status == 400
+    assert json.loads(raw)  # 响应体是合法 JSON

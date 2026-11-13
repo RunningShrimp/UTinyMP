@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ from fastapi.testclient import TestClient
 from ftflow.api import app as app_module
 from ftflow.api.app import create_app
 from ftflow.core import jobs
+from ftflow.core.logs import TAIL_BYTES
 from ftflow.core.workspace import init_workspace, new_project
 
 
@@ -71,9 +74,22 @@ def test_run_unknown_project_404(workspace: Path) -> None:
 
 
 def test_stop_unknown_job_404(workspace: Path) -> None:
+    """未知任务先 404，再轮到幂等键检查。"""
     client = TestClient(create_app(workspace))
     resp = client.post("/api/projects/demo/jobs/job-nope/stop")
     assert resp.status_code == 404
+
+
+def test_stop_requires_idempotency_key(workspace: Path) -> None:
+    """停止与其他写口同一契约：缺键 400，不给「重试即再杀一次」的语义。"""
+    jobs.create_job(
+        workspace, "job-k", "demo", "data.build", "python build_data.py", "state/logs/k.log"
+    )
+    jobs.mark_running(workspace, "job-k")
+    client = TestClient(create_app(workspace))
+    resp = client.post("/api/projects/demo/jobs/job-k/stop")
+    assert resp.status_code == 400
+    assert resp.json()["type"] == "urn:ftflow:error:bad-request"
 
 
 def test_stop_without_process_conflicts(workspace: Path) -> None:
@@ -82,7 +98,11 @@ def test_stop_without_process_conflicts(workspace: Path) -> None:
     )
     jobs.mark_running(workspace, "job-x")
     client = TestClient(create_app(workspace))
-    resp = client.post("/api/projects/demo/jobs/job-x/stop", params={"grace": 0})
+    resp = client.post(
+        "/api/projects/demo/jobs/job-x/stop",
+        params={"grace": 0},
+        headers={"Idempotency-Key": "stop-x"},
+    )
     assert resp.status_code == 409
     assert resp.json()["type"] == "urn:ftflow:error:conflict"
 
@@ -139,9 +159,46 @@ def test_stop_response_includes_cli(workspace: Path, monkeypatch: pytest.MonkeyP
     )
     monkeypatch.setattr(app_module.service, "stop_job", fake_stop)
     client = TestClient(create_app(workspace))
-    resp = client.post("/api/projects/demo/jobs/job-s/stop")
+    resp = client.post(
+        "/api/projects/demo/jobs/job-s/stop", headers={"Idempotency-Key": "stop-cli"}
+    )
     assert resp.status_code == 200
     assert resp.json()["cli"] == "ftflow stop job-s"
+
+
+def test_stop_replays_first_result(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """同键重放返回首次结果：service 只执行一次，双击不会杀两次进程组。"""
+    calls: list[str] = []
+
+    def fake_stop(root: Path, job_id: str, grace_s: int = 10) -> dict[str, object]:
+        calls.append(job_id)
+        # 与真实 service.stop_job 一样把任务落成 cancelled：重放读库才对得上。
+        jobs.cancel(root, job_id, "人工停止（测试）")
+        return {
+            "job_id": job_id, "pgid": 4321, "signalled": True,
+            "forced": False, "status": "cancelled",
+        }
+
+    jobs.create_job(
+        workspace, "job-r", "demo", "data.build", "python build_data.py", "state/logs/r.log"
+    )
+    jobs.mark_running(workspace, "job-r")
+    monkeypatch.setattr(app_module.service, "stop_job", fake_stop)
+    client = TestClient(create_app(workspace))
+    headers = {"Idempotency-Key": "stop-replay"}
+
+    first = client.post("/api/projects/demo/jobs/job-r/stop", headers=headers)
+    assert first.status_code == 200
+    assert first.json()["replayed"] is False
+    assert first.json()["job_id"] == "job-r"
+    assert first.json()["status"] == "cancelled"
+
+    second = client.post("/api/projects/demo/jobs/job-r/stop", headers=headers)
+    assert second.status_code == 200
+    assert second.json()["replayed"] is True
+    assert second.json()["job_id"] == "job-r"
+    assert second.json()["status"] == "cancelled"
+    assert calls == ["job-r"]
 
 
 def test_logs_stream_sends_tail_then_done(workspace: Path) -> None:
@@ -168,3 +225,74 @@ def test_logs_unknown_job_404(workspace: Path) -> None:
     client = TestClient(create_app(workspace))
     resp = client.get("/api/projects/demo/jobs/job-nope/logs")
     assert resp.status_code == 404
+
+
+def _frame(raw: str) -> dict[str, object]:
+    """SSE 帧文本 → JSON 载荷。"""
+    assert raw.startswith("data: ")
+    return json.loads(raw[len("data: "):].strip())
+
+
+def test_logs_stream_resets_after_truncation(workspace: Path) -> None:
+    """日志被截断（清理/轮转）后：位置重置、从头跟随，不再在错位字节上读。
+
+    直接驱动流生成器：文件先写超过 TAIL_BYTES 才有非零起始位置，
+    truncate + 重写后依次应看到 note 帧（截断提示）与新内容的 log 帧。
+    """
+    job_id = jobs.next_id()
+    log_relative = f"state/logs/{job_id}.log"
+    jobs.create_job(workspace, job_id, "demo", "data.build", "python build_data.py", log_relative)
+    jobs.mark_running(workspace, job_id)
+    log_path = workspace / log_relative
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("x" * (TAIL_BYTES + 64) + "\n", encoding="utf-8")
+
+    async def collect() -> list[dict[str, object]]:
+        frames: list[dict[str, object]] = []
+        agen = app_module._stream_log(workspace, job_id, log_path)
+        try:
+            frames.append(_frame(await agen.__anext__()))  # 历史尾巴
+            log_path.write_text("new content\n", encoding="utf-8")  # truncate + 重写
+            frames.append(_frame(await agen.__anext__()))  # 截断提示
+            frames.append(_frame(await agen.__anext__()))  # 从头读到的新内容
+        finally:
+            await agen.aclose()
+        return frames
+
+    frames = asyncio.run(collect())
+    assert frames[0]["type"] == "log"
+    assert frames[1] == {"type": "note", "message": "日志被截断，从头跟随"}
+    assert frames[2] == {"type": "log", "text": "new content\n"}
+
+
+def test_logs_stream_emits_error_frame_on_read_failure(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """读日志抛 OSError 时发 error 帧后收流，不让连接无声死掉。"""
+
+    def boom(path: Path, position: int) -> tuple[str, int]:
+        raise OSError("disk gone")
+
+    job_id = jobs.next_id()
+    log_relative = f"state/logs/{job_id}.log"
+    jobs.create_job(workspace, job_id, "demo", "data.build", "python build_data.py", log_relative)
+    jobs.mark_running(workspace, job_id)
+    log_path = workspace / log_relative
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("hello\n", encoding="utf-8")
+    monkeypatch.setattr(app_module.logs, "read_new", boom)
+
+    async def collect() -> tuple[dict[str, object], bool]:
+        agen = app_module._stream_log(workspace, job_id, log_path)
+        try:
+            frame = _frame(await agen.__anext__())
+            with pytest.raises(StopAsyncIteration):
+                await agen.__anext__()
+            return frame, True
+        finally:
+            await agen.aclose()
+
+    frame, ended = asyncio.run(collect())
+    assert ended
+    assert frame["type"] == "error"
+    assert "disk gone" in str(frame["message"])

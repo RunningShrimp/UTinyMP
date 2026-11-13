@@ -45,3 +45,6 @@ mlruns/
 # 日志
 logs/
 *.log
+
+# 工具产物：mimosa 安全扫描的 hook 状态
+.mimosa/

@@ -13,11 +13,14 @@ Spec 是唯一事实源，配方是它的渲染物，两边都要跟着改（AGE
 
 修复计划的依据是 Spec 里的超参；配方按行改那三个键（不整份重渲染，
 手改过的内容不丢，AGENTS §3.6），所以重启用的配方与 Spec 一致。
+改完逐份回读校验，任一不对就整体回滚（含先落盘的 Spec）并抛 FtwError，
+交给上层失败/审批路径，不留下半改状态。
 """
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -25,13 +28,14 @@ from typing import Any
 import yaml
 
 from ftflow.core import generator, runner
-from ftflow.core.errors import FtwError
+
+# EXIT_APPROVAL 本模块不直接用：worker.py 按 recovery.EXIT_APPROVAL 取「停下等审批」
+# 的退出码，模块属性必须继续存在（worker.py 不在本模块改动范围）。
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError  # noqa: F401
 from ftflow.core.spec import validate_mapping
 
 SPEC_PATH = "project.yaml"
 RECOVERY_FILE = "recovery.json"
-EXIT_CONFIG = 2
-EXIT_APPROVAL = 6
 # 白名单的边界：再往下就不是「自救」，得人工决定。
 MIN_BATCH_SIZE = 1
 MAX_GRAD_ACCUM = 1024
@@ -54,6 +58,9 @@ RECIPE_KEYS = {
     "grad_accum": "gradient_accumulation_steps",
     "cutoff_len": "cutoff_len",
 }
+# 块标量宿主行：`note: |` / `note: >-` / `note: |2` / `note: |-2` 这类
+# （缩进指示与 chomping 两个先后顺序都是合法 YAML）；其后缩进更深的行是文本。
+_BLOCK_SCALAR = re.compile(r"^(\s*)([^:#\s][^:]*):\s*[|>](?:[0-9][+-]?|[+-][0-9]?)?\s*(?:#.*)?$")
 
 
 @dataclass(frozen=True)
@@ -156,42 +163,121 @@ def read_training_params(project_dir: Path) -> tuple[dict[str, Any], dict[str, A
     )
 
 
-def _patch_recipe(path: Path, applied: list[dict[str, Any]]) -> None:
+def _patch_recipe_text(text: str, values: dict[str, int]) -> str:
     """按行改配方里的白名单键：只动这三个键，注释与手改的其他字段都留着。
 
     不整份重渲染：手改过的配方不能被静默覆盖（AGENTS §3.6）。
+    行级替换实测有四类坑，各自的对策：
+    ① 锚点行（`key: &base 8`）被改后别名悬空、整份 YAML 解析崩，② 行尾注释贴死
+    （`8# 注`）替换后会拼成 `4# 注`、值变字符串——这两类靠写后的回读校验兜住；
+    ③ 块标量（`note: |`）内部的同名键、④ 列表项（`- key: v`）里的同名键不该被
+    当成配置改——③ 按缩进跳过、④ 键提取（`- key`）天然不匹配，本函数都不动。
+    ①②④ 真发生时由 `_assert_recipe_values` 抛 FtwError，调用方整体回滚，
+    不留半改状态；自愈救不了就转人工审批路径。
     """
-    if not path.is_file():
-        return
-    values = {
-        RECIPE_KEYS[str(item["field"])]: item["after"]
-        for item in applied
-        if str(item["field"]) in RECIPE_KEYS
-    }
-    if not values:
-        return
-    lines: list[str] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    out: list[str] = []
+    block_indent: int | None = None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if block_indent is not None:
+            # 块标量内容：空行与比宿主键更深的缩进都算，同名键也只是文本。
+            if not stripped or indent > block_indent:
+                out.append(line)
+                continue
+            block_indent = None
         key = line.split(":", 1)[0].strip()
         if key in values:
             tail = line.split(":", 1)[1]
             comment = tail[tail.index("#") :] if "#" in tail else ""
-            lines.append(f"{key}: {values[key]}{comment}")
+            out.append(f"{key}: {values[key]}{comment}")
         else:
-            lines.append(line)
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            out.append(line)
+            marker = _BLOCK_SCALAR.match(line)
+            if marker is not None:
+                block_indent = len(marker.group(1))
+    return "\n".join(out) + "\n"
 
 
-def apply_plan(
-    project_dir: Path, run_dir: Path | None, plan: Plan
-) -> list[dict[str, Any]]:
-    """把白名单内的修复落到 Spec 与配方上；返回 before/after 记录。
+def _recipe_values(applied: list[dict[str, Any]]) -> dict[str, int]:
+    """applied 记录 → 配方键的新值映射。"""
+    return {
+        RECIPE_KEYS[str(item["field"])]: int(item["after"])
+        for item in applied
+        if str(item["field"]) in RECIPE_KEYS
+    }
 
-    Spec 是事实源，配方是它的渲染物：两边都要改，否则下一次重启跑的还是旧参数。
+
+def _assert_recipe_values(path: Path, values: dict[str, int]) -> None:
+    """回读校验：目标键必须落上预期的新 int；不对就带证据行报错（回滚由调用方做）。
+
+    bool 在 YAML 里会伪装成 int（yes/on），一并排除。
     """
-    if not plan.fixes:
-        return []
-    raw = _read_spec(project_dir)
+    text = path.read_text(encoding="utf-8")
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise FtwError(f"配方 {path.name} 改完后解析失败，已回滚：{exc}") from exc
+    if not isinstance(parsed, dict):
+        raise FtwError(f"配方 {path.name} 改完后顶层不是映射，已回滚")
+    for key, expected in values.items():
+        actual = parsed.get(key)
+        if isinstance(actual, bool) or not isinstance(actual, int) or actual != expected:
+            evidence = next(
+                (
+                    line
+                    for line in text.splitlines()
+                    if line.split(":", 1)[0].strip() == key
+                ),
+                "",
+            )
+            raise FtwError(
+                f"配方 {path.name} 的 {key} 改完后不是预期的 {expected}"
+                f"（实际 {actual!r}），已回滚；证据行：{evidence.strip()}"
+            )
+
+
+def _patch_recipes(project_dir: Path, run_dir: Path | None, values: dict[str, int]) -> None:
+    """patch 全部配方文件并逐份回读校验；任一不对就把所有配方写回原文再抛错。
+
+    配方是 Spec 的渲染物：半改状态比不改更危险，要么全改要么全不改。
+    """
+    targets = [
+        project_dir / generator.RECIPE_PATH,
+        project_dir / generator.TRAIN_RECIPE_PATH,
+    ]
+    if run_dir is not None:
+        targets.append(run_dir / "recipe.yaml")
+    originals = {p: p.read_text(encoding="utf-8") for p in targets if p.is_file()}
+    try:
+        for path, before in originals.items():
+            path.write_text(_patch_recipe_text(before, values), encoding="utf-8")
+        for path in originals:
+            _assert_recipe_values(path, values)
+    except FtwError:
+        for path, before in originals.items():
+            path.write_text(before, encoding="utf-8")
+        raise
+
+
+def _text_or_none(path: Path) -> str | None:
+    """读文件原文；读不到（不存在等）返回 None。"""
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _restore_text(path: Path, text: str | None) -> None:
+    """把文件恢复为原文；原文不存在就删掉（恢复到改之前的样子）。"""
+    if text is None:
+        path.unlink(missing_ok=True)
+    else:
+        path.write_text(text, encoding="utf-8")
+
+
+def _apply_to_spec(raw: dict[str, Any], plan: Plan) -> list[dict[str, Any]]:
+    """把修复写进 Spec 的 hyperparameters/backend_options，校验后返回 before/after。"""
     training = raw.get("training")
     if not isinstance(training, dict):
         raise FtwError(f"{SPEC_PATH} 缺 training 段", code=EXIT_CONFIG)
@@ -218,13 +304,32 @@ def apply_plan(
         raise FtwError(
             f"自愈改动落不进 Spec：{errors[0].message}", code=EXIT_CONFIG
         )
-    (project_dir / SPEC_PATH).write_text(
+    return applied
+
+
+def apply_plan(
+    project_dir: Path, run_dir: Path | None, plan: Plan
+) -> list[dict[str, Any]]:
+    """把白名单内的修复落到 Spec 与配方上；返回 before/after 记录。
+
+    Spec 是事实源，配方是它的渲染物：两边都要改，否则下一次重启跑的还是旧参数。
+    Spec 先落盘、配方后 patch 不是原子操作：配方 patch 失败时把 Spec 一并写回
+    原文，保证「要么全改要么全不改」。
+    """
+    if not plan.fixes:
+        return []
+    raw = _read_spec(project_dir)
+    applied = _apply_to_spec(raw, plan)
+    spec_path = project_dir / SPEC_PATH
+    spec_before = _text_or_none(spec_path)
+    spec_path.write_text(
         yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
-    for relative in (generator.RECIPE_PATH, generator.TRAIN_RECIPE_PATH):
-        _patch_recipe(project_dir / relative, applied)
-    if run_dir is not None:
-        _patch_recipe(run_dir / "recipe.yaml", applied)
+    try:
+        _patch_recipes(project_dir, run_dir, _recipe_values(applied))
+    except FtwError:
+        _restore_text(spec_path, spec_before)
+        raise
     return applied
 
 

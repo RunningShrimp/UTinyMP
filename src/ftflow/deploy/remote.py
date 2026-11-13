@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import subprocess
+import tempfile
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -25,7 +26,7 @@ from typing import Any
 import ftflow
 from ftflow.adapters import container
 from ftflow.agent.service import build_hash
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 STATE_DIR = "state"
 REMOTES_FILE = "remotes.json"
@@ -56,10 +57,23 @@ HOST_KEY_MARKERS = (
     "remote host identification has changed",
 )
 
+# 三族指纹错误的消息前缀（PRD §10.4 退出码 18）：错误码区分不了三族，
+# api/app.py 按这些常量把消息映射到 Problem type，两边不许各写一份字面量。
+HOST_KEY_CONFIRM_PREFIX = "首次连接要确认主机指纹"
+HOST_KEY_MISMATCH_PREFIX = "主机指纹变了"
+HOST_KEY_VERIFY_FAIL_PREFIX = "主机指纹校验失败"
+
 PROBE_SCRIPT = (
     'printf "%s|%s|%s|%s" "$(uname -s)" "$(python3 -V 2>&1)" '
     '"$(command -v nvidia-smi || echo none)" "$(test -d ' + AGENT_DIR + ' && echo yes || echo no)"'
 )
+
+
+class RemoteNotFound(FtwError):
+    """目标别名没登记：API 按类型映射 404，不再用消息子串猜。"""
+
+    def __init__(self, alias: str) -> None:
+        super().__init__(f"远程目标不存在：{alias}", hint="ftflow target list 查看已有目标")
 
 
 def _known_hosts_path() -> Path:
@@ -143,7 +157,7 @@ def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
             )
         if actual != recorded:
             raise FtwError(
-                f"主机指纹变了：{alias} 记录 {recorded}，现在是 {actual}",
+                f"{HOST_KEY_MISMATCH_PREFIX}：{alias} 记录 {recorded}，现在是 {actual}",
                 code=EXIT_REMOTE_VERIFY,
                 hint="确认是同一台机器后重试；确认是换机器了，用 --accept-new-host-key 重录",
             )
@@ -158,7 +172,7 @@ def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
     if recorded:
         if actual != recorded:
             raise FtwError(
-                f"主机指纹变了：{alias} 记录 {recorded}，现在是 {actual}",
+                f"{HOST_KEY_MISMATCH_PREFIX}：{alias} 记录 {recorded}，现在是 {actual}",
                 code=EXIT_REMOTE_VERIFY,
                 hint="确认是换机器了，用 --accept-new-host-key 重录指纹",
             )
@@ -166,7 +180,7 @@ def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
         return recorded
     if not accept_new:
         raise FtwError(
-            f"首次连接要确认主机指纹：{alias} = {actual}",
+            f"{HOST_KEY_CONFIRM_PREFIX}：{alias} = {actual}",
             code=EXIT_REMOTE_VERIFY,
             hint="核对无误后加 --accept-new-host-key 重试；确认后指纹钉住，之后变了就拒",
         )
@@ -182,17 +196,46 @@ def _read(root: Path) -> dict[str, dict[str, Any]]:
     path = _path(root)
     if not path.is_file():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        # 损坏的登记文件裸抛 JSONDecodeError 会在 API 层变成无定位的 500；
+        # 这里折算成 FtwError，告诉人文件在哪、怎么修。
+        raise FtwError(
+            f"目标登记文件损坏：{STATE_DIR}/{REMOTES_FILE} 不是合法 JSON",
+            code=EXIT_CONFIG,
+            hint=(f"备份后修复或删除 {STATE_DIR}/{REMOTES_FILE}（内容形如 "
+                  "{alias: {host, user, port, key}}），再重新登记目标"),
+        ) from exc
+    if not isinstance(data, dict):
+        raise FtwError(
+            f"目标登记文件损坏：{STATE_DIR}/{REMOTES_FILE} 顶层必须是对象",
+            code=EXIT_CONFIG,
+            hint=f"备份后修复或删除 {STATE_DIR}/{REMOTES_FILE}，再重新登记目标",
+        )
+    return data
 
 
 def _write(root: Path, data: dict[str, dict[str, Any]]) -> None:
-    """写远程目标登记文件。里面有私钥路径，权限收紧到 0600（AGENTS §2.1 #1）。"""
+    """写远程目标登记文件：临时文件 + os.replace 原子替换，写一半不会留下坏 JSON。
+
+    里面有私钥路径，权限收紧到 0600（AGENTS §2.1 #1）；mkstemp 本身就是 0600。
+    """
     path = _path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(data, ensure_ascii=False, indent=2)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.write(payload)
+    descriptor, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{REMOTES_FILE}-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
     os.chmod(path, 0o600)
 
 
@@ -226,14 +269,14 @@ def list_remotes(root: Path) -> dict[str, dict[str, Any]]:
 def get_remote(root: Path, alias: str) -> dict[str, Any]:
     data = _read(root)
     if alias not in data:
-        raise FtwError(f"远程目标不存在：{alias}", hint="ftflow target list 查看已有目标")
+        raise RemoteNotFound(alias)
     return data[alias]
 
 
 def remove_remote(root: Path, alias: str) -> None:
     data = _read(root)
     if alias not in data:
-        raise FtwError(f"远程目标不存在：{alias}", hint="ftflow target list 查看已有目标")
+        raise RemoteNotFound(alias)
     del data[alias]
     _write(root, data)
 
@@ -305,7 +348,7 @@ def _failure_code(detail: str) -> int:
 
 def _failure_message(host: str, detail: str, code: int) -> str:
     if code == EXIT_REMOTE_VERIFY:
-        return f"主机指纹校验失败：{host}：{detail}"
+        return f"{HOST_KEY_VERIFY_FAIL_PREFIX}：{host}：{detail}"
     return f"连不上 {host}：{detail}"
 
 
@@ -433,12 +476,16 @@ LINGER_PROBE = 'loginctl show-user "$USER" -p Linger --value 2>/dev/null || echo
 
 
 def systemd_unit(python_path: str, port: int) -> str:
-    """用户级单元：只随登录会话自启，不碰系统级服务，也不用 sudo。"""
+    """用户级单元：只随登录会话自启，不碰系统级服务，也不用 sudo。
+
+    python_path 来自登记/请求，进 ExecStart 前加引号：路径带空格或特殊字符
+    也不会被 systemd 的 shell 解析拆散（纵深防御，API 层已有 pattern）。
+    """
     return (
         "[Unit]\nDescription=ftflow agent\nAfter=network.target\n\n"
         "[Service]\nType=simple\n"
         "Environment=PYTHONPATH=%h/.ftflow/agent/src\n"
-        f"ExecStart={python_path} -m ftflow.agent.service "
+        f"ExecStart={shlex.quote(python_path)} -m ftflow.agent.service "
         f"--state %h/.ftflow/agent --serve --port {port}\n"
         "Restart=on-failure\nRestartSec=3\n\n"
         "[Install]\nWantedBy=default.target\n"
@@ -681,12 +728,21 @@ def _wait_ready(target: dict[str, Any], python_path: str, attempts: int = 40) ->
 
 
 def _health_ok(target: dict[str, Any], python_path: str, port: int) -> bool:
+    # 端口进远端命令行前先收紧：必须 1-65535（目标登记口的校验外再加一道）。
+    if not 1 <= int(port) <= 65535:
+        raise FtwError(
+            f"agent 端口非法：{port}", code=EXIT_CONFIG, hint="ftflow target add 重新登记"
+        )
+    # 远端健康检查：http.client + 字面量回环主机名（agent 只绑 127.0.0.1）。
     code = (
-        "import sys,urllib.request;"
-        "sys.stdout.write(urllib.request.urlopen("
-        "'http://127.0.0.1:'+sys.argv[1]+'/health',timeout=3).read().decode())"
+        "import http.client, sys\n"
+        "connection = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=3)\n"
+        "connection.request('GET', '/health')\n"
+        "response = connection.getresponse()\n"
+        "sys.stdout.write(response.read().decode())\n"
     )
-    completed = _run(ssh_argv(target, f"{shlex.quote(python_path)} -c {shlex.quote(code)} {port}"))
+    argv = f"{shlex.quote(python_path)} -c {shlex.quote(code)} {int(port)}"
+    completed = _run(ssh_argv(target, argv))
     if completed.returncode != 0:
         return False
     try:
@@ -777,15 +833,28 @@ def agent_call(
             code=EXIT_REMOTE_UNREACHABLE,
             hint="先 ftflow deploy <target>",
         )
-    url = f"http://127.0.0.1:{port}/{path.lstrip('/')}"
+    # 端口与路径在拼进远端命令前收紧：端口必须 1-65535，路径只允许安全字符集
+    #（agent 只绑 127.0.0.1，SSRF 面收敛为「打自己」，但仍防畸形输入进命令行）。
+    if not 1 <= port <= 65535:
+        raise FtwError(
+            f"agent 端口非法：{port}", code=EXIT_CONFIG, hint="ftflow target add 重新登记"
+        )
+    if not re.fullmatch(r"/[A-Za-z0-9/._-]*", path):
+        raise FtwError(
+            f"agent 调用路径非法：{path}", code=EXIT_CONFIG, hint="仅允许 / 与字母数字._-"
+        )
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    # 内嵌脚本用 http.client + 字面量回环主机名（端口/路径已在上文校验）；
+    # HTTPError 分支语义由 http.client 的「4xx 也返回响应体」保持。
     script = (
-        "import json, urllib.error, urllib.request\n"
+        "import http.client, json\n"
         "try:\n"
-        f"    request = urllib.request.Request({url!r}, data={body!r}, method={method!r})\n"
-        "    print(urllib.request.urlopen(request, timeout=20).read().decode())\n"
-        "except urllib.error.HTTPError as exc:\n"
-        "    print(exc.read().decode())\n"
+        f"    connection = http.client.HTTPConnection('127.0.0.1', {port})\n"
+        "    connection.request("
+        f"{method!r}, {path!r}, body={body!r}, "
+        "headers={'Content-Type': 'application/json'})\n"
+        "    response = connection.getresponse()\n"
+        "    print(response.read().decode())\n"
         "except Exception as exc:\n"
         "    print(json.dumps({'error': str(exc)}))\n"
     )
@@ -946,14 +1015,16 @@ GPU_LIBS = (
 
 
 def remote_gpu_devices(target: dict[str, Any], gpu: str) -> list[str]:
-    """远端可用的 NVIDIA 设备节点。"""
+    """远端可用的 NVIDIA 设备节点。gpu 值要拼进远端 shell，quote 防注入。"""
     if gpu == "all":
         pattern = "nvidia*"
     else:
         pattern = f"nvidia{gpu} nvidiactl nvidia-uvm nvidia-uvm-tools"
     # 只取字符设备：ls 会把目录标成 "名字:"，混进去 podman 会当成 src:dst 语法。
     out = _run(ssh_argv(
-        target, f"find /dev -maxdepth 1 -name '{pattern}' -type c 2>/dev/null")).stdout
+        target,
+        f"find /dev -maxdepth 1 -name {shlex.quote(pattern)} -type c 2>/dev/null",
+    )).stdout
     return sorted({line for line in out.splitlines() if line.startswith("/dev/nvidia")})
 
 
@@ -969,9 +1040,11 @@ def _gpu_probe(target: dict[str, Any], image: str, device_args: list[str]) -> st
 
     只 create 不算：podman create 认得设备名，run 时才注入设备；
     目标机缺 nvidia-cdi-hook 时正是 run 才报「unresolvable CDI devices」。
+    device_args 带 gpu 值（如 nvidia.com/gpu=0），逐个 quote 再拼，防 shell 注入。
     """
+    args = " ".join(shlex.quote(arg) for arg in device_args)
     completed = _run(ssh_argv(
-        target, f"podman run --rm {' '.join(device_args)} {shlex.quote(image)} true"))
+        target, f"podman run --rm {args} {shlex.quote(image)} true"))
     if completed.returncode == 0:
         return ""
     detail = (completed.stderr or completed.stdout or "").strip().splitlines()

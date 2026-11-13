@@ -20,15 +20,13 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_SOURCE, FtwError
 
 MODELSCOPE_CACHE_ENV = "MODELSCOPE_CACHE"
 HF_HOME_ENV = "HF_HOME"
 HF_HUB_CACHE_ENV = "HF_HUB_CACHE"
 DEFAULT_MODELSCOPE_CACHE = "~/.cache/modelscope"
 DEFAULT_HF_HOME = "~/.cache/huggingface"
-# 来源不可达（PRD §10.4 的 4）。
-EXIT_SOURCE = 4
 DOWNLOAD_TIMEOUT_S = 3600
 
 

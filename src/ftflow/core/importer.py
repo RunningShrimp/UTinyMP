@@ -22,7 +22,7 @@ from typing import Any
 import yaml
 
 from ftflow.core import workspace
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_PARSE, EXIT_SOURCE, FtwError
 from ftflow.core.spec import validate_mapping
 
 SOURCE_DIR = "datasets/source"
@@ -37,8 +37,6 @@ ALIASES = {
     "prompt": ("prompt", "instruction", "question", "input"),
     "response": ("response", "output", "answer", "completion"),
 }
-EXIT_PARSE = 3
-EXIT_SOURCE = 4
 EXIT_RUNTIME = 9
 
 # 脚本里常见的写法：key=value、--key value、--key=value。
@@ -69,12 +67,14 @@ BACKEND_KEYS: dict[str, tuple[str, ...]] = {
 }
 ENV_USE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 ENV_ASSIGN = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", re.MULTILINE)
+# 包装器模板靠字面替换拼脚本名：名字先卡死在安全字符集里，才能同时当文件名与 Python 字面量。
+SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 WRAPPER_TEMPLATE = '''#!/usr/bin/env python3
 """包装器：以子进程方式跑原训练脚本，透传输出与退出码。
 
 只依赖标准库；不 import ftflow（生成物契约 G1）。
-原脚本放在同目录的 __SCRIPT_NAME__，本文件不改动它。
+原脚本按原名放在同目录，本文件不改动它。
 """
 
 from __future__ import annotations
@@ -85,7 +85,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_SCRIPT = ROOT / "train" / "__SCRIPT_NAME__"
+# __SCRIPT_NAME__ 由导入器用 repr() 填入合法字符串字面量，本模板不改这一行的形态。
+DEFAULT_SCRIPT = ROOT / "train" / __SCRIPT_NAME__
 EXIT_CONFIG = 2
 
 
@@ -582,6 +583,18 @@ def _ensure_skeleton(project_dir: Path) -> None:
     workspace.new_project(project_dir.parent.parent, project_dir.name, goal=None, model=None)
 
 
+def _validated_script_name(script_file: Path) -> str:
+    """脚本名进包装器模板前先校验：含引号等字符会拼出语法坏的 train.py（EXIT_SOURCE=4）。"""
+    name = script_file.name
+    if not SCRIPT_NAME_RE.fullmatch(name):
+        raise FtwError(
+            f"脚本名不安全：{name!r}",
+            code=EXIT_SOURCE,
+            hint="脚本名只允许字母、数字、点、下划线与连字符；改名后再 ftflow import --from",
+        )
+    return name
+
+
 def wrap_script(
     project_dir: Path, script_path: Path | str, script: Path | None = None
 ) -> dict[str, Any]:
@@ -601,6 +614,8 @@ def wrap_script(
         script_file = Path(script_path)
     if not script_file.is_file():
         raise FtwError(f"脚本不存在：{script_file}", code=EXIT_SOURCE)
+    # 坏名字在建工程之前就拒绝：不留半个骨架，也不产生语法坏的包装器。
+    _validated_script_name(script_file)
     before = _sha256_file(script_file)
     _ensure_skeleton(project_dir)
     manifest = project_dir / PROJECT_YAML
@@ -624,8 +639,9 @@ def wrap_script(
     if before != after:
         raise FtwError("原脚本哈希发生变化，已中止包装", code=EXIT_RUNTIME)
 
+    # 校验已保证名字安全；repr() 是双保险，保证插入的一定是合法 Python 字面量。
     (project_dir / "train" / "train.py").write_text(
-        WRAPPER_TEMPLATE.replace("__SCRIPT_NAME__", target.name), encoding="utf-8"
+        WRAPPER_TEMPLATE.replace("__SCRIPT_NAME__", repr(target.name)), encoding="utf-8"
     )
     env_names = _env_names(script_file)
     _write_env_example(project_dir, env_names)

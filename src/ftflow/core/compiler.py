@@ -12,10 +12,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from ftflow import __version__
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.spec import Project
 
-EXIT_CONFIG = 2
 DATA_STEP_IDS = (
     "inspect",
     "normalize",

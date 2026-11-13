@@ -18,6 +18,7 @@ import pytest
 import yaml
 
 from ftflow.core import generator, jobs
+from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
 from ftflow.core.workspace import init_workspace, new_project
 from ftflow.supervisor import recovery, service
@@ -168,6 +169,140 @@ def test_apply_plan_keeps_hand_edits_in_recipe(tmp_path: Path) -> None:
     assert "learning_rate: 0.0005  # 手改过" in updated
     assert "per_device_train_batch_size: 4" in updated
     assert "gradient_accumulation_steps: 8" in updated
+
+
+def test_apply_plan_rolls_back_anchor_recipe(tmp_path: Path) -> None:
+    """锚点配方（key: &base 8 + 别名）patch 后别名悬空：解析崩即整体回滚，Spec 也不动。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    recipe_path = project / "recipes" / "llamafactory_sft.yaml"
+    text = recipe_path.read_text(encoding="utf-8")
+    hand_edited = (
+        text.replace(
+            "per_device_train_batch_size: 8",
+            "per_device_train_batch_size: &base 8",
+        )
+        + "\nhand_tuned_epochs: *base\n"  # 手改的别名消费方：锚点被改后它就悬空
+    )
+    recipe_path.write_text(hand_edited, encoding="utf-8")
+    spec_before = (project / "project.yaml").read_text(encoding="utf-8")
+    plan = recovery.plan_fix({"batch_size": 8, "grad_accum": 4}, {"cutoff_len": 1024}, ["oom"])
+
+    with pytest.raises(FtwError) as exc:
+        recovery.apply_plan(project, None, plan)
+
+    assert "解析失败" in exc.value.message
+    assert recipe_path.read_text(encoding="utf-8") == hand_edited  # 配方回滚为原文
+    assert (project / "project.yaml").read_text(encoding="utf-8") == spec_before  # Spec 同回滚
+    hyper, _ = recovery.read_training_params(project)
+    assert hyper["batch_size"] == 8  # Spec 的超参回到原值
+
+
+def test_apply_plan_rolls_back_recipe_with_stuck_comment(tmp_path: Path) -> None:
+    """行尾注释贴死（`8# 手改`）会被替换成 `4# 手改`，值变字符串：回读校验发现即回滚。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    recipe_path = project / "recipes" / "llamafactory_sft.yaml"
+    train_recipe_path = project / "train" / "recipe.yaml"
+    hand_edited = recipe_path.read_text(encoding="utf-8").replace(
+        "per_device_train_batch_size: 8",
+        "per_device_train_batch_size: 8# 手改注释",
+    )
+    recipe_path.write_text(hand_edited, encoding="utf-8")
+    train_before = train_recipe_path.read_text(encoding="utf-8")
+    plan = recovery.plan_fix({"batch_size": 8, "grad_accum": 4}, {"cutoff_len": 1024}, ["oom"])
+
+    with pytest.raises(FtwError) as exc:
+        recovery.apply_plan(project, None, plan)
+
+    assert "不是预期的 4" in exc.value.message
+    assert "证据行" in exc.value.message
+    assert recipe_path.read_text(encoding="utf-8") == hand_edited
+    # 另一份配方 patch 成功了也得跟着回滚：要么全改要么全不改。
+    assert train_recipe_path.read_text(encoding="utf-8") == train_before
+
+
+def test_apply_plan_rolls_back_when_key_only_in_list_item(tmp_path: Path) -> None:
+    """列表项（- key: v）里的同名键行级替换匹配不上：值没落上，回读校验回滚报错。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    recipe_path = project / "recipes" / "llamafactory_sft.yaml"
+    hand_edited = recipe_path.read_text(encoding="utf-8").replace(
+        "per_device_train_batch_size: 8",
+        "overrides:\n  - per_device_train_batch_size: 8",
+    )
+    recipe_path.write_text(hand_edited, encoding="utf-8")
+    plan = recovery.plan_fix({"batch_size": 8, "grad_accum": 4}, {"cutoff_len": 1024}, ["oom"])
+
+    with pytest.raises(FtwError) as exc:
+        recovery.apply_plan(project, None, plan)
+
+    assert "不是预期的 4" in exc.value.message
+    assert recipe_path.read_text(encoding="utf-8") == hand_edited
+
+
+def test_patch_recipe_leaves_block_scalar_content_untouched(tmp_path: Path) -> None:
+    """块标量（note: |）内部的同名键是文本不是配置：不改动，顶层键照常更新。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    recipe_path = project / "recipes" / "llamafactory_sft.yaml"
+    recipe_path.write_text(
+        recipe_path.read_text(encoding="utf-8").replace(
+            "per_device_train_batch_size: 8",
+            "per_device_train_batch_size: 8\n"
+            "notes: |\n"
+            "  手写笔记，不是配置：\n"
+            "  per_device_train_batch_size: 999",
+        ),
+        encoding="utf-8",
+    )
+    plan = recovery.plan_fix({"batch_size": 8, "grad_accum": 4}, {"cutoff_len": 1024}, ["oom"])
+
+    applied = recovery.apply_plan(project, None, plan)
+
+    assert {item["field"] for item in applied} == {"batch_size", "grad_accum"}
+    updated = recipe_path.read_text(encoding="utf-8")
+    assert "per_device_train_batch_size: 999" in updated  # 块标量内容原样保留
+    parsed = yaml.safe_load(updated)
+    assert parsed["per_device_train_batch_size"] == 4  # 顶层键真的落上新值
+    assert parsed["notes"] == "手写笔记，不是配置：\nper_device_train_batch_size: 999\n"
+
+
+def test_block_scalar_regex_matches_indent_and_chomp_orders() -> None:
+    """缩进指示与 chomping 两个先后顺序都是合法 YAML（|-2 与 |2-）：宿主行都得认出来。"""
+    hosts = ("note: |", "note: >-", "note: |+", "note: |2", "note: |-2", "note: >2-",
+             "note: |  # 行尾注释")
+    for host in hosts:
+        assert recovery._BLOCK_SCALAR.match(host), host
+    assert not recovery._BLOCK_SCALAR.match("note: 普通")  # 普通值不误判成块标量
 
 
 def test_worker_heals_oom_inside_whitelist(

@@ -20,9 +20,15 @@ def tail_start(path: Path, limit: int = TAIL_BYTES) -> int:
 
 
 def read_new(path: Path, position: int) -> tuple[str, int]:
-    """读文件新增部分，返回 (文本, 新字节位置)。文件不存在时原样返回。"""
+    """读文件新增部分，返回 (文本, 新字节位置)。文件不存在时原样返回。
+
+    位置越过文件尾说明日志被截断/轮转（超限清理、rotate）：返回位置 0 让调用方
+    从头跟随，别在错位的字节上继续读。调用方靠「进 >0、出 0」识别这次重置。
+    """
     if not path.is_file():
         return "", position
+    if position > path.stat().st_size:
+        return "", 0
     with path.open("rb") as handle:
         handle.seek(position)
         data = handle.read()

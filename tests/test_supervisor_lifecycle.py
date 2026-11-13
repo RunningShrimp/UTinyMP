@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 import sys
 import time
@@ -11,10 +13,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-from ftflow.core import jobs
+from ftflow.core import jobs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.workspace import init_workspace, new_project
 from ftflow.supervisor import service
+from ftflow.supervisor.worker import _should_retry
 
 
 def prepare(tmp_path: Path) -> tuple[Path, Path]:
@@ -68,14 +71,14 @@ def test_heartbeat_is_written_while_job_runs(tmp_path: Path) -> None:
 
 
 def test_restart_policy_retries_with_backoff(tmp_path: Path) -> None:
-    """非零退出按 runtime.restart 上限重启，退避后仍失败才终态（NFR-14）。"""
+    """可重试的退出码（内部错误 9）按 runtime.restart 上限重启，退避后仍失败才终态（NFR-14）。"""
     root, project = prepare(tmp_path)
     set_restart_policy(project, maximum=1, backoff=[0])
     counter = project / "runs.txt"
     (project / "build_data.py").write_text(
         "from pathlib import Path\n"
         f"Path({str(counter)!r}).open('a').write('run\\n')\n"
-        "raise SystemExit(3)\n",
+        "raise SystemExit(9)\n",
         encoding="utf-8",
     )
     job = service.start_detached(root, "demo", "data.build", "python build_data.py")
@@ -88,6 +91,145 @@ def test_restart_policy_retries_with_backoff(tmp_path: Path) -> None:
     restarts = [event for event in events if event["actor"] == jobs.ACTOR_SUPERVISOR]
     assert any("重启" in (event["reason"] or "") for event in restarts)
     assert any(event["detail"].get("backoff_s") == 0 for event in restarts if event["detail"])
+
+
+def test_input_error_fails_without_restart(tmp_path: Path) -> None:
+    """缺数据源（退出码 4）不在可重试白名单内：不重启，立即终态 failed。"""
+    root, project = prepare(tmp_path)
+    set_restart_policy(project, maximum=3, backoff=[0, 0, 0])
+    counter = project / "runs.txt"
+    (project / "build_data.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(counter)!r}).open('a').write('run\\n')\n"
+        "raise SystemExit(4)\n",
+        encoding="utf-8",
+    )
+    job = service.start_detached(root, "demo", "data.build", "python build_data.py")
+
+    finished = wait_finished(root, job.id)
+    assert finished.status == "failed"
+    assert counter.read_text(encoding="utf-8").count("run") == 1
+
+    events = jobs.list_events(root, job.id)
+    supervisor = [event for event in events if event["actor"] == jobs.ACTOR_SUPERVISOR]
+    assert not any("次重启" in (event["reason"] or "") for event in supervisor)
+    assert wait_for(lambda: any(root.rglob("diagnosis.md")))
+    diagnosis = next(root.rglob("diagnosis.md")).read_text(encoding="utf-8")
+    assert "不在可重试白名单" in diagnosis
+
+
+def test_exit_1_without_evidence_fails_without_restart(tmp_path: Path) -> None:
+    """退出码 1 且日志没有 OOM 证据：救不了也不值得重试，一次都不重启。"""
+    root, project = prepare(tmp_path)
+    set_restart_policy(project, maximum=3, backoff=[0, 0, 0])
+    counter = project / "runs.txt"
+    (project / "build_data.py").write_text(
+        "from pathlib import Path\n"
+        f"Path({str(counter)!r}).open('a').write('run\\n')\n"
+        "print('some ordinary failure')\n"
+        "raise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    job = service.start_detached(root, "demo", "data.build", "python build_data.py")
+
+    finished = wait_finished(root, job.id)
+    assert finished.status == "failed"
+    assert counter.read_text(encoding="utf-8").count("run") == 1
+
+    assert wait_for(lambda: any(root.rglob("diagnosis.md")))
+    diagnosis = next(root.rglob("diagnosis.md")).read_text(encoding="utf-8")
+    assert "不在可重试白名单" in diagnosis
+    payload = json.loads(
+        (project / str(job.run_dir) / "recovery.json").read_text(encoding="utf-8")
+    )
+    assert [item["action"] for item in payload["attempts"]] == ["no_retry"]
+
+
+def test_negative_signal_retried(tmp_path: Path) -> None:
+    """SIGKILL（宿主返回 -9）按瞬时故障重试：不是蓄意停机，按上限重启。"""
+    root, project = prepare(tmp_path)
+    set_restart_policy(project, maximum=1, backoff=[0])
+    counter = project / "runs.txt"
+    (project / "build_data.py").write_text(
+        "import os\n"
+        "import signal\n"
+        "from pathlib import Path\n"
+        f"Path({str(counter)!r}).open('a').write('run\\n')\n"
+        "os.kill(os.getpid(), signal.SIGKILL)\n",
+        encoding="utf-8",
+    )
+    job = service.start_detached(root, "demo", "data.build", "python build_data.py")
+
+    finished = wait_finished(root, job.id)
+    assert finished.status == "failed"
+    assert counter.read_text(encoding="utf-8").count("run") == 2  # 首次 + 1 次重启
+
+
+def test_sigterm_not_retried(tmp_path: Path) -> None:
+    """SIGTERM 是蓄意停机：自动重启等于复活被杀的任务，只跑一次。"""
+    root, project = prepare(tmp_path)
+    set_restart_policy(project, maximum=3, backoff=[0, 0, 0])
+    counter = project / "runs.txt"
+    (project / "build_data.py").write_text(
+        "import os\n"
+        "import signal\n"
+        "from pathlib import Path\n"
+        f"Path({str(counter)!r}).open('a').write('run\\n')\n"
+        "os.kill(os.getpid(), signal.SIGTERM)\n",
+        encoding="utf-8",
+    )
+    job = service.start_detached(root, "demo", "data.build", "python build_data.py")
+
+    finished = wait_finished(root, job.id)
+    assert finished.status == "failed"
+    assert counter.read_text(encoding="utf-8").count("run") == 1
+
+
+def test_should_retry_truth_table() -> None:
+    """只有信号死亡与白名单瞬时码重试；蓄意信号、timeout 与普通失败不复活。"""
+    assert _should_retry(9)  # 平台内部错误
+    assert _should_retry(125)  # 容器运行时瞬时错误
+    assert not _should_retry(1)
+    assert not _should_retry(3)
+    assert not _should_retry(4)
+    assert not _should_retry(124)  # timeout 平台从不构造，不收
+    assert _should_retry(-1)
+    assert _should_retry(-9)
+    assert _should_retry(-11)
+    assert not _should_retry(-2)  # SIGINT 蓄意停机
+    assert not _should_retry(-15)  # SIGTERM 蓄意停机
+    assert _should_retry(137)  # 容器 128+SIGKILL
+    assert _should_retry(139)  # 容器 128+SIGSEGV
+    assert _should_retry(134)  # 容器 128+SIGABRT
+    assert not _should_retry(130)  # 128+SIGINT
+    assert not _should_retry(143)  # 128+SIGTERM
+    assert not _should_retry(128)  # 信号段不含 128 本身
+    assert _should_retry(159)  # 128+31 是信号段上界（SIGSYS）
+    assert not _should_retry(160)  # 信号段之外
+    assert not _should_retry(200)  # 信号段之外且不在白名单
+
+
+def write_heartbeat(
+    root: Path, job_id: str, pid: int, pgid: int, age_s: float | None = None
+) -> None:
+    """造一份 worker 心跳；age_s 给了就把 mtime 拨老（模拟失联）。"""
+    path = service.heartbeat_path(root, job_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "pid": pid,
+                "pgid": pgid,
+                "phase": "running",
+                "at": runner.timestamp(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    if age_s is not None:
+        stamp = time.time() - age_s
+        os.utime(path, (stamp, stamp))
 
 
 def test_orphan_training_keeps_job_running(tmp_path: Path) -> None:
@@ -115,6 +257,134 @@ def test_orphan_training_keeps_job_running(tmp_path: Path) -> None:
     reaped = service.reap(root)
     assert [job.id for job in reaped] == [job_id]
     assert jobs.get_job(root, job_id).status == "failed"
+
+
+def test_reap_records_unknown_exit_when_orphan_group_ends(tmp_path: Path) -> None:
+    """worker 失联后组自行结束：终态仍是 failed，但事件如实写「退出码未知」。
+
+    没有真实退出码就不许说成功，也不许伪装成内部错误 9 的语义。
+    """
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    jobs.create_job(root, job_id, "demo", "train.llamafactory", "x", "state/logs/x.log")
+    jobs.mark_running(root, job_id)
+    service.write_pid_file(root, job_id, pid=999999, pgid=999999)
+
+    reaped = service.reap(root)
+
+    assert [job.id for job in reaped] == [job_id]
+    assert jobs.get_job(root, job_id).status == "failed"
+    events = jobs.list_events(root, job_id)
+    assert "退出码未知" in (events[-1]["reason"] or "")
+
+
+def test_reap_uses_heartbeat_to_detect_pid_reuse(tmp_path: Path) -> None:
+    """pid 复用（心跳 pid 与 pid 文件不一致）按 worker 已死处理；组还活着走孤儿路径。"""
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    jobs.create_job(root, job_id, "demo", "train.llamafactory", "x", "state/logs/x.log")
+    jobs.mark_running(root, job_id)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        service.write_pid_file(root, job_id, pid=child.pid, pgid=child.pid)
+        # 心跳是旧 worker 写的：pid 对不上 → pid 文件里的 pid 已被复用。
+        write_heartbeat(root, job_id, pid=child.pid + 1, pgid=child.pid)
+        reaped = service.reap(root)
+        assert reaped == []
+        assert jobs.get_job(root, job_id).status == "running"  # 组活着：不误标失败也不杀
+        events = jobs.list_events(root, job_id)
+        assert any("进程组" in (event["reason"] or "") for event in events)
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+
+def test_reap_treats_stale_heartbeat_as_dead_and_reaps(tmp_path: Path) -> None:
+    """心跳超龄（>120s）即算 worker 已死：pid 活着（被复用）也能进收尾流程。
+
+    没有这个交叉核对，复用 pid 的进程会让 reap 永远跳过，任务卡在 running。
+    """
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    jobs.create_job(root, job_id, "demo", "train.llamafactory", "x", "state/logs/x.log")
+    jobs.mark_running(root, job_id)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        # pid 文件指向被复用后仍活着的 pid；旧 worker 的进程组已不存在。
+        service.write_pid_file(root, job_id, pid=child.pid, pgid=999999)
+        write_heartbeat(root, job_id, pid=child.pid, pgid=999999, age_s=200)
+        reaped = service.reap(root)
+        assert [job.id for job in reaped] == [job_id]
+        assert jobs.get_job(root, job_id).status == "failed"
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+
+def test_reap_keeps_job_with_fresh_matching_heartbeat_running(tmp_path: Path) -> None:
+    """心跳新鲜且 pid 一致：维持现行为，任务不动（保守：不误杀活着的任务）。"""
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    jobs.create_job(root, job_id, "demo", "train.llamafactory", "x", "state/logs/x.log")
+    jobs.mark_running(root, job_id)
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True
+    )
+    try:
+        service.write_pid_file(root, job_id, pid=child.pid, pgid=child.pid)
+        write_heartbeat(root, job_id, pid=child.pid, pgid=child.pid)
+        assert service.reap(root) == []
+        assert jobs.get_job(root, job_id).status == "running"
+        events = jobs.list_events(root, job_id)
+        assert not any("进程组" in (event["reason"] or "") for event in events)
+    finally:
+        child.terminate()
+        child.wait(timeout=10)
+
+
+def test_reap_falls_back_to_pid_as_group_for_legacy_pid_files(tmp_path: Path) -> None:
+    """旧格式 pid 文件没有 pgid：按 pgid=pid 探测（旧 worker 是组长），组活走孤儿路径。"""
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    jobs.create_job(root, job_id, "demo", "train.llamafactory", "x", "state/logs/x.log")
+    jobs.mark_running(root, job_id)
+    # 组长先退（模拟旧 worker 死），组里留下还在跑的训练进程。
+    leader = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "time.sleep(2)\n",
+        ],
+        start_new_session=True,
+    )
+    try:
+        assert wait_for(lambda: leader.poll() is not None, timeout=10)
+        # 旧格式：pid 文件只有一行纯文本 pid，没有 pgid 字段。
+        legacy_path = service.pid_path(root, job_id)
+        legacy_path.parent.mkdir(parents=True, exist_ok=True)
+        legacy_path.write_text(str(leader.pid), encoding="utf-8")
+        reaped = service.reap(root)
+        assert reaped == []
+        assert jobs.get_job(root, job_id).status == "running"
+        events = jobs.list_events(root, job_id)
+        assert any(f"pgid={leader.pid}" in (event["reason"] or "") for event in events)
+
+        os.killpg(leader.pid, signal.SIGTERM)
+        assert wait_for(lambda: not service.group_alive(leader.pid))
+        reaped = service.reap(root)
+        assert [job.id for job in reaped] == [job_id]
+        assert jobs.get_job(root, job_id).status == "failed"
+    finally:
+        try:
+            os.killpg(leader.pid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 def test_stop_job_terminates_group_and_records_cancellation(tmp_path: Path) -> None:
@@ -147,6 +417,86 @@ def test_stop_refuses_job_that_is_not_running(tmp_path: Path) -> None:
     with pytest.raises(FtwError) as exc:
         service.stop_job(root, job_id)
     assert exc.value.code == 2
+
+
+def test_stop_job_notes_already_finished_when_worker_wins_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """宽限期内 worker 抢先 mark_finished：stop 不抛错，结果注明 already_finished。"""
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    jobs.create_job(root, job_id, "demo", "data.build", "x", "state/logs/x.log")
+    jobs.mark_running(root, job_id)
+    service.write_pid_file(root, job_id, pid=999999, pgid=999999)
+
+    calls = {"n": 0}
+
+    def finish_then_gone(pgid: int) -> bool:
+        # 模拟宽限期内 worker 抢先收尾成功，进程组随之消失；只在第一次翻状态。
+        if calls["n"] == 0:
+            jobs.mark_finished(root, job_id, 0)
+            calls["n"] += 1
+        return False
+
+    monkeypatch.setattr(service, "group_alive", finish_then_gone)
+    result = service.stop_job(root, job_id)
+
+    assert result["already_finished"] is True
+    assert result["status"] == "succeeded"  # 回填库里真实终态，别谎报 cancelled
+    assert jobs.get_job(root, job_id).status == "succeeded"  # worker 的终态没被 cancel 覆盖
+    events = jobs.list_events(root, job_id)
+    assert not any(event["actor"] == jobs.ACTOR_HUMAN for event in events)  # 没有 cancel 事件
+
+
+def test_stop_job_stops_container_before_signalling_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """容器任务 stop：先 podman stop（容器内先优雅停），SIGTERM 组只是兜底。
+
+    真实 podman 行为（SIGTERM 代理、conmon 托管）需目标机验证；这里用假 podman
+    断言调用序与参数。podman 调用与容器内进程的 SIGTERM 处理器写同一份日志，
+    podman 行在前 = 先停容器再发组信号。
+    """
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    jobs.create_job(root, job_id, "demo", "data.build.container", "x", "state/logs/x.log")
+    jobs.mark_running(root, job_id)
+
+    trace = tmp_path / "trace.log"
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, sys, time\n"
+            "def on_term(*_):\n"
+            "    open(sys.argv[1], 'a').write('sigterm\\n')\n"
+            "    raise SystemExit(0)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "time.sleep(60)\n",
+            str(trace),
+        ],
+        start_new_session=True,
+    )
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake = fake_bin / "podman"
+    fake.write_text(
+        '#!/bin/sh\nprintf \'podman %s\\n\' "$*" >> "$FTFLOW_TEST_PODMAN_LOG"\nexit 0\n',
+        encoding="utf-8",
+    )
+    os.chmod(fake, 0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FTFLOW_TEST_PODMAN_LOG", str(trace))
+    service.write_pid_file(root, job_id, pid=child.pid, pgid=child.pid)
+
+    result = service.stop_job(root, job_id, grace_s=5)
+
+    assert result["status"] == "cancelled"
+    child.wait(timeout=10)
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == f"podman stop --timeout 5 {runner.container_name(job_id)}"
+    assert lines[1] == "sigterm"
+    assert jobs.get_job(root, job_id).status == "cancelled"
 
 
 def test_pid_file_roundtrip_and_corruption(tmp_path: Path) -> None:

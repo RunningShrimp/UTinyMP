@@ -32,15 +32,13 @@ from typing import Any
 
 import yaml
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
 from ftflow.core.spec import Project, load_project
 
 logger = logging.getLogger("ftflow.distill")
 
-# 退出码（PRD §10.4 / 模块 08）。
-EXIT_CONFIG = 2
+# 退出码（PRD §10.4 / 模块 08）：重复的收敛进 core.errors，蒸馏独有的留在这里。
 EXIT_QUALITY = 5
-EXIT_APPROVAL = 6
 EXIT_BUDGET = 14
 EXIT_TEACHER = 15
 

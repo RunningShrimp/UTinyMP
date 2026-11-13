@@ -8,10 +8,9 @@ from __future__ import annotations
 import sys
 from typing import TextIO
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 AFFIRMATIONS = frozenset({"y", "yes", "是", "好"})
-EXIT_CONFIG = 2
 
 
 def confirm(

@@ -171,3 +171,18 @@ def test_load_project_error_path_returns_usable_project(tmp_path: Path) -> None:
     assert errors and errors[0].message == "顶层必须是映射"
     assert project.metadata.name
     assert project.data.sources
+
+
+def test_runtime_gpu_accepts_known_shapes() -> None:
+    """gpu 值会拼进远端 shell（CDI 与 /dev 探测）：合法形态只有 all/none/卡号列表。"""
+    for gpu in ("all", "none", "0", "0,1", "3,7,11"):
+        raw = minimal(runtime={"gpu": gpu})
+        assert validate_mapping(raw) == [], gpu
+
+
+def test_runtime_gpu_rejects_shell_metacharacters() -> None:
+    """引号与 shell 元字符在 Spec 边界就拒，错误定位到 /runtime/gpu。"""
+    for gpu in ("'; rm -rf /", "all; id", "0 1", "$(x)", "", "all,nvidia*"):
+        raw = minimal(runtime={"gpu": gpu})
+        errors = validate_mapping(raw)
+        assert [e.loc for e in errors] == ["/runtime/gpu"], gpu

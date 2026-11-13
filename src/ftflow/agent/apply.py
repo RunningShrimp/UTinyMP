@@ -27,14 +27,13 @@ from typing import Any, TextIO
 import yaml
 
 from ftflow.core import confirm, runner
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.generator import PIPELINE_PATH, render_files
 from ftflow.core.spec import Project, validate_mapping
 from ftflow.core.workspace import agent_audit_path, agent_home, agent_snapshot_root
 
 PROPOSAL_KIND = "CleaningProposal"
 SPEC_PATH = "project.yaml"
-EXIT_CONFIG = 2
 # 快照要留的东西：改 Spec 前先留底，改完还能回去。
 SNAPSHOT_FILES = (SPEC_PATH, PIPELINE_PATH, "reports/data_quality.json")
 SNAPSHOT_DIRS = ("datasets/validated",)
@@ -180,9 +179,24 @@ def _confirm(options: ApplyOptions) -> bool:
     )
 
 
+def _snapshot_target(project_dir: Path, plan: ApplyPlan) -> Path:
+    """快照落点：同提案重复 apply 不覆盖旧底，改落到带时间戳的新目录（AGENTS §6.7 #6）。"""
+    base = agent_snapshot_root(project_dir) / (plan.proposal_id or "unknown")
+    if not base.exists():
+        return base
+    # 时间戳格式与 jobs.next_id 一致；同一秒内再 apply 会撞名，追加序号兜底。
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    candidate = base.parent / f"{base.name}-{stamp}"
+    serial = 1
+    while candidate.exists():
+        candidate = base.parent / f"{base.name}-{stamp}-{serial}"
+        serial += 1
+    return candidate
+
+
 def _snapshot(project_dir: Path, plan: ApplyPlan) -> str:
     """覆盖前留底：旧 Spec、旧管线、旧数据集。返回工程内相对路径。"""
-    target = agent_snapshot_root(project_dir) / (plan.proposal_id or "unknown")
+    target = _snapshot_target(project_dir, plan)
     for relative in SNAPSHOT_FILES:
         source = project_dir / relative
         if source.is_file():
@@ -279,6 +293,9 @@ def execute_apply(
         )
         _append_audit(project_dir, record)
         return {"status": "rejected", "audit": record, "exit_code": 0}
+    # 动 Spec 之前先拒并发（PRD 退出码 17）：写了一半才发现有任务在跑，快照就白留了。
+    # execute 内部拿锁后还会再查一次，这里只是把失败提前到任何写盘动作之前。
+    runner.reject_concurrent(root, project_dir.name)
     snapshot = _snapshot(project_dir, plan)
     _write_spec(project_dir, plan)
     kind, command, argv = runner.describe_build(project_dir, False)
