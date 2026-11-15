@@ -379,28 +379,35 @@ def patch_spec(project_dir: Path, sections: dict[str, dict[str, Any]]) -> Path:
 
     改完必须仍然合法——不合法的 Spec 写回去会让工程直接跑不起来。
     """
-    path = project_dir / "project.yaml"
-    try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
-        raise FtwError(f"读取 project.yaml 失败：{exc}", code=2) from exc
-    if not isinstance(raw, dict):
-        raise FtwError("project.yaml 顶层必须是映射", code=2)
-    for name, values in sections.items():
-        section = raw.get(name)
-        if not isinstance(section, dict):
-            section = {}
-            raw[name] = section
-        section.update(values)
-    errors = validate_mapping(raw)
-    if errors:
-        raise FtwError(
-            f"改动落不进 Spec：{errors[0].message}", code=2, hint=f"位置 {errors[0].loc}"
+    from ftflow.core import locks
+
+    # patch_spec 是 read-modify-write：并发调用会丢更新（审查发现原先无锁）。
+    # 与 apply_edit 共用 edit:<name>，工程在 workspace/projects/<name> 下时用
+    # workspace 根，独立测试目录则用目录自身。
+    root = project_dir.parents[1] if project_dir.parent.name == "projects" else project_dir
+    with locks.acquire(root, (f"edit:{project_dir.name}",)):
+        path = project_dir / "project.yaml"
+        try:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except (OSError, yaml.YAMLError) as exc:
+            raise FtwError(f"读取 project.yaml 失败：{exc}", code=2) from exc
+        if not isinstance(raw, dict):
+            raise FtwError("project.yaml 顶层必须是映射", code=2)
+        for name, values in sections.items():
+            section = raw.get(name)
+            if not isinstance(section, dict):
+                section = {}
+                raw[name] = section
+            section.update(values)
+        errors = validate_mapping(raw)
+        if errors:
+            raise FtwError(
+                f"改动落不进 Spec：{errors[0].message}", code=2, hint=f"位置 {errors[0].loc}"
+            )
+        path.write_text(
+            yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
         )
-    path.write_text(
-        yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
-    )
-    return path
+        return path
 
 
 def validate_mapping(raw: dict[str, Any]) -> list[SpecError]:

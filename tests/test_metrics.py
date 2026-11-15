@@ -64,6 +64,43 @@ def test_parse_metrics_skips_the_final_summary(tmp_path: Path) -> None:
     assert llamafactory.parse_metrics(log)["steps"] == 2
 
 
+def test_parse_metrics_collects_eval_loss_without_counting_a_step(tmp_path: Path) -> None:
+    """eval 行只贡献 eval_loss 与最新 epoch，不算训练步。"""
+    log = write_log(
+        tmp_path,
+        METRIC_LINES + "{'eval_loss': '0.9', 'epoch': '1.0', 'eval_runtime': '1.2'}\n",
+    )
+
+    metrics = llamafactory.parse_metrics(log)
+
+    assert metrics["steps"] == 2
+    assert metrics["loss"] == pytest.approx(1.2)
+    assert metrics["eval_loss"] == pytest.approx(0.9)
+    assert metrics["epoch"] == pytest.approx(1.0)
+
+
+def test_parse_metric_series_ignores_eval_rows(tmp_path: Path) -> None:
+    """折线只给训练步，eval 行不占点。"""
+    log = write_log(
+        tmp_path,
+        METRIC_LINES + "{'eval_loss': '0.9', 'epoch': '1.0'}\n",
+    )
+
+    points = llamafactory.parse_metric_series(log)
+
+    assert len(points) == 2
+    assert all("eval_loss" not in point for point in points)
+
+
+def test_parse_metrics_collects_tokens_per_s(tmp_path: Path) -> None:
+    """带步速的训练行把 tokens_per_s 收进来；缺了不补。"""
+    log = write_log(tmp_path, "{'loss': '1.0', 'epoch': '0.1', 'tokens_per_s': '1234.5'}\n")
+
+    metrics = llamafactory.parse_metrics(log)
+
+    assert metrics["tokens_per_s"] == pytest.approx(1234.5)
+
+
 def test_parse_metrics_counts_epoch_wrap(tmp_path: Path) -> None:
     """epoch 分数回绕就是进了下一轮，进位数要算对。"""
     log = write_log(

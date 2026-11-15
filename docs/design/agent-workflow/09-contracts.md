@@ -1,6 +1,6 @@
 # 09 · 对话式训练工作流 · 接口与数据契约细化稿
 
-> 日期 2026-11-12｜状态：设计稿 · 待评审｜上游：[00-overview.md](00-overview.md)（§4 为契约基线）、[01-conversation.md](01-conversation.md)、[05-ops.md](05-ops.md)
+> 日期 2026-11-12｜状态：~~设计稿 · 待评审~~ → 已评审收口（2026-11-13）｜上游：[00-overview.md](00-overview.md)（§4 为契约基线）、[01-conversation.md](01-conversation.md)、[05-ops.md](05-ops.md)
 > 格式对齐：Problem Details 与 SSE 照 `src/ftflow/api/app.py`；CLI 信封 `{ok, code, message, hint, data}` 照 `src/ftflow/cli/main.py`；DDL/幂等表/审计行范式照 `src/ftflow/core/jobs.py`。公共契约（schema、事件名、错误码）只在本文件一处定义，实现后进 OpenAPI/schema 快照测试。
 
 ## 0 对总览的修订
@@ -142,14 +142,14 @@ Idempotency-Key: <必填，1..64 字符>
 
 幂等 scope=`approval:{aid}`；同键重放返回首次结果。前置不满足：审批不存在 → 404（码 30 同会话）；已决策 → 409（码 32）；pending 且通过但后续编译失败 → 422 且 approvals 行**不落 approved**（G-CHAT-002 状态不变）。
 
-## 4 工具接口签名表（注册于 `agent/tools.py`，22 个命名工具）
+## 4 工具接口签名表（注册于 `agent/tools.py`；~~22 个命名工具~~ → 20 个已注册 + 2 个后续，2026-11-15）
 
 约定：参数一律 Pydantic `BaseModel(extra="forbid")`；返回 Pydantic 模型 `model_dump(mode="json")`；工具内抛 `FtwError(code, hint)`，API/CLI 层按 §7 映射。`CID`=会话 id 正则、`NAME`=复用 `workspace.PROJECT_NAME_PATTERN`（`^[a-z][a-z0-9-]{1,38}$`，与 CLI 工程名同一常量）、`KEY`=幂等键 1..64。L1 只读天然幂等；L2 写提案目录可重入（版本递增不覆盖）；执行类幂等 scope 见表。
 
 | 工具 | 参数模型（字段： 类型 约束） | 返回 | 错误 / 幂等 | 里程碑 |
 | --- | --- | --- | --- | --- |
 | `task.analyze` | `{conversation_id: CID, user_input: str 1..8000, project: NAME\|None, max_questions: int 1..3=3, include_jobs: bool=True}` | `{gaps: [{key: 五项枚举, question, priority}], brief_draft: Brief\|None, evidence_refs: [str]}` | 30；读态可重放 | ⭐ M1 |
-| `spec.draft` | `{conversation_id: CID, brief: Brief\|None, patch: dict, project: NAME\|None}` | `{draft_ref, diff: str, validate_errors: [{loc, message}]}` | brief/patch 至少一项否则 422；草稿同内容哈希覆盖写 | ⭐ M1 |
+| `spec.draft`（规划，未注册；当前草稿走 `planner.draft_spec_mapping()`） | `{conversation_id: CID, brief: Brief\|None, patch: dict, project: NAME\|None}` | `{draft_ref, diff: str, validate_errors: [{loc, message}]}` | brief/patch 至少一项否则 422；草稿同内容哈希覆盖写 | 后续（未注册） |
 | `spec.validate` | `{project: NAME\|None, spec_mapping: dict\|None, patch: dict\|None}` | `{valid: bool, errors: [{loc: JSON Pointer, message}]}` | 三参同缺 422；纯函数 | ⭐ M1 |
 | `code.generate` | `{project: NAME, spec: dict, idempotency_key: KEY, force: bool=False}` | `{created: bool, added: [str], changed: [str], unchanged: [str], diff_ref}` | L3（kind=code）；**M1 例外：由 kind=brief 审批覆盖执行**（08 R1，简报批准即含工程创建，M1 无独立 code 卡片）；重生成出 `.ftflow-new` 不覆盖（G 契约）；scope=`codegen:{name}` | ⭐ M1 |
 | `train.deploy` | `{project: NAME, target: str="local", container: bool=True, idempotency_key: KEY, preflight_only: bool=False}` | `{job_id, command, argv, preflight: [Check], target, replayed: bool}` | 预检 10（带 checks）、并发 17、指纹 18；scope=`deploy:{name}:{target}` | ⭐ M1 |

@@ -191,8 +191,9 @@ export function openConversationEvents(
     }
   }
 
-  /** fetch 流路径的裸帧解析：event:/id:/data: 行，: 开头的 ping 注释跳过。 */
-  function handleRawFrame(frame: string): void {
+  /** fetch 流路径的裸帧解析：event:/id:/data: 行，: 开头的 ping 注释跳过。
+   *  返回是否收到 data 帧——只有真收到内容的连接才重置重连预算。 */
+  function handleRawFrame(frame: string): boolean {
     let eventName = "";
     let idText = "";
     const dataLines: string[] = [];
@@ -202,7 +203,9 @@ export function openConversationEvents(
       else if (line.startsWith("id:")) idText = line.slice(3).trim();
       else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
     }
-    if (dataLines.length > 0) handleEvent(eventName, idText, dataLines.join("\n"));
+    if (dataLines.length === 0) return false;
+    handleEvent(eventName, idText, dataLines.join("\n"));
+    return true;
   }
 
   function scheduleReconnect(): void {
@@ -229,7 +232,8 @@ export function openConversationEvents(
         scheduleReconnect();
         return;
       }
-      failures = 0;
+      // 200 只说明连上了；空收流（会话不存在等）仍要计入失败预算，否则会 1Hz 无限重连。
+      let sawData = false;
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
@@ -239,12 +243,13 @@ export function openConversationEvents(
         buffer += decoder.decode(value, { stream: true });
         let boundary = buffer.indexOf("\n\n");
         while (boundary >= 0) {
-          handleRawFrame(buffer.slice(0, boundary));
+          if (handleRawFrame(buffer.slice(0, boundary))) sawData = true;
           if (closed) return; // 终态帧已收流
           buffer = buffer.slice(boundary + 2);
           boundary = buffer.indexOf("\n\n");
         }
       }
+      if (sawData) failures = 0;
     } catch {
       // 网络失败走统一退避；signal 中断时 close() 已置位 closed，不会再排重连。
     }

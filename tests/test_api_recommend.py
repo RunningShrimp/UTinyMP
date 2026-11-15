@@ -61,7 +61,9 @@ def test_recommend_dry_run_returns_choices_without_writing_spec(workspace: Path)
 
 def test_recommend_apply_writes_spec_and_returns_diff(workspace: Path) -> None:
     client = TestClient(create_app(workspace))
-    body = client.get("/api/projects/demo/recommend?apply=true").json()
+    body = client.post(
+        "/api/projects/demo/recommend/apply", headers={"Idempotency-Key": "rec-1"}
+    ).json()
     assert body["applied"] is True
     locs = {change["loc"] for change in body["spec_diff"]["changes"]}
     assert "/training/steps/0/precision" in locs
@@ -90,9 +92,10 @@ def test_recommend_apply_writes_spec_and_returns_diff(workspace: Path) -> None:
 
 def test_recommend_apply_is_idempotent(workspace: Path) -> None:
     client = TestClient(create_app(workspace))
-    first = client.get("/api/projects/demo/recommend?apply=true").json()
+    headers = {"Idempotency-Key": "rec-idem"}
+    first = client.post("/api/projects/demo/recommend/apply", headers=headers).json()
     assert first["spec_diff"]["changes"]
-    second = client.get("/api/projects/demo/recommend?apply=true").json()
+    second = client.post("/api/projects/demo/recommend/apply", headers=headers).json()
     assert second["spec_diff"]["changes"] == []  # 同值重放：diff 为空
 
 
@@ -114,7 +117,9 @@ def test_recommend_unsupported_task_goes_into_response(workspace: Path) -> None:
     assert body["unsupported"]
     assert "task=dpo" in body["unsupported"][0]["message"]
     # unsupported 没有主推荐可写：apply 拒绝且不落盘。
-    denied = client.get("/api/projects/demo/recommend?apply=true")
+    denied = client.post(
+        "/api/projects/demo/recommend/apply", headers={"Idempotency-Key": "rec-dpo"}
+    )
     assert denied.status_code == 422
 
 
@@ -126,7 +131,9 @@ def test_recommend_persists_card_to_state(workspace: Path) -> None:
     data = json.loads(card.read_text(encoding="utf-8"))
     assert data["applied"] is False
     assert data["choices"]
-    client.get("/api/projects/demo/recommend?apply=true")
+    client.post(
+        "/api/projects/demo/recommend/apply", headers={"Idempotency-Key": "rec-card"}
+    )
     data = json.loads(card.read_text(encoding="utf-8"))
     assert data["applied"] is True  # 两种模式都刷新同一张卡
 
@@ -135,3 +142,21 @@ def test_recommend_target_param_is_echoed(workspace: Path) -> None:
     client = TestClient(create_app(workspace))
     body = client.get("/api/projects/demo/recommend?target=lab").json()
     assert body["target"] == "lab"  # 画像取远端别名（测试里 profile 已打桩）
+
+
+def test_recommend_apply_requires_idempotency_key(workspace: Path) -> None:
+    """写口不能裸奔：没有 Idempotency-Key 直接 400，且不改 Spec。"""
+    path = workspace / "projects" / "demo" / "project.yaml"
+    before = path.read_text(encoding="utf-8")
+    client = TestClient(create_app(workspace))
+    response = client.post("/api/projects/demo/recommend/apply")
+    assert response.status_code == 400
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_recommend_get_rejects_apply_query(workspace: Path) -> None:
+    """旧的 GET?apply=true 不再静默当 dry-run，明确指向 POST。"""
+    client = TestClient(create_app(workspace))
+    response = client.get("/api/projects/demo/recommend?apply=true")
+    assert response.status_code == 422
+    assert "POST" in response.json()["detail"]

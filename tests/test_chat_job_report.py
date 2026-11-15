@@ -242,6 +242,19 @@ def test_build_success_creates_deploy_card_once(tmp_path: Path) -> None:
     assert len([r for r in chat.list_approvals(root, cid) if r.kind.value == "deploy"]) == 1
     assert len([m for m in _messages(root, cid) if m["type"] == "stage"]) == 1
 
+    # 崩溃窗口：stage 消息已提交、deploy 卡未建 → 重试补建卡片，消息仍只有一条
+    connection = chat._connect(root)
+    try:
+        connection.execute("DELETE FROM approvals")
+        connection.commit()
+    finally:
+        connection.close()
+    chat.on_job_terminal(root, BUILD_JID, "succeeded", summary="构建完成", refs=[LOG_REL])
+    repaired = [r for r in chat.list_approvals(root, cid) if r.kind.value == "deploy"]
+    assert len(repaired) == 1
+    assert repaired[0].payload["scope_key"] == "deploy:demo:local"
+    assert len([m for m in _messages(root, cid) if m["type"] == "stage"]) == 1
+
 
 # --- ④ supervisor 钩子异常不影响 Job 状态 --------------------------------------
 

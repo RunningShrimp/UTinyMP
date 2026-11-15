@@ -19,6 +19,7 @@ import yaml
 
 from ftflow.agent import collect, search
 from ftflow.agent.tools import run_tool
+from ftflow.core.errors import FtwError
 
 CID = "conv-20261113-100000-abcd"
 
@@ -310,6 +311,7 @@ def test_select_rejects_unknown_candidate(workspace: Path) -> None:
     found = search.search(workspace, query="x", source="workspace", limit=5)
     project = workspace / "projects" / "solo2"
     (project / "datasets" / "source").mkdir(parents=True)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(FtwError) as caught:
         search.select_candidates(workspace, project, found["search_id"], ["not-in-list"])
-    assert "不在清单" in str(caught.value)
+    assert caught.value.code == 2
+    assert "不在清单" in caught.value.message

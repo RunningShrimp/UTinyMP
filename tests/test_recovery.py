@@ -102,6 +102,15 @@ def test_plan_fix_halves_batch_and_doubles_accum() -> None:
     assert all(fix.reason for fix in plan.fixes)
 
 
+def test_grad_accum_doubling_never_exceeds_cap() -> None:
+    """自愈白名单也要守上限：600 翻倍应截到 1024，而不是 1200。"""
+    plan = recovery.plan_fix(
+        {"batch_size": 2, "grad_accum": 600}, {"cutoff_len": 1024}, ["oom"]
+    )
+    fields = {fix.field: (fix.before, fix.after) for fix in plan.fixes}
+    assert fields["grad_accum"] == (600, recovery.MAX_GRAD_ACCUM)
+
+
 def test_plan_fix_clamps_cutoff_len_to_limit() -> None:
     """cutoff_len 超过平台上限时降到上限内。"""
     plan = recovery.plan_fix(

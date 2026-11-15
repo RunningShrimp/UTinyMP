@@ -534,6 +534,18 @@ def _idempotency_key(request: Request) -> str:
     return raw
 
 
+def _idempotent_lookup(
+    root: Path, scope: str, key: str, *, fingerprint: str
+) -> tuple[bool, str | None]:
+    """同键不同体：领域层抛 EXIT_CONFIG，HTTP 边界翻成 409，避免落 500。"""
+    try:
+        return jobs.idempotency_lookup(root, scope, key, fingerprint=fingerprint)
+    except FtwError as exc:
+        if "不同的请求内容" in exc.message:
+            raise HTTPException(status_code=409, detail=exc.message) from exc
+        raise
+
+
 # 同一别名的部署串行：双击不会起两个安装进程，也不会抢同一个端口。
 _TARGET_LOCKS: dict[str, threading.Lock] = {}
 _TARGET_LOCKS_GUARD = threading.Lock()
@@ -1220,42 +1232,64 @@ def create_app(
 
     @app.get(f"{API_PREFIX}/projects/{{name}}/recommend")
     def project_recommend(
-        name: str,
-        request: Request,
-        target: str | None = None,
-        apply: bool = False,
-    ) -> JSONResponse:
-        """硬件感知选型（00-overview §4.3、03-selector §4/§5）。
+        name: str, request: Request, target: str | None = None
+    ) -> dict[str, Any]:
+        """硬件感知选型（00-overview §4.3、03-selector §4/§5）：只读 dry-run。
 
-        默认 dry-run：只出推荐卡（choices/warnings/alternatives/unsupported），
-        不改 Spec；``apply=true`` 走 generator.apply_recommendation 把主推荐写进
-        Spec 并回 spec_diff。两种模式都把卡片落 state/recommend/<name>.json。
-        应用是幂等覆写（同值重放 diff 为空、不建 Job），因此保持 GET 形状、
-        不要求 Idempotency-Key；「应用推荐」按钮/CLI --apply 本身就是人工确认。
+        只出推荐卡（choices/warnings/alternatives/unsupported），不改 Spec。
+        写 Spec 走 POST /recommend/apply——GET 不能带副作用，否则预取、重放、
+        链接触发都会改工程（审查发现的 P1）。
         """
+        if "apply" in request.query_params:
+            raise HTTPException(
+                status_code=422,
+                detail="GET 不再应用推荐；改用 POST /api/projects/{name}/recommend/apply",
+            )
+        project_dir = _project_dir(root, name)
+        chosen = generator.recommend_target(project_dir, target)
+        profile = hardware.profile(chosen, root)
+        recommendation = generator.project_recommendation(project_dir, profile)
+        payload: dict[str, Any] = {
+            "project": name,
+            "target": chosen,
+            "applied": False,
+            **recommendation.model_dump(mode="json"),
+            "spec_diff": None,
+        }
+        generator.save_recommend_card(root, name, payload)
+        return payload
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/recommend/apply")
+    def project_recommend_apply(
+        name: str, request: Request, target: str | None = None
+    ) -> JSONResponse:
+        """把主推荐写进 Spec（L3 确认后的落盘半边，03-selector §5）。
+
+        写口必须带 Idempotency-Key；应用本身是幂等覆写（同值再放 diff 为空），
+        重试不会产生第二次改动。与旧 GET?apply=true 的差别只在方法与鉴权面：
+        写出现在 POST 上，GET 保持无副作用。
+        """
+        _idempotency_key(request)
         project_dir = _project_dir(root, name)
         chosen = generator.recommend_target(project_dir, target)
         try:
             profile = hardware.profile(chosen, root)
             recommendation = generator.project_recommendation(project_dir, profile)
-            diff = None
-            if apply:
-                if not recommendation.choices:
-                    raise HTTPException(
-                        status_code=422,
-                        detail="没有可写入的主推荐（task 不受支持或候选都放不下）",
-                    )
-                diff = generator.apply_recommendation(
-                    project_dir, recommendation.choices[0], chosen
+            if not recommendation.choices:
+                raise FtwError(
+                    "没有可写入的主推荐（task 不受支持或候选都放不下）",
+                    code=EXIT_CONFIG,
+                    hint="先换 target 或调整数据规模，再应用推荐",
                 )
-        except HTTPException:
-            raise
+            diff = generator.apply_recommendation(
+                project_dir, recommendation.choices[0], chosen
+            )
         except FtwError as exc:
             return _target_failure(root, request, exc)
         payload: dict[str, Any] = {
             "project": name,
             "target": chosen,
-            "applied": apply,
+            "applied": True,
             **recommendation.model_dump(mode="json"),
             "spec_diff": diff,
         }
@@ -1526,10 +1560,16 @@ def create_app(
     def create_conversation(
         payload: ConversationCreateRequest, request: Request
     ) -> JSONResponse:
-        """新建会话（09 §5 201）：同键重放返回首次响应（同一 cid 与首条消息）。"""
+        """新建会话（09 §5 201）：落库后同请求跑首轮 planner，再返回。
+
+        同键重放返回首次响应（同一 cid 与首条消息），不会二次规划。
+        """
         key = _idempotency_key(request)
         scope = "chat:create"
-        found, cid = jobs.idempotency_lookup(root, scope, key)
+        fingerprint = jobs.request_fingerprint(
+            {"title": payload.title or "", "input": payload.input}
+        )
+        found, cid = _idempotent_lookup(root, scope, key, fingerprint=fingerprint)
         if found and cid is not None:
             conversation = chat.get_conversation(root, cid)
             message = chat.messages_after(root, cid, 0)[0]
@@ -1537,7 +1577,9 @@ def create_app(
                 status_code=201,
                 content={"conversation": conversation.to_dict(), "message": message},
             )
-        if found or not jobs.idempotency_claim(root, scope, key):
+        if found or not jobs.idempotency_claim(
+            root, scope, key, fingerprint=fingerprint
+        ):
             return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
         try:
             conversation, message = chat.create(root, payload.title or "", payload.input)
@@ -1545,6 +1587,10 @@ def create_app(
             jobs.idempotency_release(root, scope, key)
             raise
         jobs.idempotency_bind(root, scope, key, conversation.id)
+        # G-CHAT-001：建会话即跑首轮 planner，否则流上永远等不到澄清状态。
+        # planner 内部幂等复用上面已插入的 user 消息，不会重复落库。
+        _run_planner_turn(conversation.id, payload.input)
+        conversation = chat.get_conversation(root, conversation.id)
         return JSONResponse(
             status_code=201,
             content={"conversation": conversation.to_dict(), "message": message},
@@ -1603,16 +1649,25 @@ def create_app(
 
         同键重放返回同一 seq、不再执行；planner 兜底外的异常落 error 消息仍 202。
         """
-        chat.get_conversation(root, cid)  # 会话不存在 → 404 码 30
+        conversation = chat.get_conversation(root, cid)  # 会话不存在 → 404 码 30
+        if conversation.state in chat.TERMINAL_STATES:
+            raise FtwError(
+                f"会话已终态（{conversation.state}），不能再发消息",
+                code=EXIT_INVALID_STATE,
+                hint="终态会话只读；要继续请新建会话",
+            )
         key = _idempotency_key(request)
         scope = f"chat-msg:{cid}"
-        found, bound = jobs.idempotency_lookup(root, scope, key)
+        fingerprint = jobs.request_fingerprint({"content": payload.content})
+        found, bound = _idempotent_lookup(root, scope, key, fingerprint=fingerprint)
         if found and bound is not None:
             return JSONResponse(
                 status_code=202,
                 content={"accepted": True, "seq": int(bound), "replayed": True},
             )
-        if found or not jobs.idempotency_claim(root, scope, key):
+        if found or not jobs.idempotency_claim(
+            root, scope, key, fingerprint=fingerprint
+        ):
             return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
         try:
             _run_planner_turn(cid, payload.content)
@@ -1645,13 +1700,18 @@ def create_app(
             )
         key = _idempotency_key(request)
         scope = f"approval:{aid}"  # 09 §3：幂等 scope=approval:{aid}
-        found, bound = jobs.idempotency_lookup(root, scope, key)
+        fingerprint = jobs.request_fingerprint(
+            {"decision": payload.decision, "note": payload.note}
+        )
+        found, bound = _idempotent_lookup(root, scope, key, fingerprint=fingerprint)
         if found and bound is not None:
             return JSONResponse(
                 status_code=200,
                 content={"approval_id": aid, "status": bound, "replayed": True},
             )
-        if found or not jobs.idempotency_claim(root, scope, key):
+        if found or not jobs.idempotency_claim(
+            root, scope, key, fingerprint=fingerprint
+        ):
             return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
         if (
             payload.decision == "approve"
@@ -2072,9 +2132,11 @@ def create_app(
         project_dir, project = _valid_project(name)
         try:
             relative = edits.check_target(path)
+            # check_target 只做词法校验；读盘前必须解析符号链接并确认仍在工程内，
+            # 否则工程里的 link -> ~/.ssh/id_rsa 会被 GET 原样读出来。
+            disk = edits.resolve_inside(project_dir, relative)
         except FtwError as exc:
             return _data_problem(root, request, exc)
-        disk = project_dir / relative
         if not disk.is_file():
             raise HTTPException(status_code=404, detail=f"文件不存在：{relative}")
         if disk.stat().st_size > MAX_LIST_BYTES:

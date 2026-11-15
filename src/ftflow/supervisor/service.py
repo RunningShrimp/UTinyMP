@@ -10,6 +10,7 @@ R1：不自发杀进程。worker 被杀时训练子进程可能还活着（孤�
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
@@ -30,6 +31,7 @@ WORKER_MODULE = "ftflow.supervisor.worker"
 PS_TIMEOUT = 5
 # 人工停止的宽限期：先 SIGTERM 让它自己收尾（存 checkpoint），超时才升级。
 STOP_GRACE_S = 10
+NO_PID_GRACE_S = 60.0
 STOP_POLL_S = 0.2
 # 心跳超过这个年龄就当 worker 已死（worker 每 5 秒刷新，NFR-13 ≤10 秒）。
 HEARTBEAT_STALE_S = 120
@@ -201,7 +203,20 @@ def start_detached(
         runner.write_run_state(run.run_dir, job_id, "running", "starting")
         jobs.mark_running(root, job_id)
         child = _spawn_worker(root, job_id, held.fds())
-        write_pid_file(root, job_id, child.pid, _child_pgid(child))
+        try:
+            write_pid_file(root, job_id, child.pid, _child_pgid(child))
+        except OSError as exc:
+            # worker 已起但 pid 落不了盘：杀掉并落失败，别留一个无法 reap/stop 的 running。
+            with contextlib.suppress(OSError):
+                _signal_group(_child_pgid(child), signal.SIGKILL)
+            jobs.mark_finished(
+                root, job_id, runner.INTERNAL_EXIT, reason=f"写 pid 文件失败：{exc}"
+            )
+            raise FtwError(
+                f"写 pid 文件失败：{exc}",
+                code=runner.INTERNAL_EXIT,
+                hint="检查 state/pids 目录权限与磁盘空间",
+            ) from exc
     return jobs.get_job(root, job_id)
 
 
@@ -311,6 +326,16 @@ def reap(root: Path) -> list[jobs.Job]:
             path.unlink(missing_ok=True)
             continue
         if not path.is_file():
+            # mark_running 之后、写 pid 之前崩溃会留下「running 但无 pid」；
+            # 超过宽限仍无 pid 就判失败，否则同工程会一直被并发锁挡在 17。
+            if runner.elapsed_seconds(job.started_at) > NO_PID_GRACE_S:
+                jobs.mark_finished(
+                    root,
+                    job.id,
+                    runner.INTERNAL_EXIT,
+                    reason="running 但 pid 文件缺失，超过宽限判失败",
+                )
+                reaped.append(jobs.get_job(root, job.id))
             continue
         info = read_pid_file(root, job.id)
         if info is None:

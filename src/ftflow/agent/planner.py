@@ -1508,6 +1508,13 @@ def _run_deploy(
             lambda: run_tool(TOOL_TRAIN_DEPLOY, params, approval=card, executors=exec_map),
         )
     except FtwError as exc:
+        # 这张卡已尝试且失败：记下来，下一轮不再自动重试（否则用户说「先别部署」
+        # 也会被无视）。要再部署就重新确认、生成新卡。
+        failed = list(state.get("deploy_failed") or [])
+        if card.approval_id not in failed:
+            failed.append(card.approval_id)
+        state["deploy_failed"] = failed
+        _save_planner_state(root, cid, state)
         _append_error(root, cid, exc, retryable=True)
         return
     job_id = str(result.get("job_id") or "")
@@ -1753,6 +1760,12 @@ def _run_code_apply(root: Path, cid: str, state: dict[str, Any]) -> None:
             ),
         )
     except FtwError as exc:
+        # 失败也消费这张卡：否则每轮消息都会重试同一次落盘。
+        consumed = list(state.get("code_applied") or [])
+        if card.approval_id not in consumed:
+            consumed.append(card.approval_id)
+        state["code_applied"] = consumed
+        _save_planner_state(root, cid, state)
         _append_error(root, cid, exc, retryable=True)
         return
     consumed.append(card.approval_id)
@@ -2066,15 +2079,23 @@ def handle_user_message(
     # 已批准的动作先行（T-M1-12：staging 有 approved 起训卡 / running 有 approved
     # 停止卡时，任意一条消息都会触发执行——卡片批准发生在 api/cli 侧，planner
     # 在下一回合消费它）。
-    if current == ChatState.STAGING and _approved_card(root, cid, action=None) is not None:
+    failed_deploys = set(state.get("deploy_failed") or [])
+    deploy_card = _approved_card(root, cid, action=None)
+    if (
+        current == ChatState.STAGING
+        and deploy_card is not None
+        and deploy_card.approval_id not in failed_deploys
+    ):
         _run_deploy(root, cid, state, exec_map)
         return
     if current == ChatState.RUNNING and _approved_card(root, cid, action=ACTION_STOP) is not None:
         _run_stop(root, cid, state, exec_map)
         return
     # 11c：已批准的 kind=code 卡先行（任意状态；卡片批准发生在 api/cli 侧，
-    # planner 在下一回合消费它）。已消费过的卡由 code_applied 记录挡住。
-    if _approved_code_card(root, cid) is not None:
+    # planner 在下一回合消费它）。已消费/已失败的卡不再抢先吞掉本轮输入。
+    consumed_cards = set(state.get("code_applied") or [])
+    code_card = _approved_code_card(root, cid)
+    if code_card is not None and code_card.approval_id not in consumed_cards:
         _run_code_apply(root, cid, state)
         return
     turn = backend.turn(current, dict(state["slots"]), history, user_input)

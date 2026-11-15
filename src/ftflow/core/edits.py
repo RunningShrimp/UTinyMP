@@ -22,6 +22,7 @@ verify 不过、N 次 G5 成本不可接受——`apply_regeneration` 一批一�
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from collections.abc import Mapping
@@ -123,9 +124,16 @@ def _sha256_bytes(content: bytes) -> str:
 
 
 def is_forbidden(file: str) -> bool:
-    """相对路径是否命中禁改清单（精确名或目录前缀）。"""
-    text = Path(file).as_posix()
-    return any(text == item or text.startswith(item) for item in FORBIDDEN_FILES)
+    """相对路径是否命中禁改清单（精确名或目录前缀，大小写不敏感）。
+
+    APFS 默认大小写不敏感：`Datasets/Processed/x` 与清单里的
+    `datasets/processed/` 是同一个目录，只做逐字比对会被绕过。
+    """
+    text = Path(file).as_posix().casefold()
+    return any(
+        text == item.casefold() or text.startswith(item.casefold())
+        for item in FORBIDDEN_FILES
+    )
 
 
 def _normalize_relative(file: str) -> str:
@@ -141,6 +149,40 @@ def _normalize_relative(file: str) -> str:
             hint="路径穿越按信任边界规则直接拒绝",
         )
     return candidate.as_posix()
+
+
+def resolve_inside(project_dir: Path, file: str) -> Path:
+    """把工程内相对路径解析成可安全读写的绝对路径（AGENTS §2.4 #4）。
+
+    词法校验拦不住符号链接：工程里放一个 `notes -> ~/.ssh/id_rsa` 的链，
+    `write_text` 会跟着写出去。这里逐段拒绝符号链接，并用 resolve 后再做
+    一次工程根归属校验；返回解析后的路径，调用方直接读写它。
+    """
+    relative = _normalize_relative(file)
+    if project_dir.is_symlink():
+        raise FtwError(
+            f"工程目录是符号链接，拒绝写入：{project_dir}",
+            code=EXIT_CONFIG,
+            hint="工程目录必须是真实目录",
+        )
+    base = project_dir.resolve()
+    current = base
+    for part in Path(relative).parts:
+        current = current / part
+        if current.is_symlink():
+            raise FtwError(
+                f"文件路径含符号链接，拒绝访问：{file}",
+                code=EXIT_CONFIG,
+                hint="工程内路径不得经过符号链接（防止读写工程外文件）",
+            )
+    target = (base / relative).resolve()
+    if target != base and not target.is_relative_to(base):
+        raise FtwError(
+            f"文件路径解析后越出工程根：{file}",
+            code=EXIT_CONFIG,
+            hint="符号链接或路径拼接解析后必须仍在工程目录内",
+        )
+    return target
 
 
 def _validate_source(source: str | EditSource) -> str:
@@ -326,7 +368,7 @@ def _next_edit_id(seed: str) -> str:
 
 
 def _write_file(project_dir: Path, file: str, content: str) -> None:
-    path = project_dir / file
+    path = resolve_inside(project_dir, file)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     if file.endswith(".sh"):
@@ -335,7 +377,7 @@ def _write_file(project_dir: Path, file: str, content: str) -> None:
 
 def _revert_file(project_dir: Path, file: str, old: str | None) -> None:
     """回滚单文件到改动前内容；old=None 表示文件原本不存在（删除）。"""
-    path = project_dir / file
+    path = resolve_inside(project_dir, file)
     if old is None:
         path.unlink(missing_ok=True)
         return
@@ -344,7 +386,7 @@ def _revert_file(project_dir: Path, file: str, old: str | None) -> None:
 
 
 def _read_current(project_dir: Path, file: str) -> str | None:
-    path = project_dir / file
+    path = resolve_inside(project_dir, file)
     if not path.is_file():
         return None
     try:
@@ -414,10 +456,38 @@ def apply_edit(
             )
         # 写前留底：把现场（含其他未提交手改）先落一个提交，回滚才有 base。
         vcs.save(project_dir, "chore: apply_edit 前留底（ADR-0017）")
-        _write_file(project_dir, relative, new_content)
-        issues = verify_project(project_dir)
-        errors, _notes = split_notes(issues)
-        report = _write_verify_report(project_dir, edit_id_value, issues)
+        written = False
+        report: str | None = None
+        try:
+            _write_file(project_dir, relative, new_content)
+            written = True
+            issues = verify_project(project_dir)
+            errors, _notes = split_notes(issues)
+            report = _write_verify_report(project_dir, edit_id_value, issues)
+        except BaseException as exc:
+            # 写入后任何一步炸掉都不能把半成品留在盘上：先回滚，再记一条失败审计。
+            # 审计本身失败也不能盖掉原始异常（否则调用方看到的是审计错误）。
+            if written:
+                with contextlib.suppress(OSError):
+                    _revert_file(project_dir, relative, current)
+            with contextlib.suppress(OSError):
+                _append_audit(
+                    project_dir,
+                    {
+                        "edit_id": edit_id_value,
+                        "source": source_value,
+                        "actor": actor,
+                        "file": relative,
+                        "diff_sha256": _sha256_text(new_content),
+                        "verify_passed": False,
+                        "applied_at": _now(),
+                        "action": "apply",
+                        "verify_report": report,
+                        "commit": "",
+                        "error": str(exc),
+                    },
+                )
+            raise
         audit: dict[str, Any] = {
             "edit_id": edit_id_value,
             "source": source_value,
@@ -493,11 +563,34 @@ def apply_regeneration(
         pre_states = {
             relative: _read_current(project_dir, relative) for relative in changed
         }
-        for relative, content in changed.items():
-            _write_file(project_dir, relative, content)
-        issues = verify_project(project_dir)
-        errors, _notes = split_notes(issues)
-        report = _write_verify_report(project_dir, edit_id_value, issues)
+        written: list[str] = []
+        try:
+            for relative, content in changed.items():
+                _write_file(project_dir, relative, content)
+                written.append(relative)
+            issues = verify_project(project_dir)
+            errors, _notes = split_notes(issues)
+            report = _write_verify_report(project_dir, edit_id_value, issues)
+        except BaseException as exc:
+            for relative in written:
+                with contextlib.suppress(OSError):
+                    _revert_file(project_dir, relative, pre_states[relative])
+            with contextlib.suppress(OSError):
+                for relative, content in changed.items():
+                    _append_audit(
+                        project_dir,
+                        {
+                            **base,
+                            "file": relative,
+                            "diff_sha256": _sha256_text(content),
+                            "verify_passed": False,
+                            "commit": "",
+                            "action": "regenerate",
+                            "applied_at": _now(),
+                            "error": str(exc),
+                        },
+                    )
+            raise
         base["verify_report"] = report
         if not errors:
             commit = vcs.commit_files(

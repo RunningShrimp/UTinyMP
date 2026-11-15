@@ -839,9 +839,15 @@ def agent_call(
         raise FtwError(
             f"agent 端口非法：{port}", code=EXIT_CONFIG, hint="ftflow target add 重新登记"
         )
-    if not re.fullmatch(r"/[A-Za-z0-9/._-]*", path):
+    # 路径与 query 分开校验：日志接口要带 ?tail=N，query 只放行这一种形态。
+    path_only, separator, query = path.partition("?")
+    if not re.fullmatch(r"/[A-Za-z0-9/._-]*", path_only):
         raise FtwError(
             f"agent 调用路径非法：{path}", code=EXIT_CONFIG, hint="仅允许 / 与字母数字._-"
+        )
+    if separator and not re.fullmatch(r"tail=[0-9]{1,9}", query):
+        raise FtwError(
+            f"agent 调用查询串非法：{query}", code=EXIT_CONFIG, hint="仅允许 tail=<数字>"
         )
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     # 内嵌脚本用 http.client + 字面量回环主机名（端口/路径已在上文校验）；
@@ -1191,7 +1197,23 @@ def fetch_artifacts(
         expected = str(row.get("sha256") or "")
         if not relative or not expected or relative.startswith("logs/"):
             continue
-        local = project_dir / relative
+        # manifest 由远端 agent 生成：不信任其中的路径，拒绝绝对路径与 ..
+        # 解析后必须仍落在工程内，否则可能借 scp 写控制面或读远端任意文件。
+        candidate = Path(relative)
+        if candidate.is_absolute() or ".." in candidate.parts:
+            raise FtwError(
+                f"远端 manifest 路径非法：{relative}",
+                code=EXIT_CONFIG,
+                hint="拒绝绝对路径与 ..；排查远端 agent 产物清单",
+            )
+        base = project_dir.resolve()
+        local = (base / candidate).resolve()
+        if local != base and not local.is_relative_to(base):
+            raise FtwError(
+                f"远端 manifest 路径越出工程：{relative}",
+                code=EXIT_CONFIG,
+                hint="拒绝工程外写入；排查远端 agent 产物清单",
+            )
         if local.is_file():
             actual = _sha256(local)
             status = "skipped" if actual == expected else "conflict"

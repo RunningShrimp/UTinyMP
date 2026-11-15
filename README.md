@@ -184,7 +184,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `select [--target] [--dry-run]` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
 
 ## 开发
 
@@ -206,7 +206,7 @@ export UV_PYTHON_INSTALL_DIR=$PWD/.cache/uv-python
 
 ```text
 src/ftflow/            控制面、执行面与适配器（见 AGENTS.md §3.1）
-web/                   React 19 + TypeScript + Vite 8 只读面板
+web/                   React 19 + TypeScript + Vite 8 控制台（工程/Spec/任务写操作 + SSE + 对话）
 tests/                 Python 用例
 templates/project/     工程骨架与脚本模板
 docs/                  产品、设计、ADR 与指南

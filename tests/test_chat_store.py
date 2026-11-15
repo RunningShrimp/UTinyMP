@@ -359,6 +359,24 @@ def test_expired_approval_decide_raises_32_and_marks_expired(workspace: Path) ->
     assert chat.get_approval(root, conv.id, live.approval_id).status == "pending"
 
 
+def test_unparseable_expiry_is_treated_as_expired(workspace: Path) -> None:
+    """坏时间戳失败关闭：不能因为格式错误让审批永不过期。"""
+    root = workspace
+    conv, _ = chat.create(root, "", "坏过期时间")
+    record = chat.create_approval(
+        root,
+        conv.id,
+        ApprovalKind.DEPLOY.value,
+        {"project": "cls-addr", "target": "local"},
+        summary="部署审批",
+        expires_at="not-a-timestamp",
+    )
+    with pytest.raises(FtwError) as exc:
+        chat.decide_approval(root, conv.id, record.approval_id, "approve")
+    assert exc.value.code == EXIT_APPROVAL_DECIDED
+    assert chat.get_approval(root, conv.id, record.approval_id).status == "expired"
+
+
 def test_cursor_queries_return_only_newer_rows_ascending(workspace: Path) -> None:
     """SSE Last-Event-ID 补发语义：只回 seq > since 且升序（09 §6）。"""
     root = workspace

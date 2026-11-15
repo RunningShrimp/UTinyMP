@@ -718,23 +718,38 @@ function parseRecommend(value: unknown, apply: boolean): RecommendResult | null 
     : { ...base, applied: false, spec_diff: null };
 }
 
-/** 硬件感知选型（03-selector §5）：默认 dry-run；apply=true 写 Spec 并回 diff。
- *  应用是幂等覆写，因此保持 GET 形状；确认动作在界面按钮这一侧。 */
+/** 硬件感知选型（03-selector §5）：GET 只出 dry-run 推荐卡，不改 Spec。 */
 export async function getRecommend(
   token: string,
   name: string,
   target?: string,
-  apply?: boolean,
 ): Promise<RecommendResult> {
   const params = new URLSearchParams();
   if (target) params.set("target", target);
-  if (apply) params.set("apply", "true");
   const query = params.toString();
   const body = await getJson(
     `/projects/${encodeURIComponent(name)}/recommend${query ? `?${query}` : ""}`,
     token,
   );
-  const parsed = parseRecommend(body, apply === true);
+  const parsed = parseRecommend(body, false);
+  if (!parsed) throw new Error("推荐响应不合法");
+  return parsed;
+}
+
+/** 应用主推荐（POST /recommend/apply）：写口带 Idempotency-Key，返回 spec_diff。 */
+export async function applyRecommend(
+  token: string,
+  name: string,
+  target?: string,
+): Promise<RecommendResult> {
+  const params = new URLSearchParams();
+  if (target) params.set("target", target);
+  const query = params.toString();
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/recommend/apply${query ? `?${query}` : ""}`,
+    token,
+  );
+  const parsed = parseRecommend(body, true);
   if (!parsed) throw new Error("推荐响应不合法");
   return parsed;
 }
@@ -742,6 +757,10 @@ export async function getRecommend(
 export type LogHandlers = {
   onText: (text: string) => void;
   onDone: (status: string) => void;
+  /** 服务端流内异常：连接不会无声死掉，界面必须把原因说出来。 */
+  onError?: (message: string) => void;
+  /** 服务端提示（如日志被截断、从头跟随）：调用方应重置已收文本。 */
+  onNote?: (message: string) => void;
 };
 
 /** 解析一条 SSE 帧：只认 data 帧，ping 注释帧直接跳过。 */
@@ -755,6 +774,10 @@ function handleFrame(frame: string, handlers: LogHandlers): void {
     if (text) handlers.onText(text);
   } else if (type === "done") {
     handlers.onDone(readString(obj, "status") ?? "unknown");
+  } else if (type === "error") {
+    handlers.onError?.(readString(obj, "message") ?? "日志流异常");
+  } else if (type === "note") {
+    handlers.onNote?.(readString(obj, "message") ?? "");
   }
 }
 
@@ -1181,6 +1204,17 @@ export type ConversationDetail = {
   messages: ChatMessage[];
 };
 
+/** 会话列表摘要（09 §5）：七字段，不含 brief 全文。 */
+export type ConversationSummary = {
+  id: string;
+  title: string;
+  state: string;
+  stage: string;
+  project: string | null;
+  job_id: string | null;
+  updated_at: string;
+};
+
 export type SendMessageResult = {
   accepted: boolean;
   seq: number;
@@ -1403,6 +1437,32 @@ export async function getConversation(
     .map(parseChatMessage)
     .filter((message): message is ChatMessage => message !== null);
   return { conversation, messages };
+}
+
+/** 会话列表（09 §5）：GUI 恢复/接管既有会话的入口，按 updated_at 倒序。 */
+export async function listConversations(
+  token: string,
+  limit = 20,
+): Promise<ConversationSummary[]> {
+  const body = await getJson(`/conversations?limit=${limit}`, token);
+  const obj = asObject(body);
+  if (!obj) throw new Error("会话列表响应不合法");
+  return readArray(obj, "conversations")
+    .map((item): ConversationSummary | null => {
+      const row = asObject(item);
+      const id = row ? readString(row, "id") : null;
+      if (!row || id === null) return null;
+      return {
+        id,
+        title: readString(row, "title") ?? "",
+        state: readString(row, "state") ?? "",
+        stage: readString(row, "stage") ?? "",
+        project: readString(row, "project"),
+        job_id: readString(row, "job_id"),
+        updated_at: readString(row, "updated_at") ?? "",
+      };
+    })
+    .filter((row): row is ConversationSummary => row !== null);
 }
 
 /** 追加用户消息（09 §5 202）：M1 在请求内同步跑完一回合，返回即含本回合产物。 */

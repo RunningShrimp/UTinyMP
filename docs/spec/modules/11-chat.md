@@ -59,7 +59,7 @@
 | G-CHAT-002 | briefing 缺 goal 确认返回 422 Problem Details，loc=`/task/brief/goal`，状态不变 | ✓ 单测+代码路径 | `tests/test_api_chat.py::test_g_chat_002_missing_goal_422` |
 | G-CHAT-003 | brief 审批通过后 `project.yaml` 含 `/task/brief`（且 `metadata.goal`/`model.id` 同步落盘）且 validate_mapping 0 错误 | ✓ 冒烟复现（2026-11-13） | `tests/test_spec_task_brief.py`（含 schema 快照断言）；端到端 project.yaml 片段见 smoke-m1.md |
 | G-CHAT-004 | data.apply 提案未决策时前后采样 `datasets/` 哈希相等且 `agent/audit/<name>.jsonl` 无新增行；批准执行后审计新增一条含提案 id 与产物 sha256（重叠注入 fail-closed 随场景 C 覆盖） | ✓（11b 落定） | `tests/test_api_data.py::test_g_chat_004_split_proposal_freezes_datasets_and_audit`、`::test_g_chat_004_confirmed_split_applies_and_audits`、`::test_g_chat_004_overlap_injection_fails_closed` |
-| G-CHAT-005（部分） | deploy failed 后收到 diagnose 结论消息，refs 含日志/`error.json`/`recovery.json` 路径，白名单外 diff 为空（150s 自动重试时限随 08 R3 延后至 11d） | ✓ 单测+代码路径 | `tests/test_chat_job_report.py::test_g_chat_005_*` |
+| G-CHAT-005（部分） | deploy failed 后收到 diagnose 结论消息，refs 含日志/`error.json`/`recovery.json` 路径，白名单外 diff 为空（150s 自动重试时限随 08 R3 延后至 11d） | ✓ 单测+代码路径 | `tests/test_chat_job_report.py::test_terminal_failure_waits_for_diagnosis_then_fails`、`::test_terminal_failure_leaves_spec_untouched` |
 | G-CHAT-006 | SSE 断开 30 秒带 Last-Event-ID 重连，缺口按 chat_events.seq 补发无重复后恢复增量 | ✓ 单测+代码路径 | `tests/test_api_chat_sse.py::test_stream_reconnect_last_event_id_backfills_gap_then_resumes_increment`、`::test_stream_resumes_after_last_event_id_without_duplicates`（30s 为用户行为口径，测试以游标语义等价覆盖） |
 | REQ-M1-001 | 状态只经 ChatManager 迁移，非法迁移报错，每次迁移 +1 审计行 | ✓ 单测+代码路径 | `tests/test_chat_contract.py`、`tests/test_chat_store.py` |
 | REQ-M1-002 | chat.db 四表、seq 自增、chat_events 游标补发查询 | ✓ 单测+代码路径 | `tests/test_chat_store.py` 并发与游标用例 |
@@ -67,7 +67,7 @@
 | REQ-M1-004 | 五项驱动、一次 ≤3 问、回填复述、两轮未闭合转人工；约束/非目标可跳过落显式默认 | ✓ 单测+代码路径 | `tests/test_planner_clarify.py::test_req_m1_004_*`（6 例） |
 | REQ-M1-005 | 参数 schema 校验、档位标注、L3 无 approved 不执行、无新增 shell=True | ✓ 单测+代码路径 | `tests/test_agent_tools_chat.py`（`test_req_m1_005_l3_without_approval_rejected` 等）；`grep -rn "shell=True" src/ftflow/` 无命中 |
 | REQ-M1-006 | CLI REPL 与 send、信封 + --json、cli 无 fastapi | ✓ 单测+代码路径 | `tests/test_cli_chat.py::test_req_m1_006_*`；`grep -rn "fastapi" src/ftflow/cli/` 无命中 |
-| REQ-M1-007 | ChatView 四件纯展示，审批走 API，tsc 0 error | ✓ 单测+代码路径 | `pnpm -C web build` 退出码 0 + code review 结论（组件内无业务判定） |
+| REQ-M1-007 | ChatView 四件纯展示，审批走 API，tsc 0 error | ✓ 单测+代码路径 | `pnpm -C web build` 退出码 0 + code review 结论（组件内无业务判定；前端组件自动化测试缺口记入 11d backlog） |
 | REQ-M1-008 | deploy 走注入执行器、cmd.json 落盘、终态回填含关键数字与 refs | ✓ 冒烟复现（2026-11-13） | `tests/test_planner_execute.py`、`tests/test_chat_job_report.py`；端到端 cmd.json 见 smoke-m1.md |
 | REQ-M1-009 | 路由/事件/帧格式/task.brief schema 入冻结基线，变更走 ADR | ✓ 单测+代码路径 | 本文件「冻结契约（T-M1-05，2026-11-12）」节 + `tests/test_spec_task_brief.py` schema 快照 |
 

@@ -6,7 +6,7 @@ import type { EditOutcome } from "../lib/api";
 // apply——落盘一律走后端 apply_edit（每次保存即完整 verify，verify 不过回滚）。
 type EditConfirmCardProps = {
   path: string;
-  /** 磁盘上的当前内容（diff 的 base，也是「确认」提交的内容）。 */
+  /** 磁盘上的当前内容（diff 的 base；「确认」提交的是编辑后的 draft）。 */
   original: string;
   /** 上一次提交的回执；null = 尚未提交过。 */
   outcome: EditOutcome | null;
@@ -116,8 +116,8 @@ export function EditConfirmCard({
         />
       </label>
       <div className="chat-card-actions">
-        <button onClick={() => onConfirm(original)} disabled={busy}>
-          确认
+        <button onClick={() => onConfirm(draft)} disabled={busy || !edited}>
+          确认（提交当前内容）
         </button>
         <button onClick={() => onConfirm(draft)} disabled={busy || !edited}>
           编辑后确认

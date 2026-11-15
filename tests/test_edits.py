@@ -305,3 +305,38 @@ def test_record_external_changes_registers_and_dedupes(tmp_path: Path) -> None:
     (project / "README.md").write_text("# IDE 再改\n", encoding="utf-8")
     records = edits.record_external_changes(project)
     assert [record["action"] for record in records] == ["external_modified"]
+
+
+# --- 符号链接越界（审查 P0） ---------------------------------------------------
+
+
+def test_apply_edit_refuses_symlink_outside_project(tmp_path: Path) -> None:
+    """工程内指向外部的符号链接不能成为读写工程外文件的通道。"""
+    _root, project = make(tmp_path)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("SECRET", encoding="utf-8")
+    (project / "leak.txt").symlink_to(outside)
+
+    with pytest.raises(FtwError) as caught:
+        edits.apply_edit(
+            tmp_path, "demo", "leak.txt", "PWNED", source="gui", actor="human"
+        )
+
+    assert caught.value.code == EXIT_CONFIG
+    assert outside.read_text(encoding="utf-8") == "SECRET"
+
+
+def test_apply_edit_refuses_symlinked_parent_directory(tmp_path: Path) -> None:
+    """中间目录是链接时同样拒绝（只查最后一段不够）。"""
+    _root, project = make(tmp_path)
+    outside = tmp_path / "outside-dir"
+    outside.mkdir()
+    (project / "custom").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(FtwError) as caught:
+        edits.apply_edit(
+            tmp_path, "demo", "custom/new.md", "# x", source="gui", actor="human"
+        )
+
+    assert caught.value.code == EXIT_CONFIG
+    assert not (outside / "new.md").exists()

@@ -521,10 +521,17 @@ def apply_proposal(
     applied: list[dict[str, str]] = []
     verify_ok = True
     for index, relative in enumerate(sorted(contents)):
+        # propose 时校验过 is_allowed，但提案文件在 agent/ 下、确认前可能被改过：
+        # 落盘前必须按当前内容复检一遍（TOCTOU），不能信提案元数据。
+        if not is_allowed(relative):
+            raise FtwError(
+                f"提案 {proposal_id} 含不允许改的文件：{relative}",
+                code=EXIT_CONFIG,
+                hint="重新 propose，或把改动放到允许的工程文件上",
+            )
+        safe_path = edits.resolve_inside(project_dir, relative)
         pre_states[relative] = (
-            (project_dir / relative).read_text(encoding="utf-8")
-            if (project_dir / relative).is_file()
-            else None
+            safe_path.read_text(encoding="utf-8") if safe_path.is_file() else None
         )
         result = edits.apply_edit(
             root,
@@ -541,6 +548,12 @@ def apply_proposal(
                     "path": relative,
                     "action": "modify" if pre_states[relative] is not None else "create",
                 }
+            )
+        if not result.applied and result.verify_passed is None:
+            raise FtwError(
+                f"提案 {proposal_id} 的 {relative} 与现状一致，没有可落盘的改动",
+                code=EXIT_CONFIG,
+                hint="重新生成提案（附具体改动），不要批准空提案",
             )
         if result.verify_passed is False:
             verify_ok = False

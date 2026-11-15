@@ -76,9 +76,9 @@ def test_plan_cartesian(tmp_path: Path) -> None:
 
 def test_plan_rejects_unknown_recipe(tmp_path: Path) -> None:
     project = make(tmp_path)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(FtwError) as caught:
         sweep.plan(project, ["a"], ["nope"])
-    assert "配方不存在" in str(caught.value)
+    assert "配方不存在" in caught.value.message
 
 
 def test_plan_dirs_live_under_sweep_namespace(tmp_path: Path) -> None:

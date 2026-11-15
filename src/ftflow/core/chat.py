@@ -16,7 +16,7 @@ import logging
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -47,6 +47,12 @@ class ConversationState(StrEnum):
     DONE = "done"
     FAILED = "failed"
     CANCELLED = "cancelled"
+
+
+# 终态会话只读（09 §8 没有终态出边）：路由据此拒绝新消息，别让 planner 白跑一回合。
+TERMINAL_STATES = frozenset(
+    {ConversationState.DONE, ConversationState.FAILED, ConversationState.CANCELLED}
+)
 
 
 class ConversationStage(StrEnum):
@@ -504,7 +510,9 @@ def _transaction(root: Path) -> Iterator[sqlite3.Connection]:
         yield connection
         connection.execute("COMMIT")
     except BaseException:
-        connection.execute("ROLLBACK")
+        if connection.in_transaction:
+            with suppress(sqlite3.Error):
+                connection.execute("ROLLBACK")
         raise
     finally:
         connection.close()
@@ -833,7 +841,8 @@ def _is_expired(expires_at: str | None, now: datetime) -> bool:
     try:
         deadline = datetime.fromisoformat(expires_at)
     except ValueError:
-        return False  # 解析不了的过期时间不误杀：格式问题由上游边界校验兜住
+        # 失败关闭：坏时间戳不能变成永不过期，否则审批门可被篡改的库行绕过。
+        return True
     if deadline.tzinfo is None:
         deadline = deadline.replace(tzinfo=UTC)  # 无时区的按 UTC（库内时间一律 ISO 文本）
     return deadline <= now
@@ -1225,7 +1234,18 @@ def _deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
 
 
 def _create_deploy_card(root: Path, cid: str, project: str) -> ApprovalRecord:
-    """构建 Job 成功后自动出 kind=deploy 起训卡片（T-M1-13 的 M1 确定性规则）。"""
+    """构建 Job 成功后自动出 kind=deploy 起训卡片（T-M1-13 的 M1 确定性规则）。
+
+    幂等：同一工程已有 pending/approved 的 deploy 卡时直接复用。终态回填若在
+    「stage 消息已提交、卡片未建」之间崩溃，重试会走这里补建而不是再建一张。
+    """
+    scope_key = f"deploy:{project}:local"
+    for existing in list_approvals(root, cid, kind=ApprovalKind.DEPLOY.value):
+        if (
+            existing.status in ("pending", "approved")
+            and existing.payload.get("scope_key") == scope_key
+        ):
+            return existing
     expires_at = (
         datetime.now(UTC) + timedelta(minutes=DEPLOY_EXPIRES_MINUTES)
     ).isoformat(timespec="seconds")
@@ -1233,7 +1253,7 @@ def _create_deploy_card(root: Path, cid: str, project: str) -> ApprovalRecord:
         "project": project,
         "target": "local",
         "preflight": _deploy_preflight_payload(root, project),
-        "scope_key": f"deploy:{project}:local",
+        "scope_key": scope_key,
     }
     summary = f"构建成功：工程 {project} 就绪，批准后在本机起训（target=local）"
     return create_approval(
@@ -1263,49 +1283,55 @@ def on_job_terminal(
     迁移类副作用（running→done/failed/cancelled）不在这里做：组合根经
     register_job_listener 注册 planner 回调，core 不 import agent。
     """
+    message: dict[str, Any] | None = None
+    reported = False
     with _transaction(root) as connection:
         row = _conversation_by_job(connection, job_id)
         if row is None:
             return None
         cid = str(row["id"])
         state = str(row["state"])
-        if _job_stage_reported(connection, cid, job_id, status):
-            return None
-        note = f"{job_id} {status}: {summary}".strip()
-        if status == "failed" and state == ConversationState.RUNNING.value:
-            note += "（needs_diagnose：等待只读诊断回话后再迁移）"
-        content = StageContent(
-            stage=ConversationStage(str(row["stage"])),
-            from_state=ConversationState(state),
-            to_state=ConversationState(state),
-            note=note[:STAGE_NOTE_MAX],
-        )
-        refs_list = _validate_refs(refs)
-        now = _now()
-        content_dict: dict[str, Any] = content.model_dump(mode="json")
-        seq = _insert_message(
-            connection,
-            cid,
-            MessageRole.SYSTEM.value,
-            MessageType.STAGE.value,
-            json.dumps(content_dict, ensure_ascii=False),
-            json.dumps(refs_list, ensure_ascii=False) if refs_list else None,
-            now,
-        )
-        message: dict[str, Any] = {
-            "seq": seq,
-            "role": MessageRole.SYSTEM.value,
-            "type": MessageType.STAGE.value,
-            "content": content_dict,
-            "refs": refs_list,
-            "ts": now,
-        }
-        _insert_event(
-            connection, cid, EVENT_MESSAGE_APPENDED, state, state, "system", None, message, now
-        )
+        reported = _job_stage_reported(connection, cid, job_id, status)
+        if not reported:
+            note = f"{job_id} {status}: {summary}".strip()
+            if status == "failed" and state == ConversationState.RUNNING.value:
+                note += "（needs_diagnose：等待只读诊断回话后再迁移）"
+            content = StageContent(
+                stage=ConversationStage(str(row["stage"])),
+                from_state=ConversationState(state),
+                to_state=ConversationState(state),
+                note=note[:STAGE_NOTE_MAX],
+            )
+            refs_list = _validate_refs(refs)
+            now = _now()
+            content_dict: dict[str, Any] = content.model_dump(mode="json")
+            seq = _insert_message(
+                connection,
+                cid,
+                MessageRole.SYSTEM.value,
+                MessageType.STAGE.value,
+                json.dumps(content_dict, ensure_ascii=False),
+                json.dumps(refs_list, ensure_ascii=False) if refs_list else None,
+                now,
+            )
+            message = {
+                "seq": seq,
+                "role": MessageRole.SYSTEM.value,
+                "type": MessageType.STAGE.value,
+                "content": content_dict,
+                "refs": refs_list,
+                "ts": now,
+            }
+            _insert_event(
+                connection, cid, EVENT_MESSAGE_APPENDED, state, state, "system", None, message, now
+            )
     project = row["project"]
     if state == ConversationState.STAGING.value and status == "succeeded" and project:
+        # 幂等补建：崩溃窗口内 stage 消息已提交但卡片未建时，重试在这里修复。
         _create_deploy_card(root, cid, str(project))
+    if reported:
+        # 消息已落库，不能重复追加；监听器也不重放，避免重复诊断/部署。
+        return None
     _notify_job_listeners(root, cid, job_id, status)
     return message
 

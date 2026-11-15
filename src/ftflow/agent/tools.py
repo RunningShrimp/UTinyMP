@@ -419,7 +419,7 @@ def _require_approval(registry_spec: ToolSpec, approval: ApprovalLike) -> None:
             code=EXIT_APPROVAL,
             hint="先在会话审批卡片批准（09 §3），再由 planner 持卡调用",
         )
-    if registry_spec.approval_kind is not None and kind is not None:
+    if registry_spec.approval_kind is not None:
         if kind != registry_spec.approval_kind:
             raise FtwError(
                 f"审批种类不符：{registry_spec.name} 需要 kind={registry_spec.approval_kind}，"

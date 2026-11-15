@@ -471,23 +471,28 @@ def stage_regeneration(target: Path, project: Project) -> Regeneration:
     `<file>.ftflow-new` 不覆盖原文件；adopted 不落任何东西。added 顺手更新
     基线——没有基线条目的话，Spec 下次再变它们会被误判成手改。
     """
-    from ftflow.core import edits
+    from ftflow.core import edits, locks
 
-    plan = plan_regeneration(target, project)
-    fresh_baselines: dict[str, str] = {}
-    for relative, body in plan.added.items():
-        dest = target / relative
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(body, encoding="utf-8")
-        if relative.endswith(".sh"):
-            dest.chmod(0o755)
-        fresh_baselines[relative] = hashlib.sha256(body.encode("utf-8")).hexdigest()
-    for relative, (_current, fresh) in plan.changed.items():
-        (target / f"{relative}{edits.FTFLOW_NEW_SUFFIX}").write_text(
-            fresh, encoding="utf-8"
-        )
-    if fresh_baselines:
-        edits.baseline_update(target, fresh_baselines)
+    # 与 apply_edit/apply_regeneration 共用 edit:<name> 锁：并发再生成与对话改码
+    # 会互相覆盖 baseline/文件（审查发现 stage 原先不取锁）。plan 也必须在锁内
+    # 计算，否则两次 regenerate 会拿同一份旧 plan 各写一遍。
+    root = target.parents[1] if target.parent.name == "projects" else target
+    with locks.acquire(root, (f"edit:{target.name}",)):
+        plan = plan_regeneration(target, project)
+        fresh_baselines: dict[str, str] = {}
+        for relative, body in plan.added.items():
+            dest = edits.resolve_inside(target, relative)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(body, encoding="utf-8")
+            if relative.endswith(".sh"):
+                dest.chmod(0o755)
+            fresh_baselines[relative] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        for relative, (_current, fresh) in plan.changed.items():
+            dest = edits.resolve_inside(target, f"{relative}{edits.FTFLOW_NEW_SUFFIX}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(fresh, encoding="utf-8")
+        if fresh_baselines:
+            edits.baseline_update(target, fresh_baselines)
     return plan
 
 

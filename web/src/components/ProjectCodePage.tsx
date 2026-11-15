@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { EditConfirmCard, unifiedLines } from "./EditConfirmCard";
 import {
   errorText,
@@ -63,7 +63,9 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
   const [plan, setPlan] = useState<RegenerationPlan | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [file, setFile] = useState<ProjectFile | null>(null);
-  const [sidecar, setSidecar] = useState<string | null>(null);
+  // 暂存内容绑定文件路径：A 的 sidecar 晚到不能盖到已切到的 B 上。
+  const [sidecar, setSidecar] = useState<{ path: string; content: string } | null>(null);
+  const openSeq = useRef(0);
   const [editing, setEditing] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<EditOutcome | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -95,34 +97,40 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
 
   /** 打开一个文件：读磁盘内容；有 .ftflow-new 暂存时一并读出供 diff。 */
   async function open(path: string): Promise<void> {
+    const seq = openSeq.current + 1;
+    openSeq.current = seq;
     setBusy(`open:${path}`);
     setError(null);
     setEditing(null);
     setOutcome(null);
     setSidecar(null);
     try {
-      setFile(await readProjectFile(name, path, token));
+      const next = await readProjectFile(name, path, token);
+      if (seq !== openSeq.current) return;
+      setFile(next);
       setSelected(path);
       if (tree?.ftflow_new.includes(path)) {
         try {
-          setSidecar((await readProjectFile(name, `${path}.ftflow-new`, token)).content);
+          const staged = await readProjectFile(name, `${path}.ftflow-new`, token);
+          if (seq !== openSeq.current) return;
+          setSidecar({ path, content: staged.content });
         } catch {
-          setSidecar(null); // 暂存读不到不阻塞查看
+          if (seq === openSeq.current) setSidecar(null); // 暂存读不到不阻塞查看
         }
       }
     } catch (caught) {
-      setError(errorText(caught));
+      if (seq === openSeq.current) setError(errorText(caught));
     } finally {
-      setBusy(null);
+      if (seq === openSeq.current) setBusy(null);
     }
   }
 
   const diffLines = useMemo(() => {
     if (!file) return null;
-    if (sidecar !== null && sidecar !== file.content) {
+    if (sidecar !== null && sidecar.path === file.path && sidecar.content !== file.content) {
       return unifiedLines(
         file.content,
-        sidecar,
+        sidecar.content,
         `${file.path}（磁盘）`,
         `${file.path}.ftflow-new（新渲染）`,
       );
@@ -142,7 +150,7 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
     setFile(await readProjectFile(name, path, token));
     if (freshTree.ftflow_new.includes(path)) {
       try {
-        setSidecar((await readProjectFile(name, `${path}.ftflow-new`, token)).content);
+        setSidecar({ path, content: (await readProjectFile(name, `${path}.ftflow-new`, token)).content });
         return;
       } catch {
         setSidecar(null);
@@ -429,11 +437,22 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
                 </button>
               ))}
               {tree.user_added.length > 0 ? (
-                <p className="muted small tree-note">
-                  用户新增 {tree.user_added_total} 个（永不触碰）：
-                  {tree.user_added.slice(0, 8).join("、")}
-                  {tree.user_added.length > 8 ? " …" : ""}
-                </p>
+                <>
+                  <p className="muted small tree-note">
+                    用户新增 {tree.user_added_total} 个（永不触碰，只读）
+                  </p>
+                  {tree.user_added.map((path) => (
+                    <button
+                      key={`user-added-${path}`}
+                      className={selected === path ? "active" : ""}
+                      onClick={() => void open(path)}
+                    >
+                      <span className="mono file-path">{path}</span>
+                      <span className="spacer" />
+                      <span className="file-state new">用户新增</span>
+                    </button>
+                  ))}
+                </>
               ) : null}
             </>
           )}
@@ -445,7 +464,9 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
             <>
               <p className="muted small mono">
                 {file.path} · {stateBadge(file.state).label}
-                {sidecar !== null ? " · 有 .ftflow-new 暂存（下方 diff）" : ""}
+                {sidecar !== null && sidecar.path === file.path
+                  ? " · 有 .ftflow-new 暂存（下方 diff）"
+                  : ""}
               </p>
               {editing === file.path ? null : file.editable ? (
                 <div className="row-actions">

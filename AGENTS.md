@@ -7,7 +7,7 @@
 | 项 | 取值 |
 | --- | --- |
 | 负责人 | rs（单人 + AI 审查） |
-| 基线日期 | 2026-11-13 |
+| 基线日期 | 2026-11-15 |
 | 适用范围 | 本仓库全部代码、测试、文档、配置与生成器模板（`templates/`）；首期为 Python 控制面 + CLI + `ftflow web` 界面 + SSH 远端 agent |
 | 项目定位 | Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程（数据管线、薄封装脚本、recipe、评测、推理服务），负责调度执行、后台托管、SSH 远端执行、教师蒸馏与对比；Agent 负责规划与诊断，确定性 Runtime 执行 |
 | 本文件预算 | ≤400 行 / <32 KiB |
@@ -49,7 +49,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；React 19.3 + TS 5.9 + Vite 8.3（`web/`）；LLaMA-Factory（Unsloth 顺延 M8）；Podman 6.1.4；OpenSSH；教师 OpenAI 兼容 + Anthropic Messages（2026-11-05 实测 2 条）；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：879 passed、1 skipped，截至 2026-11-13（容器需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：~~879 passed、1 skipped（2026-11-13）~~ → 903 collected（2026-11-15）；全量在 workspace-write 沙箱有 1 个环境失败（`/bin/ps` 被拒导致 supervisor 进程组测试失败；`~/.ftflow` 缓存可写时 CLI 验证通过），沙箱外复跑为准（容器需 `FTFLOW_CONTAINER=1`） | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit`；`scripts/fitness_check.sh`：退出码 0 | 重跑看退出码 |
 | 运行 | `uv run ftflow <子命令>`；命令见 `README.md` 与 `--help`；退出码 0（5 质量门未过、6 需审批、10 预检不过、12 verify 契约破坏、13 远端不可达、14 预算超限、15 教师失败、17 并发、18 指纹/版本不符、30 会话不存在、31 状态非法、32 审批已决） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
@@ -310,7 +310,7 @@ plan 只写「要做什么、怎么验、谁依赖谁」，每条任务映射 RE
 
 ```text
 <project>/
-  project.yaml                      # 项目清单：data/distill/runtime/model/training/evaluation/serve（不含 agent）
+  project.yaml                      # 项目清单：data/model/training/evaluation 必含；distill/runtime/serve 为可选扩展（模板尚未生成，见 §1.3）
   ftflow.lock                       # 生成器版本、模板 hash、引擎版本、镜像引用（G4 校验）
   .git/ .gitignore                  # 工程自身版本库；datasets/、artifacts/、checkpoint 不入库
   README.md requirements.txt launch.sh

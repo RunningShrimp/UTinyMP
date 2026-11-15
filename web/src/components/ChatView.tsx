@@ -5,6 +5,7 @@ import {
   decideApproval,
   errorText,
   getConversation,
+  listConversations,
   newIdempotencyKey,
   sendMessage,
   type ChatApprovalContent,
@@ -13,12 +14,16 @@ import {
   type ChatTrainReportContent,
   type Conversation,
   type ConversationBrief,
+  type ConversationSummary,
 } from "../lib/api";
 import { CHAT_TERMINAL_STATES, openConversationEvents } from "../lib/chat";
 
 /** 卡片决策的本地视图：M1 会话域没有「审批列表」接口，决策结果只能在本次
  *  会话内跟踪；刷新后丢状态，靠再次决策返回的 409 approval-decided 兜底。 */
 type CardDecision = "approved" | "rejected" | "decided";
+
+/** 上次打开的会话：刷新/切视图后自动恢复，避免审批中的会话丢失入口。 */
+const LAST_CID_KEY = "ftflow:last-conversation";
 
 type CardContext = {
   brief: ConversationBrief | null;
@@ -279,10 +284,73 @@ export default function ChatView({ token }: { token: string }) {
   const [decisionBusy, setDecisionBusy] = useState<string | null>(null);
   const [streamLost, setStreamLost] = useState(false);
   const [streamEpoch, setStreamEpoch] = useState(0);
+  const [recent, setRecent] = useState<ConversationSummary[]>([]);
+  const [restoring, setRestoring] = useState(true);
+  const decisionBusyRef = useRef(false);
+  const approvalKeys = useRef(new Map<string, string>());
   const cid = conversation?.id ?? null;
   // 最新会话状态给流 effect 判断「已终态不再订阅」用，避免把 state 放进依赖造成反复重连。
   const stateRef = useRef<string | null>(null);
   stateRef.current = conversation?.state ?? null;
+
+  const refreshRecent = useCallback(async (): Promise<void> => {
+    try {
+      setRecent(await listConversations(token, 20));
+    } catch {
+      // 列表不可用不挡新建会话
+    }
+  }, [token]);
+
+  const openConversation = useCallback(
+    async (id: string): Promise<void> => {
+      setError(null);
+      try {
+        const detail = await getConversation(token, id, 0);
+        setConversation(detail.conversation);
+        setMessages(sortMessages(detail.messages));
+        setDecided({});
+        setStreamLost(false);
+        localStorage.setItem(LAST_CID_KEY, id);
+      } catch (cause) {
+        localStorage.removeItem(LAST_CID_KEY);
+        setError(errorText(cause));
+      }
+    },
+    [token],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      await refreshRecent();
+      const saved = localStorage.getItem(LAST_CID_KEY);
+      if (saved) {
+        try {
+          const detail = await getConversation(token, saved, 0);
+          if (!cancelled) {
+            setConversation(detail.conversation);
+            setMessages(sortMessages(detail.messages));
+          }
+        } catch {
+          localStorage.removeItem(LAST_CID_KEY);
+        }
+      }
+      if (!cancelled) setRestoring(false);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshRecent, token]);
+
+  function leaveConversation(): void {
+    localStorage.removeItem(LAST_CID_KEY);
+    setConversation(null);
+    setMessages([]);
+    setDecided({});
+    setStreamLost(false);
+    setError(null);
+    void refreshRecent();
+  }
 
   const reload = useCallback(async (): Promise<void> => {
     if (!cid) return;
@@ -338,6 +406,7 @@ export default function ChatView({ token }: { token: string }) {
       setMessages([result.message]);
       setDecided({});
       setStreamLost(false);
+      localStorage.setItem(LAST_CID_KEY, result.conversation.id);
       setInput("");
       setTitle("");
     } catch (cause) {
@@ -364,9 +433,14 @@ export default function ChatView({ token }: { token: string }) {
   }
 
   async function handleDecide(approvalId: string, decision: ChatDecision): Promise<void> {
-    if (!conversation || decisionBusy) return;
+    // ref 同步锁：双击时第二下在重渲染前就返回，不会发第二个不同幂等键的请求。
+    if (!conversation || decisionBusyRef.current) return;
+    decisionBusyRef.current = true;
     setDecisionBusy(approvalId);
     setError(null);
+    const stored = approvalKeys.current.get(approvalId);
+    const key = stored ?? newIdempotencyKey();
+    approvalKeys.current.set(approvalId, key);
     try {
       const result = await decideApproval(
         token,
@@ -374,18 +448,22 @@ export default function ChatView({ token }: { token: string }) {
         approvalId,
         decision,
         null,
-        newIdempotencyKey(),
+        key,
       );
+      approvalKeys.current.delete(approvalId);
       setDecided((prev) => ({ ...prev, [approvalId]: normalizeDecision(result.status) }));
       setNotice(`审批 ${approvalId}：${decision === "approve" ? "已批准" : "已驳回"}`);
       void reload();
     } catch (cause) {
-      // 已决卡再点：409 码 32。标记为已决策并展示服务端原文，不再重复提交。
+      // 已决卡再点：409 码 32。标记为已决策，不再展示成批准失败的红色错误。
       if (cause instanceof ApiError && cause.type === "urn:ftflow:error:approval-decided") {
         setDecided((prev) => ({ ...prev, [approvalId]: "decided" }));
+        setNotice("该审批已决策，未重复提交");
+      } else {
+        setError(errorText(cause));
       }
-      setError(errorText(cause));
     } finally {
+      decisionBusyRef.current = false;
       setDecisionBusy(null);
     }
   }
@@ -413,6 +491,18 @@ export default function ChatView({ token }: { token: string }) {
           用一段话描述训练诉求：数据在哪、什么形态，基座模型与验收判据。
           planner 会先澄清缺口，五项齐了给简报卡片确认，确认后生成工程并部署训练。
         </p>
+        {recent.length > 0 ? (
+          <div className="recent-conversations">
+            <p className="muted small">最近会话（含等待审批的）</p>
+            {recent.map((item) => (
+              <button key={item.id} onClick={() => void openConversation(item.id)}>
+                {item.title || item.id} · {item.state} · {item.stage}
+              </button>
+            ))}
+          </div>
+        ) : restoring ? (
+          <p className="muted small">读取会话列表…</p>
+        ) : null}
         {error ? <p className="banner" style={{ color: "var(--bad)" }}>{error}</p> : null}
         <div className="target-form">
           <input
@@ -420,7 +510,7 @@ export default function ChatView({ token }: { token: string }) {
             value={input}
             onChange={(event) => setInput(event.target.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") void handleCreate();
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) void handleCreate();
             }}
           />
           <input
@@ -445,6 +535,7 @@ export default function ChatView({ token }: { token: string }) {
         <span className="badge">待审批 {pendingCount}</span>
         {streamLost ? <span className="badge bad">事件流已断开</span> : null}
         <span className="spacer" />
+        <button onClick={leaveConversation}>会话列表</button>
         {streamLost ? (
           <button
             onClick={() => {
@@ -472,7 +563,7 @@ export default function ChatView({ token }: { token: string }) {
           disabled={sending}
           onChange={(event) => setInput(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter") void sendText(input);
+            if (event.key === "Enter" && !event.nativeEvent.isComposing) void sendText(input);
           }}
         />
         <button onClick={() => void sendText(input)} disabled={sending || !input.trim()}>

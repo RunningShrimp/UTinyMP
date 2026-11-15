@@ -181,6 +181,34 @@ def _collect(
     return fetched
 
 
+def _contact_path(run: runner.RunContext) -> Path:
+    return run.run_dir / "last_contact"
+
+
+def _touch_contact(run: runner.RunContext) -> None:
+    """记一次成功联系：失联时长按它算，不按任务启动时刻算。"""
+    path = _contact_path(run)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(runner.timestamp(), encoding="utf-8")
+
+
+def _offline_seconds(run: runner.RunContext) -> float:
+    """距上次成功联系多少秒；从没成功联系过按 0 算（先观察一轮再判 lost）。"""
+    path = _contact_path(run)
+    try:
+        return max(0.0, time.time() - path.stat().st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _record_offline(run: runner.RunContext) -> None:
+    """首次失败留一个时间点；之后按它累计连续失联时长。"""
+    path = _contact_path(run)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(runner.timestamp(), encoding="utf-8")
+
+
 def _mark_lost(root: Path, run: runner.RunContext, job_id: str, offline_s: float) -> None:
     """标 lost：联系不上远端。远端任务可能还在跑，既不算成功也不算失败。"""
     jobs.mark_lost(root, job_id, reason=f"远端失联 {offline_s:.0f}s 无心跳")
@@ -221,13 +249,13 @@ def _wait_and_collect(
     不能当成功也不能当失败，更不能重复启动）。
     """
     started = time.monotonic()
-    last_contact = time.monotonic()
     while True:
         try:
             status = remote.job_status(target, job_id)
             log = remote.job_log(target, job_id, LOG_TAIL)
         except FtwError as exc:
-            offline = time.monotonic() - last_contact
+            offline = _offline_seconds(run)
+            _record_offline(run)
             if offline < LOST_AFTER_S:
                 time.sleep(POLL_INTERVAL_S)
                 continue
@@ -237,7 +265,7 @@ def _wait_and_collect(
                 code=remote.EXIT_REMOTE_UNREACHABLE,
                 hint="确认远端状态后用 ftflow target collect <alias> <job-id> 收产物",
             ) from exc
-        last_contact = time.monotonic()
+        _touch_contact(run)
         state = str(status.get("status") or "")
         _write_log(root, log_relative, log)
         if state != "running":
@@ -299,6 +327,7 @@ def dispatch_train(
             jobs.mark_finished(root, job_id, runner.INTERNAL_EXIT)
             runner.write_run_state(run.run_dir, job_id, "done", "failed")
             raise
+        _touch_contact(run)
         if detach:
             return jobs.get_job(root, job_id)
     return _wait_and_collect(root, project_dir, target, job_id, run, log_relative)
@@ -321,12 +350,13 @@ def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
     try:
         status = remote.job_status(target, job_id)
     except FtwError as exc:
-        offline = runner.elapsed_seconds(job.started_at)
+        offline = _offline_seconds(run)
         if offline < LOST_AFTER_S:
+            _record_offline(run)
             raise FtwError(
                 f"远端暂时联系不上（已断 {offline:.0f}s）",
                 code=remote.EXIT_REMOTE_UNREACHABLE,
-                hint="稍后再试；断超过 60 秒就标 lost",
+                hint="稍后再试；连续断超过 60 秒就标 lost",
             ) from exc
         _mark_lost(root, run, job_id, offline)
         return {
@@ -335,6 +365,7 @@ def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
             "exit_code": remote.EXIT_REMOTE_UNREACHABLE,
             "files": [],
         }
+    _touch_contact(run)
     state = str(status.get("status") or "")
     if state == "running":
         return {"job_id": job_id, "status": "running", "exit_code": None, "files": []}

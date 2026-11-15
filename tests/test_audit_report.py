@@ -9,6 +9,7 @@ import pytest
 
 from ftflow.cli.main import main
 from ftflow.core import audit, report
+from ftflow.core.errors import FtwError
 from ftflow.core.workspace import init_workspace, new_project
 
 
@@ -270,6 +271,6 @@ def test_report_cli_writes_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 
 def test_report_missing_evaluation_is_config_error(tmp_path: Path) -> None:
     project = make(tmp_path)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(FtwError) as caught:
         report.render_report(project)
-    assert "evaluation.json" in str(caught.value)
+    assert "evaluation.json" in caught.value.message

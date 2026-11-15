@@ -385,7 +385,8 @@ def test_split_propose_route_writes_proposal_only(demo: Path) -> None:
     proposal = yaml.safe_load((demo.parent.parent / body["path"]).read_text(encoding="utf-8"))
     assert proposal["kind"] == "SplitProposal"
     assert proposal["proposal_id"] == body["proposal_id"]
-    assert body["diff"].startswith("---") or "一致" in body["diff"]
+    assert body["diff"].startswith("---")
+    assert "pipelines/data_pipeline.yaml" in body["diff"]
     bad_ratios = client.post(
         "/api/projects/demo/datasets/splits",
         json={"strategy": "random", "ratios": {"train": 0.5, "valid": 0.5, "test": 0.5}},

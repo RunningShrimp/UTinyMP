@@ -370,7 +370,14 @@ def test_planner_code_edit_turn_creates_code_card(workspace: Path) -> None:
     ]
     assert len(apply_calls) == 1
     replies = _assistant_texts(root, cid)
-    assert any("已落盘" in text and "verify 通过" in text for text in replies)
+    # 规则模式的空提案不能假装落盘成功：内容与现状一致应明确报错。
+    errors = [
+        str(message["content"].get("message") or "")
+        for message in chat.messages_after(root, cid, 0)
+        if message["type"] == "error"
+    ]
+    assert any("没有可落盘" in text or "与现状一致" in text for text in errors)
+    assert not any("已落盘" in text and "verify 通过" in text for text in replies)
     # 已消费的卡不再重复触发
     handle_user_message(root, cid, "继续", backend=RuleChatBackend())
     apply_calls = [

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  applyRecommend,
   errorText,
   getRecommend,
   type RecommendChoice,
@@ -74,7 +75,7 @@ export function RecommendCard({ token, name, target, onApplied }: RecommendCardP
     setBusy(true);
     setError(null);
     try {
-      setRecommend(await getRecommend(token, name, target, true));
+      setRecommend(await applyRecommend(token, name, target));
       onApplied?.();
     } catch (caught) {
       setError(errorText(caught));

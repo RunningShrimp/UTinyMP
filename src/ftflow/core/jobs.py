@@ -11,17 +11,18 @@ lost 是「联系不上远端」：远端任务可能还在跑，所以不重复
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import uuid
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 STATUSES = ("queued", "running", "succeeded", "failed", "cancelled", "lost")
 # 终态：任务不会再变。跟随日志与状态监视都以它为准（AGENTS §3.4 #2）。
@@ -74,8 +75,9 @@ IDEMPOTENCY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS idempotency (
     scope      TEXT NOT NULL,
     key        TEXT NOT NULL,
-    job_id     TEXT,
-    created_at TEXT NOT NULL,
+    job_id        TEXT,
+    request_hash  TEXT,
+    created_at    TEXT NOT NULL,
     PRIMARY KEY (scope, key)
 )
 """
@@ -91,6 +93,7 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "run_dir": "TEXT",
     },
     "job_events": {"detail": "TEXT"},
+    "idempotency": {"request_hash": "TEXT"},
 }
 
 
@@ -177,6 +180,12 @@ def _ensure_columns(connection: sqlite3.Connection) -> None:
             existing = {row["name"] for row in connection.execute("PRAGMA table_info(job_events)")}
             if "detail" not in existing:
                 connection.execute("ALTER TABLE job_events ADD COLUMN detail TEXT")
+        elif table == "idempotency":
+            existing = {
+                row["name"] for row in connection.execute("PRAGMA table_info(idempotency)")
+            }
+            if "request_hash" not in existing:
+                connection.execute("ALTER TABLE idempotency ADD COLUMN request_hash TEXT")
 
 
 def _connect(root: Path) -> sqlite3.Connection:
@@ -203,7 +212,9 @@ def _transaction(root: Path) -> Iterator[sqlite3.Connection]:
         yield connection
         connection.execute("COMMIT")
     except BaseException:
-        connection.execute("ROLLBACK")
+        if connection.in_transaction:
+            with suppress(sqlite3.Error):
+                connection.execute("ROLLBACK")
         raise
     finally:
         connection.close()
@@ -473,26 +484,61 @@ def cancel(root: Path, job_id: str, reason: str, *, actor: str = ACTOR_HUMAN) ->
     return get_job(root, job_id)
 
 
+def request_fingerprint(payload: Any) -> str:
+    """同键请求的载荷指纹：同键不同体不能静默回放旧结果。"""
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def idempotency_lookup(
-    root: Path, scope: str, key: str, *, ttl_hours: int = IDEMPOTENCY_TTL_HOURS
+    root: Path,
+    scope: str,
+    key: str,
+    *,
+    ttl_hours: int = IDEMPOTENCY_TTL_HOURS,
+    fingerprint: str | None = None,
 ) -> tuple[bool, str | None]:
-    """查一个幂等键：返回 (是否存在, 已绑定的 job_id)。job_id 为 None 表示还在处理中。"""
+    """查一个幂等键：返回 (是否存在, 已绑定的 job_id)。job_id 为 None 表示还在处理中。
+
+    fingerprint 给了就比对载荷指纹：同键不同体抛 EXIT_CONFIG，绝不回放旧任务。
+    """
     cutoff = (datetime.now(UTC) - timedelta(hours=ttl_hours)).isoformat(timespec="seconds")
     connection = _connect(root)
     try:
         row = connection.execute(
-            "SELECT job_id FROM idempotency WHERE scope = ? AND key = ? AND created_at >= ?",
+            "SELECT job_id, request_hash FROM idempotency"
+            " WHERE scope = ? AND key = ? AND created_at >= ?",
             (scope, key, cutoff),
         ).fetchone()
     finally:
         connection.close()
     if row is None:
         return False, None
+    if fingerprint is not None:
+        stored = row["request_hash"]
+        if stored is None:
+            # 老行没有指纹：补记当前载荷，之后按它比对。
+            _write(
+                root,
+                "UPDATE idempotency SET request_hash = ? WHERE scope = ? AND key = ?",
+                (fingerprint, scope, key),
+            )
+        elif str(stored) != fingerprint:
+            raise FtwError(
+                "同一个 Idempotency-Key 被用于不同的请求内容",
+                code=EXIT_CONFIG,
+                hint="换一个 Idempotency-Key；同键只能重放同一个请求",
+            )
     return True, None if row["job_id"] is None else str(row["job_id"])
 
 
 def idempotency_claim(
-    root: Path, scope: str, key: str, *, ttl_hours: int = IDEMPOTENCY_TTL_HOURS
+    root: Path,
+    scope: str,
+    key: str,
+    *,
+    ttl_hours: int = IDEMPOTENCY_TTL_HOURS,
+    fingerprint: str | None = None,
 ) -> bool:
     """抢占一个幂等键：抢到返回 True，已有（含处理中）返回 False。"""
     cutoff = (datetime.now(UTC) - timedelta(hours=ttl_hours)).isoformat(timespec="seconds")
@@ -504,8 +550,9 @@ def idempotency_claim(
         if existing is not None:
             return False
         connection.execute(
-            "INSERT INTO idempotency (scope, key, job_id, created_at) VALUES (?, ?, NULL, ?)",
-            (scope, key, _now()),
+            "INSERT INTO idempotency (scope, key, job_id, request_hash, created_at)"
+            " VALUES (?, ?, NULL, ?, ?)",
+            (scope, key, fingerprint, _now()),
         )
     return True
 

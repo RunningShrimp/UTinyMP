@@ -373,7 +373,11 @@ def install_command(locked_version: str) -> str:
 
 
 # 引擎每个 logging step 往 stdout 打一行 dict：loss/learning_rate/epoch/grad_norm。
-METRIC_KEYS = ("loss", "learning_rate", "epoch", "grad_norm")
+# eval_loss / tokens_per_s 是监控规则表（ADR-0019）要的两项：收行只认 loss（训练行）
+# 或 eval_loss（eval 行），行里出现哪个键就收哪个键；收尾汇总行没有这两个键，不收。
+# tokens_per_s 在 LF 0.9.5 日志里尚未实测（#18）：解析不到就「缺」，监控侧不得用它
+# 触发告警，这里不做任何缺省补值。
+METRIC_KEYS = ("loss", "learning_rate", "epoch", "grad_norm", "eval_loss", "tokens_per_s")
 # 报错行：平台要能说清「这次为什么挂了」。
 ERROR_MARKERS = ("Traceback (most recent call last)", "Error:", "error:", "Exception:")
 # OOM 的特征行：引擎分配显存时炸。
@@ -418,24 +422,33 @@ def _read_log(log_path: Path) -> str:
         return ""
 
 
-def _metric_points(text: str) -> list[dict[str, Any]]:
-    """日志里的指标点：每个 logging step 一行。
+def _metric_rows(text: str) -> list[dict[str, Any]]:
+    """日志里的指标行：训练行（含 loss）与 eval 行（含 eval_loss）。
 
+    收行只认 loss / eval_loss 这两个「这是一次 step 或一次 eval」的标记；
+    收尾汇总行只有 train_loss/train_runtime/epoch，不能算一步。
     行是 Python dict 的字面量，用 ast.literal_eval 解析（不用 eval）。
     """
-    points: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
     for line in text.splitlines():
         stripped = line.strip()
-        if not stripped.startswith("{") or "loss" not in stripped:
+        if not stripped.startswith("{"):
             continue
         try:
             payload = ast.literal_eval(stripped)
         except (ValueError, SyntaxError):
             continue
-        if not isinstance(payload, dict) or "loss" not in payload:
+        if not isinstance(payload, dict):
             continue
-        points.append({key: _number(payload[key]) for key in METRIC_KEYS if key in payload})
-    return points
+        if "loss" not in payload and "eval_loss" not in payload:
+            continue
+        rows.append({key: _number(payload[key]) for key in METRIC_KEYS if key in payload})
+    return rows
+
+
+def _metric_points(text: str) -> list[dict[str, Any]]:
+    """只要训练点（含 loss）；eval 行不进步数，也不进 loss 折线。"""
+    return [row for row in _metric_rows(text) if "loss" in row]
 
 
 def _error_line(text: str) -> str:
@@ -470,14 +483,18 @@ def parse_metrics(log_path: Path) -> dict[str, Any]:
     text = _read_log(log_path)
     if not text:
         return {}
-    points = _metric_points(text)
+    rows = _metric_rows(text)
     error = _error_line(text)
-    if not points:
+    if not rows:
         return {"error": error} if error else {}
+    train = [row for row in rows if "loss" in row]
+    # 最后一个训练点给 loss/lr；若它后面还有 eval 行，用 eval 行的 epoch（进度不倒退）。
+    latest = dict(train[-1]) if train else {}
+    latest.update(rows[-1])
     return {
-        **points[-1],
-        "steps": len(points),
-        "epoch_index": _epoch_index(points),
+        **latest,
+        "steps": len(train),
+        "epoch_index": _epoch_index(train),
         "error": error,
     }
 

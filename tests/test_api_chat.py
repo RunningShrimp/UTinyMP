@@ -120,6 +120,21 @@ def test_g_chat_002_missing_goal_422(workspace: Path) -> None:
 # --- ② Idempotency-Key 同键重放：conversations 与 messages 各一 -----------------
 
 
+def test_create_conversation_runs_first_planner_turn(workspace: Path) -> None:
+    """G-CHAT-001：建会话后 3 秒内应有澄清回复，而不是停在 drafting 干等。"""
+    client = TestClient(create_app(workspace))
+    response = client.post(
+        "/api/conversations",
+        json={"title": "工单分类", "input": "把客服工单分类微调一下"},
+        headers={"Idempotency-Key": "k-first-turn"},
+    )
+    assert response.status_code == 201
+    cid = response.json()["conversation"]["id"]
+    detail = client.get(f"/api/conversations/{cid}").json()
+    assert detail["conversation"]["state"] != "drafting"
+    assert any(item["role"] == "assistant" for item in detail["messages"])
+
+
 def test_create_conversation_replay_same_body(workspace: Path) -> None:
     client = TestClient(create_app(workspace))
     payload = {"input": "把客服工单分类微调到 exact-match 0.6 以上", "title": "工单分类"}
@@ -134,6 +149,37 @@ def test_create_conversation_replay_same_body(workspace: Path) -> None:
     assert other.json()["conversation"]["id"] != first.json()["conversation"]["id"]
 
 
+def test_create_conversation_same_key_different_body_409(workspace: Path) -> None:
+    """同键不同请求体必须拒绝，不能回放旧会话。"""
+    client = TestClient(create_app(workspace))
+    headers = {"Idempotency-Key": "chat-new-fingerprint"}
+    first = client.post(
+        "/api/conversations", json={"title": "工单分类", "input": "先做分类"}, headers=headers
+    )
+    assert first.status_code == 201
+    second = client.post(
+        "/api/conversations", json={"title": "工单分类", "input": "换成抽取"}, headers=headers
+    )
+    assert second.status_code == 409
+    assert "不同的请求内容" in second.text
+
+
+def test_post_message_to_terminal_conversation_409(workspace: Path) -> None:
+    """终态会话不再执行整回合（review-api P1）。"""
+    conversation, _ = chat.create(workspace, "工单分类", "把客服工单分类微调")
+    cid = conversation.id
+    chat.transition(workspace, cid, "clarifying", actor="planner")
+    chat.transition(workspace, cid, "cancelled", actor="human", reason="放弃")
+    client = TestClient(create_app(workspace))
+    response = client.post(
+        f"/api/conversations/{cid}/messages",
+        json={"content": "再试一次"},
+        headers={"Idempotency-Key": "terminal-msg-01"},
+    )
+    assert response.status_code == 409
+    assert "终态" in response.json()["detail"]
+
+
 def test_post_message_replay_same_seq(workspace: Path) -> None:
     conversation, _ = chat.create(workspace, "工单分类", "把客服工单分类微调")
     cid = conversation.id
@@ -144,7 +190,9 @@ def test_post_message_replay_same_seq(workspace: Path) -> None:
     )
     assert first.status_code == 202
     body = first.json()
-    assert body == {"accepted": True, "seq": body["seq"], "replayed": False}
+    assert body["accepted"] is True
+    assert body["replayed"] is False
+    assert isinstance(body["seq"], int) and body["seq"] > 0
     second = client.post(
         f"/api/conversations/{cid}/messages", json={"content": "数据在 raw.jsonl"}, headers=headers
     )

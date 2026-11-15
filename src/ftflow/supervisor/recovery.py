@@ -20,6 +20,7 @@ Spec 是唯一事实源，配方是它的渲染物，两边都要跟着改（AGE
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -119,8 +120,14 @@ def plan_fix(
             )
         )
     if accum < MAX_GRAD_ACCUM:
+        # 翻倍不能越过白名单上限：600 -> 1024，而不是 1200。
         fixes.append(
-            Fix("grad_accum", accum, accum * 2, "grad_accum 翻倍，等效 batch 保持不变")
+            Fix(
+                "grad_accum",
+                accum,
+                min(accum * 2, MAX_GRAD_ACCUM),
+                "grad_accum 翻倍（不超过上限），等效 batch 保持不变",
+            )
         )
     if cutoff > MAX_CUTOFF_LEN:
         fixes.append(
@@ -254,9 +261,12 @@ def _patch_recipes(project_dir: Path, run_dir: Path | None, values: dict[str, in
             path.write_text(_patch_recipe_text(before, values), encoding="utf-8")
         for path in originals:
             _assert_recipe_values(path, values)
-    except FtwError:
+    except BaseException:
         for path, before in originals.items():
-            path.write_text(before, encoding="utf-8")
+            try:
+                path.write_text(before, encoding="utf-8")
+            except OSError:
+                pass
         raise
 
 
@@ -266,6 +276,14 @@ def _text_or_none(path: Path) -> str | None:
         return path.read_text(encoding="utf-8")
     except OSError:
         return None
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """临时文件 + replace：崩溃时要么旧文件、要么新文件，不留半截。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(text, encoding="utf-8")
+    os.replace(temp, path)
 
 
 def _restore_text(path: Path, text: str | None) -> None:
@@ -322,12 +340,14 @@ def apply_plan(
     applied = _apply_to_spec(raw, plan)
     spec_path = project_dir / SPEC_PATH
     spec_before = _text_or_none(spec_path)
-    spec_path.write_text(
-        yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    _atomic_write(
+        spec_path, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False)
     )
     try:
         _patch_recipes(project_dir, run_dir, _recipe_values(applied))
-    except FtwError:
+    except BaseException:
+        # 不只是 FtwError：OSError/KeyboardInterrupt 也要把 Spec 写回，
+        # 否则留下「Spec 改了、配方没改」的半改状态。
         _restore_text(spec_path, spec_before)
         raise
     return applied
@@ -363,6 +383,5 @@ def record_attempt(
             "updated_at": runner.timestamp(),
         }
     )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2))
     return path

@@ -1,6 +1,6 @@
 # 对话式训练工作流 · 产品设计总览
 
-> 日期：2026-11-12｜状态：**已评审收口**（两轮只读评审 21 项 findings 已修复；冻结契约评审 PASS，见 `docs/spec/modules/11-chat.md`；未实现）
+> 日期：2026-11-12｜状态：**已评审收口**（两轮只读评审 21 项 findings 已修复；冻结契约评审 PASS，见 `docs/spec/modules/11-chat.md`；~~未实现~~ → M1 已落地（11e，2026-11-13），11a/b/c 已落地、11d 进行中（2026-11-15））
 > 由 5 个并行设计 agent 分头产出（每份均先探查代码库再设计，引用真实文件路径），本文为综合稿与一致性裁决。
 > 上游：`AGENTS.md`（§3.1 分层、§3.2 统一 DSL、§3.4 接口与事件、§3.5 Agent 边界、§3.6 生成物契约、§2.6 红线）、`docs/spec/prd-v0.2.md`（v0.2.3 基线，57 故事/11 模块）、`docs/guide/finetune-research.md` 与 `efficient-training-research.md`（选择规则的依据）。
 
@@ -57,7 +57,7 @@
 
 ### 4.1 会话状态存储（裁决 01 vs 02 的分歧）
 
-**双轨并存**：`state/chat.db`（SQLite WAL，三表 `conversations/messages/approvals`）只存**会话流**（消息 seq 游标、审批状态、会话状态机）；各阶段产物仍是**文件即事实源**（`agent/<name>/plans/plan-vNNN.yaml`、`search/candidates-*.yaml`、`proposals/`、`reports/`），chat.db 的消息 `refs` 只存路径/ID 引用。理由：消息需要游标做 SSE 断线补发（文件做不到），产物需要可 grep、可回退、与既有提案契约一致（§3.5 #4 不写隐藏状态）。
+**双轨并存**：`state/chat.db`（SQLite WAL，~~三表~~ → 四表 `conversations/messages/approvals/chat_events`，2026-11-13，ADR-0014/chat_events）只存**会话流**（消息 seq 游标、审批状态、会话状态机）；各阶段产物仍是**文件即事实源**（`agent/<name>/plans/plan-vNNN.yaml`、`search/candidates-*.yaml`、`proposals/`、`reports/`），chat.db 的消息 `refs` 只存路径/ID 引用。理由：消息需要游标做 SSE 断线补发（文件做不到），产物需要可 grep、可回退、与既有提案契约一致（§3.5 #4 不写隐藏状态）。
 
 ### 4.2 工具注册表（统一清单，`agent/tools.py` 注册）
 
@@ -89,7 +89,7 @@
 | --- | --- | --- |
 | 会话 | `GET/POST /api/conversations`、`GET /{cid}`、`POST /{cid}/messages`、`POST /{cid}/approvals/{aid}`、`GET /{cid}/events`（SSE） | 1 |
 | 计划/数据 | `POST/GET /projects/{name}/plans`、`POST .../plans/{id}/confirm`、`POST /datasets/searches`、`GET .../searches/{id}`、`POST .../searches/{id}/selections`、`POST /datasets/collect`（需审批回 409+原因）、`POST /datasets/splits`、`GET /datasets/versions`、`POST /audits` | 2 |
-| 选型 | `GET /projects/{name}/recommend`（供 GUI 默认值与 `ftflow select --dry-run`） | 3 |
+| 选型 | `GET /projects/{name}/recommend`（只读，供 GUI 默认值与 `ftflow select --dry-run`）、`POST /projects/{name}/recommend/apply`（写推荐值，需 `Idempotency-Key`） | 3 |
 | 代码 | `GET /projects/{name}/files`（树+FileState）、`GET /projects/{name}/files/{path}`（只读）、`POST /projects/{name}/regenerate/resolve`、`GET /projects/{name}/drift`、`POST /projects/{name}/drift/resolve` | 4 |
 | 部署监控 | `POST /projects/{name}/deploy`、`GET /projects/{name}/jobs/{job_id}/events`（SSE）、`POST .../jobs/{job_id}/heal/decision` | 5 |
 
@@ -161,7 +161,9 @@ sequenceDiagram
 
 验收判据编号对照：01 稿原文 G-CHAT-xxx；02 稿 REQ-TASK/DATA-xxx；03 稿原稿未编号，本文指定 REQ-SEL-001~006（按原稿 GWT 顺序）；04 稿 REQ-EDIT-xxx；05 稿原稿未编号，本文指定 REQ-OPS-001~006。模块 spec 拆分（`docs/spec/modules/11-*.md`）在评审通过后做。
 
-## 7 ADR 待写清单（实现前定稿，按 §6.0）
+## 7 ADR 清单（已定稿，按 §6.0）
+
+> 2026-11-14 状态：ADR-0014~0020 均已接受；ADR-0019/0020 为设计先行，源码落点随 11d 实现（见各自文件状态行）。原「待写清单」口径作废。
 
 | ADR | 决策 | 触发原因 |
 | --- | --- | --- |
@@ -201,7 +203,7 @@ sequenceDiagram
 ## 9 评审通过后的下一步
 
 1. 按 [10-plan-m1.md](10-plan-m1.md) 批次 0 执行：定稿 ADR-0014~0016 → 拆模块 spec 11-chat → 契约冻结评审（0017~0020 随 11c/11d 再定）。
-2. M1 批次 1~6 按 plan 开工（每批次有出口判据与门禁要求）；实现期开始前需用户明确放行（当前保持零代码改动）。
+2. M1 批次 1~6 按 plan 开工（每批次有出口判据与门禁要求）；实现期开始前需用户明确放行（~~当前保持零代码改动~~ → 11e 已于 2026-11-13 验收；11a/b/c 已落地，11d 进行中 2026-11-15）。
 
 ## 10 实施文档综合裁决（2026-11-12，07~10 稿之间冲突以本节为准）
 
@@ -212,5 +214,5 @@ sequenceDiagram
 | 3 | planner 载体 | 目标态 = API 进程内 per-conversation 串行（asyncio.Lock）；**M1 = 请求内同步执行**（08 R4），砍掉队列与崩溃窗口 | 07 §9 #2、08 R4 |
 | 4 | `/task/brief` 进 M1 | 08 原 R2 曾提议延后，综合裁决**保留 M1**：T-M1-06 落 schema（ADR-0015），同时写 `metadata.goal`/`model.id` 保持旧字段兼容；G-CHAT-002/003 逐字验收 | 08 R2'、10 T-M1-06 |
 | 5 | G-CHAT-004 / G-CHAT-005 范围 | G-CHAT-004（data.apply 审计）移 11b 验收；G-CHAT-005 M1 只覆盖「失败有结论消息 + refs + 白名单外 diff 为空」，150s 自动重试时限延后至 11d | 08 R3/R5、10 §4 |
-| 6 | 工具注册表总数 | **22 个命名工具**（09 §4 为唯一清单，不再按行数计数）；M1 实现 9 个（09 §4 标 ⭐ 行） | 09 §0 #1、§4 |
+| 6 | 工具注册表总数 | ~~22 个命名工具~~ → **20 个已注册 + 2 个后续**（2026-11-15 实测 `agent/tools.py` 的 20 个 `TOOL_*`；09 §4 仍为唯一清单）；~~M1 实现 9 个~~ → 8 个（`spec.draft` 未注册，草稿走 `planner.draft_spec_mapping()`） | 09 §0 #1、§4 |
 | 7 | train.diagnose M1 只读 | 汇总 error.json/recovery.json 出 findings；白名单自愈由 worker 既有逻辑发生，planner 重试回路延后 11d | 08 R3 |

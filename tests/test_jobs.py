@@ -268,3 +268,13 @@ def test_cannot_mark_lost_from_a_terminal_state(tmp_path: Path) -> None:
     jobs.mark_finished(tmp_path, job_id, 0)
     with pytest.raises(FtwError):
         jobs.mark_lost(tmp_path, job_id, "远端失联")
+
+
+def test_idempotency_same_key_rejects_different_payload(tmp_path: Path) -> None:
+    """同键不同载荷不能静默回放旧任务（review-core P1）。"""
+    scope = "deploy:demo:local"
+    assert jobs.idempotency_claim(tmp_path, scope, "key-1", fingerprint="hash-a") is True
+    assert jobs.idempotency_lookup(tmp_path, scope, "key-1", fingerprint="hash-a") == (True, None)
+    with pytest.raises(FtwError) as excinfo:
+        jobs.idempotency_lookup(tmp_path, scope, "key-1", fingerprint="hash-b")
+    assert "不同的请求内容" in excinfo.value.message

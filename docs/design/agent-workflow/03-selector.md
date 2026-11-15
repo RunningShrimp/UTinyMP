@@ -77,7 +77,7 @@ TrainingSpec += target: str | None = None   # 选型依据的目标机 alias；N
 ```
 
 - **对话入口**：agent 调结构化工具 `selector.recommend(brief, target)`，卡片确认后经 API（写操作带 `Idempotency-Key`）调 `patch_spec`（已有段级更新 + 重校验）写入上表字段；`training.target` 同时写入，选型与执行目标绑定。
-- **GUI**：表单默认值取 `GET /projects/{name}/recommend`——同一决策表、同一函数，不复制第二套规则；用户改选的字段记 `source=user`，展示区分「推荐值 / 用户改选」。
+- **GUI**：表单默认值取 `GET /projects/{name}/recommend`（只读）——同一决策表、同一函数，不复制第二套规则；用户改选的字段记 `source=user`，展示区分「推荐值 / 用户改选」。确认落盘走 `POST /projects/{name}/recommend/apply`，必须带 `Idempotency-Key`；GET 带 `apply` 参数返回 422。
 - **YAML 直填**：选择器只校验 + 警告，不静默覆盖（对齐 AGENTS §3.6「不静默覆盖手改」）：`validate` 对已填 Spec 跑选择器体检，输出 JSON Pointer 定位的 warning（如 `/training/steps/0/lora/rank: 8 低于推荐 16，依据 efficient-training §3.2`），不改文件；另提供 `ftflow select --dry-run` 输出建议 diff。
 
 ## 5 推荐卡片与冲突处理

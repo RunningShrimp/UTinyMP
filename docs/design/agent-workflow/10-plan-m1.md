@@ -1,6 +1,6 @@
 # 10-plan-m1.md · M1 对话闭环任务拆解计划
 
-> 日期：2026-11-12｜负责人：rs｜上游：`docs/design/agent-workflow/`（00~09 稿）、D3 已确认（06-product §5）｜状态：计划稿 · 待评审（未开工）
+> 日期：2026-11-12｜负责人：rs｜上游：`docs/design/agent-workflow/`（00~09 稿）、D3 已确认（06-product §5）｜状态：~~计划稿 · 待评审（未开工）~~ → 11e 已验收（2026-11-13）
 > 范围 = 11e 对话壳最小闭环：对话描述 → 澄清/简报 → 生成 → 部署 → 监控回填。11a 选型器、11b 数据阶段、11c 修改回路、11d 监控增强见 §5 backlog。
 > 引用映射：本计划「参考」行中的 architecture.md=[07-architecture.md](07-architecture.md)、00-overview §4/§6=[00-overview.md](00-overview.md)、01-conversation=[01-conversation.md](01-conversation.md)、08-m1-scope=[08-m1-scope.md](08-m1-scope.md)、09-contracts=[09-contracts.md](09-contracts.md)。
 > REQ 编号：`G-CHAT-001~006` 沿用 01-conversation §7；本计划新增 `REQ-M1-001~009`（定义见 §0，全文唯一）。G-CHAT-004（data.apply 审计不变式）依赖数据工具，**移至 11b 验收**，M1 不覆盖。
@@ -80,20 +80,20 @@ G-CHAT-004 移 11b，不列此表；其余逐行预填取法，验收时填「�
 
 | REQ-ID | 判据 | 结果 | 证据（取法） |
 | --- | --- | --- | --- |
-| G-CHAT-001 | 空会话发一条诉求，3 秒内 state=clarifying 且 ≥1 条 assistant 消息含缺口问题 | （待验） | `tests/test_planner_clarify.py::test_g_chat_001_*` + T-M1-19 冒烟记录 |
-| G-CHAT-002 | briefing 缺 goal 确认返回 422 Problem Details，loc=`/task/brief/goal`，状态不变 | （待验） | `tests/test_api_chat.py::test_g_chat_002_missing_goal_422` |
-| G-CHAT-003 | brief 审批通过后 `project.yaml` 含 `/task/brief`（且 `metadata.goal`/`model.id` 同步落盘）且 validate_mapping 0 错误 | （待验） | `tests/test_spec_task_brief.py` + 冒烟记录中 project.yaml 片段 |
-| G-CHAT-005（部分） | deploy failed 后收到 diagnose 结论消息，refs 含日志/`error.json`/`recovery.json` 路径，白名单外 diff 为空（150s 自动重试时限随 08 R3 延后至 11d） | （待验） | `tests/test_chat_job_report.py::test_g_chat_005_*` |
-| G-CHAT-006 | SSE 断开 30 秒带 Last-Event-ID 重连，缺口按 chat_events.seq 补发无重复后恢复增量 | （待验） | `tests/test_api_chat_sse.py -k last_event_id` |
-| REQ-M1-001 | 状态只经 ChatManager 迁移，非法迁移报错，每次迁移 +1 审计行 | （待验） | `tests/test_chat_contract.py`、`tests/test_chat_store.py` |
-| REQ-M1-002 | chat.db 四表、seq 自增、chat_events 游标补发查询 | （待验） | `tests/test_chat_store.py` 并发与游标用例 |
-| REQ-M1-003 | rule 后端无 key 全流程可用；llm 占位未配置报明确错误码 | （待验） | `tests/test_chat_backends.py`、ADR-0016 |
-| REQ-M1-004 | 五项驱动、一次 ≤3 问、回填复述、两轮未闭合转人工；约束/非目标可跳过落显式默认 | （待验） | `tests/test_planner_clarify.py::test_req_m1_004_*` |
-| REQ-M1-005 | 参数 schema 校验、档位标注、L3 无 approved 不执行、无新增 shell=True | （待验） | `tests/test_agent_tools_chat.py` + `grep -rn "shell=True" src/ftflow/` 前后对比 |
-| REQ-M1-006 | CLI REPL 与 send、信封 + --json、cli 无 fastapi | （待验） | `tests/test_cli_chat.py` + grep 输出 |
-| REQ-M1-007 | ChatView 四件纯展示，审批走 API，tsc 0 error | （待验） | `pnpm -C web build` 输出 + code review 结论 |
-| REQ-M1-008 | deploy 走注入执行器、cmd.json 落盘、终态回填含关键数字与 refs | （待验） | `tests/test_planner_execute.py`、`tests/test_chat_job_report.py` + 冒烟 cmd.json |
-| REQ-M1-009 | 路由/事件/帧格式/task.brief schema 入冻结基线，变更走 ADR | （待验） | 11-chat.md 冻结契约小节 + schema 快照测试 |
+| G-CHAT-001 | 空会话发一条诉求，3 秒内 state=clarifying 且 ≥1 条 assistant 消息含缺口问题 | PASS（2026-11-13，11e 验收） | `tests/test_planner_clarify.py::test_g_chat_001_*` + T-M1-19 冒烟记录 |
+| G-CHAT-002 | briefing 缺 goal 确认返回 422 Problem Details，loc=`/task/brief/goal`，状态不变 | PASS（2026-11-13，11e 验收） | `tests/test_api_chat.py::test_g_chat_002_missing_goal_422` |
+| G-CHAT-003 | brief 审批通过后 `project.yaml` 含 `/task/brief`（且 `metadata.goal`/`model.id` 同步落盘）且 validate_mapping 0 错误 | PASS（2026-11-13，11e 验收） | `tests/test_spec_task_brief.py` + 冒烟记录中 project.yaml 片段 |
+| G-CHAT-005（部分） | deploy failed 后收到 diagnose 结论消息，refs 含日志/`error.json`/`recovery.json` 路径，白名单外 diff 为空（150s 自动重试时限随 08 R3 延后至 11d） | PASS（2026-11-13，11e 验收） | `tests/test_chat_job_report.py::test_terminal_failure_waits_for_diagnosis_then_fails`、`::test_terminal_failure_leaves_spec_untouched` |
+| G-CHAT-006 | SSE 断开 30 秒带 Last-Event-ID 重连，缺口按 chat_events.seq 补发无重复后恢复增量 | PASS（2026-11-13，11e 验收） | `tests/test_api_chat_sse.py -k last_event_id` |
+| REQ-M1-001 | 状态只经 ChatManager 迁移，非法迁移报错，每次迁移 +1 审计行 | PASS（2026-11-13，11e 验收） | `tests/test_chat_contract.py`、`tests/test_chat_store.py` |
+| REQ-M1-002 | chat.db 四表、seq 自增、chat_events 游标补发查询 | PASS（2026-11-13，11e 验收） | `tests/test_chat_store.py` 并发与游标用例 |
+| REQ-M1-003 | rule 后端无 key 全流程可用；llm 占位未配置报明确错误码 | PASS（2026-11-13，11e 验收） | `tests/test_chat_backends.py`、ADR-0016 |
+| REQ-M1-004 | 五项驱动、一次 ≤3 问、回填复述、两轮未闭合转人工；约束/非目标可跳过落显式默认 | PASS（2026-11-13，11e 验收） | `tests/test_planner_clarify.py::test_req_m1_004_*` |
+| REQ-M1-005 | 参数 schema 校验、档位标注、L3 无 approved 不执行、无新增 shell=True | PASS（2026-11-13，11e 验收） | `tests/test_agent_tools_chat.py` + `grep -rn "shell=True" src/ftflow/` 前后对比 |
+| REQ-M1-006 | CLI REPL 与 send、信封 + --json、cli 无 fastapi | PASS（2026-11-13，11e 验收） | `tests/test_cli_chat.py` + grep 输出 |
+| REQ-M1-007 | ChatView 四件纯展示，审批走 API，tsc 0 error | PASS（2026-11-13，11e 验收） | `pnpm -C web build` 输出 + code review 结论（前端组件单测缺口记入 11d backlog） |
+| REQ-M1-008 | deploy 走注入执行器、cmd.json 落盘、终态回填含关键数字与 refs | PASS（2026-11-13，11e 验收） | `tests/test_planner_execute.py`、`tests/test_chat_job_report.py` + 冒烟 cmd.json |
+| REQ-M1-009 | 路由/事件/帧格式/task.brief schema 入冻结基线，变更走 ADR | PASS（2026-11-13，11e 验收） | 11-chat.md 冻结契约小节 + schema 快照测试 |
 
 ## 5 后续 backlog（粗粒度，标题｜依赖｜阶段稿章节）
 

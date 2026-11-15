@@ -297,6 +297,11 @@ export default function App() {
             setNotice(`任务 ${job.id} 结束：${status}`);
             void reloadJobs(summary.name);
           },
+          onError: (message) => setError(`日志流：${message}`),
+          onNote: (message) => {
+            setLogText("");
+            setNotice(message);
+          },
         },
         controller.signal,
       );

@@ -774,6 +774,64 @@ def test_agent_call_goes_through_remote_python(monkeypatch: pytest.MonkeyPatch) 
     assert "127.0.0.1" in command and "41000" in command and "'/jobs'" in command
 
 
+def test_job_log_query_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """日志接口要带 ?tail=N：路径白名单不能把合法 query 一起拒掉。"""
+    calls: list[list[str]] = []
+
+    def fake_run(argv, timeout=None):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout='{"log": "epoch 1"}', stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    text = remote.job_log(
+        {"host": "h", "user": "u", "port": 22, "key": None, "agent_port": 41000},
+        "job-1",
+        tail=2000,
+    )
+
+    assert text == "epoch 1"
+    assert "'/jobs/job-1/log?tail=2000'" in calls[0][-1]
+
+
+def test_agent_call_rejects_arbitrary_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """query 只放行 tail=<数字>；其它参数不许拼进远端命令行。"""
+
+    def fake_run(argv, timeout=None):  # pragma: no cover - 不该被调用
+        raise AssertionError("非法 query 不应发 ssh")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    with pytest.raises(FtwError) as caught:
+        remote.agent_call(
+            {"host": "h", "user": "u", "port": 22, "key": None, "agent_port": 41000},
+            "GET",
+            "/jobs/job-1/log?tail=10&x=1",
+        )
+    assert caught.value.code == remote.EXIT_CONFIG
+
+
+def test_fetch_artifacts_refuses_manifest_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """远端 manifest 的 path 不可信：.. 不能把文件写到工程外。"""
+    project = tmp_path / "proj"
+    project.mkdir()
+    escaped = tmp_path / "escaped.bin"
+
+    def fake_run(argv, timeout=None):  # pragma: no cover - 不该被调用
+        raise AssertionError("非法 manifest 不应发起 scp")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    with pytest.raises(FtwError) as caught:
+        remote.fetch_artifacts(
+            {"host": "h", "user": "u", "port": 22, "key": None},
+            "job-1",
+            project,
+            [{"path": "../escaped.bin", "sha256": "0" * 64}],
+        )
+    assert caught.value.code == remote.EXIT_CONFIG
+    assert not escaped.exists()
+
+
 def test_agent_call_without_port_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(FtwError) as caught:
         remote.job_status({"host": "h", "user": "u", "port": 22, "key": None}, "job-1")

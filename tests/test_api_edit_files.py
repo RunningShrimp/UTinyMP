@@ -298,3 +298,19 @@ def test_regenerate_resolve_rejects_paths_outside_changed(workspace: Path) -> No
     assert response.status_code == 422
     assert "不在本次再生成的改动清单" in response.json()["detail"]
     assert (project / "notes.md").read_text(encoding="utf-8") == "# 手记\n"
+
+
+def test_get_file_refuses_symlink_outside_project(workspace: Path) -> None:
+    """GET 文件接口不能跟随工程内符号链接读出工程外内容（审查 P0）。"""
+    project = workspace / "projects" / "demo"
+    secret = workspace / "secret.txt"
+    secret.write_text("TOP-SECRET", encoding="utf-8")
+    (project / "leak.txt").symlink_to(secret)
+
+    response = client_of(workspace).get("/api/projects/demo/files/leak.txt")
+
+    assert response.status_code == 422
+    assert "TOP-SECRET" not in response.text
+    assert "符号链接" in response.json()["detail"] or "符号链接" in response.json().get(
+        "hint", ""
+    )
