@@ -55,7 +55,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB；python 3.15.1 / node 26.12.0 / uv 0.13.1 / git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
-| 运行镜像 | `ftflow-runtime:0.1`（python:3.12-slim + pyyaml，数据段）；`ftflow-train:0.1`（同基座 + torch 2.15.0 CPU + LLaMA-Factory 0.9.5）；镜像名即 Dockerfile 名（`docker/<name>.Dockerfile`）；digest 可钉进 Spec（`runtime.image_digest`） | `ftflow image build [name]` 退出码 0；`podman image exists <image>` |
+| 运行镜像 | `ftflow-runtime:0.1`（python:3.12-slim + pyyaml，数据段）；`ftflow-train:0.1`（同基座 + torch 2.15.0 CPU + LLaMA-Factory 0.9.5）；`ftflow-train-gpu:0.1`（同基座 + torch 2.15.0 CUDA 13，2026-11-16 远端实测 `device: cuda:0` 真训练）；镜像名即 Dockerfile 名（`docker/<name>.Dockerfile`）；digest 可钉进 Spec（`runtime.image_digest`） | `ftflow image build [name]` 退出码 0；`podman image exists <image>` |
 | 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路 | 本机 10 步冒烟退出码 0（`docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1 | `find . -maxdepth 2 -type d` |
@@ -76,11 +76,9 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
-| 训练镜像（目标环境） | 宿主无引擎、python 3.14.4、RTX 4070 Ti 12G 被他人占用 | 卡空后固定版本一次 SFT 冒烟 | 首轮真实训练前 |
-| 显存采样 | 采样通路已在目标机验证（读真机 nvidia-smi=9037 MiB）；真实峰值待卡空 | 卡空后跑 10 步，比对 status VRAM 与 nvidia-smi | 首轮真实训练前 |
 | 远端 agent systemd 与 sudo | 目标机 systemd active、/health ok、linger 开、sudo 可用；agent 代码漂移自动升级已实测（c63f996）；事件补发未做 | 改远端部署时重验单元与 /health | 随远端改动 |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
-| 容器内训练 GPU | 远端 CPU 真训练已跑通（ftflow-train:0.1）；CDI 已通（平台显式指 ~/.cdi：podman 5.7 不搜家目录）；GPU 未验：4070 Ti 被占，AMD 核显 gfx1036 无 ROCm 矩阵乘内核 | 卡空后 CUDA 镜像 + `gpu: all` 跑 10 步，比对显存吞吐 | 首轮真实 GPU 训练前 |
+| 远端任务显存采样 | 远端容器训练不产 vram.json：`vram.sampler` 只挂本地执行路径（runner.execute/retry/sweep），远端派发没人采样；GPU 真值靠外部 nvidia-smi（2026-11-16 实测整卡峰值 2835 MiB，含 221 基线） | 远端 agent 侧加采样并落 run 目录，随产物回传 | 远端 GPU 用户出现前 |
 
 ## 2 不可妥协底线
 

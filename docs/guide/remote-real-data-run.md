@@ -60,3 +60,32 @@ audit exit 0（重叠 0）；serve `/health` 返回 `adapter_path=exp-003`，cha
 - 本轮实测抓出并修复的回归：reap 曾把远端任务当本地任务误标 failed/9
   （commit 28a8c42，含回归测试）；serve/eval 生成物自动解析 exp-NNN
   （commit 37025e6）。
+
+## 5 GPU 容器训练（2026-11-16 卡空后补测）
+
+目标机 RTX 4070 Ti 12G（驱动 615.71.09 / CUDA UMD 13.4），CDI 规格
+`~/.cdi/nvidia.yaml`。Spec 只改三处：`image: ftflow-train-gpu:0.1`、
+`gpu: all`、步数不变。
+
+```bash
+ftflow target deploy gpu198    # 改平台代码后先升级 agent（指纹不符退 18 时）
+ftflow train zh-sft --target gpu198
+```
+
+实测（exp-007 / job-20261116-232741-4f41，与 CPU 50 步同数据同参）：
+
+| 指标 | CPU 容器 | GPU 容器 |
+| --- | --- | --- |
+| 步速 | 4.8 s/step（0.208 步/s） | **0.633 s/step（1.58 步/s，7.6×）** |
+| train_loss（50 步） | 1.6371 | **1.6367**（跨设备一致性） |
+| adapter sha256 | bcb6368d… | 4fea5eec…（本地/远端一致） |
+| 显存 | n/a | **整卡峰值 2835 MiB**（含 221 基线，util 33-46%） |
+
+镜像打法：slim 基座 + PyPI 默认 torch 2.15.0（打包 CUDA 13 用户态库，
+依赖 nvidia-*-cu13），宿主驱动 ≥13 即可，不需要 CUDA 基础镜像；内核态
+经 CDI 由宿主驱动提供。日志确认 `device: cuda:0`。
+
+已知缺口：远端容器训练不产 vram.json——`vram.sampler` 只挂本地执行路径，
+远端派发没人采样（上表峰值来自外部 nvidia-smi 采样）。已记 AGENTS §1.3
+「远端任务显存采样」，修法是远端 agent 侧采样并随产物回传。
+
