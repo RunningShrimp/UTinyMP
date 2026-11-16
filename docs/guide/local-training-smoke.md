@@ -66,7 +66,7 @@ MODELSCOPE_CACHE=<repo>/.cache/modelscope HF_HOME=<repo>/.cache/hf WANDB_DISABLE
 起跑前预检就会退 10 并提示 `--method lora`（不用等引擎跑到量化那步才报错）。
 这个开关只改这次运行的配方副本，不动 `project.yaml`。
 
-实测：退出码 0，10 步耗时 15.4 s，loss 2.745 → 1.427，`train_loss` 2.199；产物在 ~~`projects/cs/artifacts/adapters/`~~ → `projects/cs/artifacts/adapters/exp-NNN/`（2026-11-15，原因：训练产物按实验 ID 分目录，AGENTS §6.7 #3 / `runner.adapter_dir`；本节该条为旧布局实测，新布局未复跑，标注未验证）（`adapter_model.safetensors`、`checkpoint-10`、`train_results.json` 在该 exp 目录下）。
+实测：退出码 0，10 步耗时 15.4 s，loss 2.745 → 1.427，`train_loss` 2.199；产物在 ~~`projects/cs/artifacts/adapters/`~~ → `projects/cs/artifacts/adapters/exp-NNN/`（2026-11-15，原因：训练产物按实验 ID 分目录，AGENTS §6.7 #3 / `runner.adapter_dir`）。新布局已复跑（2026-11-16，全流程实测）：退出码 0，训练本体 17.4 s（任务全程 27.9 s），`train_loss` 1.4567、末步 loss 0.391，`adapter_model.safetensors`、`checkpoint-10`、`train_results.json` 都在 exp 目录下。
 
 ## 4 评测基座与 adapter
 
@@ -76,7 +76,7 @@ FTFLOW_PYTHON=<repo>/.cache/train-venv/bin/python HF_HOME=<repo>/.cache/hf \
 cat projects/cs/reports/evaluation.json
 ```
 
-实测（1 行测试集）：退出码 0；base loss 3.5021 / PPL 33.19 / char_f1 0.209，finetuned loss 1.4733 / PPL 4.36 / char_f1 0.267，delta loss -2.03 / f1 +0.058。只证明链路通，不证明效果——1 行样本说明不了泛化，达标线要等 M3 的评测集与基线。~~`ftflow eval cs` 默认可用、无需指定 adapter~~ → 新布局下默认 adapter 由 `runner.newest_adapter` 解析（见 `docs/design/agent-workflow/smoke-m1.md` 修复 bug 1），本节实测数字仍是修复前的旧布局实测（2026-11-15，原因：按 §0.3 留痕并标注新布局；新布局未复跑，标注未验证）。
+实测（1 行测试集）：退出码 0；base loss 3.5021 / PPL 33.19 / char_f1 0.209，finetuned loss 1.4733 / PPL 4.36 / char_f1 0.267，delta loss -2.03 / f1 +0.058。只证明链路通，不证明效果——1 行样本说明不了泛化，达标线要等 M3 的评测集与基线。~~`ftflow eval cs` 默认可用、无需指定 adapter~~ → 新布局下默认 adapter 由 `runner.newest_adapter` 解析（见 `docs/design/agent-workflow/smoke-m1.md` 修复 bug 1）。新布局已复跑（2026-11-16，18 行训练 / 1 行测试）：`ftflow eval cs` 退出码 0，自动解析 `artifacts/adapters/exp-002`；base loss 3.5021 / f1 0.209，finetuned loss 0.369 / f1 0.737；`python eval.py` 独立运行（不带 `--adapter`）同样自动解析（eval.py 模板自带 `newest_adapter`）。
 
 `FTFLOW_PYTHON` 必须指向装了 torch/transformers/peft 的解释器；默认用平台 venv，那里没有这些包。
 
@@ -99,7 +99,7 @@ curl -fsS -X POST http://127.0.0.1:8123/v1/chat/completions \
 pkill -f "serve/app.py --port 8123"
 ```
 
-实测：`/health` 返回 `{"status":"ok","adapter":true,"device":"mps",...}`；chat 返回 `choices[0].message.content` 与 `usage`（39 prompt / 24 completion）。服务是独立进程，不 import ftflow；显存不足时打印 `OOM_SERVE` 退出 9。serve 依赖 fastapi/uvicorn，已在 `requirements.txt` 钉版本。~~该 `adapter: true` 为旧布局实测~~ → 新布局下生成的 `serve/app.py` 仍写死 `ADAPTER = artifacts/adapters`，默认加载预计失败（见 AGENTS §1.3「serve 生成物默认 adapter 路径」与 `smoke-m1.md` 发现 1）（2026-11-15，原因：按 §0.3 留痕并标注新布局；新布局未复跑，标注未验证）。
+实测：`/health` 返回 `{"status":"ok","adapter":true,"device":"mps",...}`；chat 返回 `choices[0].message.content` 与 `usage`（39 prompt / 24 completion）。服务是独立进程，不 import ftflow；显存不足时打印 `OOM_SERVE` 退出 9。serve 依赖 fastapi/uvicorn，已在 `requirements.txt` 钉版本。~~该 `adapter: true` 为旧布局实测~~ → 新布局下生成的 `serve/app.py` 仍写死 `ADAPTER = artifacts/adapters`，默认加载预计失败（见 `smoke-m1.md` 发现 1）。已修复并复跑（2026-11-16）：serve 模板自动解析 `exp-NNN`（`resolve_adapter`/`newest_adapter`，与平台 `runner.newest_adapter` 同口径），`/health` 返回 `adapter:true` 与 `adapter_path:"artifacts/adapters/exp-002"`，chat 回复切题（订单 1003 物流领域）。
 
 ## 6 sweep（换模型/配方跑多组）
 
