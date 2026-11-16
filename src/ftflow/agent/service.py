@@ -1,18 +1,19 @@
 """远端常驻 agent：只绑 127.0.0.1，控制面经 ssh 远端命令访问（M5）。
 
-只用标准库：远端机器上不需要装 pydantic、fastapi，一个 python3.11+ 解释器即可
-（同包的 core.vram 也是纯标准库——整个 ftflow 包随安装拷到远端）。
+只用标准库：远端机器上不需要装 pydantic、fastapi，一个 python3.11+ 解释器即可。
+显存采样按文件路径加载 core/vram.py——它本身纯标准库，但包级 __init__ 的
+重导出链会拉 pydantic（远端没有），按文件加载绕开那条链（§1.3 远端显存采样）。
 除 /health 与状态查询外，还提供任务派发接口（US-DEPLOY-003）：
 POST /jobs 起任务，GET /jobs[/<id>[/log|/manifest]] 查状态、日志与产物清单，
 POST /jobs/<id>/stop 停任务。进程由 agent 拉起（独立进程组），状态落
-state/jobs/<id>.json，日志落 state/jobs/<id>.log。GPU 任务起采样线程，
-显存峰值落 run 目录的 vram.json，随产物清单回传（§1.3 远端任务显存采样）。
+state/jobs/<id>.json，日志落 state/jobs/<id>.log。
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import signal
@@ -23,8 +24,6 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-
-from ftflow.core.vram import sampler as vram_sampler
 
 STATE_FILE = "agent.json"
 JOBS_DIR = "jobs"
@@ -172,14 +171,33 @@ def _exit_file(state_dir: Path, job_id: str) -> Path:
     return state_dir / JOBS_DIR / f"{job_id}.exit"
 
 
+_VRAM_MODULE: Any = None
+
+
+def _vram_module() -> Any:
+    """按文件路径加载 core/vram.py（缓存）：绕开 ftflow.core.__init__ 的
+    pydantic 重导出链——远端只有解释器，包级 import 会 ModuleNotFoundError。
+    """
+    global _VRAM_MODULE
+    if _VRAM_MODULE is None:
+        path = Path(__file__).resolve().parents[1] / "core" / "vram.py"
+        module_spec = importlib.util.spec_from_file_location("ftflow_agent_vram", path)
+        if module_spec is None or module_spec.loader is None:
+            raise RuntimeError(f"加载 vram 失败：{path}")
+        module = importlib.util.module_from_spec(module_spec)
+        module_spec.loader.exec_module(module)
+        _VRAM_MODULE = module
+    return _VRAM_MODULE
+
+
 def _watch_vram(process: subprocess.Popen[bytes], run_dir: Path) -> None:
     """远端任务的显存采样：agent 在宿主上，nvidia-smi 查的是真卡。
 
-    复用平台 vram.sampler（采样口径、落盘格式与本地执行路径完全一致）；
-    没有 nvidia-smi 时采样器自身 no-op，全程不落文件。容器里看不到宿主
-    pid，沿用整卡口径（core/vram.py 模块注释的取舍在此同样成立）。
+    复用平台 vram.sampler 的源码（按文件加载，采样口径、落盘格式与本地
+    执行路径完全一致）；没有 nvidia-smi 时采样器自身 no-op，全程不落文件。
+    容器里看不到宿主 pid，沿用整卡口径（core/vram.py 注释的取舍同样成立）。
     """
-    with vram_sampler(run_dir):
+    with _vram_module().sampler(run_dir):
         while process.poll() is None:
             time.sleep(0.5)
 

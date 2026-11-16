@@ -143,12 +143,14 @@ def test_job_samples_vram_into_run_dir(
 ) -> None:
     """spec 带 run_dir 时起显存采样线程：vram.json 落 run 目录、格式同平台。
 
-    测试环境没有 nvidia-smi：把 used_mib 与 BINARY 打桩（BINARY 指到
-    PATH 上必有的解释器骗过 shutil.which），间隔缩到 0.05s。
+    测试环境没有 nvidia-smi：给 agent 按文件加载的那个模块实例打桩
+    （used_mib 返回定值；BINARY 指到 PATH 上必有的解释器骗过 shutil.which），
+    间隔缩到 0.05s。读侧断言用 ftflow.core.vram（同一份源码的包实例）。
     """
-    monkeypatch.setattr(vram, "BINARY", sys.executable)
-    monkeypatch.setattr(vram, "used_mib", lambda: 2835)
-    monkeypatch.setattr(vram, "SAMPLE_INTERVAL_S", 0.05)
+    loaded = service._vram_module()
+    monkeypatch.setattr(loaded, "BINARY", sys.executable)
+    monkeypatch.setattr(loaded, "used_mib", lambda: 2835)
+    monkeypatch.setattr(loaded, "SAMPLE_INTERVAL_S", 0.05)
     workdir = tmp_path / "run"
     workdir.mkdir()
     script = workdir / "sleeper.py"
@@ -186,12 +188,8 @@ def test_job_without_run_dir_skips_vram_sampling(tmp_path: Path) -> None:
     assert not (workdir / "experiments").exists()
 
 
-def test_job_vram_run_dir_outside_workdir_is_ignored(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_job_vram_run_dir_outside_workdir_is_ignored(tmp_path: Path) -> None:
     """run_dir 越出 workdir 不采样（§2.4 #4：spec 来自控制面仍校验路径）。"""
-    monkeypatch.setattr(vram, "BINARY", sys.executable)
-    monkeypatch.setattr(vram, "used_mib", lambda: 1)
     outside = tmp_path / "outside"
     outside.mkdir()
     service.start_job(tmp_path, {
