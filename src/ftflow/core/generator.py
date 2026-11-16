@@ -186,8 +186,13 @@ def _recipe_values(project: Project) -> dict[str, str]:
     if finetuning_type == "lora":
         extra.append(f"lora_rank: {step.lora.rank}")
         extra.append(f"lora_alpha: {step.lora.alpha}")
-        modules = TARGET_MODULES[step.lora.target_modules]
-        extra.append(f"lora_target_modules: [{', '.join(modules)}]")
+        # LLaMA-Factory 的参数名是 lora_target（逗号分隔字符串）；`all` 关键字
+        # 就是「全部线性层」语义（远端真机实测：lora_target_modules 会被
+        # HfArgumentParser 拒收，exit 9——2026-11-16 gpu198 实测）。
+        if step.lora.target_modules == "all_linear":
+            extra.append("lora_target: all")
+        else:
+            extra.append(f"lora_target: {', '.join(TARGET_MODULES[step.lora.target_modules])}")
     efficiency = project.training.efficiency
     if efficiency.liger:
         extra.append("enable_liger_kernel: true")

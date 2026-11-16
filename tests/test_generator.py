@@ -259,9 +259,8 @@ def test_recipe_consumes_precision_lora_efficiency(tmp_path: Path) -> None:
     assert "fp16" not in recipe
     assert recipe["lora_rank"] == 32
     assert recipe["lora_alpha"] == 64
-    assert recipe["lora_target_modules"] == [
-        "q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj",
-    ]
+    assert recipe["lora_target"] == "all"
+    assert "lora_target_modules" not in recipe
     assert recipe["enable_liger_kernel"] is True
     assert recipe["flash_attn"] == "fa2"
     assert recipe["packing"] is True
@@ -289,7 +288,7 @@ def test_recipe_fp16_and_attention_modules(tmp_path: Path) -> None:
     assert recipe["fp16"] is True
     assert "bf16" not in recipe
     assert recipe["lora_rank"] == 8
-    assert recipe["lora_target_modules"] == ["q_proj", "k_proj", "v_proj", "o_proj"]
+    assert recipe["lora_target"] == "q_proj, k_proj, v_proj, o_proj"
     assert "enable_liger_kernel" not in recipe
     assert "flash_attn" not in recipe
 
@@ -322,7 +321,7 @@ def test_recipe_without_precision_stays_engine_default(tmp_path: Path) -> None:
     # LoraSpec 默认值直接进配方（03-selector §1：引擎默认 rank 8 与调研冲突）。
     assert recipe["lora_rank"] == 16
     assert recipe["lora_alpha"] == 32
-    assert "lora_target_modules" in recipe
+    assert "lora_target" in recipe
 
 
 # ---------------------------------------------------------------- 选型接线
