@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 from typing import Any, Literal
@@ -30,7 +31,9 @@ except ImportError as exc:
 
 ROOT = Path(__file__).resolve().parent.parent
 RECIPE = ROOT / "recipes" / "llamafactory_sft.yaml"
-ADAPTER = ROOT / "artifacts" / "adapters"
+# 训练把 adapter 落在 artifacts/adapters/exp-NNN/（每次训练一个目录）；
+# 该目录本身不是 adapter，加载前要先解析到 exp-NNN（resolve_adapter）。
+ADAPTERS = ROOT / "artifacts" / "adapters"
 
 EXIT_CONFIG = 2
 EXIT_RUNTIME = 9
@@ -73,6 +76,7 @@ def health() -> dict[str, Any]:
         "status": "ok",
         "model": STATE.get("model_id"),
         "adapter": bool(STATE.get("adapter")),
+        "adapter_path": STATE.get("adapter_path"),
         "device": STATE.get("device"),
     }
 
@@ -126,6 +130,27 @@ def chat_completions(request: ChatRequest) -> dict[str, Any]:
     }
 
 
+def newest_adapter(base: Path) -> Path | None:
+    """编号最大且真有 adapter_config.json 的 exp-NNN（与平台 newest_adapter 同口径）。"""
+    best: tuple[int, Path] | None = None
+    for entry in base.iterdir():
+        match = re.fullmatch(r"exp-(\d+)", entry.name)
+        if match and entry.is_dir() and (entry / "adapter_config.json").is_file():
+            number = int(match.group(1))
+            if best is None or number > best[0]:
+                best = (number, entry)
+    return best[1] if best else None
+
+
+def resolve_adapter() -> Path | None:
+    """adapter 实际位置：指向 exp-NNN 时直接用；指向父目录时取最新 exp。"""
+    if (ADAPTERS / "adapter_config.json").is_file():
+        return ADAPTERS
+    if ADAPTERS.is_dir():
+        return newest_adapter(ADAPTERS)
+    return None
+
+
 def load(recipe_path: Path) -> tuple[str, str]:
     try:
         recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
@@ -137,12 +162,13 @@ def load(recipe_path: Path) -> tuple[str, str]:
         print("配方缺少 model_name_or_path", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
 
+    adapter = resolve_adapter()
     device = "mps" if torch.backends.mps.is_available() else "cpu"
     try:
         tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
         model = AutoModelForCausalLM.from_pretrained(model_id, trust_remote_code=True)
-        if ADAPTER.is_dir():
-            model = PeftModel.from_pretrained(model, str(ADAPTER))
+        if adapter:
+            model = PeftModel.from_pretrained(model, str(adapter))
         model = model.to(device)
     except torch.cuda.OutOfMemoryError:
         print("OOM_SERVE：显存不足，改用 CPU 或 4bit 量化（退出码 9）", file=sys.stderr)
@@ -150,8 +176,9 @@ def load(recipe_path: Path) -> tuple[str, str]:
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"OOM_SERVE/模型加载失败：{exc}（退出码 9）", file=sys.stderr)
         raise SystemExit(EXIT_RUNTIME)
+    adapter_path = str(adapter.relative_to(ROOT)) if adapter else None
     STATE.update(model=model, tokenizer=tokenizer, model_id=model_id,
-                 adapter=ADAPTER.is_dir(), device=device)
+                 adapter=bool(adapter), adapter_path=adapter_path, device=device)
     return model_id, device
 
 

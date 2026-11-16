@@ -119,6 +119,22 @@ def test_new_project_has_first_commit(tmp_path: Path) -> None:
     assert not [name for name in listed if name.startswith(("datasets/", "artifacts/"))]
 
 
+def test_generated_scripts_resolve_exp_adapter(tmp_path: Path) -> None:
+    """serve/eval 生成物要能自己解析 artifacts/adapters/exp-NNN（per-exp 布局，§6.7 #3）。
+
+    adapter 落在 exp-NNN 子目录后，写死父目录的生成物在独立运行（G2/G5）时会
+    拿父目录去加载，报「找不到 adapter_config.json」。这里只断言解析逻辑存在
+    且语法合法（compile 不触发 import，torch 不在本机测试环境装）。
+    """
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    project = new_project(root, "demo", "客服售后", None)
+    for name in ("serve/app.py", "eval.py"):
+        source = (project / name).read_text(encoding="utf-8")
+        assert "def newest_adapter(" in source, name
+        compile(source, name, "exec")
+
+
 def test_init_refuses_existing_workspace(tmp_path: Path) -> None:
     """PRD US-WS-001：已有 workspace 再 init 要拒绝并提示 --force。"""
     init_workspace(tmp_path, "ws")

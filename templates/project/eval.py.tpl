@@ -5,7 +5,8 @@
 artifacts/adapters 存在就加载 LoRA。结果写 reports/evaluation.json。
 
 `--adapter` 可以指向别的实验目录（sweep 的产物在 experiments/sweeps/<key>/exp-NNN/），
-路径相对工程根；不传就是原来的 artifacts/adapters。
+路径相对工程根；不传就是原来的 artifacts/adapters。给的是 exp-NNN 的父目录时
+自动取编号最大且真有 adapter_config.json 的那份。
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 from collections import Counter
 from datetime import datetime, timezone
@@ -64,6 +66,18 @@ def resolve_adapter(value: str) -> Path:
     if not path.is_relative_to(ROOT.resolve()):
         fail(f"adapter 路径越出工程目录：{value}（退出码 {EXIT_CONFIG}）", EXIT_CONFIG)
     return path
+
+
+def newest_adapter(base: Path) -> Path | None:
+    """编号最大且真有 adapter_config.json 的 exp-NNN（与平台 newest_adapter 同口径）。"""
+    best: tuple[int, Path] | None = None
+    for entry in base.iterdir():
+        match = re.fullmatch(r"exp-(\d+)", entry.name)
+        if match and entry.is_dir() and (entry / "adapter_config.json").is_file():
+            number = int(match.group(1))
+            if best is None or number > best[0]:
+                best = (number, entry)
+    return best[1] if best else None
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -171,6 +185,10 @@ def evaluate(model, tokenizer, rows: list[dict], device: str) -> dict:
 def main() -> int:
     args = parse_args()
     adapter = resolve_adapter(args.adapter)
+    if adapter.is_dir() and not (adapter / "adapter_config.json").is_file():
+        newest = newest_adapter(adapter)
+        if newest:
+            adapter = newest
     try:
         recipe = yaml.safe_load(RECIPE.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
@@ -186,7 +204,11 @@ def main() -> int:
         base = AutoModelForCausalLM.from_pretrained(
             model_id, trust_remote_code=True
         ).to(device)
-        result = {"model": model_id, "device": device, "adapter": args.adapter}
+        result = {
+            "model": model_id,
+            "device": device,
+            "adapter": str(adapter.relative_to(ROOT.resolve())),
+        }
         print(f"评测基座 {model_id}（{len(rows)} 行，{device}）", flush=True)
         result["base"] = evaluate(base, tokenizer, rows, device)
 
