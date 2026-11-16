@@ -1313,7 +1313,9 @@ def create_app(
         key = _idempotency_key(request)
         # 作用域带 kind：同一个键换一种动作时不能回放成另一种任务。
         scope = f"run:{name}:{payload.kind}"
-        found, job_id = jobs.idempotency_lookup(root, scope, key)
+        # kind 之外 container 等全部请求字段也要进指纹，否则同键换体静默回放旧 job。
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, job_id = _idempotent_lookup(root, scope, key, fingerprint=fingerprint)
         if found and job_id is not None:
             return JSONResponse(
                 status_code=200,
@@ -1323,7 +1325,7 @@ def create_app(
                     "cli": _run_cli(name, payload.kind),
                 },
             )
-        if found or not jobs.idempotency_claim(root, scope, key):
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
             return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
         try:
             if payload.kind == "train":
@@ -1361,7 +1363,10 @@ def create_app(
         _job_payload(root, name, job_id)
         key = _idempotency_key(request)
         scope = f"stop:{job_id}"
-        found, bound = jobs.idempotency_lookup(root, scope, key)
+        fingerprint = jobs.request_fingerprint(
+            {"name": name, "job_id": job_id, "grace": grace}
+        )
+        found, bound = _idempotent_lookup(root, scope, key, fingerprint=fingerprint)
         if found and bound is not None:
             # 重放：任务状态以库为准（此刻已是 cancelled），不再执行 stop。
             row = _read_job(root, name, job_id)
@@ -1375,7 +1380,7 @@ def create_app(
                     "cli": f"ftflow stop {job_id}",
                 },
             )
-        if found or not jobs.idempotency_claim(root, scope, key):
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
             return _problem_response(
                 request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试"
             )
@@ -1427,7 +1432,8 @@ def create_app(
         project_dir = _project_dir(root, name)
         key = _idempotency_key(request)
         scope = f"distill:{name}"
-        found, job_id = jobs.idempotency_lookup(root, scope, key)
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, job_id = _idempotent_lookup(root, scope, key, fingerprint=fingerprint)
         if found and job_id is not None:
             return JSONResponse(
                 status_code=200,
@@ -1437,7 +1443,7 @@ def create_app(
                     "cli": f"ftflow distill run {name}",
                 },
             )
-        if found or not jobs.idempotency_claim(root, scope, key):
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
             return _problem_response(
                 request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试"
             )
@@ -1769,12 +1775,13 @@ def create_app(
         _project_dir(root, name)
         key = _idempotency_key(request)
         scope = f"plan:create:{name}"
-        found, plan_id = jobs.idempotency_lookup(root, scope, key)
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, plan_id = _idempotent_lookup(root, scope, key, fingerprint=fingerprint)
         if found and plan_id is not None:
             path = _plan_file(root, name, str(plan_id))
             view = _plan_view(root, path, _plan_payload_at(path), replayed=True)
             return JSONResponse(status_code=200, content=view)
-        if found or not jobs.idempotency_claim(root, scope, key):
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
             return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
         params: dict[str, Any] = {
             "conversation_id": payload.conversation_id,
@@ -1853,13 +1860,14 @@ def create_app(
         _project_dir(root, name)
         key = _idempotency_key(request)
         scope = f"data:search:{name}"
-        found, search_id = jobs.idempotency_lookup(root, scope, key)
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, search_id = _idempotent_lookup(root, scope, key, fingerprint=fingerprint)
         if found and search_id is not None:
             _search_file_or_404(root, str(search_id))
             body = _search_payload(root, str(search_id))
             body["replayed"] = True
             return JSONResponse(status_code=200, content=body)
-        if found or not jobs.idempotency_claim(root, scope, key):
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
             return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
         params: dict[str, Any] = {
             "query": payload.query,

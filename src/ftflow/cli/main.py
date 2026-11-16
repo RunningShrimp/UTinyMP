@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sqlite3
 import sys
 import time
@@ -73,6 +74,9 @@ from ftflow.deploy import dispatch, remote
 from ftflow.supervisor import daemon as daemon_module
 from ftflow.supervisor import service
 from ftflow.supervisor.service import reap, start_detached
+
+# 内部异常原文只进日志（可能含本机绝对路径/sqlite 细节），用户侧只给固定文案。
+logger = logging.getLogger(__name__)
 
 EXIT_OK = 0
 EXIT_INTERNAL = 9
@@ -276,7 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_remote.add_argument("alias", nargs="?", help="目标别名（list 时忽略）")
     p_remote.add_argument("job_id", nargs="?", help="任务 id（collect 时用）")
     p_remote.add_argument("--host", default="", help="主机名或 IP")
-    p_remote.add_argument("--user", default="root", help="SSH 用户，默认 root")
+    p_remote.add_argument("--user", default="rs", help="SSH 用户，默认 rs")
     p_remote.add_argument("--port", type=int, default=22, help="SSH 端口，默认 22")
     p_remote.add_argument("--key", default="", help="私钥路径，默认走 ssh-agent")
     p_remote.add_argument("--python", default="", help="远端 Python 3.11+ 路径；默认自动探测")
@@ -2491,8 +2495,15 @@ def main(argv: list[str] | None = None) -> int:
     except FtwError as exc:
         _emit(args.as_json, ok=False, code=exc.code, message=exc.message, hint=exc.hint)
         return exc.code
-    except Exception as exc:  # 未预期失败：打印后返回 9，避免半截输出
-        _emit(args.as_json, ok=False, code=EXIT_INTERNAL, message=f"内部错误：{exc}")
+    except Exception as exc:  # 未预期失败：原文进日志，用户侧固定文案 + 可操作提示
+        logger.exception("ftflow 命令未预期失败：%s", exc)
+        _emit(
+            args.as_json,
+            ok=False,
+            code=EXIT_INTERNAL,
+            message="内部错误：命令执行失败，详情已写入服务端日志",
+            hint="重试前先用 ftflow status 确认 workspace 与任务状态；必要时看服务端日志定位",
+        )
         return EXIT_INTERNAL
 
 

@@ -302,7 +302,11 @@ def dispatch_train(
         device_args = remote.gpu_plan(target, settings.image, settings.gpu)
         # 模型缓存目录要先有：podman 挂不存在的挂载源会退 125，容器都起不来。
         remote.ensure_remote_cache(target)
-    with locks.acquire(root, (runner.project_lock(name),)):
+    # 控制面侧串行化：本机派往同一远端目标的所有训练派发共用 remote:<alias> 锁。
+    # 两个不同工程派到同一张远端 GPU 时各拿各的工程锁，互不冲突（AGENTS R6）；
+    # 远端 GPU 在另一台物理机，不能套本机的 gpu-<gpu> 锁（会误伤本地训练）。
+    # 不同 alias 各用自己的锁，互不阻塞；工程锁与 reject_concurrent/lost 判定不变。
+    with locks.acquire(root, (runner.project_lock(name), f"remote:{alias}")):
         runner.reject_concurrent(root, name)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"

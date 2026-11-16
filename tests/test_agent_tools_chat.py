@@ -26,7 +26,7 @@ from ftflow.agent.tools import (
     run_tool,
 )
 from ftflow.core import jobs
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_PARSE, FtwError
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_PARSE, FtwError
 from ftflow.core.spec import load_project
 
 CID = "conv-20261113-100000-abcd"
@@ -346,3 +346,41 @@ def test_code_generate_without_brief_keeps_spec_clean(workspace: Path) -> None:
         (workspace / "projects" / "no-brief" / "project.yaml").read_text(encoding="utf-8")
     )
     assert "task" not in body
+
+
+def test_code_generate_same_key_different_body_raises_instead_of_replaying(
+    workspace: Path,
+) -> None:
+    """工具层同键异体：抛 FtwError 而不是静默回放（Fix-3 的 6 处之一）。
+
+    实测退出码/错误码：code=2（EXIT_CONFIG），
+    message「同一个 Idempotency-Key 被用于不同的请求内容」。
+    回退 Fix-3 后工具层不传 fingerprint，第二次会静默返回 created=False，红。
+    """
+    spec = _mapping()
+    approval = {"status": "approved", "kind": "brief"}
+    params = {"project": "fp-demo", "spec": spec, "idempotency_key": "fp-1"}
+
+    first = run_tool(TOOL_CODE_GENERATE, params, approval=approval, executors={"root": workspace})
+    assert first["created"] is True
+
+    different = dict(spec)
+    different["task"] = {
+        "brief": {**spec["task"]["brief"], "goal": "换一个完全不同的目标"}
+    }
+    with pytest.raises(FtwError) as caught:
+        run_tool(
+            TOOL_CODE_GENERATE,
+            {**params, "spec": different},
+            approval=approval,
+            executors={"root": workspace},
+        )
+    assert caught.value.code == EXIT_CONFIG
+    assert "不同的请求内容" in caught.value.message
+    assert caught.value.hint
+
+    # 异体冲突不污染原键：同键同体仍按首次结果回放。
+    replay = run_tool(
+        TOOL_CODE_GENERATE, params, approval=approval, executors={"root": workspace}
+    )
+    assert replay["created"] is False

@@ -515,7 +515,7 @@ def resolve_regeneration(
     resolutions 的路径不在 changed 清单时退 2（先跑 regenerate 拿清单）。
     返回裁决后重算的差异：accept_new 的文件回到 unchanged，keep_mine 进 adopted。
     """
-    from ftflow.core import edits
+    from ftflow.core import edits, locks
     from ftflow.core.workspace import PROJECT_NAME_PATTERN
 
     if not PROJECT_NAME_PATTERN.fullmatch(name):
@@ -530,48 +530,54 @@ def resolve_regeneration(
             code=EXIT_CONFIG,
             hint="先 ftflow validate <name>",
         )
-    plan = plan_regeneration(project_dir, project)
-    classify = edits.classify_files(project_dir, project)
-    accept: dict[str, str] = {}
-    keep: list[str] = []
-    for raw_path, action in resolutions.items():
-        relative = edits.check_target(raw_path)  # 禁改清单 + 路径穿越（复用 core 口径）
-        if relative not in plan.changed:
-            raise FtwError(
-                f"{relative} 不在本次再生成的改动清单",
-                code=EXIT_CONFIG,
-                hint="先跑 regenerate（或 POST /regenerate）拿 changed 清单",
-            )
-        if action == REGEN_ACCEPT_NEW:
-            if classify.get(relative) in edits.HAND_EDITED_STATES and not confirmed:
+    # 与 stage_regeneration / edits.apply_* 共用同一把 edit:<name> 锁：裁决全流程
+    # （plan → classify → accept/keep → 重算）必须串行，否则 keep 分支对
+    # baseline.json 的「读→改→写」会丢并发更新（审查发现 resolve 原先无锁）。
+    with locks.acquire(root, (f"edit:{name}",)):
+        plan = plan_regeneration(project_dir, project)
+        classify = edits.classify_files(project_dir, project)
+        accept: dict[str, str] = {}
+        keep: list[str] = []
+        for raw_path, action in resolutions.items():
+            relative = edits.check_target(raw_path)  # 禁改清单 + 路径穿越（复用 core 口径）
+            if relative not in plan.changed:
                 raise FtwError(
-                    f"accept_new 将丢弃 {relative} 的手改",
-                    code=EXIT_APPROVAL,
-                    hint="确认丢弃后带 confirmed=true 重试；要保留手改用 keep_mine",
+                    f"{relative} 不在本次再生成的改动清单",
+                    code=EXIT_CONFIG,
+                    hint="先跑 regenerate（或 POST /regenerate）拿 changed 清单",
                 )
-            accept[relative] = plan.changed[relative][1]
-        elif action == REGEN_KEEP_MINE:
-            keep.append(relative)
-        else:
-            raise FtwError(
-                f"resolution 只收 {REGEN_ACCEPT_NEW}/{REGEN_KEEP_MINE}：{action}",
-                code=EXIT_CONFIG,
+            if action == REGEN_ACCEPT_NEW:
+                if classify.get(relative) in edits.HAND_EDITED_STATES and not confirmed:
+                    raise FtwError(
+                        f"accept_new 将丢弃 {relative} 的手改",
+                        code=EXIT_APPROVAL,
+                        hint="确认丢弃后带 confirmed=true 重试；要保留手改用 keep_mine",
+                    )
+                accept[relative] = plan.changed[relative][1]
+            elif action == REGEN_KEEP_MINE:
+                keep.append(relative)
+            else:
+                raise FtwError(
+                    f"resolution 只收 {REGEN_ACCEPT_NEW}/{REGEN_KEEP_MINE}：{action}",
+                    code=EXIT_CONFIG,
+                )
+        if accept:
+            # 外层已持有 edit:<name>：让 apply_regeneration 跳过内层同名锁。
+            edits.apply_regeneration(
+                root,
+                name,
+                accept,
+                source=source,
+                actor=actor,
+                reason="regenerate resolve（accept_new 覆盖手改）",
+                lock_held=True,
             )
-    if accept:
-        edits.apply_regeneration(
-            root,
-            name,
-            accept,
-            source=source,
-            actor=actor,
-            reason="regenerate resolve（accept_new 覆盖手改）",
-        )
-        for relative in accept:
-            sidecar = project_dir / f"{relative}{edits.FTFLOW_NEW_SUFFIX}"
-            sidecar.unlink(missing_ok=True)
-    if keep:
-        _adopt_files(project_dir, keep)
-    return plan_regeneration(project_dir, project)
+            for relative in accept:
+                sidecar = project_dir / f"{relative}{edits.FTFLOW_NEW_SUFFIX}"
+                sidecar.unlink(missing_ok=True)
+        if keep:
+            _adopt_files(project_dir, keep)
+        return plan_regeneration(project_dir, project)
 
 
 # ---------------------------------------------------------------- 选型接线（11a）

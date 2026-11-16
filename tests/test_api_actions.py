@@ -296,3 +296,100 @@ def test_logs_stream_emits_error_frame_on_read_failure(
     assert ended
     assert frame["type"] == "error"
     assert "disk gone" in str(frame["message"])
+
+
+# --- Fix-3：幂等键绑定请求指纹（同键异体 409，不静默回放） ---------------------
+
+
+def test_run_same_key_different_body_is_409_without_second_job(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同键改 container：409 + 没有第二个 job；同键同体仍回放首次 job。
+
+    回退 Fix-3 后第二次请求会静默回放第一次的 job（200），断言 409 会红。
+    """
+    monkeypatch.setattr(app_module.service, "start_detached", _fake_start)
+    client = TestClient(create_app(workspace))
+    headers = {"Idempotency-Key": "k-fingerprint"}
+    body = {"kind": "data.build", "container": False}
+
+    first = client.post("/api/projects/demo/runs", json=body, headers=headers)
+    assert first.status_code == 202
+    assert first.json()["replayed"] is False
+    job_id = first.json()["job"]["id"]
+
+    # 同键同体：200 + 同一个 job id。
+    replay = client.post("/api/projects/demo/runs", json=body, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["replayed"] is True
+    assert replay.json()["job"]["id"] == job_id
+
+    # 同键异体：409，且不起第二个任务、也没执行第二次 start_detached。
+    different = dict(body, container=True)
+    conflict = client.post("/api/projects/demo/runs", json=different, headers=headers)
+    assert conflict.status_code == 409
+    assert len(jobs.list_jobs(workspace)) == 1
+    assert jobs.get_job(workspace, job_id).status == "running"
+
+    # 冲突请求不污染原键：再次同键同体仍能回放。
+    after = client.post("/api/projects/demo/runs", json=body, headers=headers)
+    assert after.status_code == 200
+    assert after.json()["job"]["id"] == job_id
+
+
+def test_stop_same_key_different_grace_is_409(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """stop 的指纹含 grace：同键换宽限时间不回放，也不会真停第二次。"""
+    calls: list[int] = []
+
+    def fake_stop(root: Path, job_id: str, grace_s: int = 10) -> dict[str, object]:
+        calls.append(grace_s)
+        jobs.cancel(root, job_id, "人工停止（测试）")
+        return {"job_id": job_id, "status": "cancelled"}
+
+    jobs.create_job(
+        workspace, "job-g", "demo", "data.build", "python build_data.py", "state/logs/g.log"
+    )
+    jobs.mark_running(workspace, "job-g")
+    monkeypatch.setattr(app_module.service, "stop_job", fake_stop)
+    client = TestClient(create_app(workspace))
+    headers = {"Idempotency-Key": "stop-fingerprint"}
+    url = "/api/projects/demo/jobs/job-g/stop"
+
+    first = client.post(url, params={"grace": 5}, headers=headers)
+    assert first.status_code == 200
+    assert first.json()["replayed"] is False
+
+    second = client.post(url, params={"grace": 9}, headers=headers)
+    assert second.status_code == 409
+    assert calls == [5]
+
+    # 同键同体仍回放。
+    replay = client.post(url, params={"grace": 5}, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["replayed"] is True
+    assert calls == [5]
+
+
+def test_distill_run_same_key_different_body_is_409(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """distill/run 同样绑定载荷指纹：改 limit 的同键请求不能回放旧任务。"""
+    monkeypatch.setattr(app_module.service, "start_detached", _fake_start)
+    client = TestClient(create_app(workspace))
+    headers = {"Idempotency-Key": "distill-fingerprint"}
+    body = {"limit": 3, "concurrency": 1}
+    url = "/api/projects/demo/distill/run"
+
+    first = client.post(url, json=body, headers=headers)
+    assert first.status_code == 202
+    job_id = first.json()["job"]["id"]
+
+    conflict = client.post(url, json=dict(body, limit=4), headers=headers)
+    assert conflict.status_code == 409
+    assert len(jobs.list_jobs(workspace)) == 1
+
+    replay = client.post(url, json=body, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json()["job"]["id"] == job_id

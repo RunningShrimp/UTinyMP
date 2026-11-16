@@ -56,7 +56,7 @@ def _collect_local(project: Path, source: Path, source_id: str, license_name: st
 def test_workspace_search_finds_collected_sources(demo: Path, tmp_path: Path) -> None:
     """扫各工程的 manifest + 画像：许可、行数、体积都进候选卡。"""
     source = _source_dir(
-        tmp_path, "ws_src", ['{"messages": [{"role": "user", "content": "工单"}]}\n']
+        demo, "ws_src", ['{"messages": [{"role": "user", "content": "工单"}]}\n']
     )
     _collect_local(demo, source, "tickets", "MIT")
 
@@ -79,7 +79,7 @@ def test_search_writes_candidates_yaml_and_keeps_datasets_untouched(
 ) -> None:
     """search 只落 agent/search/ 清单：datasets/ 目录树前后逐字节一致。"""
     source = _source_dir(
-        tmp_path, "ws_src2", ['{"messages": [{"role": "user", "content": "a"}]}\n']
+        demo, "ws_src2", ['{"messages": [{"role": "user", "content": "a"}]}\n']
     )
     _collect_local(demo, source, "alpha", "Apache-2.0")
     root = demo.parent.parent
@@ -244,8 +244,7 @@ def test_huggingface_layer_is_interface_only(workspace: Path) -> None:
 
 def test_select_generates_collect_manifest_with_license(demo: Path, tmp_path: Path) -> None:
     """勾选后写 datasets/source/collect.yaml：license 从卡片带入，load_manifest 可读。"""
-    source = _source_dir(
-        tmp_path, "ws_src3", ['{"messages": [{"role": "user", "content": "b"}]}\n']
+    source = _source_dir(demo, "ws_src3", ['{"messages": [{"role": "user", "content": "b"}]}\n']
     )
     _collect_local(demo, source, "beta", "MIT")
     root = demo.parent.parent

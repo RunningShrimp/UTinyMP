@@ -527,15 +527,23 @@ def apply_regeneration(
     actor: str,
     reason: str,
     edit_id: str | None = None,
+    lock_held: bool = False,
 ) -> dict[str, Any]:
     """多文件再生成落盘：一批一验一提交（ADR-0017 §4）。
 
     spec_field 与 drift resolve 共用：一个批次一次留底 → 一次写入 → 一次
     verify → 一次 commit，逐文件审计行共享同一 edit_id；verify 失败整批回滚。
+    lock_held=True 表示调用方已持有同一把 edit:<name> 锁（generator.resolve_regeneration
+    的全流程锁），此时跳过内层取锁：flock 对同进程第二个 fd 会直接拒绝（errno 35）。
     """
     source_value = _validate_source(source)
     normalized = {check_target(name): content for name, content in files.items()}
-    with locks.acquire(root, (f"edit:{project_name}",)):
+    guard: contextlib.AbstractContextManager[Any] = (
+        contextlib.nullcontext()
+        if lock_held
+        else locks.acquire(root, (f"edit:{project_name}",))
+    )
+    with guard:
         project_dir = _require_project_dir(root, project_name)
         edit_id_value = edit_id or _next_edit_id(f"{project_name}:regen:{sorted(normalized)}")
         changed = {

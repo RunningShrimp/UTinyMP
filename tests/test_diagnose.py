@@ -133,3 +133,87 @@ def _oom_fake():
         return SimpleNamespace(returncode=1)
 
     return run
+
+
+# --- error.json 只增字段：input_summary / log_tail（Fix-5-4） -------------------
+
+
+def _error_dirs(tmp_path: Path) -> tuple[Path, Path]:
+    project = tmp_path / "projects" / "demo"
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True)
+    return project, run_dir
+
+
+def test_error_json_adds_input_summary_and_bounded_log_tail(tmp_path: Path) -> None:
+    """失败诊断新增输入摘要与日志尾部；旧字段一个不少、尾部不超约 4000 字符。"""
+    project, run_dir = _error_dirs(tmp_path)
+    (run_dir / "cmd.json").write_text(
+        json.dumps(
+            {
+                "kind": "train.llamafactory",
+                "argv": ["python", "train/train.py", "--recipe", "exp.yaml"],
+                "command": "llamafactory-cli train exp.yaml",
+                "engine": {"version": "0.9.5"},
+                "git": {"commit": "abc123"},
+                "hyperparameters": {"batch_size": 4},
+                "model": {"id": "Qwen/Qwen2.5-0.5B-Instruct"},
+                "recipe": {"per_device_train_batch_size": 4},
+                "dataset": {"version": "v001"},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    tail = "x" * (runner.ERROR_LOG_TAIL_CHARS + 500)
+    output = "ValueError: bad input\n" + tail
+
+    report = runner.write_error_report(project, run_dir, output, exit_code=1)
+    on_disk = json.loads((run_dir / "error.json").read_text(encoding="utf-8"))
+    assert on_disk == report
+
+    # 旧报告字段仍可读（只增不改）。
+    for field in (
+        "code", "message", "exit_code", "peak_vram_mib", "suggestions",
+        "latest_checkpoint", "created_at",
+    ):
+        assert field in on_disk
+    assert on_disk["code"] == "ENGINE_ERROR"
+    assert on_disk["exit_code"] == 1
+    assert isinstance(on_disk["suggestions"], list)
+    assert on_disk["created_at"]
+
+    # 新增：输入摘要引用 cmd.json，配方哈希是确定性摘要。
+    summary = on_disk["input_summary"]
+    assert summary["available"] is True
+    assert summary["kind"] == "train.llamafactory"
+    assert summary["argv"][-1] == "exp.yaml"
+    assert summary["dataset_version"] == "v001"
+    assert summary["recipe_sha256"] and len(summary["recipe_sha256"]) == 64
+
+    # 新增：日志尾部截断，正文只留最后 4000 字符并带截断说明。
+    log_tail = on_disk["log_tail"]
+    assert "已截断" in log_tail
+    assert len(log_tail) <= runner.ERROR_LOG_TAIL_CHARS + 60
+    assert log_tail.endswith(tail[-runner.ERROR_LOG_TAIL_CHARS :])
+
+
+def test_error_json_input_summary_unavailable_without_cmd_json(tmp_path: Path) -> None:
+    """cmd.json 不在时 available=False，短日志不误报截断；旧字段照旧可读。"""
+    project, run_dir = _error_dirs(tmp_path)
+
+    report = runner.write_error_report(project, run_dir, "ValueError: bad input\n", 1)
+    on_disk = json.loads((run_dir / "error.json").read_text(encoding="utf-8"))
+
+    assert on_disk["input_summary"]["available"] is False
+    assert on_disk["input_summary"]["recipe_sha256"] is None
+    assert on_disk["input_summary"]["dataset_version"] is None
+    assert on_disk["input_summary"]["argv"] == []
+    assert "ValueError: bad input" in on_disk["log_tail"]
+    assert "已截断" not in on_disk["log_tail"]
+    for field in (
+        "code", "message", "exit_code", "peak_vram_mib", "suggestions",
+        "latest_checkpoint", "created_at",
+    ):
+        assert field in on_disk
+    assert on_disk == report

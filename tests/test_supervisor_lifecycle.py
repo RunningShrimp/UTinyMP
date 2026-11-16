@@ -525,3 +525,70 @@ def test_group_members_lists_same_group(tmp_path: Path) -> None:
     finally:
         child.terminate()
         child.wait(timeout=10)
+
+
+# --- 0898a4e：pid 写失败 + 无 pid 宽限（此前没有任何回归测试） -----------------
+
+
+def test_pid_write_failure_fails_job_with_internal_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """worker 已起但 pid 落不了盘：杀掉并落 failed，退出码 INTERNAL_EXIT。
+
+    不起真进程：_spawn_worker/_signal_group 都打桩。回退 0898a4e 后
+    OSError 会直接冒泡、任务永远卡在 running，断言 FtwError 会红。
+    """
+    root, _ = prepare(tmp_path)
+
+    class FakeChild:
+        pid = 999999
+
+    monkeypatch.setattr(service, "_spawn_worker", lambda *args: FakeChild())
+    monkeypatch.setattr(service, "_signal_group", lambda pgid, sig: None)
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(service, "write_pid_file", boom)
+
+    with pytest.raises(FtwError) as caught:
+        service.start_detached(root, "demo", "data.build", "python build_data.py")
+    assert caught.value.code == runner.INTERNAL_EXIT
+
+    rows = jobs.list_jobs(root)
+    assert len(rows) == 1
+    job = rows[0]
+    assert job.status == "failed"
+    assert job.exit_code == runner.INTERNAL_EXIT
+    assert not service.pid_path(root, job.id).exists()
+    assert "写 pid 文件失败" in str(caught.value.message)
+
+
+def test_reap_fails_running_job_without_pid_after_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """running 但无 pid 文件：宽限内不动，超过 NO_PID_GRACE_S 判 failed。
+
+    回退 0898a4e 后 reap 没有这个分支，任务会一直卡在 running，红。
+    """
+    root, _ = prepare(tmp_path)
+    job_id = "job-no-pid"
+    jobs.create_job(
+        root, job_id, "demo", "data.build", "cmd", f"state/logs/{job_id}.log"
+    )
+    jobs.mark_running(root, job_id)
+    assert not service.pid_path(root, job_id).exists()
+
+    # 宽限内：保持 running，不误杀刚起的任务。
+    monkeypatch.setattr(runner, "elapsed_seconds", lambda started_at: 10.0)
+    assert service.reap(root) == []
+    assert jobs.get_job(root, job_id).status == "running"
+
+    # 超过 60 秒宽限：落 failed，退出码 INTERNAL_EXIT。
+    monkeypatch.setattr(runner, "elapsed_seconds", lambda started_at: 999.0)
+    reaped = service.reap(root)
+
+    assert [item.id for item in reaped] == [job_id]
+    job = jobs.get_job(root, job_id)
+    assert job.status == "failed"
+    assert job.exit_code == runner.INTERNAL_EXIT

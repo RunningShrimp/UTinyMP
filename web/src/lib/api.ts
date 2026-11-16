@@ -31,9 +31,12 @@ export class ApiError extends Error {
 
 export type JsonObject = Record<string, unknown>;
 
-/** 统一错误文案：ApiError 带状态码与 Problem detail，其余取 message。视图直接展示。 */
+/** 统一错误文案：ApiError 带状态码、Problem detail 与后端 hint，其余取 message。 */
 export function errorText(error: unknown): string {
-  if (error instanceof ApiError) return `${error.status} ${error.detail}`;
+  if (error instanceof ApiError) {
+    const text = `${error.status} ${error.detail}`;
+    return error.hint ? `${text}\n提示：${error.hint}` : text;
+  }
   return error instanceof Error ? error.message : String(error);
 }
 

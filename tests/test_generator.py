@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import hashlib
 import json
 import re
@@ -510,3 +511,129 @@ def test_resolve_regeneration_keep_mine_adopts_and_exits_tracking(tmp_path: Path
     fresh = plan_regeneration(project, _spec_of(project))
     assert fresh.adopted == ("train/recipe.yaml",)
     assert "train/recipe.yaml" not in fresh.changed
+
+
+# --- Fix-4：resolve_regeneration 全流程持 edit:<name> 锁 -----------------------
+
+
+def _recording_lock(monkeypatch: pytest.MonkeyPatch):
+    """替换 locks.acquire：记录资源与进出，并暴露「此刻是否持锁」。
+
+    用 monkeypatch 模拟交错，不真起两个进程、也不真 flock。
+    """
+    state = {"held": False}
+    events: list[tuple[str, tuple[str, ...]]] = []
+    acquire_calls: list[tuple[str, ...]] = []
+
+    @contextlib.contextmanager
+    def recording_acquire(root: Path, resources: tuple[str, ...]):
+        acquire_calls.append(tuple(resources))
+        state["held"] = True
+        events.append(("enter", tuple(resources)))
+        try:
+            yield object()
+        finally:
+            state["held"] = False
+            events.append(("exit", tuple(resources)))
+
+    monkeypatch.setattr("ftflow.core.locks.acquire", recording_acquire)
+    return state, events, acquire_calls
+
+
+def _hand_edit_recipe(project: Path) -> None:
+    recipe = project / "train" / "recipe.yaml"
+    recipe.write_text(
+        recipe.read_text(encoding="utf-8").replace(
+            "num_train_epochs: 1", "num_train_epochs: 5"
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_resolve_regeneration_accept_new_holds_lock_and_skips_inner_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """accept 分支：plan→classify→apply→重算全程在 edit:demo 锁内；
+    apply_regeneration 收到 lock_held=True，不再二次取同名锁（否则 flock errno 35）。
+
+    回退 Fix-4 后外层锁消失、lock_held 参数也不传，断言会红。
+    """
+    from ftflow.core import generator
+
+    project = make_project(tmp_path)
+    _hand_edit_recipe(project)
+    state, events, acquire_calls = _recording_lock(monkeypatch)
+
+    observations: list[tuple[str, bool]] = []
+    apply_kwargs: dict[str, object] = {}
+    real_plan = generator.plan_regeneration
+    real_classify = edits.classify_files
+    real_apply = edits.apply_regeneration
+
+    def spy_plan(*args: object, **kwargs: object):
+        observations.append(("plan", state["held"]))
+        return real_plan(*args, **kwargs)
+
+    def spy_classify(*args: object, **kwargs: object):
+        observations.append(("classify", state["held"]))
+        return real_classify(*args, **kwargs)
+
+    def spy_apply(*args: object, **kwargs: object):
+        observations.append(("apply", state["held"]))
+        apply_kwargs.update(kwargs)
+        return real_apply(*args, **kwargs)
+
+    monkeypatch.setattr(generator, "plan_regeneration", spy_plan)
+    monkeypatch.setattr(edits, "classify_files", spy_classify)
+    monkeypatch.setattr(edits, "apply_regeneration", spy_apply)
+
+    resolved = resolve_regeneration(
+        tmp_path, "demo", {"train/recipe.yaml": "accept_new"},
+        actor="tester", confirmed=True,
+    )
+
+    assert "train/recipe.yaml" in resolved.unchanged
+    assert observations and all(held for _, held in observations)
+    assert {name for name, _ in observations} >= {"plan", "classify", "apply"}
+    assert apply_kwargs.get("lock_held") is True
+    # 只有外层一把锁：accept 分支没有再取第二次。
+    assert acquire_calls == [("edit:demo",)]
+    assert events[0][0] == "enter" and events[-1][0] == "exit"
+    assert state["held"] is False
+
+
+def test_resolve_regeneration_keep_mine_writes_baseline_inside_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """keep 分支对 baseline.json 的「读→改→写」发生在锁内。
+
+    回退 Fix-4 后 _adopt_files 时不在锁里，observations 会记到 False，红。
+    """
+    from ftflow.core import generator
+
+    project = make_project(tmp_path)
+    _hand_edit_recipe(project)
+    state, events, acquire_calls = _recording_lock(monkeypatch)
+
+    observed: list[bool] = []
+    real_adopt = generator._adopt_files
+
+    def spy_adopt(*args: object, **kwargs: object):
+        observed.append(state["held"])
+        return real_adopt(*args, **kwargs)
+
+    monkeypatch.setattr(generator, "_adopt_files", spy_adopt)
+
+    resolved = resolve_regeneration(
+        tmp_path, "demo", {"train/recipe.yaml": "keep_mine"}, actor="tester"
+    )
+
+    assert resolved.adopted == ("train/recipe.yaml",)
+    baseline = json.loads(
+        (tmp_path / "agent" / "edits" / "demo" / "baseline.json").read_text(encoding="utf-8")
+    )
+    assert "train/recipe.yaml" in baseline["adopted"]
+    assert observed == [True]
+    assert acquire_calls == [("edit:demo",)]
+    assert events[0][0] == "enter" and events[-1][0] == "exit"
+    assert state["held"] is False

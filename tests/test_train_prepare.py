@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import sys
 import time
@@ -182,11 +181,14 @@ def test_detached_method_override(
 def test_qlora_without_bitsandbytes_is_blocked(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """qlora 缺 bitsandbytes 就在起跑前说清楚，别等引擎报错。"""
-    if importlib.util.find_spec(llamafactory.QLORA_PACKAGE) is not None:
-        pytest.skip("当前解释器装了 bitsandbytes，测不了「缺失」这条路径")
+    """qlora 缺 bitsandbytes 就在起跑前说清楚，别等引擎报错。
+
+    用确定性打桩把「缺包」造出来：不看当前解释器装没装 bitsandbytes，
+    否则装了包的环境里这条路径会被 skip，等于没测（review QA P1-1）。
+    """
     project = make_project(workspace)
     monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_python_engine(tmp_path)))
+    monkeypatch.setattr(llamafactory, "_has_module", lambda interpreter, module: False)
 
     with pytest.raises(FtwError) as caught:
         runner.run_train(workspace, project, "demo")

@@ -409,3 +409,110 @@ def test_engine_env_not_leaked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     """假引擎只读自己要的变量，不依赖平台内部环境。"""
     monkeypatch.delenv("FTFLOW_LLAMAFACTORY", raising=False)
     assert "FTFLOW_LLAMAFACTORY" not in os.environ
+
+
+# --- 0898a4e：原子写 + 回滚路径（此前没有任何回归测试） ------------------------
+
+
+def _heal_fixture(tmp_path: Path) -> tuple[Path, recovery.Plan]:
+    """带合法 Spec/配方的工程 + 一份有 fixes 的自愈计划。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    plan = recovery.plan_fix({"batch_size": 8, "grad_accum": 4}, {"cutoff_len": 1024}, ["oom"])
+    return project, plan
+
+
+def test_atomic_write_replace_failure_leaves_no_half_written_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """os.replace 失败：目标 Spec 仍是完整的旧内容，新内容只落在 .tmp 里。
+
+    回退 0898a4e 后 apply_plan 直接 write_text 覆盖 Spec，既不抛 OSError
+    也不会保留旧内容，断言会红。
+    """
+    project, plan = _heal_fixture(tmp_path)
+    spec_path = project / "project.yaml"
+    before = spec_path.read_text(encoding="utf-8")
+
+    class FakeOs:
+        @staticmethod
+        def replace(src: Path, dst: Path) -> None:
+            raise OSError("replace 失败（磁盘只读）")
+
+    monkeypatch.setattr(recovery, "os", FakeOs)
+
+    with pytest.raises(OSError):
+        recovery.apply_plan(project, None, plan)
+
+    assert spec_path.read_text(encoding="utf-8") == before
+    assert "batch_size: 4" not in spec_path.read_text(encoding="utf-8")
+    # 临时文件里是完整的新内容（不是半截），目标文件从未被部分覆盖。
+    temp = spec_path.with_suffix(spec_path.suffix + ".tmp")
+    assert temp.is_file()
+    staged = yaml.safe_load(temp.read_text(encoding="utf-8"))
+    assert staged["training"]["hyperparameters"]["batch_size"] == 4
+
+
+def test_patch_recipes_rollback_write_failure_is_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """回滚时配方写失败被吞：原始 FtwError 仍抛出，Spec 仍回滚为原文。
+
+    recovery.py:264-270 的 `except OSError: pass` 就是为这条路径加的：
+    回退后 OSError 会盖掉原始异常、apply_plan 也不会回滚 Spec，红。
+    """
+    project, plan = _heal_fixture(tmp_path)
+    spec_path = project / "project.yaml"
+    before = spec_path.read_text(encoding="utf-8")
+    state = {"rollback": False}
+    real_write_text = Path.write_text
+
+    def boom_assert(*args: object, **kwargs: object) -> None:
+        state["rollback"] = True
+        raise FtwError("配方校验失败（注入）")
+
+    def guarded_write_text(self: Path, *args: object, **kwargs: object):
+        # 回滚阶段只让配方文件的写入失败；Spec 的回写要放行。
+        # 不能用完整路径子串匹配：pytest 的 tmp 目录名可能含 "recipe"。
+        is_recipe = self.name == "recipe.yaml" or self.parent.name == "recipes"
+        if state["rollback"] and is_recipe:
+            raise OSError("回滚写失败（磁盘只读）")
+        return real_write_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(recovery, "_assert_recipe_values", boom_assert)
+    monkeypatch.setattr(Path, "write_text", guarded_write_text)
+
+    with pytest.raises(FtwError) as caught:
+        recovery.apply_plan(project, None, plan)
+
+    assert "配方校验失败（注入）" in caught.value.message
+    assert spec_path.read_text(encoding="utf-8") == before
+
+
+def test_apply_plan_rolls_back_spec_on_non_ftw_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """配方 patch 抛 OSError（不是 FtwError）时，Spec 也要写回原文。
+
+    回退后 apply_plan 只捕获 FtwError，留下「Spec 改了、配方没改」半改状态，红。
+    """
+    project, plan = _heal_fixture(tmp_path)
+    spec_path = project / "project.yaml"
+    before = spec_path.read_text(encoding="utf-8")
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise OSError("配方 patch 炸了")
+
+    monkeypatch.setattr(recovery, "_patch_recipes", boom)
+
+    with pytest.raises(OSError):
+        recovery.apply_plan(project, None, plan)
+
+    assert spec_path.read_text(encoding="utf-8") == before

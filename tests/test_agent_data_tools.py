@@ -47,6 +47,18 @@ def _write_manifest(project: Path, sources: list[dict[str, Any]]) -> Path:
     return manifest
 
 
+def _project_source(project: Path, name: str, text: str) -> Path:
+    """Fix-1 之后本地来源必须归属工程根：在工程内造一个来源文件。
+
+    旧用例把来源放在 workspace 根（工程外），collect_sources 现在按
+    AGENTS §2.4 #4 明确拒绝，改成工程内绝对路径后审批/收集语义不变。
+    """
+    path = project / "seed" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
 # --- plan 生命周期（REQ-TASK-001 / 02-data §2） ---------------------------------
 
 
@@ -188,8 +200,7 @@ def test_plan_without_project_goes_to_workspace_dir(demo: Path) -> None:
 def test_data_select_and_collect_flow(demo: Path, tmp_path: Path) -> None:
     """勾选 → collect.yaml → data.collect 收进工程（≤阈值自动放行）。"""
     root = demo.parent.parent
-    source = tmp_path / "flow.jsonl"
-    source.write_text('{"question": "q", "answer": "a"}\n', encoding="utf-8")
+    source = _project_source(demo, "flow.jsonl", '{"question": "q", "answer": "a"}\n')
     found = run_tool(
         "data.search",
         {"query": str(source), "source": "local"},
@@ -235,8 +246,9 @@ def test_data_select_and_collect_flow(demo: Path, tmp_path: Path) -> None:
 
 def test_data_collect_requires_approval_above_threshold(demo: Path, tmp_path: Path) -> None:
     """阈值未批 → 码 6，datasets/source/ 无新目录；max_bytes 只许收紧阈值。"""
-    source = tmp_path / "big.jsonl"
-    source.write_text('{"question": "q", "answer": "' + "x" * 64 + '"}\n', encoding="utf-8")
+    source = _project_source(
+        demo, "big.jsonl", '{"question": "q", "answer": "' + "x" * 64 + '"}\n'
+    )
     manifest = _write_manifest(
         demo,
         [{"id": "heavy", "type": "local", "path": str(source), "license": "MIT"}],
@@ -273,8 +285,7 @@ def test_data_collect_requires_approval_above_threshold(demo: Path, tmp_path: Pa
 
 def test_data_collect_paid_source_needs_approval(demo: Path, tmp_path: Path) -> None:
     """付费来源未批 → 码 6（审批口径与 collect 既有逻辑一致）。"""
-    source = tmp_path / "paid.jsonl"
-    source.write_text('{"question": "q", "answer": "a"}\n', encoding="utf-8")
+    source = _project_source(demo, "paid.jsonl", '{"question": "q", "answer": "a"}\n')
     _write_manifest(
         demo,
         [{"id": "paid", "type": "local", "path": str(source), "license": "MIT", "paid": True}],

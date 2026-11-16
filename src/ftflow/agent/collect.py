@@ -50,6 +50,11 @@ CHUNK_BYTES = 65536
 RATE_DECIMALS = 4
 HTTP_TIMEOUT_S = 60
 SOURCE_TYPES = ("local", "http", "modelscope")
+# 工程外本地来源的拒绝提示：明确拒绝，不静默拷进工程（AGENTS §2.4 #4）。
+LOCAL_PATH_HINT = (
+    f"把数据放进 {SOURCE_DIR}/ 后用工程内相对路径引用；"
+    "工程外数据请先登记为已声明来源并经审批导入"
+)
 SOURCE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 # raw 是导入数据的保留 id，收集来源不能占用。
 RESERVED_IDS = frozenset({"raw"})
@@ -182,9 +187,39 @@ def load_manifest(path: Path) -> list[SourceSpec]:
 
 
 def _resolve(base: Path, value: str) -> Path:
-    """清单里的相对路径相对工程根解析，和 Spec 的路径口径一致。"""
-    candidate = Path(value).expanduser()
-    return candidate if candidate.is_absolute() else base / candidate
+    """清单里的本地来源路径 → 工程内可安全读取的绝对路径（AGENTS §2.4 #4）。
+
+    绝对路径解析后必须仍归属工程根，工程外一律明确拒绝（不静默拷进工程）；
+    相对路径复用 edits.resolve_inside 的「逐段拒符号链接 + 工程根归属」校验。
+    """
+    from ftflow.core import edits
+
+    root = base.resolve()
+    candidate = Path(value)
+    if value.startswith("~"):
+        raise FtwError(
+            f"本地来源不接受家目录路径：{value}",
+            code=EXIT_CONFIG,
+            hint=LOCAL_PATH_HINT,
+        )
+    if not candidate.is_absolute():
+        return edits.resolve_inside(root, value)
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        raise FtwError(
+            f"本地来源在工程目录外，拒绝读取：{value}",
+            code=EXIT_CONFIG,
+            hint=LOCAL_PATH_HINT,
+        )
+    return edits.resolve_inside(root, resolved.relative_to(root).as_posix())
+
+
+def _local_source(base: Path, spec: SourceSpec) -> Path:
+    """本地来源的唯一入口：先校验工程根归属，再判可达性。"""
+    source = _resolve(base, spec.path)
+    if not source.exists():
+        raise FtwError(f"来源不可达：{spec.path}", code=EXIT_SOURCE)
+    return source
 
 
 def _local_size(path: Path) -> int:
@@ -239,10 +274,7 @@ def _http_size(url: str) -> int | None:
 def estimate_size(spec: SourceSpec, base: Path) -> int | None:
     """预估单个来源的体积；None 表示无法预估。"""
     if spec.type == "local":
-        source = _resolve(base, spec.path)
-        if not source.exists():
-            raise FtwError(f"来源不可达：{spec.path}", code=EXIT_SOURCE)
-        return _local_size(source)
+        return _local_size(_local_source(base, spec))
     if spec.type == "http":
         return _http_size(spec.url)
     return None
@@ -279,9 +311,7 @@ def plan_collect(
 
 def _collect_local(spec: SourceSpec, target: Path, base: Path) -> None:
     """本地来源：文件或整个目录拷进 datasets/source/<id>/。"""
-    source = _resolve(base, spec.path)
-    if not source.exists():
-        raise FtwError(f"来源不可达：{spec.path}", code=EXIT_SOURCE)
+    source = _local_source(base, spec)
     target.mkdir(parents=True, exist_ok=True)
     if source.is_dir():
         shutil.copytree(source, target, dirs_exist_ok=True)

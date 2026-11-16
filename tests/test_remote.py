@@ -809,13 +809,27 @@ def test_agent_call_rejects_arbitrary_query(monkeypatch: pytest.MonkeyPatch) -> 
     assert caught.value.code == remote.EXIT_CONFIG
 
 
+@pytest.mark.parametrize("kind", ["dotdot", "absolute", "symlink"])
 def test_fetch_artifacts_refuses_manifest_traversal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    """远端 manifest 的 path 不可信：.. 不能把文件写到工程外。"""
+    """远端 manifest 的 path 不可信：.. / 绝对路径 / 工程内符号链接指向外部都拒。
+
+    三种写法分别命中词法拒绝、绝对路径拒绝、resolve 后工程根归属拒绝
+    （review QA P1-2 补的两类：绝对路径与工程内符号链接）。
+    """
     project = tmp_path / "proj"
     project.mkdir()
-    escaped = tmp_path / "escaped.bin"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    escaped = outside / "escaped.bin"
+    # 工程内放一条指向工程外的符号链接，manifest 从它穿出去。
+    (project / "link").symlink_to(outside, target_is_directory=True)
+    path = {
+        "dotdot": "../outside/escaped.bin",
+        "absolute": str(escaped),
+        "symlink": "link/escaped.bin",
+    }[kind]
 
     def fake_run(argv, timeout=None):  # pragma: no cover - 不该被调用
         raise AssertionError("非法 manifest 不应发起 scp")
@@ -826,7 +840,7 @@ def test_fetch_artifacts_refuses_manifest_traversal(
             {"host": "h", "user": "u", "port": 22, "key": None},
             "job-1",
             project,
-            [{"path": "../escaped.bin", "sha256": "0" * 64}],
+            [{"path": path, "sha256": "0" * 64}],
         )
     assert caught.value.code == remote.EXIT_CONFIG
     assert not escaped.exists()

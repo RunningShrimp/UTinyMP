@@ -287,3 +287,54 @@ def test_target_add_list_remove(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert main(["target", "list"]) == 0
     assert main(["target", "remove", "lab"]) == 0
     assert main(["target", "list"]) == 0
+
+
+def test_unexpected_exception_is_scrubbed_from_user_output(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """兜底未预期异常：原文进日志，用户侧只给固定文案 + hint + 退出码 9。
+
+    回退 Fix-5-1 后异常原文（含本机绝对路径）会回到用户可见输出，
+    `secret not in out` 与固定文案断言都会红。
+    """
+    from ftflow.cli import main as cli
+
+    secret = f"SECRET-{workspace.resolve()}/state/jobs.db"
+    logged: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def boom(args: object) -> int:
+        raise RuntimeError(f"内部炸了：{secret}")
+
+    monkeypatch.setattr(cli, "_cmd_list", boom)
+    monkeypatch.setattr(
+        cli.logger, "exception", lambda *a, **kw: logged.append((a, kw))
+    )
+
+    capsys.readouterr()
+    assert main(["--json", "list"]) == 9
+    out = capsys.readouterr().out
+    payload = json.loads(out)
+    assert payload["ok"] is False
+    assert payload["code"] == 9
+    assert payload["message"] == "内部错误：命令执行失败，详情已写入服务端日志"
+    assert "ftflow status" in (payload["hint"] or "")
+    assert secret not in out
+    assert "内部炸了" not in out
+    assert str(workspace.resolve()) not in out
+    # 原文只进 logging，用户侧看不到。
+    assert logged and secret in str(logged[0][0])
+
+    # 文本模式同样脱敏；hint 走 stderr，不在 stdout 里泄露路径。
+    assert main(["list"]) == 9
+    captured = capsys.readouterr()
+    assert "内部错误：命令执行失败" in captured.out
+    assert secret not in captured.out + captured.err
+    assert "提示：" in captured.err
+
+
+def test_target_add_default_user_matches_api_and_gui() -> None:
+    """CLI 的 --user 默认与 API/GUI 一致（rs），别再悄悄用 root（Fix-5-2）。"""
+    from ftflow.cli.main import build_parser
+
+    args = build_parser().parse_args(["target", "add", "lab", "--host", "10.0.0.5"])
+    assert args.user == "rs"

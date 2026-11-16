@@ -35,23 +35,27 @@ def _write_manifest(project_dir: Path, sources: list[dict]) -> Path:
     return path
 
 
-def _source_dir(tmp_path: Path, name: str, rows: list[str]) -> Path:
-    """造一个本地来源目录：一行一条 jsonl。"""
-    directory = tmp_path / name
+def _source_dir(project_dir: Path, name: str, rows: list[str]) -> str:
+    """造一个工程内的本地来源目录，返回工程内相对路径。
+
+    Fix-1 之后工程外本地来源一律拒绝（EXIT_CONFIG），旧用例里
+    `str(tmp_path / ...)` 的绝对路径不再合法：来源必须放进工程内。
+    """
+    directory = project_dir / "datasets" / "seed" / name
     directory.mkdir(parents=True, exist_ok=True)
     (directory / "data.jsonl").write_text("".join(rows), encoding="utf-8")
-    return directory
+    return f"datasets/seed/{name}"
 
 
 def test_collect_local_sources_registers_manifest_and_lock(demo: Path, tmp_path: Path) -> None:
     """本地来源落进 datasets/source/<id>/，来源清单与 sources.lock 都带许可证。"""
-    first = _source_dir(tmp_path, "src_a", ['{"messages": [{"role": "user", "content": "a"}]}\n'])
-    second = _source_dir(tmp_path, "src_b", ['{"messages": [{"role": "user", "content": "a"}]}\n'])
+    first = _source_dir(demo, "src_a", ['{"messages": [{"role": "user", "content": "a"}]}\n'])
+    second = _source_dir(demo, "src_b", ['{"messages": [{"role": "user", "content": "a"}]}\n'])
     _write_manifest(
         demo,
         [
-            {"id": "alpha", "type": "local", "path": str(first), "license": "MIT"},
-            {"id": "beta", "type": "local", "path": str(second), "license": "Apache-2.0"},
+            {"id": "alpha", "type": "local", "path": first, "license": "MIT"},
+            {"id": "beta", "type": "local", "path": second, "license": "Apache-2.0"},
         ],
     )
 
@@ -79,13 +83,13 @@ def test_collect_reports_cross_source_duplicate_rate_without_deleting(
 ) -> None:
     """两个来源内容重叠：报重复率，一个字节都不能删（US-AGENT-003）。"""
     shared = '{"messages": [{"role": "user", "content": "same"}]}\n'
-    first = _source_dir(tmp_path, "dup_a", [shared, shared.replace("same", "x")])
-    second = _source_dir(tmp_path, "dup_b", [shared])
+    first = _source_dir(demo, "dup_a", [shared, shared.replace("same", "x")])
+    second = _source_dir(demo, "dup_b", [shared])
     _write_manifest(
         demo,
         [
-            {"id": "alpha", "type": "local", "path": str(first)},
-            {"id": "beta", "type": "local", "path": str(second)},
+            {"id": "alpha", "type": "local", "path": first},
+            {"id": "beta", "type": "local", "path": second},
         ],
     )
 
@@ -106,8 +110,8 @@ def test_collect_large_source_requires_approve(
 ) -> None:
     """单次拉取超上限：没 --approve 就退 6，且一个文件都不能落地。"""
     monkeypatch.setattr(collect, "SIZE_LIMIT_BYTES", 10)
-    source = _source_dir(tmp_path, "big", ["x" * 100])
-    _write_manifest(demo, [{"id": "big", "type": "local", "path": str(source)}])
+    source = _source_dir(demo, "big", ["x" * 100])
+    _write_manifest(demo, [{"id": "big", "type": "local", "path": source}])
 
     assert main(["agent", "data", "demo", "--collect"]) == EXIT_APPROVAL
     assert not (demo / "datasets" / "source" / "big").exists()
@@ -118,8 +122,8 @@ def test_collect_approve_allows_large_source(
 ) -> None:
     """加了 --approve 才继续：收完登记来源并留审批审计。"""
     monkeypatch.setattr(collect, "SIZE_LIMIT_BYTES", 10)
-    source = _source_dir(tmp_path, "big", ["x" * 100])
-    _write_manifest(demo, [{"id": "big", "type": "local", "path": str(source)}])
+    source = _source_dir(demo, "big", ["x" * 100])
+    _write_manifest(demo, [{"id": "big", "type": "local", "path": source}])
 
     assert main(["agent", "data", "demo", "--collect", "--approve"]) == EXIT_OK
     assert (demo / "datasets" / "source" / "big" / "data.jsonl").is_file()
@@ -138,10 +142,10 @@ def test_collect_approve_allows_large_source(
 
 def test_collect_paid_source_requires_approve(demo: Path, tmp_path: Path) -> None:
     """付费来源没 --approve 就退 6。"""
-    source = _source_dir(tmp_path, "paid_src", ['{"a": 1}\n'])
+    source = _source_dir(demo, "paid_src", ['{"a": 1}\n'])
     _write_manifest(
         demo,
-        [{"id": "paid_src", "type": "local", "path": str(source), "paid": True}],
+        [{"id": "paid_src", "type": "local", "path": source, "paid": True}],
     )
 
     assert main(["agent", "data", "demo", "--collect"]) == EXIT_APPROVAL
@@ -152,7 +156,7 @@ def test_collect_unreachable_source_exits_4(demo: Path, tmp_path: Path) -> None:
     """来源不可达退 4，不留半成品目录。"""
     _write_manifest(
         demo,
-        [{"id": "gone", "type": "local", "path": str(tmp_path / "not-here")}],
+        [{"id": "gone", "type": "local", "path": "datasets/seed/not-here"}],
     )
 
     assert main(["agent", "data", "demo", "--collect"]) == EXIT_SOURCE
@@ -210,8 +214,8 @@ def test_collect_does_not_block_later_import(demo: Path, tmp_path: Path) -> None
         '{"messages": [{"role": "user", "content": "z"},'
         ' {"role": "assistant", "content": "ok"}]}\n'
     )
-    source = _source_dir(tmp_path, "again", [row])
-    _write_manifest(demo, [{"id": "again", "type": "local", "path": str(source)}])
+    source = _source_dir(demo, "again", [row])
+    _write_manifest(demo, [{"id": "again", "type": "local", "path": source}])
     assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
 
     collected = demo / "datasets" / "source" / "again" / "data.jsonl"
@@ -288,11 +292,12 @@ def test_collect_corrupted_cache_is_re_downloaded(demo: Path, tmp_path: Path) ->
 
 def test_collect_sources_max_bytes_only_tightens(demo: Path, tmp_path: Path) -> None:
     """max_bytes 只许收紧阈值：放宽到 10 GB 不生效，仍是 2 GB 红线。"""
-    source = tmp_path / "tiny.jsonl"
+    source = demo / "datasets" / "seed" / "tiny.jsonl"
+    source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text('{"messages": [{"role": "user", "content": "tiny"}]}\n', encoding="utf-8")
     manifest = _write_manifest(
         demo,
-        [{"id": "tiny", "type": "local", "path": str(source), "license": "MIT"}],
+        [{"id": "tiny", "type": "local", "path": "datasets/seed/tiny.jsonl", "license": "MIT"}],
     )
     # 收紧到 1 字节：非空来源要审批
     with pytest.raises(FtwError) as caught:
@@ -302,3 +307,106 @@ def test_collect_sources_max_bytes_only_tightens(demo: Path, tmp_path: Path) -> 
     payload = collect.collect_sources(demo, manifest, max_bytes=10 * 1024**3)
     assert payload["sources"][0]["id"] == "tiny"
     assert payload["cache_hits"] == []  # 本地来源不缓存
+
+
+# --- Fix-1：本地来源路径必须在工程内，且估体积与落盘走同一入口 -----------------
+
+
+def _bad_local_path(demo: Path, tmp_path: Path, kind: str) -> str:
+    """造一个工程外的本地来源，按 kind 给出五种越界写法。"""
+    outside = tmp_path / "outside"
+    outside.mkdir(exist_ok=True)
+    (outside / "data.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
+    link = demo / "datasets" / "seed" / "link"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if not link.is_symlink():
+        link.symlink_to(outside, target_is_directory=True)
+    return {
+        "dotdot": "../outside/data.jsonl",
+        "home": "~/data.jsonl",
+        "outside_absolute": str(outside / "data.jsonl"),
+        "symlink_relative": "datasets/seed/link",
+        "symlink_absolute": str(link),
+    }[kind]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["dotdot", "home", "outside_absolute", "symlink_relative", "symlink_absolute"],
+)
+def test_collect_rejects_out_of_project_local_path(
+    demo: Path, tmp_path: Path, kind: str
+) -> None:
+    """.. / ~ / 工程外绝对路径 / 工程内符号链接指向外部 → 一律 EXIT_CONFIG。
+
+    三个入口（estimate_size、_collect_local、collect_sources）都要拒，
+    且 datasets/source/<id>/ 一个字节都不能落。回退 Fix-1 后这些路径
+    会被直接读进工程，测试立刻红。
+    """
+    path = _bad_local_path(demo, tmp_path, kind)
+    spec = collect.SourceSpec(id="bad", type="local", origin=path, path=path)
+    manifest = _write_manifest(demo, [{"id": "bad", "type": "local", "path": path}])
+    target = demo / collect.SOURCE_DIR / "bad"
+
+    with pytest.raises(FtwError) as hint_caught:
+        collect.estimate_size(spec, demo)
+    assert hint_caught.value.code == EXIT_CONFIG
+    if kind in ("home", "outside_absolute"):
+        assert hint_caught.value.hint == collect.LOCAL_PATH_HINT
+
+    for call in (
+        lambda: collect._collect_local(spec, target, demo),
+        lambda: collect.collect_sources(demo, manifest),
+    ):
+        with pytest.raises(FtwError) as caught:
+            call()
+        assert caught.value.code == EXIT_CONFIG
+        assert not target.exists()
+
+
+def test_collect_estimate_and_copy_share_local_source(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """estimate_size 与 _collect_local 都走 _local_source 这一个校验入口。
+
+    回退 Fix-1 后没有 _local_source（两边各写各的解析），这里会红。
+    """
+    path = _source_dir(demo, "shared", ['{"a": 1}\n'])
+    spec = collect.SourceSpec(id="shared", type="local", origin=path, path=path)
+    calls: list[tuple[Path, str]] = []
+    real = collect._local_source
+
+    def spy(base: Path, source_spec: collect.SourceSpec) -> Path:
+        calls.append((base, source_spec.path))
+        return real(base, source_spec)
+
+    monkeypatch.setattr(collect, "_local_source", spy)
+    collect.estimate_size(spec, demo)
+    collect._collect_local(spec, demo / collect.SOURCE_DIR / "shared", demo)
+
+    assert len(calls) == 2
+    assert all(base == demo and rel == path for base, rel in calls)
+
+
+def test_collect_accepts_relative_path_inside_project(demo: Path) -> None:
+    """工程内相对路径照常收集（回归保护：别把合法用例一并拒了）。"""
+    path = _source_dir(demo, "rel_ok", ['{"a": 1}\n'])
+    spec = collect.SourceSpec(id="rel_ok", type="local", origin=path, path=path)
+    assert collect.estimate_size(spec, demo) and collect.estimate_size(spec, demo) > 0
+    manifest = _write_manifest(demo, [{"id": "rel_ok", "type": "local", "path": path}])
+
+    payload = collect.collect_sources(demo, manifest)
+
+    assert payload["sources"][0]["id"] == "rel_ok"
+    assert (demo / collect.SOURCE_DIR / "rel_ok" / "data.jsonl").is_file()
+
+
+def test_collect_accepts_absolute_path_inside_project(demo: Path) -> None:
+    """工程内的绝对路径仍可用：转成工程内相对路径后走同一套校验。"""
+    seed = demo / "datasets" / "seed" / "abs_ok"
+    seed.mkdir(parents=True, exist_ok=True)
+    (seed / "s.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
+    _write_manifest(demo, [{"id": "abs_ok", "type": "local", "path": str(seed)}])
+
+    assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
+    assert (demo / collect.SOURCE_DIR / "abs_ok" / "s.jsonl").is_file()

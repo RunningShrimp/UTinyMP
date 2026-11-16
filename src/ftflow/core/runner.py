@@ -10,6 +10,7 @@ GPU 类任务还要独占 GPU 锁；锁用 flock，进程被 kill 由内核释�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -763,13 +764,64 @@ def _int_or(value: Any, default: int) -> int:
         return default
 
 
+# error.json 只留日志尾部堆栈，避免把整份训练日志塞进诊断文件（AGENTS §2.5 #4）。
+ERROR_LOG_TAIL_CHARS = 4000
+
+
+def _error_input_summary(run_dir: Path) -> dict[str, Any]:
+    """失败输入摘要：从命令凭证 cmd.json 取 argv/配方哈希/数据版本（§2.5 #4）。
+
+    凭证由 write_credentials 落盘，这里只引用不重算：诊断时现场可能已被改动。
+    """
+    try:
+        payload = json.loads((run_dir / "cmd.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    recipe_value = payload.get("recipe")
+    recipe: dict[str, Any] = recipe_value if isinstance(recipe_value, dict) else {}
+    dataset_value = payload.get("dataset")
+    dataset: dict[str, Any] = dataset_value if isinstance(dataset_value, dict) else {}
+    argv_value = payload.get("argv")
+    argv: list[Any] = list(argv_value) if isinstance(argv_value, list) else []
+    recipe_hash = (
+        hashlib.sha256(
+            json.dumps(recipe, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        if recipe
+        else None
+    )
+    return {
+        "available": bool(payload),
+        "kind": payload.get("kind"),
+        "argv": argv,
+        "command": payload.get("command"),
+        "engine": payload.get("engine"),
+        "git": payload.get("git"),
+        "hyperparameters": payload.get("hyperparameters"),
+        "model": payload.get("model"),
+        "recipe_sha256": recipe_hash,
+        "dataset_version": dataset.get("version"),
+    }
+
+
+def _error_log_tail(output: str, limit: int = ERROR_LOG_TAIL_CHARS) -> str:
+    """截断后的日志尾部：堆栈通常在末尾，只留最后一段进 error.json。"""
+    text = output.strip()
+    if len(text) <= limit:
+        return text
+    return f"…（前 {len(text) - limit} 字符已截断）\n" + text[-limit:]
+
+
 def write_error_report(
     project_dir: Path, run_dir: Path, output: str, exit_code: int
 ) -> dict[str, Any]:
-    """失败诊断：写 run 目录的 error.json（code、峰值显存、调参建议、最近 checkpoint）。
+    """失败诊断：写 run 目录的 error.json（code、输入摘要、日志尾部堆栈、
+    峰值显存、调参建议、最近 checkpoint）。
 
     PRD US-RUN-004：OOM 失败要说得清为什么、峰值多少、怎么调；最近 checkpoint
-    要留着，好从断点接着跑。
+    要留着，好从断点接着跑。input_summary/log_tail 是只增字段，旧报告仍可读。
     """
     reason = llamafactory.diagnose(output)
     peak = vram.read_peak(run_dir / vram.FILE_NAME)
@@ -781,6 +833,8 @@ def write_error_report(
         "peak_vram_mib": peak,
         "suggestions": _oom_suggestions(project_dir) if reason["code"] == "OOM" else [],
         "latest_checkpoint": relative_path(checkpoint, project_dir) if checkpoint else None,
+        "input_summary": _error_input_summary(run_dir),
+        "log_tail": _error_log_tail(output),
         "created_at": timestamp(),
     }
     _write_json(run_dir / "error.json", payload)

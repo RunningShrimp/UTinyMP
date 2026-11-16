@@ -732,6 +732,11 @@ def _require_executor(
     return fn
 
 
+def _tool_fingerprint(params: BaseModel) -> str:
+    """工具请求的载荷指纹：同键异体不静默回放（与 API 写路由同一口径）。"""
+    return jobs.request_fingerprint(params.model_dump())
+
+
 def _generated_files(project_dir: Path) -> list[str]:
     """工程内文件清单（相对工程根，排除 .git）；added/unchanged 都用这份口径。"""
     return sorted(
@@ -756,7 +761,10 @@ def _code_generate(
     project_dir = workspace_root / "projects" / params.project
     diff_ref = f"projects/{params.project}/project.yaml"
     scope = f"codegen:{params.project}"
-    claimed, _ = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    fingerprint = _tool_fingerprint(params)
+    claimed, _ = jobs.idempotency_lookup(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    )
     if claimed and not project_dir.is_dir():
         # 键在而工程没了（被手工清理）：释放键允许重跑，不留在「永远重放」状态
         jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
@@ -781,7 +789,9 @@ def _code_generate(
         workspace_root, params.project, goal, model_id,
         brief=dict(brief) if isinstance(brief, Mapping) and brief else None,
     )
-    jobs.idempotency_claim(workspace_root, scope, params.idempotency_key)
+    jobs.idempotency_claim(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    )
     return {
         "created": True,
         "added": _generated_files(project_dir),
@@ -836,7 +846,10 @@ def _code_apply(
             hint="加 yes=true（或先批 kind=code 审批卡）再重试",
         )
     scope = f"apply_code:{params.project}:{params.proposal_id}"
-    claimed, bound = jobs.idempotency_lookup(workspace_root_dir, scope, params.idempotency_key)
+    fingerprint = _tool_fingerprint(params)
+    claimed, bound = jobs.idempotency_lookup(
+        workspace_root_dir, scope, params.idempotency_key, fingerprint=fingerprint
+    )
     if claimed:
         # 同键重放：以提案元数据重建清单，不再触碰磁盘（09 §4 幂等约定）
         payload = code_proposals_module.load_proposal(
@@ -849,7 +862,9 @@ def _code_apply(
             "verify": {"ok": bool(bound)},
             "rolled_back": False,
         }
-    if not jobs.idempotency_claim(workspace_root_dir, scope, params.idempotency_key):
+    if not jobs.idempotency_claim(
+        workspace_root_dir, scope, params.idempotency_key, fingerprint=fingerprint
+    ):
         raise FtwError("同一幂等键的落盘正在处理", hint="稍后重试，或换一个 Idempotency-Key")
     try:
         result = code_proposals_module.apply_proposal(
@@ -937,7 +952,10 @@ def _train_deploy(
             hint=str(first.get("hint") or "按 checks 逐项修复"),
         )
     scope = f"deploy:{params.project}:{params.target}"
-    claimed, bound = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    fingerprint = _tool_fingerprint(params)
+    claimed, bound = jobs.idempotency_lookup(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    )
     if claimed and bound:
         job = jobs.get_job(workspace_root, bound)
         return {
@@ -948,7 +966,9 @@ def _train_deploy(
             "target": params.target,
             "replayed": True,
         }
-    if not jobs.idempotency_claim(workspace_root, scope, params.idempotency_key):
+    if not jobs.idempotency_claim(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    ):
         raise FtwError("同一幂等键的部署正在处理", hint="稍后重试，或换一个 Idempotency-Key")
     try:
         started = _start_train(workspace_root, project_dir, params, executors)
@@ -1006,7 +1026,10 @@ def _train_stop(
     workspace_root = _require_root(root, TOOL_TRAIN_STOP)
     job = jobs.get_job(workspace_root, params.job_id)
     scope = f"stop:{params.job_id}"
-    claimed, _ = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    fingerprint = _tool_fingerprint(params)
+    claimed, _ = jobs.idempotency_lookup(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    )
     if claimed:
         # 同键重放：任务状态以库为准，绝不再发信号（09 §4 stop 行）
         current = jobs.get_job(workspace_root, params.job_id)
@@ -1016,7 +1039,9 @@ def _train_stop(
             "signalled": False,
             "forced": False,
         }
-    if not jobs.idempotency_claim(workspace_root, scope, params.idempotency_key):
+    if not jobs.idempotency_claim(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    ):
         raise FtwError("同一幂等键的停止正在处理", hint="稍后重试，或换一个 Idempotency-Key")
     try:
         result = _dispatch_stop(workspace_root, job, params, executors)
@@ -1170,7 +1195,10 @@ def _data_collect(
     manifest = Path(params.manifest_ref).expanduser()
     manifest_path = manifest if manifest.is_absolute() else project_dir / manifest
     scope = f"collect:{params.project}"
-    claimed, bound = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    fingerprint = _tool_fingerprint(params)
+    claimed, bound = jobs.idempotency_lookup(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    )
     if claimed:
         # 同键重放：收集已完成过，来源清单以落盘报告为准，不重复拉取
         report = _read_json_file(project_dir / collect_module.REPORT_PATH) or {}
@@ -1185,7 +1213,9 @@ def _data_collect(
             "requires_approval": False,
             "exit_code": 0,
         }
-    if not jobs.idempotency_claim(workspace_root, scope, params.idempotency_key):
+    if not jobs.idempotency_claim(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    ):
         raise FtwError("同一幂等键的收集正在处理", hint="稍后重试，或换一个 Idempotency-Key")
     try:
         payload = collect_module.collect_sources(
@@ -1277,7 +1307,10 @@ def _data_apply(
     workspace_root = _require_root(root, TOOL_DATA_APPLY)
     project_dir = _require_project_dir(root, params.project, TOOL_DATA_APPLY)
     scope = f"apply:{params.project}:{params.proposal_id}"
-    claimed, bound = jobs.idempotency_lookup(workspace_root, scope, params.idempotency_key)
+    fingerprint = _tool_fingerprint(params)
+    claimed, bound = jobs.idempotency_lookup(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    )
     if claimed and bound:
         leakage = _read_json_file(project_dir / apply_module.LEAKAGE_REPORT) or {}
         return {
@@ -1296,7 +1329,9 @@ def _data_apply(
             code=EXIT_APPROVAL,
             hint="加 yes=true（或先批 kind=split 审批卡）再重试",
         )
-    if not jobs.idempotency_claim(workspace_root, scope, params.idempotency_key):
+    if not jobs.idempotency_claim(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    ):
         raise FtwError("同一幂等键的执行正在处理", hint="稍后重试，或换一个 Idempotency-Key")
     try:
         plan = apply_module.plan_apply(project_dir, params.proposal_id)

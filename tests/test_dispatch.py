@@ -5,14 +5,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 import ftflow
-from ftflow.core import jobs, runner
+from ftflow.core import jobs, locks, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.workspace import new_project
 from ftflow.deploy import dispatch, remote
@@ -500,3 +504,100 @@ def test_cli_stop_remote_job(
 
     assert fake.stopped == [job.id]
     assert "远端任务" in capsys.readouterr().out
+
+
+# --- Fix-2：remote:<alias> 锁 --------------------------------------------------
+
+
+class _StopDispatch(Exception):
+    """进入锁点就收手：只观测锁资源，不真派发、不连远端。"""
+
+
+def test_dispatch_train_takes_remote_alias_lock_across_projects(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """两个不同工程派到同一 alias 都拿 remote:<alias>；换 alias 就是另一把锁。
+
+    回退 Fix-2 后资源里只剩 project 锁，断言 `remote:gpu` 会红。
+    """
+    seen: list[tuple[str, ...]] = []
+
+    @contextlib.contextmanager
+    def recording_acquire(root: Path, resources: tuple[str, ...]):
+        seen.append(tuple(resources))
+        raise _StopDispatch
+        yield  # pragma: no cover - 仅用于构成 contextmanager 生成器
+
+    monkeypatch.setattr(locks, "acquire", recording_acquire)
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    project2 = new_project(workspace, "demo2", "客服售后", None)
+
+    cases = [
+        (project, "demo", "gpu"),
+        (project2, "demo2", "gpu"),
+        (project, "demo", "gpu-b"),
+    ]
+    for project_dir, name, alias in cases:
+        with pytest.raises(_StopDispatch):
+            dispatch.dispatch_train(workspace, project_dir, name, alias, detach=True)
+
+    assert len(seen) == 3
+    first, second, third = seen
+    # 同 alias：两把工程锁不同，但都带同一把远端锁。
+    assert runner.project_lock("demo") in first
+    assert runner.project_lock("demo2") in second
+    assert first[0] != second[0]
+    assert "remote:gpu" in first and "remote:gpu" in second
+    # 不同 alias：资源集合不同，gpu-b 不会撞上 gpu。
+    assert "remote:gpu-b" in third
+    assert "remote:gpu" not in third
+    assert fake.specs == []  # 没真派发
+
+
+# --- B1：last_contact 落盘 + 跨次累计失联时长（0898a4e 无回归测试） ------------
+
+
+def test_last_contact_file_tracks_cumulative_offline_time(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """失联计时按 last_contact 文件累计，不按任务启动时刻，也不是每次重新开始。
+
+    三个既有失联测试都把 LOST_AFTER_S 设 0，回退整段修复照样绿；这里
+    保持默认 60 秒宽限，用文件 mtime 模拟跨两次 collect 的累计。
+    """
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+    run_dir = workspace / "projects" / job.project / job.run_dir
+    contact = run_dir / "last_contact"
+    assert contact.is_file()  # 回退后派发不落 last_contact → 红
+
+    # 把 started_at 推到很久以前：回退版用 elapsed_seconds(started_at)
+    # 会立刻判 lost，修复版按 last_contact 仍处宽限。
+    connection = sqlite3.connect(jobs.store_path(workspace))
+    connection.execute(
+        "UPDATE jobs SET started_at = ? WHERE id = ?",
+        ("2000-01-01T00:00:00+00:00", job.id),
+    )
+    connection.commit()
+    connection.close()
+
+    fake.reachable = False
+    mtime_before = contact.stat().st_mtime
+    with pytest.raises(FtwError) as caught:
+        dispatch.collect(workspace, "gpu", job.id)
+    assert "暂时联系不上" in caught.value.message
+    assert jobs.get_job(workspace, job.id).status == "running"
+    # 累计起点不被第一次失败刷新（_record_offline 只在文件缺失时写）。
+    assert contact.is_file()
+    assert contact.stat().st_mtime == mtime_before
+
+    # 第二次失败：把「上次成功联系」推到 120 秒前，累计超过宽限 → 标 lost。
+    past = time.time() - 120.0
+    os.utime(contact, (past, past))
+    result = dispatch.collect(workspace, "gpu", job.id)
+
+    assert result["status"] == "lost"
+    assert result["exit_code"] == remote.EXIT_REMOTE_UNREACHABLE
+    assert jobs.get_job(workspace, job.id).status == "lost"
