@@ -8,8 +8,8 @@
 | --- | --- |
 | 负责人 | rs（单人 + AI 审查） |
 | 基线日期 | 2026-11-16 |
-| 适用范围 | 本仓库全部代码、测试、文档、配置与生成器模板（`templates/`）；首期为 Python 控制面 + CLI + `ftflow web` 界面 + SSH 远端 agent |
-| 项目定位 | Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程（数据管线、薄封装脚本、recipe、评测、推理服务），负责调度执行、后台托管、SSH 远端执行、教师蒸馏与对比；Agent 负责规划与诊断，确定性 Runtime 执行 |
+| 适用范围 | 本仓库全部代码、测试、文档、配置与模板（`templates/`）；首期 Python 控制面 + CLI + web 界面 + SSH 远端 agent |
+| 项目定位 | Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程，负责调度执行、后台托管、SSH 远端执行、教师蒸馏与对比；Agent 负责规划与诊断，确定性 Runtime 执行 |
 | 本文件预算 | ≤400 行 / <32 KiB |
 
 ## 0 怎么用与冲突裁决
@@ -49,7 +49,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；React 19.3 + TS 5.9 + Vite 8.3（`web/`）；LLaMA-Factory（Unsloth 顺延 M8）；Podman 6.1.4；OpenSSH；教师 OpenAI 兼容 + Anthropic Messages（2026-11-05 实测 2 条）；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：~~879 passed、1 skipped（2026-11-13）~~ → 954 passed、1 skipped（2026-11-16，沙箱外；沙箱内 /bin/ps 环境失败一条，见上轮留痕）（容器需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：~~879（2026-11-13）~~ → 954 passed、1 skipped（2026-11-16，沙箱外；沙箱内 /bin/ps 挂一条）（容器需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit`；`scripts/fitness_check.sh`：退出码 0 | 重跑看退出码 |
 | 运行 | `uv run ftflow <子命令>`；命令见 `README.md` 与 `--help`；退出码 0（5 质量门未过、6 需审批、10 预检不过、12 verify 契约破坏、13 远端不可达、14 预算超限、15 教师失败、17 并发、18 指纹/版本不符、30 会话不存在、31 状态非法、32 审批已决） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
@@ -59,7 +59,8 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路 | 本机 10 步冒烟退出码 0（`docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1 | `find . -maxdepth 2 -type d` |
-| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；本机 ssh 目标与真实远端机（gpu198）全链路验通（同步→派发→回传，sha256 一致）；失联 60s 标 lost、重连补收、远端 stop 已做；主机指纹钉在 ~/.ftflow/known_hosts，首次要人工确认，变了退 18；agent 代码指纹发现代码漂移并自动升级；远端容器链路已通（模型走 ModelScope：目标机连不上 huggingface.co）；远端任务在真实数据全流程实测通过（2026-11-16，`docs/guide/remote-real-data-run.md`），本地 reap 不得管远端任务（无 pid 文件属设计，`service.is_remote_job` 豁免，28a8c42） | 本机 ssh 目标跑一次 `ftflow train --target` |
+| 生成物 adapter 解析 | serve/eval 模板自动解析 `artifacts/adapters/exp-NNN`（与平台 `newest_adapter` 同口径，37025e6；实测见 local-training-smoke.md §5） | 改模板后重跑 guide §5 |
+| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；失联 60s 标 lost、重连补收、远端 stop 已做；主机指纹钉 ~/.ftflow/known_hosts，首次人工确认，变了退 18；agent 代码指纹发现漂移并自动升级；容器链路已通（模型走 ModelScope）；真实远端机（gpu198）真实数据全流程实测通过（2026-11-16，`docs/guide/remote-real-data-run.md`）；本地 reap 不得管远端任务（无 pid 属设计，`service.is_remote_job`，28a8c42） | 本机 ssh 目标跑一次 `ftflow train --target` |
 
 训练运行时版本以训练镜像为准（见 §1.3）。
 
@@ -75,14 +76,11 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
-| 训练镜像（目标环境） | 宿主无引擎、系统 python 3.14.4、驱动 615.71.09、RTX 4070 Ti 12G；镜像 python 版本仍未定 | 卡空后固定版本一次 SFT 冒烟 | 首轮真实训练前 |
-| 显存采样 | 采样通路已在目标机验证（python 3.14.4 读真机 nvidia-smi=9037 MiB）；真实峰值待卡空 | 卡空后跑 10 步，比对 status 的 VRAM 与 nvidia-smi | 首轮真实训练前 |
-| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-06 复核：systemd 单元 active、/health ok、v0.1.0、python 3.14.4；真实远端机全链路验通（真引擎，CPU，不占 GPU）；linger 已开；sudo 可用（密码在 .env，不入库）；事件补发未做；2026-11-16 复核：systemd active + /health ok，agent 随代码漂移自动升级实测（远端 CPU 训练 succeeded，见 git log c63f996） | ~~注销重登看单元是否存活~~ → 已复核；后续随远端改动再验 | 已复核（2026-11-16） |
+| 训练镜像（目标环境） | 宿主无引擎、python 3.14.4、RTX 4070 Ti 12G 被他人占用 | 卡空后固定版本一次 SFT 冒烟 | 首轮真实训练前 |
+| 显存采样 | 采样通路已在目标机验证（读真机 nvidia-smi=9037 MiB）；真实峰值待卡空 | 卡空后跑 10 步，比对 status VRAM 与 nvidia-smi | 首轮真实训练前 |
+| 远端 agent systemd 与 sudo | 目标机 systemd active、/health ok、linger 开、sudo 可用；agent 代码漂移自动升级已实测（c63f996）；事件补发未做 | 改远端部署时重验单元与 /health | 随远端改动 |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
-| 容器内训练 | 远端 CPU 真训练已跑通（训练镜像 `ftflow-train:0.1` 在目标机建，CPU torch + LLaMA-Factory）；CDI 已通（平台显式指 ~/.cdi 规格目录：podman 5.7 默认不搜家目录）；GPU 未验：NVIDIA 4070 Ti 被他人训练占着，AMD 核显 gfx1036 无 ROCm 矩阵乘内核（跑不了训练） | 卡空后用 CUDA 镜像 + `gpu: all` 跑 10 步，比对显存与吞吐 | 首轮真实 GPU 训练前 |
-| serve 生成物默认 adapter 路径 | 已修复：serve/eval 模板自动解析 `artifacts/adapters/exp-NNN`（与平台 `newest_adapter` 同口径）；2026-11-16 全流程实测 `/health` 返回 `adapter_path`、chat 切题，`python eval.py` 独立运行同过；详情见 `docs/guide/local-training-smoke.md` §5 | ~~生成工程后 curl /health 核对 adapter 字段~~ → 已复核；改模板或换 adapter 布局时再跑一遍 §5 | 已复核（2026-11-16） |
-| 简报 how_to_verify 证据位置 | planner 合成的验收判据指向 `experiments/exp-NNN/summary.json`，但 loss 不在 summary.json（在训练日志 / train_report / `reports/evaluation.json`）；未修 | 生成简报后按判据里的路径实际读取，核对 loss 可见 | 11d 接线批前 |
-| local-training-smoke 旧布局实测 | 已按新布局复跑（2026-11-16，全流程实测）：init→数据→训练→评测→审计→serve→verify 全通，实测数字已按 §0.3 回写 `docs/guide/local-training-smoke.md` §3-§5 | ~~按新布局重跑 §3/§4~~ → 已复核；布局再变时按指南 §3-§5 重跑 | 已复核（2026-11-16） |
+| 容器内训练 GPU | 远端 CPU 真训练已跑通（ftflow-train:0.1）；CDI 已通（平台显式指 ~/.cdi：podman 5.7 不搜家目录）；GPU 未验：4070 Ti 被占，AMD 核显 gfx1036 无 ROCm 矩阵乘内核 | 卡空后 CUDA 镜像 + `gpu: all` 跑 10 步，比对显存吞吐 | 首轮真实 GPU 训练前 |
 
 ## 2 不可妥协底线
 
