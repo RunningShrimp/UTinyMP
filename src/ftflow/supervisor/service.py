@@ -37,6 +37,17 @@ STOP_POLL_S = 0.2
 HEARTBEAT_STALE_S = 120
 # podman stop 的客户端超时 = 优雅期 + 缓冲：别把 podman 客户端掐死在半路。
 PODMAN_STOP_EXTRA_TIMEOUT_S = 30
+# 远端派发任务的 kind 后缀（deploy.dispatch.REMOTE_KIND = "train.remote"）：
+# 进程在远端容器里，本地没有 pid 文件是设计而非异常。
+REMOTE_KIND_SUFFIX = ".remote"
+
+
+def is_remote_job(job: Any) -> bool:
+    """远端派发的任务：存活由 dispatch 的失联判定管（60s 无联系标 lost），
+    本地 reap 不看 pid 文件，更不能按「无 pid」判失败——2026-11-16 真实数据
+    全流程实测抓出：ftflow status 的 reap 在远端训练进行到 63s 时把任务标
+    failed/9（远端实际 succeeded），就是这里的分支缺了远端豁免。"""
+    return job.kind.endswith(REMOTE_KIND_SUFFIX)
 
 
 @dataclass(frozen=True)
@@ -324,6 +335,10 @@ def reap(root: Path) -> list[jobs.Job]:
         path = pid_path(root, job.id)
         if job.status != "running":
             path.unlink(missing_ok=True)
+            continue
+        if is_remote_job(job):
+            # 远端任务本地没有 pid 文件属设计（进程在远端容器里）：
+            # 存活由 dispatch 的 last_contact 判定，reap 不越权（R1 同理）。
             continue
         if not path.is_file():
             # mark_running 之后、写 pid 之前崩溃会留下「running 但无 pid」；

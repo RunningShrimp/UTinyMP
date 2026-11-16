@@ -592,3 +592,26 @@ def test_reap_fails_running_job_without_pid_after_grace(
     job = jobs.get_job(root, job_id)
     assert job.status == "failed"
     assert job.exit_code == runner.INTERNAL_EXIT
+
+
+def test_reap_leaves_running_remote_job_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """远端派发任务（kind=train.remote）本地没有 pid 文件属设计，reap 不得判失败。
+
+    2026-11-16 真实数据全流程实测抓出：远端容器训练进行到 63s 时，
+    另开 ftflow status 的 reap 把它标 failed/9（远端实际 succeeded）。
+    远端任务的存活由 dispatch 的失联判定（60s 无联系标 lost）管，不归本地 reap。
+    """
+    root, _ = prepare(tmp_path)
+    job_id = "job-remote-1"
+    jobs.create_job(
+        root, job_id, "demo", runner.KIND_TRAIN_REMOTE, "cmd", f"state/logs/{job_id}.log"
+    )
+    jobs.mark_running(root, job_id)
+    assert not service.pid_path(root, job_id).exists()
+
+    # 超过宽限：本地任务该判失败，远端任务必须保持 running。
+    monkeypatch.setattr(runner, "elapsed_seconds", lambda started_at: 999.0)
+    assert service.reap(root) == []
+    assert jobs.get_job(root, job_id).status == "running"
