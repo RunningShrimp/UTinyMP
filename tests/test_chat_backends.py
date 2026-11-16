@@ -173,7 +173,10 @@ def test_req_m1_003_rule_all_slots_direct_to_briefing() -> None:
     assert brief["non_goals"] == ["多语言"]
     item = brief["acceptance"][0]
     assert item["criterion"] == "eval loss < 2.0"
-    assert item["how_to_verify"] == "评测 loss 末值 < 2.0（experiments/exp-NNN/summary.json）"
+    # 证据位置与产物对齐：指标值在评测报告，summary.json 只有任务级字段。
+    assert item["how_to_verify"] == (
+        "评测 loss 末值 < 2.0（ftflow eval 后看 reports/evaluation.json）"
+    )
     # 08 §2 边界：drafting 一次给全五项也直达 briefing。
     drafting = backend.turn(ChatState.DRAFTING, {}, ASK_HISTORY, text)
     assert drafting.next_state == ChatState.BRIEFING
@@ -189,6 +192,7 @@ def test_req_m1_003_rule_acceptance_unparsed_degrades() -> None:
     assert item["criterion"] == "训练成功完成"
     assert "阈值未解析" in item["how_to_verify"]  # 显式标注
     assert "效果要好" in item["how_to_verify"]  # 引用原文
+    assert "exit_code" in item["how_to_verify"]  # summary.json 只能判任务成败，不含指标
 
 
 def test_req_m1_003_rule_conflict_keeps_new_and_notes_old() -> None:

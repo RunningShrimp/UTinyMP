@@ -42,7 +42,7 @@
 
 **澄清剧本**：一次 ≤3 问，按 数据位置→验收判据→基座→约束→非目标 优先级；每项给选项模板（如目标机：`local(本机 MPS) / <target 别名>`）；「跳过/不知道」对约束落默认「本机 MPS + Spec 默认超参」、对非目标落「无（由用户确认）」。
 
-**简报合成**：slots → `{background: 首条原文, goal: 验收判据语句 + 基座 + 数据一句话, non_goals[], acceptance[{criterion, how_to_verify}]}`；`how_to_verify` rule 模式为固定模板「评测 loss 末值 < 阈值（experiments/exp-NNN/summary.json）」；阈值解析失败则该项降级为「训练成功完成」并显式标注。
+**简报合成**：slots → `{background: 首条原文, goal: 验收判据语句 + 基座 + 数据一句话, non_goals[], acceptance[{criterion, how_to_verify}]}`；`how_to_verify` rule 模式为固定模板「评测 loss 末值 < 阈值（ftflow eval 后看 reports/evaluation.json）」（2026-11-16 修正：~~experiments/exp-NNN/summary.json~~ summary.json 只有任务级字段，指标值在评测报告）；阈值解析失败则该项降级为「训练成功完成」并显式标注（证据为 summary.json 的 exit_code）。
 
 **边界情况**：一次给全五项 → drafting 直达 briefing；改需求（任意态）→ 合并槽位重走缺口判定；说「跳过」→ 按 R6 落默认并复述；同一槽位前后冲突 → 以新值为准并列出旧值留痕。
 

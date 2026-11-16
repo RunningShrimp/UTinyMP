@@ -417,7 +417,12 @@ def _skip_note(slot_name: str) -> str:
 
 
 def _acceptance_item(acceptance_raw: str) -> dict[str, str]:
-    """阈值解析成功给固定模板；失败降级「训练成功完成」并显式标注原文。"""
+    """阈值解析成功给固定模板；失败降级「训练成功完成」并显式标注原文。
+
+    证据位置与产物对齐（2026-11-16 实测修正）：loss/f1 等指标值在
+    `reports/evaluation.json`（ftflow eval 产出），summary.json 只有任务级
+    字段（exit_code/duration），不含指标——阈值判据不许指错文件。
+    """
     matched = _ACCEPTANCE_TOKEN.search(acceptance_raw)
     if matched:
         metric = matched.group(1).lower()
@@ -425,12 +430,14 @@ def _acceptance_item(acceptance_raw: str) -> dict[str, str]:
         value = matched.group(3)
         return {
             "criterion": f"eval {metric} {op} {value}",
-            "how_to_verify": f"评测 {metric} 末值 {op} {value}（experiments/exp-NNN/summary.json）",
+            "how_to_verify": (
+                f"评测 {metric} 末值 {op} {value}（ftflow eval 后看 reports/evaluation.json）"
+            ),
         }
     return {
         "criterion": "训练成功完成",
         "how_to_verify": f"阈值未解析，需人工确认（原文：{acceptance_raw}）；"
-        "训练完成后看 experiments/exp-NNN/summary.json",
+        "训练成功与否看 experiments/exp-NNN/summary.json 的 exit_code",
     }
 
 
