@@ -7,7 +7,7 @@
 | 项 | 取值 |
 | --- | --- |
 | 负责人 | rs（单人 + AI 审查） |
-| 基线日期 | 2026-11-15 |
+| 基线日期 | 2026-11-16 |
 | 适用范围 | 本仓库全部代码、测试、文档、配置与生成器模板（`templates/`）；首期为 Python 控制面 + CLI + `ftflow web` 界面 + SSH 远端 agent |
 | 项目定位 | Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程（数据管线、薄封装脚本、recipe、评测、推理服务），负责调度执行、后台托管、SSH 远端执行、教师蒸馏与对比；Agent 负责规划与诊断，确定性 Runtime 执行 |
 | 本文件预算 | ≤400 行 / <32 KiB |
@@ -77,7 +77,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | --- | --- | --- | --- |
 | 训练镜像（目标环境） | 宿主无引擎、系统 python 3.14.4、驱动 615.71.09、RTX 4070 Ti 12G；镜像 python 版本仍未定 | 卡空后固定版本一次 SFT 冒烟 | 首轮真实训练前 |
 | 显存采样 | 采样通路已在目标机验证（python 3.14.4 读真机 nvidia-smi=9037 MiB）；真实峰值待卡空 | 卡空后跑 10 步，比对 status 的 VRAM 与 nvidia-smi | 首轮真实训练前 |
-| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-06 复核：systemd 单元 active、/health ok、v0.1.0、python 3.14.4；真实远端机全链路验通（真引擎，CPU，不占 GPU）；linger 已开；sudo 可用（密码在 .env，不入库）；事件补发未做 | 注销重登看单元是否存活 | M5 收尾前 |
+| 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-06 复核：systemd 单元 active、/health ok、v0.1.0、python 3.14.4；真实远端机全链路验通（真引擎，CPU，不占 GPU）；linger 已开；sudo 可用（密码在 .env，不入库）；事件补发未做；2026-11-16 复核：systemd active + /health ok，agent 随代码漂移自动升级实测（远端 CPU 训练 succeeded，见 git log c63f996） | ~~注销重登看单元是否存活~~ → 已复核；后续随远端改动再验 | 已复核（2026-11-16） |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
 | 容器内训练 | 远端 CPU 真训练已跑通（训练镜像 `ftflow-train:0.1` 在目标机建，CPU torch + LLaMA-Factory）；CDI 已通（平台显式指 ~/.cdi 规格目录：podman 5.7 默认不搜家目录）；GPU 未验：NVIDIA 4070 Ti 被他人训练占着，AMD 核显 gfx1036 无 ROCm 矩阵乘内核（跑不了训练） | 卡空后用 CUDA 镜像 + `gpu: all` 跑 10 步，比对显存与吞吐 | 首轮真实 GPU 训练前 |
 | serve 生成物默认 adapter 路径 | `templates/project/serve/app.py.tpl` 写死 `ADAPTER = artifacts/adapters`，训练实际落 `artifacts/adapters/exp-NNN`（`runner.adapter_dir`）；默认 `ftflow serve` 预计加载失败；T-M1-19 冒烟未跑 serve，未修 | 生成工程后 `ftflow serve <name> --detach` + `curl -fsS http://127.0.0.1:8123/health`，核对 `adapter` 字段 | 11d 接线批前 |
