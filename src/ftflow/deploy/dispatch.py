@@ -118,7 +118,11 @@ def _job_spec(
         "command": argv,
         "workdir": remote.remote_run_dir_sftp(job_id),
         "run_dir": run_relative,
-        "artifacts": [run.adapter_dir, f"{run_relative}/vram.json"],
+        "artifacts": [
+            run.adapter_dir,
+            f"{run_relative}/vram.json",
+            f"{run_relative}/vram_samples.jsonl",
+        ],
         "env": {"PYTHONUNBUFFERED": "1", "PATH_PREFIX": _path_prefix(target)},
     }
 

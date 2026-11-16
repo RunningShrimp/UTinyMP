@@ -85,7 +85,10 @@ ftflow train zh-sft --target gpu198
 依赖 nvidia-*-cu13），宿主驱动 ≥13 即可，不需要 CUDA 基础镜像；内核态
 经 CDI 由宿主驱动提供。日志确认 `device: cuda:0`。
 
-已知缺口：远端容器训练不产 vram.json——`vram.sampler` 只挂本地执行路径，
-远端派发没人采样（上表峰值来自外部 nvidia-smi 采样）。已记 AGENTS §1.3
-「远端任务显存采样」，修法是远端 agent 侧采样并随产物回传。
+已知缺口（已修）：远端容器训练不产 vram.json——`vram.sampler` 只挂本地
+执行路径。已修（2026-11-17，6c1606a + 2d53950）：agent 起采样线程，按
+**文件路径**加载 core/vram.py（包级 import 会经 `core/__init__` 拉
+pydantic，远端没有——真机部署当场抓出）；峰值与采样序列随产物清单回传。
+实测：exp-008 回传 `vram.json` 峰值 2835 MiB，与外部 nvidia-smi 采样
+分毫不差；`ftflow status` 的 VRAM 列从此有值。
 
