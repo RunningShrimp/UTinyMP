@@ -15,6 +15,7 @@ import pytest
 
 import ftflow
 from ftflow.agent import service
+from ftflow.core import vram
 
 
 def _sha256(data: bytes) -> str:
@@ -135,6 +136,72 @@ def test_job_manifest_skips_paths_outside_workdir(tmp_path: Path) -> None:
     })
     manifest = service.job_manifest(tmp_path, "job-2")
     assert all(not row["path"].endswith("secret.txt") for row in manifest)
+
+
+def test_job_samples_vram_into_run_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """spec 带 run_dir 时起显存采样线程：vram.json 落 run 目录、格式同平台。
+
+    测试环境没有 nvidia-smi：把 used_mib 与 BINARY 打桩（BINARY 指到
+    PATH 上必有的解释器骗过 shutil.which），间隔缩到 0.05s。
+    """
+    monkeypatch.setattr(vram, "BINARY", sys.executable)
+    monkeypatch.setattr(vram, "used_mib", lambda: 2835)
+    monkeypatch.setattr(vram, "SAMPLE_INTERVAL_S", 0.05)
+    workdir = tmp_path / "run"
+    workdir.mkdir()
+    script = workdir / "sleeper.py"
+    script.write_text("import time\ntime.sleep(0.8)\n")
+    service.start_job(tmp_path, {
+        "id": "job-vram",
+        "kind": "train",
+        "command": [sys.executable, str(script)],
+        "workdir": str(workdir),
+        "run_dir": "experiments/exp-001",
+        # 真实派发由 dispatch 把 vram.json 写进产物清单（dispatch 测试已断言）。
+        "artifacts": ["experiments/exp-001/vram.json"],
+    })
+
+    def sampled() -> bool:
+        return vram.read_peak(workdir / "experiments" / "exp-001" / "vram.json") == 2835
+
+    assert _wait_for(sampled)
+    series = vram.read_series(workdir / "experiments" / "exp-001")
+    assert series and series[0]["mib"] == 2835
+    # 采样文件在产物清单里，控制面据此回传（文件级判断，天然幂等）。
+    manifest = service.job_manifest(tmp_path, "job-vram")
+    assert "experiments/exp-001/vram.json" in {row["path"] for row in manifest}
+
+
+def test_job_without_run_dir_skips_vram_sampling(tmp_path: Path) -> None:
+    """spec 不带 run_dir（旧 agent 协议）不起采样线程：行为向后兼容。"""
+    workdir = tmp_path / "run"
+    workdir.mkdir()
+    service.start_job(tmp_path, {
+        "id": "job-novram",
+        "command": [sys.executable, "-c", "pass"],
+        "workdir": str(workdir),
+    })
+    assert not (workdir / "experiments").exists()
+
+
+def test_job_vram_run_dir_outside_workdir_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_dir 越出 workdir 不采样（§2.4 #4：spec 来自控制面仍校验路径）。"""
+    monkeypatch.setattr(vram, "BINARY", sys.executable)
+    monkeypatch.setattr(vram, "used_mib", lambda: 1)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    service.start_job(tmp_path, {
+        "id": "job-escape",
+        "command": [sys.executable, "-c", "pass"],
+        "workdir": str(tmp_path / "run"),
+        "run_dir": "../outside/exp-001",
+    })
+    time.sleep(0.3)
+    assert not (outside / "exp-001" / "vram.json").exists()
 
 
 def test_exit_code_survives_an_agent_restart(tmp_path: Path) -> None:

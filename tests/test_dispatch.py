@@ -139,7 +139,12 @@ def test_dispatch_syncs_dispatches_and_collects(
         "python3", "train/train.py", "--recipe", "experiments/exp-001/recipe.yaml"
     ]
     assert spec["workdir"].endswith(spec["id"])
-    assert spec["artifacts"] == ["artifacts/adapters/exp-001"]
+    # run_dir 让 agent 知道 vram.json 落哪；vram.json 进产物清单（没采样
+    # 出来时 manifest 文件级判断自然不含它）。
+    assert spec["run_dir"] == "experiments/exp-001"
+    assert spec["artifacts"] == [
+        "artifacts/adapters/exp-001", "experiments/exp-001/vram.json"
+    ]
     # 回收：日志落到本地约定位置，远端上下文也留了痕。
     log = (workspace / "state" / "logs" / f"{job.id}.log").read_text(encoding="utf-8")
     assert "fake" in log

@@ -101,15 +101,24 @@ def _remote_argv(project_dir: Path, run: runner.RunContext, target: dict[str, An
 
 
 def _job_spec(
-    job_id: str, argv: list[str], run: runner.RunContext, target: dict[str, Any]
+    job_id: str,
+    argv: list[str],
+    run: runner.RunContext,
+    run_relative: str,
+    target: dict[str, Any],
 ) -> dict[str, Any]:
-    """交给 agent 的任务说明：命令、工作目录、要回收的产物。"""
+    """交给 agent 的任务说明：命令、工作目录、要回收的产物。
+
+    run_dir 让 agent 知道往哪放 vram.json（远端显存采样落 run 目录）；
+    vram.json 进产物清单，没采样出来时 manifest 自然不含它（文件级判断）。
+    """
     return {
         "id": job_id,
         "kind": "train",
         "command": argv,
         "workdir": remote.remote_run_dir_sftp(job_id),
-        "artifacts": [run.adapter_dir],
+        "run_dir": run_relative,
+        "artifacts": [run.adapter_dir, f"{run_relative}/vram.json"],
         "env": {"PYTHONUNBUFFERED": "1", "PATH_PREFIX": _path_prefix(target)},
     }
 
@@ -325,7 +334,7 @@ def dispatch_train(
         try:
             synced = remote.sync_project(target, project_dir, job_id, extra=(run_relative,))
             _write_remote_note(run.run_dir, alias, target, job_id, synced)
-            remote.dispatch_job(target, _job_spec(job_id, argv, run, target))
+            remote.dispatch_job(target, _job_spec(job_id, argv, run, run_relative, target))
         except FtwError:
             # 派不出去就别留一个永远 running 的任务：标失败，状态如实。
             jobs.mark_finished(root, job_id, runner.INTERNAL_EXIT)

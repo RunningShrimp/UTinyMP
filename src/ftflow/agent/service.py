@@ -1,10 +1,12 @@
 """远端常驻 agent：只绑 127.0.0.1，控制面经 ssh 远端命令访问（M5）。
 
-只用标准库：远端机器上不需要装 pydantic、fastapi，一个 python3.11+ 解释器即可。
+只用标准库：远端机器上不需要装 pydantic、fastapi，一个 python3.11+ 解释器即可
+（同包的 core.vram 也是纯标准库——整个 ftflow 包随安装拷到远端）。
 除 /health 与状态查询外，还提供任务派发接口（US-DEPLOY-003）：
 POST /jobs 起任务，GET /jobs[/<id>[/log|/manifest]] 查状态、日志与产物清单，
 POST /jobs/<id>/stop 停任务。进程由 agent 拉起（独立进程组），状态落
-state/jobs/<id>.json，日志落 state/jobs/<id>.log。
+state/jobs/<id>.json，日志落 state/jobs/<id>.log。GPU 任务起采样线程，
+显存峰值落 run 目录的 vram.json，随产物清单回传（§1.3 远端任务显存采样）。
 """
 
 from __future__ import annotations
@@ -21,6 +23,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+from ftflow.core.vram import sampler as vram_sampler
 
 STATE_FILE = "agent.json"
 JOBS_DIR = "jobs"
@@ -168,6 +172,18 @@ def _exit_file(state_dir: Path, job_id: str) -> Path:
     return state_dir / JOBS_DIR / f"{job_id}.exit"
 
 
+def _watch_vram(process: subprocess.Popen[bytes], run_dir: Path) -> None:
+    """远端任务的显存采样：agent 在宿主上，nvidia-smi 查的是真卡。
+
+    复用平台 vram.sampler（采样口径、落盘格式与本地执行路径完全一致）；
+    没有 nvidia-smi 时采样器自身 no-op，全程不落文件。容器里看不到宿主
+    pid，沿用整卡口径（core/vram.py 模块注释的取舍在此同样成立）。
+    """
+    with vram_sampler(run_dir):
+        while process.poll() is None:
+            time.sleep(0.5)
+
+
 def _read_exit_code(state_dir: Path, job_id: str) -> int | None:
     """任务的真实退出码：agent 重启后子进程没了，只能从落盘的文件读。"""
     path = _exit_file(state_dir, job_id)
@@ -205,6 +221,14 @@ def start_job(state_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
     finally:
         handle.close()
     _PROCS[job_id] = process
+    # GPU 任务的显存采样：spec 带 run_dir（相对 workdir）才起线程；
+    # 路径越出 workdir 直接不采（spec 来自控制面，但仍按 §2.4 #4 校验）。
+    run_relative = str(spec.get("run_dir") or "")
+    run_dir = (workdir / run_relative).resolve() if run_relative else None
+    if run_dir is not None and run_dir.is_relative_to(workdir.resolve()):
+        threading.Thread(
+            target=_watch_vram, args=(process, run_dir), daemon=True, name=f"vram-{job_id}"
+        ).start()
     payload = {
         "id": job_id,
         "kind": str(spec.get("kind") or ""),
