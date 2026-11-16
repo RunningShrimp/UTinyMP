@@ -7,7 +7,7 @@
 | 档 | 命令 | 通过判据 | 何时跑 |
 | --- | --- | --- | --- |
 | 构建 + 静态检查 | `uv sync && uv run ruff check . && uv run mypy` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
-| 测试 | `uv run pytest` | 沙箱外退出码 0、0 failed，collected 与 AGENTS §1.1 基线一致（903 collected，2026-11-15）；沙箱内 `/bin/ps` 被拒导致 1 个 supervisor 进程组测试环境失败（0898a4e 提交说明：903 collected / 901 passed / 1 skipped / 1 failed），以沙箱外复跑为准，**不得把该已知 1 failed 写成通过** | 每次提交前 |
+| 测试 | `uv run pytest` | 退出码 0，与 AGENTS §1.1 基线一致（952 passed、1 skipped，2026-11-16，沙箱外实测）；沙箱内 `/bin/ps` 被拒时 supervisor 进程组测试会环境失败，以沙箱外复跑为准，**不得把该已知环境失败写成通过** | 每次提交前 |
 | 架构 fitness check | `scripts/fitness_check.sh` | 退出码 0；core 无反向依赖、无引擎名字面量 | 每次提交前 |
 | 前端构建与类型检查 | `pnpm -C web install && pnpm -C web build` | 退出码 0；生成 `web/dist/index.html` | 改 `web/` 后 |
 | 前端折线自检 | `node web/scripts/check_chart.mjs` | 退出码 0；bounds/toPolyline 符合预期 | 改 `web/src/lib/chart.ts` 后 |

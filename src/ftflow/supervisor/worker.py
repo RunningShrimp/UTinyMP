@@ -275,7 +275,11 @@ def _note_approval(
     plan: recovery.Plan,
     exit_code: int,
 ) -> None:
-    """停下等审批的留痕：为什么不改、要谁来改（AGENTS §2.6 R4）。"""
+    """停下等审批的留痕：为什么不改、要谁来改、计划本身怎么落地（AGENTS §2.6 R4）。
+
+    plan 必须随记录落盘：审批通过后 heal/decision 要按它重建 apply_plan 的输入
+    ——只落 reason/evidence 的话，通过与否都无从执行（11d heal/decision 依赖）。
+    """
     recovery.record_attempt(
         run_dir,
         job.id,
@@ -284,6 +288,11 @@ def _note_approval(
             "action": "requires_approval",
             "reason": plan.reason,
             "evidence": list(plan.evidence),
+            "plan": [
+                {"field": fix.field, "before": fix.before, "after": fix.after,
+                 "reason": fix.reason}
+                for fix in plan.fixes
+            ],
         },
     )
     jobs.append_event(

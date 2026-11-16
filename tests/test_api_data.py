@@ -288,11 +288,17 @@ def test_selection_writes_collect_manifest(demo: Path, tmp_path: Path) -> None:
     ).status_code == 404
 
 
-def test_collect_runs_sync_replay_and_409_approval(demo: Path, tmp_path: Path) -> None:
+def test_collect_runs_sync_replay_and_409_approval(demo: Path) -> None:
     """收集：≤阈值同步执行（M1 口径）返回 collected 与审计引用；同键重放不重拉；
-    收紧阈值未带 yes → 409 approval-required + reason + total_est_bytes，未落一字节。"""
-    source = _write_source(tmp_path)
+    收紧阈值未带 yes → 409 approval-required + reason + total_est_bytes，未落一字节。
+
+    来源放工程内（`datasets/source/`，相对路径引用）：遗留加固（§2.4 #4）之后，
+    工程外本地来源在预检即被 422 拒绝，审批阈值语义用工程内来源验证。
+    """
     client = _client(demo.parent.parent)
+    source = demo / "datasets" / "source" / "flow.jsonl"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('{"question": "q", "answer": "aaaaaaaa"}\n', encoding="utf-8")
     found = _search_local(client, source)
     selected = client.post(
         f"/api/projects/demo/datasets/searches/{found['search_id']}/selections",
@@ -338,14 +344,19 @@ def test_collect_runs_sync_replay_and_409_approval(demo: Path, tmp_path: Path) -
     assert source_dirs == [target]  # 重放没有第二个来源目录
 
 
-def test_collect_paid_source_needs_approval_and_guard(demo: Path, tmp_path: Path) -> None:
-    """付费来源未批 → 409（reason 含付费）；manifest_ref 绝对路径/越界/缺失 → 422。"""
-    source = _write_source(tmp_path, "paid.jsonl")
+def test_collect_paid_source_needs_approval_and_guard(demo: Path) -> None:
+    """付费来源未批 → 409（reason 含付费）；manifest_ref 绝对路径/越界/缺失 → 422。
+
+    来源放工程内相对路径（§2.4 #4 加固后工程外本地来源 422，付费语义用工程内验）。
+    """
+    source = demo / "datasets" / "source" / "paid.jsonl"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text('{"question": "q", "answer": "aaaaaaaa"}\n', encoding="utf-8")
     manifest = demo / "datasets" / "source" / "collect.yaml"
-    manifest.parent.mkdir(parents=True, exist_ok=True)
     manifest.write_text(
         yaml.safe_dump(
-            {"sources": [{"id": "paid", "type": "local", "path": str(source), "paid": True}]},
+            {"sources": [{"id": "paid", "type": "local", "path": "datasets/source/paid.jsonl",
+                          "paid": True}]},
             allow_unicode=True,
             sort_keys=False,
         ),
@@ -360,7 +371,8 @@ def test_collect_paid_source_needs_approval_and_guard(demo: Path, tmp_path: Path
     assert denied.status_code == 409
     assert "付费" in denied.json()["reason"]
     assert denied.json()["total_est_bytes"] == source.stat().st_size
-    for bad_ref in (str(manifest), "../../outside.yaml", "datasets/source/missing.yaml"):
+    for bad_ref in (str(demo / "datasets" / "source" / "collect.yaml"),
+                    "../../outside.yaml", "datasets/source/missing.yaml"):
         response = client.post(
             "/api/projects/demo/datasets/collect",
             headers=KEY_HEADERS,

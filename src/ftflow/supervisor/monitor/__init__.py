@@ -46,6 +46,11 @@ def signals_path(root: Path, job_id: str) -> Path:
     return root / SIGNALS_DIR / f"{job_id}.jsonl"
 
 
+def read_signals(root: Path, job_id: str) -> list[dict[str, Any]]:
+    """读一张信号表（SSE 投影的数据源）；坏行跳过。"""
+    return _read_rows(signals_path(root, job_id))
+
+
 def _tracked_path(root: Path) -> Path:
     return root / SIGNALS_DIR / TRACKED_FILE
 

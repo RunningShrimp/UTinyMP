@@ -70,9 +70,9 @@ from ftflow.core.errors import (
     FtwError,
 )
 from ftflow.core.spec import SpecError, load_project, validate_mapping
-from ftflow.deploy import dispatch, remote
+from ftflow.deploy import dispatch, orchestrate, remote
 from ftflow.runtime import distill
-from ftflow.supervisor import service
+from ftflow.supervisor import monitor, recovery, service
 
 API_PREFIX = "/api"
 MAX_JOBS = 200
@@ -149,6 +149,19 @@ class TargetDeployRequest(BaseModel):
     python: str | None = Field(default=None, max_length=4096, pattern=r"^[A-Za-z0-9/._~-]+$")
     port: int = Field(default=0, ge=0, le=65535)
     force: bool = False
+
+
+class HealDecisionRequest(BaseModel):
+    """白名单外自愈的审批决策体（05-ops §4 L3；REQ-OPS-002）。"""
+
+    approved: bool
+    note: str | None = None
+
+
+class DeployRequest(BaseModel):
+    """部署编排入口的请求体（05-ops §2；REQ-OPS-005）。"""
+
+    target: str = "local"
     unit: str = Field(default="auto", pattern="^(auto|systemd|nohup)$")
 
 
@@ -857,6 +870,57 @@ async def _stream_chat_events(root: Path, cid: str, last_id: int) -> AsyncIterat
         await asyncio.sleep(LOG_POLL_SECONDS)
 
 
+# ------------------------------------------------------------- 执行域（11d）
+#
+# Job 事件流（09 §6 执行域九事件）：读 state/signals/{job_id}.jsonl，帧三行
+# event:/id:/data:（id=signals seq）；先落盘后推流（monitor 已保证），终态事件
+# （job.finished/failed/lost）发出即收流。
+
+JOB_TERMINAL_EVENTS = ("job.finished", "job.failed", "job.lost")
+
+
+def _job_frame(event: str, seq: int, data: dict[str, Any]) -> str:
+    return f"event: {event}\nid: {seq}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _collect_job_signals(root: Path, job_id: str, last_id: int) -> tuple[str, bool, int]:
+    rows = monitor.read_signals(root, job_id)
+    rows = [row for row in rows if int(row.get("seq", 0)) > last_id]
+    if not rows:
+        return "", False, last_id
+    text = "".join(_job_frame(str(row["event"]), int(row["seq"]), row) for row in rows)
+    terminal = any(str(row["event"]) in JOB_TERMINAL_EVENTS for row in rows)
+    return text, terminal, int(rows[-1]["seq"])
+
+
+async def _stream_job_signals(
+    root: Path, name: str, job_id: str, last_id: int
+) -> AsyncIterator[str]:
+    """Job 信号流（05 §3.2）：先补缺口 → 0.5s 增量 → 15s ping → 终态收流。"""
+    last_ping = time.monotonic()
+    while True:
+        try:
+            text, terminal, last_id = await asyncio.to_thread(
+                _collect_job_signals, root, job_id, last_id
+            )
+        except Exception as exc:  # 读取失败也要让前端看见，不能无声断流
+            yield _sse({"type": "error", "message": _scrub(root, str(exc))})
+            return
+        if text:
+            yield text
+            last_ping = time.monotonic()
+            if terminal:
+                return
+            continue
+        try:
+            _job_payload(root, name, job_id)
+        except HTTPException:
+            return  # 任务不存在：直接收流
+        if time.monotonic() - last_ping >= LOG_PING_SECONDS:
+            yield ": ping\n\n"
+            last_ping = time.monotonic()
+
+
 # ---------------------------------------------------------------- 数据域（11b）
 #
 # 计划 / 搜索 / 收集 / 划分 / 版本 / 审计的 HTTP 面（00-overview §4.3 计划与数据
@@ -1550,7 +1614,7 @@ def create_app(
             try:
                 result = remote.deploy(
                     root, alias, python=payload.python, port=payload.port,
-                    force=payload.force, unit=payload.unit,
+                    force=payload.force,
                 )
             except FtwError as exc:
                 return _target_failure(root, request, exc)
@@ -2279,6 +2343,99 @@ def create_app(
         body = _regeneration_body(name, plan, states)
         body["resolutions"] = dict(payload.resolutions)
         return JSONResponse(status_code=200, content=body)
+
+    # ------------------------------------------------------------ 执行域（T-M11d：05-ops §3.2/§4）
+    # 事件帧/流/收集 helper 在模块层（_stream_chat_events 旁）；这里只挂路由。
+
+    @app.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/events")
+    def job_events_gateway(
+        name: str, job_id: str, last_event_id: int = 0
+    ) -> StreamingResponse:
+        """探活后开流（同 logs 路由：未知任务由 _job_payload 抛 404）。"""
+        _project_dir(root, name)
+        _job_payload(root, name, job_id)
+        return StreamingResponse(
+            _stream_job_signals(root, name, job_id, max(0, last_event_id)),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/heal/decision")
+    def heal_decision(
+        name: str, job_id: str, payload: HealDecisionRequest, request: Request
+    ) -> JSONResponse:
+        """白名单外自愈的审批决策（05-ops §4 L3；REQ-OPS-002）。
+
+        批准 → recovery.decide_approval 按落盘计划重建 apply_plan（改动只对
+        下次启动生效，R7）；驳回 → 只留痕。没有待审批 → 409。
+        """
+        key = _idempotency_key(request)
+        scope = f"heal:{job_id}"
+        fingerprint = jobs.request_fingerprint(
+            {"job_id": job_id, "approved": payload.approved}
+        )
+        found, bound = jobs.idempotency_lookup(root, scope, key, fingerprint=fingerprint)
+        if found:
+            return JSONResponse(
+                status_code=200,
+                content={"replayed": True, "decision": payload.approved, "job_id": job_id},
+            )
+        if not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+            return _problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理")
+        try:
+            job = _read_job(root, name, job_id)
+            if job is None:
+                return _problem_response(request, 404, f"任务不存在：{job_id}")
+            project_dir = root / "projects" / str(job["project"])
+            run_dir_value = job.get("run_dir")
+            run_dir = project_dir / str(run_dir_value) if run_dir_value else None
+            result = recovery.decide_approval(
+                run_dir, project_dir, job_id, payload.approved, actor="human"
+            )
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return _data_problem(root, request, exc)
+        result["cli"] = f"ftflow status {job_id}"
+        return JSONResponse(status_code=200, content=_scrub_obj(root, result))
+
+    @app.post(f"{API_PREFIX}/projects/{{name}}/deploy", status_code=202)
+    def deploy_project(name: str, payload: DeployRequest, request: Request) -> JSONResponse:
+        """部署编排入口（05-ops §2）：六项预检聚合 + 幂等派发（REQ-OPS-005）。
+
+        预检不过 → 422 + checks[]（字段级可修复清单）；镜像 digest 不符 → 502；
+        同工程并发 → 409。执行体注入沿用 create_app 的组合根口径。
+        """
+        key = _idempotency_key(request)
+        try:
+            result = orchestrate.deploy(
+                root, name, payload.target, idempotency_key=key or None
+            )
+        except FtwError as exc:
+            code = getattr(exc, "code", 2)
+            if code == runner.PREFLIGHT_EXIT:
+                checks = [
+                    asdict(check)
+                    for check in orchestrate.preflight_deploy(root, name, payload.target)
+                ]
+                return JSONResponse(
+                    status_code=422,
+                    content=_scrub_obj(
+                        root,
+                        {
+                            "type": "urn:ftflow:error:validation",
+                            "title": "部署预检未过",
+                            "status": 422,
+                            "detail": str(exc),
+                            "checks": checks,
+                            "instance": str(request.url.path),
+                        },
+                    ),
+                )
+            if code in (13, 18):
+                return _target_failure(root, request, exc)
+            return _data_problem(root, request, exc)
+        result["cli"] = f"ftflow train {name} --target {payload.target}"
+        return JSONResponse(status_code=202, content=_scrub_obj(root, result))
 
     # 静态前端挂在最后：/api/* 先匹配，其余路径交给 SPA 的 index.html。
     if static_dir is not None:

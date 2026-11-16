@@ -385,3 +385,83 @@ def record_attempt(
     )
     _atomic_write(path, json.dumps(payload, ensure_ascii=False, indent=2))
     return path
+
+
+def pending_approval(run_dir: Path | None) -> dict[str, Any] | None:
+    """最近一条「停下等审批」且尚未被决策的记录（含计划本身）。
+
+    worker._note_approval 现在随记录落 plan（11d heal/decision 的输入）；
+    历史记录没有 plan 字段时仍返回，由调用方按「缺 plan 无法执行」处理。
+    """
+    if run_dir is None:
+        return None
+    path = run_dir / RECOVERY_FILE
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    attempts = payload.get("attempts")
+    if not isinstance(attempts, list):
+        return None
+    for record in reversed(attempts):
+        if not isinstance(record, dict):
+            continue
+        action = record.get("action")
+        if action in ("heal_approved", "heal_rejected"):
+            return None  # 最近一次已是决策：当前没有待审批
+        if action == "requires_approval":
+            return record
+    return None
+
+
+def decide_approval(
+    run_dir: Path | None,
+    project_dir: Path,
+    job_id: str,
+    approved: bool,
+    *,
+    actor: str = "human",
+) -> dict[str, Any]:
+    """heal/decision 的核心（REQ-OPS-002）：批准→按落盘计划重建 apply_plan；
+    驳回→只留痕。返回 {action, applied?, plan?}；没有待审批抛 EXIT_CONFIG。
+
+    批准后的重派/重试不在这里：改动只对下次启动生效（R7），重派由调用方
+    （对话流或用户 CLI）发起。
+    """
+    record = pending_approval(run_dir)
+    if record is None:
+        raise FtwError(
+            "没有待审批的自愈计划", code=EXIT_CONFIG, hint="看 recovery.json 的最近动作"
+        )
+    decision = "heal_approved" if approved else "heal_rejected"
+    record_attempt(
+        run_dir,
+        job_id,
+        {
+            "action": decision,
+            "actor": actor,
+            "approved_plan": record.get("plan") or [],
+            "reason": record.get("reason"),
+        },
+    )
+    if not approved:
+        return {"action": "heal_rejected"}
+    fixes = tuple(
+        Fix(
+            field=str(fix.get("field")),
+            before=int(fix.get("before", 0)),
+            after=int(fix.get("after", 0)),
+            reason=str(fix.get("reason", "")),
+        )
+        for fix in record.get("plan") or []
+    )
+    plan = Plan(
+        fixes=fixes,
+        requires_approval=False,
+        reason=str(record.get("reason", "")),
+        evidence=tuple(str(item) for item in record.get("evidence") or ()),
+    )
+    applied = apply_plan(project_dir, run_dir, plan)
+    return {"action": "heal_approved", "applied": applied}
