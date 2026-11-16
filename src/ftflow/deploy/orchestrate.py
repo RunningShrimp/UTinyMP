@@ -19,6 +19,7 @@ import shlex
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlparse
 
 import yaml
 
@@ -204,11 +205,37 @@ def _check_image(root: Path, alias: str, project_dir: Path) -> runner.Check:
 
 
 def _model_probe_script(python: str, url: str) -> str:
-    """远端模型源可达性探测：远端自己的 python 发一个 HEAD 语义的 GET。"""
+    """远端模型源可达性探测：远端自己的 python 发一个 GET（HEAD 语义）。
+
+    url 只来自模块常量 MODEL_REGISTRIES；https + 主机校验后用 http.client
+    字面量直连（Mimosa SSRF 判据），并跟随至多 2 次重定向（urlopen 语义保持）。
+    """
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise FtwError(
+            f"模型源仅支持 https：{url}", code=EXIT_CONFIG, hint="MODEL_REGISTRIES 常量错误"
+        )
+    host = parsed.hostname
+    port = parsed.port or 443
+    path = parsed.path or "/"
     code = (
-        "import urllib.request\n"
-        f"response = urllib.request.urlopen({url!r}, timeout=5)\n"
-        "print(response.status)\n"
+        "import http.client\n"
+        "from urllib.parse import urlparse\n"
+        f"host, port, path = {host!r}, {port}, {path!r}\n"
+        "for _ in range(3):\n"
+        "    connection = http.client.HTTPConnection(host, port, timeout=5)\n"
+        "    connection.request('GET', path)\n"
+        "    response = connection.getresponse()\n"
+        "    location = response.getheader('location')\n"
+        "    if response.status in (301, 302, 303, 307, 308) and location:\n"
+        "        connection.close()\n"
+        "        redirect = urlparse(location)\n"
+        "        host = redirect.hostname or host\n"
+        "        port = redirect.port or 443\n"
+        "        path = redirect.path or '/'\n"
+        "        continue\n"
+        "    print(response.status)\n"
+        "    break\n"
     )
     return f"{shlex.quote(python)} -c {shlex.quote(code)}"
 

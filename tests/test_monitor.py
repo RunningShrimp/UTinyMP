@@ -1,0 +1,217 @@
+"""monitor 评估器与诊断规则表的测试（REQ-OPS-001/002；05-ops §3/§3.3）。"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from ftflow.core import jobs
+from ftflow.supervisor import monitor
+from ftflow.supervisor.monitor import rules
+
+# ---------------------------------------------------------------------------
+# 夹具：一个 running 任务 + 可控指标日志
+# ---------------------------------------------------------------------------
+
+
+def _make_running_job(workspace: Path, job_id: str = "job-mon-1") -> jobs.Job:
+    log_path = f"state/logs/{job_id}.log"
+    abs_log = workspace / log_path
+    abs_log.parent.mkdir(parents=True, exist_ok=True)
+    abs_log.write_text("", encoding="utf-8")
+    job = jobs.create_job(
+        workspace, job_id, "demo", "train", "cmd", log_path,
+        run_dir="experiments/exp-001",
+    )
+    jobs.mark_running(workspace, job_id)
+    return job
+
+
+def _write_metrics(workspace: Path, job_id: str, rows: list[dict]) -> None:
+    path = workspace / f"state/logs/{job_id}.log"
+    with path.open("a", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(str(row) + "\n")
+
+
+def _signals(workspace: Path, job_id: str) -> list[dict]:
+    path = monitor.signals_path(workspace, job_id)
+    if not path.is_file():
+        return []
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+# ---------------------------------------------------------------------------
+# rules：纯函数（05 §3.3 七行各一正一反）
+# ---------------------------------------------------------------------------
+
+
+def test_rules_loss_swing_detects_oscillation() -> None:
+    points = [{"loss": v} for v in (2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0)]
+    alerts = rules.evaluate(points)
+    assert any(alert.rule_id == "R-LOSS-SWING" for alert in alerts)
+
+
+def test_rules_loss_swing_ignores_smooth_decline() -> None:
+    points = [{"loss": 3.0 - i * 0.2} for i in range(9)]
+    assert not any(alert.rule_id == "R-LOSS-SWING" for alert in rules.evaluate(points))
+
+
+def test_rules_overfit_needs_two_consecutive_rises_and_falling_train() -> None:
+    evals = [{"eval_loss": v, "loss": 1.0 - i * 0.05}
+             for i, v in enumerate((1.0, 0.9, 0.95, 1.05))]
+    alerts = rules.evaluate(evals)
+    assert any(alert.rule_id == "R-OVERFIT" for alert in alerts)
+    # train 也在涨：不算过拟合（更像欠拟合/数据问题）
+    rising_train = [{"eval_loss": v, "loss": 0.5 + i * 0.05}
+                    for i, v in enumerate((1.0, 0.9, 0.95, 1.05))]
+    assert not any(alert.rule_id == "R-OVERFIT" for alert in rules.evaluate(rising_train))
+
+
+def test_rules_nan_loss_is_error() -> None:
+    points = [{"loss": 1.0}] * 4 + [{"loss": float("nan")}]
+    alerts = rules.evaluate(points)
+    nan = [a for a in alerts if a.rule_id == "R-NAN-LOSS"]
+    assert len(nan) == 1 and nan[0].severity == "error"
+
+
+def test_rules_grad_explosion_needs_baseline() -> None:
+    points = [{"grad_norm": 0.5}] * 6 + [{"grad_norm": 9.0}, {"grad_norm": 8.0},
+                                         {"grad_norm": 7.0}]
+    alerts = rules.evaluate(points)
+    assert any(alert.rule_id == "R-GRAD-NORM" for alert in alerts)
+    # 全程都大（无基线可超）：不报爆炸
+    flat_big = [{"grad_norm": 9.0}] * 9
+    assert not any(alert.rule_id == "R-GRAD-NORM" for alert in rules.evaluate(flat_big))
+
+
+def test_rules_eval_flat_suggests_data_stage() -> None:
+    points = [{"eval_loss": 1.0 + i * 0.001} for i in range(6)]
+    alerts = rules.evaluate(points)
+    flat = [a for a in alerts if a.rule_id == "R-EVAL-FLAT"]
+    assert len(flat) == 1 and "数据" in flat[0].suggestion
+
+
+def test_rules_vram_premark_needs_both_values() -> None:
+    alerts = rules.evaluate([], vram_peak_mib=9500.0, vram_total_mib=10000.0)
+    assert any(alert.rule_id == "R-VRAM-PRE" for alert in alerts)
+    # 缺总量（MPS/缓存无）：恒「缺」不误报
+    assert not any(
+        alert.rule_id == "R-VRAM-PRE" for alert in rules.evaluate([], vram_peak_mib=9500.0)
+    )
+
+
+def test_rules_tokens_drop_skips_when_missing() -> None:
+    # #18：tokens_per_s 无解析口径 → 恒「缺」，不误报
+    assert not any(alert.rule_id == "R-TPS-DROP" for alert in rules.evaluate([]))
+    values = [100.0, 100.0, 100.0, 40.0]
+    points = [{"tokens_per_s": v} for v in values]
+    alerts = rules.evaluate(points)
+    assert any(alert.rule_id == "R-TPS-DROP" for alert in alerts)
+
+
+# ---------------------------------------------------------------------------
+# append_signal：抑制窗口与 seq 单调
+# ---------------------------------------------------------------------------
+
+
+def test_append_signal_suppresses_same_dedup_key_within_window(tmp_path: Path) -> None:
+    moment = datetime(2026, 11, 15, 10, 0, 0, tzinfo=UTC)
+    assert monitor.append_signal(
+        tmp_path, "job-1", monitor.EVENT_ALERT,
+        {"signal": "loss_swing", "dedup_key": "loss_swing"},
+        dedup_key="loss_swing", now=moment,
+    )
+    # 5 分钟后同键：抑制（窗口 600s）
+    assert not monitor.append_signal(
+        tmp_path, "job-1", monitor.EVENT_ALERT,
+        {"signal": "loss_swing", "dedup_key": "loss_swing"},
+        dedup_key="loss_swing", now=moment + timedelta(seconds=300),
+    )
+    # 20 分钟后同键：窗口外，写第二行
+    assert monitor.append_signal(
+        tmp_path, "job-1", monitor.EVENT_ALERT,
+        {"signal": "loss_swing", "dedup_key": "loss_swing"},
+        dedup_key="loss_swing", now=moment + timedelta(seconds=1200),
+    )
+    rows = monitor._read_rows(monitor.signals_path(tmp_path, "job-1"))
+    assert [row["seq"] for row in rows] == [1, 2]
+
+
+def test_append_signal_dedup_key_scoped_per_event(tmp_path: Path) -> None:
+    moment = datetime(2026, 11, 15, 10, 0, 0, tzinfo=UTC)
+    assert monitor.append_signal(
+        tmp_path, "job-1", monitor.EVENT_ALERT,
+        {"dedup_key": "loss_swing"}, dedup_key="loss_swing", now=moment,
+    )
+    # 同 dedup_key 不同事件：不互相抑制
+    assert monitor.append_signal(
+        tmp_path, "job-1", monitor.EVENT_RETRY,
+        {"dedup_key": "loss_swing"}, dedup_key="loss_swing", now=moment,
+    )
+
+
+# ---------------------------------------------------------------------------
+# evaluate_job / poll：端到端（REQ-OPS-001：只产信号，绝不碰进程）
+# ---------------------------------------------------------------------------
+
+
+def test_evaluate_job_writes_alert_and_epoch_milestone(workspace: Path) -> None:
+    job = _make_running_job(workspace)
+    rows = [
+        {"loss": 2.0, "epoch": 0.4},
+        {"loss": 1.0, "epoch": 1.2},
+    ]
+    _write_metrics(workspace, job.id, rows)
+    written = monitor.evaluate_job(workspace, job, epochs=2.0)
+    signals = _signals(workspace, job.id)
+    assert written, "至少写下一批信号"
+    # epoch 跨过 1：epoch_done 一条；60% 跨过 50% 档：progress 一条
+    events = [row["event"] for row in signals]
+    assert monitor.EVENT_MILESTONE_EPOCH in events
+    assert monitor.EVENT_MILESTONE_PROGRESS in events
+    # 再跑一轮：同游标不重复播报（幂等）
+    monitor.evaluate_job(workspace, job, epochs=2.0)
+    events_second = [row["event"] for row in _signals(workspace, job.id)]
+    assert events_second.count(monitor.EVENT_MILESTONE_EPOCH) == 1
+
+
+def test_poll_emits_terminal_once_and_drops_from_tracked(workspace: Path) -> None:
+    job = _make_running_job(workspace)
+    first = monitor.poll(workspace)
+    assert first["evaluated"] >= 1
+    assert monitor._load_tracked(workspace) == [job.id]
+    jobs.mark_finished(workspace, job.id, 0)
+    second = monitor.poll(workspace)
+    assert second["terminals"] == 1
+    rows = _signals(workspace, job.id)
+    assert rows[-1]["event"] == monitor.EVENT_JOB_FINISHED
+    # 第三轮：已出跟踪清单，不重复补发
+    third = monitor.poll(workspace)
+    assert third["terminals"] == 0
+
+
+def test_poll_never_signals_processes(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """REQ-OPS-001：监控检出告警也绝不发信号/杀进程（R1）。"""
+    import os
+    import subprocess
+
+    job = _make_running_job(workspace)
+    _write_metrics(workspace, job.id, [{"loss": 2.0}, {"loss": 1.0},
+                                       {"loss": 2.0}, {"loss": 1.0},
+                                       {"loss": 2.0}, {"loss": 1.0},
+                                       {"loss": 2.0}, {"loss": 1.0},
+                                       {"loss": 2.0}])
+    kill_calls: list[tuple] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("monitor 调用了 subprocess")),
+    )
+    monitor.poll(workspace)
+    assert kill_calls == []
+    signals = _signals(workspace, job.id)
+    assert all(row["event"] != monitor.EVENT_HEAL_APPLIED for row in signals)

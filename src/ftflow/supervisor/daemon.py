@@ -23,7 +23,7 @@ from typing import Any
 
 from ftflow.core import jobs, runner
 from ftflow.core.errors import EXIT_CONFIG, FtwError
-from ftflow.supervisor import service
+from ftflow.supervisor import monitor, service
 
 STATE_PATH = "state/daemon.json"
 LOG_PATH = "state/logs/daemon.log"
@@ -329,6 +329,11 @@ def main(args: list[str]) -> int:
         while not _STOP:
             # reap 只把「进程已消失」的任务标失败，不碰活着的（R1）。
             service.reap(root)
+            # 监控评估（05-ops §3）：只产 findings/告警信号，不碰进程（REQ-OPS-001）。
+            try:
+                monitor.poll(root)
+            except Exception as exc:  # 监控故障不能拖垮 daemon 主循环
+                print(f"monitor 轮询失败：{exc}", file=sys.stderr)
             refresh(root)
             _wait_or_stop(POLL_INTERVAL_S)
     finally:
