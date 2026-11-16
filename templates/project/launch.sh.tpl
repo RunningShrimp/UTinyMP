@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 工程：{{NAME}}
-# 数据构建 + 训练启动。生成物，改 Spec 后由 ftflow 重新生成，不手改。
+# 数据构建 + 训练启动。生成物；再生成只出 diff / 写 <file>.ftflow-new，手改不会被静默覆盖，用 ftflow regenerate 裁决。
 set -euo pipefail
 cd "$(dirname "$0")"
 

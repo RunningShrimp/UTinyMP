@@ -59,7 +59,7 @@ Agent 只做「看懂数据、给策略、收集数据、报审批」，执行�
 
 **作为** 工程师，**我想** 让 Agent 看完画像告诉我 schema 判断与问题，**以便** 少走弯路。
 
-- Given `profile.json`，When `ftflow agent data cs-bot --source raw --dry-run`，Then 输出 `agent/proposals/cs-bot/schema-v1.yaml`：判断、置信度、证据（字段路径 + 样例）、待确认点。
+- Given `profile.json`，When ~~`ftflow agent data cs-bot --source raw --dry-run`~~ → `ftflow agent data cs-bot --dry-run`（2026-11-15，原因：按 ftflow --help 订正不可执行参数：agent data 只有 `--sources` 无 `--source`），Then 输出 `agent/proposals/cs-bot/schema-v1.yaml`：判断、置信度、证据（字段路径 + 样例）、待确认点。
 - Given 无 LLM key，Then 走确定性规则，仍产出该文件，标 `mode: rule`。
 
 #### US-AGENT-002 清洗策略生成（P0）

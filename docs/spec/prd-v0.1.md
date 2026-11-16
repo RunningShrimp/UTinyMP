@@ -190,7 +190,7 @@
 
 **作为** 工程师，**我想** 让 Agent 看完画像后告诉我这批数据属于哪种 schema、哪里不对，**以便** 少走弯路。
 
-- Given `profile.json`，When `ftflow agent data --source raw --dry-run`，Then 输出 `proposals/schema-v1.yaml`，含判断、置信度、证据（字段路径 + 样例）、需人工确认的点。
+- Given `profile.json`，When ~~`ftflow agent data --source raw --dry-run`~~ → `ftflow agent data <name> --dry-run`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：`<name>` 必填、只有 `--sources` 无 `--source`），Then 输出 ~~`proposals/schema-v1.yaml`~~ → `agent/proposals/<name>/schema-v1.yaml`（2026-11-15，原因：按 AGENTS.md §6.7 #7 订正路径，提案不落生成工程），含判断、置信度、证据（字段路径 + 样例）、需人工确认的点。
 - Given 未配置 LLM key，When 同上，Then 走确定性规则（字段名与结构匹配），仍产出同一文件，标 `mode: rule`。
 
 #### US-AGENT-002 清洗策略生成（P0）

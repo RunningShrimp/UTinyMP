@@ -80,6 +80,9 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 远端 agent 的 systemd 与 sudo | 目标机 gpu198，2026-11-06 复核：systemd 单元 active、/health ok、v0.1.0、python 3.14.4；真实远端机全链路验通（真引擎，CPU，不占 GPU）；linger 已开；sudo 可用（密码在 .env，不入库）；事件补发未做 | 注销重登看单元是否存活 | M5 收尾前 |
 | ModelScope 拉取 | PATH 上无 modelscope（训练 venv 里有，不在 PATH） | 装好 CLI 后 collect/pull | 首次收集前 |
 | 容器内训练 | 远端 CPU 真训练已跑通（训练镜像 `ftflow-train:0.1` 在目标机建，CPU torch + LLaMA-Factory）；CDI 已通（平台显式指 ~/.cdi 规格目录：podman 5.7 默认不搜家目录）；GPU 未验：NVIDIA 4070 Ti 被他人训练占着，AMD 核显 gfx1036 无 ROCm 矩阵乘内核（跑不了训练） | 卡空后用 CUDA 镜像 + `gpu: all` 跑 10 步，比对显存与吞吐 | 首轮真实 GPU 训练前 |
+| serve 生成物默认 adapter 路径 | `templates/project/serve/app.py.tpl` 写死 `ADAPTER = artifacts/adapters`，训练实际落 `artifacts/adapters/exp-NNN`（`runner.adapter_dir`）；默认 `ftflow serve` 预计加载失败；T-M1-19 冒烟未跑 serve，未修 | 生成工程后 `ftflow serve <name> --detach` + `curl -fsS http://127.0.0.1:8123/health`，核对 `adapter` 字段 | 11d 接线批前 |
+| 简报 how_to_verify 证据位置 | planner 合成的验收判据指向 `experiments/exp-NNN/summary.json`，但 loss 不在 summary.json（在训练日志 / train_report / `reports/evaluation.json`）；未修 | 生成简报后按判据里的路径实际读取，核对 loss 可见 | 11d 接线批前 |
+| local-training-smoke 旧布局实测 | `docs/guide/local-training-smoke.md` §3/§4 记录的扁平 `artifacts/adapters/` 与 `ftflow eval cs` 默认可用，是 per-exp 布局引入前的实测；本轮已按 §0.3 留痕，新布局未复跑 | 按新布局重跑 §3/§4 命令，核对 `artifacts/adapters/exp-NNN/` 与 eval 默认解析 | 首轮真实训练前 |
 
 ## 2 不可妥协底线
 

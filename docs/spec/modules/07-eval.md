@@ -42,7 +42,7 @@
 
 **作为** 工程师，**我想** 自动对比微调前后，**以便** 证明这次训练有用。
 
-- Given 已训 run 与 test 集，When `ftflow eval cs-bot --run exp-001 --compare-with-base`，Then 生成 `reports/evaluation.json`，含 loss / PPL、任务准确率与 F1、样本数、基座 vs 微调，并给 20 条抽样对照。
+- Given 已训 run 与 test 集，When ~~`ftflow eval cs-bot --run exp-001 --compare-with-base`~~ → `ftflow eval cs-bot --adapter artifacts/adapters/exp-001`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：eval 无 `--run` / `--compare-with-base`），Then 生成 `reports/evaluation.json`，含 loss / PPL、任务准确率与 F1、样本数、基座 vs 微调，并给 20 条抽样对照。
 - Given 启用 `--judge`，When 配置了 key 且加了 `--approve`，Then 额外写 LLM Judge 评分；缺 key 或未批准时标 `skipped`，不阻断。
 - Given 评测集与训练集重叠，Then 阻断并列出重叠样本 id，退出码 11。
 
@@ -50,7 +50,7 @@
 
 **作为** 工程师，**我想** 把结果直接发给同事，**以便** 不用解释 JSON。
 
-- Given `evaluation.json`，When `ftflow report cs-bot --run exp-001`，Then 生成 markdown（≤ 60 行）：结论、指标表、3 条失败样例。
+- Given `evaluation.json`，When ~~`ftflow report cs-bot --run exp-001`~~ → `ftflow report cs-bot`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：report 只收工程名），Then 生成 markdown（≤ 60 行）：结论、指标表、3 条失败样例。
 
 #### US-SWEEP-001 定义并执行 sweep（P1）
 
@@ -71,7 +71,7 @@
 
 **作为** 应用工程师，**我想** 训完就能起一个 HTTP 服务验证效果，**以便** 不用另写一套推理代码。
 
-- Given 训练完成，When `ftflow serve cs-bot --run exp-001 --port 8000`，Then 用生成的 `serve/app.py` 起 FastAPI，`GET /health` 返回 200。
+- Given 训练完成，When ~~`ftflow serve cs-bot --run exp-001 --port 8000`~~ → `ftflow serve cs-bot --port 8000`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：serve 无 `--run`），Then 用生成的 `serve/app.py` 起 FastAPI，`GET /health` 返回 200。
 - Given `POST /v1/chat/completions`，When 传一条消息，Then 返回补全，响应含 `model` 与 `usage`。
 - Given 显存不足，When 起服，Then 报 `OOM_SERVE`，提示改用量化或 CPU，退出码 9。
 

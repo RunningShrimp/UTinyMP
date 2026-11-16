@@ -89,9 +89,9 @@
 | --- | --- | --- |
 | 会话 | `GET/POST /api/conversations`、`GET /{cid}`、`POST /{cid}/messages`、`POST /{cid}/approvals/{aid}`、`GET /{cid}/events`（SSE） | 1 |
 | 计划/数据 | `POST/GET /projects/{name}/plans`、`POST .../plans/{id}/confirm`、`POST /datasets/searches`、`GET .../searches/{id}`、`POST .../searches/{id}/selections`、`POST /datasets/collect`（需审批回 409+原因）、`POST /datasets/splits`、`GET /datasets/versions`、`POST /audits` | 2 |
-| 选型 | `GET /projects/{name}/recommend`（只读，供 GUI 默认值与 `ftflow select --dry-run`）、`POST /projects/{name}/recommend/apply`（写推荐值，需 `Idempotency-Key`） | 3 |
+| 选型 | `GET /projects/{name}/recommend`（只读，供 GUI 默认值与 `ftflow select <name>` 缺省 dry-run）、`POST /projects/{name}/recommend/apply`（写推荐值，需 `Idempotency-Key`） | 3 |
 | 代码 | `GET /projects/{name}/files`（树+FileState）、`GET /projects/{name}/files/{path}`（只读）、`POST /projects/{name}/regenerate/resolve`、`GET /projects/{name}/drift`、`POST /projects/{name}/drift/resolve` | 4 |
-| 部署监控 | `POST /projects/{name}/deploy`、`GET /projects/{name}/jobs/{job_id}/events`（SSE）、`POST .../jobs/{job_id}/heal/decision` | 5 |
+| 部署监控 | `POST /projects/{name}/deploy`、`GET /projects/{name}/jobs/{job_id}/events`（SSE）、`POST .../jobs/{job_id}/heal/decision` —— **均未实现 / 11d 接线批**（2026-11-15 复核：`api/app.py` 44 条路由无此三条；`10-plan-m1.md` §5 的 11d backlog 第 2/5/6 条） | 5 |
 
 ### 4.4 事件清单（`<domain>.<subject>.<action>`，载荷只放值类型与 ID）
 
@@ -100,7 +100,7 @@
 - 数据：`data.search.started|completed`、`data.candidate.selected`、`data.collect.approval_required|completed`、`data.split.proposed|applied|rejected`、`audit.leakage.passed|failed`
 - 执行：`train.milestone.epoch_done|progress`、`train.alert.metric`、`train.heal.applied|approval_required`、`train.retry.scheduled`、`job.finished|failed|lost`
 
-### 4.5 Spec 变更清单（全部向后兼容：旧 YAML 缺省合法；统一升 DSL 小版本 + schema 快照 + ADR-0015）
+### 4.5 Spec 变更清单（全部向后兼容：旧 YAML 缺省合法；~~统一升 DSL 小版本~~ → apiVersion 恒为 `ftflow/v1`，扩展只走可选段 + schema 快照，不升版本（2026-11-15，原因：`core/spec.py` 的 apiVersion 为 `Literal["ftflow/v1"]`，全仓无 DSL 版本字段与迁移函数）；ADR-0015）
 
 | 变更 | 内容 | 阶段 |
 | --- | --- | --- |
@@ -153,7 +153,7 @@ sequenceDiagram
 
 | 期 | 内容 | 依赖 | 验收 |
 | --- | --- | --- | --- |
-| **11a 选择器与硬件（建议 M9）** | `hardware.py` + `selector.py` + Spec 字段（§4.5 前三项）+ adapter 能力表落成数据 + `GET /recommend` + CLI `select --dry-run` + GUI 表单默认值 | 无（独立可交付，GUI/YAML 立即受益） | 03 稿 GWT（REQ-SEL-001~006） |
+| **11a 选择器与硬件（建议 M9）** | `hardware.py` + `selector.py` + Spec 字段（§4.5 前三项）+ adapter 能力表落成数据 + `GET /recommend` + CLI `select <name>`（缺省 dry-run，`--apply` 才写 Spec）+ GUI 表单默认值 | 无（独立可交付，GUI/YAML 立即受益） | 03 稿 GWT（REQ-SEL-001~006） |
 | **11b 数据阶段（建议 M10）** | `planner.py` 计划产物 + `search.py` + `split_proposal` + apply 构建后自动审计 + API 接线 | 无（复用现有 proposals/collect/audit） | 02 稿 GWT（REQ-DATA-101~105、REQ-TASK-001） |
 | **11c 修改回路（建议 M11）** | `edits.py` + `drift.py` + `code_proposals.py` + regenerate resolve + `ProjectCodePage`（D5：配置表单全量读写、代码只读/diff、确认卡片支持「编辑后确认」；白名单文件受控编辑器排 v1.5） | 11a（SPEC_PARAM_MAP 同源） | 04 稿 GWT（REQ-EDIT-001~006） |
 | **11d 部署监控修复（建议 M12）** | `orchestrate.py` + `monitor.py` + `rules.py` + 事件流 SSE + 对话回填格式；远端资源指标 P2 | 11a（target 绑定）、11b（数据就绪预检） | 05 稿 GWT（REQ-OPS-001~006） |
@@ -168,7 +168,7 @@ sequenceDiagram
 | ADR | 决策 | 触发原因 |
 | --- | --- | --- |
 | ADR-0014 | 会话域：`state/chat.db`（SQLite）状态机 + SSE 推流选型 | 新公共契约（会话状态、事件名） |
-| ADR-0015 | Spec 扩展：`task.brief` / `lora` / `efficiency` / `precision` / `target`，DSL 小版本 + 迁移说明 | §3.2 #4 schema 变更 |
+| ADR-0015 | Spec 扩展：`task.brief` / `lora` / `efficiency` / `precision` / `target`，~~DSL 小版本 + 迁移说明~~ → apiVersion 恒为 `ftflow/v1`，扩展只走可选段 + 快照，不升版本（2026-11-15，原因见 §4.5） | §3.2 #4 schema 变更 |
 | ADR-0016 | planner 的 LLM provider：复用 `DistillSpec.teacher` vs 独立 `chat.provider`；rule 模式先行 | 新依赖边界（§3.5 #2） |
 | ADR-0017 | 生成物修改回路：edits 基线 `baseline.json`、`FileState`、`keep_mine/adopted`、禁改清单 | 修订 §3.6 生成物契约 |
 | ADR-0018 | `build_data` split strategy 扩展 + 迁移 | 生成物契约变更 |

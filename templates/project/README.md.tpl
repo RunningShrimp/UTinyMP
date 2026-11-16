@@ -34,7 +34,7 @@ experiments/          每次运行的产物
 
 ## 改配置
 
-改 `project.yaml` 后重跑 `python build_data.py`；配方由 `ftflow` 重新生成时覆盖，不手改。
+改 `project.yaml` 后重跑 `python build_data.py`；配方再生成只出 diff / 写 `<file>.ftflow-new`，手改不会被静默覆盖；用 `ftflow regenerate` 查看并裁决。
 训练超参在 `training.hyperparameters`，引擎私有参数放 `training.backend_options`。
 
 ## 独立运行契约（G1–G5）

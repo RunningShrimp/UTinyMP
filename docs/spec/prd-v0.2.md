@@ -325,7 +325,7 @@ Agent 属于平台控制面：它读工程、出提案、写审计，但运行�
 
 **作为** 工程师，**我想** 让 Agent 看完画像告诉我 schema 判断与问题，**以便** 少走弯路。
 
-- Given `profile.json`，When `ftflow agent data cs-bot --source raw --dry-run`，Then 输出 `agent/proposals/cs-bot/schema-v1.yaml`：判断、置信度、证据（字段路径 + 样例）、待确认点。
+- Given `profile.json`，When ~~`ftflow agent data cs-bot --source raw --dry-run`~~ → `ftflow agent data cs-bot --dry-run`（2026-11-15，原因：按 ftflow --help 订正不可执行参数：agent data 只有 `--sources` 无 `--source`），Then 输出 `agent/proposals/cs-bot/schema-v1.yaml`：判断、置信度、证据（字段路径 + 样例）、待确认点。
 - Given 无 LLM key，Then 走确定性规则，仍产出该文件，标 `mode: rule`。
 
 #### US-AGENT-002 清洗策略生成（P0）
@@ -440,7 +440,7 @@ Agent 属于平台控制面：它读工程、出提案、写审计，但运行�
 
 **作为** 工程师，**我想** 自动对比微调前后，**以便** 证明这次训练有用。
 
-- Given 已训 run 与 test 集，When `ftflow eval cs-bot --run exp-001 --compare-with-base`，Then 生成 `reports/evaluation.json`，含 loss / PPL、任务准确率与 F1、样本数、基座 vs 微调，并给 20 条抽样对照。
+- Given 已训 run 与 test 集，When ~~`ftflow eval cs-bot --run exp-001 --compare-with-base`~~ → `ftflow eval cs-bot --adapter artifacts/adapters/exp-001`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：eval 无 `--run` / `--compare-with-base`），Then 生成 `reports/evaluation.json`，含 loss / PPL、任务准确率与 F1、样本数、基座 vs 微调，并给 20 条抽样对照。
 - Given 启用 `--judge`，When 配置了 key 且加了 `--approve`，Then 额外写 LLM Judge 评分；缺 key 或未批准时标 `skipped`，不阻断。
 - Given 评测集与训练集重叠，Then 阻断并列出重叠样本 id，退出码 11。
 
@@ -448,7 +448,7 @@ Agent 属于平台控制面：它读工程、出提案、写审计，但运行�
 
 **作为** 工程师，**我想** 把结果直接发给同事，**以便** 不用解释 JSON。
 
-- Given `evaluation.json`，When `ftflow report cs-bot --run exp-001`，Then 生成 markdown（≤ 60 行）：结论、指标表、3 条失败样例。
+- Given `evaluation.json`，When ~~`ftflow report cs-bot --run exp-001`~~ → `ftflow report cs-bot`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：report 只收工程名），Then 生成 markdown（≤ 60 行）：结论、指标表、3 条失败样例。
 
 ### 8.11 推理服务（SERVE）
 
@@ -456,7 +456,7 @@ Agent 属于平台控制面：它读工程、出提案、写审计，但运行�
 
 **作为** 应用工程师，**我想** 训完就能起一个 HTTP 服务验证效果，**以便** 不用另写一套推理代码。
 
-- Given 训练完成，When `ftflow serve cs-bot --run exp-001 --port 8000`，Then 用生成的 `serve/app.py` 起 FastAPI，`GET /health` 返回 200。
+- Given 训练完成，When ~~`ftflow serve cs-bot --run exp-001 --port 8000`~~ → `ftflow serve cs-bot --port 8000`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：serve 无 `--run`），Then 用生成的 `serve/app.py` 起 FastAPI，`GET /health` 返回 200。
 - Given `POST /v1/chat/completions`，When 传一条消息，Then 返回补全，响应含 `model` 与 `usage`。
 - Given 显存不足，When 起服，Then 报 `OOM_SERVE`，提示改用量化或 CPU，退出码 9。
 
@@ -659,7 +659,7 @@ GUI 是控制面的一个客户端：`ftflow web` 起本地服务，React 只渲
 
 #### US-UI-001 启动与访问（P0）
 
-- Given `ftflow web --port 8787`，When 启动，Then 打印 URL 与一次性 token；默认只绑 127.0.0.1，`--allow-remote` 才绑 0.0.0.0 并要求 token。
+- Given `ftflow web --port 8787`，When 启动，Then 打印 URL；默认只绑 127.0.0.1，~~`--allow-remote` 才绑 0.0.0.0 并要求 token~~ → 非本机监听用 `--host 0.0.0.0 --token <token>`（2026-11-15，原因：按 ftflow --help 订正不可执行参数：web 只有 `--host` / `--port` / `--token` / `--static`，无 `--allow-remote`，也不自动生成一次性 token）。
 - Given 打开首页，Then 首屏 2 秒内出现工程列表；未带 token 的请求返回 401。
 
 #### US-UI-002 工程与数据（P0）
@@ -699,13 +699,13 @@ GUI 是控制面的一个客户端：`ftflow web` 起本地服务，React 只渲
 3. 看 `reports/generation.md` 与 `reports/profile.json`
 4. `ftflow agent data cs-bot --plan` → `agent/proposals/cs-bot/cleaning-v1.yaml` + diff
 5. 改两处阈值，`ftflow agent apply cs-bot cleaning-v1.yaml`
-6. `ftflow data build cs-bot` → `datasets/processed/v001`
-7. `ftflow run cs-bot --smoke`（本机 M4），再 `--target gpu-01`（真训）
-8. `ftflow status --watch` / `ftflow logs -f`
-9. `ftflow eval cs-bot --run exp-001 --compare-with-base`
-10. `ftflow serve cs-bot --run exp-001 --port 8000`
+6. ~~`ftflow data build cs-bot`~~ → `ftflow run cs-bot`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：`data` 只有 `profile`，数据构建走 `run`）；产出 `datasets/processed/v001`
+7. ~~`ftflow run cs-bot --smoke`~~ → `ftflow run cs-bot --container`（2026-11-15，原因：按 ftflow --help 订正不可执行参数：`run` 只有 `--detach` / `--container`）；真训用 `ftflow train cs-bot --target gpu-01`（`--target` 属 `train`）
+8. `ftflow status --watch` / ~~`ftflow logs -f`~~ → `ftflow logs <job-id> -f`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：`job_id` 是必填位置参数）
+9. ~~`ftflow eval cs-bot --run exp-001 --compare-with-base`~~ → `ftflow eval cs-bot --adapter artifacts/adapters/exp-001`（2026-11-15，原因：按 ftflow --help 订正不可执行命令）
+10. ~~`ftflow serve cs-bot --run exp-001 --port 8000`~~ → `ftflow serve cs-bot --port 8000`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：serve 无 `--run`）
 11. `ftflow export cs-bot --to ../cs-bot-standalone`
-12. `ftflow verify ../cs-bot-standalone --standalone`
+12. ~~`ftflow verify ../cs-bot-standalone --standalone`~~ → `ftflow verify cs-bot --standalone`（2026-11-15，原因：按 ftflow --help 订正不可执行命令：`verify` 的 name 会拼成 `root/projects/name`，外部路径不是工程名）
 
 ### 9.2 入口 C：有代码
 
@@ -951,7 +951,7 @@ serve: {enabled: true, runtime: fastapi, max_batch_size: 1}
 | 远端环境差异（系统/驱动/podman 版本） | agent 装不上或容器起不来 | deploy 分层预检；给最小系统矩阵 |
 | SSH 凭据泄露 | 安全事件 | key 优先；密码只进 keyring；token 600；agent 只绑 localhost |
 | agent 与控制面版本错配 | 派发失败 | 版本握手，不兼容拒绝派发并给升级命令 |
-| GUI 暴露到公网 | 未授权访问 | 默认 127.0.0.1；`--allow-remote` 显式开启且校验 token |
+| GUI 暴露到公网 | 未授权访问 | 默认 `--host 127.0.0.1`；非本机监听须 `--host 0.0.0.0 --token <token>` 并校验 token（~~`--allow-remote` 显式开启~~ 作废，2026-11-15，原因：按 ftflow --help 订正不可执行参数） |
 | 前端复制业务规则 | 两端行为漂移 | 前端只渲染 API；e2e 对同一操作断言 CLI 与 GUI 结果一致 |
 
 ## 15 决策记录

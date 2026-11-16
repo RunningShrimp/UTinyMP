@@ -22,7 +22,7 @@
 ## 1 批次 0：前置（不写业务代码）
 
 - **T-M1-01 定稿 ADR-0014 会话域**。新建 `docs/adr/0014-chat-session-store-and-sse.md`。依赖：无。REQ：REQ-M1-001/002。验收：首行 `REQ:`、状态「已接受」；决策写明 chat.db 独立于 jobs.db（开放问题 #2 关闭）、**四表**含 chat_events（07 稿修订 #1）、双轨存储裁决（00-overview §4.1）、SSE 游标=`chat_events.seq`（09 稿修订 #2）、SSE 而非 WebSocket 的理由（01-conversation §5）、planner 不直连 supervisor 的注入口径（REQ-M1-008）。参考：07 §6/§7、09 §1。档位 S。
-- **T-M1-02 定稿 ADR-0015 Spec 扩展**。新建 `docs/adr/0015-spec-task-brief-extension.md`。依赖：T-M1-01。REQ：G-CHAT-003。验收：含 `task.brief` 四字段定义、DSL 小版本号、旧 YAML 缺省合法的迁移函数说明、schema 快照更新计划；写明 M1 同时写 `metadata.goal`/`model.id` 保持旧字段兼容（08 R2'）。参考：00-overview §4.5、01-conversation §3.3、08 §0。档位 S。
+- **T-M1-02 定稿 ADR-0015 Spec 扩展**。新建 `docs/adr/0015-spec-task-brief-extension.md`。依赖：T-M1-01。REQ：G-CHAT-003。验收：含 `task.brief` 四字段定义、~~DSL 小版本号~~ → apiVersion 恒为 `ftflow/v1`，扩展只走可选段 + 快照，不升版本（2026-11-15，原因：`core/spec.py` 的 apiVersion 为 `Literal["ftflow/v1"]`，全仓无 DSL 版本字段与迁移函数）、旧 YAML 缺省合法（无迁移函数）的说明、schema 快照更新计划；写明 M1 同时写 `metadata.goal`/`model.id` 保持旧字段兼容（08 R2'）。参考：00-overview §4.5、01-conversation §3.3、08 §0。档位 S。
 - **T-M1-03 定稿 ADR-0016 planner LLM provider**。新建 `docs/adr/0016-planner-llm-provider.md`。依赖：无。REQ：REQ-M1-003。验收：决策取「rule 先行 + ChatBackend Protocol 双模式（签名以 08 §3 为准）」，**写明 provider 复用 `DistillSpec.teacher` 口径（不另设 chat.provider 段）**、未配置/调用失败/显式指定三条件的行为分界（08 §3）、llm 占位的错误码、M1 不引新依赖（§5.1 #5）、CodeChangeProposer 接入点留待 11c（开放问题 #13）。参考：06-product D4、00-overview §8 #1、08 §3。档位 S。
 - **T-M1-04 拆模块 spec**。新建 `docs/spec/modules/11-chat.md`（只写目标/范围/接口/验收，§6.4），修改 `docs/spec/modules/README.md`（索引表加 11 行 + mermaid 图加节点）。依赖：T-M1-01~03。REQ：REQ-M1-009。验收：README 索引行指向 11-chat.md；11-chat.md 含 G-CHAT/REQ-M1 与批次映射表，并标注 M1=11e 提前、11a–d 后续。参考：00-overview §6、modules/README「怎么用」。档位 S。
 - **T-M1-05 契约冻结点评审**。修改 `docs/design/agent-workflow/00-overview.md`（状态行改「已评审 2026-11-12」）+ `docs/spec/modules/11-chat.md` 增「冻结契约」小节，清单七项：①五条路由；②四个 SSE 事件名；③消息 `content_json` 形状（09 §2）；④审批 payload 六种 kind（09 §3）；⑤SSE 帧格式与 Last-Event-ID 补发语义（09 §6）；⑥**chat.db 四表 DDL（09 §1）**；⑦**会话域错误码 30/31/32 + 专用 URN（09 §7）**。评审由换上下文只读 agent 执行，输出 PASS/FAIL（§6.6 #2）。依赖：T-M1-04。REQ：REQ-M1-009。验收：00-overview 状态行更新；评审 PASS 记录落 11-chat.md。参考：09-contracts 全文。档位 S。
@@ -102,7 +102,7 @@ G-CHAT-004 移 11b，不列此表；其余逐行预填取法，验收时填「�
 2. Spec 扩展 `precision/lora/efficiency/target` + ADR-0015 增补｜ADR-0015｜03 §4、00 §4.5
 3. `core/selector.py` 规则引擎（rule_id+算式）｜1、2｜03 §3
 4. adapter 能力表落数据｜3｜03 §1、模块 05
-5. `GET /projects/{name}/recommend` + `ftflow select --dry-run`｜3｜03 §4
+5. `GET /projects/{name}/recommend` + `ftflow select <name>`（缺省 dry-run，`--apply` 才写 Spec）｜3｜03 §4｜**已落地**（2026-11-15：GET 路由见 `api/app.py:1233`；`select` 只注册 `name` / `--target` / `--apply`，见 `cli/main.py:164-171`）
 6. GUI 表单默认值接线（D5）｜5｜03 §5
 7. 未知硬件降级口径裁决（开放问题 #10）｜1｜03 §8
 8. 显存公式用历史 vram.json 校准（#12）｜3、5｜03 §3

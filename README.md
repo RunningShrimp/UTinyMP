@@ -102,7 +102,7 @@ agent 自报**代码指纹**（`ftflow/agent/` 子树的内容哈希）：版本
 
 ```bash
 uv run ftflow run demo --detach                 # 丢到后台
-uv run ftflow status                            # 任务表：阶段、步数、loss、退出码
+uv run ftflow status                            # 任务表：阶段、步数、loss、显存、退出码
 uv run ftflow status --watch                    # 持续刷新任务表，Ctrl-C 退出
 uv run ftflow logs <job-id> -f                  # 跟日志新行，任务结束就自己收
 uv run ftflow daemon start                      # 常驻 supervisor：接管在跑的任务
@@ -110,8 +110,8 @@ uv run ftflow daemon status                     # PID、托管任务数、容器
 uv run ftflow daemon stop                       # 只停 supervisor，在跑的任务不受影响
 ```
 
-`ftflow status` 的 `STEP`/`LOSS` 列与 `--json` 里的 `metrics` 都从引擎日志解析：
-阶段、步数、loss、lr、epoch、已跑秒数与 ETA。显存没有——引擎日志里没这项数据，不猜。
+`ftflow status` 的 `STEP`/`LOSS`/`lr`/`epoch`/耗时/`ETA` 列与 `--json` 里的 `metrics` 来自引擎日志；
+`VRAM(MiB)` 与 GUI 的显存折线来自 nvidia-smi 采样，无卡或未采样时显示 `—`，不猜。
 
 supervisor 被误杀（`kill -9`）后再 `ftflow daemon start`：它会扫 `state/` 重新接管，
 **已在跑的容器不重启**，只重新挂心跳。
@@ -140,9 +140,9 @@ uv run ftflow project unarchive demo            # 取消归档标记（tag 保�
 ```bash
 uv run ftflow new demo --data raw.jsonl        # 导入数据并自动出画像
 uv run ftflow data profile demo                # 数据变了就刷新画像
-uv run ftflow agent data demo --dry-run        # schema 提案 → proposals/schema-v1.yaml
-uv run ftflow agent data demo --plan           # 清洗提案 + diff → proposals/cleaning-v1.yaml
-uv run ftflow agent apply demo proposals/cleaning-v1.yaml   # 确认后落管线并重建数据
+uv run ftflow agent data demo --dry-run        # schema 提案 → agent/proposals/demo/schema-v1.yaml
+uv run ftflow agent data demo --plan           # 清洗提案 + diff → agent/proposals/demo/cleaning-v1.yaml
+uv run ftflow agent apply demo cleaning-v1.yaml            # 确认后落管线并重建数据
 ```
 
 按清单收集数据来源（本地目录 / HTTP URL / ModelScope id）：
@@ -155,10 +155,11 @@ uv run ftflow agent data demo --collect --approve   # 单次 > 2 GB 或付费来
 
 收集只拉齐并登记，**不自动删重复行**：跨来源重复率写进 `reports/collect.json`，删哪部分由人决定。
 
-提案落在 `proposals/`，每条结论都带证据路径（`源文件:行号#字段路径`）；含删除类步骤时标
+提案落在 workspace 的 `agent/proposals/<name>/`，每条结论都带证据路径（`源文件:行号#字段路径`）；含删除类步骤时标
 `requires_approval: true` 并给影响行数估算。提案**不执行**；`agent apply` 才执行，而且要先
 人工确认（或 `--yes`）：改前留快照（旧 Spec、旧管线、旧数据集），改后写审计
-`experiments/agent/audit.jsonl`（提案 id、批准时间、命令、产物哈希）。
+`agent/audit/demo.jsonl`（提案 id、批准时间、命令、产物哈希）。
+提案 / 审计 / 快照都写在 workspace 的 `agent/`，不落生成工程（G6，见 AGENTS.md §6.7 #7/#8、ADR-0004）。
 
 对话式工作流（M1，规格与冻结契约见 [docs/spec/modules/11-chat.md](docs/spec/modules/11-chat.md)）：对话框里描述训练诉求，agent 走「澄清 → 简报确认 → 工程生成 → 部署起训」最小闭环，审批红线与 CLI 完全一致。
 
@@ -177,6 +178,8 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 ```
 
 `ftflow web` 自动托管仓库里的 `web/dist`；也可用 `--static <dir>` 指定。没构建时只提供 API。
+dev 模式（`pnpm -C web dev`）必须 `ftflow web --port 8010`：`web/vite.config.ts` 把 `/api` 固定代理到 8010，
+不带 `--port 8010` 时 `ftflow web` 默认监听 8000，代理会指向一个没有监听的端口。
 控制台能看工程、Spec 与任务，也能一键启动（数据构建 / 训练）、停止任务、SSE 实时跟日志；
 每个按钮都给出等价 CLI 命令预览。危险动作（删数据、批量付费生成）仍走 CLI 审批。
 
@@ -184,7 +187,7 @@ pnpm -C web dev                         # 可选：http://127.0.0.1:5173，热�
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `select [--target] [--dry-run]` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `select [--target] [--apply]` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
 
 ## 开发
 

@@ -1,18 +1,19 @@
 # 09 · 对话式训练工作流 · 接口与数据契约细化稿
 
 > 日期 2026-11-12｜状态：~~设计稿 · 待评审~~ → 已评审收口（2026-11-13）｜上游：[00-overview.md](00-overview.md)（§4 为契约基线）、[01-conversation.md](01-conversation.md)、[05-ops.md](05-ops.md)
+> 2026-11-15 复核：§5 末尾的 `POST /projects/{name}/deploy` 请求/响应示例为**待实现口径（11d 接线批）**，`api/app.py` 44 条路由中尚无该路由；本文件不新建路由、不改既有路由字符串。
 > 格式对齐：Problem Details 与 SSE 照 `src/ftflow/api/app.py`；CLI 信封 `{ok, code, message, hint, data}` 照 `src/ftflow/cli/main.py`；DDL/幂等表/审计行范式照 `src/ftflow/core/jobs.py`。公共契约（schema、事件名、错误码）只在本文件一处定义，实现后进 OpenAPI/schema 快照测试。
 
 ## 0 对总览的修订
 
 | # | 修订 | 原因 |
 | --- | --- | --- |
-| 1 | 总览 §4.2 注册表补 `code.generate`（01 稿 §4 已有、总览表漏收）；注册表为 **22 个命名工具**（以 §4 表为准，不再按行数计数） | M1 清单要求；与 `code.propose/apply`（增量改码，11c）区分 |
+| 1 | 总览 §4.2 注册表补 `code.generate`（01 稿 §4 已有、总览表漏收）；注册表为 ~~22 个命名工具~~ → 20 个已注册 + 2 个后续（2026-11-15，实测 `agent/tools.py` 的 20 个 `TOOL_*`；同 00-overview §10 #6 与本文 §4） | M1 清单要求；与 `code.propose/apply`（增量改码，11c）区分 |
 | 2 | SSE 游标统一为 `chat_events.seq`（审计行即事件日志），`messages.seq` 仅是消息序号；G-CHAT-006「按 seq 补发」以此为准 | 01 稿写「messages.seq 是 SSE 游标」，但 `chat.state.changed` 等事件并无消息行，单游标要求事件表自带 seq |
 | 3 | SSE 帧引入标准 `event:`/`id:` 头，扩展 `app.py` 现行 `_sse`（仅 `data:` 行）；既有日志流帧**不变** | 13 个事件名靠 `event:` 区分，前端不必解析载荷判型 |
 | 4 | `FtwError` 新增会话域码 30/31/32 与三个专用 URN（仿 host-key 专用 URN 先例） | 现有 PROBLEM_TYPES 按状态码分类，会话域需要稳定类别 |
 | 5 | `content_json` 只存协议对象的 `content` 字段；`{seq, role, type, content, refs, ts}` 是 Repository 拼装的协议视图，不是存储视图 | 01 §3.2 的统一形状按列拆存后避免 seq/时间双写 |
-| 6 | 项目部署预检失败（码 10）HTTP 映射 **422 + `checks[]` 扩展字段**；远端环境预检沿既有 `_target_failure` → 507 | 预检结果是字段级可修复清单，属 validation 语义 |
+| 6 | 项目部署预检失败（码 10）HTTP 映射 **422 + `checks[]` 扩展字段**；远端环境预检沿既有 `_target_failure` → 507 | 预检结果是字段级可修复清单，属 validation 语义；**未实现 / 11d 接线批**：`POST /projects/{name}/deploy` 生产零接线，`422 + checks[]` 属待实现口径，现行 507 为既有远端预检 |
 
 ## 1 chat.db 完整 DDL（`<workspace>/state/chat.db`，SQLite WAL）
 
@@ -167,11 +168,11 @@ Idempotency-Key: <必填，1..64 字符>
 | `data.split.propose` | `{project: NAME, strategy: 四值枚举, ratios: {train, valid, test}, key_field: str\|None}` | `{proposal_id, path, preview_counts: {train, valid, test}}` | ratios 和≠1 → 422；只写提案 | 后续里程碑 |
 | `data.apply` | `{proposal_id: str, project: NAME, yes: bool=False, idempotency_key: KEY}` | `{audit_ref, snapshot_ref, version: "vNNN", job_id, leakage: {ok, overlaps}}` | 未确认 → 码 6；重叠≠0 → 码 11（fail-closed，R2）；scope=`apply:{name}:{proposal_id}` | 后续里程碑 |
 | `audit.run` | `{project: NAME, require_splits: bool=True, threshold: float 0..1}` | `{ok, checked: {train, valid, test}, overlaps: [str], report_ref}` | 缺分片且 require → 码 11；只读+写 reports/leakage.json | 后续里程碑 |
-| `selector.recommend` | `{project: NAME\|None, brief: Brief\|None, method_prefs: [full\|lora\|qlora]\|None, target: str\|None, precision_pref: bf16\|fp16\|None}` | `{candidates: [{model, method, precision, vram_est_mib, formula, rule_id, reasons[]}], recommended_index}` | project/brief 二选一；纯函数 | 后续里程碑 |
+| `selector.recommend` | `{project: NAME\|None, brief: Brief\|None, method_prefs: [full\|lora\|qlora]\|None, target: str\|None, precision_pref: bf16\|fp16\|None}` | `{candidates: [{model, method, precision, vram_est_mib, formula, rule_id, reasons[]}], recommended_index}` | project/brief 二选一；纯函数 | **未注册**（2026-11-15 复核：`agent/tools.py` 无对应 `TOOL_*`）；后续里程碑 |
 | `code.propose` | `{project: NAME, instruction: str 1..2000, files: [str]\|None, base_rev: str\|None}` | `{proposal_id, files: [{path, action}], diff_ref, preflight: {verify_ok: bool}}` | 预检 verify 只读跑；不落盘 | 后续里程碑 |
 | `code.apply` | `{proposal_id: str, project: NAME, yes: bool=False, idempotency_key: KEY}` | `{applied: [{path, action}], verify: {ok}, rolled_back: bool}` | verify 不过整体回滚；scope=`apply_code:{name}:{proposal_id}` | 后续里程碑 |
 
-## 5 API 请求/响应示例（严格对齐 `api/app.py` 既有写法）
+## 5 API 请求/响应示例（格式对齐 `api/app.py` 既有写法；路由清单以现状为准，§5 末有未实现标记）
 
 **会话域**（五条路由，总览 §4.3）：
 
@@ -226,7 +227,7 @@ Idempotency-Key: apr-9f3c21ab-decide
  "instance": "/api/conversations/conv-20261112-100001-0a3f/approvals/apr-9f3c21ab"}
 ```
 
-SSE 订阅见 §6。**deploy 幂等**（M1）：
+SSE 订阅见 §6。**deploy 幂等 —— 未实现 / 11d 接线批**：以下整段 `POST /api/projects/{name}/deploy` 请求/响应示例是**待实现口径，不是现行 API 契约**（2026-11-15 复核：`api/app.py` 44 条路由中无该路由；`GET .../jobs/{job_id}/events` 与 `POST .../heal/decision` 同样未接线，见 `10-plan-m1.md` §5 的 11d backlog 第 2/5/6 条）。`deploy/orchestrate.py` 的六项预检与幂等派发是 `05-ops.md` §2 已声明的分期交付「11d 接线批」，生产零接线；唯一含 deploy 的现存路由是 `POST /api/targets/{alias}/deploy`（装 agent），语义不同。本节不新建路由、不改既有路由字符串。
 
 ```http
 POST /api/projects/cls-addr/deploy HTTP/1.1
@@ -255,6 +256,8 @@ Idempotency-Key: deploy-cls-addr-local-01
  "detail": "工程 cls-addr 已有在跑任务 job-20261112-100500-77c1（running），GPU 训练独占",
  "instance": "/api/projects/cls-addr/deploy"}
 ```
+
+> 以上 202/200/409 响应均为「未实现 / 11d 接线批」的待实现口径；现行 `api/app.py` 无可调用的 `/projects/{name}/deploy` 路由。
 
 ## 6 SSE 事件帧
 

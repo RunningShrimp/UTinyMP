@@ -223,7 +223,7 @@ class ChatBackend(Protocol):
 | ADR | 决策 | 理由 | 替代方案（未采用） | 影响范围 |
 | --- | --- | --- | --- | --- |
 | 0014 | 会话域：独立 `state/chat.db`（SQLite WAL，conversations/messages/approvals/chat_events 四表）+ SSE 推流 | 消息要 seq 游标做断线补发（文件做不到）；产物文件即事实源（§3.5 #4） | 并入 jobs.db / Postgres / WebSocket | core/chat.py、api 会话路由、web/lib/chat.ts |
-| 0015 | Spec 扩展 `task.brief`/`lora`/`efficiency`/`precision`/`target`，DSL 小版本 + 旧 YAML 缺省合法 + schema 快照 | §3.2 #4：向后兼容扩展不需要迁移函数 | 升大版本强制迁移 | core/spec.py、generator、三入口 schema |
+| 0015 | Spec 扩展 `task.brief`/`lora`/`efficiency`/`precision`/`target`，~~DSL 小版本~~ → apiVersion 恒为 `ftflow/v1`，扩展只走可选段 + 快照，不升版本（2026-11-15，原因：`core/spec.py` 无 DSL 版本字段与迁移函数）+ 旧 YAML 缺省合法 + schema 快照 | §3.2 #4：向后兼容扩展不需要迁移函数 | 升大版本强制迁移 | core/spec.py、generator、三入口 schema |
 | 0016 | `ChatBackend` Protocol，rule 先行；LLM provider 复用 `DistillSpec.teacher` 口径，不另设 `chat.provider` | 无 key 可全流程（D4）；教师配置已有 base_url/api_key_env/预算字段可复用 | 独立 chat.provider 段 / LLM 驱动 | agent/planner.py、runtime/distill 的 provider 代码 |
 | 0017 | 生成物修改回路：`agent/edits/<name>/baseline.json` 基线、`FileState` 五分类、`keep_mine→adopted`、`FORBIDDEN_FILES` 禁改清单、lock 归生成器独占 | 没有 baseline 三方对比无 base；禁改清单守住不可变产物（§6.7 #2） | 文件系统 watch / 自动三方合并 | core/edits.py、core/drift.py、regenerate resolve、ProjectCodePage |
 | 0018 | `build_data` split 扩展 `strategy/key_field/ratios`，`strategy: random` 与现行为逐字节等价，版本化走 dataset.yaml 既有字段 | 生成物契约变更必须走 §3.2 #4 + 契约测试 | 新写独立切分器 | templates/project/build_data.py.tpl、proposals.split_proposal、apply |
@@ -237,7 +237,7 @@ class ChatBackend(Protocol):
 | R7 改动只对下次启动生效 | `recovery.apply_plan` 只改 Spec 与配方并回读校验；heal 审批通过的新动作只产生重派/重试；前后 `cmd.json` 对比可验（REQ-OPS-006） |
 | R11 正式训练只经 supervisor / 远端 agent 起容器 | `train.deploy` 仅 `orchestrate → start_detached / dispatch_train(detach=True)` 两路；容器 GPU 经 `remote.gpu_plan`（CDI）；无第三条起跑路径 |
 | §3.5 #1 不直接执行 | planner 进程（API 进程内任务）不持有任何训练进程，进程树里只有 Job 的 worker |
-| §3.5 #2 结构化工具 | 工具清单见总览 §4.2（09 稿补 `code.generate` 后共 22 个命名工具），每个有 schema 与档位；无自由 shell 工具 |
+| §3.5 #2 结构化工具 | 工具清单见总览 §4.2（~~09 稿补 `code.generate` 后共 22 个命名工具~~ → 20 个已注册 + 2 个后续，2026-11-15，实测 `agent/tools.py` 的 20 个 `TOOL_*`；同 00-overview §10 #6 与 09 §4），每个有 schema 与档位；无自由 shell 工具 |
 | §3.5 #3 写三档 | L1/L2/L3 矩阵（总览 §4.6）逐工具落档；L3 全部先出审批卡片（approvals 表），批准即留审计 |
 | §3.5 #4 可回滚不写隐藏状态 | 计划/提案/编辑/快照全是 workspace `agent/` 下文件 + jsonl 审计；chat.db 只存流与引用，事实源仍是文件 |
 | §3.5 #5 诊断纪律 | `train.diagnose` 自动重试 ≤2（30s/120s）；自愈白名单 batch/accum/cutoff（`recovery.py` 边界 1/1024/4096，越界退 6 等审批）；findings 必须引用日志行号/status.json 路径 |

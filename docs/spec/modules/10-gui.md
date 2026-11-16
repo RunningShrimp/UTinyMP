@@ -23,7 +23,7 @@ v0.1 主路径全在页面上点通：工程、数据、蒸馏、训练、远程
 
 | 面 | 契约 |
 | --- | --- |
-| 入口 | `ftflow web`（默认 127.0.0.1 + 一次性 token） |
+| 入口 | `ftflow web` ~~（默认 127.0.0.1 + 一次性 token）~~ → （默认 `--host 127.0.0.1`；非本机监听须 `--host 0.0.0.0` 且必须带 `--token`，token 由调用方给定、平台不自动生成一次性 token）（2026-11-15，原因：按 ftflow --help 订正不可执行参数） |
 | 契约 | 前端只渲染 API；写操作带 Idempotency-Key |
 | 一致性 | 同一操作 GUI 与 CLI 结果一致（e2e 断言） |
 
@@ -45,7 +45,7 @@ v0.1 主路径全在页面上点通：工程、数据、蒸馏、训练、远程
 
 #### US-UI-001 启动与访问（P0）
 
-- Given `ftflow web --port 8787`，When 启动，Then 打印 URL 与一次性 token；默认只绑 127.0.0.1，`--allow-remote` 才绑 0.0.0.0 并要求 token。
+- Given `ftflow web --port 8787`，When 启动，Then 打印 URL；默认只绑 127.0.0.1，~~`--allow-remote` 才绑 0.0.0.0 并要求 token~~ → 非本机监听用 `--host 0.0.0.0 --token <token>`（2026-11-15，原因：按 ftflow --help 订正不可执行参数：web 只有 `--host` / `--port` / `--token` / `--static`，无 `--allow-remote`，也不自动生成一次性 token）。
 - Given 打开首页，Then 首屏 2 秒内出现工程列表；未带 token 的请求返回 401。
 
 #### US-UI-002 工程与数据（P0）
