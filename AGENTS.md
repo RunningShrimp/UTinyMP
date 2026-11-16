@@ -49,7 +49,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54（web）· pytest/ruff/mypy；React 19.3 + TS 5.9 + Vite 8.3（`web/`）；LLaMA-Factory（Unsloth 顺延 M8）；Podman 6.1.4；OpenSSH；教师 OpenAI 兼容 + Anthropic Messages（2026-11-05 实测 2 条）；v0.1 计划：SQLite（Repository 隔离）· MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：~~879 passed、1 skipped（2026-11-13）~~ → 953 passed、1 skipped（2026-11-16，沙箱外；沙箱内 /bin/ps 环境失败一条，见上轮留痕）（容器需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
+| 测试 | `uv run pytest`：~~879 passed、1 skipped（2026-11-13）~~ → 954 passed、1 skipped（2026-11-16，沙箱外；沙箱内 /bin/ps 环境失败一条，见上轮留痕）（容器需 `FTFLOW_CONTAINER=1`），退出码 0 | 重跑看 passed/skipped 与退出码 |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit`；`scripts/fitness_check.sh`：退出码 0 | 重跑看退出码 |
 | 运行 | `uv run ftflow <子命令>`；命令见 `README.md` 与 `--help`；退出码 0（5 质量门未过、6 需审批、10 预检不过、12 verify 契约破坏、13 远端不可达、14 预算超限、15 教师失败、17 并发、18 指纹/版本不符、30 会话不存在、31 状态非法、32 审批已决） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
@@ -59,7 +59,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路 | 本机 10 步冒烟退出码 0（`docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1 | `find . -maxdepth 2 -type d` |
-| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；本机 ssh 目标与真实远端机（gpu198）全链路验通（同步→派发→回传，sha256 一致）；失联 60s 标 lost、重连补收、远端 stop 已做；主机指纹钉在 ~/.ftflow/known_hosts，首次要人工确认，变了退 18；agent 代码指纹发现代码漂移并自动升级；远端容器链路已通（模型走 ModelScope：目标机连不上 huggingface.co） | 本机 ssh 目标跑一次 `ftflow train --target` |
+| 远端派发 | agent 绑 127.0.0.1，经 ssh 用远端 python urllib 调用；平台不持有远端进程；本机 ssh 目标与真实远端机（gpu198）全链路验通（同步→派发→回传，sha256 一致）；失联 60s 标 lost、重连补收、远端 stop 已做；主机指纹钉在 ~/.ftflow/known_hosts，首次要人工确认，变了退 18；agent 代码指纹发现代码漂移并自动升级；远端容器链路已通（模型走 ModelScope：目标机连不上 huggingface.co）；远端任务在真实数据全流程实测通过（2026-11-16，`docs/guide/remote-real-data-run.md`），本地 reap 不得管远端任务（无 pid 文件属设计，`service.is_remote_job` 豁免，28a8c42） | 本机 ssh 目标跑一次 `ftflow train --target` |
 
 训练运行时版本以训练镜像为准（见 §1.3）。
 
