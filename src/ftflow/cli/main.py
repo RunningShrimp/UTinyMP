@@ -2185,6 +2185,11 @@ def _chat_turn(
     backend: planner.ChatBackend, executors_map: dict[str, Any],
 ) -> tuple[int, list[str]]:
     """发一条用户消息并同步跑一回合；返回 (user seq, 本轮新增 assistant 文本)。"""
+    # 跨进程 Job 终态兜底（09 §8 #9）：detached 构建任务的卡片靠它落到
+    # 回合路径——只靠 REPL /state 与 API 读路径对账的话，纯 chat send 流
+    # 会永远等不到起训卡（2026-11-17 真机对话实测抓出）。
+    conversation = chat.get_conversation(root, cid)
+    _backfill_job_terminal(root, conversation)
     before = chat.messages_after(root, cid, 0)
     since_seq = int(before[-1]["seq"]) if before else 0
     _run_planner_turn(root, cid, content, backend, executors_map)
@@ -2194,6 +2199,16 @@ def _chat_turn(
         if message.get("role") == chat.MessageRole.ASSISTANT.value
         and message.get("type") == chat.MessageType.TEXT.value
     ]
+    # 回合后若挂着 pending 卡片，把 id 与批准入口说清楚（REPL /approve，
+    # 或 API 决策端点）；只提示、不代批——部署审批是 L3（§3.5）。
+    conversation = chat.get_conversation(root, cid)
+    if conversation.state == chat.ConversationState.STAGING.value:
+        pending = chat.list_approvals(root, cid, status="pending")
+        if pending:
+            record = pending[-1]
+            replies.append(
+                f"待批准起训卡 {record.approval_id}（REPL：/approve {record.approval_id} approve）"
+            )
     return _user_message_seq(root, cid, content), replies
 
 
