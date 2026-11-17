@@ -67,6 +67,7 @@ from ftflow.agent.tools import (
     TOOL_CODE_APPLY,
     TOOL_CODE_GENERATE,
     TOOL_CODE_PROPOSE,
+    TOOL_JOB_STATUS,
     TOOL_TASK_ANALYZE,
     TOOL_TRAIN_DEPLOY,
     TOOL_TRAIN_DIAGNOSE,
@@ -216,9 +217,15 @@ _ACTION_WORDS: tuple[tuple[str, str], ...] = (
     ("停", ACTION_STOP),
     ("取消", ACTION_STOP),
     ("状态", ACTION_STATUS),
+    ("结果", ACTION_STATUS),
+    ("完了吗", ACTION_STATUS),
+    ("好了吗", ACTION_STATUS),
     ("日志", ACTION_LOGS),
     ("诊断", ACTION_DIAGNOSE),
 )
+# 结果类问句（「训练完了吗/结果如何/好了吗」）归 status——用户在 running/done
+# 态最常问的就是这个，当 off-topic 会把人推向转人工（chat-e2e UX 缺口 1）。
+# 「怎么样」这类泛化词不收：会吞掉合法的 off-topic（「今天天气怎么样」）。
 # 08 §2 边界：这些状态允许被建议推进（其余一律 next_state=None，不越状态机）。
 _TO_CLARIFYING = frozenset({
     ChatState.DRAFTING, ChatState.CLARIFYING, ChatState.BRIEFING, ChatState.FAILED,
@@ -303,11 +310,20 @@ def _extract_acceptance(user_input: str) -> str | None:
     return None
 
 
+_CONSTRAINT_SELF_PREFIX = re.compile(r"^约束\s*[：:]\s*")
+
+
 def _extract_constraint(user_input: str) -> str:
-    """取含约束词的子句，按原顺序拼接；无命中返回空串。"""
+    """取含约束词的子句，按原顺序拼接；无命中返回空串。
+
+    剥子句自身的「约束：」前缀——用户会照澄清问题的字段名回答
+    （「约束：本机冒烟」），简报行还要再加一次「约束：」，不剥就重复
+    （chat-e2e UX 缺口 2）。
+    """
     clauses = [c.strip() for c in _CLAUSE_SPLIT.split(user_input) if c.strip()]
     hits = [c for c in clauses if any(word in c for word in _CONSTRAINT_WORDS)]
-    return "；".join(hits)
+    stripped = [_CONSTRAINT_SELF_PREFIX.sub("", hit).strip(_TRIM_CHARS) for hit in hits]
+    return "；".join(text or hit for text, hit in zip(stripped, hits, strict=True))
 
 
 def _extract_non_goals(user_input: str) -> list[str]:
@@ -1488,6 +1504,43 @@ def _run_staging_chain(
 # ---------------------------------------------------------------------------
 
 
+def _reply_job_status(
+    root: Path,
+    cid: str,
+    state: dict[str, Any],
+    tool_refs: list[str],
+    executors: Mapping[str, Any] | None,
+) -> None:
+    """状态询问的实质回话（chat-e2e UX 缺口 1）：job.status 工具对 + 单行摘要。
+
+    「训练完了吗/结果如何」这类问句在 running/done 态最高频；查不到（任务
+    已清理等 FtwError）就如实回话，状态机不动。
+    """
+    conversation = chat.get_conversation(root, cid)
+    job_id = conversation.job_id or ""
+    exec_map: dict[str, Any] = {**dict(executors or {}), "root": root}
+    params: dict[str, Any] = {"job_id": job_id}
+    try:
+        result = _tool_pair(
+            root, cid, TOOL_JOB_STATUS, params,
+            lambda: run_tool(TOOL_JOB_STATUS, params, executors=exec_map),
+        )
+    except FtwError as exc:
+        _append_assistant(
+            root, cid, INTENT_ACTION, f"查不到任务状态：{exc}", tool_refs, state
+        )
+        return
+    reply = f"任务 {job_id}：{result.get('status')}"
+    exit_code = result.get("exit_code")
+    if exit_code is not None:
+        reply += f"（exit={exit_code}）"
+    metrics = result.get("metrics") or {}
+    loss = metrics.get("loss")
+    if isinstance(loss, (int, float)):
+        reply += f"，loss {loss}"
+    _append_assistant(root, cid, INTENT_ACTION, reply, tool_refs, state)
+
+
 def _approved_card(root: Path, cid: str, *, action: str | None) -> chat.ApprovalRecord | None:
     """最新一张 approved 的 kind=deploy 卡。
 
@@ -2128,6 +2181,11 @@ def handle_user_message(
         return
     if ACTION_CODE_EDIT in turn.actions:
         _run_code_edit(root, cid, conversation, turn, state, tool_refs, user_input)
+        return
+    if ACTION_STATUS in turn.actions and conversation.job_id:
+        # 状态询问给实质回话（chat-e2e UX 缺口 1）：job.status 工具对 + 摘要，
+        # 不再只「已记录动作」。无任务绑定时走原回复路径，状态机不动。
+        _reply_job_status(root, cid, state, tool_refs, exec_map)
         return
     # briefing 态的 confirm 有两种（rule 后端约定）：带 BRIEF_KEY 是「重出简报」回合
     # （走下方 _enter_briefing 重发卡片），不带才是「确认这张卡」→ 走确认编译。

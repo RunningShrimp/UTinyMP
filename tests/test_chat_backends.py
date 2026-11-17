@@ -126,6 +126,30 @@ def test_req_m1_003_rule_slot_model_keeps_org_prefix() -> None:
     assert turn.slot_updates[SLOT_BASE_MODEL] == "Qwen/Qwen2.5-0.5B-Instruct"
 
 
+def test_status_questions_map_to_status_action() -> None:
+    """「训练完了吗/结果如何/好了吗」归 status——running/done 态最高频问句
+    （chat-e2e UX 缺口 1：当 off-topic 会把人推向转人工）。泛化的「怎么样」
+    不收：会吞掉合法的 off-topic（「今天天气怎么样」）。"""
+    backend = RuleChatBackend()
+    for text in ("训练完了吗", "结果如何", "结果怎么样", "好了吗"):
+        turn = backend.turn(ChatState.CLARIFYING, {}, [], text)
+        assert ACTION_STATUS in turn.actions, text
+    assert backend.turn(ChatState.CLARIFYING, {}, [], "今天天气怎么样").intent == "off_topic"
+
+
+def test_constraint_strips_self_prefix() -> None:
+    """「约束：本机冒烟」提取值剥掉自引用前缀——简报行渲染时还要再加一次
+    「约束：」（chat-e2e UX 缺口 2：不剥就出现「约束：约束：本机冒烟」）。"""
+    backend = RuleChatBackend()
+    turn = backend.turn(
+        ChatState.CLARIFYING, {}, [],
+        "用 raw.jsonl 微调 Qwen2.5-0.5B-Instruct，验收 loss<2.0，"
+        "约束：本机冒烟，非目标：多语言",
+    )
+    assert turn.slot_updates[SLOT_CONSTRAINT] == "本机冒烟"
+    assert "约束：约束" not in turn.reply
+
+
 def test_req_m1_003_rule_slot_non_goal_named_prefix() -> None:
     """「非目标：X」要能识别——澄清问题自己引导这种说法（真机实测抓出）。
 
