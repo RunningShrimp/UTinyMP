@@ -120,6 +120,14 @@ def test_g_chat_002_missing_goal_422(workspace: Path) -> None:
 # --- ② Idempotency-Key 同键重放：conversations 与 messages 各一 -----------------
 
 
+def test_conversation_detail_lists_pending_approval_status(workspace: Path) -> None:
+    """详情带审批状态表：pending 原样返回（GUI 据此渲染可决策卡片）。"""
+    cid, card = _to_briefing(workspace, VALID_BRIEF)
+    client = TestClient(create_app(workspace))
+    body = client.get(f"/api/conversations/{cid}").json()
+    assert body["approvals"] == {card.approval_id: "pending"}
+
+
 def test_create_conversation_runs_first_planner_turn(workspace: Path) -> None:
     """G-CHAT-001：建会话后 3 秒内应有澄清回复，而不是停在 drafting 干等。"""
     client = TestClient(create_app(workspace))
@@ -237,6 +245,9 @@ def test_approve_brief_runs_staging_chain_with_stub(
     assert conversation["state"] == "staging"  # 09 §8 #6：approved→staging 由链触发
     assert conversation["project"] is not None
     assert conversation["job_id"] is not None
+    # 卡片当前状态表随详情返回（GUI 恢复历史会话据此渲染「已批准」，
+    # 不再把已决卡显示成「待决策」——GUI 真机点验抓出）
+    assert detail["approvals"][card.approval_id] == "approved"
     assert len(stub.jobs) == 1
     assert stub.jobs[0].kind == runner.KIND_BUILD
     assert jobs.get_job(workspace, stub.jobs[0].id).kind == runner.KIND_BUILD

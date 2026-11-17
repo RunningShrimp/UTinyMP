@@ -1704,12 +1704,22 @@ def create_app(
 
         读取路径顺带做 Job 终态兜底回填（worker 在独立进程落终态，
         API 进程内注册的监听器收不到通知，见 _backfill_job_terminal）。
+        approvals 是卡片当前状态表（approval_id → pending/approved/…）：
+        卡片消息内容是出卡时的快照，前端恢复历史会话时要按它渲染
+        「已批准/已驳回」而不是「待决策」（GUI 真机点验抓出）。
         """
         conversation = chat.get_conversation(root, cid)
         _backfill_job_terminal(root, conversation)
         conversation = chat.get_conversation(root, cid)  # 兜底可能推进了状态，重读
         messages = _cap_bytes(chat.messages_after(root, cid, since_seq))
-        return {"conversation": conversation.to_dict(), "messages": messages}
+        approvals = {
+            record.approval_id: record.status for record in chat.list_approvals(root, cid)
+        }
+        return {
+            "conversation": conversation.to_dict(),
+            "messages": messages,
+            "approvals": approvals,
+        }
 
     @app.post(f"{API_PREFIX}/conversations/{{cid}}/messages", status_code=202)
     def post_conversation_message(

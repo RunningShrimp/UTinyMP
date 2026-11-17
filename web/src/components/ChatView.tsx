@@ -14,12 +14,14 @@ import {
   type ChatTrainReportContent,
   type Conversation,
   type ConversationBrief,
+  type ConversationDetail,
   type ConversationSummary,
 } from "../lib/api";
 import { CHAT_TERMINAL_STATES, openConversationEvents } from "../lib/chat";
 
-/** 卡片决策的本地视图：M1 会话域没有「审批列表」接口，决策结果只能在本次
- *  会话内跟踪；刷新后丢状态，靠再次决策返回的 409 approval-decided 兜底。 */
+/** 卡片决策的本地视图：服务端在会话详情里给审批当前状态表（approvals），
+ *  打开会话时 seed 进来；本次会话内的新决策与 409 approval-decided 兜底
+ *  叠加在其上。 */
 type CardDecision = "approved" | "rejected" | "decided";
 
 /** 上次打开的会话：刷新/切视图后自动恢复，避免审批中的会话丢失入口。 */
@@ -41,6 +43,17 @@ function normalizeDecision(status: string): CardDecision {
   if (status === "approved") return "approved";
   if (status === "rejected") return "rejected";
   return "decided";
+}
+
+/** 已决策的卡片按服务端状态 seed；pending 不 seed（卡片保持可决策）。
+ *  没有这张表时，刷新/恢复历史会话会把已批准的卡重新渲染成「待决策」
+ *  并挂上可点的批准/驳回按钮（GUI 真机点验抓出）。 */
+function decisionsFromDetail(detail: ConversationDetail): Record<string, CardDecision> {
+  const seeded: Record<string, CardDecision> = {};
+  for (const [approvalId, status] of Object.entries(detail.approvals)) {
+    if (status !== "pending") seeded[approvalId] = normalizeDecision(status);
+  }
+  return seeded;
 }
 
 function stateBadgeClass(state: string): string {
@@ -308,7 +321,7 @@ export default function ChatView({ token }: { token: string }) {
         const detail = await getConversation(token, id, 0);
         setConversation(detail.conversation);
         setMessages(sortMessages(detail.messages));
-        setDecided({});
+        setDecided(decisionsFromDetail(detail));
         setStreamLost(false);
         localStorage.setItem(LAST_CID_KEY, id);
       } catch (cause) {
@@ -330,6 +343,7 @@ export default function ChatView({ token }: { token: string }) {
           if (!cancelled) {
             setConversation(detail.conversation);
             setMessages(sortMessages(detail.messages));
+            setDecided(decisionsFromDetail(detail));
           }
         } catch {
           localStorage.removeItem(LAST_CID_KEY);

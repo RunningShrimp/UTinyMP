@@ -1205,6 +1205,9 @@ export type CreateConversationResult = {
 export type ConversationDetail = {
   conversation: Conversation;
   messages: ChatMessage[];
+  /** 卡片当前状态表（approval_id → pending/approved/…）：历史会话恢复时
+   * 判断卡片是否还能决策的依据（卡片消息是出卡时的快照）。 */
+  approvals: Record<string, string>;
 };
 
 /** 会话列表摘要（09 §5）：七字段，不含 brief 全文。 */
@@ -1439,7 +1442,12 @@ export async function getConversation(
   const messages = readArray(obj, "messages")
     .map(parseChatMessage)
     .filter((message): message is ChatMessage => message !== null);
-  return { conversation, messages };
+  const approvals: Record<string, string> = {};
+  const rawApprovals = asObject(obj.approvals) ?? {};
+  for (const [approvalId, status] of Object.entries(rawApprovals)) {
+    if (typeof status === "string") approvals[approvalId] = status;
+  }
+  return { conversation, messages, approvals };
 }
 
 /** 会话列表（09 §5）：GUI 恢复/接管既有会话的入口，按 updated_at 倒序。 */
