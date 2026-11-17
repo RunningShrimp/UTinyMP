@@ -172,8 +172,10 @@ _PATH_TOKEN = re.compile(
 )
 # 模型名：qwen|llama|mistral + 规格号（须含数字）；否定的前后缀排除 CJK 粘连。
 _MODEL_TOKEN = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?:qwen|llama|mistral)[A-Za-z0-9.\-_]*\d[A-Za-z0-9.\-_]*"
+    r"(?i)(?<![A-Za-z0-9_])(?:[A-Za-z0-9.\-_]+/)?(?:qwen|llama|mistral)[A-Za-z0-9.\-_]*\d[A-Za-z0-9.\-_]*"
 )
+# 组织前缀（Qwen/Qwen2.5-…）必须一起收：截成裸 id 后本地快照解析不到、
+# 引擎按裸 id 去 HF 拉会 401——2026-11-17 真机对话实测抓出。
 # 验收：指标词 + 数字阈值；全角比较符一并归一。
 _ACCEPTANCE_TOKEN = re.compile(
     r"(?i)(loss|accuracy|exact[\-_ ]?match|acc|em|f1|bleu|rouge)"
@@ -187,7 +189,13 @@ _CONSTRAINT_WORDS: tuple[str, ...] = (
 )
 # 非目标否定词 → 要剥掉的前缀：08 §1 剧本第 3 轮「不改基座」进非目标表为
 # 「改基座」，故「不改」只剥「不」保留动词；其余三词整词剥掉。
-_NON_GOAL_WORDS: dict[str, str] = {"不做": "不做", "不要": "不要", "不涉及": "不涉及", "不改": "不"}
+# 「非目标」排最后：同一子句里更具体的否定词优先（如「非目标：不做翻译」
+# 剥「不做」得「翻译」，而不是整句「不做翻译」）。「非目标：X」这种说法
+# 是澄清问题自己引导出来的（问题文案带「非目标有什么？」），必须能识别——
+# 2026-11-17 真机对话实测抓出：bare「非目标：多语言」两轮都不被识别。
+_NON_GOAL_WORDS: dict[str, str] = {
+    "不做": "不做", "不要": "不要", "不涉及": "不涉及", "不改": "不", "非目标": "非目标",
+}
 _NON_GOAL_PREFIX = re.compile(r"^(?:也|还|以及|和)+")
 # 子句边缘要去的标点与空白（strip 用的字符集，提常量避免多字符字面量误导）。
 _TRIM_CHARS = " ：:、，。 "
@@ -303,7 +311,12 @@ def _extract_constraint(user_input: str) -> str:
 
 
 def _extract_non_goals(user_input: str) -> list[str]:
-    """取含否定词的子句并剥前缀（08 §1 剧本口径），保持顺序去重。"""
+    """取含否定词的子句并剥前缀（08 §1 剧本口径），保持顺序去重。
+
+    「非目标：跳过」这类输入归 skip 语义管（落显式默认值），提取器不收
+    「跳过」类词——否则提取先于 skip 判定执行，会把「跳过」当成条目收进
+    非目标表，跳过默认值就再也落不下去了。
+    """
     items: list[str] = []
     for clause in _CLAUSE_SPLIT.split(user_input):
         for word, prefix in _NON_GOAL_WORDS.items():
@@ -311,7 +324,7 @@ def _extract_non_goals(user_input: str) -> list[str]:
             if index < 0:
                 continue
             item = _NON_GOAL_PREFIX.sub("", clause[index + len(prefix):]).strip(_TRIM_CHARS)
-            if item and item not in items:
+            if item and item not in items and not _SKIP_GENERIC.fullmatch(item):
                 items.append(item)
             break
     return items

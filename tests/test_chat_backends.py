@@ -117,6 +117,29 @@ def test_req_m1_003_rule_slot_non_goal() -> None:
     assert turn.slot_updates[SLOT_NON_GOAL] == ["多语言", "改基座"]
 
 
+def test_req_m1_003_rule_slot_model_keeps_org_prefix() -> None:
+    """组织前缀的模型 id 要完整保留——截成裸 id 解析不到快照、HF 拉 401。"""
+    backend = RuleChatBackend()
+    turn = backend.turn(
+        ChatState.CLARIFYING, {}, [], "用 raw.jsonl 微调 Qwen/Qwen2.5-0.5B-Instruct"
+    )
+    assert turn.slot_updates[SLOT_BASE_MODEL] == "Qwen/Qwen2.5-0.5B-Instruct"
+
+
+def test_req_m1_003_rule_slot_non_goal_named_prefix() -> None:
+    """「非目标：X」要能识别——澄清问题自己引导这种说法（真机实测抓出）。
+
+    2026-11-17 真机对话实测：首条诉求带「非目标：多语言」、追问轮答
+    「非目标：多语言」，两轮都不被识别，澄清循环死锁在非目标槽位。
+    """
+    backend = RuleChatBackend()
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], "非目标：多语言")
+    assert turn.slot_updates[SLOT_NON_GOAL] == ["多语言"]
+    # 同子句更具体的否定词优先：剥「不做」得「翻译」，不整句收录。
+    mixed = backend.turn(ChatState.CLARIFYING, {}, [], "非目标：不做翻译")
+    assert mixed.slot_updates[SLOT_NON_GOAL] == ["翻译"]
+
+
 # --- 跳过语义（08 §0 R6：只对约束/非目标生效，落显式默认并复述） ----------------
 
 
