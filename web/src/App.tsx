@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { DataReports } from "./components/DataReports";
 import { MetricChart } from "./components/MetricChart";
 import { ProjectCodePage } from "./components/ProjectCodePage";
 import { RecommendCard } from "./components/RecommendCard";
@@ -110,6 +111,10 @@ export default function App() {
   const logAbort = useRef<AbortController | null>(null);
   // 「应用推荐」会改 Spec：bump 这个计数让工程详情重新拉取（D5 增量，11a）。
   const [detailTick, setDetailTick] = useState(0);
+  // 任务中心（pages/jobs.md）：状态过滤 + 非终态任务的 5s 自动刷新。
+  const [jobFilter, setJobFilter] = useState<"all" | "running" | "succeeded" | "failed" | "other">(
+    "all",
+  );
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -160,6 +165,26 @@ export default function App() {
       alive = false;
     };
   }, [selected, token, detailTick]);
+
+  // 任务中心自动刷新（pages/jobs.md）：有非终态任务时每 5s 拉一轮；
+  // 终态即停表，不打扰（R1：只读刷新，不碰在跑的进程）。
+  const hasActiveJob = jobs.some(
+    (job) => job.status === "running" || job.status === "queued" || job.status === "lost",
+  );
+  useEffect(() => {
+    if (!selected || !hasActiveJob) return;
+    const timer = window.setTimeout(() => setDetailTick((tick) => tick + 1), 5000);
+    return () => window.clearTimeout(timer);
+  }, [selected, hasActiveJob, detailTick]);
+
+  // 状态过滤（pages/jobs.md）：running 组含 queued/lost（都是「还没落终态」）。
+  const shownJobs = jobs.filter((job) => {
+    if (jobFilter === "all") return true;
+    if (jobFilter === "running")
+      return job.status === "running" || job.status === "queued" || job.status === "lost";
+    if (jobFilter === "other") return job.status === "cancelled";
+    return job.status === jobFilter;
+  });
 
   useEffect(() => {
     if (!selected) {
@@ -695,6 +720,8 @@ export default function App() {
                 )}
               </section>
 
+              <DataReports name={summary.name} token={token} tick={detailTick} />
+
               <section className="card">
                 <h3>蒸馏</h3>
                 {!distill ? (
@@ -794,7 +821,28 @@ export default function App() {
               </section>
 
               <section className="card">
-                <h3>任务（最近 {jobs.length} 条）</h3>
+                <h3>任务（{jobs.length} 条）</h3>
+                {jobs.length > 0 ? (
+                  <div className="chips" role="group" aria-label="按状态过滤任务">
+                    {(
+                      [
+                        ["all", "全部"],
+                        ["running", "进行中"],
+                        ["succeeded", "成功"],
+                        ["failed", "失败"],
+                        ["other", "其它"],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        className={`chip ${jobFilter === key ? "active" : ""}`}
+                        onClick={() => setJobFilter(key)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
                 {jobs.length === 0 ? (
                   <p className="muted">还没有任务。`ftflow run {summary.name}` 后会出现在这里。</p>
                 ) : (
@@ -815,7 +863,7 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {jobs.map((job) => (
+                      {shownJobs.map((job) => (
                         <tr key={job.id}>
                           <td className="mono">{formatTime(job.created_at)}</td>
                           <td className="mono">{job.kind}</td>

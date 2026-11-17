@@ -460,6 +460,120 @@ export async function fetchJobs(name: string, token: string): Promise<Job[]> {
     .filter((job): job is Job => job !== null);
 }
 
+// ---------------------------------------------------- 数据与报告面板（GUI v2）
+//
+// 数据版本（GET /datasets/versions）与报告文件（GET /files/reports/*.json）。
+// 报告文件缺失不是错误：面板显示「未评测/未审计」，不造数字（pages/reports.md）。
+
+export type DatasetVersion = {
+  version: string;
+  split: { strategy: string | null; ratios: Record<string, number> } | null;
+};
+
+export async function fetchDatasetVersions(
+  name: string,
+  token: string,
+): Promise<{ versions: DatasetVersion[]; current: string | null }> {
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/datasets/versions`,
+    token,
+  );
+  const obj = asObject(body);
+  const versions: DatasetVersion[] = [];
+  for (const item of obj ? readArray(obj, "versions") : []) {
+    const row = asObject(item);
+    if (!row) continue;
+    const version = readString(row, "version");
+    if (version === null) continue;
+    const splitObj = asObject(row.split);
+    const ratiosObj = splitObj ? asObject(splitObj.ratios) : null;
+    const ratios: Record<string, number> = {};
+    if (ratiosObj) {
+      for (const [key, value] of Object.entries(ratiosObj)) {
+        if (typeof value === "number") ratios[key] = value;
+      }
+    }
+    versions.push({
+      version,
+      split: splitObj
+        ? { strategy: readString(splitObj, "strategy"), ratios }
+        : null,
+    });
+  }
+  return { versions, current: obj ? readString(obj, "current") : null };
+}
+
+/** 触发泄漏审计（R2）：结果落 reports/leakage.json，调用方随后重读该文件。 */
+export async function runLeakageAudit(name: string, token: string): Promise<void> {
+  await postJson(`/projects/${encodeURIComponent(name)}/audits`, token, {
+    require_splits: false,
+  });
+}
+
+export type LeakageReport = {
+  ok: boolean;
+  missing_splits: string[];
+  overlaps: unknown[];
+  reasons: string[];
+};
+
+function parseLeakage(value: unknown): LeakageReport | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const list = (key: string) =>
+    readArray(obj, key).filter((item): item is string => typeof item === "string");
+  return {
+    ok: obj.ok === true,
+    missing_splits: list("missing_splits"),
+    overlaps: readArray(obj, "overlaps"),
+    reasons: list("reasons"),
+  };
+}
+
+export type EvaluationReport = {
+  base: { loss: number | null; ppl: number | null; char_f1: number | null };
+  finetuned: { loss: number | null; ppl: number | null; char_f1: number | null } | null;
+  delta: { loss: number | null; char_f1: number | null } | null;
+};
+
+function parseEvaluation(value: unknown): EvaluationReport | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const pick = (source: unknown) => {
+    const row = asObject(source);
+    return row
+      ? {
+          loss: readNumber(row, "loss"),
+          ppl: readNumber(row, "ppl"),
+          char_f1: readNumber(row, "char_f1"),
+        }
+      : { loss: null, ppl: null, char_f1: null };
+  };
+  const deltaObj = asObject(obj.delta);
+  return {
+    base: pick(obj.base),
+    finetuned: obj.finetuned === undefined ? null : pick(obj.finetuned),
+    delta: deltaObj
+      ? { loss: readNumber(deltaObj, "loss"), char_f1: readNumber(deltaObj, "char_f1") }
+      : null,
+  };
+}
+
+/** 面板聚合（GET /projects/{name}/reports）：leakage + evaluation，缺失 null。
+ *  reports/ 在 FORBIDDEN_FILES（禁改不可读写），不走 /files 读口——专用端点
+ *  点名读这两个文件（GUI 数据与报告面板的数据源）。 */
+export async function fetchReports(
+  name: string,
+  token: string,
+): Promise<{ leakage: LeakageReport | null; evaluation: EvaluationReport | null }> {
+  const body = await getJson(`/projects/${encodeURIComponent(name)}/reports`, token);
+  const obj = asObject(body);
+  return {
+    leakage: obj ? parseLeakage(obj.leakage) : null,
+    evaluation: obj ? parseEvaluation(obj.evaluation) : null,
+  };
+}
+
 export type Series = {
   loss: Point[];
   vram: Point[];

@@ -462,6 +462,21 @@ def test_audit_route_missing_splits_fails_closed(demo: Path) -> None:
     assert client.post("/api/projects/nope/audits", json={}).status_code == 404
 
 
+def test_reports_endpoint_aggregates_readonly_panels(demo: Path) -> None:
+    """GET /reports 聚合 leakage + evaluation（GUI 数据与报告面板的数据源）。
+
+    reports/ 在 FORBIDDEN_FILES（禁改文件不可读写），面板不走 /files 读口；
+    本端点点名读这两个文件，缺失给 null 不猜。本工程无评测产物，evaluation
+    按缺失口径校验（null）；leakage 由上一条审计用例落盘后可读。
+    """
+    client = _client(demo.parent.parent)
+    client.post("/api/projects/demo/audits", json={"require_splits": False})
+    body = client.get("/api/projects/demo/reports").json()
+    assert body["leakage"]["ok"] is True
+    assert body["evaluation"] is None
+    assert client.get("/api/projects/nope/reports").status_code == 404
+
+
 def test_audit_route_overlap_conflict_and_parse_422(demo: Path) -> None:
     """有重叠 → 409 且 leakage.overlaps 非空；分片有坏行 → 422（码 3 解析失败）。"""
     validated = demo / "datasets" / "validated"

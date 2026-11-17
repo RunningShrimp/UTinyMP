@@ -2103,6 +2103,27 @@ def create_app(
                 rows.append({"version": path.name, "split": _split_section(path / "dataset.yaml")})
         return {"versions": rows, "current": workspace.data_version(project_dir) or None}
 
+    @app.get(f"{API_PREFIX}/projects/{{name}}/reports")
+    def project_reports(name: str) -> dict[str, Any]:
+        """数据与报告面板的只读聚合（GUI v2）：leakage + evaluation。
+
+        不走 /files 读口——reports/ 在 FORBIDDEN_FILES（禁改文件不可读写，
+        04-codegen §6），这里按面板需要点名读这两个文件；缺失给 null，
+        不猜（「未评测/未审计」是合法状态）。
+        """
+        project_dir = _project_dir(root, name)
+
+        def _read_json(file: Path) -> Any:
+            try:
+                return json.loads(file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                return None
+
+        return {
+            "leakage": _read_json(project_dir / "reports" / "leakage.json"),
+            "evaluation": _read_json(project_dir / "reports" / "evaluation.json"),
+        }
+
     @app.post(f"{API_PREFIX}/projects/{{name}}/audits", status_code=202)
     def run_leakage_audit(name: str, payload: AuditRunRequest, request: Request) -> JSONResponse:
         """泄漏审计（R2）：审计执行成功但结果不 ok（重叠≠0 / 缺分片）→ 409 conflict

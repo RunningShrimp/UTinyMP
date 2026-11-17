@@ -263,6 +263,36 @@ section.card h4 {
   font-weight: 600;
 }
 
+/* 数据与报告三卡（pages/reports.md）：宽屏横排，窄屏纵排。 */
+.report-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--space-4);
+  align-items: start;
+}
+
+.report-block h4 {
+  margin: 0 0 8px;
+}
+
+.report-block table {
+  margin-top: 4px;
+}
+
+/* 数字列右对齐 + 等宽（竖向比较）；delta 用强调色。 */
+td.num,
+th.num {
+  text-align: right;
+}
+
+td.num.accent {
+  color: var(--accent);
+}
+
+.badge.ok {
+  margin-left: 8px;
+}
+
 .kv {
   display: grid;
   grid-template-columns: 120px 1fr;
