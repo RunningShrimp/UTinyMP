@@ -713,7 +713,7 @@ flowchart LR
 | M2 | `src/ftflow/core/{jobs,runner,locks}.py`、`src/ftflow/supervisor/`、容器执行、`src/ftflow/adapters/llamafactory.py` | 0.5B 10 步；`--detach` 断终端不中断；重启 3 次生效 | 部分：本机 MPS 10 步与「重启 3 次」有测试与代码支撑，真实训练机未跑 |
 | M3 | `templates/project/{eval.py.tpl,serve/app.py.tpl}`、`src/ftflow/core/{audit,report}.py` | 基座对比报告；`/health` 200 | 已达成（代码路径成立，真实模型前向待训练机复验） |
 | M4 | `src/ftflow/core/{importer,sweep}.py`、`templates/project/train/` | 导入脚本可跑；2×1 对比报告 | 已达成（`import --from` 包装 + sweep 对比表） |
-| M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 部分：目标登记、探测、agent 安装自启、版本握手与代码指纹升级、任务派发与产物回收、主机指纹钉死、远端容器派发、真实训练镜像与远端 CPU 真训练已实现（真实远端机 gpu198 全链路验通，ADR-0005/0009/0010/0011/0013）；断线心跳与事件补发未做；真实 GPU 训练未验（等空卡） |
+| M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 已达成（2026-11-17 复核）：目标登记、探测、agent 安装自启、版本握手与代码指纹升级、任务派发与产物回收、主机指纹钉死、断线心跳（last_contact/lost/collect）、远端容器派发、真实训练镜像（CPU+GPU）与真实远端机（gpu198）真训练全链路验通（ADR-0005/0009/0010/0011/0013）；GPU 容器训练已验（2026-11-16，0.633 s/步）；事件回填已实现（chat 终态对账 + daemon 终态事件补发）；遗留 P2：detached 远端任务的实时信号流（回收前本地日志不更新） |
 | M6 | `src/ftflow/runtime/distill.py`、`templates/project/distill/` | 20 条合成 + 入训冒烟；成本报告可查 | 部分：引擎、缓存续跑、质量闸门、打包已实现并有测试；真实教师 API 未验 |
 | M7 | `web/`、`src/ftflow/api/app.py` | 主路径全在页面点通，e2e 通过 | 部分：只读控制面（分页 + Problem Details + 令牌守卫），写操作与 e2e 未做 |
 
