@@ -653,6 +653,85 @@ export async function stopJob(
   return { cli: obj ? readString(obj, "cli") : null };
 }
 
+// ---------------------------------------------------- 远端派发（05-ops §2）
+//
+// POST /projects/{name}/deploy：202 派发 / 422 预检 checks[]（字段级可修复
+// 清单）。不走 postJson——422 的 checks 要完整带出来给面板渲染，ApiError
+// 装不下附加字段。
+
+export type DeployCheck = {
+  code: string;
+  ok: boolean | null;
+  message: string;
+};
+
+export type ProjectDeployResult =
+  | {
+      accepted: true;
+      jobId: string;
+      replayed: boolean;
+      preflight: DeployCheck[];
+      cli: string | null;
+    }
+  | { accepted: false; status: number; detail: string; checks: DeployCheck[] };
+
+export async function deployProject(
+  name: string,
+  target: string,
+  token: string,
+): Promise<ProjectDeployResult> {
+  const response = await fetch(`${BASE}/projects/${encodeURIComponent(name)}/deploy`, {
+    method: "POST",
+    headers: {
+      ...authHeaders(token),
+      "content-type": "application/json",
+      "Idempotency-Key": newIdempotencyKey(),
+    },
+    body: JSON.stringify({ target }),
+  });
+  // 不用 readJson：它对非 2xx 抛 ApiError，会把 422 的 checks[] 丢掉——
+  // 这里 422 是预期分支（预检清单要渲染），手工解析响应体。
+  let payload: unknown = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = null;
+  }
+  const obj = asObject(payload);
+  const parseChecks = (source: JsonObject | null): DeployCheck[] => {
+    const checks: DeployCheck[] = [];
+    for (const item of source ? readArray(source, "checks") : []) {
+      const row = asObject(item);
+      if (!row) continue;
+      const code = readString(row, "code");
+      if (code === null) continue;
+      checks.push({
+        code,
+        ok: typeof row.ok === "boolean" ? row.ok : null,
+        message: readString(row, "message") ?? "",
+      });
+    }
+    return checks;
+  };
+  if (response.status === 202) {
+    const jobId = obj ? readString(obj, "job_id") : null;
+    if (!obj || jobId === null) throw new Error("部署响应不合法");
+    return {
+      accepted: true,
+      jobId,
+      replayed: obj.replayed === true,
+      preflight: parseChecks(obj.preflight ? { checks: obj.preflight } : null),
+      cli: readString(obj, "cli"),
+    };
+  }
+  return {
+    accepted: false,
+    status: response.status,
+    detail: obj ? (readString(obj, "detail") ?? `部署失败（${response.status}）`) : `部署失败（${response.status}）`,
+    checks: parseChecks(obj),
+  };
+}
+
 // --------------------------------------------------------------- 选型（11a）
 //
 // GET /projects/{name}/recommend 的响应形状（00-overview §4.3、03-selector §5）：

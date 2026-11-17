@@ -230,3 +230,16 @@ def test_deploy_same_key_replays_same_job(demo: Path) -> None:
     assert response.status_code == 202
     body = response.json()
     assert body["replayed"] is True and body["job_id"] == "job-dep-1"
+
+
+def test_model_probe_script_uses_https_connection() -> None:
+    """探针对 https 模型源必须用 HTTPSConnection：明文 HTTPConnection 对 TLS
+    端口发明文会被负载均衡回 400，探测永远误报不可达（GUI 远端派发实测抓出：
+    远端容器能拉模型，预检却总报 MODEL_REACHABLE 400）。"""
+    from ftflow.deploy import orchestrate
+
+    script = orchestrate._model_probe_script("python3", "https://modelscope.cn")
+    assert "HTTPSConnection(" in script
+    assert "HTTPConnection(" not in script
+    # 重定向跟随语义保留（302 → 跟随至多 2 次）
+    assert "location" in script

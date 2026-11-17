@@ -209,6 +209,9 @@ def _model_probe_script(python: str, url: str) -> str:
 
     url 只来自模块常量 MODEL_REGISTRIES；https + 主机校验后用 http.client
     字面量直连（Mimosa SSRF 判据），并跟随至多 2 次重定向（urlopen 语义保持）。
+    scheme 已校验为 https：连接必须用 HTTPSConnection——HTTPConnection 对
+    TLS 端口发明文会被负载均衡回 400，探测永远误报不可达（2026-11-17 GUI
+    远端派发实测抓出：远端容器能拉模型，预检却总报 MODEL_REACHABLE 400）。
     """
     parsed = urlparse(url)
     if parsed.scheme != "https" or not parsed.hostname:
@@ -223,7 +226,7 @@ def _model_probe_script(python: str, url: str) -> str:
         "from urllib.parse import urlparse\n"
         f"host, port, path = {host!r}, {port}, {path!r}\n"
         "for _ in range(3):\n"
-        "    connection = http.client.HTTPConnection(host, port, timeout=5)\n"
+        "    connection = http.client.HTTPSConnection(host, port, timeout=5)\n"
         "    connection.request('GET', path)\n"
         "    response = connection.getresponse()\n"
         "    location = response.getheader('location')\n"
@@ -280,9 +283,30 @@ def preflight_deploy(root: Path, name: str, target: str) -> list[runner.Check]:
     alias = normalize_target(target)
     project_dir = root / "projects" / name
     checks: list[runner.Check] = [_check_spec(project_dir), _check_dataset(project_dir)]
-    # ③ 引擎（METHOD/ENGINE 两项，设计稿口径两端都跑）+ 本机那份 GPU 检查。
+    # ③ METHOD/ENGINE 两项：宿主模式在控制机查（引擎在宿主跑）；容器模式的
+    #   引擎由镜像提供（IMAGE_DIGEST 那项校验），本地查是误报——远端宿主没装
+    #   llamafactory 但镜像里有，GUI 派发实测抓出（AGENTS 冒烟指南 §7 同口径：
+    #   容器模式不做宿主引擎检查）。METHOD 对容器执行同样不适用（量化依赖在
+    #   镜像里，本地 bitsandbytes 说明不了什么），一并 n/a。
     base = _runner_preflight_checks(project_dir)
-    checks.extend(base[:2])
+    settings = runner.runtime_settings(project_dir)
+    if settings.mode == "container":
+        checks.append(
+            runner.Check(
+                "METHOD",
+                True,
+                "容器模式：引擎与依赖由镜像提供，宿主方法预检不适用（n/a）",
+            )
+        )
+        checks.append(
+            runner.Check(
+                "ENGINE",
+                True,
+                "容器模式：llamafactory 在镜像里（IMAGE_DIGEST 校验镜像就绪）",
+            )
+        )
+    else:
+        checks.extend(base[:2])
     if alias:
         checks.append(_check_hardware_remote(root, alias, project_dir))
         checks.append(_check_image(root, alias, project_dir))

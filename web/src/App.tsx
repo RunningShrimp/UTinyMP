@@ -27,6 +27,8 @@ import {
   startRun,
   stopJob,
   streamJobLogs,
+  deployProject,
+  type ProjectDeployResult,
   type Health,
   type DistillPlan,
   type DistillStatus,
@@ -115,6 +117,10 @@ export default function App() {
   const [jobFilter, setJobFilter] = useState<"all" | "running" | "succeeded" | "failed" | "other">(
     "all",
   );
+  // 远端派发（pages/jobs.md 远端派发节）：目标 chips + 派发结果（422 checks 渲染）。
+  const [deployPick, setDeployPick] = useState("");
+  const [deployResult, setDeployResult] = useState<ProjectDeployResult | null>(null);
+  const [deployBusy, setDeployBusy] = useState(false);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -300,6 +306,22 @@ export default function App() {
       setError(errorText(caught));
     } finally {
       setBusy(null);
+    }
+  }
+
+  /** 远端派发（pages/jobs.md）：POST /deploy，202 刷新任务表，422 渲染 checks。 */
+  async function handleDeploy(): Promise<void> {
+    if (!summary || deployPick === "") return;
+    setDeployBusy(true);
+    setError(null);
+    try {
+      const result = await deployProject(summary.name, deployPick, token);
+      setDeployResult(result);
+      if (result.accepted) setDetailTick((tick) => tick + 1);
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setDeployBusy(false);
     }
   }
 
@@ -700,6 +722,61 @@ export default function App() {
                   </div>
                 )}
                 <p className="banner">命令预览即等价 CLI；写操作带 Idempotency-Key，重试不会多起一次。</p>
+                {targets.length > 0 ? (
+                  <>
+                    <h4>远端派发</h4>
+                    <div className="chips" role="group" aria-label="选择派发目标">
+                      <button
+                        className={`chip ${deployPick === "" ? "active" : ""}`}
+                        onClick={() => setDeployPick("")}
+                      >
+                        本机
+                      </button>
+                      {targets.map((target) => (
+                        <button
+                          key={target.alias}
+                          className={`chip ${deployPick === target.alias ? "active" : ""}`}
+                          onClick={() => setDeployPick(target.alias)}
+                        >
+                          {target.alias}
+                        </button>
+                      ))}
+                    </div>
+                    {deployPick !== "" ? (
+                      <div className="action">
+                        <button onClick={() => void handleDeploy()} disabled={deployBusy}>
+                          {deployBusy ? "派发中…" : "派发训练"}
+                        </button>
+                        <code className="cli">
+                          ftflow train {summary.name} --target {deployPick}
+                        </code>
+                      </div>
+                    ) : null}
+                    {deployResult && !deployResult.accepted ? (
+                      <div className="notice error">
+                        <p className="small">
+                          预检未过（{deployResult.status}）：{deployResult.detail}
+                        </p>
+                        <ul className="errors">
+                          {deployResult.checks.map((check) => (
+                            <li key={check.code}>
+                              <span className="mono">{check.code}</span>{" "}
+                              {check.ok === false ? "✗" : check.ok === true ? "✓" : "—"}{" "}
+                              {check.message}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : null}
+                    {deployResult && deployResult.accepted ? (
+                      <p className="banner">
+                        已派发 job {deployResult.jobId}
+                        {deployResult.replayed ? "（同键重放）" : ""}；进度见任务表。
+                        {deployResult.cli ? ` 等价 CLI：${deployResult.cli}` : ""}
+                      </p>
+                    ) : null}
+                  </>
+                ) : null}
               </section>
 
               <section className="card">
