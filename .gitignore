@@ -63,3 +63,6 @@ logs/
 /cache/
 /ftflow.yaml
 /state/
+
+# 工具产物：ui-ux-pro-max skill（设计系统产物在 docs/design-system/，随库）
+.agents/
