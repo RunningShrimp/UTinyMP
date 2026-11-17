@@ -56,7 +56,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB；python 3.15.1 / node 26.12.0 / uv 0.13.1 / git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
 | 运行镜像 | `ftflow-runtime:0.1`（python:3.12-slim + pyyaml，数据段）；`ftflow-train:0.1`（同基座 + torch 2.15.0 CPU + LLaMA-Factory 0.9.5）；`ftflow-train-gpu:0.1`（同基座 + torch 2.15.0 CUDA 13，2026-11-16 远端实测 `device: cuda:0` 真训练）；镜像名即 Dockerfile 名（`docker/<name>.Dockerfile`）；digest 可钉进 Spec（`runtime.image_digest`） | `ftflow image build [name]` 退出码 0；`podman image exists <image>` |
-| 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路；modelscope CLI 经 `~/.local/bin` 符号链接入训练 venv（collect 真机实测 31.8MB 通过） | 本机 10 步冒烟退出码 0（`docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
+| 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路；modelscope CLI 经 `~/.local/bin` 链接入训练 venv（collect 实测 31.8MB） | 本机 10 步冒烟退出码 0（`docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1 | `find . -maxdepth 2 -type d` |
 | 生成物 adapter 解析 | serve/eval 模板自动解析 `artifacts/adapters/exp-NNN`（与平台 `newest_adapter` 同口径，37025e6；实测见 local-training-smoke.md §5） | 改模板后重跑 guide §5 |
