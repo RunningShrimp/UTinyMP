@@ -144,6 +144,22 @@ def is_clean(target: Path) -> bool:
     return not _git(target, ["status", "--porcelain"]).stdout.strip()
 
 
+def is_clean_for_archive(target: Path) -> bool:
+    """归档口径的干净判定：忽略 *.ftflow-new 暂存文件。
+
+    它们是 regenerate 的差异暂存（工具产物，随时可再生成/丢弃），不是用户
+    改动；算进 dirty 会让 archive 的 hint（先 ftflow save）永远走不通——
+    save 的白名单本就不收暂存文件（全功能验收实测抓出）。
+    """
+    out = _git(target, ["status", "--porcelain"]).stdout
+    lines = [
+        line
+        for line in out.splitlines()
+        if line.strip() and not line.rstrip().endswith(".ftflow-new")
+    ]
+    return not lines
+
+
 def last_commit(target: Path) -> dict[str, str] | None:
     """最近一次提交：短哈希与提交时间；不是仓库或还没有提交返回 None。"""
     if not is_repo(target):
@@ -219,10 +235,13 @@ def restore_from_tag(target: Path, tag: str) -> None:
 
 
 def archive(target: Path) -> str:
-    """给当前 HEAD 打 archive/<日期> tag；要求工作树干净且 tag 不重名。"""
+    """给当前 HEAD 打 archive/<日期> tag；要求工作树干净且 tag 不重名。
+
+    干净口径忽略 *.ftflow-new 暂存（is_clean_for_archive）。
+    """
     if not is_repo(target):
         raise FtwError(f"不是 git 仓库：{target.name}", hint="用 ftflow new 生成工程")
-    if not is_clean(target):
+    if not is_clean_for_archive(target):
         raise FtwError(
             "工程有未提交改动，不能归档", hint="先运行 ftflow save <name> -m '...'"
         )
