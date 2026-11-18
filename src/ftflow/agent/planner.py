@@ -2552,8 +2552,12 @@ def confirm_plan(
     path, payload = _load_plan(root, project, plan_id)
     status = str(payload.get("status"))
     scope_key = f"plan:{plan_id}"
+    # 与 api/tools 同口径：同键异体（换 project/plan_id）不能静默回放旧确认。
+    fingerprint = jobs.request_fingerprint({"plan_id": plan_id, "project": project})
     if idempotency_key:
-        claimed, _bound = jobs.idempotency_lookup(root, scope_key, idempotency_key)
+        claimed, _bound = jobs.idempotency_lookup(
+            root, scope_key, idempotency_key, fingerprint=fingerprint
+        )
         if claimed:
             return {"plan_id": plan_id, "active": True, "replayed": True}
     if status == PLAN_STATUS_SUPERSEDED:
@@ -2562,7 +2566,9 @@ def confirm_plan(
             code=EXIT_CONFIG,
             hint="确认最新的 draft 计划",
         )
-    if idempotency_key and not jobs.idempotency_claim(root, scope_key, idempotency_key):
+    if idempotency_key and not jobs.idempotency_claim(
+        root, scope_key, idempotency_key, fingerprint=fingerprint
+    ):
         raise FtwError(
             "同一幂等键的确认正在处理", hint="稍后重试，或换一个 Idempotency-Key"
         )

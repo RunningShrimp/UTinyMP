@@ -22,7 +22,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError, IdempotencyConflictError
 
 STATUSES = ("queued", "running", "succeeded", "failed", "cancelled", "lost")
 # 终态：任务不会再变。跟随日志与状态监视都以它为准（AGENTS §3.4 #2）。
@@ -500,7 +500,10 @@ def idempotency_lookup(
 ) -> tuple[bool, str | None]:
     """查一个幂等键：返回 (是否存在, 已绑定的 job_id)。job_id 为 None 表示还在处理中。
 
-    fingerprint 给了就比对载荷指纹：同键不同体抛 EXIT_CONFIG，绝不回放旧任务。
+    fingerprint 给了就比对载荷指纹：同键不同体抛 IdempotencyConflictError（EXIT_CONFIG），
+    绝不回放旧任务。已绑定 job 的 NULL 老行没有指纹可证同体，按 fail-closed 拒绝；
+    NULL 且未绑定的是处理中的请求，照旧回 (True, None) 让调用方走并发拒绝（退 17），
+    两条路都不补记放行。fingerprint=None 的历史调用路径行为不变。
     """
     cutoff = (datetime.now(UTC) - timedelta(hours=ttl_hours)).isoformat(timespec="seconds")
     connection = _connect(root)
@@ -516,15 +519,19 @@ def idempotency_lookup(
         return False, None
     if fingerprint is not None:
         stored = row["request_hash"]
-        if stored is None:
-            # 老行没有指纹：补记当前载荷，之后按它比对。
-            _write(
-                root,
-                "UPDATE idempotency SET request_hash = ? WHERE scope = ? AND key = ?",
-                (fingerprint, scope, key),
+        if stored is None and row["job_id"] is not None:
+            # 已绑定的 NULL 老行无法证明当初落键的请求体与本次相同：补记就是同键异体放行。
+            # job_id 仍为 NULL 的行是正在处理的请求，不是「老行」：交由后续 claim 退 17。
+            raise IdempotencyConflictError(
+                "同一个 Idempotency-Key 被用于不同的请求内容",
+                code=EXIT_CONFIG,
+                hint=(
+                    "这个键是旧版留下的、没有请求指纹；"
+                    "换一个 Idempotency-Key，或人工核对原请求后重置"
+                ),
             )
-        elif str(stored) != fingerprint:
-            raise FtwError(
+        if stored is not None and str(stored) != fingerprint:
+            raise IdempotencyConflictError(
                 "同一个 Idempotency-Key 被用于不同的请求内容",
                 code=EXIT_CONFIG,
                 hint="换一个 Idempotency-Key；同键只能重放同一个请求",

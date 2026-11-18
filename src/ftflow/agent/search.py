@@ -202,8 +202,10 @@ def search_local(root: Path, query: str) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     absolute = path.resolve()
+    # 工程外来源必须显式标记：不标记就在收集阶段被 collect 的信任边界拒绝。
+    external = not absolute.is_relative_to(root.resolve())
     spec = SourceSpec(
-        id="probe", type="local", origin=str(absolute), path=str(absolute)
+        id="probe", type="local", origin=str(absolute), path=str(absolute), external=external
     )
     size = estimate_size(spec, root)
     digest = hashlib.sha256(str(absolute).encode("utf-8")).hexdigest()[:8]
@@ -215,6 +217,7 @@ def search_local(root: Path, query: str) -> list[dict[str, Any]]:
             "collect_type": "local",
             "collect_id": f"local_{_sanitize_collect_id(absolute.name, 'p')}_{digest}",
             "path": str(absolute),
+            "external": external,
             "license": LICENSE_UNKNOWN,
             "est_bytes": size,
             "rows": None,
@@ -243,7 +246,8 @@ def _workspace_rows(project_dir: Path) -> int | None:
 
 def search_workspace(root: Path) -> list[dict[str, Any]]:
     """workspace 已有来源：扫各工程的 manifest.yaml + 画像（行数/许可现成）。"""
-    projects_root = workspace_root(root) / "projects"
+    workspace = workspace_root(root).resolve()
+    projects_root = workspace / "projects"
     candidates: list[dict[str, Any]] = []
     if not projects_root.is_dir():
         return candidates
@@ -265,6 +269,7 @@ def search_workspace(root: Path) -> list[dict[str, Any]]:
             source_id = str(entry.get("id") or "")
             if not source_id:
                 continue
+            source_path = (project_dir / str(entry.get("path") or "")).resolve()
             candidates.append(
                 {
                     "id": f"ws-{project_dir.name}-{source_id}",
@@ -273,7 +278,8 @@ def search_workspace(root: Path) -> list[dict[str, Any]]:
                     "collect_type": "local",
                     "collect_id": f"ws_{_sanitize_collect_id(project_dir.name, 'p')}"
                     f"_{_sanitize_collect_id(source_id, 's')}",
-                    "path": str((project_dir / str(entry.get("path") or "")).resolve()),
+                    "path": str(source_path),
+                    "external": not source_path.is_relative_to(workspace),
                     "license": str(entry.get("license") or LICENSE_UNKNOWN),
                     "est_bytes": (
                         entry["bytes"] if isinstance(entry.get("bytes"), int) else None
@@ -447,6 +453,27 @@ def load_candidates(root: Path, search_id: str) -> tuple[Path, dict[str, Any]]:
     return path, payload
 
 
+def _mark_external_for_project(card: dict[str, Any], project_dir: Path) -> dict[str, Any]:
+    """按目标工程再判一次工程外：search 只知道 workspace，勾选才知道落到哪个工程。
+
+    local 候选路径落在工程外就必须打 external=True，否则 collect 的信任边界会拒；
+    已标记过的保持原样，工程内的不误标（避免平白多一道审批）。
+    """
+    if str(card.get("collect_type") or "local") != "local":
+        return card
+    raw = str(card.get("path") or "")
+    if not raw:
+        return card
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        candidate = project_dir / candidate
+    if candidate.resolve().is_relative_to(project_dir.resolve()):
+        return card
+    adjusted = dict(card)
+    adjusted["external"] = True
+    return adjusted
+
+
 def _collect_entry(card: dict[str, Any]) -> dict[str, Any]:
     """候选卡 → collect.yaml 条目（现有收集清单格式，license 从卡片带入）。"""
     entry: dict[str, Any] = {
@@ -457,6 +484,8 @@ def _collect_entry(card: dict[str, Any]) -> dict[str, Any]:
     }
     if entry["type"] == "local":
         entry["path"] = str(card.get("path") or "")
+        # 工程外来源显式标记，collect 据此放行路径并强制审批门。
+        entry["external"] = bool(card.get("external", False))
     else:
         entry["dataset_id"] = str(card.get("dataset_id") or "")
     return entry
@@ -479,7 +508,8 @@ def select_candidates(
             code=EXIT_CONFIG,
             hint=f"从 {search_id} 的候选里选（清单共 {len(cards)} 条）",
         )
-    entries = [_collect_entry(cards[cid]) for cid in candidate_ids]
+    selected = {cid: _mark_external_for_project(cards[cid], project_dir) for cid in candidate_ids}
+    entries = [_collect_entry(selected[cid]) for cid in candidate_ids]
     manifest_path = project_dir / SOURCE_DIR / INPUT_MANIFEST
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(
@@ -499,8 +529,11 @@ def select_candidates(
     total = sum(size for size in sizes if isinstance(size, int))
     unknown = any(not isinstance(size, int) for size in sizes)
     paid = any(bool(cards[cid].get("paid")) for cid in candidate_ids)
+    external = any(bool(selected[cid].get("external")) for cid in candidate_ids)
     over = total > SIZE_LIMIT_BYTES
     reasons: list[str] = []
+    if external:
+        reasons.append("含工程外来源（需审批）")
     if paid:
         reasons.append("含付费来源")
     if unknown:

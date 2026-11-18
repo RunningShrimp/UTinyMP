@@ -259,8 +259,14 @@ def test_dataset_search_validations(demo: Path) -> None:
 
 
 def test_selection_writes_collect_manifest(demo: Path, tmp_path: Path) -> None:
-    """勾选 → datasets/source/collect.yaml（现有收集清单格式）；未知候选 422。"""
-    source = _write_source(tmp_path)
+    """勾选 → datasets/source/collect.yaml（现有收集清单格式）；未知候选 422。
+
+    来源放工程内：工程外来源现在会被显式标 external 并触发审批，与本用例
+    「无需审批」的断言无关，所以沿用信任边界内的来源。
+    """
+    seed = demo / "datasets" / "seed"
+    seed.mkdir(parents=True, exist_ok=True)
+    source = _write_source(seed)
     client = _client(demo.parent.parent)
     found = _search_local(client, source)
     candidate_id = found["candidates"][0]["id"]

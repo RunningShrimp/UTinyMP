@@ -77,6 +77,8 @@ class SourceSpec:
     url: str = ""
     dataset_id: str = ""
     sha256: str = ""
+    # 工程外本地来源必须显式声明：默认 False，未标记的工程外绝对路径照旧拒绝。
+    external: bool = False
 
 
 @dataclass(frozen=True)
@@ -155,6 +157,7 @@ def _spec_from_entry(entry: dict[str, Any]) -> SourceSpec:
         url=url,
         dataset_id=dataset_id,
         sha256=str(entry.get("sha256", "") or ""),
+        external=bool(entry.get("external", False)),
     )
 
 
@@ -186,11 +189,31 @@ def load_manifest(path: Path) -> list[SourceSpec]:
     return specs
 
 
-def _resolve(base: Path, value: str) -> Path:
-    """清单里的本地来源路径 → 工程内可安全读取的绝对路径（AGENTS §2.4 #4）。
+def _resolve_external_absolute(candidate: Path) -> Path:
+    """工程外绝对路径：逐段拒符号链接，只接受写死的真实路径（AGENTS §2.4 #4）。
 
-    绝对路径解析后必须仍归属工程根，工程外一律明确拒绝（不静默拷进工程）；
-    相对路径复用 edits.resolve_inside 的「逐段拒符号链接 + 工程根归属」校验。
+    external 放开的是「工程外」这一条，不放开符号链接：清单里写解析后的真实路径
+    （search 候选本来就是 str(path.resolve())），有人把该路径换成指向 ~/.ssh 的
+    软链时，这里逐段查出来就拒，不给 TOCTOU 留口子。
+    """
+    current = Path(candidate.anchor)
+    for part in candidate.relative_to(current).parts:
+        current = current / part
+        if current.is_symlink():
+            raise FtwError(
+                f"工程外来源路径含符号链接，拒绝读取：{candidate}",
+                code=EXIT_CONFIG,
+                hint="external 来源只接受解析后的真实绝对路径，不接受符号链接",
+            )
+    return candidate.resolve()
+
+
+def _resolve(base: Path, value: str, *, external: bool = False) -> Path:
+    """清单里的本地来源路径 → 可安全读取的绝对路径（AGENTS §2.4 #4）。
+
+    默认（external=False）与 Fix-1 完全一致：绝对路径解析后必须仍归属工程根，
+    工程外一律拒绝。external=True 只放开「已显式标记的、工程外的真实绝对路径」；
+    `~`、相对路径穿越、符号链接逃逸一律照旧拒绝。存在性由 _local_source 判。
     """
     from ftflow.core import edits
 
@@ -204,6 +227,8 @@ def _resolve(base: Path, value: str) -> Path:
         )
     if not candidate.is_absolute():
         return edits.resolve_inside(root, value)
+    if external:
+        return _resolve_external_absolute(candidate)
     resolved = candidate.resolve()
     if not resolved.is_relative_to(root):
         raise FtwError(
@@ -216,7 +241,7 @@ def _resolve(base: Path, value: str) -> Path:
 
 def _local_source(base: Path, spec: SourceSpec) -> Path:
     """本地来源的唯一入口：先校验工程根归属，再判可达性。"""
-    source = _resolve(base, spec.path)
+    source = _resolve(base, spec.path, external=spec.external)
     if not source.exists():
         raise FtwError(f"来源不可达：{spec.path}", code=EXIT_SOURCE)
     return source
@@ -294,6 +319,9 @@ def plan_collect(
         size = estimate_size(spec, base)
         sizes[spec.id] = size
         reasons: list[str] = []
+        if spec.type == "local" and spec.external:
+            # 工程外来源即使体积很小也要审批：读别人的数据是 §2.6 R4 的不可逆动作。
+            reasons.append("工程外来源（清单已显式标记 external）")
         if spec.paid:
             reasons.append("涉及付费 API")
         if size is None:

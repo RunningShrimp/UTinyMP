@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from ftflow.core import jobs, runner
-from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError, IdempotencyConflictError
 from ftflow.core.runner import run_build
 from ftflow.core.workspace import init_workspace, new_project
 
@@ -293,13 +293,13 @@ CREATE TABLE idempotency (
 """
 
 
-def test_legacy_idempotency_table_backfills_hash_then_enforces_conflict(
+def test_legacy_idempotency_table_backfills_column_but_rejects_null_hash(
     tmp_path: Path,
 ) -> None:
-    """老库无 request_hash 列：补列 + 老行补记当前指纹后，重放与异体冲突都成立。
+    """老库无 request_hash 列：补列照旧，但 NULL 老行必须 fail-closed。
 
-    回退 0898a4e 的 request_hash 迁移/指纹比对后，这里第一次 lookup 就没有
-    fingerprint 语义、同键异体也不会抛错 —— 整条测试会红。
+    NULL 老行无法证明当初落键的请求体与本次相同，静默补记就是同键异体放行。
+    回退 0898a4e 的补列或回退本轮 fail-closed，这里都会红。
     """
     db = tmp_path / "state" / "jobs.db"
     db.parent.mkdir(parents=True)
@@ -313,11 +313,12 @@ def test_legacy_idempotency_table_backfills_hash_then_enforces_conflict(
     connection.commit()
     connection.close()
 
-    # 第一次查触发原地补列；老行 request_hash 为 NULL，补记成首次请求的指纹。
-    assert jobs.idempotency_lookup(tmp_path, scope, key, fingerprint="hash-a") == (
-        True,
-        "job-old",
-    )
+    # 第一次带指纹查触发原地补列；老行 request_hash 为 NULL → fail-closed。
+    with pytest.raises(IdempotencyConflictError) as caught:
+        jobs.idempotency_lookup(tmp_path, scope, key, fingerprint="hash-a")
+    assert caught.value.code == EXIT_CONFIG
+    assert "不同的请求内容" in caught.value.message
+
     connection = sqlite3.connect(db)
     columns = {row[1] for row in connection.execute("PRAGMA table_info(idempotency)")}
     stored = connection.execute(
@@ -325,23 +326,15 @@ def test_legacy_idempotency_table_backfills_hash_then_enforces_conflict(
     ).fetchone()[0]
     connection.close()
     assert "request_hash" in columns
-    assert stored == "hash-a"
+    assert stored is None  # 冲突不能静默补记
 
-    # 同键同体：照常重放同一个 job。
-    assert jobs.idempotency_lookup(tmp_path, scope, key, fingerprint="hash-a") == (
+    # 历史不带指纹的调用路径行为不变：照旧重放老行。
+    assert jobs.idempotency_lookup(tmp_path, scope, key) == (True, "job-old")
+    # 新行正常比对：抢键写入指纹后，同体重放、异体冲突。
+    assert jobs.idempotency_claim(tmp_path, scope, "k-new", fingerprint="hash-a") is True
+    assert jobs.idempotency_lookup(tmp_path, scope, "k-new", fingerprint="hash-a") == (
         True,
-        "job-old",
+        None,
     )
-    # 同键异体：明确冲突，不静默回放。
-    with pytest.raises(FtwError) as caught:
-        jobs.idempotency_lookup(tmp_path, scope, key, fingerprint="hash-b")
-    assert caught.value.code == EXIT_CONFIG
-    assert "不同的请求内容" in caught.value.message
-    # 冲突不改写已绑定的 job 与指纹。
-    connection = sqlite3.connect(db)
-    row = connection.execute(
-        "SELECT job_id, request_hash FROM idempotency WHERE scope = ? AND key = ?",
-        (scope, key),
-    ).fetchone()
-    connection.close()
-    assert row == ("job-old", "hash-a")
+    with pytest.raises(IdempotencyConflictError):
+        jobs.idempotency_lookup(tmp_path, scope, "k-new", fingerprint="hash-b")

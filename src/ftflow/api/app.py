@@ -68,6 +68,7 @@ from ftflow.core.errors import (
     EXIT_PARSE,
     EXIT_SOURCE,
     FtwError,
+    IdempotencyConflictError,
 )
 from ftflow.core.spec import SpecError, load_project, validate_mapping
 from ftflow.deploy import dispatch, orchestrate, remote
@@ -550,13 +551,15 @@ def _idempotency_key(request: Request) -> str:
 def _idempotent_lookup(
     root: Path, scope: str, key: str, *, fingerprint: str
 ) -> tuple[bool, str | None]:
-    """同键不同体：领域层抛 EXIT_CONFIG，HTTP 边界翻成 409，避免落 500。"""
+    """同键不同体：领域层抛 IdempotencyConflictError，HTTP 边界按类型翻 409。
+
+    用 isinstance 而不是中文消息子串：串一改就静默退化成 500；其他 EXIT_CONFIG
+    错误仍按原路径冒泡，不会被误翻成冲突。
+    """
     try:
         return jobs.idempotency_lookup(root, scope, key, fingerprint=fingerprint)
-    except FtwError as exc:
-        if "不同的请求内容" in exc.message:
-            raise HTTPException(status_code=409, detail=exc.message) from exc
-        raise
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.message) from exc
 
 
 # 同一别名的部署串行：双击不会起两个安装进程，也不会抢同一个端口。

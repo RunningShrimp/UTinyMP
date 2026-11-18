@@ -76,7 +76,16 @@ from ftflow.supervisor import service
 from ftflow.supervisor.service import reap, start_detached
 
 # 内部异常原文只进日志（可能含本机绝对路径/sqlite 细节），用户侧只给固定文案。
+# propagate=False 是必须的：任何子命令的 logging.basicConfig 都可能给 root 挂上
+# StreamHandler，记录再往上冒就会把原文+traceback 打到 stderr；NullHandler 同时
+# 挡住 root logger 没 handler 时的 logging.lastResort。两条路都堵死，stderr 只剩
+# _emit 的固定文案与 hint。真正的详情由 _ensure_error_file_handler 写进工作区文件。
 logger = logging.getLogger(__name__)
+logger.propagate = False
+logger.addHandler(logging.NullHandler())
+CLI_ERROR_LOG = "state/logs/cli-errors.log"
+_error_file_handler: logging.FileHandler | None = None
+_error_file_target: str | None = None
 
 EXIT_OK = 0
 EXIT_INTERNAL = 9
@@ -403,6 +412,39 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"条数，默认 {CHAT_LIST_DEFAULT_LIMIT}",
     )
     return parser
+
+
+def _ensure_error_file_handler() -> None:
+    """把未预期异常的详情落当前工作区文件；拿不到工作区就只留 NullHandler。
+
+    工作区换了（测试里每个用例一个 workspace）就换绑文件 handler，不往旧文件写。
+    全程不碰 root logger：加文件 handler 失败也绝不让 logger.exception 退回
+    lastResort 打到 stderr。
+    """
+    global _error_file_handler, _error_file_target
+    try:
+        path = workspace_root(Path.cwd()) / CLI_ERROR_LOG
+        target = str(path.resolve())
+    except (FtwError, OSError):
+        target = None
+    if target == _error_file_target:
+        return
+    if _error_file_handler is not None:
+        logger.removeHandler(_error_file_handler)
+        _error_file_handler.close()
+        _error_file_handler = None
+        _error_file_target = None
+    if target is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(path, encoding="utf-8")
+    except OSError:
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(handler)
+    _error_file_handler = handler
+    _error_file_target = target
 
 
 def _emit(as_json: bool, *, ok: bool, code: int, message: str, hint: str | None = None,
@@ -2510,7 +2552,8 @@ def main(argv: list[str] | None = None) -> int:
     except FtwError as exc:
         _emit(args.as_json, ok=False, code=exc.code, message=exc.message, hint=exc.hint)
         return exc.code
-    except Exception as exc:  # 未预期失败：原文进日志，用户侧固定文案 + 可操作提示
+    except Exception as exc:  # 未预期失败：原文只进文件日志，用户侧固定文案 + 可操作提示
+        _ensure_error_file_handler()
         logger.exception("ftflow 命令未预期失败：%s", exc)
         _emit(
             args.as_json,

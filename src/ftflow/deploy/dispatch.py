@@ -5,8 +5,9 @@
 路径全相对工程根（契约 G3）；模型由远端自己解析，本机快照路径不写进配方。
 解释器用目标登记的那个：引擎装在独立 venv 时，它的 bin 目录会进任务 PATH。
 
-平台侧只拿同工程锁，不拿 GPU 锁：远端用的是目标机的显卡，
-本机显卡空着不代表可以同时起本地训练。
+平台侧拿「同工程锁 + remote:<alias> 锁」：远端用的是目标机的显卡，
+不套本机的 gpu-<gpu> 锁（会误伤本地训练）；跨工程的同 alias 独占还要靠
+运行期状态判定（_reject_busy_alias），因为 detach 后锁就放了。
 """
 
 from __future__ import annotations
@@ -32,6 +33,9 @@ POLL_INTERVAL_S = 5.0
 LOST_AFTER_S = 60.0
 # 一次拉多少日志回来：够看最近一段就行。
 LOG_TAIL = 200_000
+# 查同 alias 在跑任务时扫多少条历史任务：只关心活着的任务，够覆盖即可；
+# list_jobs 按创建时间倒序，最近的任务先被看到。
+REMOTE_ALIAS_SCAN_LIMIT = 1000
 
 
 def _require_ready(root: Path, alias: str) -> dict[str, Any]:
@@ -248,6 +252,32 @@ def alias_of(project_dir: Path, job: jobs.Job) -> str:
     return alias
 
 
+def _reject_busy_alias(root: Path, alias: str) -> None:
+    """同一张远端 GPU（alias）同时只跑一个任务，跨工程也拦（AGENTS R6）。
+
+    detach 派完就放锁，同步派发更是在锁外等远端跑完：flock 只覆盖派发那一刻，
+    覆盖不了运行期。运行期独占靠这里的持久化状态判定——running/lost 的任务
+    都算在跑（lost 时远端可能还活着）。只查有 remote.json 的远端任务，
+    本地训练没有 remote.json，alias_of 抛错就跳过，不误伤。
+
+    扫描窗口 REMOTE_ALIAS_SCAN_LIMIT（1000 条，按创建时间倒序）：近期的在跑任务
+    先看到；1000 条以外的超老 running 任务属于数据异常态，超出独占判定的关注范围。
+    """
+    for job in jobs.list_jobs(root, limit=REMOTE_ALIAS_SCAN_LIMIT):
+        if job.status not in ("running", "lost"):
+            continue
+        try:
+            job_alias = alias_of(root / "projects" / job.project, job)
+        except FtwError:
+            continue
+        if job_alias == alias:
+            raise FtwError(
+                f"远端 GPU {alias} 已有任务在跑（{job.id}，{job.status}）",
+                code=locks.CONCURRENT_EXIT,
+                hint="同一张远端 GPU 同时只跑一个训练；等它结束或先 ftflow stop",
+            )
+
+
 def _wait_and_collect(
     root: Path,
     project_dir: Path,
@@ -321,6 +351,7 @@ def dispatch_train(
     # 不同 alias 各用自己的锁，互不阻塞；工程锁与 reject_concurrent/lost 判定不变。
     with locks.acquire(root, (runner.project_lock(name), f"remote:{alias}")):
         runner.reject_concurrent(root, name)
+        _reject_busy_alias(root, alias)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"
         run = runner.prepare_run(project_dir, REMOTE_KIND, None, settings, options=options)

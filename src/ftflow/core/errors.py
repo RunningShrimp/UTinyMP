@@ -34,3 +34,11 @@ class FtwError(Exception):
         self.message = message
         self.code = code
         self.hint = hint
+
+
+class IdempotencyConflictError(FtwError):
+    """同键异体（含 NULL 老行无法证明同体）：领域层专用类型。
+
+    退出码仍走 EXIT_CONFIG，公共退出码契约不变；HTTP 边界用 isinstance 翻 409，
+    不再靠中文消息子串猜（串一改就静默退化成 500）。FtwError 的既有调用方照常兼容。
+    """
