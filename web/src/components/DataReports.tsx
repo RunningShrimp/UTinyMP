@@ -4,14 +4,20 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
+  ApiError,
+  EXIT_CODE_CONCURRENT,
+  EXIT_CODE_LEAK,
   errorText,
   fetchDatasetVersions,
   fetchReports,
+  newIdempotencyKey,
+  runEvaluation,
   runLeakageAudit,
   type DatasetVersion,
   type EvaluationReport,
   type EvaluationSample,
   type EvaluationSide,
+  type Job,
   type LeakageReport,
 } from "../lib/api";
 
@@ -25,6 +31,13 @@ type DataReportsProps = {
   simpleMode?: boolean;
   /** all=完整三卡；data=仅数据版本与重叠审计；eval=仅评测对比与同题问答表。 */
   view?: "all" | "data" | "eval";
+  /** 评测任务（202）提交后通知父级立即刷新任务列表并启动终态轮询。 */
+  onEvalStarted?: (job: Job) => void;
+};
+
+type EvalFeedback = {
+  kind: "ok" | "error";
+  text: string;
 };
 
 type SamplePair = {
@@ -128,19 +141,39 @@ function SampleComparisonTable({
   );
 }
 
+function formatEvalError(cause: unknown): string {
+  if (cause instanceof ApiError) {
+    const hintPart = cause.hint ? `\n提示：${cause.hint}` : "";
+    if (cause.code === EXIT_CODE_LEAK) {
+      return `评测前防泄漏门禁未通过（码 11）：${cause.detail}${hintPart}\n请先在第 2 步完成「构建数据」，并修复训练集与测试集重叠或缺失分片后再运行评测。`;
+    }
+    if (cause.code === EXIT_CODE_CONCURRENT) {
+      return `当前 GPU 或工程正被其它任务占用（码 17）：${cause.detail}${hintPart}\n请等待训练结束或先停止在线试聊后再运行评测。`;
+    }
+    if (cause.status === 409) {
+      return `当前无法启动评测（409）：${cause.detail}${hintPart}\n请确认数据已构建且无重叠，并且没有其它任务占用显存。`;
+    }
+    return `运行评测失败：${errorText(cause)}`;
+  }
+  return `运行评测失败：${errorText(cause)}`;
+}
+
 export function DataReports({
   name,
   token,
   tick,
   simpleMode = false,
   view = "all",
+  onEvalStarted,
 }: DataReportsProps) {
   const [versions, setVersions] = useState<DatasetVersion[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
   const [leakage, setLeakage] = useState<LeakageReport | null>(null);
   const [evaluation, setEvaluation] = useState<EvaluationReport | null>(null);
   const [auditing, setAuditing] = useState(false);
+  const [evaluating, setEvaluating] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [evalFeedback, setEvalFeedback] = useState<EvalFeedback | null>(null);
 
   const showData = view === "all" || view === "data";
   const showEval = view === "all" || view === "eval";
@@ -163,6 +196,11 @@ export function DataReports({
   }, [name, token, showData]);
 
   useEffect(() => {
+    setNote(null);
+    setEvalFeedback(null);
+  }, [name]);
+
+  useEffect(() => {
     let alive = true;
     void reload().catch(() => {
       if (alive) setNote("数据与报告读取失败，稍后重试");
@@ -180,18 +218,67 @@ export function DataReports({
       await reload();
       setNote("审计完成：reports/leakage.json 已更新");
     } catch (cause) {
-      setNote(`审计失败：${errorText(cause)}`);
+      await reload().catch(() => {
+        // 忽略二次拉取失败，优先保留主错误
+      });
+      if (cause instanceof ApiError && cause.code === EXIT_CODE_LEAK) {
+        const hintPart = cause.hint ? `（提示：${cause.hint}）` : "";
+        setNote(`防泄漏审计未通过（码 11）：${cause.detail}${hintPart}`);
+      } else {
+        setNote(`审计失败：${errorText(cause)}`);
+      }
     } finally {
       setAuditing(false);
     }
   }, [name, token, reload]);
+
+  const handleRunEval = useCallback(async () => {
+    setEvaluating(true);
+    setEvalFeedback(null);
+    try {
+      const result = await runEvaluation(name, token, newIdempotencyKey());
+      const cliPart = !simpleMode && result.cli ? ` · 等价 CLI：${result.cli}` : "";
+      setEvalFeedback({
+        kind: "ok",
+        text: `${result.replayed ? "复用已有评测任务" : "已提交评测任务"} ${result.job.id}（${result.job.status}），完成后将自动刷新评测对比表${cliPart}`,
+      });
+      onEvalStarted?.(result.job);
+    } catch (cause) {
+      setEvalFeedback({
+        kind: "error",
+        text: formatEvalError(cause),
+      });
+    } finally {
+      setEvaluating(false);
+    }
+  }, [name, token, simpleMode, onEvalStarted]);
 
   const title =
     view === "data" ? "数据版本与防泄漏体检" : view === "eval" ? "评测对比与结论" : "数据与报告";
 
   return (
     <section className="card">
-      <h3>{title}</h3>
+      <div className="panel-head">
+        <h3>{title}</h3>
+        <span className="spacer" />
+        {showEval ? (
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={() => void handleRunEval()}
+            disabled={evaluating}
+          >
+            {evaluating ? "提交评测中…" : "运行评测（基座 vs 微调）"}
+          </button>
+        ) : null}
+      </div>
+      {showEval && evalFeedback ? (
+        evalFeedback.kind === "error" ? (
+          <div className="notice error eval-feedback">{evalFeedback.text}</div>
+        ) : (
+          <p className="banner ok-banner eval-feedback">{evalFeedback.text}</p>
+        )
+      ) : null}
       <div className="report-grid">
         {showData ? (
           <>

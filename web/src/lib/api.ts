@@ -5,6 +5,11 @@ export const BASE = "/api";
 // 列表翻页上限：后端游标异常时前端不能无限拉下去。
 const MAX_LIST_PAGES = 20;
 
+// 后端公共退出码（ADR-0021）：前端按码给出明确引导，不靠中文子串猜。
+export const EXIT_CODE_APPROVAL = 6;
+export const EXIT_CODE_LEAK = 11;
+export const EXIT_CODE_CONCURRENT = 17;
+
 export class ApiError extends Error {
   readonly status: number;
   /** Problem Details 的 detail 原文；不要带状态码前缀，界面自己决定怎么显示。 */
@@ -13,18 +18,22 @@ export class ApiError extends Error {
   readonly type: string | null;
   /** 后端附加的操作提示；界面直接展示，不再自己写一份。 */
   readonly hint: string | null;
+  /** 服务端领域退出码（ADR-0021/0022，如 11=数据泄漏、17=并发占卡）；缺失时为 null。 */
+  readonly code: number | null;
 
   constructor(
     status: number,
     detail: string,
     type: string | null = null,
     hint: string | null = null,
+    code: number | null = null,
   ) {
     super(detail);
     this.status = status;
     this.detail = detail;
     this.type = type;
     this.hint = hint;
+    this.code = code;
     this.name = "ApiError";
   }
 }
@@ -72,6 +81,7 @@ type ProblemDetails = {
   detail: string | null;
   instance: string | null;
   hint?: string | null;
+  code?: number | null;
 };
 
 function parseProblem(value: unknown): ProblemDetails | null {
@@ -84,6 +94,7 @@ function parseProblem(value: unknown): ProblemDetails | null {
     detail: readString(obj, "detail"),
     instance: readString(obj, "instance"),
     hint: readString(obj, "hint"),
+    code: readNumber(obj, "code"),
   };
 }
 
@@ -434,12 +445,17 @@ async function readJson(response: Response): Promise<unknown> {
       body = null;
     }
     const problem = parseProblem(body);
-    const detail = problem?.detail ?? problem?.title ?? response.statusText;
+    const fallbackDetail =
+      response.status === 413
+        ? "文件体积超过上限（最大 100 MiB）"
+        : response.statusText || "请求失败";
+    const detail = problem?.detail ?? problem?.title ?? fallbackDetail;
     throw new ApiError(
       response.status,
       detail || "请求失败",
       problem?.type ?? null,
       problem?.hint ?? null,
+      problem?.code ?? null,
     );
   }
   return (await response.json()) as unknown;
@@ -768,7 +784,14 @@ export type ProjectDeployResult =
       preflight: DeployCheck[];
       cli: string | null;
     }
-  | { accepted: false; status: number; detail: string; checks: DeployCheck[] };
+  | {
+      accepted: false;
+      status: number;
+      detail: string;
+      checks: DeployCheck[];
+      hint?: string | null;
+      code?: number | null;
+    };
 
 export async function deployProject(
   name: string,
@@ -824,6 +847,8 @@ export async function deployProject(
     status: response.status,
     detail: obj ? (readString(obj, "detail") ?? `部署失败（${response.status}）`) : `部署失败（${response.status}）`,
     checks: parseChecks(obj),
+    hint: obj ? readString(obj, "hint") : null,
+    code: obj ? readNumber(obj, "code") : null,
   };
 }
 
@@ -2139,4 +2164,351 @@ export async function resolveRegenerate(
     { resolutions, confirmed },
   );
   return parseRegeneration(body, name);
+}
+
+// ---------------------------------------------------------------- 新建工程 / 上传导入 / 评测 / Playground（ADR-0022）
+
+export type CreateProjectMethod = "lora" | "qlora" | "full";
+
+export type CreateProjectPayload = {
+  name: string;
+  goal?: string | null;
+  base_model?: string | null;
+  task?: "sft";
+  method?: CreateProjectMethod;
+};
+
+export type CreateProjectResult = {
+  project: ProjectDetail;
+  replayed: boolean;
+  cli: string;
+};
+
+/** Web 端新建工程（POST /api/projects）：与 `ftflow new` 走同一生成器。 */
+export async function createProject(
+  token: string,
+  payload: CreateProjectPayload,
+  idempotencyKey: string,
+): Promise<CreateProjectResult> {
+  const body = await postJson("/projects", token, payload, idempotencyKey);
+  const obj = asObject(body);
+  const project = obj ? parseDetail(obj.project) : null;
+  if (!obj || !project) throw new Error("创建工程响应不合法");
+  return {
+    project,
+    replayed: obj.replayed === true,
+    cli: readString(obj, "cli") ?? "",
+  };
+}
+
+export type UploadSuggestedMapping = {
+  prompt: string | null;
+  response: string | null;
+  system: string | null;
+};
+
+export type UploadDataResult = {
+  upload_id: string;
+  filename: string;
+  format: string;
+  detected_format: string;
+  size_bytes: number;
+  columns: string[];
+  suggested_mapping: UploadSuggestedMapping;
+  preview_rows: Record<string, unknown>[];
+  warnings: string[];
+  sample_count: number;
+};
+
+function parseSuggestedMapping(value: unknown): UploadSuggestedMapping {
+  const obj = asObject(value);
+  return {
+    prompt: obj ? readString(obj, "prompt") : null,
+    response: obj ? readString(obj, "response") : null,
+    system: obj ? readString(obj, "system") : null,
+  };
+}
+
+/** 阶段 A：原始二进制流上传数据文件并获取前 20 行预览与建议列映射（ADR-0022 §2）。 */
+export async function uploadDataFile(
+  name: string,
+  token: string,
+  file: File,
+): Promise<UploadDataResult> {
+  const response = await fetch(
+    `${BASE}/projects/${encodeURIComponent(name)}/data/upload`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(token),
+        "Content-Type": "application/octet-stream",
+        "X-Filename": encodeURIComponent(file.name),
+      },
+      body: file,
+    },
+  );
+  const body = await readJson(response);
+  const obj = asObject(body);
+  const uploadId = obj ? readString(obj, "upload_id") : null;
+  if (!obj || uploadId === null) throw new Error("上传预览响应不合法");
+  const previewRows = readArray(obj, "preview_rows")
+    .map(asObject)
+    .filter((row): row is Record<string, unknown> => row !== null);
+  return {
+    upload_id: uploadId,
+    filename: readString(obj, "filename") ?? file.name,
+    format: readString(obj, "format") ?? "",
+    detected_format: readString(obj, "detected_format") ?? "tabular",
+    size_bytes: readNumber(obj, "size_bytes") ?? file.size,
+    columns: stringRows(obj, "columns"),
+    suggested_mapping: parseSuggestedMapping(obj.suggested_mapping),
+    preview_rows: previewRows,
+    warnings: stringRows(obj, "warnings"),
+    sample_count: readNumber(obj, "sample_count") ?? previewRows.length,
+  };
+}
+
+export type ImportDataFormat = "jsonl" | "json" | "csv";
+
+export type ImportColumnMapping = {
+  prompt: string;
+  response: string;
+  system?: string | null;
+};
+
+export type ImportUploadedDataPayload = {
+  upload_id: string;
+  format?: ImportDataFormat | null;
+  mapping?: ImportColumnMapping | null;
+};
+
+export type ImportUploadedDataResult = {
+  ok: boolean;
+  rows: number;
+  bad_rows: number;
+  format: string;
+  sha256: string;
+  snapshot: string | null;
+  replayed: boolean;
+  cli: string;
+};
+
+/** 阶段 B：按用户确认的列映射落盘到 datasets/source/raw.jsonl 并归档快照。 */
+export async function importUploadedData(
+  name: string,
+  token: string,
+  payload: ImportUploadedDataPayload,
+  idempotencyKey: string,
+): Promise<ImportUploadedDataResult> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/data/import`,
+    token,
+    payload,
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("导入数据响应不合法");
+  return {
+    ok: obj.ok === true,
+    rows: readNumber(obj, "rows") ?? 0,
+    bad_rows: readNumber(obj, "bad_rows") ?? 0,
+    format: readString(obj, "format") ?? "",
+    sha256: readString(obj, "sha256") ?? "",
+    snapshot: readString(obj, "snapshot"),
+    replayed: obj.replayed === true,
+    cli: readString(obj, "cli") ?? "",
+  };
+}
+
+export type RunEvaluationResult = {
+  job: Job;
+  replayed: boolean;
+  cli: string;
+};
+
+/** 触发基座 vs 微调评测任务（POST /api/projects/{name}/eval，202）。 */
+export async function runEvaluation(
+  name: string,
+  token: string,
+  idempotencyKey: string,
+  adapter?: string,
+): Promise<RunEvaluationResult> {
+  const payload = adapter ? { adapter } : {};
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/eval`,
+    token,
+    payload,
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  const job = obj ? parseJob(obj.job) : null;
+  if (!obj || !job) throw new Error("评测启动响应不合法");
+  return {
+    job,
+    replayed: obj.replayed === true,
+    cli: readString(obj, "cli") ?? "",
+  };
+}
+
+export type StartPlaygroundOptions = {
+  adapter?: string;
+  idle_timeout_s?: number;
+};
+
+export type StartPlaygroundResult = {
+  running: boolean;
+  ready: boolean;
+  job_id: string;
+  port: number;
+  adapter_path: string | null;
+  idle_timeout_s: number;
+  replayed: boolean;
+  cli: string;
+};
+
+export type PlaygroundStatus = {
+  running: boolean;
+  ready: boolean;
+  job_id: string | null;
+  port: number | null;
+  model: string | null;
+  adapter: boolean;
+  adapter_path: string | null;
+  device: string | null;
+  idle_timeout_s: number;
+};
+
+export type PlaygroundComparePayload = {
+  prompt: string;
+  system?: string;
+  max_tokens?: number;
+  temperature?: number;
+};
+
+export type PlaygroundAnswer = {
+  answer: string;
+  mode: string;
+  latency_ms: number;
+};
+
+export type PlaygroundCompareResult = {
+  prompt: string;
+  base: PlaygroundAnswer;
+  finetuned: PlaygroundAnswer | null;
+  has_adapter: boolean;
+  device: string | null;
+};
+
+export type StopPlaygroundResult = {
+  stopped: boolean;
+  job_id: string | null;
+  cli: string;
+};
+
+function parsePlaygroundAnswer(value: unknown): PlaygroundAnswer | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const answer = readString(obj, "answer");
+  if (answer === null) return null;
+  return {
+    answer,
+    mode: readString(obj, "mode") ?? "base",
+    latency_ms: readNumber(obj, "latency_ms") ?? 0,
+  };
+}
+
+/** 启动在线对比试聊子进程（202，幂等；若训练占卡返回 409 码 17）。 */
+export async function startPlayground(
+  name: string,
+  token: string,
+  idempotencyKey: string,
+  options?: StartPlaygroundOptions,
+): Promise<StartPlaygroundResult> {
+  const payload: Record<string, unknown> = {};
+  if (options?.adapter) payload.adapter = options.adapter;
+  if (options?.idle_timeout_s !== undefined) payload.idle_timeout_s = options.idle_timeout_s;
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/playground/start`,
+    token,
+    payload,
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  const jobId = obj ? readString(obj, "job_id") : null;
+  if (!obj || jobId === null) throw new Error("试聊启动响应不合法");
+  return {
+    running: obj.running === true,
+    ready: obj.ready === true,
+    job_id: jobId,
+    port: readNumber(obj, "port") ?? 0,
+    adapter_path: readString(obj, "adapter_path"),
+    idle_timeout_s: readNumber(obj, "idle_timeout_s") ?? 0,
+    replayed: obj.replayed === true,
+    cli: readString(obj, "cli") ?? "",
+  };
+}
+
+/** 查询当前工程的试聊服务状态与空闲回收配置。 */
+export async function getPlaygroundStatus(
+  name: string,
+  token: string,
+): Promise<PlaygroundStatus> {
+  const body = await getJson(`/projects/${encodeURIComponent(name)}/playground/status`, token);
+  const obj = asObject(body);
+  if (!obj) throw new Error("试聊状态响应不合法");
+  return {
+    running: obj.running === true,
+    ready: obj.ready === true,
+    job_id: readString(obj, "job_id"),
+    port: readNumber(obj, "port"),
+    model: readString(obj, "model"),
+    adapter: obj.adapter === true,
+    adapter_path: readString(obj, "adapter_path"),
+    device: readString(obj, "device"),
+    idle_timeout_s: readNumber(obj, "idle_timeout_s") ?? 0,
+  };
+}
+
+/** 同屏向基座与微调模型发问，返回双路回答与耗时。 */
+export async function comparePlayground(
+  name: string,
+  token: string,
+  payload: PlaygroundComparePayload,
+): Promise<PlaygroundCompareResult> {
+  const requestBody: Record<string, unknown> = { prompt: payload.prompt };
+  if (payload.system !== undefined && payload.system.trim() !== "") {
+    requestBody.system = payload.system;
+  }
+  if (payload.max_tokens !== undefined) requestBody.max_tokens = payload.max_tokens;
+  if (payload.temperature !== undefined) requestBody.temperature = payload.temperature;
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/playground/compare`,
+    token,
+    requestBody,
+  );
+  const obj = asObject(body);
+  const base = obj ? parsePlaygroundAnswer(obj.base) : null;
+  if (!obj || !base) throw new Error("对比试聊响应不合法");
+  return {
+    prompt: readString(obj, "prompt") ?? payload.prompt,
+    base,
+    finetuned: obj.finetuned ? parsePlaygroundAnswer(obj.finetuned) : null,
+    has_adapter: obj.has_adapter === true,
+    device: readString(obj, "device"),
+  };
+}
+
+/** 显式停止试聊服务并释放显存（ADR-0022 §4）。 */
+export async function stopPlayground(
+  name: string,
+  token: string,
+): Promise<StopPlaygroundResult> {
+  const body = await postJson(`/projects/${encodeURIComponent(name)}/playground/stop`, token, {});
+  const obj = asObject(body);
+  if (!obj) throw new Error("停止试聊响应不合法");
+  return {
+    stopped: obj.stopped === true,
+    job_id: readString(obj, "job_id"),
+    cli: readString(obj, "cli") ?? "",
+  };
 }

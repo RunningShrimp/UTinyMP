@@ -2,12 +2,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { DataReports } from "./components/DataReports";
 import { LogsPanel } from "./components/LogsPanel";
 import { MetricChart } from "./components/MetricChart";
+import { NewProjectModal } from "./components/NewProjectModal";
+import { PlaygroundPanel } from "./components/PlaygroundPanel";
 import { ProjectCodePage } from "./components/ProjectCodePage";
 import { RecommendCard } from "./components/RecommendCard";
 import ChatView from "./components/ChatView";
 import {
   ApiError,
+  EXIT_CODE_APPROVAL,
+  EXIT_CODE_CONCURRENT,
+  EXIT_CODE_LEAK,
   addTarget,
+  applyRecommend,
   deployProject,
   deployTarget,
   errorText,
@@ -22,10 +28,13 @@ import {
   fetchTargets,
   planDistill,
   removeTarget,
+  runLeakageAudit,
   startDistill,
   startRun,
   stopJob,
+  stopPlayground,
   testTarget,
+  type DeployCheck,
   type DistillPlan,
   type DistillStatus,
   type DistillTrace,
@@ -43,19 +52,151 @@ import {
 } from "./lib/api";
 
 type UiMode = "simple" | "developer";
-type ActiveView = "workspace" | "chat";
+type ActiveView = "workspace" | "playground" | "chat";
 type JobFilter = "all" | "running" | "succeeded" | "failed" | "other";
+type AutoStepKey = "recommend" | "build" | "audit" | "train";
+type AutoStepStatus = "idle" | "running" | "done" | "error" | "paused" | "cancelled";
+
+type AutoRunState = {
+  project: string;
+  running: boolean;
+  activeStep: AutoStepKey | null;
+  steps: Record<AutoStepKey, AutoStepStatus>;
+  statusMessage: string | null;
+  errorDetail: string | null;
+  errorHint: string | null;
+  errorCode: number | null;
+  failedStep: AutoStepKey | null;
+  deployChecks: DeployCheck[];
+};
+
+type ProjectModalState =
+  | { open: false }
+  | { open: true; mode: "create" }
+  | { open: true; mode: "upload"; projectName: string };
+
+type TrainConflictState = {
+  detail: string;
+  hint: string | null;
+  action: ProjectAction;
+};
 
 const TOKEN_KEY = "ftflow.token";
 const UI_MODE_KEY = "ftflow.ui_mode";
 const LOCAL_TARGET = "local";
 const JOB_POLL_INTERVAL_MS = 5000;
+const AUTO_POLL_INTERVAL_MS = 2000;
+
+const AUTO_STEPS: ReadonlyArray<{ key: AutoStepKey; index: number; label: string }> = [
+  { key: "recommend", index: 1, label: "应用推荐" },
+  { key: "build", index: 2, label: "构建数据" },
+  { key: "audit", index: 3, label: "泄漏审计" },
+  { key: "train", index: 4, label: "启动训练" },
+];
 
 /** 动作 id → 按钮文案：文案是展示层的事，动作集合由后端给。 */
 const ACTION_LABELS: Record<string, string> = {
   "data.build": "构建数据",
   train: "开始训练",
+  eval: "运行评测",
+  playground: "在线试聊",
 };
+
+function assertNever(value: never): never {
+  throw new Error(`未处理的分支状态：${String(value)}`);
+}
+
+function autoStepStatusLabel(status: AutoStepStatus): string {
+  switch (status) {
+    case "idle":
+      return "待执行";
+    case "running":
+      return "执行中…";
+    case "done":
+      return "已完成";
+    case "error":
+      return "已中断";
+    case "paused":
+      return "需审批";
+    case "cancelled":
+      return "已取消";
+    default:
+      return assertNever(status);
+  }
+}
+
+function createInitialAutoSteps(startAt: AutoStepKey): Record<AutoStepKey, AutoStepStatus> {
+  const order: AutoStepKey[] = ["recommend", "build", "audit", "train"];
+  const startIndex = order.indexOf(startAt);
+  return {
+    recommend: startIndex > 0 ? "done" : startIndex === 0 ? "running" : "idle",
+    build: startIndex > 1 ? "done" : startIndex === 1 ? "running" : "idle",
+    audit: startIndex > 2 ? "done" : startIndex === 2 ? "running" : "idle",
+    train: startIndex === 3 ? "running" : "idle",
+  };
+}
+
+function defaultHintForAutoError(code: number | null, step: AutoStepKey): string | null {
+  if (code === EXIT_CODE_LEAK) {
+    return "检测到数据分片缺失或训练集/评测集重叠（码 11）：请检查原始数据并重新构建数据后再试。";
+  }
+  if (code === EXIT_CODE_CONCURRENT) {
+    return "当前 GPU 或该工程正被其它任务（训练/评测/在线试聊）占用（码 17）：请等待完成或先停止试聊后再重试。";
+  }
+  if (code === EXIT_CODE_APPROVAL) {
+    return "此操作触发了审批门（码 6），请先确认风险或通过审批后再继续执行。";
+  }
+  if (step === "build") {
+    return "可点击下方任务列表中的「看日志」定位失败原因，或重新上传数据后再试。";
+  }
+  return null;
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      window.clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function pollJobUntilTerminal(
+  projectName: string,
+  jobId: string,
+  initialStatus: string,
+  token: string,
+  signal: AbortSignal,
+  onJobs: (rows: Job[]) => void,
+): Promise<Job | null> {
+  if (initialStatus === "succeeded") return null;
+  if (initialStatus === "failed" || initialStatus === "cancelled" || initialStatus === "lost") {
+    throw new Error(`数据构建任务 ${jobId} 结束状态为 ${initialStatus}`);
+  }
+  for (;;) {
+    await sleepAbortable(AUTO_POLL_INTERVAL_MS, signal);
+    const latest = await fetchJobs(projectName, token);
+    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+    onJobs(latest);
+    const current = latest.find((item) => item.id === jobId);
+    if (!current) continue;
+    if (current.status === "succeeded") return current;
+    if (
+      current.status === "failed" ||
+      current.status === "cancelled" ||
+      current.status === "lost"
+    ) {
+      const exitPart = current.exit_code !== null ? `（退出码 ${current.exit_code}）` : "";
+      throw new Error(`数据构建任务 ${jobId} 未成功：${current.status}${exitPart}`);
+    }
+  }
+}
 
 function readInitialMode(): UiMode {
   return localStorage.getItem(UI_MODE_KEY) === "developer" ? "developer" : "simple";
@@ -154,7 +295,14 @@ export default function App() {
   const [deployPick, setDeployPick] = useState(LOCAL_TARGET);
   const [deployResult, setDeployResult] = useState<ProjectDeployResult | null>(null);
   const [deployBusy, setDeployBusy] = useState(false);
+  // ADR-0022：新建/上传向导弹窗、一键串联状态机、推荐刷新键与显存占用冲突引导。
+  const [projectModal, setProjectModal] = useState<ProjectModalState>({ open: false });
+  const [recommendRefreshKey, setRecommendRefreshKey] = useState(0);
+  const [autoRun, setAutoRun] = useState<AutoRunState | null>(null);
+  const [trainConflict, setTrainConflict] = useState<TrainConflictState | null>(null);
+  const [stoppingPlayground, setStoppingPlayground] = useState(false);
 
+  const autoAbortRef = useRef<AbortController | null>(null);
   const prevActiveRef = useRef<{ project: string | null; active: boolean }>({
     project: null,
     active: false,
@@ -205,14 +353,26 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
-  // 切换工程时清掉旧工程的日志流、曲线和部署结果。
+  // 切换工程时清掉旧工程的日志流、曲线、部署结果与一键串联状态。
   useEffect(() => {
+    autoAbortRef.current?.abort();
+    autoAbortRef.current = null;
+    setAutoRun(null);
+    setTrainConflict(null);
     setLogTarget(null);
     setSeriesTarget(null);
     setDeployResult(null);
     setDistillPlan(null);
     prevActiveRef.current = { project: selected, active: false };
   }, [selected]);
+
+  // 组件卸载时中止任何正在等待的一键串联轮询。
+  useEffect(() => {
+    return () => {
+      autoAbortRef.current?.abort();
+      autoAbortRef.current = null;
+    };
+  }, []);
 
   // 离开工程工作台时关闭当前日志流，切回时不静默重连。
   useEffect(() => {
@@ -379,11 +539,300 @@ export default function App() {
     }
   }
 
+  const handleEvalStarted = useCallback(
+    (job: Job) => {
+      setNotice(`评测任务 ${job.id} 已启动（${job.status}），完成后将自动刷新评测结果。`);
+      setJobsTick((tick) => tick + 1);
+      if (!isActiveJob(job)) {
+        setDetailTick((tick) => tick + 1);
+      }
+      if (selected) {
+        void fetchJobs(selected, token)
+          .then((rows) => {
+            setJobs(rows);
+            const matched = rows.find((item) => item.id === job.id);
+            if (matched && !isActiveJob(matched)) {
+              setDetailTick((tick) => tick + 1);
+            }
+          })
+          .catch(() => {
+            // 常规轮询会接管后续刷新
+          });
+      }
+    },
+    [selected, token],
+  );
+
+  const handlePlaygroundStatusChange = useCallback(
+    (_running: boolean) => {
+      setJobsTick((tick) => tick + 1);
+    },
+    [],
+  );
+
+  function openNewProjectModal(): void {
+    setProjectModal({ open: true, mode: "create" });
+  }
+
+  function openUploadDataModal(projectName: string): void {
+    setProjectModal({ open: true, mode: "upload", projectName });
+  }
+
+  const handleProjectCreated = useCallback(
+    (projectName: string) => {
+      setNotice(`已创建微调工程 ${projectName}`);
+      setSelected(projectName);
+      setView("workspace");
+      void fetchProjects(token)
+        .then((rows) => {
+          setProjects(rows);
+          setSelected(projectName);
+          setDetailTick((tick) => tick + 1);
+          setJobsTick((tick) => tick + 1);
+          setRecommendRefreshKey((key) => key + 1);
+        })
+        .catch(() => {
+          setDetailTick((tick) => tick + 1);
+        });
+    },
+    [token],
+  );
+
+  const handleDataImported = useCallback((projectName: string) => {
+    setNotice(`数据已导入工程 ${projectName}，可以点击「构建数据」或「一键按推荐执行」。`);
+    setDetailTick((tick) => tick + 1);
+    setRecommendRefreshKey((key) => key + 1);
+  }, []);
+
+  const handleModalClose = useCallback((selectedProject?: string) => {
+    setProjectModal({ open: false });
+    if (selectedProject) {
+      setSelected(selectedProject);
+      setView("workspace");
+    }
+  }, []);
+
+  function cancelAutoPipeline(): void {
+    autoAbortRef.current?.abort();
+  }
+
+  async function runAutoPipeline(
+    projectName: string,
+    startAt: AutoStepKey = "recommend",
+  ): Promise<void> {
+    autoAbortRef.current?.abort();
+    const controller = new AbortController();
+    autoAbortRef.current = controller;
+    const { signal } = controller;
+
+    setError(null);
+    setNotice(null);
+    setTrainConflict(null);
+    setDeployResult(null);
+
+    const order: AutoStepKey[] = ["recommend", "build", "audit", "train"];
+    const startIdx = order.indexOf(startAt);
+    let currentStep: AutoStepKey = startAt;
+
+    const patchAuto = (updater: (prev: AutoRunState) => AutoRunState): void => {
+      setAutoRun((prev) => (prev && prev.project === projectName ? updater(prev) : prev));
+    };
+
+    setAutoRun({
+      project: projectName,
+      running: true,
+      activeStep: startAt,
+      steps: createInitialAutoSteps(startAt),
+      statusMessage: "正在按序执行推荐配置、数据构建、防泄漏审计与训练启动…",
+      errorDetail: null,
+      errorHint: null,
+      errorCode: null,
+      failedStep: null,
+      deployChecks: [],
+    });
+
+    try {
+      if (startIdx <= 0) {
+        currentStep = "recommend";
+        patchAuto((prev) => ({
+          ...prev,
+          activeStep: "recommend",
+          statusMessage: "第 1/4 步：正在按目标硬件写入推荐配置…",
+          steps: { ...prev.steps, recommend: "running" },
+        }));
+        await applyRecommend(token, projectName, recommendTarget);
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        setDetailTick((tick) => tick + 1);
+        setRecommendRefreshKey((key) => key + 1);
+        patchAuto((prev) => ({
+          ...prev,
+          steps: { ...prev.steps, recommend: "done" },
+        }));
+      }
+
+      if (startIdx <= 1) {
+        currentStep = "build";
+        patchAuto((prev) => ({
+          ...prev,
+          activeStep: "build",
+          statusMessage: "第 2/4 步：正在启动数据构建任务…",
+          steps: { ...prev.steps, build: "running" },
+        }));
+        const buildRun = await startRun(projectName, "data.build", token);
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        setJobsTick((tick) => tick + 1);
+        patchAuto((prev) => ({
+          ...prev,
+          statusMessage: `第 2/4 步：数据构建任务 ${buildRun.job.id} 进行中，正在等待终态…`,
+        }));
+        await pollJobUntilTerminal(
+          projectName,
+          buildRun.job.id,
+          buildRun.job.status,
+          token,
+          signal,
+          (rows) => setJobs(rows),
+        );
+        setDetailTick((tick) => tick + 1);
+        patchAuto((prev) => ({
+          ...prev,
+          steps: { ...prev.steps, build: "done" },
+        }));
+      }
+
+      if (startIdx <= 2) {
+        currentStep = "audit";
+        patchAuto((prev) => ({
+          ...prev,
+          activeStep: "audit",
+          statusMessage: "第 3/4 步：正在执行防泄漏审计（R2）…",
+          steps: { ...prev.steps, audit: "running" },
+        }));
+        await runLeakageAudit(projectName, token);
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        setDetailTick((tick) => tick + 1);
+        patchAuto((prev) => ({
+          ...prev,
+          steps: { ...prev.steps, audit: "done" },
+        }));
+      }
+
+      currentStep = "train";
+      patchAuto((prev) => ({
+        ...prev,
+        activeStep: "train",
+        statusMessage:
+          deployPick === LOCAL_TARGET
+            ? "第 4/4 步：正在启动本机微调训练…"
+            : `第 4/4 步：正在向 ${deployPick} 派发微调训练…`,
+        steps: { ...prev.steps, train: "running" },
+      }));
+
+      if (deployPick === LOCAL_TARGET) {
+        const trainRun = await startRun(projectName, "train", token);
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        setJobsTick((tick) => tick + 1);
+        await reloadJobs(projectName);
+        patchAuto((prev) => ({
+          ...prev,
+          running: false,
+          activeStep: null,
+          steps: { ...prev.steps, train: "done" },
+          statusMessage: `全部 4 步已完成！训练任务 ${trainRun.job.id} 已启动，可在第 3 步实时观察日志与 loss 曲线。`,
+        }));
+      } else {
+        const deployed = await deployProject(projectName, deployPick, token);
+        setDeployResult(deployed);
+        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+        if (!deployed.accepted) {
+          const isApproval = deployed.code === EXIT_CODE_APPROVAL;
+          patchAuto((prev) => ({
+            ...prev,
+            running: false,
+            activeStep: null,
+            failedStep: "train",
+            steps: { ...prev.steps, train: isApproval ? "paused" : "error" },
+            statusMessage: null,
+            errorDetail: deployed.detail,
+            errorHint:
+              deployed.hint ??
+              defaultHintForAutoError(deployed.code ?? null, "train") ??
+              "请按下方预检清单修复后再重试。",
+            errorCode: deployed.code ?? null,
+            deployChecks: deployed.checks,
+          }));
+          return;
+        }
+        setJobsTick((tick) => tick + 1);
+        patchAuto((prev) => ({
+          ...prev,
+          running: false,
+          activeStep: null,
+          steps: { ...prev.steps, train: "done" },
+          statusMessage: `全部 4 步已完成！远端训练任务 ${deployed.jobId} 已派发到 ${deployPick}。`,
+        }));
+      }
+    } catch (caught) {
+      if (signal.aborted) {
+        patchAuto((prev) => ({
+          ...prev,
+          running: false,
+          activeStep: null,
+          steps: { ...prev.steps, [currentStep]: "cancelled" },
+          statusMessage:
+            "已停止自动串联等待。已经启动的后台任务不会被强杀，可在第 3 步任务列表中继续观察或手动停止。",
+        }));
+        return;
+      }
+      if (currentStep === "audit") {
+        setDetailTick((tick) => tick + 1);
+      }
+      const apiErr = caught instanceof ApiError ? caught : null;
+      const isApproval =
+        apiErr !== null &&
+        (apiErr.code === EXIT_CODE_APPROVAL ||
+          apiErr.type === "urn:ftflow:error:approval-required");
+      const detailText = apiErr ? apiErr.detail : errorText(caught);
+      const hintText =
+        apiErr?.hint ?? defaultHintForAutoError(apiErr?.code ?? null, currentStep);
+      patchAuto((prev) => ({
+        ...prev,
+        running: false,
+        activeStep: null,
+        failedStep: currentStep,
+        steps: { ...prev.steps, [currentStep]: isApproval ? "paused" : "error" },
+        statusMessage: null,
+        errorDetail: detailText,
+        errorHint: hintText,
+        errorCode: apiErr?.code ?? null,
+      }));
+    } finally {
+      if (autoAbortRef.current === controller) {
+        autoAbortRef.current = null;
+      }
+    }
+  }
+
+  async function handleStopPlaygroundAndRetryAuto(projectName: string): Promise<void> {
+    setStoppingPlayground(true);
+    setError(null);
+    try {
+      await stopPlayground(projectName, token);
+      setNotice("已停止在线试聊释放显存，正在重新启动训练…");
+      await runAutoPipeline(projectName, "train");
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setStoppingPlayground(false);
+    }
+  }
+
   async function runAction(action: ProjectAction): Promise<void> {
     if (!summary) return;
     setBusy(action.id);
     setError(null);
     setNotice(null);
+    setTrainConflict(null);
     try {
       const result = await startRun(summary.name, action.id, token);
       const cliSuffix = isSimple ? "" : ` · ${result.cli ?? action.cli}`;
@@ -392,9 +841,37 @@ export default function App() {
       );
       await reloadJobs(summary.name);
     } catch (caught) {
+      if (
+        action.id === "train" &&
+        caught instanceof ApiError &&
+        (caught.code === EXIT_CODE_CONCURRENT || caught.status === 409)
+      ) {
+        setTrainConflict({
+          detail: caught.detail,
+          hint: caught.hint,
+          action,
+        });
+      }
       setError(errorText(caught));
     } finally {
       setBusy(null);
+    }
+  }
+
+  async function handleStopPlaygroundAndRetryTrain(): Promise<void> {
+    if (!summary || !trainConflict) return;
+    const retryAction = trainConflict.action;
+    setStoppingPlayground(true);
+    setError(null);
+    try {
+      await stopPlayground(summary.name, token);
+      setTrainConflict(null);
+      setNotice("已停止在线试聊释放显存，正在重新启动训练…");
+      await runAction(retryAction);
+    } catch (caught) {
+      setError(errorText(caught));
+    } finally {
+      setStoppingPlayground(false);
     }
   }
 
@@ -1008,6 +1485,552 @@ export default function App() {
     );
   }
 
+  function renderAutoPipelineBar(projectName: string) {
+    const activeAuto = autoRun && autoRun.project === projectName ? autoRun : null;
+    const isRunning = activeAuto?.running === true;
+    const canRetryAfterPlayground =
+      activeAuto !== null &&
+      !activeAuto.running &&
+      activeAuto.failedStep === "train" &&
+      activeAuto.errorCode === EXIT_CODE_CONCURRENT;
+
+    return (
+      <section className="card auto-pipeline" aria-label="一键按推荐执行">
+        <div className="panel-head auto-pipeline-head">
+          <div>
+            <h3>一键按推荐执行（透明串联）</h3>
+            <p className="muted small auto-pipeline-desc">
+              按顺序自动调用既有确定性接口，任一步失败或需审批都会立即停在该步骤并展示原因；运行目标：
+              <span className="mono">{deployPick === LOCAL_TARGET ? "本机" : deployPick}</span>
+            </p>
+          </div>
+          <span className="spacer" />
+          <div className="row-actions">
+            {isRunning ? (
+              <button
+                type="button"
+                className="danger"
+                onClick={() => cancelAutoPipeline()}
+              >
+                停止等待/取消
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="primary-btn"
+                onClick={() => void runAutoPipeline(projectName, "recommend")}
+                disabled={busy !== null || deployBusy || stoppingPlayground}
+              >
+                {activeAuto ? "重新一键执行" : "一键按推荐执行"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <ol className="auto-steps">
+          {AUTO_STEPS.map((item) => {
+            const status: AutoStepStatus = activeAuto?.steps[item.key] ?? "idle";
+            return (
+              <li key={item.key} className={`auto-step ${status}`}>
+                <span className="auto-step-index">{item.index}</span>
+                <span className="auto-step-label">{item.label}</span>
+                <span className={`auto-step-badge ${status}`}>{autoStepStatusLabel(status)}</span>
+              </li>
+            );
+          })}
+        </ol>
+
+        {activeAuto?.statusMessage ? (
+          <p className={`banner ${activeAuto.steps.train === "done" ? "ok-banner" : ""}`}>
+            {activeAuto.statusMessage}
+          </p>
+        ) : null}
+
+        {activeAuto?.errorDetail ? (
+          <div className="notice error auto-error">
+            <p className="small">
+              <strong>
+                停在第{" "}
+                {AUTO_STEPS.find((entry) => entry.key === activeAuto.failedStep)?.index ?? "?"}{" "}
+                步（
+                {AUTO_STEPS.find((entry) => entry.key === activeAuto.failedStep)?.label ?? "执行"}
+                ）{activeAuto.errorCode !== null ? ` · 码 ${activeAuto.errorCode}` : ""}：
+              </strong>
+              {activeAuto.errorDetail}
+            </p>
+            {activeAuto.errorHint ? (
+              <p className="small muted">提示：{activeAuto.errorHint}</p>
+            ) : null}
+            {activeAuto.deployChecks.length > 0 ? (
+              <ul className="errors">
+                {activeAuto.deployChecks.map((check) => (
+                  <li key={check.code}>
+                    <span className="mono">{check.code}</span>{" "}
+                    {check.ok === false ? "✗" : check.ok === true ? "✓" : "—"} {check.message}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            <div className="row-actions" style={{ marginTop: 8 }}>
+              {canRetryAfterPlayground ? (
+                <button
+                  type="button"
+                  className="primary-btn"
+                  disabled={stoppingPlayground}
+                  onClick={() => void handleStopPlaygroundAndRetryAuto(projectName)}
+                >
+                  {stoppingPlayground ? "正在停止试聊…" : "停止在线试聊并重试训练"}
+                </button>
+              ) : null}
+              {activeAuto.failedStep ? (
+                <button
+                  type="button"
+                  disabled={stoppingPlayground}
+                  onClick={() => void runAutoPipeline(projectName, activeAuto.failedStep ?? "recommend")}
+                >
+                  从当前步重试
+                </button>
+              ) : null}
+              <button
+                type="button"
+                disabled={stoppingPlayground}
+                onClick={() => setAutoRun(null)}
+              >
+                清除状态
+              </button>
+            </div>
+          </div>
+        ) : null}
+      </section>
+    );
+  }
+
+  function renderTrainConflictBanner() {
+    if (!trainConflict) return null;
+    return (
+      <div className="notice error">
+        <p className="small">
+          <strong>显存或工程正被占用（码 17）：</strong>
+          {trainConflict.detail}
+        </p>
+        <p className="small muted">
+          {trainConflict.hint ??
+            "如果当前正在运行在线试聊（Playground），请点击下方按钮显式停止试聊释放显存后再启动训练。"}
+        </p>
+        <div className="row-actions">
+          <button
+            type="button"
+            className="primary-btn"
+            disabled={stoppingPlayground || busy !== null}
+            onClick={() => void handleStopPlaygroundAndRetryTrain()}
+          >
+            {stoppingPlayground ? "正在停止试聊…" : "停止在线试聊并重试训练"}
+          </button>
+          <button
+            type="button"
+            disabled={stoppingPlayground}
+            onClick={() => setTrainConflict(null)}
+          >
+            关闭提示
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  function renderEmptyState() {
+    return (
+      <>
+        <div className="empty empty-cta">
+          <h2 className="empty-title">
+            {projects.length === 0 ? "开始你的第一个模型微调任务" : "请选择一个微调工程"}
+          </h2>
+          <p className="muted">
+            {projects.length === 0
+              ? "无需命令行：填写任务目标 → 拖入本地 CSV/JSONL 数据并映射列 → 一键按推荐训练 → 在线对比基座与微调效果。"
+              : "从左侧选择一个已有工程，或点击下方新建一个微调任务。"}
+          </p>
+          <div className="row-actions empty-actions">
+            <button
+              type="button"
+              className="primary-btn cta-btn"
+              onClick={() => openNewProjectModal()}
+            >
+              + 新建微调任务
+            </button>
+            <button type="button" onClick={() => setView("chat")}>
+              进入对话工作流
+            </button>
+          </div>
+          {!isSimple ? (
+            <p className="banner">
+              开发者模式等价 CLI：<code className="cli">ftflow new &lt;name&gt;</code>
+            </p>
+          ) : null}
+        </div>
+        {isSimple ? (
+          <details
+            className="card dev-tools"
+            open={devToolsOpen}
+            onToggle={(event) => setDevToolsOpen(event.currentTarget.open)}
+          >
+            <summary className="dev-tools-summary">开发者工具（远程服务器配置）</summary>
+            {devToolsOpen ? renderRemoteTargetsCard() : null}
+          </details>
+        ) : null}
+      </>
+    );
+  }
+
+  function renderWorkspaceView() {
+    return (
+      <>
+        {error ? (
+          <p className="banner" style={{ color: "var(--bad)" }}>
+            {error}
+          </p>
+        ) : null}
+        {notice ? (
+          <p className="banner" style={{ color: "var(--ok)" }}>
+            {notice}
+          </p>
+        ) : null}
+
+        {!isSimple ? renderRemoteTargetsCard() : null}
+
+        {!summary ? (
+          renderEmptyState()
+        ) : isSimple ? (
+          <>
+            <div className="simple-header">
+              <div>
+                <h1>{summary.name}</h1>
+                <p className="muted">
+                  模型 <span className="mono">{spec?.model.id || "—"}</span> · 方式{" "}
+                  <span>{step ? `${step.method}` : "—"}</span>
+                  {summary.goal ? ` · ${summary.goal}` : ""}
+                </p>
+              </div>
+              {targets.length > 0 ? (
+                <div className="simple-target-pick">
+                  <span className="muted small">运行设备</span>
+                  {renderTargetPicker()}
+                </div>
+              ) : null}
+            </div>
+
+            {renderAutoPipelineBar(summary.name)}
+
+            <nav className="stepper" aria-label="4 步微调主线">
+              <a className="step-pill" href="#step-1">
+                <span className="step-num">1</span> 选型推荐
+              </a>
+              <a className="step-pill" href="#step-2">
+                <span className="step-num">2</span> 上传与构建数据
+              </a>
+              <a className="step-pill" href="#step-3">
+                <span className="step-num">3</span> 一键训练与监控
+              </a>
+              <a className="step-pill" href="#step-4">
+                <span className="step-num">4</span> 评测与在线试聊
+              </a>
+            </nav>
+
+            <div id="step-1" className="step-block">
+              <h2 className="step-title">第 1 步 · 选型推荐</h2>
+              <RecommendCard
+                key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
+                token={token}
+                name={summary.name}
+                target={recommendTarget}
+                onApplied={() => setDetailTick((tick) => tick + 1)}
+              />
+            </div>
+
+            <div id="step-2" className="step-block">
+              <h2 className="step-title">第 2 步 · 上传与构建数据</h2>
+              <section className="card">
+                <h3>准备与构建训练数据</h3>
+                <p className="muted">
+                  可直接拖入本地 CSV / JSON / JSONL 并指定提问列与回答列，再执行清洗、切分与防泄漏体检。
+                </p>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    onClick={() => openUploadDataModal(summary.name)}
+                    disabled={busy !== null}
+                  >
+                    拖拽上传新数据
+                  </button>
+                  {dataAction ? (
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => void runAction(dataAction)}
+                      disabled={busy !== null}
+                    >
+                      {busy === dataAction.id ? "启动中…" : "构建数据"}
+                    </button>
+                  ) : (
+                    <span className="muted">当前工程没有可用的构建动作。</span>
+                  )}
+                </div>
+              </section>
+              <DataReports
+                name={summary.name}
+                token={token}
+                tick={detailTick}
+                simpleMode={true}
+                view="data"
+              />
+            </div>
+
+            <div id="step-3" className="step-block">
+              <h2 className="step-title">第 3 步 · 一键训练与监控</h2>
+              <section className="card">
+                <h3>启动微调</h3>
+                {targets.length > 0 ? (
+                  <div className="simple-inline-target">
+                    <span className="muted small">选择训练设备：</span>
+                    {renderTargetPicker()}
+                  </div>
+                ) : null}
+                <div className="row-actions">
+                  {deployPick === LOCAL_TARGET ? (
+                    trainAction ? (
+                      <button
+                        type="button"
+                        className="primary-btn"
+                        onClick={() => void runAction(trainAction)}
+                        disabled={busy !== null}
+                      >
+                        {busy === trainAction.id ? "启动中…" : "一键开始训练"}
+                      </button>
+                    ) : (
+                      <span className="muted">当前工程没有可用的训练动作。</span>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => void handleDeploy()}
+                      disabled={deployBusy}
+                    >
+                      {deployBusy ? "派发中…" : `在 ${deployPick} 上开始训练`}
+                    </button>
+                  )}
+                </div>
+                {renderTrainConflictBanner()}
+                {renderDeployFeedback()}
+              </section>
+              {renderJobsCard(summary.name, true)}
+              {renderMonitoringDetails(summary.name)}
+            </div>
+
+            <div id="step-4" className="step-block">
+              <h2 className="step-title">第 4 步 · 评测对比与在线试聊</h2>
+              <DataReports
+                name={summary.name}
+                token={token}
+                tick={detailTick}
+                simpleMode={true}
+                view="eval"
+                onEvalStarted={handleEvalStarted}
+              />
+              <PlaygroundPanel
+                name={summary.name}
+                token={token}
+                simpleMode={true}
+                onStatusChange={handlePlaygroundStatusChange}
+              />
+            </div>
+
+            <details
+              className="card dev-tools"
+              open={devToolsOpen}
+              onToggle={(event) => setDevToolsOpen(event.currentTarget.open)}
+            >
+              <summary className="dev-tools-summary">
+                开发者工具（工程代码 / 远程目标 / Spec 详情 / 蒸馏 / 等价 CLI 命令）
+              </summary>
+              {devToolsOpen ? (
+                <div className="dev-tools-body">
+                  <div className="row-actions">
+                    <button type="button" onClick={() => updateUiMode("developer")}>
+                      切换到完整开发者模式
+                    </button>
+                  </div>
+                  {actions.length > 0 ? (
+                    <section className="card">
+                      <h3>等价 CLI 命令</h3>
+                      <div className="actions">
+                        {actions.map((action) => (
+                          <div className="action" key={action.id}>
+                            <span className="muted">
+                              {ACTION_LABELS[action.id] ?? action.id}
+                            </span>
+                            <code className="cli">{action.cli}</code>
+                          </div>
+                        ))}
+                      </div>
+                    </section>
+                  ) : null}
+                  {renderBasicInfoCard(summary)}
+                  {renderSpecValidationCard()}
+                  {renderRemoteTargetsCard()}
+                  {renderPipelineCard()}
+                  {renderDistillCard(summary.name)}
+                  <ProjectCodePage
+                    token={token}
+                    name={summary.name}
+                    onSpecChanged={() => setDetailTick((tick) => tick + 1)}
+                  />
+                </div>
+              ) : null}
+            </details>
+          </>
+        ) : (
+          <>
+            <h1>{summary.name}</h1>
+            <p className="banner">
+              {health?.root ? `控制面根目录 ${health.root} · ` : ""}
+              启动/停止会创建真实任务；危险操作请先在 CLI 里确认参数
+            </p>
+
+            {renderBasicInfoCard(summary)}
+
+            {/* 选型推荐（11a + UX-05）：随目标切换同步按目标硬件计算。 */}
+            <RecommendCard
+              key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
+              token={token}
+              name={summary.name}
+              target={recommendTarget}
+              onApplied={() => setDetailTick((tick) => tick + 1)}
+            />
+
+            {/* 工程代码（11c）：文件树/受控编辑/漂移/再生成裁决；Spec 变了刷新详情。 */}
+            <ProjectCodePage
+              token={token}
+              name={summary.name}
+              onSpecChanged={() => setDetailTick((tick) => tick + 1)}
+            />
+
+            <section className="card">
+              <h3>操作</h3>
+              {actions.length === 0 ? (
+                <p className="muted">没有可用动作。</p>
+              ) : (
+                <div className="actions">
+                  <div className="action">
+                    <button
+                      type="button"
+                      onClick={() => openUploadDataModal(summary.name)}
+                      disabled={busy !== null}
+                    >
+                      拖拽上传新数据
+                    </button>
+                    <code className="cli">
+                      ftflow import {summary.name} --source &lt;file&gt;
+                    </code>
+                  </div>
+                  {actions.map((action) => (
+                    <div className="action" key={action.id}>
+                      <button
+                        onClick={() => void runAction(action)}
+                        disabled={busy !== null}
+                      >
+                        {ACTION_LABELS[action.id] ?? action.id}
+                      </button>
+                      <code className="cli">{action.cli}</code>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {renderTrainConflictBanner()}
+              <p className="banner">
+                命令预览即等价 CLI；写操作带 Idempotency-Key，重试不会多起一次。
+              </p>
+              {targets.length > 0 ? (
+                <>
+                  <h4>远端派发</h4>
+                  {renderTargetPicker()}
+                  {deployPick !== LOCAL_TARGET ? (
+                    <div className="action" style={{ marginTop: 8 }}>
+                      <button onClick={() => void handleDeploy()} disabled={deployBusy}>
+                        {deployBusy ? "派发中…" : "派发训练"}
+                      </button>
+                      <code className="cli">
+                        ftflow train {summary.name} --target {deployPick}
+                      </code>
+                    </div>
+                  ) : null}
+                  {renderDeployFeedback()}
+                </>
+              ) : null}
+            </section>
+
+            {renderPipelineCard()}
+            <DataReports
+              name={summary.name}
+              token={token}
+              tick={detailTick}
+              onEvalStarted={handleEvalStarted}
+            />
+            <PlaygroundPanel
+              name={summary.name}
+              token={token}
+              simpleMode={false}
+              onStatusChange={handlePlaygroundStatusChange}
+            />
+            {renderDistillCard(summary.name)}
+            {renderSpecValidationCard()}
+            {renderJobsCard(summary.name, false)}
+            {renderMonitoringDetails(summary.name)}
+          </>
+        )}
+      </>
+    );
+  }
+
+  function renderPlaygroundView() {
+    if (!summary) return renderEmptyState();
+    return (
+      <>
+        <div className="simple-header">
+          <div>
+            <h1>在线对比试聊 · {summary.name}</h1>
+            <p className="muted">
+              模型 <span className="mono">{spec?.model.id || "—"}</span>
+              {summary.goal ? ` · ${summary.goal}` : ""}
+            </p>
+          </div>
+          <button type="button" onClick={() => setView("workspace")}>
+            返回工程工作台
+          </button>
+        </div>
+        <PlaygroundPanel
+          name={summary.name}
+          token={token}
+          simpleMode={isSimple}
+          onStatusChange={handlePlaygroundStatusChange}
+        />
+      </>
+    );
+  }
+
+  function renderActiveView() {
+    switch (view) {
+      case "workspace":
+        return renderWorkspaceView();
+      case "playground":
+        return renderPlaygroundView();
+      case "chat":
+        return <ChatView token={token} simpleMode={isSimple} />;
+      default:
+        return assertNever(view);
+    }
+  }
+
   return (
     <>
       <header className="topbar">
@@ -1031,12 +2054,21 @@ export default function App() {
 
       <div className="layout">
         <aside className="sidebar">
-          <h2>工程</h2>
+          <div className="sidebar-head">
+            <h2>工程</h2>
+            <button
+              type="button"
+              className="primary-btn sidebar-new-btn"
+              onClick={() => openNewProjectModal()}
+            >
+              + 新建微调任务
+            </button>
+          </div>
           {projects.length === 0 ? (
-            <p className="muted">
+            <p className="muted small">
               {isSimple
-                ? "还没有工程，可切到「对话工作流」描述你的微调目标。"
-                : "还没有工程。先跑 `ftflow new <name>`。"}
+                ? "还没有工程，点击上方「+ 新建微调任务」开始，或切到「对话工作流」。"
+                : "还没有工程。点击上方「+ 新建微调任务」，或在终端运行 `ftflow new <name>`。"}
             </p>
           ) : (
             projects.map((entry) => (
@@ -1065,6 +2097,12 @@ export default function App() {
               工程工作台
             </button>
             <button
+              className={`chip ${view === "playground" ? "active" : ""}`}
+              onClick={() => setView("playground")}
+            >
+              在线试聊
+            </button>
+            <button
               className={`chip ${view === "chat" ? "active" : ""}`}
               onClick={() => setView("chat")}
             >
@@ -1087,289 +2125,21 @@ export default function App() {
             </div>
           </div>
 
-          {view === "chat" ? (
-            <ChatView token={token} simpleMode={isSimple} />
-          ) : (
-            <>
-              {error ? (
-                <p className="banner" style={{ color: "var(--bad)" }}>
-                  {error}
-                </p>
-              ) : null}
-              {notice ? (
-                <p className="banner" style={{ color: "var(--ok)" }}>
-                  {notice}
-                </p>
-              ) : null}
-
-              {!isSimple ? renderRemoteTargetsCard() : null}
-
-              {!summary ? (
-                <>
-                  <div className="empty">
-                    {isSimple
-                      ? "从左侧选择一个微调工程，按 4 步完成选型、数据准备、一键训练与效果对比；或点击上方「对话工作流」用自然语言开始。"
-                      : "选择左侧工程查看 Spec 与任务，或在工程页启动数据管线/训练。"}
-                  </div>
-                  {isSimple ? (
-                    <details
-                      className="card dev-tools"
-                      open={devToolsOpen}
-                      onToggle={(event) => setDevToolsOpen(event.currentTarget.open)}
-                    >
-                      <summary className="dev-tools-summary">
-                        开发者工具（远程服务器配置）
-                      </summary>
-                      {devToolsOpen ? renderRemoteTargetsCard() : null}
-                    </details>
-                  ) : null}
-                </>
-              ) : isSimple ? (
-                <>
-                  <div className="simple-header">
-                    <div>
-                      <h1>{summary.name}</h1>
-                      <p className="muted">
-                        模型 <span className="mono">{spec?.model.id || "—"}</span> · 方式{" "}
-                        <span>{step ? `${step.method}` : "—"}</span>
-                        {summary.goal ? ` · ${summary.goal}` : ""}
-                      </p>
-                    </div>
-                    {targets.length > 0 ? (
-                      <div className="simple-target-pick">
-                        <span className="muted small">运行设备</span>
-                        {renderTargetPicker()}
-                      </div>
-                    ) : null}
-                  </div>
-
-                  <nav className="stepper" aria-label="4 步微调主线">
-                    <a className="step-pill" href="#step-1">
-                      <span className="step-num">1</span> 选型推荐
-                    </a>
-                    <a className="step-pill" href="#step-2">
-                      <span className="step-num">2</span> 构建数据与体检
-                    </a>
-                    <a className="step-pill" href="#step-3">
-                      <span className="step-num">3</span> 一键训练与监控
-                    </a>
-                    <a className="step-pill" href="#step-4">
-                      <span className="step-num">4</span> 评测对比与结论
-                    </a>
-                  </nav>
-
-                  <div id="step-1" className="step-block">
-                    <h2 className="step-title">第 1 步 · 选型推荐</h2>
-                    <RecommendCard
-                      token={token}
-                      name={summary.name}
-                      target={recommendTarget}
-                      onApplied={() => setDetailTick((tick) => tick + 1)}
-                    />
-                  </div>
-
-                  <div id="step-2" className="step-block">
-                    <h2 className="step-title">第 2 步 · 构建数据与体检</h2>
-                    <section className="card">
-                      <h3>构建训练数据</h3>
-                      <p className="muted">
-                        清洗、切分训练集/验证集/测试集，并在下方确认无数据泄漏。
-                      </p>
-                      <div className="row-actions">
-                        {dataAction ? (
-                          <button
-                            className="primary-btn"
-                            onClick={() => void runAction(dataAction)}
-                            disabled={busy !== null}
-                          >
-                            {busy === dataAction.id ? "启动中…" : "构建数据"}
-                          </button>
-                        ) : (
-                          <span className="muted">当前工程没有可用的构建动作。</span>
-                        )}
-                      </div>
-                    </section>
-                    <DataReports
-                      name={summary.name}
-                      token={token}
-                      tick={detailTick}
-                      simpleMode={true}
-                      view="data"
-                    />
-                  </div>
-
-                  <div id="step-3" className="step-block">
-                    <h2 className="step-title">第 3 步 · 一键训练与监控</h2>
-                    <section className="card">
-                      <h3>启动微调</h3>
-                      {targets.length > 0 ? (
-                        <div className="simple-inline-target">
-                          <span className="muted small">选择训练设备：</span>
-                          {renderTargetPicker()}
-                        </div>
-                      ) : null}
-                      <div className="row-actions">
-                        {deployPick === LOCAL_TARGET ? (
-                          trainAction ? (
-                            <button
-                              className="primary-btn"
-                              onClick={() => void runAction(trainAction)}
-                              disabled={busy !== null}
-                            >
-                              {busy === trainAction.id ? "启动中…" : "一键开始训练"}
-                            </button>
-                          ) : (
-                            <span className="muted">当前工程没有可用的训练动作。</span>
-                          )
-                        ) : (
-                          <button
-                            className="primary-btn"
-                            onClick={() => void handleDeploy()}
-                            disabled={deployBusy}
-                          >
-                            {deployBusy ? "派发中…" : `在 ${deployPick} 上开始训练`}
-                          </button>
-                        )}
-                      </div>
-                      {renderDeployFeedback()}
-                    </section>
-                    {renderJobsCard(summary.name, true)}
-                    {renderMonitoringDetails(summary.name)}
-                  </div>
-
-                  <div id="step-4" className="step-block">
-                    <h2 className="step-title">第 4 步 · 评测对比与结论</h2>
-                    <DataReports
-                      name={summary.name}
-                      token={token}
-                      tick={detailTick}
-                      simpleMode={true}
-                      view="eval"
-                    />
-                  </div>
-
-                  <details
-                    className="card dev-tools"
-                    open={devToolsOpen}
-                    onToggle={(event) => setDevToolsOpen(event.currentTarget.open)}
-                  >
-                    <summary className="dev-tools-summary">
-                      开发者工具（工程代码 / 远程目标 / Spec 详情 / 蒸馏 / 等价 CLI 命令）
-                    </summary>
-                    {devToolsOpen ? (
-                      <div className="dev-tools-body">
-                        <div className="row-actions">
-                          <button type="button" onClick={() => updateUiMode("developer")}>
-                            切换到完整开发者模式
-                          </button>
-                        </div>
-                        {actions.length > 0 ? (
-                          <section className="card">
-                            <h3>等价 CLI 命令</h3>
-                            <div className="actions">
-                              {actions.map((action) => (
-                                <div className="action" key={action.id}>
-                                  <span className="muted">
-                                    {ACTION_LABELS[action.id] ?? action.id}
-                                  </span>
-                                  <code className="cli">{action.cli}</code>
-                                </div>
-                              ))}
-                            </div>
-                          </section>
-                        ) : null}
-                        {renderBasicInfoCard(summary)}
-                        {renderSpecValidationCard()}
-                        {renderRemoteTargetsCard()}
-                        {renderPipelineCard()}
-                        {renderDistillCard(summary.name)}
-                        <ProjectCodePage
-                          token={token}
-                          name={summary.name}
-                          onSpecChanged={() => setDetailTick((tick) => tick + 1)}
-                        />
-                      </div>
-                    ) : null}
-                  </details>
-                </>
-              ) : (
-                <>
-                  <h1>{summary.name}</h1>
-                  <p className="banner">
-                    {health?.root ? `控制面根目录 ${health.root} · ` : ""}
-                    启动/停止会创建真实任务；危险操作请先在 CLI 里确认参数
-                  </p>
-
-                  {renderBasicInfoCard(summary)}
-
-                  {/* 选型推荐（11a + UX-05）：随目标切换同步按目标硬件计算。 */}
-                  <RecommendCard
-                    token={token}
-                    name={summary.name}
-                    target={recommendTarget}
-                    onApplied={() => setDetailTick((tick) => tick + 1)}
-                  />
-
-                  {/* 工程代码（11c）：文件树/受控编辑/漂移/再生成裁决；Spec 变了刷新详情。 */}
-                  <ProjectCodePage
-                    token={token}
-                    name={summary.name}
-                    onSpecChanged={() => setDetailTick((tick) => tick + 1)}
-                  />
-
-                  <section className="card">
-                    <h3>操作</h3>
-                    {actions.length === 0 ? (
-                      <p className="muted">没有可用动作。</p>
-                    ) : (
-                      <div className="actions">
-                        {actions.map((action) => (
-                          <div className="action" key={action.id}>
-                            <button
-                              onClick={() => void runAction(action)}
-                              disabled={busy !== null}
-                            >
-                              {ACTION_LABELS[action.id] ?? action.id}
-                            </button>
-                            <code className="cli">{action.cli}</code>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    <p className="banner">
-                      命令预览即等价 CLI；写操作带 Idempotency-Key，重试不会多起一次。
-                    </p>
-                    {targets.length > 0 ? (
-                      <>
-                        <h4>远端派发</h4>
-                        {renderTargetPicker()}
-                        {deployPick !== LOCAL_TARGET ? (
-                          <div className="action" style={{ marginTop: 8 }}>
-                            <button onClick={() => void handleDeploy()} disabled={deployBusy}>
-                              {deployBusy ? "派发中…" : "派发训练"}
-                            </button>
-                            <code className="cli">
-                              ftflow train {summary.name} --target {deployPick}
-                            </code>
-                          </div>
-                        ) : null}
-                        {renderDeployFeedback()}
-                      </>
-                    ) : null}
-                  </section>
-
-                  {renderPipelineCard()}
-                  <DataReports name={summary.name} token={token} tick={detailTick} />
-                  {renderDistillCard(summary.name)}
-                  {renderSpecValidationCard()}
-                  {renderJobsCard(summary.name, false)}
-                  {renderMonitoringDetails(summary.name)}
-                </>
-              )}
-            </>
-          )}
+          {renderActiveView()}
         </main>
       </div>
+
+      {projectModal.open ? (
+        <NewProjectModal
+          mode={projectModal.mode}
+          token={token}
+          projectName={projectModal.mode === "upload" ? projectModal.projectName : undefined}
+          simpleMode={isSimple}
+          onProjectCreated={handleProjectCreated}
+          onDataImported={handleDataImported}
+          onClose={handleModalClose}
+        />
+      ) : null}
     </>
   );
 }
