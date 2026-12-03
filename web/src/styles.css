@@ -229,6 +229,12 @@ button:hover {
   background: var(--bad-weak);
 }
 
+.badge.warn {
+  color: var(--warn);
+  border-color: transparent;
+  background: var(--warn-weak);
+}
+
 .content {
   padding: 20px 24px 48px;
   max-width: 1100px;
@@ -617,14 +623,72 @@ tr:last-child td {
   border-color: var(--accent);
 }
 
-/* 工具调用/回执折叠为一行摘要，完整 params 放 title 悬停可见。 */
-.chat-tool {
+/* 工具调用/回执折叠摘要（UX-09）：避免原始 JSON 打断阅读。 */
+.chat-tool-details {
   color: var(--muted);
   font-size: var(--text-sm);
-  padding: 2px 0 2px 10px;
+  padding: 4px 10px;
   border-left: 2px solid var(--line-strong);
+  background: rgba(15, 23, 42, 0.35);
+  border-radius: 0 6px 6px 0;
+  max-width: 86%;
+}
+
+.chat-tool-summary {
+  cursor: pointer;
+  user-select: none;
+  word-break: break-word;
+}
+
+.chat-tool-json {
+  margin: 6px 0 2px;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  background: var(--code-bg);
+  border: 1px solid var(--line);
+  border-radius: 6px;
   font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.chat-findings {
+  margin-top: 8px;
+}
+
+.chat-findings-list {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.chat-finding-item {
+  list-style: disc;
+}
+
+.chat-finding-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chat-finding-note {
+  margin: 2px 0 0;
+}
+
+.chat-finding-evidence {
+  margin: 4px 0 0;
+  padding-left: 16px;
   word-break: break-all;
+}
+
+.chat-quick-replies {
+  flex-wrap: wrap;
 }
 
 .chat-stage {
@@ -889,6 +953,143 @@ tr:last-child td {
   font-size: var(--text-sm);
   line-height: 1.55;
   white-space: pre;
+}
+
+/* ---- 简洁模式 / 4 步主线 / 日志头 / 问答对比（UX-03, UX-10, PERF-09）---- */
+
+.mode-toggle {
+  display: flex;
+  gap: 6px;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.panel-head h3 {
+  margin: 0;
+}
+
+.simple-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.simple-target-pick,
+.simple-inline-target {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.stepper {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+
+.step-pill:hover {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+}
+
+.step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.step-block {
+  margin-top: 20px;
+}
+
+.step-title {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.primary-btn {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* 简洁模式下隐藏按钮旁的等价 CLI 预览（开发者工具区内保留显示）。 */
+.mode-simple .action .cli {
+  display: none;
+}
+
+.mode-simple .dev-tools .action .cli {
+  display: inline-block;
+}
+
+.dev-tools-summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 13px;
+  user-select: none;
+}
+
+.dev-tools-body {
+  margin-top: 12px;
+}
+
+.qa-compare {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.qa-compare h4 {
+  margin: 0 0 8px;
+}
+
+.qa-cell {
+  max-width: 240px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.qa-delta-up {
+  color: var(--ok);
+}
+
+.qa-delta-down {
+  color: var(--bad);
 }
 
 /* ---- 响应式（375/768 两档断点）---- */

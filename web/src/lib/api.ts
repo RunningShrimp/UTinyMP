@@ -65,7 +65,7 @@ function readArray(source: JsonObject, key: string): unknown[] {
 }
 
 /** RFC 9457 Problem Details；老接口只回 {detail} 时按同样方式兜底。 */
-export type ProblemDetails = {
+type ProblemDetails = {
   type: string | null;
   title: string | null;
   status: number | null;
@@ -74,7 +74,7 @@ export type ProblemDetails = {
   hint?: string | null;
 };
 
-export function parseProblem(value: unknown): ProblemDetails | null {
+function parseProblem(value: unknown): ProblemDetails | null {
   const obj = asObject(value);
   if (!obj) return null;
   return {
@@ -130,10 +130,33 @@ function parseSummary(value: unknown): ProjectSummary | null {
   };
 }
 
+export type LoraSpec = {
+  rank: number;
+  alpha: number;
+  target_modules: string;
+};
+
 export type TrainingStep = {
   task: string;
   method: string;
   backend: string;
+  precision?: string | null;
+  lora?: LoraSpec | null;
+};
+
+export type TrainingSpec = {
+  steps: TrainingStep[];
+  hyperparameters: JsonObject | null;
+  backend_options: JsonObject | null;
+  efficiency?: Record<string, boolean | null> | null;
+  target?: string | null;
+};
+
+export type RuntimeSpec = {
+  mode?: string;
+  engine?: string;
+  image?: string | null;
+  gpu?: string;
 };
 
 export type PipelineStep = {
@@ -158,14 +181,11 @@ export type Spec = {
   apiVersion: string;
   metadata: { name: string; version: string; goal: string | null };
   model: { id: string };
-  training: {
-    steps: TrainingStep[];
-    hyperparameters: JsonObject | null;
-    backend_options: JsonObject | null;
-  };
+  training: TrainingSpec;
   data: { pipeline: PipelineStep[] };
   evaluation: { metrics: string[] } | null;
   task: { brief: TaskBrief | null };
+  runtime?: RuntimeSpec | null;
 };
 
 export type ProjectAction = {
@@ -181,6 +201,16 @@ export type ProjectDetail = {
   actions: ProjectAction[];
 };
 
+function parseLoraSpec(value: unknown): LoraSpec | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const rank = readNumber(obj, "rank");
+  const alpha = readNumber(obj, "alpha");
+  const targetModules = readString(obj, "target_modules");
+  if (rank === null || alpha === null || targetModules === null) return null;
+  return { rank, alpha, target_modules: targetModules };
+}
+
 function parseTrainingStep(value: unknown): TrainingStep | null {
   const obj = asObject(value);
   if (!obj) return null;
@@ -188,7 +218,36 @@ function parseTrainingStep(value: unknown): TrainingStep | null {
   const method = readString(obj, "method");
   const backend = readString(obj, "backend");
   if (task === null || method === null || backend === null) return null;
-  return { task, method, backend };
+  return {
+    task,
+    method,
+    backend,
+    precision: readString(obj, "precision"),
+    lora: parseLoraSpec(obj.lora),
+  };
+}
+
+function parseSpecEfficiency(value: unknown): Record<string, boolean | null> | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const result: Record<string, boolean | null> = {};
+  for (const [key, entry] of Object.entries(obj)) {
+    if (typeof entry === "boolean" || entry === null) {
+      result[key] = entry;
+    }
+  }
+  return result;
+}
+
+function parseRuntimeSpec(value: unknown): RuntimeSpec | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  return {
+    mode: readString(obj, "mode") ?? undefined,
+    engine: readString(obj, "engine") ?? undefined,
+    image: readString(obj, "image"),
+    gpu: readString(obj, "gpu") ?? undefined,
+  };
 }
 
 function parsePipelineStep(value: unknown): PipelineStep | null {
@@ -251,6 +310,8 @@ function parseSpec(value: unknown): Spec | null {
       steps,
       hyperparameters: readObject(training, "hyperparameters"),
       backend_options: readObject(training, "backend_options"),
+      efficiency: parseSpecEfficiency(training.efficiency),
+      target: readString(training, "target"),
     },
     data: { pipeline },
     evaluation: evaluation
@@ -261,6 +322,7 @@ function parseSpec(value: unknown): Spec | null {
         }
       : null,
     task: { brief: task ? parseTaskBrief(task.brief) : null },
+    runtime: parseRuntimeSpec(obj.runtime),
   };
 }
 
@@ -503,10 +565,10 @@ export async function fetchDatasetVersions(
   return { versions, current: obj ? readString(obj, "current") : null };
 }
 
-/** 触发泄漏审计（R2）：结果落 reports/leakage.json，调用方随后重读该文件。 */
+/** 触发泄漏审计（R2）：fail-closed 与 CLI 同口径，结果落 reports/leakage.json。 */
 export async function runLeakageAudit(name: string, token: string): Promise<void> {
   await postJson(`/projects/${encodeURIComponent(name)}/audits`, token, {
-    require_splits: false,
+    require_splits: true,
   });
 }
 
@@ -530,29 +592,62 @@ function parseLeakage(value: unknown): LeakageReport | null {
   };
 }
 
+export type EvaluationSample = {
+  prompt: string;
+  gold?: string;
+  answer?: string;
+  f1?: number | null;
+};
+
+export type EvaluationSide = {
+  loss: number | null;
+  ppl: number | null;
+  char_f1: number | null;
+  samples?: EvaluationSample[];
+};
+
 export type EvaluationReport = {
-  base: { loss: number | null; ppl: number | null; char_f1: number | null };
-  finetuned: { loss: number | null; ppl: number | null; char_f1: number | null } | null;
+  base: EvaluationSide;
+  finetuned: EvaluationSide | null;
   delta: { loss: number | null; char_f1: number | null } | null;
 };
+
+function parseEvaluationSamples(value: unknown): EvaluationSample[] {
+  if (!Array.isArray(value)) return [];
+  const rows: EvaluationSample[] = [];
+  for (const item of value) {
+    const obj = asObject(item);
+    if (!obj) continue;
+    const prompt = readString(obj, "prompt");
+    if (prompt === null) continue;
+    rows.push({
+      prompt,
+      gold: readString(obj, "gold") ?? undefined,
+      answer: readString(obj, "answer") ?? undefined,
+      f1: readNumber(obj, "f1"),
+    });
+  }
+  return rows;
+}
 
 function parseEvaluation(value: unknown): EvaluationReport | null {
   const obj = asObject(value);
   if (!obj) return null;
-  const pick = (source: unknown) => {
+  const pick = (source: unknown): EvaluationSide => {
     const row = asObject(source);
-    return row
-      ? {
-          loss: readNumber(row, "loss"),
-          ppl: readNumber(row, "ppl"),
-          char_f1: readNumber(row, "char_f1"),
-        }
-      : { loss: null, ppl: null, char_f1: null };
+    if (!row) return { loss: null, ppl: null, char_f1: null };
+    const samples = parseEvaluationSamples(row.samples);
+    return {
+      loss: readNumber(row, "loss"),
+      ppl: readNumber(row, "ppl"),
+      char_f1: readNumber(row, "char_f1"),
+      ...(samples.length > 0 ? { samples } : {}),
+    };
   };
   const deltaObj = asObject(obj.delta);
   return {
     base: pick(obj.base),
-    finetuned: obj.finetuned === undefined ? null : pick(obj.finetuned),
+    finetuned: asObject(obj.finetuned) ? pick(obj.finetuned) : null,
     delta: deltaObj
       ? { loss: readNumber(deltaObj, "loss"), char_f1: readNumber(deltaObj, "char_f1") }
       : null,
@@ -1294,12 +1389,7 @@ export async function deployTarget(
 
 export type ChatDecision = "approve" | "reject";
 
-export type ConversationBrief = {
-  background: string | null;
-  goal: string | null;
-  non_goals: string[];
-  acceptance: AcceptanceItem[];
-};
+export type ConversationBrief = TaskBrief;
 
 export type Conversation = {
   id: string;
@@ -1351,6 +1441,21 @@ export type ChatErrorContent = {
   hint: string | null;
 };
 
+export type ChatFindingEvidence = {
+  path: string;
+  line: number | null;
+  text: string;
+};
+
+export type ChatFinding = {
+  id: string;
+  signal: string;
+  severity: string;
+  conclusion: string;
+  suggestion: string | null;
+  evidence: ChatFindingEvidence[];
+};
+
 export type ChatTrainReportContent = {
   status: string;
   elapsed_s: number | null;
@@ -1359,19 +1464,10 @@ export type ChatTrainReportContent = {
   eval_loss: number | null;
   vram_peak_mib: number | null;
   tokens_per_s: number | null;
-  findings: JsonObject[];
+  findings: ChatFinding[];
   evidence: string[];
   buttons: string[];
 };
-
-export type ChatMessageType =
-  | "text"
-  | "tool_call"
-  | "tool_result"
-  | "approval"
-  | "stage"
-  | "error"
-  | "train_report";
 
 type ChatMessageFields = {
   seq: number;
@@ -1426,21 +1522,6 @@ export type ApprovalDecisionResult = {
   replayed: boolean;
 };
 
-function parseConversationBrief(value: unknown): ConversationBrief | null {
-  const obj = asObject(value);
-  if (!obj) return null;
-  return {
-    background: readString(obj, "background"),
-    goal: readString(obj, "goal"),
-    non_goals: readArray(obj, "non_goals").filter(
-      (item): item is string => typeof item === "string",
-    ),
-    acceptance: readArray(obj, "acceptance")
-      .map(parseAcceptanceItem)
-      .filter((item): item is AcceptanceItem => item !== null),
-  };
-}
-
 function parseConversation(value: unknown): Conversation | null {
   const obj = asObject(value);
   if (!obj) return null;
@@ -1453,7 +1534,7 @@ function parseConversation(value: unknown): Conversation | null {
     stage: readString(obj, "stage") ?? "",
     project: readString(obj, "project"),
     job_id: readString(obj, "job_id"),
-    brief: parseConversationBrief(obj.brief),
+    brief: parseTaskBrief(obj.brief),
     created_at: readString(obj, "created_at") ?? "",
     updated_at: readString(obj, "updated_at") ?? "",
   };
@@ -1544,6 +1625,36 @@ function parseErrorContent(value: unknown): ChatErrorContent | null {
   return { code, message, retryable, hint: readString(obj, "hint") };
 }
 
+function parseFindingEvidence(value: unknown): ChatFindingEvidence | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const path = readString(obj, "path");
+  if (path === null) return null;
+  return {
+    path,
+    line: readNumber(obj, "line"),
+    text: readString(obj, "text") ?? "",
+  };
+}
+
+function parseChatFinding(value: unknown): ChatFinding | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const conclusion = readString(obj, "conclusion") ?? readString(obj, "message") ?? "";
+  const signal = readString(obj, "signal") ?? "";
+  if (!conclusion && !signal) return null;
+  return {
+    id: readString(obj, "id") ?? "",
+    signal,
+    severity: readString(obj, "severity") ?? "info",
+    conclusion,
+    suggestion: readString(obj, "suggestion"),
+    evidence: readArray(obj, "evidence")
+      .map(parseFindingEvidence)
+      .filter((item): item is ChatFindingEvidence => item !== null),
+  };
+}
+
 function parseTrainReportContent(value: unknown): ChatTrainReportContent | null {
   const obj = asObject(value);
   if (!obj) return null;
@@ -1557,10 +1668,9 @@ function parseTrainReportContent(value: unknown): ChatTrainReportContent | null 
     eval_loss: readNumber(obj, "eval_loss"),
     vram_peak_mib: readNumber(obj, "vram_peak_mib"),
     tokens_per_s: readNumber(obj, "tokens_per_s"),
-    findings: readArray(obj, "findings").flatMap((item) => {
-      const finding = asObject(item);
-      return finding ? [finding] : [];
-    }),
+    findings: readArray(obj, "findings")
+      .map(parseChatFinding)
+      .filter((finding): finding is ChatFinding => finding !== null),
     evidence: readArray(obj, "evidence").filter(
       (item): item is string => typeof item === "string",
     ),

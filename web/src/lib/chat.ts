@@ -140,13 +140,19 @@ export function openConversationEvents(
   let failures = 0;
   let cursor = 0;
   let source: EventSource | null = null;
+  let activeController: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const close = (): void => {
     closed = true;
+    options.signal?.removeEventListener("abort", close);
     if (timer !== null) {
       clearTimeout(timer);
       timer = null;
+    }
+    if (activeController !== null) {
+      activeController.abort();
+      activeController = null;
     }
     if (source !== null) {
       source.close();
@@ -154,6 +160,10 @@ export function openConversationEvents(
     }
   };
 
+  if (options.signal?.aborted) {
+    closed = true;
+    return { close };
+  }
   options.signal?.addEventListener("abort", close, { once: true });
 
   /** 四类命名事件 + 无名 data 帧（服务端流内异常）统一分发；id 转数值维护游标。 */
@@ -224,10 +234,14 @@ export function openConversationEvents(
   }
 
   async function streamWithFetch(url: string): Promise<void> {
+    activeController?.abort();
+    const controller = new AbortController();
+    activeController = controller;
     const headers: Record<string, string> = authHeaders(options.token ?? "");
     if (cursor > 0) headers["Last-Event-ID"] = String(cursor);
     try {
-      const response = await fetch(url, { headers, signal: options.signal });
+      const response = await fetch(url, { headers, signal: controller.signal });
+      if (closed) return;
       if (!response.ok || !response.body) {
         scheduleReconnect();
         return;
@@ -237,21 +251,27 @@ export function openConversationEvents(
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done || closed) break;
-        buffer += decoder.decode(value, { stream: true });
-        let boundary = buffer.indexOf("\n\n");
-        while (boundary >= 0) {
-          if (handleRawFrame(buffer.slice(0, boundary))) sawData = true;
-          if (closed) return; // 终态帧已收流
-          buffer = buffer.slice(boundary + 2);
-          boundary = buffer.indexOf("\n\n");
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done || closed) break;
+          buffer += decoder.decode(value, { stream: true });
+          let boundary = buffer.indexOf("\n\n");
+          while (boundary >= 0) {
+            if (handleRawFrame(buffer.slice(0, boundary))) sawData = true;
+            if (closed) return; // 终态帧已收流
+            buffer = buffer.slice(boundary + 2);
+            boundary = buffer.indexOf("\n\n");
+          }
         }
+      } finally {
+        if (closed) void reader.cancel().catch(() => {});
       }
       if (sawData) failures = 0;
     } catch {
-      // 网络失败走统一退避；signal 中断时 close() 已置位 closed，不会再排重连。
+      // 网络失败走统一退避；close() 或外部 signal 中断时已置位 closed，不会再排重连。
+    } finally {
+      if (activeController === controller) activeController = null;
     }
     scheduleReconnect();
   }
