@@ -21,8 +21,10 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import shutil
+import socket
 import subprocess
 import urllib.error
 import urllib.request
@@ -30,10 +32,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import yaml
 
+from ftflow.core import edits
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_SOURCE, FtwError
 from ftflow.core.importer import write_sources_lock
 from ftflow.core.workspace import agent_audit_path, workspace_root
@@ -215,8 +218,6 @@ def _resolve(base: Path, value: str, *, external: bool = False) -> Path:
     工程外一律拒绝。external=True 只放开「已显式标记的、工程外的真实绝对路径」；
     `~`、相对路径穿越、符号链接逃逸一律照旧拒绝。存在性由 _local_source 判。
     """
-    from ftflow.core import edits
-
     root = base.resolve()
     candidate = Path(value)
     if value.startswith("~"):
@@ -247,41 +248,148 @@ def _local_source(base: Path, spec: SourceSpec) -> Path:
     return source
 
 
+def _iter_local_files(source: Path) -> list[Path]:
+    """显式遍历本地目录，拒绝任何符号链接（不跟随、防目录内软链逃逸）。"""
+    if source.is_symlink():
+        raise FtwError(
+            f"本地来源含符号链接，拒绝读取：{source}",
+            code=EXIT_CONFIG,
+            hint="请移除来源中的符号链接后重试",
+        )
+    files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        current = Path(dirpath)
+        for name in sorted(dirnames):
+            child = current / name
+            if child.is_symlink():
+                raise FtwError(
+                    f"本地来源目录含符号链接，拒绝读取：{child}",
+                    code=EXIT_CONFIG,
+                    hint="请移除来源目录中的符号链接后重试",
+                )
+        for name in sorted(filenames):
+            child = current / name
+            if child.is_symlink():
+                raise FtwError(
+                    f"本地来源目录含符号链接，拒绝读取：{child}",
+                    code=EXIT_CONFIG,
+                    hint="请移除来源目录中的符号链接后重试",
+                )
+            if child.is_file():
+                files.append(child)
+    return files
+
+
 def _local_size(path: Path) -> int:
-    """本地来源体积：目录算所有文件之和。"""
+    """本地来源体积：目录算所有真实文件之和，遇符号链接直接拒绝。"""
+    if path.is_symlink():
+        raise FtwError(
+            f"本地来源含符号链接，拒绝读取：{path}",
+            code=EXIT_CONFIG,
+            hint="请移除来源中的符号链接后重试",
+        )
     if path.is_file():
         return path.stat().st_size
-    return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+    return sum(item.stat().st_size for item in _iter_local_files(path))
+
+
+def _reject_private_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address, target: str
+) -> None:
+    """拒绝回环/私网/链路本地/保留/组播/未指定地址（含 IPv4-mapped IPv6）。"""
+    ipv4_mapped = getattr(address, "ipv4_mapped", None)
+    if ipv4_mapped is not None:
+        _reject_private_ip(ipv4_mapped, target)
+    if (
+        address.is_loopback
+        or address.is_private
+        or address.is_link_local
+        or address.is_reserved
+        or address.is_multicast
+        or address.is_unspecified
+    ):
+        raise FtwError(
+            f"HTTP 来源拒绝私网/保留地址：{target}",
+            code=EXIT_CONFIG,
+            hint="私网或本机文件请用 local 来源类型",
+        )
+
+
+def _check_host_not_private(host: str, url: str = "") -> None:
+    """校验主机名与 DNS 解析结果均不指向回环/私网/保留地址。"""
+    target = url or host
+    normalized = host.strip().lower().rstrip(".")
+    if not normalized:
+        raise FtwError(
+            f"HTTP 来源缺少主机名：{target}",
+            code=EXIT_CONFIG,
+            hint="提供完整的 http/https URL",
+        )
+    if (
+        normalized == "localhost"
+        or normalized.endswith(".local")
+        or normalized.endswith(".localhost")
+    ):
+        raise FtwError(
+            f"HTTP 来源拒绝本机地址：{target}",
+            code=EXIT_CONFIG,
+            hint="本地文件用 local 来源类型",
+        )
+    try:
+        address = ipaddress.ip_address(normalized)
+    except ValueError:
+        pass
+    else:
+        _reject_private_ip(address, target)
+        return
+    try:
+        infos = socket.getaddrinfo(normalized, None, type=socket.SOCK_STREAM)
+    except OSError:
+        return
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        try:
+            resolved = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        _reject_private_ip(resolved, target)
 
 
 def _validate_http_source(url: str) -> None:
-    """SSRF 守卫：网络来源仅允许 http(s) 且拒绝回环/私网/链路本地目标。
-
-    `file://` 走本地读取（无网络面），同样放行；文本校验不覆盖「域名解析到
-    私网 IP」的情况，需要更严的出口管控时在部署层加代理。
-    """
+    """SSRF 守卫：网络来源仅允许 http(s) 且拒绝回环/私网/链路本地/保留目标。"""
     parsed = urlparse(url)
-    if parsed.scheme == "file":
-        return
     if parsed.scheme not in ("http", "https"):
         raise FtwError(
             f"HTTP 来源只允许 http/https：{url}",
             code=EXIT_CONFIG,
-            hint="改用 https 指向公开数据源，或换 modelscope 来源类型",
+            hint="改用 https 指向公开数据源，或换 local/modelscope 来源类型",
         )
-    host = parsed.hostname or ""
-    if host == "localhost" or host.endswith(".local"):
-        raise FtwError(
-            f"HTTP 来源拒绝本机地址：{url}", code=EXIT_CONFIG, hint="本地文件用 local 来源类型"
-        )
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return
-    if address.is_loopback or address.is_private or address.is_link_local or address.is_reserved:
-        raise FtwError(
-            f"HTTP 来源拒绝私网地址：{url}", code=EXIT_CONFIG, hint="私网文件用 local 来源类型"
-        )
+    _check_host_not_private(parsed.hostname or "", url)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """每次 3xx 重定向前强制复用 SSRF 校验，阻断公开站跳转到私网/file://。"""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urljoin(req.full_url, newurl)
+        _validate_http_source(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_url(
+    request_or_url: str | urllib.request.Request, *, timeout: int = HTTP_TIMEOUT_S
+) -> Any:
+    """经带安全重定向校验的 opener 打开 URL，替代裸 urllib.request.urlopen。"""
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(request_or_url, timeout=timeout)
 
 
 def _http_size(url: str) -> int | None:
@@ -289,7 +397,7 @@ def _http_size(url: str) -> int | None:
     _validate_http_source(url)
     request = urllib.request.Request(url, method="HEAD")
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
+        with _open_url(request, timeout=HTTP_TIMEOUT_S) as response:
             length = response.headers.get("Content-Length")
     except (urllib.error.HTTPError, urllib.error.URLError, OSError):
         return None
@@ -338,12 +446,23 @@ def plan_collect(
 
 
 def _collect_local(spec: SourceSpec, target: Path, base: Path) -> None:
-    """本地来源：文件或整个目录拷进 datasets/source/<id>/。"""
+    """本地来源：文件或目录显式遍历拷进 datasets/source/<id>/，拒绝任何符号链接。"""
     source = _local_source(base, spec)
-    target.mkdir(parents=True, exist_ok=True)
+    if source.is_symlink():
+        raise FtwError(
+            f"本地来源含符号链接，拒绝读取：{source}",
+            code=EXIT_CONFIG,
+            hint="请移除来源中的符号链接后重试",
+        )
     if source.is_dir():
-        shutil.copytree(source, target, dirs_exist_ok=True)
+        files = _iter_local_files(source)
+        target.mkdir(parents=True, exist_ok=True)
+        for item in files:
+            destination = target / item.relative_to(source)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(item, destination)
     else:
+        target.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target / source.name)
 
 
@@ -356,7 +475,7 @@ def _collect_http(spec: SourceSpec, target: Path, limit: int) -> None:
     total = 0
     overflow = False
     try:
-        with urllib.request.urlopen(spec.url, timeout=HTTP_TIMEOUT_S) as response:
+        with _open_url(spec.url, timeout=HTTP_TIMEOUT_S) as response:
             with destination.open("wb") as handle:
                 while True:
                     chunk = response.read(CHUNK_BYTES)
@@ -375,6 +494,9 @@ def _collect_http(spec: SourceSpec, target: Path, limit: int) -> None:
     except urllib.error.URLError as exc:
         destination.unlink(missing_ok=True)
         raise FtwError(f"来源不可达：{spec.url}", code=EXIT_SOURCE) from exc
+    except FtwError:
+        destination.unlink(missing_ok=True)
+        raise
     if overflow:
         destination.unlink(missing_ok=True)
         raise FtwError(

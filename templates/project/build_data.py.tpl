@@ -20,6 +20,7 @@ import hashlib
 import json
 import random
 import re
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -48,6 +49,19 @@ KEY_FIELD_MAX_DEPTH = 3
 RATIO_EPS = 1e-6
 # key_field 取不到值的行落的组：不崩不丢行，整组归并参与切分。
 MISSING_KEY = ""
+# normalize → split 之间侧车保留 key_field 的内部字段名，split 后剥离，不落盘。
+SIDECAR_KEY_FIELD = "__ftflow_split_key__"
+# 源文件哈希的分块大小（1 MiB），避免大文件一次性吃满内存。
+HASH_CHUNK_BYTES = 1024 * 1024
+SHAREGPT_ROLE_MAP = {
+    "human": "user",
+    "user": "user",
+    "gpt": "assistant",
+    "assistant": "assistant",
+    "system": "system",
+}
+QUESTION_ALIASES = ("question", "prompt", "问题", "提问", "用户输入")
+ANSWER_ALIASES = ("answer", "response", "output", "completion", "答案", "回答", "回复")
 # 工具版本进构建键：模板变了就是另一份产物，不能拿旧缓存糊弄。
 TOOL_VERSION = "ftflow-build-data {{VERSION}}"
 VERSION_PATTERN = re.compile(r"^v(\d{3})$")
@@ -67,24 +81,25 @@ def load_spec() -> dict:
 
 
 def read_numbered_jsonl(path: Path) -> list[tuple[int, dict]]:
-    """读 JSONL 并记住原始行号：坏行要能指回源文件的第几行。"""
-    if not path.exists():
+    """逐行流式读 JSONL 并记住原始行号：坏行要能指回源文件的第几行。"""
+    if not path.is_file():
         print(f"缺少数据源：{path}（退出码 {EXIT_SOURCE}）", file=sys.stderr)
         raise SystemExit(EXIT_SOURCE)
     rows: list[tuple[int, dict]] = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            print(f"{path.name}:{number} JSON 解析失败：{exc.msg}", file=sys.stderr)
-            raise SystemExit(EXIT_PARSE)
-        if not isinstance(row, dict):
-            print(f"{path.name}:{number} 每行必须是 JSON 对象", file=sys.stderr)
-            raise SystemExit(EXIT_PARSE)
-        rows.append((number, row))
+    with path.open("r", encoding="utf-8") as handle:
+        for number, raw_line in enumerate(handle, 1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                print(f"{path.name}:{number} JSON 解析失败：{exc.msg}", file=sys.stderr)
+                raise SystemExit(EXIT_PARSE)
+            if not isinstance(row, dict):
+                print(f"{path.name}:{number} 每行必须是 JSON 对象", file=sys.stderr)
+                raise SystemExit(EXIT_PARSE)
+            rows.append((number, row))
     return rows
 
 
@@ -118,18 +133,29 @@ def checked_messages(messages: list) -> list[dict]:
     return [dict(message) for message in messages]
 
 
-def to_chat(row: dict, question_key: str, answer_key: str) -> dict:
-    """一行 → {"messages": [...]}；不合法的行抛 ValueError（算坏行）。"""
-    messages = row.get("messages")
-    if isinstance(messages, list) and messages:
-        return {"messages": checked_messages(messages)}
-    question = row.get(question_key)
-    answer = row.get(answer_key)
+def _sharegpt_to_messages(conversations: list) -> list[dict]:
+    """把 ShareGPT conversations（from/value）转成 role/content 并校验。"""
+    converted: list[dict] = []
+    for turn in conversations:
+        if not isinstance(turn, dict):
+            raise ValueError("conversations 里每项必须是对象")
+        raw_role = turn.get("from", turn.get("role"))
+        role = (
+            SHAREGPT_ROLE_MAP.get(raw_role.strip().lower())
+            if isinstance(raw_role, str)
+            else None
+        )
+        content = turn.get("value", turn.get("content"))
+        converted.append({"role": role, "content": content})
+    return checked_messages(converted)
+
+
+def _pair_to_chat(question: object, answer: object, q_label: str, a_label: str) -> dict:
     if not isinstance(question, str) or not isinstance(answer, str):
-        raise ValueError(f"缺少 {question_key}/{answer_key}，或字段类型不是字符串")
+        raise ValueError(f"缺少 {q_label}/{a_label}，或字段类型不是字符串")
     question, answer = question.strip(), answer.strip()
     if not question or not answer:
-        raise ValueError(f"{question_key}/{answer_key} 为空")
+        raise ValueError(f"{q_label}/{a_label} 为空")
     return {
         "messages": [
             {"role": "user", "content": question},
@@ -138,12 +164,60 @@ def to_chat(row: dict, question_key: str, answer_key: str) -> dict:
     }
 
 
+def _first_present_key(row: dict, candidates: tuple[str, ...]) -> str | None:
+    for key in candidates:
+        if key in row:
+            return key
+    return None
+
+
+def to_chat(row: dict, question_key: str, answer_key: str) -> dict:
+    """一行 → {"messages": [...]}；兼容 messages/ShareGPT/Alpaca/中英文问答别名。"""
+    messages = row.get("messages")
+    if isinstance(messages, list) and messages:
+        return {"messages": checked_messages(messages)}
+
+    conversations = row.get("conversations")
+    if isinstance(conversations, list) and conversations:
+        return {"messages": _sharegpt_to_messages(conversations)}
+
+    if question_key in row and answer_key in row:
+        return _pair_to_chat(row[question_key], row[answer_key], question_key, answer_key)
+
+    if "instruction" in row:
+        instruction = row.get("instruction")
+        if not isinstance(instruction, str) or not instruction.strip():
+            raise ValueError("instruction 为空或不是字符串")
+        extra = row.get("input")
+        user_text = (
+            f"{instruction.strip()}\n{extra.strip()}"
+            if isinstance(extra, str) and extra.strip()
+            else instruction.strip()
+        )
+        ans_key = "output" if "output" in row else _first_present_key(row, ANSWER_ALIASES)
+        if ans_key is None:
+            raise ValueError("Alpaca 格式缺少 output/answer 字段")
+        return _pair_to_chat(user_text, row.get(ans_key), "instruction", ans_key)
+
+    q_key = _first_present_key(row, (question_key, *QUESTION_ALIASES))
+    a_key = _first_present_key(row, (answer_key, *ANSWER_ALIASES))
+    if q_key is not None and a_key is not None:
+        return _pair_to_chat(row.get(q_key), row.get(a_key), q_key, a_key)
+
+    raise ValueError(f"缺少 {question_key}/{answer_key}，或字段类型不是字符串")
+
+
 def normalize(
-    rows: list[dict], params: dict, line_numbers: list[int] | None = None
+    rows: list[dict],
+    params: dict,
+    line_numbers: list[int] | None = None,
+    *,
+    preserve_key_field: str = "",
 ) -> tuple[list[dict], list[dict]]:
     """把原始行转成 chat messages；转不出来的行是坏行，记进 rejects。
 
-    返回 (好行, 坏行)。坏行不再静默丢弃（PRD US-DATA-003）。
+    当 split 指定了 key_field 时，在侧车字段保留该键直至 split 完成再剥离，
+    避免 normalize 清洗后导致 by_source/stratified/temporal 丢失分组键。
     """
     field_map = params.get("field_map") or {}
     question_key = field_map.get("question", "question")
@@ -155,9 +229,13 @@ def normalize(
         if line_numbers is not None and index <= len(line_numbers):
             line = line_numbers[index - 1]
         try:
-            good.append(to_chat(row, question_key, answer_key))
+            normalized = to_chat(row, question_key, answer_key)
         except ValueError as exc:
             rejects.append({"line": line, "reason": str(exc), "row": row})
+            continue
+        if preserve_key_field:
+            normalized[SIDECAR_KEY_FIELD] = key_value(row, preserve_key_field)
+        good.append(normalized)
     return good, rejects
 
 
@@ -165,7 +243,12 @@ def dedupe(rows: list[dict], params: dict) -> list[dict]:
     seen: set[str] = set()
     out = []
     for row in rows:
-        blob = json.dumps(row, sort_keys=True, ensure_ascii=False)
+        target = (
+            {key: value for key, value in row.items() if key != SIDECAR_KEY_FIELD}
+            if SIDECAR_KEY_FIELD in row
+            else row
+        )
+        blob = json.dumps(target, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
         if digest in seen:
             continue
@@ -228,7 +311,9 @@ def split_sizes(total: int, train: float, valid: float, test: float) -> tuple[in
 
 
 def key_value(row: dict, key_field: str) -> object:
-    """按点号路径取嵌套字段的值（深度上限 3）；取不到返回 None（不猜不崩）。"""
+    """按点号路径取嵌套字段的值（深度上限 3）；优先读 normalize 侧车保留的键。"""
+    if SIDECAR_KEY_FIELD in row:
+        return row[SIDECAR_KEY_FIELD]
     value: object = row
     for part in key_field.split(".")[:KEY_FIELD_MAX_DEPTH]:
         if not isinstance(value, dict):
@@ -380,19 +465,25 @@ def split_rows(rows: list[dict], params: dict) -> dict[str, list[dict]]:
 
 
 def write_jsonl(path: Path, rows: list[dict]) -> str:
+    """逐行流式写入 JSONL 并同步算 sha256，避免大数据集整份拼进内存。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    body = "".join(
-        json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows
-    )
-    path.write_text(body, encoding="utf-8")
-    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256()
+    with path.open("wb") as handle:
+        for row in rows:
+            encoded = (
+                json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            handle.write(encoded)
+            digest.update(encoded)
+    return digest.hexdigest()[:16]
 
 
 def write_rejects(rejects: list[dict]) -> str:
     """坏行落盘：每行一个 JSON 对象，带原始行号、原因与原内容。"""
     REJECTS.parent.mkdir(parents=True, exist_ok=True)
-    body = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rejects)
-    REJECTS.write_text(body, encoding="utf-8")
+    with REJECTS.open("w", encoding="utf-8") as handle:
+        for item in rejects:
+            handle.write(json.dumps(item, ensure_ascii=False) + "\n")
     return str(REJECTS.relative_to(ROOT))
 
 
@@ -408,8 +499,12 @@ def write_report(report: dict) -> None:
 
 
 def file_hash(path: Path) -> str:
-    """源文件内容哈希：构建键的一部分。"""
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """源文件内容哈希：1 MiB 分块读取，避免大文件一次性吃满内存。"""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def build_key(source_hash: str, steps: list) -> str:
@@ -507,14 +602,37 @@ class Build:
     kept_rows: int
 
 
+def _strip_sidecar(rows: list[dict]) -> list[dict]:
+    """剥离 normalize 侧车键，保证输出 JSONL 纯净。"""
+    return [
+        {key: value for key, value in row.items() if key != SIDECAR_KEY_FIELD}
+        if SIDECAR_KEY_FIELD in row
+        else row
+        for row in rows
+    ]
+
+
+def _pipeline_split_key_field(steps: list) -> str:
+    for step in steps:
+        if isinstance(step, dict) and step.get("id") == "split":
+            with_params = step.get("with") or {}
+            if isinstance(with_params, dict):
+                return str(with_params.get("key_field", "") or "")
+    return ""
+
+
 def run_pipeline(
     data: dict, rows: list[dict], line_numbers: list[int]
 ) -> tuple[dict[str, list[dict]], Counts, dict[str, int]]:
     """按 project.yaml 的步骤跑管线；返回 (划分, 计数, 每步行数)。"""
     counts = Counts(rejects=[])
+    steps = data.get("pipeline") or []
+    split_key_field = _pipeline_split_key_field(steps)
 
     def normalize_step(items: list[dict], params: dict) -> list[dict]:
-        good, bad = normalize(items, params, line_numbers)
+        good, bad = normalize(
+            items, params, line_numbers, preserve_key_field=split_key_field
+        )
         counts.rejects.extend(bad)
         return good
 
@@ -539,7 +657,7 @@ def run_pipeline(
 
     splits: dict[str, list[dict]] | None = None
     stats: dict[str, int] = {"inspect": len(rows)}
-    for step in data.get("pipeline") or []:
+    for step in steps:
         if not isinstance(step, dict):
             continue
         step_id = step.get("id")
@@ -553,7 +671,7 @@ def run_pipeline(
             continue
         result = handler(rows, params)
         if step_id == "split" and isinstance(result, dict):
-            splits = result
+            splits = {name: _strip_sidecar(items) for name, items in result.items()}
         else:
             rows = result
             stats[step_id] = len(rows)
@@ -564,11 +682,21 @@ def run_pipeline(
 
 
 def resolve_source(data: dict) -> Path:
-    """原始数据路径：project.yaml 里 id=raw 的那条优先。"""
+    """原始数据路径：project.yaml 里 id=raw 的那条优先，防越出工程根目录（G3）。"""
+    raw_path = "datasets/source/raw.jsonl"
     for source in data.get("sources") or []:
         if isinstance(source, dict) and source.get("id") == "raw":
-            return ROOT / str(source.get("path", "datasets/source/raw.jsonl"))
-    return SOURCE / "raw.jsonl"
+            raw_path = str(source.get("path", raw_path))
+            break
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        print(f"数据源路径不能是绝对路径：{raw_path}（退出码 {EXIT_CONFIG}）", file=sys.stderr)
+        raise SystemExit(EXIT_CONFIG)
+    resolved = (ROOT / candidate).resolve()
+    if not resolved.is_relative_to(ROOT.resolve()):
+        print(f"数据源路径越出工程根目录：{raw_path}（退出码 {EXIT_CONFIG}）", file=sys.stderr)
+        raise SystemExit(EXIT_CONFIG)
+    return resolved
 
 
 def build_report(
@@ -689,7 +817,7 @@ def publish(version: str, meta: dict) -> None:
     VALIDATED.mkdir(parents=True, exist_ok=True)
     for path in sorted(source_dir.iterdir()):
         if path.is_file():
-            (VALIDATED / path.name).write_bytes(path.read_bytes())
+            shutil.copyfile(path, VALIDATED / path.name)
     write_report(build_report_from_meta(meta))
     write_summary(meta)
 
@@ -776,12 +904,14 @@ def main() -> int:
     data = spec.get("data") or {}
     source_path = resolve_source(data)
     steps = data.get("pipeline") or []
-    # 先读源：源不在就直接退 4，别让哈希计算先炸。
-    numbered = read_numbered_jsonl(source_path)
+    # 先确认源存在：源不在就直接退 4，别让哈希计算先炸。
+    if not source_path.is_file():
+        print(f"缺少数据源：{source_path}（退出码 {EXIT_SOURCE}）", file=sys.stderr)
+        raise SystemExit(EXIT_SOURCE)
     source_hash = file_hash(source_path)
     key = build_key(source_hash, steps)
 
-    # 同一输入与同一参数：直接复用旧版本，产物哈希不变（PRD US-DATA-004）。
+    # 同一输入与同一参数：命中缓存直接复用旧版本，不重复全量解析 JSONL（PRD US-DATA-004）。
     cached = find_cached(key)
     if cached is not None:
         version, meta = cached
@@ -789,6 +919,7 @@ def main() -> int:
         print(f"命中缓存：数据版本 {version}（产物哈希不变）")
         return 0
 
+    numbered = read_numbered_jsonl(source_path)
     rows = [row for _, row in numbered]
     line_numbers = [number for number, _ in numbered]
     input_rows = len(rows)

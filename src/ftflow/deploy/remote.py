@@ -26,6 +26,7 @@ from typing import Any
 import ftflow
 from ftflow.adapters import container
 from ftflow.agent.service import build_hash
+from ftflow.core import hardware
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 STATE_DIR = "state"
@@ -44,6 +45,10 @@ SSH_OPTIONS = (
     "BatchMode=yes",
     f"ConnectTimeout={CONNECT_TIMEOUT}",
 )
+SSH_CONTROL_PATH = "~/.ftflow/ssh-%C"
+SSH_CONTROL_PERSIST = "60"
+AGENT_TOKEN_PATH = "~/.ftflow/agent/agent.token"
+IMAGE_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 # PRD §10.4 的退出码。
 EXIT_ENV_PRECHECK = 10
@@ -94,38 +99,89 @@ def fingerprint_of(line: str) -> str:
     return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
 
 
+def _host_key_names(host: str, port: int) -> set[str]:
+    """known_hosts 里该主机/端口对应的主机名表示。"""
+    if port == DEFAULT_PORT:
+        return {host, f"[{host}]:{port}"}
+    return {f"[{host}]:{port}"}
+
+
+def _matches_host_key(line: str, host: str, port: int) -> bool:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return False
+    parts = stripped.split()
+    if len(parts) < 3:
+        return False
+    return bool(set(parts[0].split(",")) & _host_key_names(host, port))
+
+
 def _host_key_line(host: str, port: int, path: Path) -> str:
     """known_hosts 里这台机器的公钥行；没有就空串。"""
     if not path.is_file():
         return ""
-    names = {host, f"[{host}]:{port}"}
     for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        parts = stripped.split()
-        if len(parts) >= 3 and parts[0] in names:
-            return stripped
+        if _matches_host_key(line, host, port):
+            return line.strip()
     return ""
 
 
-def capture_host_key(target: dict[str, Any]) -> str:
-    """连一次（只跑 true）把主机公钥写进平台自己的 known_hosts，返回指纹。
-
-    这一步只确认「这台机器的公钥是什么」，不跑任何有副作用的命令。
-    """
+def _pin_host_key_line(host: str, port: int, host_key_line: str) -> None:
+    """原子更新平台 known_hosts：先移除该 host/port 的旧行，再写入已确认的新公钥行。"""
     path = _known_hosts_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    completed = _run(ssh_argv(target, "true", accept_new=True))
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-        message = detail[-1] if detail else f"exit={completed.returncode}"
-        code = _failure_code(message)
-        raise FtwError(
-            f"连不上 {target['host']}：{message}", code=code, hint=_failure_hint(code)
-        )
-    line = _host_key_line(str(target["host"]), int(target["port"]), path)
-    return fingerprint_of(line) if line else ""
+    names = _host_key_names(host, port)
+    kept: list[str] = []
+    if path.is_file():
+        for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not _matches_host_key(raw, host, port):
+                kept.append(raw)
+                continue
+            parts = raw.strip().split(None, 1)
+            remaining = [entry for entry in parts[0].split(",") if entry not in names]
+            if remaining and len(parts) == 2:
+                kept.append(f"{','.join(remaining)} {parts[1]}")
+    kept.append(host_key_line.strip())
+    payload = "\n".join(kept) + "\n"
+    descriptor, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=".known_hosts-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    os.chmod(path, 0o600)
+
+
+def _capture_host_key_entry(target: dict[str, Any]) -> tuple[str, str]:
+    """在临时 UserKnownHostsFile 抓一次主机公钥，返回 (fingerprint, host_key_line)。
+
+    这一步只确认「这台机器的公钥是什么」，绝不把未确认公钥提前写进 ~/.ftflow/known_hosts。
+    """
+    with tempfile.TemporaryDirectory(prefix="ftflow-kh-") as tmp_dir:
+        tmp_known = Path(tmp_dir) / "known_hosts"
+        completed = _run(ssh_argv(target, "true", accept_new=True, known_hosts=tmp_known))
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+            message = detail[-1] if detail else f"exit={completed.returncode}"
+            code = _failure_code(message)
+            raise FtwError(
+                f"连不上 {target['host']}：{message}", code=code, hint=_failure_hint(code)
+            )
+        line = _host_key_line(str(target["host"]), int(target["port"]), tmp_known)
+        return (fingerprint_of(line) if line else "", line)
+
+
+def capture_host_key(target: dict[str, Any]) -> str:
+    """连一次（只跑 true）在临时文件抓主机公钥并返回指纹，不写入平台 known_hosts。"""
+    fingerprint, _line = _capture_host_key_entry(target)
+    return fingerprint
 
 
 def _save_fingerprint(root: Path, alias: str, fingerprint: str) -> None:
@@ -141,12 +197,15 @@ def _save_fingerprint(root: Path, alias: str, fingerprint: str) -> None:
 def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
     """首次连接要确认主机指纹；确认后钉住，之后指纹变了就拒（退出码 18）。
 
-    返回确认过的指纹。指纹对不上时不给「重录」以外的出路：换机器是人的决定。
+    未确认前绝不写入 ~/.ftflow/known_hosts；accept_new=True 时写入（换机时覆盖旧行）
+    并更新 remotes.json。
     """
     record = get_remote(root, alias)
+    host = str(record["host"])
+    port = int(record["port"])
     recorded = str(record.get("fingerprint") or "")
-    line = _host_key_line(str(record["host"]), int(record["port"]), _known_hosts_path())
-    if recorded and line:
+    line = _host_key_line(host, port, _known_hosts_path())
+    if recorded and line and not accept_new:
         actual = fingerprint_of(line)
         if not actual:
             # 公钥行读不懂就说读不懂，别报「指纹变了」把人引到错误的排查方向。
@@ -162,8 +221,8 @@ def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
                 hint="确认是同一台机器后重试；确认是换机器了，用 --accept-new-host-key 重录",
             )
         return recorded
-    actual = capture_host_key(record)
-    if not actual:
+    actual, captured_line = _capture_host_key_entry(record)
+    if not actual or not captured_line:
         raise FtwError(
             f"拿不到 {alias} 的主机公钥",
             code=EXIT_REMOTE_VERIFY,
@@ -171,12 +230,18 @@ def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
         )
     if recorded:
         if actual != recorded:
-            raise FtwError(
-                f"{HOST_KEY_MISMATCH_PREFIX}：{alias} 记录 {recorded}，现在是 {actual}",
-                code=EXIT_REMOTE_VERIFY,
-                hint="确认是换机器了，用 --accept-new-host-key 重录指纹",
-            )
-        # 登记里的指纹就是平台自己的信任锚：known_hosts 被清过也不必再让人确认一次。
+            if not accept_new:
+                raise FtwError(
+                    f"{HOST_KEY_MISMATCH_PREFIX}：{alias} 记录 {recorded}，现在是 {actual}",
+                    code=EXIT_REMOTE_VERIFY,
+                    hint="确认是换机器了，用 --accept-new-host-key 重录指纹",
+                )
+            _pin_host_key_line(host, port, captured_line)
+            _save_fingerprint(root, alias, actual)
+            return actual
+        # 登记里的指纹就是平台自己的信任锚：known_hosts 被清过时补写已确认的公钥行。
+        if line != captured_line:
+            _pin_host_key_line(host, port, captured_line)
         return recorded
     if not accept_new:
         raise FtwError(
@@ -184,6 +249,7 @@ def ensure_host_key(root: Path, alias: str, accept_new: bool = False) -> str:
             code=EXIT_REMOTE_VERIFY,
             hint="核对无误后加 --accept-new-host-key 重试；确认后指纹钉住，之后变了就拒",
         )
+    _pin_host_key_line(host, port, captured_line)
     _save_fingerprint(root, alias, actual)
     return actual
 
@@ -281,24 +347,46 @@ def remove_remote(root: Path, alias: str) -> None:
     _write(root, data)
 
 
-def _ssh_options(accept_new: bool = False) -> list[str]:
+def _ssh_options(
+    accept_new: bool = False, *, known_hosts: Path | None = None
+) -> list[str]:
     """ssh/scp 共用的选项，顺序固定，便于逐条断言。
 
-    主机公钥钉在平台自己的 known_hosts 上：正常连接只认已确认的指纹；
-    accept_new 只用于「抓一次公钥」，抓完必须让人确认。
+    主机公钥钉在平台自己的 known_hosts 上：正常连接只认已确认的指纹并开启 ControlMaster
+    连接复用；accept_new / 临时 known_hosts 只用于抓一次未知公钥，禁止复用连接。
     """
     argv: list[str] = []
     for option in SSH_OPTIONS:
         argv += ["-o", option]
     strict = "accept-new" if accept_new else "yes"
+    kh_path = known_hosts if known_hosts is not None else _known_hosts_path()
     argv += ["-o", f"StrictHostKeyChecking={strict}"]
-    argv += ["-o", f"UserKnownHostsFile={_known_hosts_path()}"]
+    argv += ["-o", f"UserKnownHostsFile={kh_path}"]
+    if accept_new or known_hosts is not None:
+        argv += ["-o", "ControlMaster=no"]
+    else:
+        argv += [
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPath={SSH_CONTROL_PATH}",
+            "-o", f"ControlPersist={SSH_CONTROL_PERSIST}",
+        ]
     return argv
 
 
-def ssh_argv(target: dict[str, Any], remote_command: str, *, accept_new: bool = False) -> list[str]:
+def ssh_argv(
+    target: dict[str, Any],
+    remote_command: str,
+    *,
+    accept_new: bool = False,
+    known_hosts: Path | None = None,
+) -> list[str]:
     """ssh 的 argv；用户输入只进参数，不进 shell 串。"""
-    argv = ["ssh", *_ssh_options(accept_new), "-p", str(target["port"])]
+    argv = [
+        "ssh",
+        *_ssh_options(accept_new, known_hosts=known_hosts),
+        "-p",
+        str(target["port"]),
+    ]
     if target.get("key"):
         argv += ["-i", target["key"]]
     destination = f"{target['user']}@{target['host']}"
@@ -336,6 +424,14 @@ def _run(argv: list[str], timeout: int = PROBE_TIMEOUT) -> subprocess.CompletedP
             code=EXIT_REMOTE_UNREACHABLE,
             hint="检查网络与 sshd",
         ) from exc
+
+
+def run_ssh(
+    root: Path, alias: str, script: str, *, timeout: int = PROBE_TIMEOUT
+) -> subprocess.CompletedProcess[str]:
+    """公共 SSH 执行入口：供跨模块（orchestrate / hardware）复用统一 ssh 通道。"""
+    target = get_remote(root, alias)
+    return _run(ssh_argv(target, script), timeout=timeout)
 
 
 def _failure_code(detail: str) -> int:
@@ -593,6 +689,7 @@ def _resolve_python(target: dict[str, Any], requested: str | None) -> str:
 def deploy(root: Path, alias: str, python: str | None = None, port: int = 0,
            force: bool = False, unit: str = "auto") -> dict[str, Any]:
     """装 agent 并自启；重复部署等价于升级，版本一致且健康时不动它。"""
+    ensure_host_key(root, alias, accept_new=False)
     target = get_remote(root, alias)
     preflight = _parse_preflight(_remote_call(target, PREFLIGHT_SCRIPT).stdout)
     if preflight["disk_kb"] < MIN_DISK_KB:
@@ -733,11 +830,22 @@ def _health_ok(target: dict[str, Any], python_path: str, port: int) -> bool:
         raise FtwError(
             f"agent 端口非法：{port}", code=EXIT_CONFIG, hint="ftflow target add 重新登记"
         )
-    # 远端健康检查：http.client + 字面量回环主机名（agent 只绑 127.0.0.1）。
+    # 远端健康检查：http.client + 字面量回环主机名（agent 只绑 127.0.0.1）；
+    # 从 $HOME/.ftflow/agent/agent.token 读令牌（不经命令行参数传递密钥）。
     code = (
-        "import http.client, sys\n"
+        "import http.client, os, sys\n"
+        "headers = {}\n"
+        f"token_path = os.path.expanduser({AGENT_TOKEN_PATH!r})\n"
+        "try:\n"
+        "    if os.path.isfile(token_path):\n"
+        "        with open(token_path, encoding='utf-8') as f:\n"
+        "            token = f.read().strip()\n"
+        "        if token:\n"
+        "            headers['Authorization'] = f'Bearer {token}'\n"
+        "except OSError:\n"
+        "    pass\n"
         "connection = http.client.HTTPConnection('127.0.0.1', int(sys.argv[1]), timeout=3)\n"
-        "connection.request('GET', '/health')\n"
+        "connection.request('GET', '/health', headers=headers)\n"
         "response = connection.getresponse()\n"
         "sys.stdout.write(response.read().decode())\n"
     )
@@ -753,6 +861,7 @@ def _health_ok(target: dict[str, Any], python_path: str, port: int) -> bool:
 
 def status(root: Path, alias: str) -> dict[str, Any]:
     """远端 agent 的运行状态；连不上时按 PRD 退 13，不假装「没在跑」。"""
+    ensure_host_key(root, alias, accept_new=False)
     target = get_remote(root, alias)
     # 单元归谁管要问 systemd 本人：登记里可能压根没写 unit，
     # 照登记判断会把 systemd 管的 agent 误当成 nohup 杀掉再降级。
@@ -851,14 +960,22 @@ def agent_call(
         )
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     # 内嵌脚本用 http.client + 字面量回环主机名（端口/路径已在上文校验）；
-    # HTTPError 分支语义由 http.client 的「4xx 也返回响应体」保持。
+    # 认证令牌由远端脚本直接从 $HOME/.ftflow/agent/agent.token 读取，绝不经命令行传密钥。
     script = (
-        "import http.client, json\n"
+        "import http.client, json, os\n"
+        "headers = {'Content-Type': 'application/json'}\n"
+        f"token_path = os.path.expanduser({AGENT_TOKEN_PATH!r})\n"
+        "try:\n"
+        "    if os.path.isfile(token_path):\n"
+        "        with open(token_path, encoding='utf-8') as f:\n"
+        "            token = f.read().strip()\n"
+        "        if token:\n"
+        "            headers['Authorization'] = f'Bearer {token}'\n"
+        "except OSError:\n"
+        "    pass\n"
         "try:\n"
         f"    connection = http.client.HTTPConnection('127.0.0.1', {port})\n"
-        "    connection.request("
-        f"{method!r}, {path!r}, body={body!r}, "
-        "headers={'Content-Type': 'application/json'})\n"
+        f"    connection.request({method!r}, {path!r}, body={body!r}, headers=headers)\n"
         "    response = connection.getresponse()\n"
         "    print(response.read().decode())\n"
         "except Exception as exc:\n"
@@ -965,10 +1082,16 @@ def build_remote_image(target: dict[str, Any], image: str) -> str:
     控制面是 macOS/arm64、远端是 x86_64：本机构建的镜像架构不对，搬不过去，
     所以镜像必须在目标机上构建。没有跨机 registry，构建上下文直接 scp 过去。
     """
+    tag = image.replace("/", "_").replace(":", "_")
+    if not IMAGE_TAG_RE.fullmatch(tag) or tag in {".", ".."}:
+        raise FtwError(
+            f"镜像名非法：{image}",
+            code=EXIT_CONFIG,
+            hint="镜像名仅允许字母、数字、点、下划线、连字符、/ 与 :",
+        )
     dockerfile = container.dockerfile_for(image)
     context_dir = dockerfile.parent
-    tag = image.replace("/", "_").replace(":", "_")
-    remote_ctx = f"{REMOTE_BUILD_DIR}/{tag}/{context_dir.name}"
+    remote_ctx = f'"$HOME/.ftflow/build/"{shlex.quote(tag)}/{shlex.quote(context_dir.name)}'
     _remote_call(target, f"mkdir -p {remote_ctx}")
     completed = _run(scp_argv(target, context_dir, f"{REMOTE_BUILD_DIR_SFTP}/{tag}/"),
                      timeout=INSTALL_TIMEOUT)
@@ -1023,13 +1146,21 @@ GPU_LIBS = (
 def remote_gpu_devices(target: dict[str, Any], gpu: str) -> list[str]:
     """远端可用的 NVIDIA 设备节点。gpu 值要拼进远端 shell，quote 防注入。"""
     if gpu == "all":
-        pattern = "nvidia*"
+        expr = f"-name {shlex.quote('nvidia*')}"
     else:
-        pattern = f"nvidia{gpu} nvidiactl nvidia-uvm nvidia-uvm-tools"
+        indices = [idx.strip() for idx in gpu.split(",") if idx.strip()]
+        names = [
+            *(f"nvidia{idx}" for idx in indices),
+            "nvidiactl",
+            "nvidia-uvm",
+            "nvidia-uvm-tools",
+        ]
+        clauses = " -o ".join(f"-name {shlex.quote(name)}" for name in names)
+        expr = rf"\( {clauses} \)"
     # 只取字符设备：ls 会把目录标成 "名字:"，混进去 podman 会当成 src:dst 语法。
     out = _run(ssh_argv(
         target,
-        f"find /dev -maxdepth 1 -name {shlex.quote(pattern)} -type c 2>/dev/null",
+        f"find /dev -maxdepth 1 {expr} -type c 2>/dev/null",
     )).stdout
     return sorted({line for line in out.splitlines() if line.startswith("/dev/nvidia")})
 
@@ -1220,16 +1351,45 @@ def fetch_artifacts(
             results.append({"path": relative, "status": status, "sha256": actual})
             continue
         local.parent.mkdir(parents=True, exist_ok=True)
-        completed = _run(
-            scp_from_argv(target, f"{remote_run_dir_sftp(job_id)}/{relative}", local),
-            timeout=INSTALL_TIMEOUT,
-        )
-        actual = _sha256(local) if local.is_file() else ""
+        part = local.with_name(f".{local.name}.{os.getpid()}.part")
+        part.unlink(missing_ok=True)
+        try:
+            completed = _run(
+                scp_from_argv(target, f"{remote_run_dir_sftp(job_id)}/{relative}", part),
+                timeout=INSTALL_TIMEOUT,
+            )
+            actual = _sha256(part) if part.is_file() else ""
+            if completed.returncode == 0 and actual == expected:
+                os.replace(part, local)
+                status = "ok"
+            else:
+                part.unlink(missing_ok=True)
+                status = "mismatch"
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
         results.append(
             {
                 "path": relative,
-                "status": "ok" if completed.returncode == 0 and actual == expected else "mismatch",
+                "status": status,
                 "sha256": actual,
             }
         )
     return results
+
+
+def _hardware_remote_runner(root: Path, alias: str, script: str) -> str:
+    """供 core.hardware 使用的远端探测执行器：经公共 run_ssh 通道执行。"""
+    completed = run_ssh(root, alias, script)
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        message = detail[-1] if detail else f"exit={completed.returncode}"
+        raise FtwError(
+            f"远端硬件探测失败：{alias}：{message}",
+            code=EXIT_REMOTE_UNREACHABLE,
+            hint="先 ftflow target test <alias> 确认连通",
+        )
+    return completed.stdout
+
+
+hardware.register_remote_runner(_hardware_remote_runner)

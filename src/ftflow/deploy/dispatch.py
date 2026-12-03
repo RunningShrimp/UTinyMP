@@ -39,7 +39,8 @@ REMOTE_ALIAS_SCAN_LIMIT = 1000
 
 
 def _require_ready(root: Path, alias: str) -> dict[str, Any]:
-    """目标必须已部署且版本一致：协议不兼容就早失败，别派了再说。"""
+    """目标必须已确认指纹、已部署且版本一致：协议不兼容就早失败，别派了再说。"""
+    remote.ensure_host_key(root, alias, accept_new=False)
     target = remote.get_remote(root, alias)
     state = remote.status(root, alias)
     if not state.get("running"):
@@ -185,6 +186,14 @@ def _collect(
     """回收：按 manifest 拉产物并校验 sha256，落 summary 与状态。"""
     files = remote.job_manifest(target, job_id)
     fetched = remote.fetch_artifacts(target, job_id, project_dir, files)
+    bad = [row for row in fetched if row.get("status") in ("mismatch", "conflict")]
+    if bad:
+        names = ", ".join(str(row.get("path") or "") for row in bad)
+        raise FtwError(
+            f"产物校验失败或冲突（{len(bad)} 项）：{names}",
+            code=remote.EXIT_REMOTE_VERIFY,
+            hint="排查本地同名产物冲突或重新 ftflow target collect 拉取校验",
+        )
     if jobs.get_job(root, job_id).status not in ("running", "lost"):
         # 任务已经收过尾：只补缺失产物，不重写状态。
         return fetched
@@ -202,28 +211,37 @@ def _contact_path(run: runner.RunContext) -> Path:
     return run.run_dir / "last_contact"
 
 
+def _first_offline_path(run: runner.RunContext) -> Path:
+    return run.run_dir / "first_offline"
+
+
 def _touch_contact(run: runner.RunContext) -> None:
-    """记一次成功联系：失联时长按它算，不按任务启动时刻算。"""
+    """记一次成功联系：更新 last_contact 并清除连续失联起点 first_offline。"""
+    _first_offline_path(run).unlink(missing_ok=True)
     path = _contact_path(run)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(runner.timestamp(), encoding="utf-8")
 
 
 def _offline_seconds(run: runner.RunContext) -> float:
-    """距上次成功联系多少秒；从没成功联系过按 0 算（先观察一轮再判 lost）。"""
-    path = _contact_path(run)
+    """连续失联时长（秒）：按 first_offline 的 mtime 计算，未失联返回 0.0。"""
+    path = _first_offline_path(run)
+    if not path.is_file():
+        return 0.0
     try:
         return max(0.0, time.time() - path.stat().st_mtime)
     except OSError:
         return 0.0
 
 
-def _record_offline(run: runner.RunContext) -> None:
-    """首次失败留一个时间点；之后按它累计连续失联时长。"""
-    path = _contact_path(run)
+def _record_offline(run: runner.RunContext) -> float:
+    """记录失联起点并返回连续失联时长：首次失联新建 first_offline（此时 0s）。"""
+    path = _first_offline_path(run)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(runner.timestamp(), encoding="utf-8")
+        return 0.0
+    return _offline_seconds(run)
 
 
 def _mark_lost(root: Path, run: runner.RunContext, job_id: str, offline_s: float) -> None:
@@ -297,8 +315,7 @@ def _wait_and_collect(
             status = remote.job_status(target, job_id)
             log = remote.job_log(target, job_id, LOG_TAIL)
         except FtwError as exc:
-            offline = _offline_seconds(run)
-            _record_offline(run)
+            offline = _record_offline(run)
             if offline < LOST_AFTER_S:
                 time.sleep(POLL_INTERVAL_S)
                 continue
@@ -337,21 +354,21 @@ def dispatch_train(
     target = _require_ready(root, alias)
     options = runner.RunOptions(method=method, remote=True)
     settings = runner.runtime_settings(project_dir)
-    device_args: list[str] = []
-    if settings.mode == "container":
-        # 镜像要先在远端就位：没有就在目标机上构建，digest 对不上就拒派。
-        remote.ensure_remote_image(target, settings.image, settings.image_digest or "")
-        # GPU 怎么映射要提前定：CDI 不通就退 10，别让训练静悄悄退回 CPU。
-        device_args = remote.gpu_plan(target, settings.image, settings.gpu)
-        # 模型缓存目录要先有：podman 挂不存在的挂载源会退 125，容器都起不来。
-        remote.ensure_remote_cache(target)
     # 控制面侧串行化：本机派往同一远端目标的所有训练派发共用 remote:<alias> 锁。
     # 两个不同工程派到同一张远端 GPU 时各拿各的工程锁，互不冲突（AGENTS R6）；
     # 远端 GPU 在另一台物理机，不能套本机的 gpu-<gpu> 锁（会误伤本地训练）。
-    # 不同 alias 各用自己的锁，互不阻塞；工程锁与 reject_concurrent/lost 判定不变。
+    # 镜像/探卡/缓存均放在持锁与并发检查之后，避免未持锁前做耗时探卡或并发冲撞。
     with locks.acquire(root, (runner.project_lock(name), f"remote:{alias}")):
         runner.reject_concurrent(root, name)
         _reject_busy_alias(root, alias)
+        device_args: list[str] = []
+        if settings.mode == "container":
+            # 镜像要先在远端就位：没有就在目标机上构建，digest 对不上就拒派。
+            remote.ensure_remote_image(target, settings.image, settings.image_digest or "")
+            # GPU 怎么映射要提前定：CDI 不通就退 10，别让训练静悄悄退回 CPU。
+            device_args = remote.gpu_plan(target, settings.image, settings.gpu)
+            # 模型缓存目录要先有：podman 挂不存在的挂载源会退 125，容器都起不来。
+            remote.ensure_remote_cache(target)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"
         run = runner.prepare_run(project_dir, REMOTE_KIND, None, settings, options=options)
@@ -366,14 +383,23 @@ def dispatch_train(
         runner.write_credentials(project_dir, run, job_id, log_relative, attempt=1)
         runner.write_run_state(run.run_dir, job_id, "running", "dispatching")
         jobs.mark_running(root, job_id)
+        dispatch_started = time.monotonic()
         try:
             synced = remote.sync_project(target, project_dir, job_id, extra=(run_relative,))
             _write_remote_note(run.run_dir, alias, target, job_id, synced)
             remote.dispatch_job(target, _job_spec(job_id, argv, run, run_relative, target))
-        except FtwError:
-            # 派不出去就别留一个永远 running 的任务：标失败，状态如实。
-            jobs.mark_finished(root, job_id, runner.INTERNAL_EXIT)
+        except BaseException as exc:
+            # 派不出去（含中断或意外异常）就别留一个永远 running 的任务：标失败并落证据。
+            exit_code = (
+                exc.code if isinstance(exc, FtwError) and exc.code != 0 else runner.INTERNAL_EXIT
+            )
+            detail = exc.message if isinstance(exc, FtwError) else f"{type(exc).__name__}: {exc}"
+            runner.write_summary(
+                run, job_id, log_relative, exit_code, time.monotonic() - dispatch_started
+            )
+            runner.write_error_report(project_dir, run.run_dir, detail, exit_code)
             runner.write_run_state(run.run_dir, job_id, "done", "failed")
+            jobs.mark_finished(root, job_id, exit_code)
             raise
         _touch_contact(run)
         if detach:
@@ -398,9 +424,8 @@ def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
     try:
         status = remote.job_status(target, job_id)
     except FtwError as exc:
-        offline = _offline_seconds(run)
+        offline = _record_offline(run)
         if offline < LOST_AFTER_S:
-            _record_offline(run)
             raise FtwError(
                 f"远端暂时联系不上（已断 {offline:.0f}s）",
                 code=remote.EXIT_REMOTE_UNREACHABLE,
@@ -435,20 +460,33 @@ def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
 def stop_remote(root: Path, alias: str, job_id: str) -> dict[str, Any]:
     """停远端任务：agent 先 SIGTERM 进程组，宽限到了再强杀；产物尽量回收。
 
-    远端联系不上时：人工明确要停，本地就取消，但远端任务可能还在跑，要说清楚。
+    远端联系不上或未能确认远端已停时：标 lost（保持 R6 同卡独占封锁，避免放行
+    第二个任务撞同一 GPU），绝不标 cancelled；仅当确认远端已停才标 cancelled。
     """
     target = remote.get_remote(root, alias)
     job = jobs.get_job(root, job_id)
     project_dir = root / "projects" / job.project
+    run = runner.run_context(project_dir, job)
     try:
         result = remote.stop_remote_job(target, job_id)
     except FtwError as exc:
-        jobs.cancel(root, job_id, "人工停止（远端联系不上，远端任务可能还在跑）")
+        jobs.mark_lost(root, job_id, "人工停止失败（远端联系不上，远端任务可能还在跑）")
+        if run is not None:
+            runner.write_run_state(run.run_dir, job_id, "lost", "stop_unreachable")
         raise FtwError(
-            "远端联系不上：本地任务已标 cancelled，远端任务可能还在跑",
+            "远端联系不上：本地任务已标 lost（保持 GPU 独占封锁），远端任务可能还在跑",
             code=remote.EXIT_REMOTE_UNREACHABLE,
-            hint="确认远端任务已结束后再重跑",
+            hint="恢复连通后用 ftflow stop 重试，或 ftflow target collect 确认远端已结束",
         ) from exc
+    if str(result.get("status") or "") == "running":
+        jobs.mark_lost(root, job_id, "人工停止未能确认远端退出（远端仍报 running）")
+        if run is not None:
+            runner.write_run_state(run.run_dir, job_id, "lost", "stop_unconfirmed")
+        raise FtwError(
+            "远端未能确认任务已停止（仍报 running）：本地任务已标 lost 以保持 GPU 独占封锁",
+            code=remote.EXIT_REMOTE_UNREACHABLE,
+            hint="登录远端确认进程/容器已退出后再用 ftflow target collect 回收终态",
+        )
     files = remote.job_manifest(target, job_id)
     fetched = remote.fetch_artifacts(target, job_id, project_dir, files)
     jobs.cancel(root, job_id, "人工停止（ftflow stop）")

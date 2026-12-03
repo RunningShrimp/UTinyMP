@@ -545,6 +545,7 @@
         "image": {
           "anyOf": [
             {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._/-]*(:[A-Za-z0-9._-]+)?$",
               "type": "string"
             },
             {
@@ -713,6 +714,7 @@
             "deepseek",
             "qwen",
             "openai",
+            "anthropic",
             "vllm",
             "ollama"
           ],

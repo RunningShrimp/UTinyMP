@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -32,6 +33,7 @@ from typing import Any
 
 import yaml
 
+from ftflow.core import audit
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
 from ftflow.core.spec import Project, load_project
 
@@ -65,7 +67,6 @@ INPUT_OVERHEAD_FACTOR = 1.3
 FAILURE_RATE_ABORT = 0.10
 EVIDENCE_TAIL_CHARS = 500
 BODY_TAIL_CHARS = 200
-DUPLICATE_SHINGLE = 8
 DUPLICATE_THRESHOLD = 0.8
 DUPLICATE_MAX_COMPARE = 50_000
 LOCAL_PROVIDERS = ("vllm", "ollama")
@@ -73,6 +74,22 @@ ANTHROPIC_PROVIDER = "anthropic"
 ANTHROPIC_VERSION = "2023-06-01"
 PROMPT_VERSION_FALLBACK = "builtin-v1"
 FIXTURE_ENV = "FTFLOW_TEACHER_FIXTURE"
+# 种子可执行校验的最小环境变量白名单：绝不透传教师密钥或其它 *_KEY/*_TOKEN/*_SECRET。
+EXECUTABLE_ENV_WHITELIST = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "HOME",
+    "TMPDIR",
+    "TMP",
+    "TEMP",
+    "SYSTEMROOT",
+    "WINDIR",
+    "PATHEXT",
+)
+VALIDATED_SPLIT_FILES = ("train.jsonl", "valid.jsonl", "test.jsonl")
+VALIDATED_TRACKED_FILES = (*VALIDATED_SPLIT_FILES, "dataset_info.json", "dataset.yaml")
 
 # PRD 要求每条 trace 必须带的字段（G6 可追溯）。
 TRACE_REQUIRED_FIELDS = (
@@ -412,7 +429,12 @@ def estimate(project_dir: Path, tokens_per_sample: int) -> DistillPlan:
 
 
 def run(
-    project_dir: Path, *, limit: int | None = None, concurrency: int | None = None
+    project_dir: Path,
+    *,
+    limit: int | None = None,
+    concurrency: int | None = None,
+    approve: bool = False,
+    client: Any = None,
 ) -> dict[str, Any]:
     """合成一批教师样本：缓存续跑、单条失败不中断、结束写报告。"""
     cfg = load_teacher(project_dir)
@@ -428,19 +450,26 @@ def run(
             code=EXIT_CONFIG,
             hint="在 distill/tasks/seeds.jsonl 放种子",
         )
+    _check_paid_approval(cfg, fixture, approve=approve)
     _check_budget(_plan_for(cfg, selected), cfg.budget)
     prompt = _load_prompt(project_dir)
-    ctx = RunContext(
-        project_dir=project_dir,
-        cfg=cfg,
-        prompt=prompt,
-        trace_path=_next_trace_path(project_dir),
-        fixture=fixture,
-        client=_build_client(cfg),
-    )
-    started_at = _now()
-    started = time.monotonic()
-    records = _execute(ctx, selected, concurrency or cfg.concurrency)
+    owned_client = client is None
+    http_client = _build_client(cfg) if owned_client else client
+    try:
+        ctx = RunContext(
+            project_dir=project_dir,
+            cfg=cfg,
+            prompt=prompt,
+            trace_path=_next_trace_path(project_dir),
+            fixture=fixture,
+            client=http_client,
+        )
+        started_at = _now()
+        started = time.monotonic()
+        records = _execute(ctx, selected, concurrency or cfg.concurrency)
+    finally:
+        if owned_client and hasattr(http_client, "close"):
+            http_client.close()
     elapsed_ms = int((time.monotonic() - started) * 1000)
     summary = _summarize(ctx, records, elapsed_ms)
     summary["started_at"] = started_at
@@ -608,10 +637,43 @@ def package_dataset(
     return result
 
 
+def _backup_validated(validated: Path) -> Path | None:
+    """覆盖已有非空分片前备份到 .backup-<timestamp>/，不原地静默销毁旧数据（§2.3 #1）。"""
+    has_non_empty = any(
+        (validated / name).is_file() and (validated / name).stat().st_size > 0
+        for name in VALIDATED_SPLIT_FILES
+    )
+    if not has_non_empty:
+        return None
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    backup_dir = validated / f".backup-{stamp}"
+    suffix = 1
+    while backup_dir.exists():
+        backup_dir = validated / f".backup-{stamp}-{suffix}"
+        suffix += 1
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    for name in VALIDATED_TRACKED_FILES:
+        src = validated / name
+        if src.is_file():
+            shutil.copy2(src, backup_dir / name)
+    return backup_dir
+
+
+def _restore_validated(validated: Path, backup_dir: Path | None) -> None:
+    """发现重叠时回滚 datasets/validated：有备份恢复旧文件，无备份清理新写入。"""
+    for name in VALIDATED_TRACKED_FILES:
+        target = validated / name
+        if backup_dir is not None and (backup_dir / name).is_file():
+            shutil.copy2(backup_dir / name, target)
+        else:
+            target.unlink(missing_ok=True)
+
+
 def _write_training_split(project_dir: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
     """把蒸馏通过的行写成 LLaMA-Factory 可直读的 datasets/validated（US-DISTILL-006）。"""
     validated = project_dir / TRAINING_DIR
     validated.mkdir(parents=True, exist_ok=True)
+    backup_dir = _backup_validated(validated)
     total = len(rows)
     if total >= 3:
         valid_count = max(1, total // 10)
@@ -631,14 +693,42 @@ def _write_training_split(project_dir: Path, rows: list[dict[str, Any]]) -> dict
         "test": rows[counts["train"] + valid_count :],
     }
     written: dict[str, int] = {}
+    hashes: dict[str, str] = {}
     for name, items in splits.items():
         body = "".join(
             json.dumps(_to_sharegpt_row(row), ensure_ascii=False) + "\n" for row in items
         )
         (validated / f"{name}.jsonl").write_text(body, encoding="utf-8")
         written[name] = len(items)
+        hashes[name] = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
     _write_training_dataset_info(validated)
-    return {"dir": str(validated.relative_to(project_dir)), "splits": written}
+    meta = {
+        "source": "distill",
+        "created_at": _now(),
+        "rows": dict(written),
+        "hashes": hashes,
+    }
+    (validated / "dataset.yaml").write_text(
+        yaml.safe_dump(meta, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    if all(written[name] > 0 for name in ("train", "valid", "test")):
+        leakage = audit.audit_overlaps(project_dir, require_splits=False)
+        if leakage["overlaps"]:
+            _restore_validated(validated, backup_dir)
+            raise FtwError(
+                f"蒸馏入训分片存在重叠（{len(leakage['overlaps'])} 处），已回滚",
+                code=int(leakage.get("exit_code") or 11),
+                hint="去重或清洗蒸馏种子后重新打包",
+            )
+    result: dict[str, Any] = {
+        "dir": str(validated.relative_to(project_dir)),
+        "splits": written,
+        "hashes": hashes,
+        "dataset_yaml": str((validated / "dataset.yaml").relative_to(project_dir)),
+    }
+    if backup_dir is not None:
+        result["backup"] = str(backup_dir.relative_to(project_dir))
+    return result
 
 
 def _to_sharegpt_row(record: dict[str, Any]) -> dict[str, Any]:
@@ -844,6 +934,22 @@ def _check_judge(cfg: TeacherConfig) -> None:
             f"judge 与 teacher 是同一个模型（{model}）：拒绝启用",
             code=EXIT_CONFIG,
             hint="换一个不同的评委模型；自评没有意义",
+        )
+
+
+def _check_paid_approval(
+    cfg: TeacherConfig, fixture: FixtureReplayer | None, *, approve: bool
+) -> None:
+    """付费云端教师未配置预算上限时须显式审批（AGENTS §2.6 R4）。"""
+    if fixture is not None or cfg.provider in LOCAL_PROVIDERS or approve:
+        return
+    if cfg.budget.usd is None and cfg.budget.tokens is None:
+        raise FtwError(
+            f"付费云端教师 {cfg.provider}/{cfg.model} 未设预算上限"
+            "（distill.budget.usd / tokens 均为空），需要人工审批",
+            code=EXIT_APPROVAL,
+            hint="在 project.yaml 配置 distill.budget.usd 或 distill.budget.tokens，"
+            "或显式审批（approve=True）后继续",
         )
 
 
@@ -1543,10 +1649,12 @@ def _run_executable(
     if cwd is None:
         return ("skip", "校验命令的 cwd 越界，跳过")
     env = {
-        **os.environ,
-        "FTFLOW_DISTILL_OUTPUT": str(record.get("content") or ""),
-        "FTFLOW_DISTILL_INPUT": str(record.get("input") or ""),
+        key: os.environ[key]
+        for key in EXECUTABLE_ENV_WHITELIST
+        if key in os.environ
     }
+    env["FTFLOW_DISTILL_OUTPUT"] = str(record.get("content") or "")
+    env["FTFLOW_DISTILL_INPUT"] = str(record.get("input") or "")
     try:
         proc = subprocess.run(  # noqa: S603 - argv 列表执行，不经过 shell
             argv,
@@ -1755,7 +1863,7 @@ def _filter_records(
         "duplicate": 0,
     }
     kept: list[dict[str, Any]] = []
-    accepted: list[str] = []
+    accepted: list[frozenset[str]] = []
     for record in records:
         if record.get("status") != "ok":
             excluded["teacher_failed"] += 1
@@ -1770,10 +1878,12 @@ def _filter_records(
             excluded["verdict_fail"] += 1
             continue
         text = str(record.get("input") or "")
-        if _is_duplicate(text, accepted):
+        shingles = _shingles(text)
+        if _is_duplicate_shingles(shingles, accepted):
             excluded["duplicate"] += 1
             continue
-        accepted.append(text)
+        if shingles:
+            accepted.append(shingles)
         kept.append(record)
     return kept, excluded
 
@@ -1921,32 +2031,43 @@ def _normalize_version(dataset_version: str) -> str:
 # --- 近重复 --------------------------------------------------------------------
 
 
-def _shingles(text: str) -> set[str]:
-    """字符 shingle：与 core/audit.py 的 8-gram 口径一致。"""
-    size = DUPLICATE_SHINGLE
-    return {text[i : i + size] for i in range(max(0, len(text) - size + 1))}
+def _shingles(text: str) -> frozenset[str]:
+    """字符 shingle：复用 core/audit.py 公开的 8-gram 口径。"""
+    return frozenset(audit.shingles(text))
 
 
-def _jaccard(left: set[str], right: set[str]) -> float:
-    if not left or not right:
-        return 0.0
-    return len(left & right) / len(left | right)
+def _jaccard(left: frozenset[str], right: frozenset[str]) -> float:
+    return audit.jaccard(left, right)
+
+
+def _is_duplicate_shingles(
+    target: frozenset[str], accepted: list[frozenset[str]]
+) -> bool:
+    """基于已缓存 frozenset shingles 判近重复：长度比剪枝 + 复用 audit.jaccard。"""
+    if not target:
+        return False
+    target_len = len(target)
+    for other in accepted:
+        other_len = len(other)
+        if not other_len:
+            continue
+        if min(target_len, other_len) / max(target_len, other_len) < DUPLICATE_THRESHOLD:
+            continue
+        if audit.jaccard(target, other) >= DUPLICATE_THRESHOLD:
+            return True
+    return False
 
 
 def _is_duplicate(text: str, accepted: list[str]) -> bool:
     """与已收样本是否近重复：字符 8-gram Jaccard ≥ 0.8（口径同 core/audit.py）。"""
     if not text:
         return False
-    target = _shingles(text)
-    for other in accepted:
-        if _jaccard(target, _shingles(other)) >= DUPLICATE_THRESHOLD:
-            return True
-    return False
+    return _is_duplicate_shingles(_shingles(text), [_shingles(other) for other in accepted])
 
 
 def _duplicate_rate(texts: list[str]) -> tuple[float, int]:
-    """重复率与重复条数：比较次数有上限，避免大样本把跑批拖死。"""
-    accepted: list[str] = []
+    """重复率与重复条数：缓存已收 frozenset shingles，避免内层重复切分。"""
+    accepted: list[frozenset[str]] = []
     duplicates = 0
     compares = 0
     for text in texts:
@@ -1954,10 +2075,12 @@ def _duplicate_rate(texts: list[str]) -> tuple[float, int]:
             continue
         if compares > DUPLICATE_MAX_COMPARE:
             break
-        if _is_duplicate(text, accepted):
+        shingles = _shingles(text)
+        if _is_duplicate_shingles(shingles, accepted):
             duplicates += 1
             continue
-        accepted.append(text)
+        if shingles:
+            accepted.append(shingles)
         compares += len(accepted)
     rate = duplicates / len(texts) if texts else 0.0
     return rate, duplicates

@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
 import sys
 from collections import Counter
@@ -34,7 +35,9 @@ except ImportError as exc:
     )
     raise SystemExit(10) from exc
 ROOT = Path(__file__).resolve().parent
-RECIPE = ROOT / "recipes" / "llamafactory_sft.yaml"
+TRAIN_RECIPE = ROOT / "train" / "recipe.yaml"
+FALLBACK_RECIPE = ROOT / "recipes" / "llamafactory_sft.yaml"
+RECIPE = TRAIN_RECIPE
 DEFAULT_ADAPTER = "artifacts/adapters"
 TEST = ROOT / "datasets" / "validated" / "test.jsonl"
 REPORT = ROOT / "reports" / "evaluation.json"
@@ -48,6 +51,31 @@ MAX_NEW_TOKENS = 48
 def fail(message: str, code: int) -> None:
     print(message, file=sys.stderr)
     raise SystemExit(code)
+
+
+def resolve_recipe() -> Path:
+    """优先读 train/recipe.yaml，不存在再回退 recipes/llamafactory_sft.yaml。"""
+    if TRAIN_RECIPE.is_file():
+        return TRAIN_RECIPE
+    return FALLBACK_RECIPE
+
+
+def _resolve_model_path(model_id: str) -> str:
+    """优先解析已下载到本地缓存的模型目录，不依赖平台包（G1）。"""
+    local = Path(model_id)
+    if local.exists():
+        return str(local)
+    roots: list[Path] = []
+    env_cache = os.environ.get("MODELSCOPE_CACHE", "").strip()
+    if env_cache:
+        roots.append(Path(env_cache).expanduser())
+    roots.append(Path.home() / ".cache" / "modelscope")
+    for cache_root in roots:
+        for sub in (("hub", "models"), ("hub",), ("models",), ()):
+            candidate = cache_root.joinpath(*sub, model_id)
+            if (candidate / "config.json").is_file():
+                return str(candidate)
+    return model_id
 
 
 def parse_args() -> argparse.Namespace:
@@ -189,8 +217,9 @@ def main() -> int:
         newest = newest_adapter(adapter)
         if newest:
             adapter = newest
+    recipe_path = resolve_recipe()
     try:
-        recipe = yaml.safe_load(RECIPE.read_text(encoding="utf-8"))
+        recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         fail(f"读取配方失败：{exc}（退出码 {EXIT_CONFIG}）", EXIT_CONFIG)
     model_id = recipe.get("model_name_or_path")
@@ -198,11 +227,16 @@ def main() -> int:
         fail("配方缺少 model_name_or_path", EXIT_CONFIG)
     rows = read_jsonl(TEST)
 
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    device = (
+        "cuda"
+        if torch.cuda.is_available()
+        else ("mps" if torch.backends.mps.is_available() else "cpu")
+    )
+    model_path = _resolve_model_path(str(model_id))
     try:
-        tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
         base = AutoModelForCausalLM.from_pretrained(
-            model_id, trust_remote_code=True
+            model_path, trust_remote_code=True
         ).to(device)
         result = {
             "model": model_id,

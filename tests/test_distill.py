@@ -24,7 +24,9 @@ KEY_ENV = "TEST_TEACHER_KEY"
 # --- 测试脚手架 ---------------------------------------------------------------
 
 
-def _spec(distill_section: dict[str, Any] | None = None) -> dict[str, Any]:
+def _spec(
+    distill_section: dict[str, Any] | None = None, *, default_budget: bool = True
+) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "apiVersion": "ftflow/v1",
         "kind": "TrainingProject",
@@ -36,8 +38,11 @@ def _spec(distill_section: dict[str, Any] | None = None) -> dict[str, Any]:
         "model": {"id": "Qwen/Qwen2.5-0.5B-Instruct"},
         "training": {"steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}]},
     }
-    if distill_section is not None:
-        spec["distill"] = distill_section
+    section = dict(distill_section) if distill_section is not None else {}
+    if default_budget and "budget" not in section:
+        section["budget"] = {"usd": 100.0}
+    if section:
+        spec["distill"] = section
     return spec
 
 
@@ -59,10 +64,15 @@ def _project(
     teacher: dict[str, Any] | None = None,
     distill_section: dict[str, Any] | None = None,
     seeds: list[dict[str, Any]] | None = None,
+    default_budget: bool = True,
 ) -> Path:
     """搭一个最小工程：Spec + 教师 + 提示词 + 种子。"""
     (root / "project.yaml").write_text(
-        yaml.safe_dump(_spec(distill_section), allow_unicode=True, sort_keys=False),
+        yaml.safe_dump(
+            _spec(distill_section, default_budget=default_budget),
+            allow_unicode=True,
+            sort_keys=False,
+        ),
         encoding="utf-8",
     )
     prompts = root / "distill" / "prompts"
@@ -897,3 +907,129 @@ def test_build_to_training_writes_sharegpt_splits(
     info = json.loads((validated / "dataset_info.json").read_text(encoding="utf-8"))
     assert info["train"]["tags"]["role_tag"] == "role"
     assert info["train"]["file_name"] == "train.jsonl"
+    meta = yaml.safe_load((validated / "dataset.yaml").read_text(encoding="utf-8"))
+    assert meta["source"] == "distill"
+    assert meta["rows"] == {"train": 10, "valid": 1, "test": 1}
+    assert set(meta["hashes"]) == {"train", "valid", "test"}
+
+
+def test_executable_verify_strips_secrets_from_subprocess_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-09：可执行校验子进程走最小白名单环境，绝不透传教师密钥或其它 SECRET/TOKEN。"""
+    monkeypatch.setenv(KEY_ENV, "sk-must-not-leak")
+    monkeypatch.setenv("EXTRA_API_TOKEN", "tok-must-not-leak")
+    monkeypatch.setenv("MY_SECRET", "sec-must-not-leak")
+    _install(monkeypatch, _queue([_teacher_payload(content="ans-ok")]))
+    script = (
+        "import json, os; "
+        "keys = sorted(os.environ); "
+        "assert 'TEST_TEACHER_KEY' not in keys; "
+        "assert 'EXTRA_API_TOKEN' not in keys; "
+        "assert 'MY_SECRET' not in keys; "
+        "assert os.environ['FTFLOW_DISTILL_OUTPUT'] == 'ans-ok'; "
+        "assert os.environ['FTFLOW_DISTILL_INPUT'] == '问题 1'; "
+        "print('env-clean')"
+    )
+    seeds = [{"id": "s1", "input": "问题 1", "verify": {"command": ["python3", "-c", script]}}]
+    project = _project(
+        tmp_path,
+        teacher=_teacher(),
+        distill_section={"enabled": True, "verify": {"executable": {"enabled": True}}},
+        seeds=seeds,
+    )
+    distill.run(project, limit=1)
+    row = _rows(project)[0]
+    assert row["verdict"] == "pass"
+    assert "env-clean" in row["evidence"]
+
+
+def test_paid_teacher_without_budget_requires_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-12 / R4：付费云端教师无预算上限须显式审批（code=6）；本地教师与 fixture 豁免。"""
+    monkeypatch.setenv(KEY_ENV, "sk-paid")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    paid_dir = tmp_path / "paid"
+    paid_dir.mkdir()
+    project = _project(paid_dir, teacher=_teacher(), seeds=_seeds(1), default_budget=False)
+
+    with pytest.raises(FtwError) as caught:
+        distill.run(project, limit=1)
+    assert caught.value.code == distill.EXIT_APPROVAL == 6
+
+    approved = distill.run(project, limit=1, approve=True)
+    assert approved["done"] == 1
+
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    local_project = _project(
+        local_dir,
+        teacher=_teacher(provider="vllm", api_key_env=None),
+        seeds=_seeds(1),
+        default_budget=False,
+    )
+    assert distill.run(local_project, limit=1)["done"] == 1
+
+
+def test_run_closes_owned_client_and_keeps_injected_client_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run() 自己创建的 httpx.Client 退出时必关闭；外部注入的 client 不由 run() 关闭。"""
+    monkeypatch.setenv(KEY_ENV, "sk-close-check")
+    closed: list[str] = []
+
+    class _TrackingClient:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+        def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> Any:
+            return httpx.Response(200, json=_teacher_payload())
+
+        def close(self) -> None:
+            closed.append(self.label)
+
+    monkeypatch.setattr(distill, "_build_client", lambda cfg: _TrackingClient("owned"))
+    p1 = tmp_path / "p1"
+    p1.mkdir()
+    _project(p1, teacher=_teacher(), seeds=_seeds(1))
+    distill.run(p1, limit=1)
+    assert closed == ["owned"]
+
+    closed.clear()
+    p2 = tmp_path / "p2"
+    p2.mkdir()
+    _project(p2, teacher=_teacher(), seeds=_seeds(1))
+    injected = _TrackingClient("injected")
+    distill.run(p2, limit=1, client=injected)
+    assert closed == []
+
+
+def test_write_training_split_backs_up_and_rolls_back_on_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """写入 validated 前备份旧分片；若写入后分片间有重叠则抛错并完整回滚。"""
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(1))
+    validated = project / "datasets" / "validated"
+    validated.mkdir(parents=True, exist_ok=True)
+    old_train = (
+        '{"messages": [{"role": "user", "content": "旧数据"},'
+        ' {"role": "assistant", "content": "旧答"}]}\n'
+    )
+    (validated / "train.jsonl").write_text(old_train, encoding="utf-8")
+
+    # 3 条样本：train=[r0], valid=[r1], test=[r2]；r0 与 r2 经 NFKC/零宽归一后完全重叠
+    overlapping_rows = [
+        {"input": "退款\u200b怎么处理", "content": "a1", "reasoning_content": "r1"},
+        {"input": "发货要多久", "content": "a2", "reasoning_content": "r2"},
+        {"input": "退款怎么处理", "content": "a3", "reasoning_content": "r3"},
+    ]
+    with pytest.raises(FtwError) as caught:
+        distill._write_training_split(project, overlapping_rows)
+    assert caught.value.code == 11
+    # 回滚恢复旧 train.jsonl，且备份目录保留了旧副本
+    assert (validated / "train.jsonl").read_text(encoding="utf-8") == old_train
+    backups = list(validated.glob(".backup-*"))
+    assert len(backups) == 1
+    assert (backups[0] / "train.jsonl").read_text(encoding="utf-8") == old_train
+    assert not (validated / "dataset.yaml").exists()

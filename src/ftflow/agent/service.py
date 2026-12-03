@@ -13,24 +13,35 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
+import re
+import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import ftflow
+
 STATE_FILE = "agent.json"
+TOKEN_FILE = "agent.token"
 JOBS_DIR = "jobs"
 # 日志尾巴上限：控制面只带最后一段回来，本地留个现场就够。
 LOG_TAIL_LIMIT = 200_000
+# POST 请求体上限：防止恶意或异常请求耗尽内存（SEC-04）。
+MAX_BODY_BYTES = 1024 * 1024
 # 停任务时先 SIGTERM 整个进程组，宽限到了再 SIGKILL。
 STOP_GRACE_S = 10
+# 任务 id 白名单：防止路径穿越进 state/jobs/ 之外（SEC-04）。
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 # agent 进程自己拉起的任务：只有同一进程能拿到退出码。
 _PROCS: dict[str, subprocess.Popen[bytes]] = {}
@@ -42,6 +53,36 @@ def _now() -> str:
 
 def _state_path(state_dir: Path) -> Path:
     return state_dir / STATE_FILE
+
+
+def _token_path(state_dir: Path) -> Path:
+    return state_dir / TOKEN_FILE
+
+
+def _write_token(state_dir: Path, token: str) -> Path:
+    """原子写 agent.token 并收紧到 0600，绝不先落全局可读文件。"""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = _token_path(state_dir)
+    fd, tmp_name = tempfile.mkstemp(dir=state_dir, prefix=f".{TOKEN_FILE}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(token)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    os.chmod(path, 0o600)
+    return path
+
+
+def _validate_job_id(job_id: str) -> str:
+    """校验任务 id 只含安全字符，拒绝路径穿越。"""
+    if not job_id or job_id in {".", ".."} or not JOB_ID_RE.fullmatch(job_id):
+        raise ValueError(f"非法任务 id：{job_id}")
+    return job_id
 
 
 def read_state(state_dir: Path) -> dict[str, Any]:
@@ -73,8 +114,6 @@ def _pid_alive(pid: int) -> bool:
 
 
 def version_payload() -> dict[str, Any]:
-    import ftflow
-
     return {
         "version": ftflow.__version__,
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
@@ -128,11 +167,13 @@ def _wrapped_argv(job_id: str, state_dir: Path, command: list[str]) -> list[str]
 
 
 def _job_file(state_dir: Path, job_id: str) -> Path:
-    return state_dir / JOBS_DIR / f"{job_id}.json"
+    safe_id = _validate_job_id(job_id)
+    return state_dir / JOBS_DIR / f"{safe_id}.json"
 
 
 def _log_file(state_dir: Path, job_id: str) -> Path:
-    return state_dir / JOBS_DIR / f"{job_id}.log"
+    safe_id = _validate_job_id(job_id)
+    return state_dir / JOBS_DIR / f"{safe_id}.log"
 
 
 def _write_job(state_dir: Path, job_id: str, payload: dict[str, Any]) -> None:
@@ -168,7 +209,8 @@ def _job_env(spec: dict[str, Any]) -> dict[str, str]:
 
 
 def _exit_file(state_dir: Path, job_id: str) -> Path:
-    return state_dir / JOBS_DIR / f"{job_id}.exit"
+    safe_id = _validate_job_id(job_id)
+    return state_dir / JOBS_DIR / f"{safe_id}.exit"
 
 
 _VRAM_MODULE: Any = None
@@ -220,6 +262,7 @@ def start_job(state_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
     command = spec.get("command")
     if not job_id or not isinstance(command, list) or not command:
         raise ValueError("任务需要 id 与 command")
+    _validate_job_id(job_id)
     workdir = Path(str(spec.get("workdir") or ".")).expanduser()
     workdir.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, **_job_env(spec)}
@@ -282,10 +325,14 @@ def job_status(state_dir: Path, job_id: str) -> dict[str, Any]:
         return payload
     # agent 重启过：进程还在就还在；退出了就按落盘的退出码算终态。
     if payload.get("status") == "running":
-        if _pid_alive(int(payload.get("pid") or 0)):
+        pid = int(payload.get("pid") or 0)
+        reaped, reaped_code = _reap_if_child(pid)
+        if not reaped and _pid_alive(pid):
             payload["status"] = "running"
         else:
             code = _read_exit_code(state_dir, job_id)
+            if code is None:
+                code = reaped_code
             if code is None:
                 payload["status"] = "lost"
             else:
@@ -302,10 +349,75 @@ def list_jobs(state_dir: Path) -> list[dict[str, Any]]:
         return []
     rows = []
     for path in sorted(directory.glob("*.json")):
+        if not JOB_ID_RE.fullmatch(path.stem) or path.stem in {".", ".."}:
+            continue
         status = job_status(state_dir, path.stem)
         if status:
             rows.append(status)
     return rows
+
+
+def _reap_if_child(pid: int) -> tuple[bool, int | None]:
+    """若 pid 是当前进程的子进程且已退出，非阻塞回收并返回退出码。"""
+    if pid <= 0:
+        return False, None
+    try:
+        waited, status = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        return False, None
+    if waited == pid:
+        if os.WIFEXITED(status):
+            return True, os.WEXITSTATUS(status)
+        if os.WIFSIGNALED(status):
+            return True, -os.WTERMSIG(status)
+        return True, -1
+    return False, None
+
+
+def _wait_pid_exit(pid: int, timeout: float) -> tuple[bool, int | None]:
+    """轮询等待指定 pid 退出；若为当前进程子进程则顺带回收避免僵尸态。"""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        reaped, code = _reap_if_child(pid)
+        if reaped:
+            return True, code
+        if not _pid_alive(pid):
+            return True, None
+        if time.monotonic() >= deadline:
+            return False, None
+        time.sleep(0.05)
+
+
+def _podman_container_name(command: Any) -> str | None:
+    """若命令是 podman run 且带 --name，返回容器名；否则 None。"""
+    if not isinstance(command, list) or len(command) < 2:
+        return None
+    if Path(str(command[0])).name != "podman" or str(command[1]) != "run":
+        return None
+    for index, token in enumerate(command[2:], start=2):
+        text = str(token)
+        if text == "--name" and index + 1 < len(command):
+            return str(command[index + 1]) or None
+        if text.startswith("--name="):
+            return text.split("=", 1)[1] or None
+    return None
+
+
+def _stop_podman_container(command: Any, timeout: int = STOP_GRACE_S) -> None:
+    """尽力停止 podman run 起来的具名容器；不可用或已退出时静默跳过。"""
+    name = _podman_container_name(command)
+    if not name:
+        return
+    try:
+        subprocess.run(
+            ["podman", "stop", "-t", str(max(1, int(timeout))), name],
+            capture_output=True,
+            text=True,
+            timeout=max(5, int(timeout) + 5),
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
 
 
 def _signal_group(pid: int, sig: int) -> None:
@@ -322,16 +434,50 @@ def _signal_group(pid: int, sig: int) -> None:
 
 
 def stop_job(state_dir: Path, job_id: str) -> dict[str, Any]:
-    """停任务：先 SIGTERM 进程组，宽限到了再 SIGKILL（R1：不半路改参数）。"""
+    """停任务：先 SIGTERM 进程组，宽限到了再 SIGKILL（R1：不半路改参数）。
+
+    agent 重启后 `_PROCS` 为空时，按持久化的 pid 向原进程组发信号并落终态；
+    若命令为 `podman run` 且带容器名，一并触发 `podman stop`。
+    """
     payload = read_job(state_dir, job_id)
+    if not payload:
+        return {}
     process = _PROCS.get(job_id)
     pid = int(payload.get("pid") or 0)
+    command = payload.get("command")
     if process is not None and process.poll() is None:
+        _stop_podman_container(command)
         _signal_group(pid, signal.SIGTERM)
         try:
             process.wait(timeout=STOP_GRACE_S)
         except subprocess.TimeoutExpired:
             _signal_group(pid, signal.SIGKILL)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        return job_status(state_dir, job_id) or payload
+    if process is None and payload.get("status") == "running":
+        _stop_podman_container(command)
+        if pid > 0 and _pid_alive(pid):
+            _signal_group(pid, signal.SIGTERM)
+            exited, reaped_code = _wait_pid_exit(pid, STOP_GRACE_S)
+            forced = False
+            if not exited:
+                forced = True
+                _signal_group(pid, signal.SIGKILL)
+                exited, reaped_code = _wait_pid_exit(pid, 2.0)
+            if exited:
+                code = _read_exit_code(state_dir, job_id)
+                if code is None:
+                    code = reaped_code if reaped_code is not None else (
+                        -int(signal.SIGKILL) if forced else -int(signal.SIGTERM)
+                    )
+                payload["status"] = "succeeded" if code == 0 else "failed"
+                payload["exit_code"] = code
+                payload["finished_at"] = payload.get("finished_at") or _now()
+                _write_job(state_dir, job_id, payload)
+                return payload
     return job_status(state_dir, job_id) or payload
 
 
@@ -367,15 +513,27 @@ def job_manifest(state_dir: Path, job_id: str) -> list[dict[str, Any]]:
     workdir = Path(str(payload.get("workdir") or ".")).expanduser().resolve()
     rows: list[dict[str, Any]] = []
     for relative in payload.get("artifacts") or []:
-        base = (workdir / str(relative)).resolve()
+        raw = Path(str(relative))
+        if raw.is_absolute():
+            continue
+        candidate = workdir / raw
+        if candidate.is_symlink():
+            if not candidate.resolve().is_relative_to(workdir):
+                continue
+        base = candidate.resolve()
         if not base.is_relative_to(workdir):
             continue
         if base.is_file():
             rows.append(_manifest_row(base, workdir))
         elif base.is_dir():
             for path in sorted(base.rglob("*")):
-                if path.is_file():
-                    rows.append(_manifest_row(path, workdir))
+                if path.is_symlink():
+                    continue
+                resolved = path.resolve()
+                if not resolved.is_relative_to(workdir):
+                    continue
+                if resolved.is_file():
+                    rows.append(_manifest_row(resolved, workdir))
     log_path = _log_file(state_dir, job_id)
     if log_path.is_file():
         rows.append(
@@ -397,15 +555,32 @@ def _manifest_row(path: Path, workdir: Path) -> dict[str, Any]:
 
 
 class _Server(ThreadingHTTPServer):
-    """带状态目录的 HTTP 服务。"""
+    """带状态目录与认证令牌的 HTTP 服务。"""
 
-    def __init__(self, address: tuple[str, int], handler: type, state_dir: Path) -> None:
+    def __init__(
+        self,
+        address: tuple[str, int],
+        handler: type,
+        state_dir: Path,
+        auth_token: str = "",
+    ) -> None:
         super().__init__(address, handler)
         self.state_dir = state_dir
+        self.auth_token = auth_token
 
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "ftflow-agent"
+
+    def _authorized(self) -> bool:
+        expected = str(getattr(self.server, "auth_token", "") or "")
+        if not expected:
+            return False
+        header = self.headers.get("Authorization") or ""
+        scheme, sep, token = header.partition(" ")
+        if not sep or scheme != "Bearer" or not token:
+            return False
+        return hmac.compare_digest(token, expected)
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         path, _, query = self.path.partition("?")
@@ -415,12 +590,20 @@ class _Handler(BaseHTTPRequestHandler):
             payload.update({"ok": True, "pid": os.getpid(), "time": _now()})
             self._send(200, payload)
             return
+        if path == "/jobs" or path.startswith("/jobs/"):
+            if not self._authorized():
+                self._send(401, {"error": "unauthorized"})
+                return
         if path == "/jobs":
             self._send(200, {"jobs": list_jobs(state_dir)})
             return
         parts = path.strip("/").split("/")
         if len(parts) >= 2 and parts[0] == "jobs":
-            job_id = parts[1]
+            try:
+                job_id = _validate_job_id(parts[1])
+            except ValueError as exc:
+                self._send(400, {"error": str(exc)})
+                return
             if len(parts) == 2:
                 status = job_status(state_dir, job_id)
                 self._send(200 if status else 404, status or {"error": "job 不存在"})
@@ -437,7 +620,25 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         path = self.path.partition("?")[0]
         state_dir = self.server.state_dir  # type: ignore[attr-defined]
-        length = int(self.headers.get("Content-Length") or 0)
+        if path == "/jobs" or path.startswith("/jobs/"):
+            if not self._authorized():
+                self._send(401, {"error": "unauthorized"})
+                return
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None or raw_length == "":
+            length = 0
+        else:
+            try:
+                length = int(raw_length)
+            except ValueError:
+                self._send(400, {"error": "Content-Length 非法"})
+                return
+        if length < 0:
+            self._send(400, {"error": "Content-Length 非法"})
+            return
+        if length > MAX_BODY_BYTES:
+            self._send(413, {"error": "请求体过大"})
+            return
         raw = self.rfile.read(length) if length else b""
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else {}
@@ -457,7 +658,12 @@ class _Handler(BaseHTTPRequestHandler):
             return
         parts = path.strip("/").split("/")
         if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "stop":
-            self._send(200, stop_job(state_dir, parts[1]))
+            try:
+                job_id = _validate_job_id(parts[1])
+            except ValueError as exc:
+                self._send(400, {"error": str(exc)})
+                return
+            self._send(200, stop_job(state_dir, job_id))
             return
         self._send(404, {"error": "not found"})
 
@@ -482,7 +688,9 @@ def _query_int(query: str, key: str, default: int) -> int:
 
 
 def serve(state_dir: Path, port: int) -> int:
-    server = _Server(("127.0.0.1", port), _Handler, state_dir)
+    token = secrets.token_hex(32)
+    _write_token(state_dir, token)
+    server = _Server(("127.0.0.1", port), _Handler, state_dir, auth_token=token)
     actual_port = int(server.server_address[1])
     _write_state(state_dir, {
         "pid": os.getpid(),
@@ -504,9 +712,9 @@ def serve(state_dir: Path, port: int) -> int:
         server.serve_forever(poll_interval=0.2)
     finally:
         server.server_close()
-        path = _state_path(state_dir)
-        if path.is_file():
-            path.unlink()
+        for path in (_state_path(state_dir), _token_path(state_dir)):
+            if path.is_file():
+                path.unlink()
     return 0
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,37 +20,90 @@ SHINGLE = 8
 THRESHOLD = 0.8
 MAX_OVERLAPS = 50
 SPLITS = ("train", "valid", "test")
+SPLIT_PAIRS = (("train", "test"), ("valid", "test"), ("train", "valid"))
 SPLIT_LABELS = {"train": "训练集", "valid": "验证集", "test": "测试集"}
 VALIDATED_DIR = "datasets/validated"
 WHITESPACE = re.compile(r"\s+")
+ZERO_WIDTH = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 PUNCT = re.compile(r"[^\w\s]", re.UNICODE)
+PROMPT_FIELDS = ("prompt", "question", "问题", "提问", "用户输入")
+SHAREGPT_USER_ROLES = ("human", "user")
 
 
-def _messages(row: dict) -> list[dict[str, Any]]:
+def _messages(row: dict[str, Any]) -> list[dict[str, Any]]:
     value = row.get("messages")
     return value if isinstance(value, list) else []
 
 
-def prompt_of(row: dict) -> str:
-    for message in _messages(row):
-        if isinstance(message, dict) and message.get("role") == "user":
-            return str(message.get("content", ""))
+def _non_empty_text(value: Any) -> str:
+    if value is None or isinstance(value, (dict, list, bool)):
+        return ""
+    return str(value).strip()
+
+
+def prompt_of(row: dict[str, Any]) -> str:
+    """提取一条样本的用户侧 prompt，兼容 messages / ShareGPT / Alpaca / 常见中英文字段。"""
+    messages = _messages(row)
+    if messages:
+        parts = [
+            _non_empty_text(message.get("content"))
+            for message in messages
+            if isinstance(message, dict) and message.get("role") == "user"
+        ]
+        joined = "\n".join(part for part in parts if part)
+        if joined:
+            return joined
+
+    conversations = row.get("conversations")
+    if isinstance(conversations, list):
+        parts = [
+            _non_empty_text(turn.get("value"))
+            for turn in conversations
+            if isinstance(turn, dict) and turn.get("from") in SHAREGPT_USER_ROLES
+        ]
+        joined = "\n".join(part for part in parts if part)
+        if joined:
+            return joined
+
+    instruction = _non_empty_text(row.get("instruction"))
+    if instruction:
+        extra = _non_empty_text(row.get("input"))
+        return f"{instruction}\n{extra}" if extra else instruction
+
+    for field in PROMPT_FIELDS:
+        text = _non_empty_text(row.get(field))
+        if text:
+            return text
     return ""
 
 
 def _normalize(text: str) -> str:
-    """大小写与空白归一：完全相同的判定用它。"""
-    return WHITESPACE.sub(" ", text).strip().lower()
+    """NFKC + 零宽字符剥离 + 大小写与空白归一：防全角/零宽字符绕过。"""
+    cleaned = ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", text))
+    return WHITESPACE.sub(" ", cleaned).strip().lower()
 
 
-def _shingles(text: str) -> set[str]:
+def shingles(text: str) -> set[str]:
+    """字符 8-gram 集合（供审计与蒸馏共用单一事实源）。"""
     return {text[i : i + SHINGLE] for i in range(max(0, len(text) - SHINGLE + 1))}
 
 
-def _jaccard(left: frozenset[str], right: frozenset[str]) -> float:
+def jaccard(left: frozenset[str], right: frozenset[str]) -> float:
+    """两个 shingle 集合的 Jaccard 相似度。"""
     if not left or not right:
         return 0.0
     return len(left & right) / len(left | right)
+
+
+_shingles = shingles
+_jaccard = jaccard
+
+
+def _length_compatible(left_len: int, right_len: int) -> bool:
+    """Jaccard >= THRESHOLD 的必要条件：min(|A|, |B|) / max(|A|, |B|) >= THRESHOLD。"""
+    if left_len == 0 or right_len == 0:
+        return False
+    return min(left_len, right_len) / max(left_len, right_len) >= THRESHOLD
 
 
 @dataclass(frozen=True)
@@ -98,13 +152,69 @@ def _compare(left: Prompt, right: Prompt) -> tuple[str, float] | None:
         for text_right, shingles_right in right.variants:
             if text_left == text_right:
                 return "near", 1.0
-            best = max(best, _jaccard(shingles_left, shingles_right))
-    if left.short or right.short:
+            if _length_compatible(len(shingles_left), len(shingles_right)):
+                best = max(best, _jaccard(shingles_left, shingles_right))
+    if (left.short or right.short) and _length_compatible(len(left.tokens), len(right.tokens)):
         # 短于一个 shingle 时字符集是空的，退回词集合比较，别把整段跳过
         best = max(best, _jaccard(left.tokens, right.tokens))
     if best < THRESHOLD:
         return None
     return "near", round(best, 3)
+
+
+class _PromptIndex:
+    """右侧分片的索引：O(1) 精确匹配 + shingle 倒排 + 短文本词集兜底。"""
+
+    def __init__(self, prompts: list[Prompt]) -> None:
+        self.prompts = prompts
+        self.exact: dict[str, int] = {}
+        self.variant_exact: dict[str, int] = {}
+        self.shingles: dict[str, list[int]] = {}
+        self.tokens: dict[str, list[int]] = {}
+        self.short_tokens: dict[str, list[int]] = {}
+        for index, prompt in enumerate(prompts):
+            if not prompt.norm:
+                continue
+            self.exact.setdefault(prompt.norm, index)
+            seen_shingles: set[str] = set()
+            for text, shingles in prompt.variants:
+                self.variant_exact.setdefault(text, index)
+                for shingle in shingles:
+                    if shingle not in seen_shingles:
+                        seen_shingles.add(shingle)
+                        self.shingles.setdefault(shingle, []).append(index)
+            for token in prompt.tokens:
+                self.tokens.setdefault(token, []).append(index)
+                if prompt.short:
+                    self.short_tokens.setdefault(token, []).append(index)
+
+    def match(self, left: Prompt) -> tuple[int, str, float] | None:
+        if not left.norm:
+            return None
+        exact_index = self.exact.get(left.norm)
+        if exact_index is not None:
+            return exact_index, "exact", 1.0
+        for text, _ in left.variants:
+            variant_index = self.variant_exact.get(text)
+            if variant_index is not None:
+                return variant_index, "near", 1.0
+        candidates: set[int] = set()
+        for _, shingles in left.variants:
+            for shingle in shingles:
+                hits = self.shingles.get(shingle)
+                if hits:
+                    candidates.update(hits)
+        token_table = self.tokens if left.short else self.short_tokens
+        if token_table:
+            for token in left.tokens:
+                hits = token_table.get(token)
+                if hits:
+                    candidates.update(hits)
+        for index in sorted(candidates):
+            found = _compare(left, self.prompts[index])
+            if found is not None:
+                return index, found[0], found[1]
+        return None
 
 
 def _read(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -113,18 +223,19 @@ def _read(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         return [], []
     rows: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            errors.append({"line": number, "message": f"JSON 解析失败：{exc.msg}"})
-            continue
-        if not isinstance(row, dict):
-            errors.append({"line": number, "message": "每行必须是 JSON 对象"})
-            continue
-        rows.append(row)
+    with path.open("r", encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                errors.append({"line": number, "message": f"JSON 解析失败：{exc.msg}"})
+                continue
+            if not isinstance(row, dict):
+                errors.append({"line": number, "message": "每行必须是 JSON 对象"})
+                continue
+            rows.append(row)
     return rows, errors
 
 
@@ -145,33 +256,50 @@ def _split_reasons(
     return gaps, broken
 
 
+def _unextractable_reasons(splits: dict[str, list[dict[str, Any]]]) -> list[str]:
+    """非空分片中无法提取非空 prompt 的行必须 fail-closed 阻断（R2 / SEC-06）。"""
+    reasons: list[str] = []
+    for name in SPLITS:
+        count = sum(1 for row in splits[name] if not _normalize(prompt_of(row)))
+        if count:
+            reasons.append(
+                f"{SPLIT_LABELS[name]}有 {count} 行无法提取非空 prompt"
+                f"（{VALIDATED_DIR}/{name}.jsonl）"
+            )
+    return reasons
+
+
 def _find_overlaps(splits: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """train/valid 与 test 的重叠：先精确，再近重复。"""
-    test_prompts = [_prompt(row) for row in splits["test"]]
+    """两两分片重叠：(train, test)、(valid, test)、(train, valid)。"""
+    prompts_by_split = {name: [_prompt(row) for row in splits[name]] for name in SPLITS}
+    indices: dict[str, _PromptIndex] = {}
     overlaps: list[dict[str, Any]] = []
-    for split_name in ("train", "valid"):
-        for index, row in enumerate(splits[split_name]):
-            prompt = _prompt(row)
-            if not prompt.norm:
+    for left_name, right_name in SPLIT_PAIRS:
+        if len(overlaps) >= MAX_OVERLAPS:
+            break
+        right_prompts = prompts_by_split[right_name]
+        if not right_prompts:
+            continue
+        index = indices.get(right_name)
+        if index is None:
+            index = _PromptIndex(right_prompts)
+            indices[right_name] = index
+        for row_index, prompt in enumerate(prompts_by_split[left_name]):
+            found = index.match(prompt)
+            if found is None:
                 continue
-            for test_index, test_prompt in enumerate(test_prompts):
-                if not test_prompt.norm:
-                    continue
-                found = _compare(prompt, test_prompt)
-                if found is None:
-                    continue
-                kind, score = found
-                overlaps.append(
-                    {
-                        "split": split_name,
-                        "row": index,
-                        "test_row": test_index,
-                        "kind": kind,
-                        "score": score,
-                        "prompt": prompt.norm[:120],
-                    }
-                )
-                break
+            other_index, kind, score = found
+            overlaps.append(
+                {
+                    "split": left_name,
+                    "other_split": right_name,
+                    "row": row_index,
+                    "test_row": other_index,
+                    "kind": kind,
+                    "score": score,
+                    "prompt": prompt.norm[:120],
+                }
+            )
             if len(overlaps) >= MAX_OVERLAPS:
                 break
     return overlaps
@@ -229,7 +357,8 @@ def audit_overlaps(project_dir: Path, *, require_splits: bool = True) -> dict[st
 
     overlaps = _find_overlaps(splits)
     gaps, broken = _split_reasons(missing, empty, parse_errors)
-    blocking = broken + (gaps if require_splits else [])
+    unextractable = _unextractable_reasons(splits)
+    blocking = broken + unextractable + (gaps if require_splits else [])
     ok = not overlaps and not blocking
     return {
         "ok": ok,
@@ -237,7 +366,7 @@ def audit_overlaps(project_dir: Path, *, require_splits: bool = True) -> dict[st
         "missing_splits": missing,
         "empty_splits": empty,
         "parse_errors": parse_errors,
-        "reasons": gaps + broken,
+        "reasons": gaps + broken + unextractable,
         "overlaps": overlaps,
         "shingle": SHINGLE,
         "threshold": THRESHOLD,

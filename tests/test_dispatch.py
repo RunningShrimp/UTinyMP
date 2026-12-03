@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 import ftflow
 from ftflow.core import jobs, locks, runner
@@ -40,8 +41,19 @@ class FakeRemote:
         self.fetched: list[dict[str, Any]] = []
         self.sync_error: Exception | None = None
         self.stopped: list[str] = []
+        self.stop_status: str = "failed"
+        self.fetch_status: str = "ok"
+        self.host_key_checked: list[tuple[str, bool]] = []
+        self.host_key_error: Exception | None = None
         self.image = ""
         self.gpu_checked: tuple[str, str] = ("", "")
+        self.cache_ensured = False
+
+    def ensure_host_key(self, root: Path, alias: str, accept_new: bool = False) -> str:
+        self.host_key_checked.append((alias, accept_new))
+        if self.host_key_error is not None:
+            raise self.host_key_error
+        return "SHA256:fakehostkey"
 
     def get_remote(self, root: Path, alias: str) -> dict[str, Any]:
         return {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None,
@@ -59,6 +71,7 @@ class FakeRemote:
         return "Linux"
 
     def ensure_remote_cache(self, target: dict[str, Any]) -> str:
+        self.cache_ensured = True
         return "/home/rs/.ftflow/cache"
 
     def gpu_plan(self, target: dict[str, Any], image: str, gpu: str) -> list[str]:
@@ -98,19 +111,19 @@ class FakeRemote:
     def fetch_artifacts(self, target: dict[str, Any], job_id: str, project_dir: Path,
                         files: list[dict[str, Any]]) -> list[dict[str, Any]]:
         self.fetched = files
-        return [{"path": row["path"], "status": "ok"} for row in files]
+        return [{"path": row["path"], "status": self.fetch_status} for row in files]
 
     def stop_remote_job(self, target: dict[str, Any], job_id: str) -> dict[str, Any]:
         if not self.reachable:
             raise FtwError("远端 agent 调用失败：ssh: connect refused",
                            code=remote.EXIT_REMOTE_UNREACHABLE)
         self.stopped.append(job_id)
-        return {"id": job_id, "status": "failed"}
+        return {"id": job_id, "status": self.stop_status}
 
 
 def _patch(monkeypatch: pytest.MonkeyPatch, fake: FakeRemote) -> None:
-    for name in ("get_remote", "status", "sync_project", "dispatch_job", "job_status",
-                 "job_log", "job_manifest", "fetch_artifacts", "stop_remote_job",
+    for name in ("ensure_host_key", "get_remote", "status", "sync_project", "dispatch_job",
+                 "job_status", "job_log", "job_manifest", "fetch_artifacts", "stop_remote_job",
                  "ensure_remote_image", "remote_home", "remote_system", "gpu_plan",
                  "ensure_remote_cache"):
         monkeypatch.setattr(remote, name, getattr(fake, name))
@@ -462,10 +475,10 @@ def test_collect_recovers_a_lost_job(
     assert jobs.get_job(workspace, job.id).status == "succeeded"
 
 
-def test_stop_remote_cancels_when_unreachable(
+def test_stop_remote_marks_lost_when_unreachable(
     workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """人工放弃联系不上的远端任务：本地取消，远端可能还在跑要说清楚。"""
+    """SEC-07：远端联系不上时标 lost（保持 R6 同卡独占封锁），不标 cancelled。"""
     fake = FakeRemote()
     _patch(monkeypatch, fake)
     job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
@@ -475,8 +488,33 @@ def test_stop_remote_cancels_when_unreachable(
         dispatch.stop_remote(workspace, "gpu", job.id)
 
     assert caught.value.code == remote.EXIT_REMOTE_UNREACHABLE
-    assert "可能还在跑" in caught.value.message
-    assert jobs.get_job(workspace, job.id).status == "cancelled"
+    assert "lost" in caught.value.message and "可能还在跑" in caught.value.message
+    assert jobs.get_job(workspace, job.id).status == "lost"
+    # R6：lost 仍封锁同一远端 GPU，第二工程不能撞卡。
+    second = new_project(workspace, "demo-second", "客服售后", None)
+    with pytest.raises(FtwError) as blocked:
+        dispatch.dispatch_train(workspace, second, "demo-second", "gpu", detach=True)
+    assert blocked.value.code == locks.CONCURRENT_EXIT
+
+
+def test_stop_remote_marks_lost_when_agent_still_running(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-07：agent 仍报 running 时未确认退出，标 lost 维持 R6 封锁而非 cancelled。"""
+    fake = FakeRemote()
+    fake.stop_status = "running"
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+
+    with pytest.raises(FtwError) as caught:
+        dispatch.stop_remote(workspace, "gpu", job.id)
+
+    assert caught.value.code == remote.EXIT_REMOTE_UNREACHABLE
+    assert jobs.get_job(workspace, job.id).status == "lost"
+    second = new_project(workspace, "demo-second", "客服售后", None)
+    with pytest.raises(FtwError) as blocked:
+        dispatch.dispatch_train(workspace, second, "demo-second", "gpu", detach=True)
+    assert blocked.value.code == locks.CONCURRENT_EXIT
 
 
 def test_stop_remote_stops_on_the_agent(
@@ -568,20 +606,22 @@ def test_dispatch_train_takes_remote_alias_lock_across_projects(
 def test_last_contact_file_tracks_cumulative_offline_time(
     workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """失联计时按 last_contact 文件累计，不按任务启动时刻，也不是每次重新开始。
+    """SEC-08：分离 last_contact 与 first_offline，消除 detached 首次抖动误标 lost。
 
-    三个既有失联测试都把 LOST_AFTER_S 设 0，回退整段修复照样绿；这里
-    保持默认 60 秒宽限，用文件 mtime 模拟跨两次 collect 的累计。
+    即使任务已运行很久（started_at 与 last_contact 都在很久以前），首次失联只建
+    first_offline（失联 0s）保持 running；仅当连续失联超 60s 才标 lost；连通恢复后
+    删除 first_offline 重新归零。
     """
-    fake = FakeRemote()
+    fake = FakeRemote(job_state="running")
     _patch(monkeypatch, fake)
     job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
     run_dir = workspace / "projects" / job.project / job.run_dir
     contact = run_dir / "last_contact"
-    assert contact.is_file()  # 回退后派发不落 last_contact → 红
+    first_offline = run_dir / "first_offline"
+    assert contact.is_file()
+    assert not first_offline.exists()
 
-    # 把 started_at 推到很久以前：回退版用 elapsed_seconds(started_at)
-    # 会立刻判 lost，修复版按 last_contact 仍处宽限。
+    # 把 started_at 与 last_contact 都推到很久以前：模拟 detached 跑了 10 分钟后首次抖动。
     connection = sqlite3.connect(jobs.store_path(workspace))
     connection.execute(
         "UPDATE jobs SET started_at = ? WHERE id = ?",
@@ -589,22 +629,119 @@ def test_last_contact_file_tracks_cumulative_offline_time(
     )
     connection.commit()
     connection.close()
+    long_ago = time.time() - 600.0
+    os.utime(contact, (long_ago, long_ago))
 
+    # 首次连接失败：建 first_offline（此时失联 0s），保持 running，不误标 lost！
     fake.reachable = False
-    mtime_before = contact.stat().st_mtime
     with pytest.raises(FtwError) as caught:
         dispatch.collect(workspace, "gpu", job.id)
     assert "暂时联系不上" in caught.value.message
     assert jobs.get_job(workspace, job.id).status == "running"
-    # 累计起点不被第一次失败刷新（_record_offline 只在文件缺失时写）。
-    assert contact.is_file()
-    assert contact.stat().st_mtime == mtime_before
+    assert first_offline.is_file()
 
-    # 第二次失败：把「上次成功联系」推到 120 秒前，累计超过宽限 → 标 lost。
+    # 连通恢复：清除 first_offline 并刷新 last_contact。
+    fake.reachable = True
+    still_running = dispatch.collect(workspace, "gpu", job.id)
+    assert still_running["status"] == "running"
+    assert not first_offline.exists()
+
+    # 再次失联并累计超过 60s：标 lost。
+    fake.reachable = False
+    with pytest.raises(FtwError):
+        dispatch.collect(workspace, "gpu", job.id)
+    assert first_offline.is_file()
     past = time.time() - 120.0
-    os.utime(contact, (past, past))
+    os.utime(first_offline, (past, past))
     result = dispatch.collect(workspace, "gpu", job.id)
 
     assert result["status"] == "lost"
     assert result["exit_code"] == remote.EXIT_REMOTE_UNREACHABLE
     assert jobs.get_job(workspace, job.id).status == "lost"
+
+
+def test_require_ready_enforces_host_key_before_status(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-03：dispatch._require_ready 在查状态/派发前强制检查主机指纹。"""
+    fake = FakeRemote()
+    fake.host_key_error = FtwError(
+        f"{remote.HOST_KEY_CONFIRM_PREFIX}：gpu = SHA256:abc",
+        code=remote.EXIT_REMOTE_VERIFY,
+    )
+    _patch(monkeypatch, fake)
+
+    with pytest.raises(FtwError) as caught:
+        dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+
+    assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+    assert fake.host_key_checked == [("gpu", False)]
+    assert fake.specs == []
+
+
+def test_container_probes_run_after_lock_and_busy_check(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-07：容器镜像/探卡/缓存检查必须在持锁与并发拒绝之后执行。"""
+    first = new_project(workspace, "one", "客服售后", None)
+    spec_path = project / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["runtime"] = {"mode": "container", "image": "ftflow-runtime:0.1", "gpu": "all"}
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    dispatch.dispatch_train(workspace, first, "one", "gpu", detach=True)
+    fake.image = ""
+    fake.gpu_checked = ("", "")
+    fake.cache_ensured = False
+
+    with pytest.raises(FtwError) as blocked:
+        dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+
+    assert blocked.value.code == locks.CONCURRENT_EXIT
+    # 未过并发检查前不应触发镜像/探卡/缓存探测。
+    assert fake.image == ""
+    assert fake.gpu_checked == ("", "")
+    assert fake.cache_ensured is False
+
+
+def test_dispatch_base_exception_marks_failed_and_writes_reports(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-07：派发中途遇到 KeyboardInterrupt 等 BaseException 也收尾失败态并落报告。"""
+    fake = FakeRemote()
+    fake.sync_error = KeyboardInterrupt("user cancelled")
+    _patch(monkeypatch, fake)
+
+    with pytest.raises(KeyboardInterrupt):
+        dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    recorded = jobs.list_jobs(workspace)[0]
+    assert recorded.status == "failed"
+    run_dir = project / recorded.run_dir
+    assert (run_dir / "summary.json").is_file()
+    assert (run_dir / "error.json").is_file()
+    summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["status"] == "failed"
+
+
+@pytest.mark.parametrize("bad_status", ["mismatch", "conflict"])
+def test_collect_refuses_succeeded_on_artifact_integrity_failure(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch, bad_status: str
+) -> None:
+    """SEC-08：产物拉回出现 mismatch 或 conflict 时抛 EXIT_REMOTE_VERIFY，阻止标 succeeded。"""
+    fake = FakeRemote()
+    fake.files = [{"path": "artifacts/adapters/exp-001/model.bin", "sha256": "abc", "size": 3}]
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+
+    fake.job_state = "succeeded"
+    fake.fetch_status = bad_status
+    with pytest.raises(FtwError) as caught:
+        dispatch.collect(workspace, "gpu", job.id)
+
+    assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+    assert jobs.get_job(workspace, job.id).status != "succeeded"

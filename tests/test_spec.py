@@ -186,3 +186,44 @@ def test_runtime_gpu_rejects_shell_metacharacters() -> None:
         raw = minimal(runtime={"gpu": gpu})
         errors = validate_mapping(raw)
         assert [e.loc for e in errors] == ["/runtime/gpu"], gpu
+
+
+def test_runtime_image_accepts_valid_and_rejects_metacharacters() -> None:
+    """runtime.image 只收合法 OCI 镜像名，阻断 shell 元字符与空格（SEC-01）。"""
+    for image in (
+        "ftflow-runtime:0.1",
+        "ftflow/trainer:llamafactory-0.9.2-cu121",
+        "ghcr.io/org/image:v1.2.3",
+        "python",
+    ):
+        assert validate_mapping(minimal(runtime={"image": image})) == [], image
+    for bad in (
+        "ftflow; rm -rf /",
+        "$(whoami)",
+        "img name:latest",
+        "-leading-dash:0.1",
+        "img:tag;id",
+        "",
+    ):
+        errors = validate_mapping(minimal(runtime={"image": bad}))
+        assert [e.loc for e in errors] == ["/runtime/image"], bad
+
+
+def test_teacher_provider_anthropic_is_accepted() -> None:
+    """Teacher.provider 允许 anthropic（EXT-05）。"""
+    raw = minimal(
+        distill={
+            "enabled": True,
+            "teacher": {"provider": "anthropic", "model": "claude-sonnet-4-5"},
+        }
+    )
+    assert validate_mapping(raw) == []
+
+
+def test_unsupported_backend_is_rejected() -> None:
+    """首版仅支持 llamafactory，unsloth 在校验期指向 /training/steps/0/backend（EXT-08）。"""
+    raw = minimal()
+    raw["training"]["steps"] = [{"task": "sft", "method": "qlora", "backend": "unsloth"}]
+    errors = validate_mapping(raw)
+    assert [e.loc for e in errors] == ["/training/steps/0/backend"]
+    assert "unsloth" in errors[0].message and "M8" in errors[0].message

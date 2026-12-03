@@ -288,3 +288,103 @@ def test_invalid_split_params_fail_closed(tmp_path: Path) -> None:
         set_pipeline(project, split_with)
         assert run_build(project).returncode == 2, f"用例 {split_with} 应退 2"
         assert not (project / "datasets" / "processed" / "v001").exists()
+
+
+def test_normalize_preserves_key_field_for_by_source_and_strips_output(tmp_path: Path) -> None:
+    """SEC-14：带 normalize 的完整管线不丢 key_field，且落盘 JSONL 仅含 messages。"""
+    rows: list[dict[str, Any]] = []
+    for src, count in (("alpha", 6), ("beta", 2), ("gamma", 2)):
+        for index in range(count):
+            rows.append(
+                {
+                    "question": f"{src} 的第 {index} 个工单问题",
+                    "answer": f"{src} 的第 {index} 个回答内容",
+                    "meta": {"source": src},
+                }
+            )
+    project = make_project(tmp_path / "norm-by-source")
+    write_rows(project, rows)
+    spec_path = project / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["data"]["pipeline"] = [
+        {"id": "inspect"},
+        {"id": "normalize"},
+        {"id": "dedupe"},
+        {"id": "quality_filter", "with": {"min_chars": 4, "max_chars": 2048}},
+        {
+            "id": "split",
+            "with": {
+                "strategy": "by_source",
+                "key_field": "meta.source",
+                "ratios": {"train": 0.8, "valid": 0.1, "test": 0.1},
+                "seed": 42,
+            },
+        },
+    ]
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    result = run_build(project)
+    assert result.returncode == 0, result.stderr
+    splits = read_split(project)
+    seen_sources: dict[str, set[str]] = {}
+    for split_name, lines in splits.items():
+        for line in lines:
+            row = json.loads(line)
+            # 侧车字段与原始元数据绝不泄漏进最终 JSONL
+            assert list(row.keys()) == ["messages"]
+            user_text = row["messages"][0]["content"]
+            src = user_text.split(" 的第 ", 1)[0]
+            seen_sources.setdefault(src, set()).add(split_name)
+    assert set(seen_sources) == {"alpha", "beta", "gamma"}
+    assert all(len(where) == 1 for where in seen_sources.values())
+
+
+def test_normalize_supports_sharegpt_alpaca_and_chinese_aliases(tmp_path: Path) -> None:
+    """UX-07：normalize 兼容 ShareGPT / Alpaca / prompt-response / 中英文问答列名。"""
+    rows: list[dict[str, Any]] = [
+        {
+            "conversations": [
+                {"from": "human", "value": "ShareGPT 用户提问"},
+                {"from": "gpt", "value": "ShareGPT 助手回答"},
+            ]
+        },
+        {"instruction": "翻译下面文本", "input": "你好世界", "output": "Hello world"},
+        {"prompt": "prompt 写法的问题", "response": "response 写法的回答"},
+        {"问题": "中文问题字段怎么处理", "答案": "中文答案字段回复"},
+        {"提问": "中文提问字段测试", "回答": "中文回答字段测试"},
+        {"用户输入": "用户输入字段测试", "回复": "回复字段测试"},
+    ]
+    project = make_project(tmp_path / "aliases")
+    write_rows(project, rows)
+    result = run_build(project)
+    assert result.returncode == 0, result.stderr
+    report = json.loads((project / "reports" / "data_quality.json").read_text(encoding="utf-8"))
+    assert report["rejected_rows"] == 0
+    assert report["kept_rows"] == 6
+    all_rows = [
+        json.loads(line)
+        for lines in read_split(project).values()
+        for line in lines
+    ]
+    prompts = {row["messages"][0]["content"] for row in all_rows}
+    assert "翻译下面文本\n你好世界" in prompts
+    assert "ShareGPT 用户提问" in prompts
+    assert "中文问题字段怎么处理" in prompts
+
+
+def test_resolve_source_rejects_path_traversal(tmp_path: Path) -> None:
+    """G3：project.yaml 的数据源路径指向工程外时直接退 2，不读外部文件。"""
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"question": "q", "answer": "a"}\n', encoding="utf-8")
+    for bad_path in ("../../outside.jsonl", str(outside)):
+        project = make_project(tmp_path / f"trav-{abs(hash(bad_path)) % 10000}")
+        spec_path = project / "project.yaml"
+        spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+        spec["data"]["sources"][0]["path"] = bad_path
+        spec_path.write_text(
+            yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+        result = run_build(project)
+        assert result.returncode == 2, f"{bad_path} 应被拒绝"

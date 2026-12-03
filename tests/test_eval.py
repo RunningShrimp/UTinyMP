@@ -129,7 +129,9 @@ def _stub_modules(monkeypatch: pytest.MonkeyPatch) -> None:
             return False
 
     torch.no_grad = _NoGrad  # type: ignore[attr-defined]
-    torch.cuda = types.SimpleNamespace(OutOfMemoryError=RuntimeError)  # type: ignore[attr-defined]
+    torch.cuda = types.SimpleNamespace(
+        OutOfMemoryError=RuntimeError, is_available=lambda: False
+    )  # type: ignore[attr-defined]
     torch.backends = types.SimpleNamespace(mps=types.SimpleNamespace(is_available=lambda: False))
     peft = types.ModuleType("peft")
     peft.PeftModel = type("PeftModel", (), {})  # type: ignore[attr-defined]
@@ -189,3 +191,53 @@ def test_serve_health_is_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     response = client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "ok"
+
+
+def _load_generated_module(
+    path: Path, module_name: str, monkeypatch: pytest.MonkeyPatch
+) -> Any:
+    _stub_modules(monkeypatch)
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, module_name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_eval_and_serve_resolve_model_path_and_recipe_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """eval.py 与 serve/app.py 均支持本地/MODELSCOPE_CACHE 路径解析及 train/recipe.yaml 优先。"""
+    project = make(tmp_path)
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_mod", monkeypatch)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_mod", monkeypatch
+    )
+
+    # 1. train/recipe.yaml 优先，不存在时回退 recipes/llamafactory_sft.yaml
+    assert eval_mod.resolve_recipe() == project / "train" / "recipe.yaml"
+    assert serve_mod.resolve_recipe() == project / "train" / "recipe.yaml"
+    (project / "train" / "recipe.yaml").unlink()
+    assert eval_mod.resolve_recipe() == project / "recipes" / "llamafactory_sft.yaml"
+    assert serve_mod.resolve_recipe() == project / "recipes" / "llamafactory_sft.yaml"
+
+    # 2. _resolve_model_path：本地路径直返、MODELSCOPE_CACHE 命中、未命中回退原 id
+    local_dir = tmp_path / "local-model"
+    local_dir.mkdir()
+    ms_cache = tmp_path / "ms-cache"
+    cached_model = ms_cache / "hub" / "models" / "Qwen" / "Qwen2.5-0.5B-Instruct"
+    cached_model.mkdir(parents=True)
+    (cached_model / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(ms_cache))
+
+    for mod in (eval_mod, serve_mod):
+        assert mod._resolve_model_path(str(local_dir)) == str(local_dir)
+        assert mod._resolve_model_path("Qwen/Qwen2.5-0.5B-Instruct") == str(cached_model)
+        assert mod._resolve_model_path("Org/Not-Cached") == "Org/Not-Cached"
+
+    # 3. 设备选择顺序：cuda > mps > cpu
+    for file_path in (project / "eval.py", project / "serve" / "app.py"):
+        code = file_path.read_text(encoding="utf-8")
+        assert "torch.cuda.is_available()" in code
+        assert "torch.backends.mps.is_available()" in code

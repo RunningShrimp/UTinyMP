@@ -19,10 +19,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("project", help="工程目录")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--concurrency", type=int, default=None)
+    parser.add_argument("--approve", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         summary = distill.run(
-            Path(args.project), limit=args.limit, concurrency=args.concurrency
+            Path(args.project),
+            limit=args.limit,
+            concurrency=args.concurrency,
+            approve=bool(args.approve),
         )
     except FtwError as exc:
         print(f"蒸馏失败：{exc.message}", file=sys.stderr)

@@ -134,6 +134,100 @@ def test_short_identical_prompt_is_flagged(tmp_path: Path) -> None:
     assert result["overlaps"][0]["kind"] == "near"
 
 
+def test_train_valid_overlap_is_detected(tmp_path: Path) -> None:
+    """train 与 valid 之间的重叠也要检出（即使 test 完全干净）。"""
+    project = make(tmp_path)
+    write_all(project, ["退款怎么处理"], ["退款怎么处理"], ["发票可以重开吗"])
+    result = audit.audit_overlaps(project)
+    assert result["ok"] is False
+    assert result["exit_code"] == 11
+    overlap = result["overlaps"][0]
+    assert overlap["split"] == "train"
+    assert overlap["other_split"] == "valid"
+    assert overlap["row"] == 0
+    assert overlap["test_row"] == 0
+    assert overlap["kind"] == "exact"
+
+
+def test_nfkc_and_zero_width_bypass_is_detected(tmp_path: Path) -> None:
+    """全角字符与零宽字符绕过必须被 NFKC + 零宽剥离抓到（SEC-06）。"""
+    project = make(tmp_path)
+    write_all(
+        project,
+        ["退款\u200b怎么\ufeff处理", "Ｗｈａｔ＇ｓ　ｔｈｅ　ｓｔａｔｕｓ"],
+        ["发货要多久"],
+        ["退款怎么处理", "what's the status"],
+    )
+    result = audit.audit_overlaps(project)
+    assert result["ok"] is False
+    assert len(result["overlaps"]) == 2
+    assert all(item["kind"] == "exact" for item in result["overlaps"])
+
+
+def test_unextractable_prompt_fails_closed(tmp_path: Path) -> None:
+    """非空分片中存在无法提取非空 prompt 的行必须 fail-closed（exit_code=11）。"""
+    project = make(tmp_path)
+    write_rows(project, "valid", ["发货要多久"])
+    write_rows(project, "test", ["发票可以重开吗"])
+    (project / "datasets" / "validated" / "train.jsonl").write_text(
+        json.dumps({"unknown_field": "没有可提取的 prompt"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    result = audit.audit_overlaps(project)
+    assert result["ok"] is False
+    assert result["parse_errors"] == []
+    assert result["exit_code"] == 11
+    assert any("无法提取非空 prompt" in reason for reason in result["reasons"])
+
+
+def test_sharegpt_and_alpaca_formats_are_extracted(tmp_path: Path) -> None:
+    """ShareGPT conversations / Alpaca instruction+input / 中文字段均可正确提取并比对。"""
+    assert (
+        audit.prompt_of(
+            {
+                "conversations": [
+                    {"from": "human", "value": "第一轮问题"},
+                    {"from": "gpt", "value": "回答"},
+                    {"from": "user", "value": "第二轮追问"},
+                ]
+            }
+        )
+        == "第一轮问题\n第二轮追问"
+    )
+    assert (
+        audit.prompt_of({"instruction": "翻译成英文", "input": "订单已发货", "output": "shipped"})
+        == "翻译成英文\n订单已发货"
+    )
+    assert (
+        audit.prompt_of({"问题": "怎么开具电子发票", "答案": "在订单详情页申请"})
+        == "怎么开具电子发票"
+    )
+
+    project = make(tmp_path)
+    (project / "datasets" / "validated" / "train.jsonl").write_text(
+        json.dumps(
+            {
+                "conversations": [
+                    {"from": "human", "value": "请帮我查询物流进度"},
+                    {"from": "gpt", "value": "好的"},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    write_rows(project, "valid", ["发货要多久"])
+    (project / "datasets" / "validated" / "test.jsonl").write_text(
+        json.dumps({"instruction": "请帮我查询物流进度", "output": "已发出"}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    result = audit.audit_overlaps(project)
+    assert result["ok"] is False
+    assert result["overlaps"][0]["kind"] == "exact"
+
+
 def test_audit_cli_blocks_with_11(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import shlex
 from pathlib import Path
@@ -296,9 +298,29 @@ def test_launcher_script_pins_pythonpath_and_python() -> None:
     assert "--state" in script
 
 
-def test_deploy_installs_handshakes_and_starts(workspace: Path,
-                                                monkeypatch: pytest.MonkeyPatch) -> None:
+def _pin_remote(
+    workspace: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    alias: str,
+    host: str = "10.0.0.5",
+) -> Path:
+    """将目标主机指纹钉进临时 known_hosts 与 remotes.json，供已确认连接用例复用。"""
+    known = tmp_path / "known_hosts"
+    line = KEY_LINE.replace("10.0.0.5", host, 1)
+    known.write_text(line + "\n", encoding="utf-8")
+    monkeypatch.setattr(remote, "_known_hosts_path", lambda: known)
+    data = remote._read(workspace)
+    data[alias]["fingerprint"] = remote.fingerprint_of(line)
+    remote._write(workspace, data)
+    return known
+
+
+def test_deploy_installs_handshakes_and_starts(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
     fake = FakeRemote()
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
     result = remote.deploy(workspace, "gpu")
@@ -316,9 +338,11 @@ def test_deploy_installs_handshakes_and_starts(workspace: Path,
     assert "nohup" in joined and "--serve" in joined
 
 
-def test_deploy_rejects_version_mismatch(workspace: Path,
-                                         monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deploy_rejects_version_mismatch(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
     monkeypatch.setattr("ftflow.deploy.remote._run", FakeRemote(version="9.9.9"))
     with pytest.raises(FtwError) as caught:
         remote.deploy(workspace, "gpu")
@@ -326,8 +350,11 @@ def test_deploy_rejects_version_mismatch(workspace: Path,
     assert "版本不匹配" in caught.value.message
 
 
-def test_deploy_rejects_small_disk(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deploy_rejects_small_disk(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
 
     def fake_run(argv, timeout=None):
         return SimpleNamespace(returncode=0, stdout="Linux|x86_64|1024|none|none", stderr="")
@@ -338,9 +365,11 @@ def test_deploy_rejects_small_disk(workspace: Path, monkeypatch: pytest.MonkeyPa
     assert caught.value.code == 10
 
 
-def test_status_not_installed_is_not_an_error(workspace: Path,
-                                              monkeypatch: pytest.MonkeyPatch) -> None:
+def test_status_not_installed_is_not_an_error(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
 
     def fake_run(argv, timeout=None):
         return SimpleNamespace(returncode=127, stdout="", stderr="sh: ftflow-agent: not found")
@@ -358,9 +387,11 @@ def test_systemd_unit_pins_python_and_port() -> None:
     assert "WantedBy=default.target" in unit
 
 
-def test_deploy_forced_systemd_writes_unit_and_enables(workspace: Path,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deploy_forced_systemd_writes_unit_and_enables(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
     fake = FakeRemote()
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
     result = remote.deploy(workspace, "gpu", unit="systemd")
@@ -371,9 +402,11 @@ def test_deploy_forced_systemd_writes_unit_and_enables(workspace: Path,
     assert record["unit"] == "systemd"
 
 
-def test_deploy_auto_falls_back_to_nohup_without_linger(workspace: Path,
-                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deploy_auto_falls_back_to_nohup_without_linger(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
     fake = FakeRemote(linger="no")
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
     result = remote.deploy(workspace, "gpu", unit="auto")
@@ -382,10 +415,12 @@ def test_deploy_auto_falls_back_to_nohup_without_linger(workspace: Path,
     assert not any("systemctl --user enable --now" in c for c in joined)
 
 
-def test_unchanged_fast_path_respects_running_unit(workspace: Path,
-                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unchanged_fast_path_respects_running_unit(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """记录说 systemd、实际在跑 nohup 时不能因为版本一致就跳过安装。"""
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
     data = remote._read(workspace)
     data["gpu"].update({"unit": "systemd", "agent_port": 41234,
                         "version": ftflow.__version__, "status": "ready"})
@@ -397,10 +432,12 @@ def test_unchanged_fast_path_respects_running_unit(workspace: Path,
     assert result["action"] == "started" and result["unit"] == "nohup"
 
 
-def test_deploy_keeps_the_agent_when_the_code_matches(workspace: Path,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deploy_keeps_the_agent_when_the_code_matches(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """远端 agent 的代码指纹和本机一样：不重启。"""
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
     fake = FakeRemote()
     fake.running = True
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
@@ -409,7 +446,7 @@ def test_deploy_keeps_the_agent_when_the_code_matches(workspace: Path,
 
 
 def test_status_reports_the_real_unit_not_the_recorded_one(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """登记里没写 unit，但 systemd 明明在管：status 要说实话。
 
@@ -417,6 +454,7 @@ def test_status_reports_the_real_unit_not_the_recorded_one(
     把远端 agent 从 systemd 降成了 nohup。
     """
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
     fake = FakeRemote()
     fake.running = True
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
@@ -425,10 +463,11 @@ def test_status_reports_the_real_unit_not_the_recorded_one(
 
 
 def test_deploy_does_not_downgrade_a_systemd_agent(
-    workspace: Path, monkeypatch: pytest.MonkeyPatch
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """auto 不该把 systemd 管的 agent 降级成 nohup。"""
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
     fake = FakeRemote(linger="no")
     fake.running = True
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
@@ -436,14 +475,16 @@ def test_deploy_does_not_downgrade_a_systemd_agent(
     assert result["unit"] == "systemd"
 
 
-def test_deploy_restarts_an_agent_running_stale_code(workspace: Path,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_deploy_restarts_an_agent_running_stale_code(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """版本号一样但代码不同：远端跑的是旧 agent，必须重启换新的。
 
     版本号在开发周期里一直不变，只比版本号发现不了这种漂移——真机实测就是这么
     踩到的：deploy 说「unchanged」，派发时老 agent 没有任务接口，POST 直接 501。
     """
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
     fake = FakeRemote()
     fake.running = True
     fake.build = "0000000000000000"  # 远端跑的是另一份代码
@@ -867,13 +908,17 @@ KEY_LINE = "10.0.0.5 ssh-ed25519 c3NoLWVkMjU1MTktdGVzdC1rZXktbWF0ZXJpYWwtMzJieXR
 
 
 def _host_key_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, line: str = KEY_LINE) -> Path:
-    """known_hosts 指到临时文件；假的 _run 在 accept-new 时写入主机公钥。"""
+    """known_hosts 指到临时文件；假的 _run 按实际 UserKnownHostsFile 写入主机公钥。"""
     known = tmp_path / "known_hosts"
     monkeypatch.setattr(remote, "_known_hosts_path", lambda: known)
 
     def fake_run(argv, timeout=None):
-        if "accept-new" in " ".join(argv):
-            known.write_text(line + "\n", encoding="utf-8")
+        opts = _options(argv)
+        if "StrictHostKeyChecking=accept-new" in opts:
+            kh_opt = next(opt for opt in opts if opt.startswith("UserKnownHostsFile="))
+            target_kh = Path(kh_opt.split("=", 1)[1])
+            target_kh.parent.mkdir(parents=True, exist_ok=True)
+            target_kh.write_text(line + "\n", encoding="utf-8")
         return SimpleNamespace(returncode=0, stdout="Linux\n", stderr="")
 
     monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
@@ -882,9 +927,6 @@ def _host_key_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, line: str = K
 
 def test_fingerprint_uses_openssh_sha256_format() -> None:
     """指纹格式跟 ssh-keygen -lf 一致：SHA256:前缀 + base64 无填充。"""
-    import base64
-    import hashlib
-
     fingerprint = remote.fingerprint_of(KEY_LINE)
     raw = base64.b64decode(KEY_LINE.split()[2])
     expected = "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
@@ -896,9 +938,9 @@ def test_fingerprint_uses_openssh_sha256_format() -> None:
 def test_first_connect_asks_to_confirm_the_fingerprint(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """首次连接要人确认指纹：不给 --accept-new-host-key 就不连。"""
+    """首次连接要人确认指纹：不给 --accept-new-host-key 就不连，且绝不污染 known_hosts。"""
     remote.add_remote(workspace, "lab", "10.0.0.5")
-    _host_key_env(monkeypatch, tmp_path)
+    known = _host_key_env(monkeypatch, tmp_path)
 
     with pytest.raises(FtwError) as caught:
         remote.ensure_host_key(workspace, "lab")
@@ -906,22 +948,25 @@ def test_first_connect_asks_to_confirm_the_fingerprint(
     assert caught.value.code == 18
     assert "SHA256:" in caught.value.message
     assert "--accept-new-host-key" in (caught.value.hint or "")
-    # 还没确认：登记里没有指纹。
+    # 还没确认：登记里没有指纹，平台 known_hosts 也不含该主机行（SEC-03）。
     assert "fingerprint" not in remote.list_remotes(workspace)["lab"]
+    assert not known.exists() or "10.0.0.5" not in known.read_text(encoding="utf-8")
 
 
 def test_accept_new_records_the_fingerprint(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """确认过的指纹写进目标登记（PRD：指纹写进目标记录）。"""
+    """确认过的指纹写进目标登记，并原子写入平台 known_hosts（0600）。"""
     remote.add_remote(workspace, "lab", "10.0.0.5")
-    _host_key_env(monkeypatch, tmp_path)
+    known = _host_key_env(monkeypatch, tmp_path)
 
     fingerprint = remote.ensure_host_key(workspace, "lab", accept_new=True)
 
     record = remote.list_remotes(workspace)["lab"]
     assert record["fingerprint"] == fingerprint
     assert fingerprint.startswith("SHA256:")
+    assert KEY_LINE in known.read_text(encoding="utf-8")
+    assert (known.stat().st_mode & 0o777) == 0o600
 
 
 def test_known_fingerprint_passes_without_connecting(
@@ -1028,7 +1073,7 @@ def test_cli_target_test_asks_for_confirmation(
 def test_remote_gpu_devices_quotes_the_pattern(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """gpu 值拼进 find 命令前要 shlex.quote：引号 breakout 拼不出第二条命令。"""
+    """SEC-13：gpu 值按设备拆分并逐个 shlex.quote，引号 breakout 拼不出第二条命令。"""
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
     target = remote.get_remote(workspace, "gpu")
     seen: list[list[str]] = []
@@ -1043,9 +1088,12 @@ def test_remote_gpu_devices_quotes_the_pattern(
     remote.remote_gpu_devices(target, evil)
 
     command = seen[0][-1]
-    # 构造性断言：模式整体被 shlex.quote 成单个 shell 词，引号 breakout 不成立。
-    pattern = f"nvidia{evil} nvidiactl nvidia-uvm nvidia-uvm-tools"
-    assert f"-name {shlex.quote(pattern)}" in command
+    # 构造性断言：恶意 gpu 值作为单个 -name 参数被 shlex.quote，引号 breakout 不成立。
+    assert f"-name {shlex.quote(f'nvidia{evil}')}" in command
+    assert r"\(" in command and r"\)" in command
+    assert "-o -name nvidiactl" in command
+    assert "-o -name nvidia-uvm" in command
+    assert "-o -name nvidia-uvm-tools" in command
 
 
 def test_remote_gpu_devices_all_stays_unquoted(
@@ -1146,3 +1194,204 @@ def test_unknown_alias_raises_remote_not_found(workspace: Path) -> None:
     assert caught.value.code == 2
     with pytest.raises(remote.RemoteNotFound):
         remote.remove_remote(workspace, "nope")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 安全与性能回归：SEC-01 / SEC-03 / SEC-08 / SEC-13 / ARCH-01 / PERF-08
+# ---------------------------------------------------------------------------
+
+
+def test_build_remote_image_rejects_invalid_tag_and_quotes_paths(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-01：非法镜像 tag 退 EXIT_CONFIG；合法镜像的 remote_ctx/dockerfile 均 quote。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    target = remote.get_remote(workspace, "gpu")
+
+    def boom(argv, timeout=None):  # pragma: no cover - 不应被调用
+        raise AssertionError("非法镜像名不应发 ssh")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", boom)
+    with pytest.raises(FtwError) as caught:
+        remote.build_remote_image(target, "ftflow-runtime:0.1; rm -rf /")
+    assert caught.value.code == remote.EXIT_CONFIG
+
+    # 上下文目录或文件名含空格时，remote_ctx 与 dockerfile.name 均被 quote，且保留 $HOME 展开。
+    ctx_dir = tmp_path / "my context"
+    ctx_dir.mkdir()
+    df = ctx_dir / "my image.Dockerfile"
+    df.write_text("FROM scratch\n", encoding="utf-8")
+    monkeypatch.setattr(container, "dockerfile_for", lambda _img: df)
+    fake = FakeRemote()
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+
+    remote.build_remote_image(target, "ftflow-runtime:0.1")
+    mkdir_cmd = next(call[-1] for call in fake.calls if call[-1].startswith("mkdir -p"))
+    build_cmd = next(call[-1] for call in fake.calls if "podman build" in call[-1])
+    assert '"$HOME/.ftflow/build/"ftflow-runtime_0.1/' + shlex.quote("my context") in mkdir_cmd
+    assert shlex.quote("my image.Dockerfile") in build_cmd
+
+
+def test_accept_new_replaces_changed_host_key_and_preserves_other_hosts(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-03：换机后 accept_new=True 移除旧 host/port 行、写入新公钥行并更新 remotes.json。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    new_line = KEY_LINE.replace("c3No", "d3Ro")
+    other_line = "10.0.0.6 ssh-ed25519 c3NoLWVkMjU1MTktb3RoZXItaG9zdC1rZXktbWF0ZXJpYWw="
+    known = _host_key_env(monkeypatch, tmp_path, line=new_line)
+    known.write_text(f"{KEY_LINE}\n{other_line}\n", encoding="utf-8")
+    data = remote._read(workspace)
+    data["lab"]["fingerprint"] = remote.fingerprint_of(KEY_LINE)
+    remote._write(workspace, data)
+
+    # 场景 1：known_hosts 中行与 remotes.json 不符，未给 accept_new 时拒（退出 18）。
+    known.write_text(f"{new_line}\n{other_line}\n", encoding="utf-8")
+    with pytest.raises(FtwError) as refused:
+        remote.ensure_host_key(workspace, "lab", accept_new=False)
+    assert refused.value.code == remote.EXIT_REMOTE_VERIFY
+    assert remote.HOST_KEY_MISMATCH_PREFIX in refused.value.message
+
+    # 场景 2：known_hosts 仍钉着旧行但远端已换机，给 accept_new=True 移除旧行并写新行。
+    known.write_text(f"{KEY_LINE}\n{other_line}\n", encoding="utf-8")
+    new_fp = remote.ensure_host_key(workspace, "lab", accept_new=True)
+    assert new_fp == remote.fingerprint_of(new_line)
+    lines = known.read_text(encoding="utf-8").splitlines()
+    assert new_line in lines
+    assert other_line in lines
+    assert KEY_LINE not in lines
+    assert remote.list_remotes(workspace)["lab"]["fingerprint"] == new_fp
+
+
+def test_deploy_and_status_reject_unconfirmed_host_key(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-03：deploy() 与 status() 入口强制 ensure_host_key，未确认前退 18 且不写 known_hosts。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    known = _host_key_env(monkeypatch, tmp_path)
+
+    actions = (
+        lambda: remote.deploy(workspace, "gpu"),
+        lambda: remote.status(workspace, "gpu"),
+    )
+    for action in actions:
+        with pytest.raises(FtwError) as caught:
+            action()
+        assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+        assert remote.HOST_KEY_CONFIRM_PREFIX in caught.value.message
+        assert not known.exists()
+
+
+def test_capture_host_key_uses_temp_known_hosts_and_disables_control_master(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-03 / PERF-08：抓公钥走临时 known_hosts 且禁用 ControlMaster，不污染平台 known_hosts。"""
+    known = tmp_path / "known_hosts"
+    monkeypatch.setattr(remote, "_known_hosts_path", lambda: known)
+    seen_opts: list[list[str]] = []
+
+    def fake_run(argv, timeout=None):
+        opts = _options(argv)
+        seen_opts.append(opts)
+        kh_opt = next(opt for opt in opts if opt.startswith("UserKnownHostsFile="))
+        target_kh = Path(kh_opt.split("=", 1)[1])
+        assert target_kh != known
+        target_kh.write_text(KEY_LINE + "\n", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    fp = remote.capture_host_key({"host": "10.0.0.5", "user": "rs", "port": 22, "key": None})
+    assert fp == remote.fingerprint_of(KEY_LINE)
+    assert not known.exists()
+    assert "ControlMaster=no" in seen_opts[0]
+
+
+def test_fetch_artifacts_atomic_leaves_no_corrupt_file_on_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-08：sha256 不匹配时删临时 .part，绝不在盘上遗留残损目标文件。"""
+    calls: list[list[str]] = []
+    monkeypatch.setattr("ftflow.deploy.remote._run", _fake_scp(calls, payload=b"corrupted"))
+    project = tmp_path / "proj"
+    project.mkdir()
+
+    results = remote.fetch_artifacts(
+        {"host": "h", "user": "u", "port": 22, "key": None},
+        "job-1",
+        project,
+        [{"path": "artifacts/weights.bin", "sha256": hashlib.sha256(b"expected").hexdigest()}],
+    )
+
+    assert results[0]["status"] == "mismatch"
+    assert not (project / "artifacts" / "weights.bin").exists()
+    assert list((project / "artifacts").glob("*.part")) == []
+
+
+def test_remote_gpu_devices_single_and_multi_gpu_build_or_clauses(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-13：非 all 的单卡/多卡按逗号拆分为 find \\( -name ... -o ... \\) 子句。"""
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    target = remote.get_remote(workspace, "gpu")
+    seen: list[str] = []
+
+    def fake_run(argv, timeout=None):
+        seen.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout="/dev/nvidia0\n/dev/nvidiactl\n", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    assert remote.remote_gpu_devices(target, "0") == ["/dev/nvidia0", "/dev/nvidiactl"]
+    assert (
+        r"find /dev -maxdepth 1 \( -name nvidia0 -o -name nvidiactl "
+        r"-o -name nvidia-uvm -o -name nvidia-uvm-tools \) -type c 2>/dev/null"
+    ) == seen[0]
+
+    remote.remote_gpu_devices(target, "0,1")
+    assert (
+        r"find /dev -maxdepth 1 \( -name nvidia0 -o -name nvidia1 -o -name nvidiactl "
+        r"-o -name nvidia-uvm -o -name nvidia-uvm-tools \) -type c 2>/dev/null"
+    ) == seen[1]
+
+
+def test_run_ssh_uses_public_ssh_channel(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ARCH-01：公开 run_ssh 走统一 ssh_argv 并透传超时。"""
+    remote.add_remote(workspace, "lab", "10.0.0.5", "rs")
+    captured: dict[str, object] = {}
+
+    def fake_run(argv, timeout=None):
+        captured.update(argv=argv, timeout=timeout)
+        return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    completed = remote.run_ssh(workspace, "lab", "echo ok", timeout=7)
+    assert completed.stdout == "ok\n"
+    assert captured["timeout"] == 7
+    assert captured["argv"][-1] == "echo ok"
+
+
+def test_ssh_options_include_control_master_and_token_auth_scripts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PERF-08：正常 ssh/scp 启用 ControlMaster；agent_call/_health_ok 从远端文件读 token。"""
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "agent_port": 41000}
+    opts = _options(remote.ssh_argv(target, "true"))
+    assert "ControlMaster=auto" in opts
+    assert "ControlPath=~/.ftflow/ssh-%C" in opts
+    assert "ControlPersist=60" in opts
+    assert "ControlMaster=no" in _options(remote.ssh_argv(target, "true", accept_new=True))
+
+    calls: list[str] = []
+
+    def fake_run(argv, timeout=None):
+        calls.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    remote.agent_call(target, "GET", "/jobs")
+    assert remote._health_ok(target, "python3", 41000) is True
+    for cmd in calls:
+        assert "agent.token" in cmd
+        assert "Authorization" in cmd
+        assert "Bearer" in cmd

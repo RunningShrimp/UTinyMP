@@ -22,18 +22,27 @@ reject() {
 # 用 here-doc 而不是管道：管道里的 while 跑在子 shell，exit 1 只退子 shell。
 while IFS= read -r file; do
     [ -n "${file}" ] || continue
-    size=$(git cat-file -s ":${file}" 2>/dev/null || echo 0)
+    if ! size=$(git cat-file -s ":${file}" 2>/dev/null) || [ -z "${size}" ]; then
+        reject "${file} 无法读取暂存对象大小"
+    fi
     if [ "${size}" -gt "${MAX_BYTES}" ]; then
         reject "${file} 太大（${size} 字节，上限 ${MAX_BYTES}）"
     fi
-    suffix=${file##*.}
+    case "${file}" in
+        *.*)
+            suffix=$(printf '%s' "${file##*.}" | tr '[:upper:]' '[:lower:]')
+            ;;
+        *)
+            suffix=""
+            ;;
+    esac
     for known in ${WEIGHT_SUFFIXES}; do
         if [ "${suffix}" = "${known}" ]; then
             reject "${file} 是权重/二进制大文件"
         fi
     done
 done <<EOF
-$(git diff --cached --name-only --diff-filter=ACMR)
+$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
 EOF
 
 exit 0

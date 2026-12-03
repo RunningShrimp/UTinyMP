@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -10,6 +11,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -19,8 +21,6 @@ from ftflow.core import vram
 
 
 def _sha256(data: bytes) -> str:
-    import hashlib
-
     return hashlib.sha256(data).hexdigest()
 
 
@@ -80,10 +80,15 @@ def test_serve_writes_state_and_answers_health(tmp_path: Path) -> None:
         assert service.status_payload(tmp_path)["running"] is True
         # 启动时算一次就定住：盘上的源码后来被换掉，跑着的这份仍是旧的。
         assert state["build"] == service.build_hash(Path(service.__file__).resolve().parents[0])
+        token_file = tmp_path / "agent.token"
+        assert token_file.is_file()
+        assert (token_file.stat().st_mode & 0o777) == 0o600
+        assert len(token_file.read_text(encoding="utf-8").strip()) == 64
     finally:
         process.terminate()
         process.wait(timeout=10)
     assert not (tmp_path / "agent.json").exists()
+    assert not (tmp_path / "agent.token").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -256,8 +261,8 @@ def test_path_prefix_prepends_to_path(tmp_path: Path) -> None:
 
 
 @pytest.fixture()
-def agent_port(tmp_path: Path):
-    """起一个真的 agent（子进程），产出它的端口。"""
+def agent_server(tmp_path: Path):
+    """起一个真的 agent（子进程），产出 (port, auth_token)。"""
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(ftflow.__file__).resolve().parents[1])
     process = subprocess.Popen(
@@ -266,23 +271,37 @@ def agent_port(tmp_path: Path):
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
     )
     state_file = tmp_path / "agent.json"
-    assert _wait_for(state_file.is_file), "agent 没起来"
+    token_file = tmp_path / "agent.token"
+    assert _wait_for(lambda: state_file.is_file() and token_file.is_file()), "agent 没起来"
     state = json.loads(state_file.read_text(encoding="utf-8"))
+    token = token_file.read_text(encoding="utf-8").strip()
     try:
-        yield int(state["port"])
+        yield int(state["port"]), token
     finally:
         process.terminate()
         process.wait(timeout=10)
 
 
-def _call(port: int, path: str, payload: dict | None = None) -> tuple[int, dict]:
+def _call(
+    port: int,
+    path: str,
+    payload: dict | None = None,
+    *,
+    token: str | None = None,
+    method: str | None = None,
+) -> tuple[int, dict]:
     # 用 http.client 直连本机测试端口（语义同 urlopen，规避 SSRF 判据的误报模式）；
     # 与旧实现一致：4xx/5xx 不抛错，返回 (status, body) 由用例自行断言。
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     body = json.dumps(payload).encode() if payload is not None else None
-    headers = {"Content-Type": "application/json"} if body is not None else {}
+    headers: dict[str, str] = {}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if token is not None:
+        headers["Authorization"] = f"Bearer {token}"
+    verb = method or ("POST" if body is not None else "GET")
     try:
-        connection.request("POST" if body is not None else "GET", path, body=body, headers=headers)
+        connection.request(verb, path, body=body, headers=headers)
         response = connection.getresponse()
         status, raw = response.status, response.read().decode()
     finally:
@@ -290,51 +309,59 @@ def _call(port: int, path: str, payload: dict | None = None) -> tuple[int, dict]
     return status, json.loads(raw)
 
 
-def test_http_job_api_round_trip(agent_port: int, tmp_path: Path) -> None:
+def test_http_job_api_round_trip(agent_server: tuple[int, str], tmp_path: Path) -> None:
     """HTTP 接口：派任务、查状态、查日志、查清单、停任务。"""
-    code, job = _call(agent_port, "/jobs", {
+    port, token = agent_server
+    code, job = _call(port, "/jobs", {
         "id": "job-http",
         "command": [sys.executable, "-c", "print('http-job')"],
         "workdir": str(tmp_path),
         "artifacts": [],
-    })
+    }, token=token)
     assert code == 202 and job["id"] == "job-http"
 
     def done() -> bool:
-        _, payload = _call(agent_port, "/jobs/job-http")
+        _, payload = _call(port, "/jobs/job-http", token=token)
         return payload.get("status") == "succeeded"
 
     assert _wait_for(done)
-    _, status = _call(agent_port, "/jobs/job-http")
+    _, status = _call(port, "/jobs/job-http", token=token)
     assert status["exit_code"] == 0
-    _, log = _call(agent_port, "/jobs/job-http/log")
+    _, log = _call(port, "/jobs/job-http/log", token=token)
     assert "http-job" in log["log"]
-    _, manifest = _call(agent_port, "/jobs/job-http/manifest")
+    _, manifest = _call(port, "/jobs/job-http/manifest", token=token)
     assert isinstance(manifest["files"], list)
-    _, listing = _call(agent_port, "/jobs")
+    _, listing = _call(port, "/jobs", token=token)
     assert any(row["id"] == "job-http" for row in listing["jobs"])
-    _, missing = _call(agent_port, "/jobs/nope")
+    _, missing = _call(port, "/jobs/nope", token=token)
     assert missing == {"error": "job 不存在"}
 
 
-def test_http_stop_job(agent_port: int, tmp_path: Path) -> None:
-    _, job = _call(agent_port, "/jobs", {
+def test_http_stop_job(agent_server: tuple[int, str], tmp_path: Path) -> None:
+    port, token = agent_server
+    _, job = _call(port, "/jobs", {
         "id": "job-stop",
         "command": [sys.executable, "-c", "import time; time.sleep(120)"],
         "workdir": str(tmp_path),
-    })
+    }, token=token)
     assert job["status"] == "running"
-    code, stopped = _call(agent_port, "/jobs/job-stop/stop", {})
+    code, stopped = _call(port, "/jobs/job-stop/stop", {}, token=token)
     assert code == 200
     assert stopped["status"] != "running"
 
 
-def test_http_rejects_bad_body(agent_port: int) -> None:
-    # http.client 直连本机测试端口；服务端对坏 body 返回 400（语义同原 urlopen+HTTPError 用例）。
-    connection = http.client.HTTPConnection("127.0.0.1", agent_port, timeout=5)
+def test_http_rejects_bad_body(agent_server: tuple[int, str]) -> None:
+    port, token = agent_server
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         connection.request(
-            "POST", "/jobs", body=b"not json", headers={"Content-Type": "application/json"}
+            "POST",
+            "/jobs",
+            body=b"not json",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
         )
         response = connection.getresponse()
         status, raw = response.status, response.read().decode()
@@ -342,3 +369,163 @@ def test_http_rejects_bad_body(agent_port: int) -> None:
         connection.close()
     assert status == 400
     assert json.loads(raw)  # 响应体是合法 JSON
+
+
+def test_http_jobs_requires_bearer_token(agent_server: tuple[int, str], tmp_path: Path) -> None:
+    """SEC-04：/jobs 与 /jobs/* 强制校验 Bearer token，缺失或错误均返 401；/health 免鉴权。"""
+    port, token = agent_server
+    # /health 免鉴权，带有效 token 也兼容
+    assert _call(port, "/health")[0] == 200
+    assert _call(port, "/health", token=token)[0] == 200
+    assert _call(port, "/")[0] == 200
+
+    for bad_token in (None, "wrong-token"):
+        code, body = _call(port, "/jobs", token=bad_token)
+        assert code == 401 and body == {"error": "unauthorized"}
+        code, body = _call(port, "/jobs/job-1", token=bad_token)
+        assert code == 401 and body == {"error": "unauthorized"}
+        code, body = _call(
+            port,
+            "/jobs",
+            {
+                "id": "job-unauth",
+                "command": [sys.executable, "-c", "pass"],
+                "workdir": str(tmp_path),
+            },
+            token=bad_token,
+        )
+        assert code == 401 and body == {"error": "unauthorized"}
+        code, body = _call(port, "/jobs/job-1/stop", {}, token=bad_token)
+        assert code == 401 and body == {"error": "unauthorized"}
+
+
+def test_invalid_job_id_rejected_everywhere(
+    agent_server: tuple[int, str], tmp_path: Path
+) -> None:
+    """SEC-04：非法 job_id 在 start_job/_job_file/_log_file 与 HTTP 路由均拦截。"""
+    port, token = agent_server
+    for bad in ("../escape", "a/b", "job;rm", "..", "."):
+        with pytest.raises(ValueError):
+            service._job_file(tmp_path, bad)
+        with pytest.raises(ValueError):
+            service._log_file(tmp_path, bad)
+        with pytest.raises(ValueError):
+            service.start_job(
+                tmp_path,
+                {"id": bad, "command": [sys.executable, "-c", "pass"], "workdir": str(tmp_path)},
+            )
+
+    code, _ = _call(port, "/jobs/bad$id", token=token)
+    assert code == 400
+    code, _ = _call(port, "/jobs/bad$id/stop", {}, token=token)
+    assert code == 400
+    code, _ = _call(
+        port,
+        "/jobs",
+        {"id": "../evil", "command": [sys.executable, "-c", "pass"], "workdir": str(tmp_path)},
+        token=token,
+    )
+    assert code == 400
+
+
+def test_http_rejects_bad_and_oversized_content_length(agent_server: tuple[int, str]) -> None:
+    """SEC-04：非法 Content-Length 返 400，超过 MAX_BODY_BYTES 返 413。"""
+    port, token = agent_server
+    # 非数字 Content-Length → 400
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest("POST", "/jobs")
+        conn.putheader("Authorization", f"Bearer {token}")
+        conn.putheader("Content-Length", "not-a-number")
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 400
+        resp.read()
+    finally:
+        conn.close()
+
+    # 超上限 Content-Length → 413
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest("POST", "/jobs")
+        conn.putheader("Authorization", f"Bearer {token}")
+        conn.putheader("Content-Length", str(service.MAX_BODY_BYTES + 1))
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 413
+        resp.read()
+    finally:
+        conn.close()
+
+
+def test_job_manifest_blocks_symlinks_and_escapes(tmp_path: Path) -> None:
+    """SEC-04：遍历目录跳过软链；单文件软链跳出 workdir 亦拒绝。"""
+    workdir = tmp_path / "run"
+    art_dir = workdir / "artifacts"
+    art_dir.mkdir(parents=True)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top-secret", encoding="utf-8")
+
+    (art_dir / "real.bin").write_text("ok", encoding="utf-8")
+    (art_dir / "link_out.bin").symlink_to(outside)
+    (art_dir / "link_in.bin").symlink_to(art_dir / "real.bin")
+    (workdir / "single_escape.bin").symlink_to(outside)
+
+    service.start_job(tmp_path, {
+        "id": "job-symlink",
+        "command": [sys.executable, "-c", "pass"],
+        "workdir": str(workdir),
+        "artifacts": ["artifacts", "single_escape.bin"],
+    })
+    manifest = service.job_manifest(tmp_path, "job-symlink")
+    paths = {row["path"] for row in manifest}
+    assert "artifacts/real.bin" in paths
+    assert "artifacts/link_out.bin" not in paths
+    assert "artifacts/link_in.bin" not in paths
+    assert "single_escape.bin" not in paths
+    assert all("secret.txt" not in p for p in paths)
+
+
+def test_stop_job_after_agent_restart_kills_persisted_pid(tmp_path: Path) -> None:
+    """SEC-07：agent 重启清空 _PROCS 后，stop_job 按持久化 pid 停进程组并落终态。"""
+    service.start_job(tmp_path, {
+        "id": "job-restarted-stop",
+        "command": [sys.executable, "-c", "import time; time.sleep(120)"],
+        "workdir": str(tmp_path),
+    })
+    # 模拟 agent 重启：内存中已无 _PROCS 句柄
+    service._PROCS.clear()
+
+    stopped = service.stop_job(tmp_path, "job-restarted-stop")
+    assert stopped["status"] != "running"
+    assert stopped["finished_at"] is not None
+    persisted = service.read_job(tmp_path, "job-restarted-stop")
+    assert persisted["status"] != "running"
+    assert service.job_status(tmp_path, "job-restarted-stop")["status"] != "running"
+
+
+def test_stop_job_triggers_podman_stop_for_named_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-07：持久化命令为带 --name 的 podman run 时，stop_job 尽力触发 podman stop。"""
+    service._write_job(tmp_path, "job-podman", {
+        "id": "job-podman",
+        "kind": "train",
+        "workdir": str(tmp_path),
+        "command": ["podman", "run", "--rm", "--name", "ftflow-job-podman", "img", "train"],
+        "artifacts": [],
+        "pid": 0,
+        "status": "running",
+        "exit_code": None,
+        "started_at": "2026-11-17T00:00:00+0000",
+        "finished_at": None,
+    })
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        seen.append(argv)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(service.subprocess, "run", fake_run)
+    service.stop_job(tmp_path, "job-podman")
+    assert any(cmd[:2] == ["podman", "stop"] and "ftflow-job-podman" in cmd for cmd in seen)

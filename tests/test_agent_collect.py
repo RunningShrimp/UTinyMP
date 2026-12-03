@@ -8,8 +8,12 @@
 
 from __future__ import annotations
 
+import io
 import json
+import urllib.request
+from email.message import Message
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -22,6 +26,40 @@ EXIT_OK = 0
 EXIT_CONFIG = 2
 EXIT_SOURCE = 4
 EXIT_APPROVAL = 6
+
+
+class _FakeHttpResponse:
+    """假 HTTP 响应流：用于测试流式下载与 HEAD 长度探测，不触真实网络。"""
+
+    def __init__(self, body: bytes, *, content_length: int | None = None) -> None:
+        self._stream = io.BytesIO(body)
+        length = len(body) if content_length is None else content_length
+        self.headers = {"Content-Length": str(length)}
+
+    def read(self, size: int = -1) -> bytes:
+        return self._stream.read(size)
+
+    def __enter__(self) -> _FakeHttpResponse:
+        return self
+
+    def __exit__(self, *args: object) -> bool:
+        return False
+
+
+def _patch_http(monkeypatch: pytest.MonkeyPatch, routes: dict[str, bytes]) -> None:
+    """用内存字节流替换 collect._open_url（仅在 _validate_http_source 放行后触发）。"""
+
+    def _fake_open(
+        request_or_url: str | urllib.request.Request, *, timeout: int = collect.HTTP_TIMEOUT_S
+    ) -> _FakeHttpResponse:
+        url = (
+            request_or_url.full_url
+            if isinstance(request_or_url, urllib.request.Request)
+            else str(request_or_url)
+        )
+        return _FakeHttpResponse(routes[url])
+
+    monkeypatch.setattr(collect, "_open_url", _fake_open)
 
 
 def _write_manifest(project_dir: Path, sources: list[dict]) -> Path:
@@ -163,30 +201,123 @@ def test_collect_unreachable_source_exits_4(demo: Path, tmp_path: Path) -> None:
     assert not (demo / "datasets" / "source" / "gone").exists()
 
 
-def test_collect_http_source_downloads_to_source_dir(demo: Path, tmp_path: Path) -> None:
-    """HTTP 来源：流式下载落盘，sha256 对不上就删掉重来。"""
-    payload = tmp_path / "remote.jsonl"
-    payload.write_text('{"messages": [{"role": "user", "content": "hi"}]}\n', encoding="utf-8")
+def test_collect_http_source_downloads_to_source_dir(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP 来源：经 _open_url 流式下载落盘，sha256 对得上即通过。"""
+    url = "https://example.com/remote.jsonl"
+    body = b'{"messages": [{"role": "user", "content": "hi"}]}\n'
+    _patch_http(monkeypatch, {url: body})
     _write_manifest(
         demo,
-        [{"id": "web", "type": "http", "url": payload.as_uri(), "license": "CC-BY-4.0"}],
+        [{"id": "web", "type": "http", "url": url, "license": "CC-BY-4.0"}],
     )
 
     assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
-    assert (demo / "datasets" / "source" / "web" / "remote.jsonl").is_file()
+    saved = demo / "datasets" / "source" / "web" / "remote.jsonl"
+    assert saved.is_file()
+    assert saved.read_bytes() == body
 
 
-def test_collect_http_source_with_wrong_sha256_exits_4(demo: Path, tmp_path: Path) -> None:
+def test_collect_http_source_with_wrong_sha256_exits_4(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """清单里的 sha256 与下载内容不符：删半成品并退 4。"""
-    payload = tmp_path / "remote.jsonl"
-    payload.write_text("{}\n", encoding="utf-8")
+    url = "https://example.com/remote.jsonl"
+    _patch_http(monkeypatch, {url: b"{}\n"})
     _write_manifest(
         demo,
-        [{"id": "web", "type": "http", "url": payload.as_uri(), "sha256": "0" * 64}],
+        [{"id": "web", "type": "http", "url": url, "sha256": "0" * 64}],
     )
 
     assert main(["agent", "data", "demo", "--collect"]) == EXIT_SOURCE
     assert not (demo / "datasets" / "source" / "web" / "remote.jsonl").exists()
+
+
+def test_collect_http_rejects_file_scheme(demo: Path, tmp_path: Path) -> None:
+    """SEC-02：file:// 协议一律拒绝（EXIT_CONFIG），不能绕过本地路径守卫。"""
+    payload = tmp_path / "secret.jsonl"
+    payload.write_text('{"a": 1}\n', encoding="utf-8")
+    manifest = _write_manifest(
+        demo,
+        [{"id": "file_bypass", "type": "http", "url": payload.as_uri()}],
+    )
+    with pytest.raises(FtwError) as caught:
+        collect.collect_sources(demo, manifest)
+    assert caught.value.code == EXIT_CONFIG
+    assert not (demo / "datasets" / "source" / "file_bypass").exists()
+
+
+def test_collect_http_rejects_redirect_to_loopback(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-02：302 跳转到 127.0.0.1 被 _SafeRedirectHandler 拦截，退 EXIT_CONFIG。"""
+
+    class _RedirectToLoopback(urllib.request.HTTPSHandler):
+        def https_open(self, req: urllib.request.Request) -> Any:
+            headers = Message()
+            headers["Location"] = "http://127.0.0.1/internal-secret.jsonl"
+            return self.parent.error("http", req, io.BytesIO(b""), 302, "Found", headers)
+
+    def _open_with_redirect(
+        request_or_url: str | urllib.request.Request, *, timeout: int = collect.HTTP_TIMEOUT_S
+    ) -> Any:
+        opener = urllib.request.build_opener(_RedirectToLoopback(), collect._SafeRedirectHandler())
+        return opener.open(request_or_url, timeout=timeout)
+
+    monkeypatch.setattr(collect, "_open_url", _open_with_redirect)
+    manifest = _write_manifest(
+        demo,
+        [{"id": "redir", "type": "http", "url": "https://example.com/start.jsonl"}],
+    )
+    with pytest.raises(FtwError) as caught:
+        collect.collect_sources(demo, manifest)
+    assert caught.value.code == EXIT_CONFIG
+    assert not (demo / "datasets" / "source" / "redir" / "start.jsonl").exists()
+
+    spec = collect.SourceSpec(
+        id="redir",
+        type="http",
+        origin="https://example.com/start.jsonl",
+        url="https://example.com/start.jsonl",
+    )
+    with pytest.raises(FtwError) as download_caught:
+        collect._collect_http(spec, demo / "datasets" / "source" / "redir", 1024)
+    assert download_caught.value.code == EXIT_CONFIG
+    assert not (demo / "datasets" / "source" / "redir" / "start.jsonl").exists()
+
+
+def test_collect_http_rejects_dns_resolving_to_private_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SEC-02：域名 DNS 解析到回环/私网 IP 时拒绝（防 DNS 重绑定/内网穿透）。"""
+    monkeypatch.setattr(
+        collect.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(2, 1, 6, "", ("127.0.0.1", 0))],
+    )
+    with pytest.raises(FtwError) as caught:
+        collect._validate_http_source("https://rebind.example/data.jsonl")
+    assert caught.value.code == EXIT_CONFIG
+
+
+def test_collect_local_dir_rejects_symlink_to_outside(demo: Path, tmp_path: Path) -> None:
+    """SEC-02：本地目录内含指向工程外的符号链接时直接拒绝，不跟随拷贝。"""
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top-secret\n", encoding="utf-8")
+    folder = demo / "datasets" / "seed" / "mixed"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "ok.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
+    (folder / "leak.jsonl").symlink_to(outside)
+
+    manifest = _write_manifest(
+        demo,
+        [{"id": "mixed", "type": "local", "path": "datasets/seed/mixed"}],
+    )
+    with pytest.raises(FtwError) as caught:
+        collect.collect_sources(demo, manifest)
+    assert caught.value.code == EXIT_CONFIG
+    assert not (demo / "datasets" / "source" / "mixed").exists()
 
 
 def test_collect_modelscope_without_cli_exits_4(
@@ -248,14 +379,14 @@ def _audit_records(demo: Path) -> list[dict]:
 
 
 def test_collect_http_cache_hit_copies_and_records_audit(
-    demo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    demo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """第二次收集命中缓存：不再走下载通路，整份拷进工程，审计行记 cache_hit。"""
-    payload = tmp_path / "cached.jsonl"
-    payload.write_text('{"messages": [{"role": "user", "content": "cache"}]}\n', encoding="utf-8")
+    url = "https://example.com/cached.jsonl"
+    _patch_http(monkeypatch, {url: b'{"messages": [{"role": "user", "content": "cache"}]}\n'})
     _write_manifest(
         demo,
-        [{"id": "web", "type": "http", "url": payload.as_uri(), "license": "CC-BY-4.0"}],
+        [{"id": "web", "type": "http", "url": url, "license": "CC-BY-4.0"}],
     )
     assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
     first_bytes = (demo / "datasets" / "source" / "web" / "cached.jsonl").read_bytes()
@@ -272,13 +403,15 @@ def test_collect_http_cache_hit_copies_and_records_audit(
     assert len(cache_dirs) == 1
 
 
-def test_collect_corrupted_cache_is_re_downloaded(demo: Path, tmp_path: Path) -> None:
-    """缓存文件被改：sha256 校验不过 → 按未命中处理重新下载（file:// 源还在）。"""
-    payload = tmp_path / "fix.jsonl"
-    payload.write_text('{"messages": [{"role": "user", "content": "v1"}]}\n', encoding="utf-8")
+def test_collect_corrupted_cache_is_re_downloaded(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """缓存文件被改：sha256 校验不过 → 按未命中处理重新下载。"""
+    url = "https://example.com/fix.jsonl"
+    _patch_http(monkeypatch, {url: b'{"messages": [{"role": "user", "content": "v1"}]}\n'})
     _write_manifest(
         demo,
-        [{"id": "web", "type": "http", "url": payload.as_uri(), "license": "MIT"}],
+        [{"id": "web", "type": "http", "url": url, "license": "MIT"}],
     )
     assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
     cache_dir = next((demo.parent.parent / "cache" / "datasets").iterdir())

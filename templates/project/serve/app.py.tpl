@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -30,7 +31,9 @@ except ImportError as exc:
     raise SystemExit(10) from exc
 
 ROOT = Path(__file__).resolve().parent.parent
-RECIPE = ROOT / "recipes" / "llamafactory_sft.yaml"
+TRAIN_RECIPE = ROOT / "train" / "recipe.yaml"
+FALLBACK_RECIPE = ROOT / "recipes" / "llamafactory_sft.yaml"
+RECIPE = TRAIN_RECIPE
 # 训练把 adapter 落在 artifacts/adapters/exp-NNN/（每次训练一个目录）；
 # 该目录本身不是 adapter，加载前要先解析到 exp-NNN（resolve_adapter）。
 ADAPTERS = ROOT / "artifacts" / "adapters"
@@ -151,9 +154,35 @@ def resolve_adapter() -> Path | None:
     return None
 
 
-def load(recipe_path: Path) -> tuple[str, str]:
+def resolve_recipe() -> Path:
+    """优先读 train/recipe.yaml，不存在再回退 recipes/llamafactory_sft.yaml。"""
+    if TRAIN_RECIPE.is_file():
+        return TRAIN_RECIPE
+    return FALLBACK_RECIPE
+
+
+def _resolve_model_path(model_id: str) -> str:
+    """优先解析已下载到本地缓存的模型目录，不依赖平台包（G1）。"""
+    local = Path(model_id)
+    if local.exists():
+        return str(local)
+    roots: list[Path] = []
+    env_cache = os.environ.get("MODELSCOPE_CACHE", "").strip()
+    if env_cache:
+        roots.append(Path(env_cache).expanduser())
+    roots.append(Path.home() / ".cache" / "modelscope")
+    for cache_root in roots:
+        for sub in (("hub", "models"), ("hub",), ("models",), ()):
+            candidate = cache_root.joinpath(*sub, model_id)
+            if (candidate / "config.json").is_file():
+                return str(candidate)
+    return model_id
+
+
+def load(recipe_path: Path | None = None) -> tuple[str, str]:
+    target_recipe = recipe_path if recipe_path is not None else resolve_recipe()
     try:
-        recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
+        recipe = yaml.safe_load(target_recipe.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         print(f"读取配方失败：{exc}（退出码 {EXIT_CONFIG}）", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
@@ -163,10 +192,15 @@ def load(recipe_path: Path) -> tuple[str, str]:
         raise SystemExit(EXIT_CONFIG)
 
     adapter = resolve_adapter()
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
+    device = (
+        "cuda"
+        if torch.cuda.is_available()
+        else ("mps" if torch.backends.mps.is_available() else "cpu")
+    )
+    model_path = _resolve_model_path(str(model_id))
     try:
-        tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
-        model = AutoModelForCausalLM.from_pretrained(model_id, trust_remote_code=True)
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_pretrained(model_path, trust_remote_code=True)
         if adapter:
             model = PeftModel.from_pretrained(model, str(adapter))
         model = model.to(device)
@@ -196,7 +230,7 @@ def main() -> int:
         print("缺少 uvicorn：pip install -r requirements.txt（退出码 9）", file=sys.stderr)
         return EXIT_RUNTIME
 
-    model_id, device = load(RECIPE)
+    model_id, device = load(resolve_recipe())
     print(f"serving {model_id} on http://{args.host}:{args.port}（{device}）", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0

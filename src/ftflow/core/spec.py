@@ -79,7 +79,7 @@ class DataSpec(Strict):
 
 
 class Teacher(Strict):
-    provider: Literal["deepseek", "qwen", "openai", "vllm", "ollama"]
+    provider: Literal["deepseek", "qwen", "openai", "anthropic", "vllm", "ollama"]
     model: str
     base_url: str | None = None
     api_key_env: str | None = None
@@ -152,7 +152,10 @@ class AutoFix(Strict):
 class RuntimeSpec(Strict):
     mode: Literal["container", "host"] = "container"
     engine: Literal["podman", "docker"] = "podman"
-    image: str | None = None
+    image: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]*(:[A-Za-z0-9._-]+)?$",
+    )
     image_digest: str | None = None
     # gpu 值会拼进远端 CDI 设备串与 /dev 探测命令（deploy/dispatch → remote.gpu_plan），
     # 边界上只收 all / none / 卡号列表，引号与 shell 元字符在 Spec 层就拒掉。
@@ -263,6 +266,8 @@ ALLOWED_DATA_STEPS = (
 )
 # 首版只承诺 SFT/LoRA/QLoRA + 单机；GRPO/DPO 走 ADR 另立里程碑（PRD §5.3 #1）。
 SUPPORTED_TASKS = ("sft",)
+# 首版仅支持 llamafactory；unsloth 顺延 M8（AGENTS §1.1 / §5.3）。
+SUPPORTED_BACKENDS = ("llamafactory",)
 
 
 def _data_step_errors(project: Project) -> list[SpecError]:
@@ -307,6 +312,16 @@ def _training_errors(project: Project) -> list[SpecError]:
                     message=(
                         f"本版本只支持 task={'/'.join(SUPPORTED_TASKS)}："
                         f"{step.task} 走 ADR 另立里程碑（PRD §5.3 #1）"
+                    ),
+                )
+            )
+        if step.backend not in SUPPORTED_BACKENDS:
+            errors.append(
+                SpecError(
+                    loc=f"/training/steps/{index}/backend",
+                    message=(
+                        f"首版仅支持 backend={'/'.join(SUPPORTED_BACKENDS)}："
+                        f"{step.backend} 归 M8 里程碑"
                     ),
                 )
             )
