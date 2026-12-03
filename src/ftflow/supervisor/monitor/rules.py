@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
+from typing import Any
 
 # 窗口与阈值全部具名常量（AGENTS §4 #5），口径见各行注释。
 OSC_WINDOW = 8        # 震荡窗口：最近 8 个训练 loss 点
@@ -34,7 +35,33 @@ class RuleAlert:
     message: str
     suggestion: str
     dedup_key: str
-    evidence: dict = field(default_factory=dict)
+    evidence: dict[str, Any] = field(default_factory=dict)
+
+
+def _format_value(value: Any) -> str:
+    """将规则证据值转成可读文本，避免 NaN/Inf 直接进 JSON。"""
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+        return f"{value:.6g}"
+    if isinstance(value, list):
+        return "[" + ", ".join(_format_value(item) for item in value) + "]"
+    return str(value)
+
+
+def format_evidence(
+    alert: RuleAlert, *, path: str = "", line: int = 0
+) -> list[dict[str, Any]]:
+    """把 RuleAlert.evidence 转为 ADR-0021 §2 统一的 [{path, line, text}] 列表。"""
+    line_no = max(0, line)
+    if not alert.evidence:
+        return [{"path": path, "line": line_no, "text": alert.message}]
+    summary = "; ".join(
+        f"{key}={_format_value(value)}" for key, value in alert.evidence.items()
+    )
+    return [{"path": path, "line": line_no, "text": summary}]
 
 
 def _finite(values: list[float]) -> list[float]:
@@ -49,12 +76,12 @@ def _median(values: list[float]) -> float:
     return (ordered[middle - 1] + ordered[middle]) / 2
 
 
-def _series(points: list[dict], key: str) -> list[float]:
+def _series(points: list[dict[str, Any]], key: str) -> list[float]:
     """取某键的数值序列；非有限值（NaN/Inf）原样保留，由各规则自己筛。"""
     values: list[float] = []
     for point in points:
         value = point.get(key)
-        if isinstance(value, (int, float)):
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
             values.append(float(value))
     return values
 
@@ -203,7 +230,7 @@ def _tps_drop(tokens_per_s: list[float]) -> RuleAlert | None:
 
 
 def evaluate(
-    points: list[dict],
+    points: list[dict[str, Any]],
     *,
     vram_peak_mib: float | None = None,
     vram_total_mib: float | None = None,

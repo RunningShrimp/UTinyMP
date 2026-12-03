@@ -2,9 +2,9 @@ REQ: REQ-OPS-001, REQ-M1-009
 
 # ADR-0021 统一错误码与 HTTP 映射、执行域事件载荷与审批扩展评估
 
-- 状态：草案 · 待评审（2026-12-03）
+- 状态：已接受（2026-12-03）
 - 决策者：rs + AI 审查
-- 影响范围：`src/ftflow/core/errors.py`、`src/ftflow/api/app.py`（全局错误映射与 `_problem_body`）、`src/ftflow/supervisor/monitor/__init__.py`、`src/ftflow/supervisor/worker.py`、`src/ftflow/core/chat.py`（`approvals` 表演进评估）、`docs/design/architecture.md §9.4`、`docs/design/agent-workflow/09-contracts.md §6/§7`
+- 影响范围：`src/ftflow/core/errors.py`、`src/ftflow/api/app.py`（全局错误映射与 `_problem_body`）、`src/ftflow/supervisor/monitor/{__init__,evaluator,rules}.py`、`src/ftflow/supervisor/worker.py`、`src/ftflow/core/chat.py`（本期 `defer_stop_ddl` 不动冻结 DDL，见 §3）、`docs/design/architecture.md §9.4`、`docs/design/agent-workflow/09-contracts.md §6/§7`
 - 相关：ADR-0014（chat.db）、ADR-0019（`state/signals/` 事件流）、`docs/design/architecture.md §9.4`、`docs/design/agent-workflow/09-contracts.md §6/§7`、AGENTS §2.6 R1/R2/R4/R6、§3.4 #4
 
 ## 背景
@@ -68,7 +68,7 @@ REQ: REQ-OPS-001, REQ-M1-009
 ### 2. 执行域 9 事件载荷形状收口
 
 - **外层信封定型**：正式确认采用**扁平顶层 JSON 行**（与已上线的 `monitor.append_signal` 和 `_collect_job_signals` 一致），每行必填通用头字段：`seq: int`（1 起单调）、`event: str`（9 事件名枚举）、`at: str`（ISO-8601 UTC 秒级）、`job_id: str`、`project: str`；同步更正 ADR-0019 中的 `data` 嵌套示例，零破坏已落盘 `state/signals/*.jsonl`。
-- **Schema 校验位置**：在 `supervisor/monitor/schema.py`（或 `monitor/__init__.py`）以 Pydantic 严格模型定义 9 类事件载荷并在 `append_signal` 前校验；`worker.py` 在 `_note_heal`、`_note_approval` 及重试退避调度点补齐 3 个事件的 `append_signal` 调用。
+- **Schema 校验位置**：在 `src/ftflow/supervisor/monitor/evaluator.py`（并经 `supervisor/monitor/__init__.py` 公开导出）以 Pydantic 严格模型定义 9 类事件载荷（`SIGNAL_MODELS` / `validate_signal`）并在 `append_signal` 写盘前校验；`worker.py` 在 `_note_heal`、`_note_approval` 及重试退避调度点补齐 3 个事件的 `append_signal` 调用。
 
 | `event` | 载荷专有字段（均与通用头 `seq/event/at/job_id/project` 同层） | 发射方 |
 | --- | --- | --- |
@@ -90,10 +90,13 @@ REQ: REQ-OPS-001, REQ-M1-009
 | 紧急止损延迟 | 若所有停止都走卡片，会增加一轮确认延迟 | 人工点按钮或跑 CLI 立即生效 |
 | SQLite 迁移成本 | SQLite 不支持原地修改 `CHECK`，需事务内重建 `approvals` 表并加 `PRAGMA user_version` 版本号 | 零 schema 变更 |
 
-- **推荐裁决（双轨分治 + 有条件扩展）**：
-  1. **确定性人工入口不绕审批卡**：GUI「停止」按钮（带前端确认框）、CLI `ftflow stop <job_id>`、REPL 显式 `/stop` 命令保持直达 `train.stop`，确保紧急止损零延迟。
-  2. **自然语言对话中由 Agent 发起的停止请求**，走 `approvals.kind = 'stop'`（payload：`{job_id, project, status, steps, elapsed_s, checkpoint_latest, grace_s}`，TTL 固定 5 分钟），既守住 R1/R4，又让 CLI `/approve` 与 GUI 审批卡跨端同步留痕。
-  3. **SQLite 无损迁移路径**：在 `core/chat.py` 引入 `PRAGMA user_version`（v1 → v2）：迁移前对 `state/chat.db` 做只读快照备份 `state/chat.db.bak-v1`，在单个 `BEGIN IMMEDIATE` 事务内执行 `PRAGMA foreign_keys = OFF` → `CREATE TABLE approvals_v2 (... kind CHECK (kind IN ('brief','collect','split','deploy','code','heal','stop')) ...)` → `INSERT INTO approvals_v2 SELECT * FROM approvals` → `DROP TABLE approvals` → `ALTER TABLE approvals_v2 RENAME TO approvals` → 重建索引 `idx_approvals_conv_status` → `PRAGMA foreign_key_check` → `PRAGMA user_version = 2`。任意步骤失败自动 `ROLLBACK`，回滚只需还原备份文件。
+- **本期裁决（`defer_stop_ddl`，2026-12-03 已接受）**：
+  1. **暂不动 `chat.db` 冻结 DDL**：保持 `approvals.kind` 既有 6 类约束 `('brief','collect','split','deploy','code','heal')` 不变，不在本期改 `src/ftflow/core/chat.py`；继续以 `src/ftflow/agent/tools.py` 中 `TOOL_TRAIN_STOP` 强制校验 `kind=deploy & payload.action == "stop"`（且 `TOOL_TRAIN_DEPLOY` 拒收 `action == "stop"` 卡片）守住对话侧停训审批边界（R1/R4）。
+  2. **确定性人工入口不绕审批卡**：GUI「停止」按钮（带前端确认框）、CLI `ftflow stop <job_id>`、REPL 显式 `/stop` 命令保持直达 `train.stop`，确保紧急止损零延迟。
+  3. **`kind='stop'` v1→v2 迁移留待后续独立窗口**：待独立数据库迁移窗口启动时，再按以下冻结预案在 `core/chat.py` 落地 `PRAGMA user_version`（v1 → v2）：
+     - 迁移前对 `state/chat.db` 做只读快照备份 `state/chat.db.bak-v1`；
+     - 在单个 `BEGIN IMMEDIATE` 事务内执行 `PRAGMA foreign_keys = OFF` → `CREATE TABLE approvals_v2 (... kind CHECK (kind IN ('brief','collect','split','deploy','code','heal','stop')) ...)` → `INSERT INTO approvals_v2 SELECT * FROM approvals` → `DROP TABLE approvals` → `ALTER TABLE approvals_v2 RENAME TO approvals` → 重建索引 `idx_approvals_conv_status` → `PRAGMA foreign_key_check` → `PRAGMA user_version = 2`；
+     - 任意步骤失败自动 `ROLLBACK`，回滚只需还原备份文件；迁移完成后自然语言对话停训切换为 `approvals.kind = 'stop'`（payload：`{job_id, project, status, steps, elapsed_s, checkpoint_latest, grace_s}`，TTL 固定 5 分钟）。
 
 ### 被否方案
 
@@ -105,10 +108,10 @@ REQ: REQ-OPS-001, REQ-M1-009
 
 - `api/app.py` 后续落地时需补齐契约测试：遍历全部 21 个退出码断言 `(status, type, code)`，并同步更新 `architecture.md §9.4` 与 `09-contracts.md §6/§7`。
 - `worker.py` 接入 3 个自愈/重试事件后，SSE `GET /api/projects/{name}/jobs/{job_id}/events` 即可完整回放全部 9 类执行事件，前端监控与对话回填共享同一事实源。
-- `chat.db` 首次引入 `PRAGMA user_version` 迁移机制后，后续任何列/约束演进均可复用同一幂等迁移骨架。
+- 本期 `defer_stop_ddl` 零风险守住存量 `chat.db` 与 `TOOL_TRAIN_STOP` 审批防线；后续独立迁移窗口首次引入 `PRAGMA user_version` 后，任何列/约束演进均可复用同一幂等迁移骨架。
 
 ## 验收判据（GWT）
 
 1. **REQ-M1-009（错误码统一与 `code` 透出）**：Given 任意路由抛出 `FtwError(code=c)`，When HTTP 返回 Problem Details 响应，Then `status`、`type`、`code` 与本 ADR 统一表逐项一致，且旧客户端忽略 `code` 时零报错。
 2. **REQ-OPS-001（9 事件载荷一致）**：Given 触发里程碑、告警、白名单自愈、白名单外审批、重试与终态，When 读取 `state/signals/{job_id}.jsonl` 并经 `GET .../events` 消费，Then 全部 9 类事件均落盘并通过 Pydantic 载荷校验，且 `rules.py` 告警继续满足零杀进程断言。
-3. **REQ-M1-009（`chat.db` 迁移无损）**：Given 存量 v1 `chat.db` 含 6 类审批记录，When 启动新版本执行迁移，Then 存量行零丢失、`PRAGMA foreign_key_check` 为空、新插入 `kind='stop'` 成功且非法 `kind` 仍被 `CHECK` 拒绝。
+3. **REQ-M1-009（`chat.db` 停训审批边界与后续迁移）**：本期（`defer_stop_ddl`）Given 既有 6 类 `approvals.kind` DDL 不变，When 调用 `TOOL_TRAIN_STOP`，Then 仅已批准且 `kind=deploy & payload.action == "stop"` 的卡片放行，其余返回码 6；后续独立窗口实施 `kind='stop'` 迁移时，Given 存量 v1 `chat.db` 含 6 类审批记录，When 执行迁移，Then 存量行零丢失、`PRAGMA foreign_key_check` 为空、新插入 `kind='stop'` 成功且非法 `kind` 仍被 `CHECK` 拒绝。

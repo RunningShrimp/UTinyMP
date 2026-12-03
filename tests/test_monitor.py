@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
-from ftflow.core import jobs
+from ftflow.core import errors, jobs
 from ftflow.core.workspace import new_project
 from ftflow.supervisor import monitor
 from ftflow.supervisor.monitor import rules
@@ -147,12 +150,14 @@ def test_append_signal_dedup_key_scoped_per_event(tmp_path: Path) -> None:
     moment = datetime(2026, 11, 15, 10, 0, 0, tzinfo=UTC)
     assert monitor.append_signal(
         tmp_path, "job-1", monitor.EVENT_ALERT,
-        {"dedup_key": "loss_swing"}, dedup_key="loss_swing", now=moment,
+        {"signal": "loss_swing", "dedup_key": "loss_swing"},
+        dedup_key="loss_swing", now=moment,
     )
     # 同 dedup_key 不同事件：不互相抑制
     assert monitor.append_signal(
         tmp_path, "job-1", monitor.EVENT_RETRY,
-        {"dedup_key": "loss_swing"}, dedup_key="loss_swing", now=moment,
+        {"attempt": 1, "delay_s": 10, "reason": "瞬时故障重试", "dedup_key": "loss_swing"},
+        dedup_key="loss_swing", now=moment,
     )
 
 
@@ -198,9 +203,6 @@ def test_poll_emits_terminal_once_and_drops_from_tracked(workspace: Path) -> Non
 
 def test_poll_never_signals_processes(workspace: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """REQ-OPS-001：监控检出告警也绝不发信号/杀进程（R1）。"""
-    import os
-    import subprocess
-
     job = _make_running_job(workspace)
     _write_metrics(workspace, job.id, [{"loss": 2.0}, {"loss": 1.0},
                                        {"loss": 2.0}, {"loss": 1.0},
@@ -259,3 +261,248 @@ def test_evaluate_job_detects_overfit_and_spec_progress_milestones_end_to_end(
         monitor.EVENT_JOB_FAILED,
         monitor.EVENT_JOB_LOST,
     }
+
+
+# ---------------------------------------------------------------------------
+# ADR-0021：21 个退出码契约 + 9 类扁平事件载荷校验
+# ---------------------------------------------------------------------------
+
+
+def test_adr0021_exit_codes_and_backward_compatible_aliases() -> None:
+    """REQ-M1-009：core.errors 暴露全部 21 个具名退出码、向后兼容别名与 URN。"""
+    expected = {
+        "EXIT_OK": 0,
+        "EXIT_CONFIG": 2,
+        "EXIT_PARSE": 3,
+        "EXIT_SOURCE": 4,
+        "EXIT_QUALITY_GATE": 5,
+        "EXIT_APPROVAL": 6,
+        "EXIT_RECOVERY": 7,
+        "EXIT_EXPORT": 8,
+        "EXIT_RUNTIME": 9,
+        "EXIT_PREFLIGHT": 10,
+        "EXIT_LEAK": 11,
+        "EXIT_VERIFY": 12,
+        "EXIT_REMOTE_UNREACHABLE": 13,
+        "EXIT_BUDGET": 14,
+        "EXIT_TEACHER": 15,
+        "EXIT_CONTAINER": 16,
+        "EXIT_CONCURRENT": 17,
+        "EXIT_FINGERPRINT": 18,
+        "EXIT_CONVERSATION_NOT_FOUND": 30,
+        "EXIT_INVALID_STATE": 31,
+        "EXIT_APPROVAL_DECIDED": 32,
+    }
+    for name, code in expected.items():
+        assert getattr(errors, name) == code
+    assert len(errors.ALL_EXIT_CODES) == 21
+    assert set(errors.ALL_EXIT_CODES) == set(expected.values())
+    assert errors.EXIT_INTERNAL == errors.EXIT_RUNTIME == 9
+    assert errors.EXIT_NO_RUNTIME == errors.EXIT_CONTAINER == 16
+    assert errors.EXIT_REMOTE_VERIFY == errors.EXIT_FINGERPRINT == 18
+    assert errors.ERROR_SERVICE_UNAVAILABLE == "urn:ftflow:error:service-unavailable"
+
+
+def test_all_nine_exec_signals_persist_and_validate_flat_envelope(workspace: Path) -> None:
+    """REQ-OPS-001 / ADR-0021 §2：全部 9 类执行事件真实落盘且通过扁平载荷校验。"""
+    # 1-3: epoch_done / progress / alert.metric（含 R-OVERFIT 结构化 evidence 列表）
+    job_ok = _make_running_job(workspace, "job-all-ok")
+    _write_metrics(
+        workspace,
+        job_ok.id,
+        [
+            {"loss": 2.0, "epoch": 0.5},
+            {"eval_loss": 1.0, "epoch": 1.0},
+            {"loss": 1.4, "epoch": 1.5},
+            {"eval_loss": 1.1, "epoch": 2.0},
+            {"loss": 0.9, "epoch": 2.5},
+            {"eval_loss": 1.3, "epoch": 3.0},
+        ],
+    )
+    monitor.evaluate_job(workspace, job_ok, epochs=4.0)
+    ok_rows = _signals(workspace, job_ok.id)
+    epoch_row = next(r for r in ok_rows if r["event"] == monitor.EVENT_MILESTONE_EPOCH)
+    assert epoch_row["project"] == "demo"
+    assert epoch_row["epoch"] == 3
+    assert epoch_row["epoch_float"] == 3.0
+    assert epoch_row["total_epochs"] == 4.0
+    assert epoch_row["loss"] == 0.9
+    assert epoch_row["eval_loss"] == 1.3
+
+    progress_rows = [r for r in ok_rows if r["event"] == monitor.EVENT_MILESTONE_PROGRESS]
+    assert [r["pct"] for r in progress_rows] == [25, 50, 75]
+    assert all(r["project"] == "demo" for r in progress_rows)
+
+    alert_row = next(r for r in ok_rows if r["event"] == monitor.EVENT_ALERT)
+    assert alert_row["project"] == "demo"
+    assert alert_row["rule_id"] == "R-OVERFIT"
+    assert alert_row["signal"] == "eval_rising"
+    assert alert_row["severity"] == "warn"
+    assert alert_row["message"]
+    assert alert_row["suggestion"]
+    assert alert_row["dedup_key"] == "eval_rising"
+    assert isinstance(alert_row["evidence"], list) and alert_row["evidence"]
+    ev0 = alert_row["evidence"][0]
+    assert ev0["path"] == job_ok.log_path
+    assert ev0["line"] == 6
+    assert "eval_last3=" in ev0["text"]
+
+    # 4-6: heal.applied / heal.approval_required / retry.scheduled 直接落盘校验
+    assert monitor.append_signal(
+        workspace,
+        job_ok.id,
+        monitor.EVENT_HEAL_APPLIED,
+        {
+            "plan": [{"field": "batch_size", "before": 8, "after": 4, "reason": "减半"}],
+            "recovery_ref": "experiments/exp-001/recovery.json",
+        },
+        project="demo",
+    )
+    assert monitor.append_signal(
+        workspace,
+        job_ok.id,
+        monitor.EVENT_HEAL_APPROVAL,
+        {
+            "reason": "白名单已用尽",
+            "plan": [],
+            "findings": [
+                {
+                    "id": "F-001",
+                    "signal": "oom",
+                    "severity": "error",
+                    "evidence": [
+                        {"path": job_ok.log_path, "line": 6, "text": "CUDA out of memory"}
+                    ],
+                    "conclusion": "白名单用尽",
+                    "action_taken": [],
+                    "suggestion": "改模型或精度",
+                    "at": "2026-12-03T00:00:00+00:00",
+                }
+            ],
+            "recovery_ref": "experiments/exp-001/recovery.json",
+            "approval_id": None,
+        },
+        project="demo",
+    )
+    assert monitor.append_signal(
+        workspace,
+        job_ok.id,
+        monitor.EVENT_RETRY,
+        {"attempt": 1, "delay_s": 10, "reason": "第 1/3 次重启（退出码 9）"},
+        project="demo",
+    )
+
+    # 7-9: job.finished / job.failed / job.lost 经 poll 补发
+    job_fail = _make_running_job(workspace, "job-all-fail")
+    job_lost = _make_running_job(workspace, "job-all-lost")
+    monitor.poll(workspace)
+    jobs.mark_finished(workspace, job_ok.id, 0)
+    jobs.mark_finished(workspace, job_fail.id, 9)
+    jobs.mark_lost(workspace, job_lost.id, "60s 无心跳")
+    result = monitor.poll(workspace)
+    assert result["terminals"] == 3
+
+    all_rows = (
+        _signals(workspace, job_ok.id)
+        + _signals(workspace, job_fail.id)
+        + _signals(workspace, job_lost.id)
+    )
+    seen_events = {row["event"] for row in all_rows}
+    assert seen_events == set(monitor.ALL_SIGNAL_EVENTS)
+    for row in all_rows:
+        validated = monitor.validate_signal(row)
+        assert {"seq", "event", "at", "job_id", "project"} <= set(validated.keys())
+        assert validated["project"] == "demo"
+
+    fin = next(
+        r for r in _signals(workspace, job_ok.id) if r["event"] == monitor.EVENT_JOB_FINISHED
+    )
+    assert fin["status"] == "succeeded" and fin["exit_code"] == 0
+    assert fin["summary_ref"] == "experiments/exp-001/summary.json"
+
+    fail = next(
+        r for r in _signals(workspace, job_fail.id) if r["event"] == monitor.EVENT_JOB_FAILED
+    )
+    assert fail["status"] == "failed" and fail["exit_code"] == 9
+    assert fail["error_ref"] == "experiments/exp-001/error.json"
+
+    lost = next(
+        r for r in _signals(workspace, job_lost.id) if r["event"] == monitor.EVENT_JOB_LOST
+    )
+    assert lost["status"] == "lost" and lost["reason"]
+
+
+def test_nan_loss_and_vram_alert_emit_valid_json_evidence_list(workspace: Path) -> None:
+    """NaN loss 与 VRAM 预警的 evidence 转为合法 JSON 列表，不向 JSONL 写入裸 NaN。"""
+    job = _make_running_job(workspace, "job-nan-vram")
+    _write_metrics(workspace, job.id, [{"loss": 1.0}] * 4 + [{"loss": "nan"}])
+    vram_file = workspace / "projects" / "demo" / "experiments" / "exp-001" / "vram.json"
+    vram_file.parent.mkdir(parents=True, exist_ok=True)
+    vram_file.write_text(json.dumps({"peak_mib": 9500}), encoding="utf-8")
+
+    monitor.evaluate_job(workspace, job, vram_total_mib=10000.0)
+    raw_lines = monitor.signals_path(workspace, job.id).read_text(encoding="utf-8").splitlines()
+    # 严格 RFC 8259 解析：拒绝裸 NaN/Infinity 常量
+    rows = [
+        json.loads(
+            line,
+            parse_constant=lambda const: (_ for _ in ()).throw(
+                AssertionError(f"JSONL 含非标准常量：{const}")
+            ),
+        )
+        for line in raw_lines
+    ]
+    by_rule = {r["rule_id"]: r for r in rows if r["event"] == monitor.EVENT_ALERT}
+    assert set(by_rule) >= {"R-NAN-LOSS", "R-VRAM-PRE"}
+    assert by_rule["R-NAN-LOSS"]["evidence"][0]["path"] == job.log_path
+    assert "nan" in by_rule["R-NAN-LOSS"]["evidence"][0]["text"]
+    assert by_rule["R-VRAM-PRE"]["evidence"][0]["path"].endswith("vram.json")
+    assert by_rule["R-VRAM-PRE"]["evidence"][0]["line"] == 1
+    for row in rows:
+        monitor.validate_signal(row)
+    # rules.RuleAlert.evidence 仍保持 dict 向后兼容
+    direct = rules.evaluate([{"loss": 1.0}] * 4 + [{"loss": float("nan")}])
+    assert isinstance(direct[0].evidence, dict)
+
+
+def test_append_signal_rejects_unknown_event_and_invalid_payload(tmp_path: Path) -> None:
+    """ADR-0021 §2：未知事件名与非法字段在写盘前被拒绝，不留脏行。"""
+    with pytest.raises(ValueError, match="未知执行域事件"):
+        monitor.append_signal(tmp_path, "job-bad", "train.unknown", {})
+
+    with pytest.raises(ValidationError):
+        monitor.append_signal(tmp_path, "job-bad", monitor.EVENT_MILESTONE_PROGRESS, {"pct": 40})
+
+    with pytest.raises(ValidationError):
+        monitor.append_signal(
+            tmp_path,
+            "job-bad",
+            monitor.EVENT_ALERT,
+            {"signal": "loss_swing", "severity": "fatal"},
+        )
+
+    with pytest.raises(ValidationError):
+        monitor.append_signal(
+            tmp_path,
+            "job-bad",
+            monitor.EVENT_ALERT,
+            {"signal": "loss_swing", "evidence": {"window": [1.0]}},
+        )
+
+    with pytest.raises(ValidationError):
+        monitor.append_signal(
+            tmp_path,
+            "job-bad",
+            monitor.EVENT_JOB_FINISHED,
+            {"status": "succeeded", "exit_code": 1},
+        )
+
+    with pytest.raises(ValidationError):
+        monitor.append_signal(
+            tmp_path,
+            "job-bad",
+            monitor.EVENT_RETRY,
+            {"attempt": 0, "delay_s": -1, "reason": "bad"},
+        )
+
+    assert not monitor.signals_path(tmp_path, "job-bad").exists()

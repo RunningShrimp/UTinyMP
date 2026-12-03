@@ -1,7 +1,7 @@
 # 09 · 对话式训练工作流 · 接口与数据契约细化稿
 
 > 日期 2026-11-12｜状态：~~设计稿 · 待评审~~ → 已评审收口（2026-11-13）｜上游：[00-overview.md](00-overview.md)（§4 为契约基线）、[01-conversation.md](01-conversation.md)、[05-ops.md](05-ops.md)
-> 2026-11-15 复核：§5 末尾的 `POST /projects/{name}/deploy` 请求/响应示例为**待实现口径（11d 接线批）**，`api/app.py` 44 条路由中尚无该路由；本文件不新建路由、不改既有路由字符串。
+> ~~2026-11-15 复核：§5 末尾的 `POST /projects/{name}/deploy` 请求/响应示例为**待实现口径（11d 接线批）**，`api/app.py` 44 条路由中尚无该路由~~ → 2026-12-03 复核：11d 执行域三条路由（`GET /api/projects/{name}/jobs/{job_id}/events`、`POST /api/projects/{name}/jobs/{job_id}/heal/decision`、`POST /api/projects/{name}/deploy`）已于 `src/ftflow/api/routes_ops.py` 接线并上线；统一错误码与执行域 9 事件扁平载荷同步收口至 [ADR-0021](../../adr/0021-unified-error-codes-and-exec-events.md)。
 > 格式对齐：Problem Details 与 SSE 照 `src/ftflow/api/app.py`；CLI 信封 `{ok, code, message, hint, data}` 照 `src/ftflow/cli/main.py`；DDL/幂等表/审计行范式照 `src/ftflow/core/jobs.py`。公共契约（schema、事件名、错误码）只在本文件一处定义，实现后进 OpenAPI/schema 快照测试。
 
 ## 0 对总览的修订
@@ -13,7 +13,7 @@
 | 3 | SSE 帧引入标准 `event:`/`id:` 头，扩展 `app.py` 现行 `_sse`（仅 `data:` 行）；既有日志流帧**不变** | 13 个事件名靠 `event:` 区分，前端不必解析载荷判型 |
 | 4 | `FtwError` 新增会话域码 30/31/32 与三个专用 URN（仿 host-key 专用 URN 先例） | 现有 PROBLEM_TYPES 按状态码分类，会话域需要稳定类别 |
 | 5 | `content_json` 只存协议对象的 `content` 字段；`{seq, role, type, content, refs, ts}` 是 Repository 拼装的协议视图，不是存储视图 | 01 §3.2 的统一形状按列拆存后避免 seq/时间双写 |
-| 6 | 项目部署预检失败（码 10）HTTP 映射 **422 + `checks[]` 扩展字段**；远端环境预检沿既有 `_target_failure` → 507 | 预检结果是字段级可修复清单，属 validation 语义；**未实现 / 11d 接线批**：`POST /projects/{name}/deploy` 生产零接线，`422 + checks[]` 属待实现口径，现行 507 为既有远端预检 |
+| 6 | 项目部署预检失败（码 10）HTTP 映射 **422 + `checks[]` 扩展字段**；远端环境预检沿既有 `target_failure` → 507 | 预检结果是字段级可修复清单，属 validation 语义；~~**未实现 / 11d 接线批**：`POST /projects/{name}/deploy` 生产零接线~~ → 已上线（`src/ftflow/api/routes_ops.py`，2026-12-03 复核；同步收口见 ADR-0021 §1） |
 
 ## 1 chat.db 完整 DDL（`<workspace>/state/chat.db`，SQLite WAL）
 
@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS chat_events (     -- 审计行即 SSE 事件日志，
 CREATE INDEX IF NOT EXISTS idx_chat_events_conv_seq ON chat_events (conversation_id, seq);
 ```
 
-**迁移策略**：chat.db 随 11e 首次交付创建，无存量库，无迁移负担——四个 `CREATE TABLE IF NOT EXISTS` 即全量 schema；后续加列走 `jobs.MIGRATIONS` 同款 `PRAGMA table_info` + `ALTER TABLE ADD COLUMN`（SQLite ADD COLUMN 必须带默认值）。不并入 jobs.db（总览开放问题 #2 按独立落地）；删 chat.db 只重置会话域，各阶段产物是文件即事实源（总览 §4.1），不受影响。
+**迁移策略**：chat.db 随 11e 首次交付创建，无存量库，无迁移负担——四个 `CREATE TABLE IF NOT EXISTS` 即全量 schema；后续加列走 `jobs.MIGRATIONS` 同款 `PRAGMA table_info` + `ALTER TABLE ADD COLUMN`（SQLite ADD COLUMN 必须带默认值）。按 [ADR-0021](../../adr/0021-unified-error-codes-and-exec-events.md) §3（`defer_stop_ddl`，2026-12-03），本期暂不动冻结 DDL，保持 `approvals.kind` 6 类约束 + `TOOL_TRAIN_STOP` 强制 `kind=deploy & payload.action == "stop"` 校验，`kind='stop'` v1→v2 迁移留待后续独立窗口。不并入 jobs.db（总览开放问题 #2 按独立落地）；删 chat.db 只重置会话域，各阶段产物是文件即事实源（总览 §4.1），不受影响。
 
 ## 2 messages.content_json 的 JSON Schema
 
@@ -227,24 +227,24 @@ Idempotency-Key: apr-9f3c21ab-decide
  "instance": "/api/conversations/conv-20261112-100001-0a3f/approvals/apr-9f3c21ab"}
 ```
 
-SSE 订阅见 §6。**deploy 幂等 —— 未实现 / 11d 接线批**：以下整段 `POST /api/projects/{name}/deploy` 请求/响应示例是**待实现口径，不是现行 API 契约**（2026-11-15 复核：`api/app.py` 44 条路由中无该路由；`GET .../jobs/{job_id}/events` 与 `POST .../heal/decision` 同样未接线，见 `10-plan-m1.md` §5 的 11d backlog 第 2/5/6 条）。`deploy/orchestrate.py` 的六项预检与幂等派发是 `05-ops.md` §2 已声明的分期交付「11d 接线批」，生产零接线；唯一含 deploy 的现存路由是 `POST /api/targets/{alias}/deploy`（装 agent），语义不同。本节不新建路由、不改既有路由字符串。
+SSE 订阅见 §6。**deploy 幂等（11d 已上线，`src/ftflow/api/routes_ops.py`）**：~~未实现 / 11d 接线批~~ → 2026-12-03 复核：`POST /api/projects/{name}/deploy`、`GET /api/projects/{name}/jobs/{job_id}/events` 与 `POST /api/projects/{name}/jobs/{job_id}/heal/decision` 三条执行域路由均已于 `src/ftflow/api/routes_ops.py` 接线并上线（同键重放与首次派发均返回 `202`，重放带 `replayed: true` 与同一 `job_id`；另 `POST /api/targets/{alias}/deploy` 为远端装 agent 路由，语义独立）。
 
 ```http
 POST /api/projects/cls-addr/deploy HTTP/1.1
 Idempotency-Key: deploy-cls-addr-local-01
 
-{"target": "local", "container": true}
+{"target": "local", "unit": "auto"}
 ```
 
 ```json
 // 202 首次
-{"job": {"id": "job-20261112-100500-77c1", "status": "queued"}, "replayed": false,
+{"job_id": "job-20261112-100500-77c1", "replayed": false,
  "command": "…", "preflight": [{"code": "ENGINE", "ok": true, "message": "llamafactory 0.9.5"}],
- "cli": "ftflow train cls-addr --detach"}
+ "cli": "ftflow train cls-addr --target local"}
 
-// 200 同键重放（REQ-OPS-005：replayed=true 且同一 job_id，不起第二个训练）
-{"job": {"id": "job-20261112-100500-77c1"}, "replayed": true,
- "cli": "ftflow train cls-addr --detach"}
+// 202 同键重放（REQ-OPS-005：replayed=true 且同一 job_id，不起第二个训练）
+{"job_id": "job-20261112-100500-77c1", "replayed": true,
+ "cli": "ftflow train cls-addr --target local"}
 
 // 409 同键在处理中（沿 start_run 原文）
 {"type": "urn:ftflow:error:conflict", "title": "请求冲突", "status": 409,
@@ -254,10 +254,10 @@ Idempotency-Key: deploy-cls-addr-local-01
 // 409 同工程已有 running/lost Job（码 17，R6）
 {"type": "urn:ftflow:error:conflict", "title": "请求冲突", "status": 409,
  "detail": "工程 cls-addr 已有在跑任务 job-20261112-100500-77c1（running），GPU 训练独占",
- "instance": "/api/projects/cls-addr/deploy"}
+ "instance": "/api/projects/cls-addr/deploy", "code": 17}
 ```
 
-> 以上 202/200/409 响应均为「未实现 / 11d 接线批」的待实现口径；现行 `api/app.py` 无可调用的 `/projects/{name}/deploy` 路由。
+> 以上 11d 执行域三条路由（`POST /deploy`、`GET /jobs/{job_id}/events`、`POST /jobs/{job_id}/heal/decision`）均已上线，由 `src/ftflow/api/routes_ops.py` 承载，回归测试见 `tests/test_api_ops.py`。
 
 ## 6 SSE 事件帧
 
@@ -282,42 +282,49 @@ data: {"seq": 12, "role": "approval", "type": "approval", "content": {"approval_
 
 注意：SSE 帧 `id`（chat_events.seq）与消息 `data.seq`（messages.seq）是**两个独立计数器**，数值无对应关系，勿混用。
 
-**执行流** `GET /api/projects/{name}/jobs/{job_id}/events`（05 §3.2）：读 `state/signals/{job_id}.jsonl`，`id` = 行号（1 起）。九个事件：
+**执行流** `GET /api/projects/{name}/jobs/{job_id}/events`（11d 已上线于 `src/ftflow/api/routes_ops.py`；载荷契约见 [ADR-0021](../../adr/0021-unified-error-codes-and-exec-events.md) §2）：读 `state/signals/{job_id}.jsonl`，`id` = `seq`（1 起单调）。每行 JSONL 为**扁平顶层对象**，均含通用头 `seq: int`、`event: str`、`at: str`（ISO-8601 UTC）、`job_id: str`、`project: str`，并在 `src/ftflow/supervisor/monitor/evaluator.py`（`SIGNAL_MODELS` / `validate_signal`）写盘前逐条做 Pydantic 严格校验。九个事件专有字段如下（与通用头同层）：
 
-| event | data |
-| --- | --- |
-| `train.milestone.epoch_done` | `{job_id, project, epoch, total_epochs, loss?, eval_loss?, at}` |
-| `train.milestone.progress` | `{job_id, project, pct: 25\|50\|75, at}`（仅三档） |
-| `train.alert.metric` | `{job_id, signal, severity, evidence: [{path, line, text}], suggestion, dedup_key}`（对话侧 10 分钟抑制） |
-| `train.heal.applied` | `{job_id, plan: [{field, before, after}], recovery_ref, at}` |
-| `train.heal.approval_required` | `{job_id, findings: [Finding], reason, approval_id}` |
-| `train.retry.scheduled` | `{job_id, attempt, delay_s: 10\|30\|60, reason}` |
-| `job.finished` | `{job_id, project, exit_code: 0, summary_ref}` |
-| `job.failed` | `{job_id, project, exit_code, error_ref}` |
-| `job.lost` | `{job_id, project, reason}` |
+| event | 载荷专有字段（与通用头 `seq/event/at/job_id/project` 同层） | 发射方 |
+| --- | --- | --- |
+| `train.milestone.epoch_done` | `epoch: int`, `epoch_float: float`, `total_epochs: float \| None`, `loss: float \| None`, `eval_loss: float \| None` | `monitor.evaluate_job` |
+| `train.milestone.progress` | `pct: 25 \| 50 \| 75`（仅三档） | `monitor.evaluate_job` |
+| `train.alert.metric` | `rule_id: str`, `signal: str`, `severity: "warn" \| "error"`, `message: str`, `suggestion: str`, `dedup_key: str`, `evidence: list[{path, line, text}]`（对话侧 10 分钟抑制） | `monitor.evaluate_job` |
+| `train.heal.applied` | `plan: list[{field, before, after, reason}]`, `recovery_ref: str` | `worker._note_heal` |
+| `train.heal.approval_required` | `reason: str`, `plan: list[{field, before, after, reason?}]`, `findings: list[Finding]`, `recovery_ref: str`, `approval_id: str \| None` | `worker._note_approval` |
+| `train.retry.scheduled` | `attempt: int`, `delay_s: int`, `reason: str` | `worker._run_with_restart` |
+| `job.finished` | `status: "succeeded"`, `exit_code: 0`, `summary_ref: str` | `monitor.poll` |
+| `job.failed` | `status: "failed"`, `exit_code: int \| None`, `error_ref: str` | `monitor.poll` |
+| `job.lost` | `status: "lost"`, `reason: str` | `monitor.poll` |
 
-**Last-Event-ID 补发语义**（两条流同规）：重连带 `Last-Event-ID: <id>`，服务端重放该会话/任务中 `id > Last-Event-ID` 的全部事件（升序、不重复），补完转增量轮询（0.5s，节奏同 `_stream_log`）；无头或 0 → 全量重放。事件**先落库/落 jsonl 后推流**，SSE 只是文件的投影，断线不丢。心跳 `: ping` 注释帧 15s；终态帧（`chat.state.changed`→done/failed/cancelled，或 job 三终态之一）发出即收流。
+**Last-Event-ID 补发语义**（两条流同规）：重连带 `Last-Event-ID: <id>`（HTTP 头优先于 query `last_event_id`），服务端重放该会话/任务中 `id > Last-Event-ID` 的全部事件（升序、不重复），补完转增量轮询（0.5s，节奏同 `_stream_log`）；无头或 0 → 全量重放。事件**先落库/落 jsonl 后推流**，SSE 只是文件的投影，断线不丢。心跳 `: ping` 注释帧 15s；终态帧（`chat.state.changed`→done/failed/cancelled，或 job 三终态之一）发出即收流。
 
-## 7 错误码表（CLI 信封 `{ok, code, message, hint, data}`；HTTP 走 Problem Details）
+## 7 错误码表（唯一事实源：[ADR-0021](../../adr/0021-unified-error-codes-and-exec-events.md) 与 `src/ftflow/core/errors.py`）
 
-| 码 | 语义 | HTTP | type URN | CLI 信封示例（message / hint） |
-| --- | --- | --- | --- | --- |
-| 0 | 成功 | 200/201/202 | — | ok=true |
-| 3 | 审计解析失败 | 422 | validation | 「无法核查重叠」/「先跑 ftflow run 建数据」 |
-| 5 | 质量门未过 | 422 | validation | 「质量门未过」/「看 reports/data_quality.json」 |
-| 6 | 需审批（R4） | 409 | `urn:ftflow:error:approval-required`（新增专用 URN） | 「需人工批准」/「在对话卡片批准或 --yes」 |
-| 9 | 内部错误 | 500 | internal | 「内部错误」/ — |
-| 10 | 起跑/部署预检不过 | 422（deploy 域，扩展字段 `checks[]`；远端环境预检沿既有 507，修订 #6） | validation | 「预检未过」/「按 checks 逐项修复」 |
-| 11 | 泄漏审计不过（R2，fail-closed） | 409 | conflict | 「评测集泄漏」/「修数据后重跑」 |
-| 12 | verify 契约破坏 | 422 | validation | 「验收未过」/「ftflow verify <name>」 |
-| 13 | 远端不可达 | 502 | upstream | 「远端不可达」/「ftflow target status」 |
-| 14 | 预算超限 | 422 | validation | 「预算超限」/「调 Spec 预算」 |
-| 15 | 教师失败 | 502 | upstream | 「教师调用失败」/「看 distill traces」 |
-| 17 | 同工程并发（R6） | 409 | conflict | 「已有在跑任务」/「先 stop 或等终态」 |
-| 18 | 指纹/版本不符 | 502 | upstream（host-key 类用既有 `ERROR_HOST_KEY_*` URN） | 「指纹不符」/「人工核对后 --accept-new-host-key」 |
-| **30** | 会话不存在 | 404 | `urn:ftflow:error:conversation-not-found` | ok=false，「会话不存在：{cid}」/「ftflow chat list 查看」 |
-| **31** | 会话状态不允许该动作 | 409 | `urn:ftflow:error:invalid-state` | 「当前状态 {state} 不允许 {action}」/「按状态机推进」 |
-| **32** | 审批已决策/已过期 | 409 | `urn:ftflow:error:approval-decided` | 「审批已 {status}」/「不可重复决策」 |
+CLI 信封输出 `{ok, code, message, hint, data}`；HTTP 走 RFC 9457 Problem Details（由 `FtwError` 转换出的响应一律附带整数扩展字段 `"code": exc.code`，与下表及 CLI 退出码一致；纯 HTTP 协议错省略 `code`）。与 `docs/design/architecture.md §9.4` 保持完全一致。
+
+| 码 | 常量名 | 语义 | 统一 HTTP | Problem `type` URN | CLI 信封示例（message / hint） |
+| --- | --- | --- | --- | --- | --- |
+| 0 | `EXIT_OK` | 成功 | 200 / 201 / 202 | — | ok=true |
+| 2 | `EXIT_CONFIG` | 配置或 Spec 校验错误 | 422（`IdempotencyConflictError` 特例 409） | `urn:ftflow:error:validation` | 「配置或参数非法」/「按字段错误修复」 |
+| 3 | `EXIT_PARSE` | 数据/审计解析失败 | 422 | `urn:ftflow:error:validation` | 「无法核查重叠」/「先跑 ftflow run 建数据」 |
+| 4 | `EXIT_SOURCE` | 数据/模型来源不可达 | 502 | `urn:ftflow:error:upstream` | 「数据源不可达」/「检查路径或网络」 |
+| 5 | `EXIT_QUALITY_GATE` | 数据质量门未过 | 422 | `urn:ftflow:error:validation` | 「质量门未过」/「看 reports/data_quality.json」 |
+| 6 | `EXIT_APPROVAL` | 需要人工审批（R4） | 409 | `urn:ftflow:error:approval-required` | 「需人工批准」/「在对话卡片批准或 --yes」 |
+| 7 | `EXIT_RECOVERY` | 恢复/续训兼容性错误 | 409 | `urn:ftflow:error:conflict` | 「checkpoint 不兼容」/「核对原配置或新起训练」 |
+| 8 | `EXIT_EXPORT` | 导出失败 | 409 / 422 | `urn:ftflow:error:conflict` | 「导出目标非空或不可写」/「换空目录重试」 |
+| 9 | `EXIT_RUNTIME`（别名 `EXIT_INTERNAL`） | 内部/运行失败（含 OOM） | 500 | `urn:ftflow:error:internal` | 「内部错误」/ — |
+| 10 | `EXIT_PREFLIGHT` | 起跑/部署预检不过 | 422（附 `checks[]`；远端空间不足 507，修订 #6） | `urn:ftflow:error:validation` | 「预检未过」/「按 checks 逐项修复」 |
+| 11 | `EXIT_LEAK` | 评测集泄漏/缺分片（R2，fail-closed） | 409 | `urn:ftflow:error:conflict` | 「评测集泄漏」/「修数据后重跑」 |
+| 12 | `EXIT_VERIFY` | 生成物契约 G1–G5 破坏 | 422 | `urn:ftflow:error:validation` | 「验收未过」/「ftflow verify <name>」 |
+| 13 | `EXIT_REMOTE_UNREACHABLE` | 远端主机不可达 | 502 | `urn:ftflow:error:upstream` | 「远端不可达」/「ftflow target status」 |
+| 14 | `EXIT_BUDGET` | 蒸馏预算超限 | 422 | `urn:ftflow:error:validation` | 「预算超限」/「调 Spec 预算」 |
+| 15 | `EXIT_TEACHER` | 教师 API 调用失败 | 502 | `urn:ftflow:error:upstream` | 「教师调用失败」/「看 distill traces」 |
+| 16 | `EXIT_CONTAINER`（别名 `EXIT_NO_RUNTIME`） | 容器运行时不可用 | 503 | `urn:ftflow:error:service-unavailable` | 「容器运行时不可用」/「检查 Podman 与镜像」 |
+| 17 | `EXIT_CONCURRENT` | 同工程/GPU 并发冲突（R6） | 409 | `urn:ftflow:error:conflict` | 「已有在跑任务」/「先 stop 或等终态」 |
+| 18 | `EXIT_FINGERPRINT`（别名 `EXIT_REMOTE_VERIFY`） | 指纹/版本不符 | 502 | `urn:ftflow:error:upstream`（host-key 类细分 `ERROR_HOST_KEY_*` URN） | 「指纹不符」/「人工核对后 --accept-new-host-key」 |
+| **30** | `EXIT_CONVERSATION_NOT_FOUND` | 会话或审批不存在 | 404 | `urn:ftflow:error:conversation-not-found` | ok=false，「会话不存在：{cid}」/「ftflow chat list 查看」 |
+| **31** | `EXIT_INVALID_STATE` | 会话状态不允许该动作 | 409 | `urn:ftflow:error:invalid-state` | 「当前状态 {state} 不允许 {action}」/「按状态机推进」 |
+| **32** | `EXIT_APPROVAL_DECIDED` | 审批已决策/已过期 | 409 | `urn:ftflow:error:approval-decided` | 「审批已 {status}」/「不可重复决策」 |
 
 会话域三码仅用于会话资源（conversations/messages/approvals）；job 不存在仍沿既有 FtwError → 404，不占用 30。
 

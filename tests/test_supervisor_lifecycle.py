@@ -16,7 +16,7 @@ import yaml
 from ftflow.core import jobs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.workspace import init_workspace, new_project
-from ftflow.supervisor import service, worker
+from ftflow.supervisor import monitor, service, worker
 from ftflow.supervisor.worker import _should_retry
 
 
@@ -91,6 +91,16 @@ def test_restart_policy_retries_with_backoff(tmp_path: Path) -> None:
     restarts = [event for event in events if event["actor"] == jobs.ACTOR_SUPERVISOR]
     assert any("重启" in (event["reason"] or "") for event in restarts)
     assert any(event["detail"].get("backoff_s") == 0 for event in restarts if event["detail"])
+
+    # ADR-0021 §2：重试退避调度点发射 train.retry.scheduled 信号并落盘
+    signals = monitor.read_signals(root, job.id)
+    retry_signals = [row for row in signals if row["event"] == monitor.EVENT_RETRY]
+    assert len(retry_signals) == 1
+    retry_sig = monitor.validate_signal(retry_signals[0])
+    assert retry_sig["project"] == "demo"
+    assert retry_sig["attempt"] == 1
+    assert retry_sig["delay_s"] == 0
+    assert "9" in retry_sig["reason"]
 
 
 def test_input_error_fails_without_restart(tmp_path: Path) -> None:

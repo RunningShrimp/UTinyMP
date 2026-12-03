@@ -83,7 +83,7 @@ def build_router(ctx: AppContext) -> APIRouter:
             )
         except FtwError as exc:
             status = 409 if "已存在" in str(exc) else 422
-            return problem_response(request, status, scrub(root, str(exc)))
+            return problem_response(request, status, scrub(root, str(exc)), code=exc.code)
         return JSONResponse(status_code=201, content=_public_target(payload.alias, record))
 
     @router.delete(f"{API_PREFIX}/targets/{{alias}}")
@@ -91,7 +91,7 @@ def build_router(ctx: AppContext) -> APIRouter:
         try:
             remote.remove_remote(root, alias)
         except FtwError as exc:
-            return problem_response(request, 404, scrub(root, str(exc)))
+            return problem_response(request, 404, scrub(root, str(exc)), code=exc.code)
         return JSONResponse(status_code=200, content={"alias": alias, "removed": True})
 
     @router.post(f"{API_PREFIX}/targets/{{alias}}/test")

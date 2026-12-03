@@ -14,16 +14,21 @@ tests/test_monitor.py（REQ-OPS-001）。
 from __future__ import annotations
 
 import json
+import math
 import sys
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Final, Literal
+
+from pydantic import Field
 
 from ftflow.adapters import llamafactory
 from ftflow.core import jobs, runner, vram
+from ftflow.core.chat import Finding, FindingEvidence
 from ftflow.core.errors import FtwError
 from ftflow.core.hardware import load_cached
-from ftflow.core.spec import load_project
+from ftflow.core.spec import Strict, load_project
 from ftflow.supervisor.monitor import rules
 
 SIGNALS_DIR = "state/signals"
@@ -34,16 +39,151 @@ SIGNAL_SUPPRESS_S = 600
 # 进度里程碑只报这三档（05 §3.2：progress 仅 25/50/75）。
 PROGRESS_PCTS = (25, 50, 75)
 
-EVENT_MILESTONE_EPOCH = "train.milestone.epoch_done"
-EVENT_MILESTONE_PROGRESS = "train.milestone.progress"
-EVENT_ALERT = "train.alert.metric"
-EVENT_HEAL_APPLIED = "train.heal.applied"
-EVENT_HEAL_APPROVAL = "train.heal.approval_required"
-EVENT_RETRY = "train.retry.scheduled"
-EVENT_JOB_FINISHED = "job.finished"
-EVENT_JOB_FAILED = "job.failed"
-EVENT_JOB_LOST = "job.lost"
+EVENT_MILESTONE_EPOCH: Final = "train.milestone.epoch_done"
+EVENT_MILESTONE_PROGRESS: Final = "train.milestone.progress"
+EVENT_ALERT: Final = "train.alert.metric"
+EVENT_HEAL_APPLIED: Final = "train.heal.applied"
+EVENT_HEAL_APPROVAL: Final = "train.heal.approval_required"
+EVENT_RETRY: Final = "train.retry.scheduled"
+EVENT_JOB_FINISHED: Final = "job.finished"
+EVENT_JOB_FAILED: Final = "job.failed"
+EVENT_JOB_LOST: Final = "job.lost"
 JOB_TERMINAL_EVENTS = (EVENT_JOB_FINISHED, EVENT_JOB_FAILED, EVENT_JOB_LOST)
+
+# 规则 ID → 用于日志行号反查的指标键。
+_RULE_METRIC_KEYS: dict[str, tuple[str, ...]] = {
+    "R-LOSS-SWING": ("loss",),
+    "R-OVERFIT": ("eval_loss",),
+    "R-NAN-LOSS": ("loss", "grad_norm"),
+    "R-GRAD-NORM": ("grad_norm",),
+    "R-EVAL-FLAT": ("eval_loss",),
+    "R-TPS-DROP": ("tokens_per_s",),
+}
+
+
+class HealPlanItem(Strict):
+    """自愈计划条目：白名单参数变更（ADR-0021 §2）。"""
+
+    field: str = Field(min_length=1)
+    before: int | float | str
+    after: int | float | str
+    reason: str = ""
+
+
+class SignalEnvelope(Strict):
+    """执行域事件通用扁平头（ADR-0021 §2）。"""
+
+    seq: int = Field(ge=1)
+    at: str = Field(min_length=1)
+    job_id: str = Field(min_length=1)
+    project: str = ""
+
+
+class _DedupOptionalSignal(SignalEnvelope):
+    dedup_key: str | None = None
+
+
+class EpochDoneSignal(_DedupOptionalSignal):
+    event: Literal["train.milestone.epoch_done"] = EVENT_MILESTONE_EPOCH
+    epoch: int = Field(ge=0)
+    epoch_float: float
+    total_epochs: float | None = None
+    loss: float | None = None
+    eval_loss: float | None = None
+
+
+class ProgressSignal(_DedupOptionalSignal):
+    event: Literal["train.milestone.progress"] = EVENT_MILESTONE_PROGRESS
+    pct: Literal[25, 50, 75]
+
+
+class AlertMetricSignal(SignalEnvelope):
+    event: Literal["train.alert.metric"] = EVENT_ALERT
+    rule_id: str = ""
+    signal: str = Field(min_length=1)
+    severity: Literal["warn", "error"] = "warn"
+    message: str = ""
+    suggestion: str = ""
+    dedup_key: str = ""
+    evidence: list[FindingEvidence] = Field(default_factory=list)
+
+
+class HealAppliedSignal(_DedupOptionalSignal):
+    event: Literal["train.heal.applied"] = EVENT_HEAL_APPLIED
+    plan: list[HealPlanItem]
+    recovery_ref: str = ""
+
+
+class HealApprovalSignal(_DedupOptionalSignal):
+    event: Literal["train.heal.approval_required"] = EVENT_HEAL_APPROVAL
+    reason: str = Field(min_length=1)
+    plan: list[HealPlanItem] = Field(default_factory=list)
+    findings: list[Finding] = Field(default_factory=list)
+    recovery_ref: str = ""
+    approval_id: str | None = None
+
+
+class RetryScheduledSignal(_DedupOptionalSignal):
+    event: Literal["train.retry.scheduled"] = EVENT_RETRY
+    attempt: int = Field(ge=1)
+    delay_s: int = Field(ge=0)
+    reason: str = Field(min_length=1)
+
+
+class JobFinishedSignal(_DedupOptionalSignal):
+    event: Literal["job.finished"] = EVENT_JOB_FINISHED
+    status: Literal["succeeded"] = "succeeded"
+    exit_code: Literal[0] = 0
+    summary_ref: str = ""
+
+
+class JobFailedSignal(_DedupOptionalSignal):
+    event: Literal["job.failed"] = EVENT_JOB_FAILED
+    status: Literal["failed"] = "failed"
+    exit_code: int | None = None
+    error_ref: str = ""
+
+
+class JobLostSignal(_DedupOptionalSignal):
+    event: Literal["job.lost"] = EVENT_JOB_LOST
+    status: Literal["lost"] = "lost"
+    reason: str = Field(min_length=1)
+
+
+SIGNAL_MODELS: dict[str, type[SignalEnvelope]] = {
+    EVENT_MILESTONE_EPOCH: EpochDoneSignal,
+    EVENT_MILESTONE_PROGRESS: ProgressSignal,
+    EVENT_ALERT: AlertMetricSignal,
+    EVENT_HEAL_APPLIED: HealAppliedSignal,
+    EVENT_HEAL_APPROVAL: HealApprovalSignal,
+    EVENT_RETRY: RetryScheduledSignal,
+    EVENT_JOB_FINISHED: JobFinishedSignal,
+    EVENT_JOB_FAILED: JobFailedSignal,
+    EVENT_JOB_LOST: JobLostSignal,
+}
+ALL_SIGNAL_EVENTS: tuple[str, ...] = tuple(SIGNAL_MODELS.keys())
+
+
+def validate_signal(row: Mapping[str, Any]) -> dict[str, Any]:
+    """按 ADR-0021 §2 校验单条执行域扁平事件载荷并返回规范字典。"""
+    event = row.get("event")
+    if not isinstance(event, str) or event not in SIGNAL_MODELS:
+        raise ValueError(f"未知执行域事件：{event!r}")
+    model = SIGNAL_MODELS[event].model_validate(row)
+    dumped = model.model_dump(mode="json")
+    if event != EVENT_ALERT and dumped.get("dedup_key") is None:
+        dumped.pop("dedup_key", None)
+    ordered: dict[str, Any] = {
+        "seq": dumped["seq"],
+        "event": dumped["event"],
+        "at": dumped["at"],
+        "job_id": dumped["job_id"],
+        "project": dumped["project"],
+    }
+    for key, value in dumped.items():
+        if key not in ordered:
+            ordered[key] = value
+    return ordered
 
 
 def signals_path(root: Path, job_id: str) -> Path:
@@ -94,35 +234,50 @@ def _parse_iso(value: str) -> datetime | None:
     return moment
 
 
+def _is_suppressed(
+    rows: list[dict[str, Any]], event: str, dedup_key: str, moment: datetime
+) -> bool:
+    for row in rows:
+        if row.get("event") != event or row.get("dedup_key") != dedup_key:
+            continue
+        previous = _parse_iso(str(row.get("at", "")))
+        if previous is None:
+            continue
+        if abs((moment - previous).total_seconds()) < SIGNAL_SUPPRESS_S:
+            return True
+    return False
+
+
 def append_signal(
     root: Path,
     job_id: str,
     event: str,
     data: dict[str, Any],
     *,
+    project: str = "",
     dedup_key: str | None = None,
     now: datetime | None = None,
 ) -> bool:
-    """追加一条信号；同类告警在抑制窗口内直接跳过（返回 False）。"""
+    """追加一条信号；写盘前按 ADR-0021 §2 校验载荷，同类告警抑制窗口内返回 False。"""
+    if event not in SIGNAL_MODELS:
+        raise ValueError(f"未知执行域事件：{event!r}")
     path = signals_path(root, job_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     rows = _read_rows(path)
     moment = now or datetime.now(UTC)
-    if dedup_key is not None:
-        for row in rows:
-            if row.get("event") != event or row.get("dedup_key") != dedup_key:
-                continue
-            previous = _parse_iso(str(row.get("at", "")))
-            if previous is None:
-                continue
-            if abs((moment - previous).total_seconds()) < SIGNAL_SUPPRESS_S:
-                return False
+    raw_project: Any = project if project else data.get("project", "")
+    if raw_project is None:
+        raw_project = ""
+    effective_dedup = dedup_key if dedup_key is not None else data.get("dedup_key")
+    payload: dict[str, Any] = {**data, "job_id": job_id, "project": raw_project}
+    if effective_dedup is not None:
+        payload["dedup_key"] = effective_dedup
     seq = max((int(row.get("seq", 0)) for row in rows), default=0) + 1
-    payload = {"job_id": job_id, "dedup_key": dedup_key} if dedup_key else {"job_id": job_id}
-    payload.update(data)
-    row = {"seq": seq, "event": event, "at": _iso(moment), **payload}
+    validated = validate_signal({"seq": seq, "event": event, "at": _iso(moment), **payload})
+    if dedup_key is not None and _is_suppressed(rows, event, dedup_key, moment):
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+        handle.write(json.dumps(validated, ensure_ascii=False, allow_nan=False) + "\n")
     return True
 
 
@@ -201,6 +356,94 @@ def _vram_pair(root: Path, job: jobs.Job) -> tuple[float | None, float | None]:
     return peak, total
 
 
+def _latest_metric(points: list[dict[str, Any]], key: str) -> float | None:
+    """取最近一条有限数值指标（避免 NaN/Inf 进里程碑载荷）。"""
+    for point in reversed(points):
+        value = point.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            numeric = float(value)
+            if math.isfinite(numeric):
+                return numeric
+    return None
+
+
+def _read_log_lines(log_path: Path | None) -> list[str]:
+    if log_path is None or not log_path.is_file():
+        return []
+    try:
+        return log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+
+
+def _alert_source_location(
+    job: jobs.Job,
+    rel_log_path: str,
+    log_lines: list[str],
+    rule_id: str,
+) -> tuple[str, int]:
+    """告警证据定位：(相对工作区路径, 1-based 行号)。"""
+    if rule_id == "R-VRAM-PRE":
+        if job.run_dir:
+            return f"projects/{job.project}/{job.run_dir}/{vram.FILE_NAME}", 1
+        return "", 0
+    keys = _RULE_METRIC_KEYS.get(rule_id, ("loss",))
+    for idx in range(len(log_lines) - 1, -1, -1):
+        line_text = log_lines[idx]
+        if any(f"'{key}'" in line_text or f'"{key}"' in line_text for key in keys):
+            return rel_log_path, idx + 1
+    return rel_log_path, len(log_lines)
+
+
+def _emit_milestones(
+    root: Path,
+    job: jobs.Job,
+    points: list[dict[str, Any]],
+    *,
+    epochs: float | None,
+    emit: Any,
+) -> None:
+    """里程碑：epoch_done 补齐 total_epochs/loss/eval_loss；progress 仅报 25/50/75。"""
+    epoch_values: list[float] = []
+    for point in points:
+        epoch = point.get("epoch")
+        if isinstance(epoch, (int, float)) and not isinstance(epoch, bool):
+            numeric = float(epoch)
+            if math.isfinite(numeric):
+                epoch_values.append(numeric)
+    if not epoch_values:
+        return
+    state = _load_job_state(root, job.id)
+    epoch_now = epoch_values[-1]
+    announced_epoch = int(state.get("announced_epoch", 0))
+    total = epochs if epochs is not None else _spec_epochs(root, job.project)
+    whole = int(epoch_now)
+    if whole > announced_epoch:
+        emit(
+            EVENT_MILESTONE_EPOCH,
+            {
+                "epoch": whole,
+                "epoch_float": epoch_now,
+                "total_epochs": total,
+                "loss": _latest_metric(points, "loss"),
+                "eval_loss": _latest_metric(points, "eval_loss"),
+            },
+        )
+        announced_epoch = whole
+    announced_pcts: list[int] = [int(v) for v in state.get("announced_pcts", [])]
+    if total and total > 0:
+        pct_now = int(epoch_now / total * 100)
+        for threshold in PROGRESS_PCTS:
+            if pct_now >= threshold and threshold not in announced_pcts:
+                emit(EVENT_MILESTONE_PROGRESS, {"pct": threshold})
+                announced_pcts.append(threshold)
+    _save_job_state(
+        root,
+        job.id,
+        {"announced_epoch": announced_epoch, "announced_pcts": announced_pcts},
+    )
+
+
 def evaluate_job(
     root: Path,
     job: jobs.Job,
@@ -213,16 +456,15 @@ def evaluate_job(
     written: list[dict[str, Any]] = []
 
     def _emit(event: str, data: dict[str, Any], *, dedup_key: str | None = None) -> None:
-        if append_signal(root, job.id, event, data, dedup_key=dedup_key, now=now):
-            row = {"event": event, **data}
-            written.append(row)
+        if append_signal(
+            root, job.id, event, data, project=job.project, dedup_key=dedup_key, now=now
+        ):
+            written.append({"event": event, "project": job.project, **data})
 
     source = runner.MetricSource.of(job)
-    points: list[dict[str, Any]] = []
-    if source.log_path:
-        log_path = root / source.log_path
-        if log_path.is_file():
-            points = llamafactory.parse_metric_rows(log_path)
+    log_path = root / source.log_path if source.log_path else None
+    points = llamafactory.parse_metric_rows(log_path) if (log_path and log_path.is_file()) else []
+    log_lines = _read_log_lines(log_path)
     peak, cached_total = _vram_pair(root, job)
     alerts = rules.evaluate(
         points,
@@ -230,51 +472,61 @@ def evaluate_job(
         vram_total_mib=vram_total_mib if vram_total_mib is not None else cached_total,
     )
     for alert in alerts:
+        ev_path, ev_line = _alert_source_location(job, source.log_path, log_lines, alert.rule_id)
         _emit(
             EVENT_ALERT,
             {
+                "rule_id": alert.rule_id,
                 "signal": alert.signal,
                 "severity": alert.severity,
                 "message": alert.message,
                 "suggestion": alert.suggestion,
-                "evidence": alert.evidence,
                 "dedup_key": alert.dedup_key,
+                "evidence": rules.format_evidence(alert, path=ev_path, line=ev_line),
             },
             dedup_key=alert.dedup_key,
         )
+    _emit_milestones(root, job, points, epochs=epochs, emit=_emit)
+    return written
 
-    # 里程碑：epoch_done 按 int(epoch) 增量播报；progress 按 epoch/epochs
-    # 跨过 25/50/75 档播报（epochs 从 Spec 拿不到就只有 epoch_done）。
-    epoch_values: list[float] = []
-    for point in points:
-        epoch = point.get("epoch")
-        if isinstance(epoch, (int, float)):
-            epoch_values.append(float(epoch))
-    state = _load_job_state(root, job.id)
-    if epoch_values:
-        epoch_now = float(epoch_values[-1])
-        announced_epoch = int(state.get("announced_epoch", 0))
-        whole = int(epoch_now)
-        if whole > announced_epoch:
-            _emit(
-                EVENT_MILESTONE_EPOCH,
-                {"epoch": whole, "epoch_float": epoch_now},
-            )
-            announced_epoch = whole
-        announced_pcts: list[int] = [int(v) for v in state.get("announced_pcts", [])]
-        total = epochs if epochs is not None else _spec_epochs(root, job.project)
-        if total and total > 0:
-            pct_now = int(epoch_now / total * 100)
-            for threshold in PROGRESS_PCTS:
-                if pct_now >= threshold and threshold not in announced_pcts:
-                    _emit(EVENT_MILESTONE_PROGRESS, {"pct": threshold})
-                    announced_pcts.append(threshold)
-        _save_job_state(
+
+def _emit_terminal_signal(
+    root: Path, job: jobs.Job, *, now: datetime | None = None
+) -> bool:
+    """按任务真实终态补发一次终态信号；cancelled/queued 不补信号返回 False。"""
+    summary_ref = f"{job.run_dir}/summary.json" if job.run_dir else ""
+    error_ref = f"{job.run_dir}/error.json" if job.run_dir else ""
+    if job.status == "succeeded":
+        append_signal(
             root,
             job.id,
-            {"announced_epoch": announced_epoch, "announced_pcts": announced_pcts},
+            EVENT_JOB_FINISHED,
+            {"status": "succeeded", "exit_code": 0, "summary_ref": summary_ref},
+            project=job.project,
+            now=now,
         )
-    return written
+        return True
+    if job.status == "failed":
+        append_signal(
+            root,
+            job.id,
+            EVENT_JOB_FAILED,
+            {"status": "failed", "exit_code": job.exit_code, "error_ref": error_ref},
+            project=job.project,
+            now=now,
+        )
+        return True
+    if job.status == "lost":
+        append_signal(
+            root,
+            job.id,
+            EVENT_JOB_LOST,
+            {"status": "lost", "reason": "远端失联（60s 无心跳）"},
+            project=job.project,
+            now=now,
+        )
+        return True
+    return False
 
 
 def poll(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
@@ -309,26 +561,7 @@ def poll(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
             job = jobs.get_job(root, job_id)
         except FtwError:
             continue  # 任务记录已不存在：无从补发，直接出清单
-        refs = f"{job.run_dir}/summary.json" if job.run_dir else ""
-        if job.status == "succeeded":
-            append_signal(
-                root, job_id, EVENT_JOB_FINISHED,
-                {"status": "succeeded", "summary_ref": refs}, now=now,
-            )
+        if _emit_terminal_signal(root, job, now=now):
             terminals += 1
-        elif job.status == "failed":
-            append_signal(
-                root, job_id, EVENT_JOB_FAILED,
-                {"status": "failed", "error_ref": f"{job.run_dir}/error.json"},
-                now=now,
-            )
-            terminals += 1
-        elif job.status == "lost":
-            append_signal(
-                root, job_id, EVENT_JOB_LOST,
-                {"status": "lost", "reason": "远端失联（60s 无心跳）"}, now=now,
-            )
-            terminals += 1
-        # cancelled/queued：用户已知情（chat.state.changed），不补信号。
     _save_tracked(root, still)
     return {"evaluated": evaluated, "alerts": alerts, "terminals": terminals}

@@ -574,28 +574,35 @@ CLI 是唯一执行面；GUI 与 SDK 都调同一 core。命令表见 PRD §10.4
 
 ### 9.4 错误模型
 
-HTTP 错误统一 Problem Details：`type`、`title`、`status`、`detail`、`instance`，并附扩展字段 `code`（CLI 退出码）与 `hint`。
+唯一事实源见 [ADR-0021](../adr/0021-unified-error-codes-and-exec-events.md) 与 `src/ftflow/core/errors.py`（全部 21 个退出码具名常量 `EXIT_*` 与 `ALL_EXIT_CODES`）。
 
-| 退出码 | 含义 | HTTP |
-| --- | --- | --- |
-| 0 | 成功 | 200/201 |
-| 2 | 配置或校验错误 | 422 |
-| 3 | 数据解析失败 | 422 |
-| 4 | 来源不可达 | 502 |
-| 5 | 数据质量门未过 | 409 |
-| 6 | 需要人工审批 | 403 + approval_id |
-| 7 | 恢复或兼容性错误 | 409 |
-| 8 | 导出失败 | 500 |
-| 9 | 运行失败（含 OOM） | 500 |
-| 10 | 环境预检失败 | 412 |
-| 11 | 泄漏 / 重叠阻断 | 409 |
-| 12 | 生成物不满足独立运行契约 | 422 |
-| 13 | 远程目标不可达 | 504 |
-| 14 | 蒸馏预算超限 | 402 |
-| 15 | 教师调用失败 | 502 |
-| 16 | 容器运行时不可用 | 503 |
-| 17 | 同工程已有 run 在跑 | 409 |
-| 18 | 远程部署或指纹校验失败 | 502 |
+HTTP 错误统一采用 Problem Details（RFC 9457）：必填 `type`、`title`、`status`、`detail`、`instance`，按需附 `hint`、`checks`、`errors`；**`code` 扩展字段规则**：凡由领域异常 `FtwError` 转换出的 Problem Details 响应一律附带整数扩展字段 `"code": exc.code`（与 CLI `--json` 信封 `code` 严格一致），纯 HTTP 协议错（如 401 未授权、404 路由不存在、Pydantic 422 请求体校验失败）省略 `code`，不伪造退出码。
+
+领域特例仅保留三处（详见 ADR-0021 §1）：① `IdempotencyConflictError`（虽沿码 2）在 HTTP 边界固定映射 `409 + urn:ftflow:error:conflict`；② 码 10 在 `POST /api/projects/{name}/deploy` 返回 `422 + checks[]`，远端磁盘/环境预检不足返回 `507`；③ 码 18 的主机指纹错按前缀细分 `urn:ftflow:error:host-key-unconfirmed` 与 `urn:ftflow:error:host-key-mismatch`。
+
+| 退出码 | 常量名 | 含义 | 统一 HTTP | Problem `type` URN | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| 0 | `EXIT_OK` | 成功 | 200 / 201 / 202 | — | — |
+| 2 | `EXIT_CONFIG` | 配置或 Spec 校验错误 | 422 | `urn:ftflow:error:validation` | `IdempotencyConflictError` 特例走 409 |
+| 3 | `EXIT_PARSE` | 数据/审计解析失败 | 422 | `urn:ftflow:error:validation` | — |
+| 4 | `EXIT_SOURCE` | 数据/模型来源不可达 | 502 | `urn:ftflow:error:upstream` | — |
+| 5 | `EXIT_QUALITY_GATE` | 数据质量门未过 | ~~409~~ → 422（2026-12-03，ADR-0021） | `urn:ftflow:error:validation` | 统一收口 422 |
+| 6 | `EXIT_APPROVAL` | 需要人工审批（R4） | ~~403~~ → 409（2026-12-03，ADR-0021） | `urn:ftflow:error:approval-required` | 有卡片时附 `approval_id` |
+| 7 | `EXIT_RECOVERY` | 恢复/续训兼容性错误 | 409 | `urn:ftflow:error:conflict` | — |
+| 8 | `EXIT_EXPORT` | 导出失败 | ~~500~~ → 409 / 422（2026-12-03，ADR-0021） | `urn:ftflow:error:conflict` | 目标目录非空等属客户端冲突 |
+| 9 | `EXIT_RUNTIME`（别名 `EXIT_INTERNAL`） | 内部/运行失败（含 OOM） | 500 | `urn:ftflow:error:internal` | 仅限未预期故障或运行时崩溃 |
+| 10 | `EXIT_PREFLIGHT` | 起跑/部署预检不过 | ~~412~~ → 422（远端空间不足 507，2026-12-03，ADR-0021） | `urn:ftflow:error:validation` | 附 `checks[]` 字段级清单 |
+| 11 | `EXIT_LEAK` | 评测集泄漏/缺分片（R2） | 409 | `urn:ftflow:error:conflict` | fail-closed 阻断 |
+| 12 | `EXIT_VERIFY` | 生成物契约 G1–G5 破坏 | 422 | `urn:ftflow:error:validation` | — |
+| 13 | `EXIT_REMOTE_UNREACHABLE` | 远端主机不可达 | ~~504~~ → 502（2026-12-03，ADR-0021） | `urn:ftflow:error:upstream` | 统一收口 502 |
+| 14 | `EXIT_BUDGET` | 蒸馏预算超限 | ~~402~~ → 422（2026-12-03，ADR-0021） | `urn:ftflow:error:validation` | 避免 402 非标语义 |
+| 15 | `EXIT_TEACHER` | 教师 API 调用失败 | 502 | `urn:ftflow:error:upstream` | — |
+| 16 | `EXIT_CONTAINER`（别名 `EXIT_NO_RUNTIME`） | 容器运行时不可用 | 503 | `urn:ftflow:error:service-unavailable` | 临时基础设施不可用 |
+| 17 | `EXIT_CONCURRENT` | 同工程/GPU 并发冲突（R6） | 409 | `urn:ftflow:error:conflict` | 含 `lost` 未回收任务 |
+| 18 | `EXIT_FINGERPRINT`（别名 `EXIT_REMOTE_VERIFY`） | 指纹/版本不符 | 502 | `urn:ftflow:error:upstream`（指纹细分专用 URN） | `unconfirmed` 可重试，`mismatch` 硬拒 |
+| 30 | `EXIT_CONVERSATION_NOT_FOUND` | 会话或审批不存在 | 404 | `urn:ftflow:error:conversation-not-found` | 仅会话域 |
+| 31 | `EXIT_INVALID_STATE` | 会话状态不允许该动作 | 409 | `urn:ftflow:error:invalid-state` | 仅会话域 |
+| 32 | `EXIT_APPROVAL_DECIDED` | 审批已决策或已过期 | 409 | `urn:ftflow:error:approval-decided` | 仅会话域 |
 
 ## 10 存储
 

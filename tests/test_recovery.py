@@ -21,7 +21,7 @@ from ftflow.core import generator, jobs
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
 from ftflow.core.workspace import init_workspace, new_project
-from ftflow.supervisor import recovery, service
+from ftflow.supervisor import monitor, recovery, service
 
 EXIT_APPROVAL = 6
 
@@ -428,6 +428,24 @@ def test_worker_heals_oom_inside_whitelist(
     events = jobs.list_events(root, job.id)
     assert any("白名单自愈" in (event["reason"] or "") for event in events)
 
+    # ADR-0021 §2：worker 在自愈与重试退避点真实落盘 signals 且通过载荷校验
+    signals = monitor.read_signals(root, job.id)
+    assert [row["event"] for row in signals] == [
+        monitor.EVENT_HEAL_APPLIED,
+        monitor.EVENT_RETRY,
+    ]
+    for row in signals:
+        monitor.validate_signal(row)
+    heal_sig, retry_sig = signals
+    assert heal_sig["project"] == "demo"
+    assert heal_sig["recovery_ref"] == f"{job.run_dir}/recovery.json"
+    assert {item["field"] for item in heal_sig["plan"]} == {"batch_size", "grad_accum"}
+    assert all(item["reason"] for item in heal_sig["plan"])
+    assert retry_sig["project"] == "demo"
+    assert retry_sig["attempt"] == 1
+    assert retry_sig["delay_s"] == 0
+    assert "重启" in retry_sig["reason"]
+
 
 def test_worker_stops_for_approval_when_whitelist_exhausted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -469,6 +487,22 @@ def test_worker_stops_for_approval_when_whitelist_exhausted(
     hyper, options = recovery.read_training_params(project)
     assert hyper["batch_size"] == 1
     assert options["cutoff_len"] == recovery.MIN_CUTOFF_LEN
+
+    # ADR-0021 §2：停下等审批发射 train.heal.approval_required 且不发射 retry
+    signals = monitor.read_signals(root, job.id)
+    assert [row["event"] for row in signals] == [monitor.EVENT_HEAL_APPROVAL]
+    sig = monitor.validate_signal(signals[0])
+    assert sig["project"] == "demo"
+    assert sig["recovery_ref"] == f"{job.run_dir}/recovery.json"
+    assert sig["approval_id"] is None
+    assert sig["plan"] == []
+    assert "人工" in sig["reason"]
+    assert sig["findings"]
+    finding = sig["findings"][0]
+    assert finding["signal"] == "oom"
+    assert finding["evidence"][0]["path"] == job.log_path
+    assert finding["evidence"][0]["line"] >= 1
+    assert "out of memory" in finding["evidence"][0]["text"].lower()
 
 
 def test_recovery_file_is_appended_not_overwritten(tmp_path: Path) -> None:

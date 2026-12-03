@@ -26,18 +26,27 @@ from ftflow.core.errors import (
     ERROR_HOST_KEY_MISMATCH,
     ERROR_HOST_KEY_UNCONFIRMED,
     ERROR_INVALID_STATE,
+    ERROR_SERVICE_UNAVAILABLE,
     EXIT_APPROVAL,
     EXIT_APPROVAL_DECIDED,
+    EXIT_BUDGET,
     EXIT_CONCURRENT,
     EXIT_CONFIG,
+    EXIT_CONTAINER,
     EXIT_CONVERSATION_NOT_FOUND,
+    EXIT_EXPORT,
+    EXIT_FINGERPRINT,
     EXIT_INVALID_STATE,
     EXIT_LEAK,
     EXIT_PARSE,
     EXIT_PREFLIGHT,
+    EXIT_QUALITY_GATE,
+    EXIT_RECOVERY,
     EXIT_REMOTE_UNREACHABLE,
-    EXIT_REMOTE_VERIFY,
+    EXIT_RUNTIME,
     EXIT_SOURCE,
+    EXIT_TEACHER,
+    EXIT_VERIFY,
     FtwError,
     IdempotencyConflictError,
 )
@@ -77,9 +86,11 @@ PROBLEM_TYPES: dict[int, str] = {
     401: "urn:ftflow:error:unauthorized",
     404: "urn:ftflow:error:not-found",
     409: "urn:ftflow:error:conflict",
+    413: "urn:ftflow:error:payload-too-large",
     422: "urn:ftflow:error:validation",
     500: "urn:ftflow:error:internal",
     502: "urn:ftflow:error:upstream",
+    503: ERROR_SERVICE_UNAVAILABLE,
     507: "urn:ftflow:error:insufficient-storage",
 }
 PROBLEM_TITLES: dict[int, str] = {
@@ -87,29 +98,51 @@ PROBLEM_TITLES: dict[int, str] = {
     401: "未授权",
     404: "资源不存在",
     409: "请求冲突",
+    413: "请求体过大",
     422: "参数校验失败",
     500: "服务内部错误",
-    502: "远端主机不可达",
+    502: "上游或远端失败",
+    503: "服务暂不可用",
     507: "远端资源不足",
 }
 
-# 会话域错误码 → (HTTP 状态, Problem type URN)；其余 FtwError 沿既有路径。
-SESSION_PROBLEM_TYPES: dict[int, tuple[int, str]] = {
+# 全局退出码 → (HTTP 状态, 专用 Problem type URN) 唯一事实源（ADR-0021 §1）。
+# 覆盖 core/errors.py 中全部 20 个非零退出码；type_uri 为 None 时按状态码查 PROBLEM_TYPES。
+EXIT_CODE_PROBLEM_MAP: dict[int, tuple[int, str | None]] = {
+    EXIT_CONFIG: (422, None),
+    EXIT_PARSE: (422, None),
+    EXIT_SOURCE: (502, None),
+    EXIT_QUALITY_GATE: (422, None),
+    EXIT_APPROVAL: (409, ERROR_APPROVAL_REQUIRED),
+    EXIT_RECOVERY: (409, None),
+    EXIT_EXPORT: (409, None),
+    EXIT_RUNTIME: (500, None),
+    EXIT_PREFLIGHT: (422, None),
+    EXIT_LEAK: (409, None),
+    EXIT_VERIFY: (422, None),
+    EXIT_REMOTE_UNREACHABLE: (502, None),
+    EXIT_BUDGET: (422, None),
+    EXIT_TEACHER: (502, None),
+    EXIT_CONTAINER: (503, ERROR_SERVICE_UNAVAILABLE),
+    EXIT_CONCURRENT: (409, None),
+    EXIT_FINGERPRINT: (502, None),
     EXIT_CONVERSATION_NOT_FOUND: (404, ERROR_CONVERSATION_NOT_FOUND),
     EXIT_INVALID_STATE: (409, ERROR_INVALID_STATE),
     EXIT_APPROVAL_DECIDED: (409, ERROR_APPROVAL_DECIDED),
 }
 
-# 数据/代码/执行域错误码 → (HTTP 状态, Problem type URN)（09 §7）。
-DATA_PROBLEM_MAP: dict[int, tuple[int, str | None]] = {
-    EXIT_CONFIG: (422, None),
-    EXIT_PARSE: (422, None),
-    EXIT_SOURCE: (502, None),
-    EXIT_APPROVAL: (409, ERROR_APPROVAL_REQUIRED),
-    EXIT_PREFLIGHT: (422, None),
-    EXIT_LEAK: (409, None),
-    EXIT_CONCURRENT: (409, None),
+# 向后兼容视图：以 EXIT_CODE_PROBLEM_MAP 为唯一事实源，不再另写两套映射表。
+SESSION_PROBLEM_TYPES: dict[int, tuple[int, str]] = {
+    code: (status, type_uri)
+    for code in (
+        EXIT_CONVERSATION_NOT_FOUND,
+        EXIT_INVALID_STATE,
+        EXIT_APPROVAL_DECIDED,
+    )
+    for status, type_uri in (EXIT_CODE_PROBLEM_MAP[code],)
+    if type_uri is not None
 }
+DATA_PROBLEM_MAP: dict[int, tuple[int, str | None]] = EXIT_CODE_PROBLEM_MAP
 
 CORRELATION_ID_VAR: contextvars.ContextVar[str] = contextvars.ContextVar(
     "ftflow_correlation_id", default=""
@@ -173,15 +206,19 @@ def problem_body(
     *,
     title: str | None = None,
     type_uri: str | None = None,
+    code: int | None = None,
 ) -> dict[str, Any]:
-    """RFC 9457 Problem Details 响应体：前端只认这一种错误形状。"""
-    return {
+    """RFC 9457 Problem Details 响应体：前端只认这一种错误形状；FtwError 附带 code。"""
+    body: dict[str, Any] = {
         "type": type_uri or PROBLEM_TYPES.get(status, "urn:ftflow:error:unknown"),
         "title": title or PROBLEM_TITLES.get(status, "请求失败"),
         "status": status,
         "detail": detail,
         "instance": instance,
     }
+    if code is not None:
+        body["code"] = code
+    return body
 
 
 def problem_response(
@@ -191,31 +228,55 @@ def problem_response(
     *,
     title: str | None = None,
     type_uri: str | None = None,
+    code: int | None = None,
+    hint: str | None = None,
 ) -> JSONResponse:
-    body = problem_body(status, detail, request.url.path, title=title, type_uri=type_uri)
+    body = problem_body(
+        status, detail, request.url.path, title=title, type_uri=type_uri, code=code
+    )
+    if hint:
+        body["hint"] = hint
     return JSONResponse(status_code=status, content=body)
 
 
 def conflict_problem(root: Path, request: Request, exc: IdempotencyConflictError) -> JSONResponse:
-    """幂等冲突（同键异体）统一翻 HTTP 409。"""
-    body = problem_body(409, scrub(root, exc.message), request.url.path)
+    """幂等冲突（同键异体）统一翻 HTTP 409 并透出原始退出码。"""
+    body = problem_body(409, scrub(root, exc.message), request.url.path, code=exc.code)
     if exc.hint:
-        body["hint"] = exc.hint
+        body["hint"] = scrub(root, exc.hint)
     return JSONResponse(status_code=409, content=body)
 
 
-def data_problem(root: Path, request: Request, exc: FtwError) -> JSONResponse:
-    """数据/代码/执行域 FtwError → Problem Details：幂等冲突统一 409，带字段级 errors 透出。"""
+def ftw_problem_response(root: Path, request: Request, exc: FtwError) -> JSONResponse:
+    """统一 FtwError → Problem Details 映射（ADR-0021 §1 唯一出口）。"""
     if isinstance(exc, IdempotencyConflictError):
         return conflict_problem(root, request, exc)
-    status, type_uri = DATA_PROBLEM_MAP.get(exc.code, (500, None))
-    body = problem_body(status, scrub(root, exc.message), request.url.path, type_uri=type_uri)
+    message = scrub(root, exc.message)
+    status, type_uri = EXIT_CODE_PROBLEM_MAP.get(exc.code, (500, None))
+    if exc.code == EXIT_FINGERPRINT:
+        hk_type = host_key_type(message)
+        if hk_type is not None:
+            type_uri = hk_type
+    body = problem_body(
+        status, message, request.url.path, type_uri=type_uri, code=exc.code
+    )
     if exc.hint:
-        body["hint"] = exc.hint
+        body["hint"] = scrub(root, exc.hint)
     errors = getattr(exc, "errors", None)
     if errors:
-        body["errors"] = errors
+        body["errors"] = scrub_obj(root, errors)
+    checks = getattr(exc, "checks", None)
+    if checks is not None:
+        body["checks"] = scrub_obj(root, checks)
+    approval_id = getattr(exc, "approval_id", None)
+    if approval_id:
+        body["approval_id"] = approval_id
     return JSONResponse(status_code=status, content=body)
+
+
+def data_problem(root: Path, request: Request, exc: FtwError) -> JSONResponse:
+    """数据/代码/执行域 FtwError → Problem Details：统一收敛至 ftw_problem_response。"""
+    return ftw_problem_response(root, request, exc)
 
 
 def host_key_type(message: str) -> str | None:
@@ -230,23 +291,25 @@ def host_key_type(message: str) -> str | None:
 
 
 def target_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
-    """SSH/远端失败映射：RemoteNotFound→404、13/18→502、预检磁盘→507、其余→422。"""
+    """SSH/远端失败映射：RemoteNotFound→404、远端磁盘/环境预检(10)→507、其余走统一表。"""
     if isinstance(exc, IdempotencyConflictError):
         return conflict_problem(root, request, exc)
-    message = scrub(root, str(exc))
     code = getattr(exc, "code", EXIT_CONFIG)
     if isinstance(exc, remote.RemoteNotFound):
-        status = 404
-    elif code in (EXIT_REMOTE_UNREACHABLE, EXIT_REMOTE_VERIFY):
-        status = 502
-    elif code == getattr(remote, "EXIT_ENV_PRECHECK", EXIT_PREFLIGHT):
-        status = 507
-    else:
-        status = 422
-    body = problem_body(status, message, request.url.path, type_uri=host_key_type(message))
-    if getattr(exc, "hint", None):
-        body["hint"] = exc.hint
-    return JSONResponse(status_code=status, content=body)
+        message = scrub(root, str(exc))
+        body = problem_body(404, message, request.url.path, code=code)
+        if exc.hint:
+            body["hint"] = scrub(root, exc.hint)
+        return JSONResponse(status_code=404, content=body)
+    if code == getattr(remote, "EXIT_ENV_PRECHECK", EXIT_PREFLIGHT):
+        message = scrub(root, str(exc))
+        body = problem_body(
+            507, message, request.url.path, type_uri=host_key_type(message), code=code
+        )
+        if exc.hint:
+            body["hint"] = scrub(root, exc.hint)
+        return JSONResponse(status_code=507, content=body)
+    return ftw_problem_response(root, request, exc)
 
 
 # ---------------------------------------------------------------- 路径与工程摘要
@@ -370,14 +433,35 @@ def idempotency_key(request: Request) -> str:
     return raw
 
 
+class FtwHTTPException(HTTPException):
+    """兼容 HTTPException 断言的同时保留 FtwError 的退出码与提示（ADR-0021）。"""
+
+    def __init__(
+        self,
+        status_code: int,
+        detail: str,
+        *,
+        code: int | None = None,
+        hint: str | None = None,
+    ) -> None:
+        super().__init__(status_code=status_code, detail=detail)
+        self.code = code
+        self.hint = hint
+
+
 def idempotent_lookup(
     root: Path, scope: str, key: str, *, fingerprint: str
 ) -> tuple[bool, str | None]:
-    """同键不同体：领域层抛 IdempotencyConflictError，HTTP 边界按类型翻 409。"""
+    """同键不同体：领域层抛 IdempotencyConflictError，HTTP 边界翻 409 并保留 code/hint。"""
     try:
         return jobs.idempotency_lookup(root, scope, key, fingerprint=fingerprint)
     except IdempotencyConflictError as exc:
-        raise HTTPException(status_code=409, detail=exc.message) from exc
+        raise FtwHTTPException(
+            409,
+            scrub(root, exc.message),
+            code=exc.code,
+            hint=scrub(root, exc.hint) if exc.hint else None,
+        ) from exc
 
 
 # ---------------------------------------------------------------- 任务只读与 SSE 辅助

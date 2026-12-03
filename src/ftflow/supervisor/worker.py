@@ -20,7 +20,7 @@ from typing import Any
 from ftflow.adapters import container, llamafactory
 from ftflow.core import jobs, logs, runner, vram
 from ftflow.core.errors import EXIT_INTERNAL, FtwError
-from ftflow.supervisor import recovery, service
+from ftflow.supervisor import monitor, recovery, service
 
 INTERNAL_EXIT = EXIT_INTERNAL
 
@@ -224,6 +224,49 @@ def _heal_plan(
     return recovery.plan_fix(hyper, options, evidence), evidence
 
 
+def _recovery_ref(job: jobs.Job) -> str:
+    """运行目录内的 recovery.json 相对路径；无运行目录时为空串。"""
+    return f"{job.run_dir}/{recovery.RECOVERY_FILE}" if job.run_dir else ""
+
+
+def _evidence_line_numbers(log_path: Path, needles: tuple[str, ...]) -> dict[str, int]:
+    """流式扫描日志找每条证据最后一次出现的 1-based 行号，不全量载入大日志。"""
+    found: dict[str, int] = {}
+    if not needles or not log_path.is_file():
+        return found
+    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+        for line_no, raw in enumerate(handle, start=1):
+            for needle in needles:
+                if needle and needle in raw:
+                    found[needle] = line_no
+    return found
+
+
+def _approval_findings(
+    root: Path, job: jobs.Job, plan: recovery.Plan
+) -> list[dict[str, Any]]:
+    """按 05-ops §4 与 ADR-0021 §2 构造白名单用尽的 Finding 列表（必带日志行号证据）。"""
+    line_map = _evidence_line_numbers(root / job.log_path, plan.evidence)
+    evidences = [
+        {"path": job.log_path, "line": line_map.get(text, 0), "text": text}
+        for text in plan.evidence
+    ]
+    if not evidences:
+        evidences = [{"path": job.log_path, "line": 0, "text": plan.reason}]
+    return [
+        {
+            "id": f"F-HEAL-{job.id}",
+            "signal": "oom",
+            "severity": "error",
+            "evidence": evidences,
+            "conclusion": plan.reason,
+            "action_taken": [],
+            "suggestion": "白名单已用尽：在审批卡片确认修改方法/精度/模型，或人工调整 Spec 后重试",
+            "at": runner.timestamp(),
+        }
+    ]
+
+
 def _note_heal(
     root: Path,
     job: jobs.Job,
@@ -233,7 +276,7 @@ def _note_heal(
     applied: list[dict[str, Any]],
     exit_code: int,
 ) -> None:
-    """白名单自愈的留痕：recovery.json、任务事件与日志（AGENTS §3.5 #4）。"""
+    """白名单自愈的留痕：recovery.json、任务事件、执行信号流与日志（AGENTS §3.5 #4）。"""
     recovery.record_attempt(
         run_dir,
         job.id,
@@ -263,6 +306,13 @@ def _note_heal(
             {"fixes": applied, "evidence": list(plan.evidence)},
         ),
     )
+    monitor.append_signal(
+        root,
+        job.id,
+        monitor.EVENT_HEAL_APPLIED,
+        {"plan": applied, "recovery_ref": _recovery_ref(job)},
+        project=job.project,
+    )
 
 
 def _note_approval(
@@ -273,11 +323,11 @@ def _note_approval(
     plan: recovery.Plan,
     exit_code: int,
 ) -> None:
-    """停下等审批的留痕：为什么不改、要谁来改、计划本身怎么落地（AGENTS §2.6 R4）。
-
-    plan 必须随记录落盘：审批通过后 heal/decision 要按它重建 apply_plan 的输入
-    ——只落 reason/evidence 的话，通过与否都无从执行（11d heal/decision 依赖）。
-    """
+    """停下等审批的留痕：recovery.json（含 plan 供 11d heal/decision 重建）、任务事件与信号。"""
+    plan_items = [
+        {"field": fix.field, "before": fix.before, "after": fix.after, "reason": fix.reason}
+        for fix in plan.fixes
+    ]
     recovery.record_attempt(
         run_dir,
         job.id,
@@ -286,23 +336,29 @@ def _note_approval(
             "action": "requires_approval",
             "reason": plan.reason,
             "evidence": list(plan.evidence),
-            "plan": [
-                {"field": fix.field, "before": fix.before, "after": fix.after,
-                 "reason": fix.reason}
-                for fix in plan.fixes
-            ],
+            "plan": plan_items,
         },
     )
     jobs.append_event(
         root,
         jobs.Event(
-            job.id,
-            "running",
-            "running",
-            jobs.ACTOR_SUPERVISOR,
-            f"自愈停下等审批：{plan.reason}",
-            {"evidence": list(plan.evidence)},
+            job.id, "running", "running", jobs.ACTOR_SUPERVISOR,
+            f"自愈停下等审批：{plan.reason}", {"evidence": list(plan.evidence)},
         ),
+    )
+    log.flush()
+    monitor.append_signal(
+        root,
+        job.id,
+        monitor.EVENT_HEAL_APPROVAL,
+        {
+            "reason": plan.reason,
+            "plan": plan_items,
+            "findings": _approval_findings(root, job, plan),
+            "recovery_ref": _recovery_ref(job),
+            "approval_id": None,
+        },
+        project=job.project,
     )
     log.write(f"\n[heal] 需要人工审批：{plan.reason}\n")
     log.flush()
@@ -385,6 +441,41 @@ def _should_retry(exit_code: int) -> bool:
     return 128 < exit_code <= 128 + 31 and (exit_code - 128) not in DELIBERATE_SIGNALS
 
 
+def _note_retry_scheduled(
+    root: Path,
+    job: jobs.Job,
+    settings: runner.RuntimeSettings,
+    restarts: int,
+    exit_code: int,
+) -> int:
+    """重试退避调度留痕（任务事件 + 执行信号流），返回退避秒数。"""
+    attempt = restarts + 1
+    backoff = settings.backoff_at(restarts)
+    jobs.append_event(
+        root,
+        jobs.Event(
+            job.id,
+            "running",
+            "running",
+            jobs.ACTOR_SUPERVISOR,
+            f"第 {attempt}/{settings.restart_max} 次重启",
+            {"exit_code": exit_code, "backoff_s": backoff},
+        ),
+    )
+    monitor.append_signal(
+        root,
+        job.id,
+        monitor.EVENT_RETRY,
+        {
+            "attempt": attempt,
+            "delay_s": int(backoff),
+            "reason": f"第 {attempt}/{settings.restart_max} 次重启（退出码 {exit_code}）",
+        },
+        project=job.project,
+    )
+    return backoff
+
+
 def _run_with_restart(
     root: Path, job: jobs.Job, argv: list[str], log: Any, heartbeat: _Heartbeat
 ) -> tuple[int, int]:
@@ -414,15 +505,7 @@ def _run_with_restart(
         if reason is not None:
             _write_diagnosis(root, job, recovery.EXIT_APPROVAL, restarts, extra=[reason])
             return recovery.EXIT_APPROVAL, restarts
-        backoff = settings.backoff_at(restarts)
-        jobs.append_event(
-            root,
-            jobs.Event(
-                job.id, "running", "running", jobs.ACTOR_SUPERVISOR,
-                f"第 {restarts + 1}/{settings.restart_max} 次重启",
-                {"exit_code": exit_code, "backoff_s": backoff},
-            ),
-        )
+        backoff = _note_retry_scheduled(root, job, settings, restarts, exit_code)
         log.write(f"\n[restart] 第 {restarts + 1} 次重启，退避 {backoff}s，退出码 {exit_code}\n")
         log.flush()
         heartbeat.phase("backoff")

@@ -24,6 +24,7 @@ from ftflow.api.common import (
     idempotency_key,
     idempotent_lookup,
     job_payload,
+    problem_body,
     problem_response,
     project_dir,
     scrub,
@@ -187,20 +188,17 @@ def build_router(ctx: AppContext) -> APIRouter:
                         asdict(check)
                         for check in orchestrate.preflight_deploy(root, name, payload.target)
                     ]
-                return JSONResponse(
-                    status_code=422,
-                    content=scrub_obj(
-                        root,
-                        {
-                            "type": "urn:ftflow:error:validation",
-                            "title": "部署预检未过",
-                            "status": 422,
-                            "detail": str(exc),
-                            "checks": checks,
-                            "instance": str(request.url.path),
-                        },
-                    ),
+                body = problem_body(
+                    422,
+                    scrub(root, str(exc)),
+                    str(request.url.path),
+                    title="部署预检未过",
+                    code=code,
                 )
+                body["checks"] = checks
+                if exc.hint:
+                    body["hint"] = exc.hint
+                return JSONResponse(status_code=422, content=scrub_obj(root, body))
             if code in (EXIT_REMOTE_UNREACHABLE, EXIT_REMOTE_VERIFY):
                 return target_failure(root, request, exc)
             return data_problem(root, request, exc)

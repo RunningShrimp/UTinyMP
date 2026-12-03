@@ -93,6 +93,7 @@ def test_stop_requires_idempotency_key(workspace: Path) -> None:
 
 
 def test_stop_without_process_conflicts(workspace: Path) -> None:
+    """无进程记录时 service.stop_job 抛 EXIT_CONFIG(2)，按 ADR-0021 统一映射 422 + code=2。"""
     jobs.create_job(
         workspace, "job-x", "demo", "data.build", "python build_data.py", "state/logs/x.log"
     )
@@ -103,8 +104,10 @@ def test_stop_without_process_conflicts(workspace: Path) -> None:
         params={"grace": 0},
         headers={"Idempotency-Key": "stop-x"},
     )
-    assert resp.status_code == 409
-    assert resp.json()["type"] == "urn:ftflow:error:conflict"
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["type"] == "urn:ftflow:error:validation"
+    assert body["code"] == 2
 
 
 def _fake_describe_train(project_dir: Path) -> tuple[str, str, list[str]]:

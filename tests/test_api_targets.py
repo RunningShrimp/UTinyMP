@@ -227,14 +227,15 @@ def test_target_failure_scrubs_workspace_paths(
 
 
 def test_targets_list_returns_problem_on_corrupt_state(workspace: Path) -> None:
-    """登记文件损坏：列表退 500 且 body 是 Problem 形状，不是裸异常或 HTML。"""
+    """登记文件损坏：remote._read 抛 EXIT_CONFIG(2)，按 ADR-0021 统一返回 422 Problem + code=2。"""
     (workspace / "state" / "remotes.json").write_text("{broken", encoding="utf-8")
     client = TestClient(create_app(workspace), raise_server_exceptions=False)
     resp = client.get("/api/targets")
-    assert resp.status_code == 500
+    assert resp.status_code == 422
     body = resp.json()
-    assert body["status"] == 500
-    assert body["type"] == "urn:ftflow:error:internal"
+    assert body["status"] == 422
+    assert body["type"] == "urn:ftflow:error:validation"
+    assert body["code"] == 2
     assert body["title"]
     assert body["instance"] == "/api/targets"
 
