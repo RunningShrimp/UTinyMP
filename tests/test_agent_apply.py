@@ -242,6 +242,9 @@ def test_overlap_injection_fails_closed_with_code_11(
     assert cli_main(["new", "dup", "--goal", "重叠注入", "--data", str(raw)]) == 0
     dup = workspace / "projects" / "dup"
     assert cli_main(["run", "dup"]) == 0  # 基线版本（random 切分，无重叠）
+    spec_before = (dup / "project.yaml").read_text(encoding="utf-8")
+    pipeline_before = (dup / "pipelines" / "data_pipeline.yaml").read_text(encoding="utf-8")
+    train_before = (dup / "datasets" / "validated" / "train.jsonl").read_text(encoding="utf-8")
     proposals.split_proposal(
         dup,
         strategy="stratified",
@@ -255,6 +258,11 @@ def test_overlap_injection_fails_closed_with_code_11(
     # 同 prompt（答案不同）经 stratified 单组分段后必然跨段 → 审计必须拦下
     assert result["status"] == "failed"
     assert result["exit_code"] == 11
+    # SEC-12：泄漏审计失败后自动从快照恢复 project.yaml、管线与 datasets/validated/
+    assert (dup / "project.yaml").read_text(encoding="utf-8") == spec_before
+    assert (dup / "pipelines" / "data_pipeline.yaml").read_text(encoding="utf-8") == pipeline_before
+    train_after = (dup / "datasets" / "validated" / "train.jsonl").read_text(encoding="utf-8")
+    assert train_after == train_before
     record = _last_record(dup)
     assert record["exit_code"] == 11
     assert record["leakage"]["ok"] is False

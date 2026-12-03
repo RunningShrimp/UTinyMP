@@ -16,6 +16,7 @@ scope=`deploy:{name}:{target}`，同键重放回同一 job（REQ-OPS-005）。
 from __future__ import annotations
 
 import shlex
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -80,8 +81,32 @@ class DispatchTrain(Protocol):
     ) -> jobs.Job: ...
 
 
-def _resolve(executors: Any, attribute: str, fallback: Any) -> Any:
-    """取执行体：注入对象有该属性就用它（None 表示未接线，显式失败），否则用默认。"""
+class PreflightFailedError(FtwError):
+    """部署预检未过：携带字段级 checks 列表，调用方（如 API 422）无需重跑预检。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: int,
+        hint: str | None = None,
+        checks: list[dict[str, Any]],
+    ) -> None:
+        super().__init__(message, code=code, hint=hint)
+        self.checks = checks
+
+
+_LOCAL_EXECUTOR: StartDetached | None = None
+
+
+def register_local_executor(fn: StartDetached | None) -> None:
+    """注册默认本地执行回调（组合根优先传 executors，未传时走此处回调）。"""
+    global _LOCAL_EXECUTOR
+    _LOCAL_EXECUTOR = fn
+
+
+def _resolve(executors: Any, attribute: str, fallback: Callable[[], Any]) -> Any:
+    """取执行体：注入对象有该属性就用它（None 表示未接线，显式失败），否则调默认回调。"""
     if executors is not None:
         value = getattr(executors, attribute, None)
         if value is not None:
@@ -92,13 +117,18 @@ def _resolve(executors: Any, attribute: str, fallback: Any) -> Any:
                 code=EXIT_CONFIG,
                 hint="组合根构造 planner.Executors 后传入（T-M1-12 口径）",
             )
-    return fallback
+    return fallback()
 
 
 def _local_executor() -> StartDetached:
-    from ftflow.supervisor import service
-
-    return service.start_detached
+    """本地派发回退：只走组合根注册的回调，deploy 绝不反向 import supervisor。"""
+    if _LOCAL_EXECUTOR is None:
+        raise FtwError(
+            "本地执行器未注册：deploy 支撑层不反向依赖 supervisor",
+            code=EXIT_CONFIG,
+            hint="经组合根调用 orchestrate.register_local_executor 或通过 executors 注入",
+        )
+    return _LOCAL_EXECUTOR
 
 
 def _remote_executor() -> DispatchTrain:
@@ -135,7 +165,7 @@ def _check_dataset(project_dir: Path) -> runner.Check:
             "DATA_VERSION",
             False,
             f"数据版本未就绪：{DATASET_META} 不存在",
-            "先跑数据构建（ftflow build）产出 validated 版本",
+            f"先跑数据构建（ftflow run {project_dir.name}）产出 validated 版本",
         )
     try:
         meta = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -254,11 +284,10 @@ def _check_model_reachable(root: Path, alias: str, project_dir: Path) -> runner.
     try:
         target = remote.get_remote(root, alias)
         cache = remote.ensure_remote_cache(target)
-        # remote.py 不在本批改动范围：探测经同一 ssh 通道执行；升公共 API 归接线批。
-        completed = remote._run(
-            remote.ssh_argv(
-                target, _model_probe_script(str(target.get("python") or "python3"), url)
-            ),
+        completed = remote.run_ssh(
+            root,
+            alias,
+            _model_probe_script(str(target.get("python") or "python3"), url),
             timeout=PROBE_TIMEOUT_S,
         )
     except FtwError as exc:
@@ -274,6 +303,22 @@ def _check_model_reachable(root: Path, alias: str, project_dir: Path) -> runner.
     return runner.Check("MODEL_REACHABLE", True, f"模型源可达（{url}）；缓存目录 {cache}")
 
 
+def _container_engine_checks() -> list[runner.Check]:
+    """容器模式由镜像提供引擎与依赖，跳过宿主 METHOD/ENGINE 预检。"""
+    return [
+        runner.Check(
+            "METHOD",
+            True,
+            "容器模式：引擎与依赖由镜像提供，宿主方法预检不适用（n/a）",
+        ),
+        runner.Check(
+            "ENGINE",
+            True,
+            "容器模式：llamafactory 在镜像里（IMAGE_DIGEST 校验镜像就绪）",
+        ),
+    ]
+
+
 def preflight_deploy(root: Path, name: str, target: str) -> list[runner.Check]:
     """六项预检聚合：①Spec ②数据版本 ③引擎 ④硬件 ⑤镜像 digest ⑥模型可达。
 
@@ -283,35 +328,23 @@ def preflight_deploy(root: Path, name: str, target: str) -> list[runner.Check]:
     alias = normalize_target(target)
     project_dir = root / "projects" / name
     checks: list[runner.Check] = [_check_spec(project_dir), _check_dataset(project_dir)]
-    # ③ METHOD/ENGINE 两项：宿主模式在控制机查（引擎在宿主跑）；容器模式的
-    #   引擎由镜像提供（IMAGE_DIGEST 那项校验），本地查是误报——远端宿主没装
-    #   llamafactory 但镜像里有，GUI 派发实测抓出（AGENTS 冒烟指南 §7 同口径：
-    #   容器模式不做宿主引擎检查）。METHOD 对容器执行同样不适用（量化依赖在
-    #   镜像里，本地 bitsandbytes 说明不了什么），一并 n/a。
-    base = _runner_preflight_checks(project_dir)
+    # ③ METHOD/ENGINE 两项：宿主模式在控制机查（引擎在宿主跑）；远端容器模式
+    #   引擎在远端镜像里、硬件在远端探，完全不跑控制机 _runner_preflight_checks。
     settings = runner.runtime_settings(project_dir)
+    base: list[runner.Check] | None = None
+    if not (settings.mode == "container" and alias):
+        base = _runner_preflight_checks(project_dir)
     if settings.mode == "container":
-        checks.append(
-            runner.Check(
-                "METHOD",
-                True,
-                "容器模式：引擎与依赖由镜像提供，宿主方法预检不适用（n/a）",
-            )
-        )
-        checks.append(
-            runner.Check(
-                "ENGINE",
-                True,
-                "容器模式：llamafactory 在镜像里（IMAGE_DIGEST 校验镜像就绪）",
-            )
-        )
+        checks.extend(_container_engine_checks())
     else:
+        assert base is not None
         checks.extend(base[:2])
     if alias:
         checks.append(_check_hardware_remote(root, alias, project_dir))
         checks.append(_check_image(root, alias, project_dir))
         checks.append(_check_model_reachable(root, alias, project_dir))
     else:
+        assert base is not None
         checks.append(_check_hardware_local(base[2]))
         checks.append(runner.Check("IMAGE_DIGEST", True, "本机路径不校验镜像（n/a）"))
         checks.append(runner.Check("MODEL_REACHABLE", True, "本机路径不探测模型源（n/a）"))
@@ -364,10 +397,11 @@ def deploy(
     checks = preflight_deploy(root, name, target)
     failed = [check for check in checks if not check.ok]
     if failed:
-        raise FtwError(
+        raise PreflightFailedError(
             f"{failed[0].code}：{failed[0].message}",
             code=failed_exit_code(checks),
             hint=failed[0].hint,
+            checks=[asdict(check) for check in checks],
         )
     if idempotency_key and not jobs.idempotency_claim(
         root, scope, idempotency_key, fingerprint=fingerprint
@@ -404,9 +438,9 @@ def _dispatch(
 ) -> Any:
     """按目标派发：本机 start_detached，远端 dispatch_train(detach=True)。"""
     if alias:
-        dispatcher = _resolve(executors, "dispatch_train", _remote_executor())
+        dispatcher = _resolve(executors, "dispatch_train", _remote_executor)
         return dispatcher(root, project_dir, name, alias, detach=True)
-    starter = _resolve(executors, "start_detached", _local_executor())
+    starter = _resolve(executors, "start_detached", _local_executor)
     kind, command, _argv = runner.describe_train(project_dir)
     return starter(root, name, kind, command, options=runner.RunOptions())
 

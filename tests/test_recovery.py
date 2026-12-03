@@ -123,15 +123,92 @@ def test_plan_fix_clamps_cutoff_len_to_limit() -> None:
 
 
 def test_plan_fix_requires_approval_when_whitelist_exhausted() -> None:
-    """白名单没得改了：要人工审批，不擅自改。"""
+    """白名单没得改了（batch=1 且 cutoff 已到下限）：要人工审批，不擅自改。"""
     plan = recovery.plan_fix(
         {"batch_size": 1, "grad_accum": recovery.MAX_GRAD_ACCUM},
-        {"cutoff_len": 1024},
+        {"cutoff_len": recovery.MIN_CUTOFF_LEN},
         ["oom"],
     )
     assert plan.requires_approval is True
     assert plan.fixes == ()
     assert "人工" in plan.reason
+
+
+def test_plan_fix_batch_1_reduces_cutoff_without_doubling_grad_accum() -> None:
+    """UX-09：batch_size=1 时不再空翻倍 grad_accum，改为将 cutoff_len 减半（1024 → 512）。"""
+    plan = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 1024},
+        ["oom"],
+    )
+    assert plan.requires_approval is False
+    fields = {fix.field: (fix.before, fix.after) for fix in plan.fixes}
+    assert fields == {"cutoff_len": (1024, 512)}
+    assert "grad_accum" not in fields
+
+
+def test_apply_plan_preserves_spaced_inline_comment(tmp_path: Path) -> None:
+    """SEC-13：正常带空格行尾注释 `8 # 正常注释` patch 后保留空格并自愈成功。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    recipe_path = project / "recipes" / "llamafactory_sft.yaml"
+    recipe_path.write_text(
+        recipe_path.read_text(encoding="utf-8").replace(
+            "per_device_train_batch_size: 8",
+            "per_device_train_batch_size: 8 # 正常注释",
+        ),
+        encoding="utf-8",
+    )
+    plan = recovery.plan_fix({"batch_size": 8, "grad_accum": 4}, {"cutoff_len": 1024}, ["oom"])
+    applied = recovery.apply_plan(project, None, plan)
+    assert {item["field"] for item in applied} == {"batch_size", "grad_accum"}
+    updated = recipe_path.read_text(encoding="utf-8")
+    assert "per_device_train_batch_size: 4 # 正常注释" in updated
+    parsed = yaml.safe_load(updated)
+    assert parsed["per_device_train_batch_size"] == 4
+
+
+def test_decide_approval_keeps_pending_when_apply_plan_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SEC-12：apply_plan 失败时不能先写入 heal_approved 永久消耗待审批记录。"""
+    _, project = prepare(tmp_path)
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    recovery.record_attempt(
+        run_dir,
+        "job-heal-fail",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "白名单用尽",
+            "evidence": ["oom"],
+            "plan": [{"field": "batch_size", "before": 8, "after": 4, "reason": "减半"}],
+        },
+    )
+
+    def boom(*args: object, **kwargs: object) -> list[dict[str, object]]:
+        raise FtwError("配方写盘失败（注入）")
+
+    monkeypatch.setattr(recovery, "apply_plan", boom)
+    with pytest.raises(FtwError):
+        recovery.decide_approval(run_dir, project, "job-heal-fail", True)
+    assert recovery.pending_approval(run_dir) is not None
+
+
+def test_recipe_keys_derived_from_spec_param_map() -> None:
+    assert recovery.RECIPE_KEYS == {
+        "batch_size": generator.SPEC_PARAM_MAP["/training/hyperparameters/batch_size"],
+        "grad_accum": generator.SPEC_PARAM_MAP["/training/hyperparameters/grad_accum"],
+        "cutoff_len": generator.SPEC_PARAM_MAP["/training/backend_options/cutoff_len"],
+    }
 
 
 def test_apply_plan_updates_spec_and_recipes(tmp_path: Path) -> None:
@@ -368,7 +445,7 @@ def test_worker_stops_for_approval_when_whitelist_exhausted(
                 "lr": 1.0e-4,
                 "epochs": 1,
             },
-            "backend_options": {"cutoff_len": 1024},
+            "backend_options": {"cutoff_len": recovery.MIN_CUTOFF_LEN},
         },
     )
     monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(write_fake_engine(tmp_path)))
@@ -391,7 +468,7 @@ def test_worker_stops_for_approval_when_whitelist_exhausted(
     # 白名单外的参数没被动过。
     hyper, options = recovery.read_training_params(project)
     assert hyper["batch_size"] == 1
-    assert options["cutoff_len"] == 1024
+    assert options["cutoff_len"] == recovery.MIN_CUTOFF_LEN
 
 
 def test_recovery_file_is_appended_not_overwritten(tmp_path: Path) -> None:

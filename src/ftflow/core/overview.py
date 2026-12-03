@@ -21,7 +21,6 @@ from ftflow.core.spec import load_project
 # 剩余空间低于这个数就当危险：训练写 checkpoint 时会直接撑爆磁盘。
 LOW_DISK_BYTES = 10 * 1024**3
 RECENT_RUNS = 5
-JOB_SCAN_LIMIT = 50
 
 
 def _spec_summary(project_dir: Path) -> dict[str, Any]:
@@ -74,10 +73,8 @@ def lock_drift(project_dir: Path) -> dict[str, Any]:
 
 
 def _recent_runs(root: Path, name: str) -> list[dict[str, Any]]:
-    """最近几个 run（取自任务库）。"""
-    if not jobs.store_path(root).is_file():
-        return []
-    rows = [job for job in jobs.list_jobs(root, limit=JOB_SCAN_LIMIT) if job.project == name]
+    """最近几个 run（SQL 下推按工程过滤）。"""
+    rows = jobs.list_project_jobs(root, name, limit=RECENT_RUNS)
     return [
         {
             "id": job.id,
@@ -87,7 +84,7 @@ def _recent_runs(root: Path, name: str) -> list[dict[str, Any]]:
             "started_at": job.started_at,
             "finished_at": job.finished_at,
         }
-        for job in rows[:RECENT_RUNS]
+        for job in rows
     ]
 
 

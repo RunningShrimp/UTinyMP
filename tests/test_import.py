@@ -13,7 +13,7 @@ import pytest
 import yaml
 
 from ftflow.cli.main import main
-from ftflow.core import importer
+from ftflow.core import generator, importer, profile
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
 from ftflow.core.workspace import init_workspace, new_project
@@ -354,3 +354,47 @@ def test_build_data_malformed_rows_abort_and_write_rejects(tmp_path: Path) -> No
     report = json.loads((project / "reports" / "data_quality.json").read_text(encoding="utf-8"))
     assert report["rejected_rows"] == 10
     assert report["rejects_path"] == "datasets/source/rejects.jsonl"
+
+
+def test_import_sharegpt_alpaca_and_chinese_aliases_and_profile_p95(tmp_path: Path) -> None:
+    """UX-07 + UX-11：支持 ShareGPT/Alpaca/中文列名导入，且画像补齐 tokens.p50/p95 供选型器消费。"""
+    project = make(tmp_path)
+    source = write_source(
+        tmp_path / "mixed.jsonl",
+        [
+            {
+                "conversations": [
+                    {"from": "human", "value": "怎么申请退货？"},
+                    {"from": "gpt", "value": "在订单页面点击售后申请即可。"},
+                ]
+            },
+            {
+                "instruction": "把下面内容翻译成英文",
+                "input": "订单已发货",
+                "output": "The order has been shipped.",
+            },
+            {"问题": "支持开发票吗？", "答案": "支持电子普通发票。"},
+            {"提问": "多久能到货？", "回答": "一般 2 到 3 个工作日。"},
+            {"用户输入": "能改地址吗？", "回复": "未发货前可联系客服修改。"},
+        ],
+    )
+    report = importer.run_import(project, source)
+    assert report["rows"] == 5
+    assert report["rejected"] == 0
+    rows = [
+        json.loads(line)
+        for line in (project / "datasets" / "source" / "raw.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert rows[0]["messages"][0] == {"role": "user", "content": "怎么申请退货？"}
+    assert rows[1]["messages"][0]["content"] == "把下面内容翻译成英文\n订单已发货"
+    assert rows[2]["messages"][1]["content"] == "支持电子普通发票。"
+
+    prof = profile.generate_profile(project)
+    for field in prof["fields"]:
+        assert isinstance(field["tokens"]["p50"], int)
+        assert isinstance(field["tokens"]["p95"], int)
+        assert field["tokens"]["p95"] >= field["tokens"]["p50"]
+    p95_total = generator._profile_p95_tokens(project)
+    assert p95_total is not None and p95_total > 0

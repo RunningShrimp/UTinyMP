@@ -40,6 +40,7 @@ RECOVERY_FILE = "recovery.json"
 # 白名单的边界：再往下就不是「自救」，得人工决定。
 MIN_BATCH_SIZE = 1
 MAX_GRAD_ACCUM = 1024
+MIN_CUTOFF_LEN = 256
 MAX_CUTOFF_LEN = 4096
 # OOM 的常见说法；命中才算 OOM，不靠猜退出码。
 OOM_PATTERNS = (
@@ -53,11 +54,15 @@ OOM_PATTERNS = (
 )
 EVIDENCE_LINES = 5
 LOG_TAIL_LINES = 8
-# Spec 字段 → 配方字段：配方是 Spec 的渲染物，键名不同。
-RECIPE_KEYS = {
-    "batch_size": "per_device_train_batch_size",
-    "grad_accum": "gradient_accumulation_steps",
-    "cutoff_len": "cutoff_len",
+# Spec 字段 → 配方字段：复用 generator.SPEC_PARAM_MAP，单一事实源避免双份维护。
+_WHITELIST_POINTERS: dict[str, str] = {
+    "batch_size": "/training/hyperparameters/batch_size",
+    "grad_accum": "/training/hyperparameters/grad_accum",
+    "cutoff_len": "/training/backend_options/cutoff_len",
+}
+RECIPE_KEYS: dict[str, str] = {
+    field: generator.SPEC_PARAM_MAP[pointer]
+    for field, pointer in _WHITELIST_POINTERS.items()
 }
 # 块标量宿主行：`note: |` / `note: >-` / `note: |2` / `note: |-2` 这类
 # （缩进指示与 chomping 两个先后顺序都是合法 YAML）；其后缩进更深的行是文本。
@@ -119,26 +124,41 @@ def plan_fix(
                 "batch_size 减半，压低显存峰值",
             )
         )
-    if accum < MAX_GRAD_ACCUM:
-        # 翻倍不能越过白名单上限：600 -> 1024，而不是 1200。
-        fixes.append(
-            Fix(
-                "grad_accum",
-                accum,
-                min(accum * 2, MAX_GRAD_ACCUM),
-                "grad_accum 翻倍（不超过上限），等效 batch 保持不变",
+        if accum < MAX_GRAD_ACCUM:
+            # 翻倍不能越过白名单上限：600 -> 1024，而不是 1200。
+            fixes.append(
+                Fix(
+                    "grad_accum",
+                    accum,
+                    min(accum * 2, MAX_GRAD_ACCUM),
+                    "grad_accum 翻倍（不超过上限），等效 batch 保持不变",
+                )
             )
-        )
-    if cutoff > MAX_CUTOFF_LEN:
-        fixes.append(
-            Fix("cutoff_len", cutoff, MAX_CUTOFF_LEN, "cutoff_len 降到平台上限内")
-        )
+        if cutoff > MAX_CUTOFF_LEN:
+            fixes.append(
+                Fix("cutoff_len", cutoff, MAX_CUTOFF_LEN, "cutoff_len 降到平台上限内")
+            )
+    else:
+        # batch_size 已是最小值：空翻倍 grad_accum 不降显存峰值，改为压缩 cutoff_len。
+        if cutoff > MAX_CUTOFF_LEN:
+            fixes.append(
+                Fix("cutoff_len", cutoff, MAX_CUTOFF_LEN, "cutoff_len 降到平台上限内")
+            )
+        elif cutoff > MIN_CUTOFF_LEN:
+            fixes.append(
+                Fix(
+                    "cutoff_len",
+                    cutoff,
+                    max(MIN_CUTOFF_LEN, cutoff // 2),
+                    "batch_size 已最小，cutoff_len 减半压低显存峰值",
+                )
+            )
     if not fixes:
         return Plan(
             (),
             True,
-            "白名单内的手段已用尽（batch_size 已最小、grad_accum 已到上限、"
-            "cutoff_len 已在上限内）；继续救要改方法/精度/模型，超出白名单，需要人工审批",
+            "白名单内的手段已用尽（batch_size 已最小、cutoff_len 已达下限）；"
+            "继续救要改方法/精度/模型，超出白名单，需要人工审批",
             tuple(evidence),
         )
     return Plan(tuple(fixes), False, "白名单内自愈", tuple(evidence))
@@ -196,8 +216,14 @@ def _patch_recipe_text(text: str, values: dict[str, int]) -> str:
         key = line.split(":", 1)[0].strip()
         if key in values:
             tail = line.split(":", 1)[1]
-            comment = tail[tail.index("#") :] if "#" in tail else ""
-            out.append(f"{key}: {values[key]}{comment}")
+            if "#" in tail:
+                hash_index = tail.index("#")
+                comment = tail[hash_index:]
+                prefix = tail[:hash_index]
+                sep = " " if prefix and prefix[-1].isspace() else ""
+                out.append(f"{key}: {values[key]}{sep}{comment}")
+            else:
+                out.append(f"{key}: {values[key]}")
         else:
             out.append(line)
             marker = _BLOCK_SCALAR.match(line)
@@ -435,18 +461,17 @@ def decide_approval(
         raise FtwError(
             "没有待审批的自愈计划", code=EXIT_CONFIG, hint="看 recovery.json 的最近动作"
         )
-    decision = "heal_approved" if approved else "heal_rejected"
-    record_attempt(
-        run_dir,
-        job_id,
-        {
-            "action": decision,
-            "actor": actor,
-            "approved_plan": record.get("plan") or [],
-            "reason": record.get("reason"),
-        },
-    )
     if not approved:
+        record_attempt(
+            run_dir,
+            job_id,
+            {
+                "action": "heal_rejected",
+                "actor": actor,
+                "approved_plan": record.get("plan") or [],
+                "reason": record.get("reason"),
+            },
+        )
         return {"action": "heal_rejected"}
     fixes = tuple(
         Fix(
@@ -464,4 +489,14 @@ def decide_approval(
         evidence=tuple(str(item) for item in record.get("evidence") or ()),
     )
     applied = apply_plan(project_dir, run_dir, plan)
+    record_attempt(
+        run_dir,
+        job_id,
+        {
+            "action": "heal_approved",
+            "actor": actor,
+            "approved_plan": record.get("plan") or [],
+            "reason": record.get("reason"),
+        },
+    )
     return {"action": "heal_approved", "applied": applied}

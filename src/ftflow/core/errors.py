@@ -7,6 +7,16 @@ EXIT_CONFIG = 2
 EXIT_PARSE = 3
 EXIT_SOURCE = 4
 EXIT_APPROVAL = 6
+EXIT_INTERNAL = 9
+EXIT_PREFLIGHT = 10
+EXIT_LEAK = 11
+EXIT_VERIFY = 12
+EXIT_REMOTE_UNREACHABLE = 13
+EXIT_BUDGET = 14
+EXIT_TEACHER = 15
+EXIT_NO_RUNTIME = 16
+EXIT_CONCURRENT = 17
+EXIT_REMOTE_VERIFY = 18
 
 # 会话域退出码（ADR-0014，定义见 docs/design/agent-workflow/09-contracts.md §7）：
 # 只用于会话资源（conversations/messages/approvals）；job 不存在仍沿既有码 → 404，不占用 30。
@@ -19,11 +29,12 @@ EXIT_APPROVAL_DECIDED = 32
 ERROR_HOST_KEY_UNCONFIRMED = "urn:ftflow:error:host-key-unconfirmed"
 ERROR_HOST_KEY_MISMATCH = "urn:ftflow:error:host-key-mismatch"
 
-# 会话域 Problem type（RFC 9457，仿 host-key 专用 URN 先例）：前端按 type
-# 区分「会话不存在 / 状态不允许 / 审批已决」，据此渲染重试或人工介入入口。
+# 会话域与审批门 Problem type（RFC 9457，仿 host-key 专用 URN 先例）：前端按 type
+# 区分「会话不存在 / 状态不允许 / 审批已决 / 需确认审批」，据此渲染重试或人工介入入口。
 ERROR_CONVERSATION_NOT_FOUND = "urn:ftflow:error:conversation-not-found"
 ERROR_INVALID_STATE = "urn:ftflow:error:invalid-state"
 ERROR_APPROVAL_DECIDED = "urn:ftflow:error:approval-decided"
+ERROR_APPROVAL_REQUIRED = "urn:ftflow:error:approval-required"
 
 
 class FtwError(Exception):

@@ -6,10 +6,12 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
+import ftflow
 from ftflow.cli.main import main
-from ftflow.core import jobs, workspace
+from ftflow.core import jobs, paths, workspace
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import Metadata
 from ftflow.core.workspace import init_workspace, new_project, validate_project_name
@@ -257,3 +259,26 @@ def test_project_list_cli_shows_stage_and_git(
     assert "STAGE" in out
     assert "demo" in out
     assert "clean" in out
+
+
+def test_new_project_generated_by_auto_method_and_paths_reexports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ARCH-04/05 + UX-05 + PERF-13：generated_by、auto_method、paths 重导出与跳过 .git。"""
+    assert workspace.PROJECT_NAME_PATTERN is paths.PROJECT_NAME_PATTERN
+    assert workspace.TEMP_PROJECT_PREFIX == paths.TEMP_PROJECT_PREFIX
+    assert workspace.workspace_root is paths.workspace_root
+    assert workspace.agent_home is paths.agent_home
+
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    monkeypatch.setattr(workspace.platform, "system", lambda: "Darwin")
+    project = new_project(root, "mac-demo", "本机冒烟", None, auto_method=True)
+    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
+    assert spec["metadata"]["generated_by"] == f"ftflow-{ftflow.__version__}"
+    assert spec["training"]["steps"][0]["method"] == "lora"
+
+    # project_disk_bytes 跳过 .git 内部膨胀文件
+    before_bytes = workspace.project_disk_bytes(project)
+    (project / ".git" / "huge-pack.tmp").write_bytes(b"0" * 100_000)
+    assert workspace.project_disk_bytes(project) == before_bytes

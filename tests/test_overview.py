@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 from ftflow.cli.main import main
-from ftflow.core import overview, registry
+from ftflow.core import jobs, overview, registry
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
@@ -71,3 +71,28 @@ def test_show_data_fingerprint_matches_registry(demo: Path) -> None:
     assert overview.project_overview(demo.parent.parent, "demo")["data"] == (
         registry.data_fingerprint(demo)
     )
+
+
+def test_overview_recent_runs_uses_sql_project_filter_and_single_pass_fingerprint(
+    demo: Path,
+) -> None:
+    """PERF-13：overview 按工程 SQL 下推取最近 run，不受其他工程任务淹没；指纹单遍读正确。"""
+    root = demo.parent.parent
+    jobs.create_job(root, "job-demo-1", "demo", "data.build", "cmd", "state/logs/d1.log")
+    for idx in range(60):
+        jobs.create_job(
+            root, f"job-other-{idx:03d}", "other", "data.build", "cmd", f"state/logs/o{idx}.log"
+        )
+    runs = overview._recent_runs(root, "demo")
+    assert [row["id"] for row in runs] == ["job-demo-1"]
+
+    train = demo / "datasets" / "validated" / "train.jsonl"
+    train.parent.mkdir(parents=True, exist_ok=True)
+    # 超过 64KiB 分块边界 + 空行 + 末尾无换行
+    payload = ("\n".join(f'{{"text": "{"a" * 200}", "i": {i}}}' for i in range(400)) + "\n\n"
+               + '{"text": "last"}')
+    train.write_text(payload, encoding="utf-8")
+    fp = registry.data_fingerprint(demo)
+    assert fp["present"] is True
+    assert fp["rows"] == 401
+    assert fp["bytes"] == len(payload.encode("utf-8"))

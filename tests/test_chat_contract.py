@@ -31,11 +31,22 @@ from ftflow.core.chat import (
 )
 from ftflow.core.errors import (
     ERROR_APPROVAL_DECIDED,
+    ERROR_APPROVAL_REQUIRED,
     ERROR_CONVERSATION_NOT_FOUND,
     ERROR_INVALID_STATE,
     EXIT_APPROVAL_DECIDED,
+    EXIT_BUDGET,
+    EXIT_CONCURRENT,
     EXIT_CONVERSATION_NOT_FOUND,
+    EXIT_INTERNAL,
     EXIT_INVALID_STATE,
+    EXIT_LEAK,
+    EXIT_NO_RUNTIME,
+    EXIT_PREFLIGHT,
+    EXIT_REMOTE_UNREACHABLE,
+    EXIT_REMOTE_VERIFY,
+    EXIT_TEACHER,
+    EXIT_VERIFY,
     FtwError,
 )
 
@@ -348,3 +359,48 @@ def test_req_m1_009_approval_record_round_trip() -> None:
     assert pending.status == "pending"
     assert pending.decided_by == "human"
     assert pending.decided_at is None
+
+
+def test_message_closed_states_allows_failed_recovery_and_exit_constants() -> None:
+    """EXT-02 + EXT-03：MESSAGE_CLOSED_STATES 放行 failed（09 §8 #13），EXIT_* 常量单一来源。"""
+    assert chat.MESSAGE_CLOSED_STATES == frozenset(
+        {ConversationState.DONE, ConversationState.CANCELLED}
+    )
+    assert chat.STREAM_TERMINAL_STATES == chat.TERMINAL_STATES
+    assert ConversationState.FAILED in chat.STREAM_TERMINAL_STATES
+    assert ConversationState.FAILED not in chat.MESSAGE_CLOSED_STATES
+
+    def _conv(state: str) -> chat.Conversation:
+        return chat.Conversation(
+            id="conv-1",
+            title="t",
+            state=state,
+            stage="clarify",
+            project=None,
+            job_id=None,
+            brief=None,
+            created_at="2026-11-12T00:00:00+00:00",
+            updated_at="2026-11-12T00:00:00+00:00",
+        )
+
+    chat.ensure_message_open(_conv("failed"))
+    chat.ensure_message_open(_conv("clarifying"))
+    for closed in ("done", "cancelled"):
+        with pytest.raises(FtwError) as caught:
+            chat.ensure_message_open(_conv(closed))
+        assert caught.value.code == EXIT_INVALID_STATE
+
+    assert (
+        EXIT_INTERNAL,
+        EXIT_PREFLIGHT,
+        EXIT_LEAK,
+        EXIT_VERIFY,
+        EXIT_REMOTE_UNREACHABLE,
+        EXIT_BUDGET,
+        EXIT_TEACHER,
+        EXIT_NO_RUNTIME,
+        EXIT_CONCURRENT,
+        EXIT_REMOTE_VERIFY,
+    ) == (9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
+    assert ERROR_APPROVAL_REQUIRED == "urn:ftflow:error:approval-required"
+    assert not hasattr(chat, "append_job_stage")

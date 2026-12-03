@@ -37,7 +37,7 @@ from ftflow.core.edits import FTFLOW_NEW_SUFFIX, EditSource
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.generator import render_files
 from ftflow.core.spec import Project, load_project, validate_mapping
-from ftflow.core.verify import split_notes, verify_project
+from ftflow.core.verify import copytree_ignore, split_notes, verify_project
 from ftflow.core.workspace import workspace_root
 
 PROPOSAL_API_VERSION = "ftflow.dev/v1"
@@ -217,10 +217,10 @@ def _require_project_dir(root: Path, project: str) -> Path:
 
 
 def _preflight(project_dir: Path, contents: Mapping[str, str]) -> dict[str, Any]:
-    """临时副本上预检（04-codegen §3）：把提案内容写进副本再跑完整 verify。"""
+    """临时副本上预检（04-codegen §3）：跳过大产物目录后写入提案再跑完整 verify。"""
     with tempfile.TemporaryDirectory(prefix="ftflow-preflight-") as tmp:
         copy = Path(tmp) / "project"
-        shutil.copytree(project_dir, copy, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(project_dir, copy, ignore=copytree_ignore(project_dir))
         for relative, content in contents.items():
             destination = copy / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -495,10 +495,9 @@ def apply_proposal(
 ) -> dict[str, Any]:
     """提案落盘（code.apply 核心，09 §4 签名 {applied, verify, rolled_back}）。
 
-    逐文件走 edits.apply_edit（每文件独立 verify+commit+审计）；任一文件
-    verify 失败 → 本提案已动过的文件整体回滚（REQ-EDIT-003），回滚不复跑
-    verify（恢复的是已验证过的历史状态）。预检不过（preflight_failed）的提案
-    拒绝落盘（REQ-EDIT-002 的第二道闸）。
+    经 edits.apply_regeneration(action="apply", update_baseline=False) 实现单锁、
+    单验、单提交与原子回滚（REQ-EDIT-003）：多文件任一处 verify 失败整批回滚，
+    不留半改 git commit。预检不过（preflight_failed）的提案拒绝落盘（REQ-EDIT-002）。
     """
     payload = load_proposal(root, project, proposal_id)
     if payload.get("status") == STATUS_PREFLIGHT_FAILED:
@@ -517,12 +516,12 @@ def apply_proposal(
             hint="重新 propose 生成提案",
         )
     project_dir = _require_project_dir(root, project)
+    normalized_contents: dict[str, str] = {}
     pre_states: dict[str, str | None] = {}
-    applied: list[dict[str, str]] = []
-    verify_ok = True
-    for index, relative in enumerate(sorted(contents)):
+    for raw_relative in sorted(contents):
         # propose 时校验过 is_allowed，但提案文件在 agent/ 下、确认前可能被改过：
         # 落盘前必须按当前内容复检一遍（TOCTOU），不能信提案元数据。
+        relative = edits.check_target(raw_relative)
         if not is_allowed(relative):
             raise FtwError(
                 f"提案 {proposal_id} 含不允许改的文件：{relative}",
@@ -533,32 +532,25 @@ def apply_proposal(
         pre_states[relative] = (
             safe_path.read_text(encoding="utf-8") if safe_path.is_file() else None
         )
-        result = edits.apply_edit(
-            root,
-            project,
-            relative,
-            str(contents[relative]),
-            source=source,
-            actor=actor,
-            edit_id=f"{proposal_id}:{index:02d}",
+        normalized_contents[relative] = str(contents[raw_relative])
+    result = edits.apply_regeneration(
+        root,
+        project,
+        normalized_contents,
+        source=source,
+        actor=actor,
+        reason=f"code.apply（{proposal_id}）",
+        edit_id=proposal_id,
+        action="apply",
+        update_baseline=False,
+    )
+    if result["verify_passed"] is None:
+        raise FtwError(
+            f"提案 {proposal_id} 的内容与现状一致，没有可落盘的改动",
+            code=EXIT_CONFIG,
+            hint="重新生成提案（附具体改动），不要批准空提案",
         )
-        if result.applied:
-            applied.append(
-                {
-                    "path": relative,
-                    "action": "modify" if pre_states[relative] is not None else "create",
-                }
-            )
-        if not result.applied and result.verify_passed is None:
-            raise FtwError(
-                f"提案 {proposal_id} 的 {relative} 与现状一致，没有可落盘的改动",
-                code=EXIT_CONFIG,
-                hint="重新生成提案（附具体改动），不要批准空提案",
-            )
-        if result.verify_passed is False:
-            verify_ok = False
-            break
-    rolled_back = False
+    verify_ok = bool(result["verify_passed"])
     if not verify_ok:
         edits.revert_edits(
             root,
@@ -567,5 +559,12 @@ def apply_proposal(
             actor=actor,
             reason=f"code.apply 整体回滚（{proposal_id} verify 未过，REQ-EDIT-003）",
         )
-        rolled_back = True
-    return {"applied": applied, "verify": {"ok": verify_ok}, "rolled_back": rolled_back}
+        return {"applied": [], "verify": {"ok": False}, "rolled_back": True}
+    applied = [
+        {
+            "path": relative,
+            "action": "modify" if pre_states[relative] is not None else "create",
+        }
+        for relative in result["written"]
+    ]
+    return {"applied": applied, "verify": {"ok": True}, "rolled_back": False}

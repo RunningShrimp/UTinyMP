@@ -173,11 +173,7 @@ def _field_entry(name: str, entries: list[tuple[int, Any]], rows: int) -> dict[s
         "missing": max(0, rows - len(lines)),
         "distinct": len(set(texts)),
         "length": _length_stats(lengths),
-        "tokens": {
-            "min": min(tokens) if tokens else 0,
-            "max": max(tokens) if tokens else 0,
-            "avg": round(sum(tokens) / len(tokens), 1) if tokens else 0.0,
-        },
+        "tokens": _length_stats(tokens),
         "token_method": TOKEN_METHOD,
         "samples": _samples(texts),
         "open_questions": [],
@@ -202,15 +198,16 @@ def _body_text(row: dict[str, Any]) -> str:
 
 def _quality(rows: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
     """清洗要用的三个事实：重复行、过短行、过长行。"""
-    seen: set[str] = set()
+    seen: set[bytes] = set()
     duplicates = 0
     short = 0
     long = 0
     for _, row in rows:
         blob = json.dumps(row, sort_keys=True, ensure_ascii=False)
-        if blob in seen:
+        digest = hashlib.blake2b(blob.encode("utf-8"), digest_size=16).digest()
+        if digest in seen:
             duplicates += 1
-        seen.add(blob)
+        seen.add(digest)
         size = len(_body_text(row))
         if size < MIN_CHARS:
             short += 1
@@ -241,21 +238,22 @@ def _source_path(project_dir: Path, project: Project) -> Path:
 
 
 def _read_rows(path: Path) -> list[tuple[int, dict[str, Any]]]:
-    """读 JSONL 并记住行号；坏行直接报错（退出码 3），不静默丢弃。"""
+    """流式读 JSONL 并记住行号；坏行直接报错（退出码 3），不静默丢弃。"""
     rows: list[tuple[int, dict[str, Any]]] = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        text = line.strip()
-        if not text:
-            continue
-        try:
-            row = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise FtwError(
-                f"{path.name}:{number} JSON 解析失败：{exc.msg}", code=EXIT_PARSE
-            ) from exc
-        if not isinstance(row, dict):
-            raise FtwError(f"{path.name}:{number} 每行必须是 JSON 对象", code=EXIT_PARSE)
-        rows.append((number, row))
+    with path.open("r", encoding="utf-8") as handle:
+        for number, line in enumerate(handle, 1):
+            text = line.strip()
+            if not text:
+                continue
+            try:
+                row = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise FtwError(
+                    f"{path.name}:{number} JSON 解析失败：{exc.msg}", code=EXIT_PARSE
+                ) from exc
+            if not isinstance(row, dict):
+                raise FtwError(f"{path.name}:{number} 每行必须是 JSON 对象", code=EXIT_PARSE)
+            rows.append((number, row))
     return rows
 
 

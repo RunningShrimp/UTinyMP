@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from ftflow.core import hardware
 from ftflow.core.errors import FtwError
+from ftflow.deploy import remote
 
 QUERY_LINE = "NVIDIA GeForce RTX 4070 Ti, 12282, 615.71.09, 8.9"
 BANNER = "| NVIDIA-SMI 615.71.09  Driver Version: 615.71.09 | CUDA Version: 13.0 |"
@@ -220,3 +223,61 @@ def test_collect_remote_degrades_on_ssh_failure(tmp_path, monkeypatch) -> None:
     assert profile.accelerator == "cpu"
     assert profile.vram_total_mib is None
     assert profile.stale is True
+
+
+def test_hardware_module_has_zero_deploy_imports() -> None:
+    """ARCH-01：core/hardware.py 不得反向 import ftflow.deploy。"""
+    source = Path(hardware.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("ftflow.deploy")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            assert not module.startswith("ftflow.deploy")
+
+
+def test_collect_remote_supports_explicit_runner_injection(tmp_path: Path) -> None:
+    """ARCH-01：collect_remote 可通过 runner 参数显式注入远端脚本执行器。"""
+    output = (
+        "/usr/bin/nvidia-smi|NVIDIA RTX 4090, 24576, 550.54, 8.9"
+        "|2|12.4|4194304|x86_64|131072"
+    )
+    called: list[tuple[Path, str]] = []
+
+    def fake_runner(root: Path, alias: str, script: str) -> str:
+        called.append((root, alias))
+        assert script == hardware.HARDWARE_SCRIPT
+        return output
+
+    profile = hardware.collect_remote("lab", tmp_path, runner=fake_runner)
+    assert called == [(tmp_path, "lab")]
+    assert profile.accelerator == "cuda"
+    assert profile.gpu_name == "NVIDIA RTX 4090"
+    assert profile.gpu_count == 2
+    assert profile.vram_total_mib == 24576
+    assert profile.stale is False
+
+
+def test_collect_remote_uses_registered_remote_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ARCH-01：deploy.remote 自动向 core.hardware 注册基于 run_ssh 的执行器。"""
+    output = (
+        "/usr/bin/nvidia-smi|NVIDIA L4, 24576, 550.54, 8.9"
+        "|1|12.4|4194304|x86_64|65536"
+    )
+    seen: list[str] = []
+
+    def fake_run_ssh(root: Path, alias: str, script: str, *, timeout: int = 20) -> SimpleNamespace:
+        seen.append(alias)
+        return SimpleNamespace(returncode=0, stdout=output, stderr="")
+
+    monkeypatch.setattr(remote, "run_ssh", fake_run_ssh)
+    hardware.register_remote_runner(remote._hardware_remote_runner)
+    profile = hardware.collect_remote("lab", tmp_path)
+    assert seen == ["lab"]
+    assert profile.accelerator == "cuda"
+    assert profile.gpu_name == "NVIDIA L4"
+    assert profile.stale is False

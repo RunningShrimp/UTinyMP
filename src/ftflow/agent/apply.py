@@ -36,7 +36,7 @@ from typing import Any, TextIO
 import yaml
 
 from ftflow.core import audit, confirm, runner
-from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.errors import EXIT_CONFIG, EXIT_LEAK, FtwError
 from ftflow.core.generator import PIPELINE_PATH, render_files
 from ftflow.core.spec import Project, validate_mapping
 from ftflow.core.workspace import agent_audit_path, agent_home, agent_snapshot_root
@@ -46,11 +46,12 @@ KIND_CLEANING = "CleaningProposal"
 KIND_SPLIT = "SplitProposal"
 SPEC_PATH = "project.yaml"
 LEAKAGE_REPORT = "reports/leakage.json"
-# 泄漏审计退出码（PRD §10.4 / R2）：cli/main.py 同值；core/errors.py 未收编，不动 core。
-EXIT_LEAK = 11
 # 快照要留的东西：改 Spec 前先留底，改完还能回去（含旧泄漏报告）。
 SNAPSHOT_FILES = (SPEC_PATH, PIPELINE_PATH, "reports/data_quality.json", LEAKAGE_REPORT)
 SNAPSHOT_DIRS = ("datasets/validated",)
+# 构建或泄漏审计失败时自动回滚的文件与目录，确保泄漏数据不留在生效目录。
+RESTORE_FILES = (SPEC_PATH, PIPELINE_PATH)
+RESTORE_DIRS = ("datasets/validated",)
 
 
 def _now() -> str:
@@ -354,17 +355,36 @@ def leakage_summary(result: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _restore_from_snapshot(project_dir: Path, snapshot_dir: Path) -> None:
+    """构建或泄漏审计失败时从快照恢复 project.yaml、管线与 datasets/validated/。"""
+    for relative in RESTORE_FILES:
+        backed = snapshot_dir / relative
+        if backed.is_file():
+            target = project_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(backed, target)
+    for relative in RESTORE_DIRS:
+        target_dir = project_dir / relative
+        backed_dir = snapshot_dir / relative
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        if backed_dir.is_dir():
+            shutil.copytree(backed_dir, target_dir, dirs_exist_ok=True)
+
+
 def execute_apply(
     root: Path,
     project_dir: Path,
     plan: ApplyPlan,
     options: ApplyOptions,
 ) -> dict[str, Any]:
-    """确认 → 快照 → 写 Spec 与管线 → 跑构建 → 自动泄漏审计 → 记审计。
+    """确认 → 快照 → 写 Spec 与管线 → 跑构建 → 自动泄漏审计 → 失败自动回滚 → 记审计。
 
     拒绝也是一种结果：无数据变更，但同样记审计（PRD US-AGENT-004）。
     构建退出码 0 后自动跑 audit_overlaps（R2 fail-closed）：重叠≠0 或缺分片
-    → 执行标 failed、退出码 11，审计行带重叠条数、样例与建议（02-data §4）。
+    → 执行标 failed、退出码 11，自动从快照恢复旧 Spec/管线/validated 数据，
+    审计行带重叠条数、样例与建议（02-data §4）。
     """
     out = options.stream_out if options.stream_out is not None else sys.stdout
     _print_plan(out, plan)
@@ -378,16 +398,23 @@ def execute_apply(
     # execute 内部拿锁后还会再查一次，这里只是把失败提前到任何写盘动作之前。
     runner.reject_concurrent(root, project_dir.name)
     snapshot = _snapshot(project_dir, plan)
-    _write_spec(project_dir, plan)
-    kind, command, argv = runner.describe_build(project_dir, False)
-    job = runner.execute(root, project_dir, project_dir.name, kind, command, argv)
-    exit_code = job.exit_code if job.exit_code is not None else 1
-    leakage: dict[str, Any] | None = None
-    if exit_code == 0:
-        result = run_leakage_audit(project_dir)
-        leakage = leakage_summary(result)
-        if not result.get("ok"):
-            exit_code = int(result.get("exit_code") or EXIT_LEAK)
+    snapshot_dir = Path(snapshot)
+    try:
+        _write_spec(project_dir, plan)
+        kind, command, argv = runner.describe_build(project_dir, False)
+        job = runner.execute(root, project_dir, project_dir.name, kind, command, argv)
+        exit_code = job.exit_code if job.exit_code is not None else 1
+        leakage: dict[str, Any] | None = None
+        if exit_code == 0:
+            result = run_leakage_audit(project_dir)
+            leakage = leakage_summary(result)
+            if not result.get("ok"):
+                exit_code = int(result.get("exit_code") or EXIT_LEAK)
+        if exit_code != 0:
+            _restore_from_snapshot(project_dir, snapshot_dir)
+    except BaseException:
+        _restore_from_snapshot(project_dir, snapshot_dir)
+        raise
     record = _audit_record(
         plan,
         action="approved",

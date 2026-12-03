@@ -116,7 +116,6 @@ def _build(data: dict[str, Any], name: str, sample_limit: int) -> list[str]:
         "",
         "## 边界",
         "- 指标来自本机评测脚本，样本与解码参数见 reports/evaluation.json。",
-        "- LLM Judge 未启用；需要时加 --judge 并配置 key。",
         "",
     ]
     return lines

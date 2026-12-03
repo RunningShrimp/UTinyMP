@@ -16,7 +16,7 @@ import yaml
 from ftflow.core import jobs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.workspace import init_workspace, new_project
-from ftflow.supervisor import service
+from ftflow.supervisor import service, worker
 from ftflow.supervisor.worker import _should_retry
 
 
@@ -615,3 +615,52 @@ def test_reap_leaves_running_remote_job_alone(
     monkeypatch.setattr(runner, "elapsed_seconds", lambda started_at: 999.0)
     assert service.reap(root) == []
     assert jobs.get_job(root, job_id).status == "running"
+
+
+def test_detached_worker_writes_error_json_on_failure(tmp_path: Path) -> None:
+    """PERF-05：detached 任务非零退出时落盘 error.json，便于失败诊断。"""
+    root, project = prepare(tmp_path)
+    set_restart_policy(project, maximum=0, backoff=[0])
+    (project / "build_data.py").write_text(
+        "print('RuntimeError: synthetic detached failure')\nraise SystemExit(1)\n",
+        encoding="utf-8",
+    )
+    job = service.start_detached(root, "demo", "data.build", "python build_data.py")
+    finished = wait_finished(root, job.id)
+    assert finished.status == "failed"
+    error_path = project / str(job.run_dir) / "error.json"
+    assert wait_for(error_path.is_file)
+    report = json.loads(error_path.read_text(encoding="utf-8"))
+    assert report["exit_code"] == 1
+    assert "synthetic detached failure" in report["log_tail"]
+    assert service.terminal_refs(finished, finished.status) == service._terminal_refs(
+        finished, finished.status
+    )
+
+
+def test_worker_does_not_overwrite_cancelled_summary(tmp_path: Path) -> None:
+    """SEC-13：任务在 worker 结束前被 cancel 后，worker finally 不得覆盖已取消摘要。"""
+    root, project = prepare(tmp_path)
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    job_id = jobs.next_id()
+    jobs.create_job(
+        root,
+        job_id,
+        "demo",
+        "data.build",
+        "python build_data.py",
+        f"state/logs/{job_id}.log",
+        argv=[sys.executable, "-c", "print('done')"],
+        run_dir="experiments/exp-001",
+    )
+    jobs.mark_running(root, job_id)
+    jobs.cancel(root, job_id, "人工取消")
+    summary_path = run_dir / "summary.json"
+    summary_path.write_text(json.dumps({"job_id": job_id, "status": "cancelled"}), encoding="utf-8")
+
+    worker.main([str(root), job_id])
+
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert summary["status"] == "cancelled"
+    assert jobs.get_job(root, job_id).status == "cancelled"

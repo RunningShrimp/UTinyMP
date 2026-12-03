@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -262,7 +263,14 @@ def test_code_propose_tool_signature(tmp_path: Path) -> None:
         {"project": "demo", "instruction": "给 eval.py 加 per-class 指标"},
         executors={"root": root},
     )
-    assert set(result) == {"proposal_id", "files", "diff_ref", "preflight"}
+    assert set(result) == {
+        "proposal_id",
+        "files",
+        "diff_ref",
+        "preflight",
+        "awaiting_edit",
+        "status",
+    }
     assert result["preflight"]["verify_ok"] is True
     assert result["files"] == [{"path": "eval.py", "action": "modify"}]
 
@@ -345,22 +353,41 @@ def test_planner_spec_field_turn_updates_project(workspace: Path) -> None:
 
 
 def test_planner_code_edit_turn_creates_code_card(workspace: Path) -> None:
-    """对话「给 eval.py 加 X」→ code.propose → kind=code 卡片 → 批准后 code.apply。"""
+    """EXT-10：空提案（awaiting_edit）不发虚假 code 卡；有实质改动正常发卡并落盘。"""
     root = workspace
-    new_project(root, "demo", "客服售后", None)
-    edits.baseline_init(root / "projects" / "demo")
+    project = new_project(root, "demo", "客服售后", None)
+    edits.baseline_init(project)
     cid = _conversation_with_project(root)
+    # 1. 规则模式无具体文件内容（awaiting_edit=True）→ 引导用户补代码，不发必然失败的空审批卡。
     handle_user_message(root, cid, "给 eval.py 加 per-class 指标", backend=RuleChatBackend())
-    cards = chat.list_approvals(root, cid, kind=chat.ApprovalKind.CODE.value)
-    assert len(cards) == 1
-    card = cards[0]
-    assert card.status == "pending"
-    payload = card.payload
-    assert payload["project"] == "demo"
-    assert payload["verify_before"] is True
-    assert payload["files"] == [{"path": "eval.py", "action": "modify"}]
-    assert payload["diff_ref"].startswith("agent/proposals/demo/code-v1-")
-    # 批准后任意一条消息触发 code.apply（L3 消费已批准卡）
+    assert chat.list_approvals(root, cid, kind=chat.ApprovalKind.CODE.value) == []
+    replies = _assistant_texts(root, cid)
+    assert any("eval.py" in text or "编辑" in text or "提案" in text for text in replies)
+
+    # 2. 有实质改动的提案 → 创建带 proposal_id 的 kind=code 卡，批准后触发 code.apply 落盘成功。
+    eval_orig = (project / "eval.py").read_text(encoding="utf-8")
+    proposal = code_proposals.propose_code_change(
+        root,
+        "demo",
+        "给 eval.py 加注释",
+        files=["eval.py"],
+        new_contents={"eval.py": eval_orig + "\n# per-class metric hook\n"},
+    )
+    assert proposal["awaiting_edit"] is False
+    card = chat.create_approval(
+        root,
+        cid,
+        chat.ApprovalKind.CODE.value,
+        {
+            "project": "demo",
+            "proposal_id": proposal["proposal_id"],
+            "files": [{"path": "eval.py", "action": "modify"}],
+            "diff_ref": proposal["diff_ref"],
+            "verify_before": True,
+        },
+        summary="改 eval.py",
+        expires_at="2099-01-01T00:00:00+00:00",
+    )
     chat.decide_approval(root, cid, card.approval_id, "approve")
     handle_user_message(root, cid, "可以，落盘", backend=RuleChatBackend())
     apply_calls = [
@@ -369,15 +396,7 @@ def test_planner_code_edit_turn_creates_code_card(workspace: Path) -> None:
         if m["type"] == "tool_call" and m["content"]["name"] == "code.apply"
     ]
     assert len(apply_calls) == 1
-    replies = _assistant_texts(root, cid)
-    # 规则模式的空提案不能假装落盘成功：内容与现状一致应明确报错。
-    errors = [
-        str(message["content"].get("message") or "")
-        for message in chat.messages_after(root, cid, 0)
-        if message["type"] == "error"
-    ]
-    assert any("没有可落盘" in text or "与现状一致" in text for text in errors)
-    assert not any("已落盘" in text and "verify 通过" in text for text in replies)
+    assert "# per-class metric hook" in (project / "eval.py").read_text(encoding="utf-8")
     # 已消费的卡不再重复触发
     handle_user_message(root, cid, "继续", backend=RuleChatBackend())
     apply_calls = [
@@ -386,3 +405,72 @@ def test_planner_code_edit_turn_creates_code_card(workspace: Path) -> None:
         if m["type"] == "tool_call" and m["content"]["name"] == "code.apply"
     ]
     assert len(apply_calls) == 1
+
+
+def test_apply_proposal_multi_file_atomic_commit_and_rollback(tmp_path: Path) -> None:
+    """SEC-12：多文件提案单提交成功；verify 失败全回滚且不留半改 feat 提交。"""
+    root, project = make(tmp_path)
+    eval_orig = (project / "eval.py").read_text(encoding="utf-8")
+    readme_orig = (project / "README.md").read_text(encoding="utf-8")
+
+    # 场景 1：双文件合法修改 → 单次 commit 落盘
+    ok_prop = code_proposals.propose_code_change(
+        root,
+        "demo",
+        "改 eval.py 和 README.md",
+        files=["eval.py", "README.md"],
+        new_contents={
+            "eval.py": eval_orig + "\n# batch-ok\n",
+            "README.md": readme_orig + "\n<!-- batch-ok -->\n",
+        },
+    )
+    assert ok_prop["queued"] is True
+    commits_before = subprocess.run(
+        ["git", "rev-list", "--count", "HEAD"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    applied = code_proposals.apply_proposal(root, "demo", ok_prop["proposal_id"], actor="tester")
+    assert applied["verify"]["ok"] is True and not applied["rolled_back"]
+    assert {item["path"] for item in applied["applied"]} == {"eval.py", "README.md"}
+    commits_after = subprocess.run(
+        ["git", "rev-list", "--count", "HEAD"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert int(commits_after) == int(commits_before) + 1  # 仅单次 commit
+
+    # 场景 2：双文件提案中一份在落盘时撞上 verify 失败 → 全回滚，不留半改 feat 提交
+    eval_mid = (project / "eval.py").read_text(encoding="utf-8")
+    readme_mid = (project / "README.md").read_text(encoding="utf-8")
+    second_prop = code_proposals.propose_code_change(
+        root,
+        "demo",
+        "再改 eval.py 和 README.md",
+        files=["eval.py", "README.md"],
+        new_contents={
+            "eval.py": eval_mid + "\n# batch-fail\n",
+            "README.md": readme_mid + "\n<!-- batch-fail -->\n",
+        },
+    )
+    (project / "requirements.txt").write_text(
+        (project / "requirements.txt").read_text(encoding="utf-8") + "unpinnedpkg\n",
+        encoding="utf-8",
+    )
+    res = code_proposals.apply_proposal(root, "demo", second_prop["proposal_id"], actor="tester")
+    assert res["verify"]["ok"] is False and res["rolled_back"] is True
+    assert res["applied"] == []
+    assert (project / "eval.py").read_text(encoding="utf-8") == eval_mid
+    assert (project / "README.md").read_text(encoding="utf-8") == readme_mid
+    log_out = subprocess.run(
+        ["git", "log", "-n", "1", "--pretty=%s"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert not log_out.startswith("feat: apply（" + second_prop["proposal_id"])

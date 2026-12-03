@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from ftflow.core import jobs, runner
+from ftflow.core import jobs, logs, runner
 from ftflow.core.errors import EXIT_CONFIG, FtwError, IdempotencyConflictError
 from ftflow.core.runner import run_build
 from ftflow.core.workspace import init_workspace, new_project
@@ -338,3 +338,75 @@ def test_legacy_idempotency_table_backfills_column_but_rejects_null_hash(
     )
     with pytest.raises(IdempotencyConflictError):
         jobs.idempotency_lookup(tmp_path, scope, "k-new", fingerprint="hash-b")
+
+
+def test_list_and_get_project_jobs_and_indexes(tmp_path: Path) -> None:
+    """ARCH-02 + PERF-07：项目级只读查询、4 条索引与删库后自动重建。"""
+    assert jobs.list_project_jobs(tmp_path, "demo") == []
+    assert jobs.get_project_job(tmp_path, "demo", "missing") is None
+    assert not jobs.store_path(tmp_path).exists()
+
+    jobs.create_job(tmp_path, "job-a1", "alpha", "data.build", "c1", "state/logs/a1.log")
+    jobs.create_job(tmp_path, "job-b1", "beta", "data.build", "c2", "state/logs/b1.log")
+    jobs.create_job(tmp_path, "job-a2", "alpha", "train.llamafactory", "c3", "state/logs/a2.log")
+
+    alpha_jobs = jobs.list_project_jobs(tmp_path, "alpha")
+    assert {job.id for job in alpha_jobs} == {"job-a1", "job-a2"}
+    assert len(jobs.list_project_jobs(tmp_path, "alpha", limit=1)) == 1
+    assert jobs.get_project_job(tmp_path, "alpha", "job-a1") is not None
+    assert jobs.get_project_job(tmp_path, "beta", "job-a1") is None
+
+    connection = sqlite3.connect(jobs.store_path(tmp_path))
+    try:
+        indexes = {
+            name
+            for (name,) in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+    finally:
+        connection.close()
+    assert {
+        "idx_jobs_project_created",
+        "idx_jobs_project_status",
+        "idx_job_events_job_id",
+        "idx_idempotency_created",
+    } <= indexes
+
+    # 删库后 _INITIALIZED_DBS 自动感知并重建表结构
+    jobs.store_path(tmp_path).unlink()
+    jobs.create_job(tmp_path, "job-rebuilt", "alpha", "data.build", "c4", "state/logs/r.log")
+    assert jobs.get_project_job(tmp_path, "alpha", "job-rebuilt") is not None
+
+
+def test_logs_tail_lines_reverse_seek_and_read_new_max_bytes(tmp_path: Path) -> None:
+    """PERF-11：tail_lines 反向分块 seek 与 read_new 的 max_bytes 上限及 UTF-8 边界保护。"""
+    log_path = tmp_path / "big.log"
+    lines = [f"第{i:04d}行-" + ("中文数据" * 20) for i in range(400)]
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    assert logs.tail_lines(log_path, 5) == lines[-5:]
+    assert logs.tail_lines(log_path, 0) == []
+
+    chunk, pos = logs.read_new(log_path, 0, max_bytes=128)
+    assert "\ufffd" not in chunk
+    assert 0 < pos <= 128
+    next_chunk, pos2 = logs.read_new(log_path, pos, max_bytes=128)
+    assert "\ufffd" not in next_chunk
+    assert pos2 > pos
+
+
+def test_runner_eval_python_discovers_workspace_train_venv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UX-04：未设 FTFLOW_PYTHON 时自动探测工作区 .cache/train-venv/bin/python。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    project = new_project(root, "demo", "客服售后", None)
+    venv_py = root / ".cache" / "train-venv" / "bin" / "python"
+    venv_py.parent.mkdir(parents=True)
+    venv_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    venv_py.chmod(0o755)
+    monkeypatch.delenv("FTFLOW_PYTHON", raising=False)
+    _, _, argv = runner.describe_eval(project)
+    assert argv[0] == str(venv_py)

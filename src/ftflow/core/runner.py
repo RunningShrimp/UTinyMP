@@ -17,7 +17,9 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
+from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -28,7 +30,7 @@ import yaml
 
 from ftflow.adapters import container, llamafactory
 from ftflow.core import generator, jobs, locks, models, vram
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_INTERNAL, EXIT_PREFLIGHT, FtwError
 from ftflow.core.spec import load_project
 
 KIND_BUILD = "data.build"
@@ -44,11 +46,14 @@ KIND_DISTILL = "distill.run"
 SERVE_HOST = "127.0.0.1"
 SERVE_PORT = 8000
 EVAL_PYTHON_ENV = "FTFLOW_PYTHON"
+TRAIN_VENV_PYTHON = Path(".cache") / "train-venv" / "bin" / "python"
 
-INTERNAL_EXIT = 9
+INTERNAL_EXIT = EXIT_INTERNAL
 RESUME_EXIT = 7
 # 环境预检不过（PRD §10.4 的 10）：方法在这个环境里跑不起来就别起跑。
-PREFLIGHT_EXIT = 10
+PREFLIGHT_EXIT = EXIT_PREFLIGHT
+# 前台流式执行时内存仅保留日志尾部用于失败诊断，防止大日志撑爆内存。
+STREAM_TAIL_MAX_CHARS = 65536
 GIT_TIMEOUT = 10
 # 容器名前缀：容器名带任务 id，daemon status 才能把托管任务对到容器 ID。
 CONTAINER_PREFIX = "ftflow-"
@@ -138,12 +143,6 @@ class RunOptions:
     allow_cpu: bool = False
     # 远端训练不在本机跑：本机的引擎与 GPU 跟它无关，预检与模型快照都只对本地起跑有意义。
     remote: bool = False
-
-
-def _as_text(chunk: str | bytes | None) -> str:
-    if chunk is None:
-        return ""
-    return chunk if isinstance(chunk, str) else chunk.decode("utf-8", "replace")
 
 
 def timestamp() -> str:
@@ -249,8 +248,23 @@ def describe_distill(
     return KIND_DISTILL, " ".join(argv), argv
 
 
+def eval_python(project_dir: Path) -> str:
+    """评测/服务解释器：FTFLOW_PYTHON 优先，其次探测 .cache/train-venv/bin/python。"""
+    override = os.environ.get(EVAL_PYTHON_ENV)
+    if override:
+        return override
+    for base in (project_dir, *project_dir.parents):
+        candidate = base / TRAIN_VENV_PYTHON
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return sys.executable
+
+
+_eval_python = eval_python
+
+
 def describe_eval(project_dir: Path, adapter: str = "") -> tuple[str, str, list[str]]:
-    """评测脚本是生成物；用 FTFLOW_PYTHON 指定装了 torch/peft 的解释器。
+    """评测脚本是生成物；优先 FTFLOW_PYTHON，其次探测工作区 .cache/train-venv/bin/python。
 
     adapter 是工程内的相对路径；不传就自动解析最新一次训练的
     artifacts/adapters/exp-NNN（newest_adapter），解析不到保持 eval.py 默认。
@@ -258,7 +272,7 @@ def describe_eval(project_dir: Path, adapter: str = "") -> tuple[str, str, list[
     script = project_dir / "eval.py"
     if not script.is_file():
         raise FtwError(f"工程缺少 eval.py：{project_dir.name}", hint="先 ftflow regenerate")
-    python = os.environ.get(EVAL_PYTHON_ENV) or sys.executable
+    python = _eval_python(project_dir)
     resolved = adapter or newest_adapter(project_dir)
     argv = [python, "eval.py"]
     if resolved:
@@ -268,7 +282,7 @@ def describe_eval(project_dir: Path, adapter: str = "") -> tuple[str, str, list[
 
 def serve_argv(project_dir: Path, port: int) -> list[str]:
     """推理服务的 argv；端口是显式参数，不藏在命令串里。"""
-    python = os.environ.get(EVAL_PYTHON_ENV) or sys.executable
+    python = _eval_python(project_dir)
     return [python, "serve/app.py", "--port", str(port)]
 
 
@@ -1004,25 +1018,82 @@ def port_from_command(command: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def _capture(argv: list[str], cwd: Path, kind: str, fds: tuple[int, ...] = ()) -> tuple[str, int]:
-    """跑子进程并收输出；超时按 PRD 的 9（运行失败）返回，不自造 124 退出码。"""
+def _append_tail(buffer: deque[str], chars: int, chunk: str) -> int:
+    """往内存环形尾部缓冲追加文本，总字符数控制在 STREAM_TAIL_MAX_CHARS 内。"""
+    buffer.append(chunk)
+    chars += len(chunk)
+    while chars > STREAM_TAIL_MAX_CHARS and len(buffer) > 1:
+        chars -= len(buffer.popleft())
+    return chars
+
+
+def _stream_to_log(
+    argv: list[str],
+    cwd: Path,
+    kind: str,
+    log_path: Path,
+    fds: tuple[int, ...] = (),
+    *,
+    append: bool = False,
+    header: str = "",
+) -> tuple[str, int]:
+    """Popen 实时把 stdout/stderr 流式写进 log_path，内存只保留尾部用于错误诊断。"""
     timeout = timeout_for_kind(kind)
-    try:
-        completed = subprocess.run(
-            argv,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            pass_fds=fds,
-        )
-        return completed.stdout + completed.stderr, completed.returncode
-    except subprocess.TimeoutExpired as exc:
-        partial = _as_text(exc.stdout) + _as_text(exc.stderr)
-        return f"{partial}\n超时 {timeout}s，任务被终止\n", INTERNAL_EXIT
-    except OSError as exc:
-        return f"启动失败：{exc}\n", INTERNAL_EXIT
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    mode = "a" if append else "w"
+    tail_chunks: deque[str] = deque()
+    tail_chars = 0
+    with log_path.open(mode, encoding="utf-8") as log_file:
+        if header:
+            log_file.write(header)
+            log_file.flush()
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                pass_fds=fds,
+            )
+        except OSError as exc:
+            message = f"启动失败：{exc}\n"
+            log_file.write(message)
+            log_file.flush()
+            return message, INTERNAL_EXIT
+
+        timed_out = threading.Event()
+        timer: threading.Timer | None = None
+        if timeout is not None:
+            def _kill_expired() -> None:
+                timed_out.set()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+            timer = threading.Timer(timeout, _kill_expired)
+            timer.daemon = True
+            timer.start()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                log_file.write(line)
+                log_file.flush()
+                tail_chars = _append_tail(tail_chunks, tail_chars, line)
+            returncode = proc.wait()
+        finally:
+            if timer is not None:
+                timer.cancel()
+        if timed_out.is_set():
+            note = f"\n超时 {timeout}s，任务被终止\n"
+            log_file.write(note)
+            log_file.flush()
+            _append_tail(tail_chunks, tail_chars, note)
+            return "".join(tail_chunks), INTERNAL_EXIT
+        return "".join(tail_chunks), returncode
 
 
 def reject_concurrent(root: Path, project: str, *, exclude: str | None = None) -> None:
@@ -1085,27 +1156,15 @@ def execute(
         jobs.mark_running(root, job_id)
         started = time.monotonic()
         with vram.sampler(run.run_dir):
-            output, exit_code = _capture(run.argv, project_dir, kind, held.fds())
-        _write_log(root, log_relative, output)
+            output, exit_code = _stream_to_log(
+                run.argv, project_dir, kind, root / log_relative, held.fds()
+            )
         write_summary(run, job_id, log_relative, exit_code, time.monotonic() - started)
         if exit_code != 0:
             write_error_report(project_dir, run.run_dir, output, exit_code)
         write_run_state(run.run_dir, job_id, "done", "finished")
         jobs.mark_finished(root, job_id, exit_code)
     return jobs.get_job(root, job_id)
-
-
-def _write_log(root: Path, log_relative: str, output: str) -> None:
-    log_path = root / log_relative
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(output, encoding="utf-8")
-
-
-def _append_log(root: Path, log_relative: str, command: str, exit_code: int, output: str) -> None:
-    log_path = root / log_relative
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a", encoding="utf-8") as log:
-        log.write(f"\n[retry] {command}\nexit={exit_code}\n{output}")
 
 
 def _is_train(kind: str) -> bool:
@@ -1261,8 +1320,15 @@ def resume_job(root: Path, project_dir: Path, job_id: str) -> jobs.Job:
         started = time.monotonic()
         sampler = vram.sampler(run.run_dir) if run is not None else nullcontext()
         with sampler:
-            output, exit_code = _capture(plan.argv, project_dir, job.kind, held.fds())
-        _append_log(root, job.log_path, " ".join(plan.argv), exit_code, output)
+            output, exit_code = _stream_to_log(
+                plan.argv,
+                project_dir,
+                job.kind,
+                root / job.log_path,
+                held.fds(),
+                append=True,
+                header=f"\n[retry] {' '.join(plan.argv)}\n",
+            )
         if run is not None:
             write_summary(run, job.id, job.log_path, exit_code, time.monotonic() - started)
             if exit_code != 0:
@@ -1303,8 +1369,3 @@ def run_train(
 ) -> jobs.Job:
     kind, command, argv = describe_train(project_dir)
     return execute(root, project_dir, name, kind, command, argv, options=options)
-
-
-def run_eval(root: Path, project_dir: Path, name: str) -> jobs.Job:
-    kind, command, argv = describe_eval(project_dir)
-    return execute(root, project_dir, name, kind, command, argv)

@@ -19,13 +19,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
 from ftflow import __version__
-from ftflow.core.generator import LOCK_PATH, RECIPE_PATH, TRAIN_RECIPE_PATH, template_hash
+from ftflow.core.paths import LOCK_PATH, RECIPE_PATH, TRAIN_RECIPE_PATH, template_hash
 from ftflow.core.spec import load_project
 
 CHECKS = ("SPEC", "G1", "G2", "G3", "G4", "G5", "G6")
@@ -34,7 +35,17 @@ README_COMMANDS = (
     "python build_data.py",
     "bash launch.sh --dry-run",
 )
-SKIP_DIRS = {".git", ".venv", "__pycache__"}
+SKIP_DIRS = {
+    ".git",
+    ".venv",
+    "__pycache__",
+    "artifacts",
+    "experiments",
+    "reports",
+    "datasets/processed",
+    "distill/cache",
+    "distill/traces",
+}
 # 段标记：`# --- name ---`。名字不能以短横开头，否则 `# -------` 这种分隔线会被当成空段。
 SEGMENT_MARKER = re.compile(r"^#\s*---\s*([^-\s][^#]*?)\s*---\s*$")
 PINNED = re.compile(r"^[A-Za-z0-9_.\-\[\]]+==[^\s=]+$")
@@ -91,14 +102,54 @@ class Issue:
         return self.level != "note"
 
 
-def _text_files(project_dir: Path) -> list[Path]:
+_SINGLE_SKIP_DIRS = frozenset(entry for entry in SKIP_DIRS if "/" not in entry)
+_NESTED_SKIP_DIRS = frozenset(entry.strip("/") for entry in SKIP_DIRS if "/" in entry)
+
+
+def copytree_ignore(project_dir: Path) -> Callable[[str, list[str]], set[str]]:
+    """copytree 忽略函数：跳过大产物/缓存目录，保留源码与验证必需目录。"""
+    base = project_dir.resolve()
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        rel_dir = Path(directory).resolve().relative_to(base)
+        ignored: set[str] = set()
+        for name in names:
+            if name in _SINGLE_SKIP_DIRS:
+                ignored.add(name)
+                continue
+            rel_posix = (rel_dir / name).as_posix() if rel_dir != Path(".") else name
+            if rel_posix in _NESTED_SKIP_DIRS:
+                ignored.add(name)
+        return ignored
+
+    return _ignore
+
+
+def _walk_project_files(project_dir: Path) -> list[Path]:
+    """原地剪枝遍历工程文件，不递归进入 artifacts/experiments/缓存等大目录。"""
     files: list[Path] = []
-    for path in project_dir.rglob("*"):
-        if not path.is_file() or any(part in SKIP_DIRS for part in path.parts):
-            continue
-        if path.suffix in {".py", ".sh", ".yaml", ".yml", ".txt", ".md", ".json"}:
-            files.append(path)
-    return sorted(files)
+    for dirpath, dirnames, filenames in os.walk(project_dir):
+        rel_dir = Path(dirpath).relative_to(project_dir)
+        kept: list[str] = []
+        for dirname in sorted(dirnames):
+            rel_sub = (rel_dir / dirname).as_posix() if rel_dir != Path(".") else dirname
+            if dirname in _SINGLE_SKIP_DIRS or rel_sub in _NESTED_SKIP_DIRS:
+                continue
+            kept.append(dirname)
+        dirnames[:] = kept
+        for filename in sorted(filenames):
+            candidate = Path(dirpath) / filename
+            if candidate.is_file():
+                files.append(candidate)
+    return files
+
+
+def _text_files(project_dir: Path) -> list[Path]:
+    return [
+        path
+        for path in _walk_project_files(project_dir)
+        if path.suffix in {".py", ".sh", ".yaml", ".yml", ".txt", ".md", ".json"}
+    ]
 
 
 def _read(path: Path) -> str:
@@ -109,11 +160,7 @@ def _read(path: Path) -> str:
 
 
 def _python_files(project_dir: Path) -> list[Path]:
-    return [
-        path
-        for path in project_dir.rglob("*.py")
-        if not any(part in SKIP_DIRS for part in path.parts)
-    ]
+    return [path for path in _walk_project_files(project_dir) if path.suffix == ".py"]
 
 
 def _is_ftflow(module: str) -> bool:
@@ -484,7 +531,7 @@ def _standalone_run_issues(project_dir: Path) -> list[Issue]:
         return [Issue("G5", "缺少 build_data.py：无法验证独立运行")]
     with tempfile.TemporaryDirectory(prefix="ftflow-standalone-") as tmp:
         copy = Path(tmp) / "project"
-        shutil.copytree(project_dir, copy, ignore=shutil.ignore_patterns(*SKIP_DIRS))
+        shutil.copytree(project_dir, copy, ignore=copytree_ignore(project_dir))
         issues = [
             Issue("G5", f"{path.relative_to(copy)} 引用了平台包 ftflow")
             for path in _python_files(copy)

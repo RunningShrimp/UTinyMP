@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -83,6 +84,17 @@ CREATE TABLE IF NOT EXISTS idempotency (
 """
 
 IDEMPOTENCY_TTL_HOURS = 24
+
+JOBS_INDEX_STATEMENTS = (
+    "CREATE INDEX IF NOT EXISTS idx_jobs_project_created ON jobs (project, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_project_status ON jobs (project, status)",
+    "CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events (job_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency (created_at)",
+)
+
+# 进程内记忆已初始化的库路径（resolve 后），避免每次读写重复跑 WAL/DDL/PRAGMA table_info。
+_INITIALIZED_DBS: set[Path] = set()
+_INIT_LOCK = threading.Lock()
 
 # 老库缺的列用 ALTER 补齐：SQLite 的 ADD COLUMN 要求带默认值，否则老行填不出值。
 MIGRATIONS: dict[str, dict[str, str]] = {
@@ -190,16 +202,30 @@ def _ensure_columns(connection: sqlite3.Connection) -> None:
 
 def _connect(root: Path) -> sqlite3.Connection:
     path = store_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    resolved = path.resolve()
+    if not path.is_file():
+        with _INIT_LOCK:
+            _INITIALIZED_DBS.discard(resolved)
+        path.parent.mkdir(parents=True, exist_ok=True)
     # isolation_level=None：事务自己写，避免驱动隐式 BEGIN 与 BEGIN IMMEDIATE 打架。
     connection = sqlite3.connect(path, isolation_level=None)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout=5000")
-    connection.execute("PRAGMA journal_mode=WAL")
-    connection.execute(JOBS_SCHEMA)
-    connection.execute(EVENTS_SCHEMA)
-    connection.execute(IDEMPOTENCY_SCHEMA)
-    _ensure_columns(connection)
+    if resolved not in _INITIALIZED_DBS:
+        try:
+            with _INIT_LOCK:
+                if resolved not in _INITIALIZED_DBS:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute(JOBS_SCHEMA)
+                    connection.execute(EVENTS_SCHEMA)
+                    connection.execute(IDEMPOTENCY_SCHEMA)
+                    _ensure_columns(connection)
+                    for statement in JOBS_INDEX_STATEMENTS:
+                        connection.execute(statement)
+                    _INITIALIZED_DBS.add(resolved)
+        except BaseException:
+            connection.close()
+            raise
     return connection
 
 
@@ -329,6 +355,36 @@ def list_jobs(root: Path, limit: int = 20) -> list[Job]:
     finally:
         connection.close()
     return [_to_job(row) for row in rows]
+
+
+def list_project_jobs(root: Path, project: str, *, limit: int = 200) -> list[Job]:
+    """按工程列出任务（SQL 下推过滤，最新在前）；库不存在时返回空表。"""
+    if not store_path(root).is_file():
+        return []
+    connection = _connect(root)
+    try:
+        rows = connection.execute(
+            "SELECT * FROM jobs WHERE project = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            (project, limit),
+        ).fetchall()
+    finally:
+        connection.close()
+    return [_to_job(row) for row in rows]
+
+
+def get_project_job(root: Path, project: str, job_id: str) -> Job | None:
+    """按工程与 id 查单条任务；库不存在或不属于该工程时返回 None。"""
+    if not store_path(root).is_file():
+        return None
+    connection = _connect(root)
+    try:
+        row = connection.execute(
+            "SELECT * FROM jobs WHERE project = ? AND id = ?",
+            (project, job_id),
+        ).fetchone()
+    finally:
+        connection.close()
+    return _to_job(row) if row is not None else None
 
 
 def running_job(root: Path, project: str) -> Job | None:

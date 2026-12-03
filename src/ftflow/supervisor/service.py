@@ -21,12 +21,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ftflow.adapters import container
 from ftflow.core import chat, jobs, locks, runner
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_INTERNAL, FtwError
 
 PID_DIR = "state/jobs"
 HEARTBEAT_DIR = "state/heartbeat"
-INTERNAL_EXIT = 9
+INTERNAL_EXIT = EXIT_INTERNAL
 WORKER_MODULE = "ftflow.supervisor.worker"
 PS_TIMEOUT = 5
 # 人工停止的宽限期：先 SIGTERM 让它自己收尾（存 checkpoint），超时才升级。
@@ -141,7 +142,7 @@ def _child_pgid(child: subprocess.Popen[bytes]) -> int:
         return child.pid
 
 
-def _terminal_refs(job: jobs.Job, status: str) -> list[str]:
+def terminal_refs(job: jobs.Job, status: str) -> list[str]:
     """终态回填的证据路径（相对工作区）：run 目录五件套优先，日志兜底。"""
     refs: list[str] = []
     if job.run_dir:
@@ -154,17 +155,39 @@ def _terminal_refs(job: jobs.Job, status: str) -> list[str]:
     return refs
 
 
+# 兼容旧调用方（api/cli/tests 中的 service._terminal_refs）。
+_terminal_refs = terminal_refs
+
+
 def notify_job_terminal(
-    root: Path, job_id: str, status: str, summary: str = "", refs: list[str] | None = None
+    root: Path,
+    job_id: str,
+    status: str | None = None,
+    summary: str = "",
+    refs: list[str] | None = None,
 ) -> None:
     """supervisor → 会话域的终态回填钩子（唯一出口，T-M1-13）。
 
     supervisor→core 是合法方向（§3.1）；钩子异常一律吞掉并记警告——
     Job 状态迁移已落库，会话回填失败不能反过来影响它（§3.4 #3）。
-    只传值类型与路径，不传连接与大对象。
+    只传值类型与路径，不传连接与大对象。status/refs 缺省时自动按库中终态补齐。
     """
     try:
-        chat.on_job_terminal(root, job_id=job_id, status=status, summary=summary, refs=refs)
+        resolved_status = status
+        resolved_refs = refs
+        if resolved_status is None or resolved_refs is None:
+            job = jobs.get_job(root, job_id)
+            if resolved_status is None:
+                resolved_status = job.status
+            if resolved_refs is None:
+                resolved_refs = terminal_refs(job, resolved_status)
+        chat.on_job_terminal(
+            root,
+            job_id=job_id,
+            status=resolved_status,
+            summary=summary,
+            refs=resolved_refs,
+        )
     except Exception as exc:  # 会话域故障（库损坏等）不影响 Job 终态本身
         print(f"警告：任务 {job_id} 的会话终态回填失败：{exc}", file=sys.stderr)
 
@@ -387,7 +410,7 @@ def reap(root: Path) -> list[jobs.Job]:
             job.id,
             finished.status,
             summary="worker 已失联，进程组自行结束，退出码未知（不能确认成功）",
-            refs=_terminal_refs(finished, finished.status),
+            refs=terminal_refs(finished, finished.status),
         )
         reaped.append(finished)
     return reaped
@@ -451,7 +474,6 @@ def _stop_container_gracefully(root: Path, job: jobs.Job, grace_s: int) -> None:
     """
     if not job.kind.endswith(".container"):
         return
-    from ftflow.adapters import container
 
     failure: str | None
     try:
@@ -520,7 +542,7 @@ def stop_job(root: Path, job_id: str, grace_s: int = STOP_GRACE_S) -> dict[str, 
             job_id,
             final_status,
             summary=f"人工停止到达时任务已自行结束（{final_status}）",
-            refs=_terminal_refs(finished, final_status),
+            refs=terminal_refs(finished, final_status),
         )
         return {
             "job_id": job_id,
@@ -538,7 +560,7 @@ def stop_job(root: Path, job_id: str, grace_s: int = STOP_GRACE_S) -> dict[str, 
         job_id,
         "cancelled",
         summary="人工停止（ftflow stop）：进程已按宽限策略终止",
-        refs=_terminal_refs(job, "cancelled"),
+        refs=terminal_refs(job, "cancelled"),
     )
     return {
         "job_id": job_id,

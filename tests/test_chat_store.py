@@ -177,10 +177,14 @@ def test_transition_carries_project_job_and_stage(workspace: Path) -> None:
         detail={"argv": ["ftflow", "train", "cls-addr"]},
     )
     assert (running.job_id, running.stage) == ("job-20261112-100500-77c1", "ops")
-    running_event = chat.events_after(root, conv.id, 0)[-1]
-    assert running_event["detail"] == {"argv": ["ftflow", "train", "cls-addr"]}
+    events = chat.events_after(root, conv.id, 0)
+    state_events = [e for e in events if e["event"] == chat.EVENT_STATE_CHANGED]
+    assert state_events[-1]["detail"] == {"argv": ["ftflow", "train", "cls-addr"]}
+    assert events[-1]["event"] == chat.EVENT_STAGE_ENTERED
+    assert events[-1]["detail"] == {"from_stage": "codegen", "stage": "ops"}
     done = chat.transition(root, conv.id, "done", reason="Job succeeded")
     assert done.job_id == "job-20261112-100500-77c1" and done.project == "cls-addr"
+    assert chat.events_after(root, conv.id, 0)[-1]["event"] == chat.EVENT_STATE_CHANGED
     assert chat.events_after(root, conv.id, 0)[-1]["detail"] is None
 
 
@@ -420,8 +424,34 @@ def test_workspace_init_creates_chat_db_and_is_idempotent(tmp_path: Path) -> Non
         "idx_messages_conv_seq",
         "idx_approvals_conv_status",
         "idx_chat_events_conv_seq",
+        "idx_conversations_job_id",
+        "idx_conversations_updated_at",
     } <= indexes
     assert mode == "wal"
     got = chat.get_conversation(root, conv.id)
     assert (got.title, got.state) == ("幂等", "drafting")
     assert [e["seq"] for e in chat.events_after(root, conv.id, 0)] == [1]
+
+
+def test_list_conversations_foreign_keys_and_db_rebuild(tmp_path: Path) -> None:
+    """ARCH-02 + PERF-07：list_conversations 只读查询、PRAGMA foreign_keys=ON 与删库重建。"""
+    assert chat.list_conversations(tmp_path) == []
+    assert not chat.store_path(tmp_path).exists()
+
+    first, _ = chat.create(tmp_path, "会话一", "第一条输入")
+    second, _ = chat.create(tmp_path, "会话二", "第二条输入")
+    listed = chat.list_conversations(tmp_path, limit=10)
+    assert {item.id for item in listed} == {first.id, second.id}
+    assert len(chat.list_conversations(tmp_path, limit=1)) == 1
+
+    # PRAGMA foreign_keys=ON 必须生效
+    connection = chat._connect(tmp_path)
+    try:
+        assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    finally:
+        connection.close()
+
+    # 删库后自动重建
+    chat.store_path(tmp_path).unlink()
+    rebuilt, _ = chat.create(tmp_path, "重建", "删库后再创建")
+    assert chat.get_conversation(tmp_path, rebuilt.id).title == "重建"

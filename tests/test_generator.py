@@ -404,6 +404,34 @@ def test_apply_recommendation_diff_and_keeps_user_keys(tmp_path: Path) -> None:
     assert apply_recommendation(project_dir, _choice(), "lab")["changes"] == []
 
 
+def test_apply_recommendation_rerenders_clean_recipes_and_protects_hand_edits(
+    tmp_path: Path,
+) -> None:
+    """UX-05：apply_recommendation 重渲染未手改配方并刷新基线，手改配方保持受保护（§3.6）。"""
+    project_dir = make_project(tmp_path)
+    # 手改 train/recipe.yaml，保留 recipes/llamafactory_sft.yaml 为 clean
+    hand_edited = project_dir / "train" / "recipe.yaml"
+    hand_edited.write_text(
+        hand_edited.read_text(encoding="utf-8") + "\n# 用户手改保护\n", encoding="utf-8"
+    )
+    apply_recommendation(project_dir, _choice(), "lab")
+
+    # 未手改的 recipes/llamafactory_sft.yaml 自动同步新 Spec 且刷新基线
+    clean_recipe = yaml.safe_load(
+        (project_dir / "recipes" / "llamafactory_sft.yaml").read_text(encoding="utf-8")
+    )
+    assert clean_recipe["num_train_epochs"] == 2
+    assert clean_recipe["cutoff_len"] == 1280
+    assert clean_recipe["bf16"] is True
+    assert "quantization_bit" not in clean_recipe
+    clean_hash = hashlib.sha256(
+        (project_dir / "recipes" / "llamafactory_sft.yaml").read_bytes()
+    ).hexdigest()
+    assert edits.baseline_read(project_dir)["recipes/llamafactory_sft.yaml"] == clean_hash
+    # 手改的 train/recipe.yaml 未被覆写
+    assert "# 用户手改保护" in hand_edited.read_text(encoding="utf-8")
+
+
 def test_apply_recommendation_refuses_invalid_spec(tmp_path: Path) -> None:
     project_dir = make_project(tmp_path)
     path = project_dir / "project.yaml"

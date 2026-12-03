@@ -20,13 +20,25 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import yaml
 
 from ftflow import __version__
+from ftflow.core import edits, locks
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
 from ftflow.core.hardware import HardwareProfile
+from ftflow.core.paths import (
+    LOCK_PATH,
+    PIPELINE_PATH,
+    PROJECT_NAME_PATTERN,
+    RECIPE_PATH,
+    TEMP_PROJECT_PREFIX,
+    TEMPLATE_DIR,
+    TRAIN_RECIPE_PATH,
+    template_hash,
+)
+from ftflow.core.paths import TEACHER_PATH as TEACHER_PATH
 from ftflow.core.profile import PROFILE_PATH
 from ftflow.core.registry import TRAIN_FILE
 from ftflow.core.selector import (
@@ -37,17 +49,6 @@ from ftflow.core.selector import (
     recommend,
 )
 from ftflow.core.spec import SUPPORTED_TASKS, Project, TrainingStep, load_project, patch_spec
-
-if TYPE_CHECKING:
-    from ftflow.core import edits
-
-TEMPLATE_DIR = Path(__file__).resolve().parents[3] / "templates" / "project"
-
-PIPELINE_PATH = "pipelines/data_pipeline.yaml"
-RECIPE_PATH = "recipes/llamafactory_sft.yaml"
-TRAIN_RECIPE_PATH = "train/recipe.yaml"
-TEACHER_PATH = "distill/teacher.yaml"
-LOCK_PATH = "ftflow.lock"
 
 # Spec → 配方键的直拷映射（ADR-0017 §5）：11c 漂移检测（core/drift.py）与改参数
 # 路由（agent/code_proposals.py）共用这一份，别再各写一张表。只收「值原样进配方」
@@ -248,21 +249,6 @@ def _distill_values(project: Project) -> dict[str, str]:
     }
 
 
-def template_hash() -> str:
-    """模板集 hash：templates/project 下所有模板源文件按相对路径排序求 sha256，取前 16 位。
-
-    只覆盖模板源，不覆盖渲染结果：渲染结果随 Spec 变，模板集只随 ftflow 版本变，
-    因此这个 hash 能回答「这份工程是不是用当前这版模板生成的」。
-    """
-    digest = hashlib.sha256()
-    for path in sorted(TEMPLATE_DIR.rglob("*")):
-        if not path.is_file():
-            continue
-        digest.update(path.relative_to(TEMPLATE_DIR).as_posix().encode("utf-8"))
-        digest.update(path.read_bytes())
-    return digest.hexdigest()[:16]
-
-
 def _engine_version(package: str) -> str | None:
     """从 requirements 模板取引擎包钉住的版本；取不到返回 None（由 verify 报出来）。"""
     text = (TEMPLATE_DIR / "requirements.txt.tpl").read_text(encoding="utf-8")
@@ -342,9 +328,6 @@ def generate_files(target: Path, project: Project) -> list[Path]:
     目录名落点，而 new_project 先在临时目录生成再改名——临时目录态下把基线
     搬到正式工程名下，改名后 edits_home 才找得到。
     """
-    from ftflow.core import edits
-    from ftflow.core.workspace import TEMP_PROJECT_PREFIX
-
     written: list[Path] = []
     for relative, body in render_files(project).items():
         dest = target / relative
@@ -440,8 +423,6 @@ def adopted_files(project_dir: Path) -> tuple[str, ...]:
 
 
 def _baseline_payload(project_dir: Path) -> dict[str, Any]:
-    from ftflow.core import edits
-
     path = edits.baseline_path(project_dir)
     if not path.is_file():
         return {}
@@ -454,8 +435,6 @@ def _baseline_payload(project_dir: Path) -> dict[str, Any]:
 
 def _adopt_files(project_dir: Path, files: list[str]) -> None:
     """把文件写进 baseline.json 的 adopted 键（其余键原样保留）。"""
-    from ftflow.core import edits
-
     payload = _baseline_payload(project_dir)
     rows = payload.get("adopted")
     known = {str(row) for row in rows} if isinstance(rows, list) else set()
@@ -476,8 +455,6 @@ def stage_regeneration(target: Path, project: Project) -> Regeneration:
     `<file>.ftflow-new` 不覆盖原文件；adopted 不落任何东西。added 顺手更新
     基线——没有基线条目的话，Spec 下次再变它们会被误判成手改。
     """
-    from ftflow.core import edits, locks
-
     # 与 apply_edit/apply_regeneration 共用 edit:<name> 锁：并发再生成与对话改码
     # 会互相覆盖 baseline/文件（审查发现 stage 原先不取锁）。plan 也必须在锁内
     # 计算，否则两次 regenerate 会拿同一份旧 plan 各写一遍。
@@ -520,9 +497,6 @@ def resolve_regeneration(
     resolutions 的路径不在 changed 清单时退 2（先跑 regenerate 拿清单）。
     返回裁决后重算的差异：accept_new 的文件回到 unchanged，keep_mine 进 adopted。
     """
-    from ftflow.core import edits, locks
-    from ftflow.core.workspace import PROJECT_NAME_PATTERN
-
     if not PROJECT_NAME_PATTERN.fullmatch(name):
         raise FtwError(f"工程名非法：{name}", code=EXIT_CONFIG)
     project_dir = root / "projects" / name
@@ -826,6 +800,8 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
             hyper.cutoff_len,
         )
     )
+    states = edits.classify_files(project_dir, project)
+    adopted = set(adopted_files(project_dir))
     patch_spec(
         project_dir,
         {
@@ -838,7 +814,27 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
             }
         },
     )
+    updated_project, updated_errors = load_project(path)
+    if not updated_errors:
+        rendered = render_files(updated_project)
+        fresh_baselines: dict[str, str] = {}
+        for relative in (RECIPE_PATH, TRAIN_RECIPE_PATH):
+            if relative in adopted or states.get(relative) in edits.HAND_EDITED_STATES:
+                continue
+            body = rendered.get(relative)
+            if body is None:
+                continue
+            dest = project_dir / relative
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(body, encoding="utf-8")
+            fresh_baselines[relative] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        if fresh_baselines:
+            edits.baseline_update(project_dir, fresh_baselines)
     return {
         "path": "project.yaml",
         "changes": [change for change in changes if change["changed"]],
     }
+
+
+# 向 edits 注册渲染器，打破 generator ↔ edits 双向模块导入。
+edits.register_renderer(render_files)

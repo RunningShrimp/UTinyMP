@@ -56,22 +56,36 @@ def write_registry(root: Path, payload: dict[str, Any]) -> Path:
 
 
 def data_fingerprint(project_dir: Path) -> dict[str, Any]:
-    """数据版本指纹：训练集的哈希与行数；没有数据就说缺。"""
+    """数据版本指纹：训练集的哈希与行数（单遍二进制分块读）；没有数据就说缺。"""
     train = project_dir / TRAIN_FILE
     if not train.is_file():
         return {"present": False}
     digest = hashlib.sha256()
-    with train.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(CHUNK_BYTES), b""):
-            digest.update(chunk)
     rows = 0
-    with train.open("r", encoding="utf-8", errors="replace") as handle:
-        rows = sum(1 for line in handle if line.strip())
+    total_bytes = 0
+    has_non_ws = False
+    with train.open("rb") as handle:
+        while chunk := handle.read(CHUNK_BYTES):
+            digest.update(chunk)
+            total_bytes += len(chunk)
+            parts = chunk.split(b"\n")
+            if len(parts) == 1:
+                if not has_non_ws and parts[0].strip():
+                    has_non_ws = True
+                continue
+            if has_non_ws or parts[0].strip():
+                rows += 1
+            for middle in parts[1:-1]:
+                if middle.strip():
+                    rows += 1
+            has_non_ws = bool(parts[-1].strip())
+    if has_non_ws:
+        rows += 1
     return {
         "present": True,
         "sha256": digest.hexdigest(),
         "rows": rows,
-        "bytes": train.stat().st_size,
+        "bytes": total_bytes,
     }
 
 

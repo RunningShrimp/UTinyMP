@@ -340,3 +340,27 @@ def test_apply_edit_refuses_symlinked_parent_directory(tmp_path: Path) -> None:
 
     assert caught.value.code == EXIT_CONFIG
     assert not (outside / "new.md").exists()
+
+
+def test_is_forbidden_blocks_env_and_key_files_and_classify_prunes_large_dirs(
+    tmp_path: Path,
+) -> None:
+    """SEC-09 + PERF-06：拒绝 .env/.env.*/.pem/.key；classify_files 跳过大目录但保留模板文件。"""
+    for secret in (".env", "sub/.env", ".env.local", "config/.env.prod", "a.pem", "sub/k.key"):
+        assert edits.is_forbidden(secret), secret
+    assert not edits.is_forbidden("README.md")
+
+    _root, project = make(tmp_path)
+    (project / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    (project / "artifacts" / "checkpoints" / "big.bin").parent.mkdir(parents=True, exist_ok=True)
+    (project / "artifacts" / "checkpoints" / "big.bin").write_bytes(b"x" * 16)
+    (project / "distill" / "cache" / "cached.json").write_text("{}", encoding="utf-8")
+    (project / "datasets" / "source" / "raw.jsonl").write_text("{}\n", encoding="utf-8")
+
+    states = edits.classify_files(project, spec_of(project))
+    assert "ftflow.lock" in states
+    assert "train/recipe.yaml" in states
+    assert ".env" not in states
+    assert "artifacts/checkpoints/big.bin" not in states
+    assert "distill/cache/cached.json" not in states
+    assert "datasets/source/raw.jsonl" not in states

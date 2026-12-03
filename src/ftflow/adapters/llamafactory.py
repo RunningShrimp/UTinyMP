@@ -32,6 +32,49 @@ QLORA_PACKAGE = "bitsandbytes"
 MODULE_CHECK_TIMEOUT_S = 30
 # 探测加速器与引擎安装状态的超时：只是问一句，不该卡住预检。
 PROBE_TIMEOUT_S = 20
+TRAIN_VENV_BINARY = Path(".cache") / "train-venv" / "bin" / BINARY
+_PROBE_CACHE_MAX = 64
+_VERSION_CACHE: dict[tuple[Any, ...], str | None] = {}
+_GPU_CACHE: dict[tuple[Any, ...], bool | None] = {}
+
+
+def clear_probe_cache() -> None:
+    """清空进程内冷启探针缓存（测试或环境变更后调用）。"""
+    _VERSION_CACHE.clear()
+    _GPU_CACHE.clear()
+
+
+def _cache_put(cache: dict[tuple[Any, ...], Any], key: tuple[Any, ...], value: Any) -> None:
+    if len(cache) >= _PROBE_CACHE_MAX:
+        cache.clear()
+    cache[key] = value
+
+
+def _file_stamp(path: str | None) -> tuple[str | None, int | None]:
+    if not path:
+        return None, None
+    try:
+        return path, Path(path).stat().st_mtime_ns
+    except OSError:
+        return path, None
+
+
+def _discover_train_venv_binary(start: Path | None = None) -> str | None:
+    """向上搜索 <dir>/.cache/train-venv/bin/llamafactory-cli，找到可执行文件即返回。"""
+    base = (start or Path.cwd()).resolve()
+    for root in (base, *base.parents):
+        candidate = root / TRAIN_VENV_BINARY
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _resolve_binary() -> str | None:
+    """解析引擎可执行文件：FTFLOW_LLAMAFACTORY > PATH > .cache/train-venv。"""
+    override = os.environ.get(ENV_BINARY)
+    if override:
+        return override if Path(override).is_file() else None
+    return shutil.which(BINARY) or _discover_train_venv_binary()
 
 
 def binary() -> str:
@@ -40,7 +83,7 @@ def binary() -> str:
         if not Path(override).is_file():
             raise FtwError(f"{ENV_BINARY} 指向的文件不存在：{override}", hint="检查环境变量")
         return override
-    found = shutil.which(BINARY)
+    found = shutil.which(BINARY) or _discover_train_venv_binary()
     if not found:
         raise FtwError(
             "未找到 llamafactory-cli",
@@ -93,33 +136,43 @@ def version() -> str | None:
 
     优先问引擎解释器里的包版本（准）；解释器认不出再从 CLI 的欢迎横幅里认版本号
     ——`llamafactory-cli version` 打的是横幅，第一行是分隔线，不是版本。
+    结果按 (二进制路径+mtime, 解释器路径+mtime, 探针函数) 轻量缓存，降低冷启开销。
 
     控制面机器上可能根本没装引擎，硬失败会让「只调度不训练」的机器不可用；
     版本写进命令凭证是为了复现，不是为了卡流程。
     """
     interpreter = engine_python()
+    resolved = _resolve_binary()
+    cache_key: tuple[Any, ...] = (
+        os.environ.get(ENV_BINARY),
+        _file_stamp(resolved),
+        _file_stamp(interpreter),
+        installed_version,
+        subprocess.run,
+    )
+    if cache_key in _VERSION_CACHE:
+        return _VERSION_CACHE[cache_key]
+    result: str | None = None
     if interpreter is not None:
         found = installed_version(interpreter)
         if found:
-            return found
-    override = os.environ.get(ENV_BINARY)
-    resolved = override if override and Path(override).is_file() else shutil.which(BINARY)
-    if resolved is None:
-        return None
-    try:
-        completed = subprocess.run(
-            [resolved, "version"],
-            capture_output=True,
-            text=True,
-            timeout=VERSION_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    match = VERSION_PATTERN.search(completed.stdout + completed.stderr)
-    return match.group(1) if match else None
+            result = found
+    if result is None and resolved is not None:
+        try:
+            completed = subprocess.run(
+                [resolved, "version"],
+                capture_output=True,
+                text=True,
+                timeout=VERSION_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            completed = None
+        if completed is not None and completed.returncode == 0:
+            match = VERSION_PATTERN.search(completed.stdout + completed.stderr)
+            result = match.group(1) if match else None
+    _cache_put(_VERSION_CACHE, cache_key, result)
+    return result
 
 
 def engine_python() -> str | None:
@@ -127,8 +180,7 @@ def engine_python() -> str | None:
 
     拿不到就返回 None（预检只做能确认的事，不猜）。
     """
-    override = os.environ.get(ENV_BINARY)
-    resolved = override if override and Path(override).is_file() else shutil.which(BINARY)
+    resolved = _resolve_binary()
     if resolved is None:
         return None
     try:
@@ -288,10 +340,7 @@ def method_problem(method: str) -> str | None:
 
 def engine_present() -> bool:
     """引擎可执行文件在不在：override 指到了不存在的文件也算不在。"""
-    override = os.environ.get(ENV_BINARY)
-    if override:
-        return Path(override).is_file()
-    return shutil.which(BINARY) is not None
+    return _resolve_binary() is not None
 
 
 def _lists_gpu() -> bool:
@@ -314,34 +363,44 @@ def has_gpu() -> bool | None:
 
     nvidia-smi 能列出卡就是有 CUDA；否则问引擎解释器里的 torch——CUDA 与
     Apple MPS 都算加速器。查不出来返回 None：探测失败不该拦下训练。
+    结果按 (nvidia-smi, 解释器+mtime, 探针函数) 轻量缓存，降低预检冷启耗时。
     """
-    if shutil.which("nvidia-smi") and _lists_gpu():
-        return True
+    nvidia_smi = shutil.which("nvidia-smi")
     interpreter = engine_python()
-    if interpreter is None:
-        return None
-    code = (
-        "import torch;"
-        "mps=getattr(torch.backends,'mps',None);"
-        "print(int(bool(torch.cuda.is_available()) or bool(mps and mps.is_available())))"
+    cache_key: tuple[Any, ...] = (
+        nvidia_smi,
+        _file_stamp(interpreter),
+        _lists_gpu,
+        subprocess.run,
     )
-    try:
-        completed = subprocess.run(
-            [interpreter, "-c", code],
-            capture_output=True,
-            text=True,
-            timeout=PROBE_TIMEOUT_S,
-            check=False,
+    if cache_key in _GPU_CACHE:
+        return _GPU_CACHE[cache_key]
+    result: bool | None = None
+    if nvidia_smi and _lists_gpu():
+        result = True
+    elif interpreter is not None:
+        code = (
+            "import torch;"
+            "mps=getattr(torch.backends,'mps',None);"
+            "print(int(bool(torch.cuda.is_available()) or bool(mps and mps.is_available())))"
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if completed.returncode != 0:
-        return None
-    answer = completed.stdout.strip()
-    # 只有明确答 0/1 才算数；输出看不懂就是「查不到」，不能当成没有卡。
-    if answer not in {"0", "1"}:
-        return None
-    return answer == "1"
+        try:
+            completed = subprocess.run(
+                [interpreter, "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=PROBE_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            completed = None
+        if completed is not None and completed.returncode == 0:
+            answer = completed.stdout.strip()
+            # 只有明确答 0/1 才算数；输出看不懂就是「查不到」，不能当成没有卡。
+            if answer in {"0", "1"}:
+                result = answer == "1"
+    _cache_put(_GPU_CACHE, cache_key, result)
+    return result
 
 
 def version_status(engine_name: str, locked_version: str | None) -> tuple[str, str]:
@@ -497,6 +556,11 @@ def parse_metrics(log_path: Path) -> dict[str, Any]:
         "epoch_index": _epoch_index(train),
         "error": error,
     }
+
+
+def parse_metric_rows(log_path: Path) -> list[dict[str, Any]]:
+    """日志里的全部指标行（含训练 loss 行与 eval_loss 行），供监控规则评估使用。"""
+    return _metric_rows(_read_log(log_path))
 
 
 def parse_metric_series(log_path: Path) -> list[dict[str, Any]]:

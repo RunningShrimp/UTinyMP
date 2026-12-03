@@ -7,8 +7,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+import yaml
 
 from ftflow.core import jobs
+from ftflow.core.workspace import new_project
 from ftflow.supervisor import monitor
 from ftflow.supervisor.monitor import rules
 
@@ -215,3 +217,45 @@ def test_poll_never_signals_processes(workspace: Path, monkeypatch: pytest.Monke
     assert kill_calls == []
     signals = _signals(workspace, job.id)
     assert all(row["event"] != monitor.EVENT_HEAL_APPLIED for row in signals)
+
+
+def test_evaluate_job_detects_overfit_and_spec_progress_milestones_end_to_end(
+    workspace: Path,
+) -> None:
+    """PERF-04 端到端回归：eval_loss 触发 R-OVERFIT，真实 project.yaml(epochs=4) 触发 25/50/75%。"""
+    project_dir = new_project(workspace, "demo", "客服问答", None)
+    spec_path = project_dir / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["training"]["hyperparameters"]["epochs"] = 4
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    job = _make_running_job(workspace, "job-mon-e2e")
+    _write_metrics(
+        workspace,
+        job.id,
+        [
+            {"loss": 2.0, "epoch": 0.5},
+            {"eval_loss": 1.0, "epoch": 1.0},
+            {"loss": 1.4, "epoch": 1.5},
+            {"eval_loss": 1.1, "epoch": 2.0},
+            {"loss": 0.9, "epoch": 2.5},
+            {"eval_loss": 1.3, "epoch": 3.0},
+        ],
+    )
+    written = monitor.evaluate_job(workspace, job)
+    assert written
+    signals = _signals(workspace, job.id)
+    alert_signals = [
+        row["signal"] for row in signals if row["event"] == monitor.EVENT_ALERT
+    ]
+    assert "eval_rising" in alert_signals
+    pcts = [
+        row["pct"] for row in signals if row["event"] == monitor.EVENT_MILESTONE_PROGRESS
+    ]
+    assert pcts == [25, 50, 75]
+    assert set(monitor.JOB_TERMINAL_EVENTS) == {
+        monitor.EVENT_JOB_FINISHED,
+        monitor.EVENT_JOB_FAILED,
+        monitor.EVENT_JOB_LOST,
+    }

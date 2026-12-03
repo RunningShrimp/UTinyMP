@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -16,11 +17,12 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import jobs, runner
-from ftflow.core.errors import FtwError
+from ftflow.adapters import container, llamafactory
+from ftflow.core import jobs, logs, runner, vram
+from ftflow.core.errors import EXIT_INTERNAL, FtwError
 from ftflow.supervisor import recovery, service
 
-INTERNAL_EXIT = 9
+INTERNAL_EXIT = EXIT_INTERNAL
 
 # 平台自己构造的「可重试」退出码：9 内部错误、125 容器运行时瞬时错误（如镜像拉取失败）。
 # 124（timeout）平台从不构造（runner 明确不自造 124），不收。
@@ -33,11 +35,17 @@ SERVE_PORT = "8000"
 HEARTBEAT_INTERVAL_S = 5.0
 LOCK_FDS_ENV = "FTFLOW_LOCK_FDS"
 DIAGNOSIS_LINES = 20
+ERROR_REPORT_TAIL_LINES = 200
 
 
-def _python() -> str:
-    """评测/服务用 FTFLOW_PYTHON 指向装了推理依赖的解释器。"""
-    return os.environ.get(PYTHON_ENV) or sys.executable
+def _python(project_dir: Path | None = None) -> str:
+    """评测/服务优先 FTFLOW_PYTHON，其次探测工作区 .cache/train-venv/bin/python。"""
+    override = os.environ.get(PYTHON_ENV)
+    if override:
+        return override
+    if project_dir is not None:
+        return runner.eval_python(project_dir)
+    return sys.executable
 
 
 def _lock_fds() -> tuple[int, ...]:
@@ -60,18 +68,14 @@ def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
     if job.argv:
         return list(job.argv)
     if job.kind.startswith("train."):
-        from ftflow.adapters import llamafactory
-
         return llamafactory.train_argv(project_dir)
     if job.kind.endswith(".container"):
-        from ftflow.adapters import container
-
         settings = runner.runtime_settings(project_dir)
         return container.build_command(project_dir, settings.image_ref(), settings.gpu)
     if job.kind == "eval.compare":
-        return [_python(), "eval.py"]
+        return [_python(project_dir), "eval.py"]
     if job.kind == "serve.http":
-        return [_python(), "serve/app.py", "--port", str(job.port or SERVE_PORT)]
+        return [_python(project_dir), "serve/app.py", "--port", str(job.port or SERVE_PORT)]
     return [sys.executable, "build_data.py"]
 
 
@@ -159,9 +163,7 @@ def _write_diagnosis(
     no_retry 与 extra 互斥，当前调用方各用其一。
     """
     target = root / job.log_path
-    tail: list[str] = []
-    if target.is_file():
-        tail = target.read_text(encoding="utf-8", errors="replace").splitlines()[-DIAGNOSIS_LINES:]
+    tail = logs.tail_lines(target, DIAGNOSIS_LINES)
     if no_retry:
         conclusion = (
             f"退出码 {exit_code} 不在可重试白名单内，按策略不重启；"
@@ -206,20 +208,16 @@ def _diagnosis_path(root: Path, job: jobs.Job) -> Path:
     return root / "state" / "logs" / f"{job.id}-diagnosis.md"
 
 
-def _log_tail(root: Path, job: jobs.Job) -> str:
-    """任务日志尾部：自愈的判断依据只能来自真实日志。"""
-    path = root / job.log_path
-    if not path.is_file():
-        return ""
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    return "\n".join(lines[-recovery.LOG_TAIL_LINES :])
+def _log_tail(log_path: Path, count: int = recovery.LOG_TAIL_LINES) -> str:
+    """任务日志尾部：自愈与失败诊断经 logs.tail_lines 反向读取，不全量加载大日志。"""
+    return "\n".join(logs.tail_lines(log_path, count))
 
 
 def _heal_plan(
     root: Path, job: jobs.Job, project_dir: Path
 ) -> tuple[recovery.Plan | None, list[str]]:
     """看日志有没有 OOM 证据；有就按白名单算修复计划。"""
-    evidence = recovery.detect_oom(_log_tail(root, job))
+    evidence = recovery.detect_oom(_log_tail(root / job.log_path))
     if not evidence:
         return None, []
     hyper, options = recovery.read_training_params(project_dir)
@@ -456,6 +454,7 @@ def main(args: list[str]) -> int:
     log_path = root / job.log_path
     log_path.parent.mkdir(parents=True, exist_ok=True)
     project_dir = root / "projects" / job.project
+    run = runner.run_context(project_dir, job)
     exit_code = INTERNAL_EXIT
     started = time.monotonic()
     heartbeat = _Heartbeat(root, job_id, os.getpid(), os.getpgrp())
@@ -466,10 +465,14 @@ def main(args: list[str]) -> int:
             log.write(f"job {job.id} {job.kind} start\ncommand: {job.command}\n")
             log.flush()
             heartbeat.phase("running")
+            sampler_ctx: contextlib.AbstractContextManager[Any] = (
+                vram.sampler(run.run_dir) if run is not None else contextlib.nullcontext()
+            )
             try:
-                exit_code, _ = _run_with_restart(
-                    root, job, _argv(job, project_dir), log, heartbeat
-                )
+                with sampler_ctx:
+                    exit_code, _ = _run_with_restart(
+                        root, job, _argv(job, project_dir), log, heartbeat
+                    )
             except FtwError as exc:
                 log.write(f"配置错误：{exc.message}\n{exc.hint or ''}\n")
                 exit_code = exc.code
@@ -480,12 +483,24 @@ def main(args: list[str]) -> int:
     except OSError:
         exit_code = INTERNAL_EXIT
     finally:
+        finished = False
         try:
             jobs.mark_finished(root, job_id, exit_code)
+            finished = True
         except FtwError:
-            pass  # 已被 reap 收尾，不再重复迁移状态
+            pass  # 已被 reap/cancel 收尾，不再重复迁移状态或覆盖已取消摘要
         finally:
-            _write_run_artifacts(root, job, exit_code, started)
+            if finished:
+                _write_run_artifacts(root, job, exit_code, started)
+                if exit_code != 0 and run is not None:
+                    runner.write_error_report(
+                        project_dir,
+                        run.run_dir,
+                        _log_tail(log_path, ERROR_REPORT_TAIL_LINES),
+                        exit_code,
+                    )
+            with contextlib.suppress(Exception):
+                service.notify_job_terminal(root, job_id)
             heartbeat.stop()
             service.pid_path(root, job_id).unlink(missing_ok=True)
     return exit_code

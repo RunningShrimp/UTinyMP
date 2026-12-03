@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -49,10 +50,14 @@ class ConversationState(StrEnum):
     CANCELLED = "cancelled"
 
 
-# 终态会话只读（09 §8 没有终态出边）：路由据此拒绝新消息，别让 planner 白跑一回合。
-TERMINAL_STATES = frozenset(
+# 消息只读守卫：done/cancelled 拒绝新消息；failed 放行以便 #13（failed → clarifying）补输入。
+MESSAGE_CLOSED_STATES = frozenset({ConversationState.DONE, ConversationState.CANCELLED})
+# SSE 终态收流集（done/failed/cancelled 发出终态帧即关闭流）。
+STREAM_TERMINAL_STATES = frozenset(
     {ConversationState.DONE, ConversationState.FAILED, ConversationState.CANCELLED}
 )
+# 向后兼容别名：保持既有引用（如 SSE 终态判断）不变。
+TERMINAL_STATES = STREAM_TERMINAL_STATES
 
 
 class ConversationStage(StrEnum):
@@ -409,9 +414,17 @@ CREATE TABLE IF NOT EXISTS chat_events (     -- 审计行即 SSE 事件日志，
 CHAT_EVENTS_INDEX_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_chat_events_conv_seq ON chat_events (conversation_id, seq);"
 )
+CONVERSATIONS_JOB_INDEX_SCHEMA = (
+    "CREATE INDEX IF NOT EXISTS idx_conversations_job_id ON conversations (job_id);"
+)
+CONVERSATIONS_UPDATED_INDEX_SCHEMA = (
+    "CREATE INDEX IF NOT EXISTS idx_conversations_updated_at ON conversations (updated_at);"
+)
 
 CHAT_SCHEMA_STATEMENTS = (
     CONVERSATIONS_SCHEMA,
+    CONVERSATIONS_JOB_INDEX_SCHEMA,
+    CONVERSATIONS_UPDATED_INDEX_SCHEMA,
     MESSAGES_SCHEMA,
     MESSAGES_INDEX_SCHEMA,
     APPROVALS_SCHEMA,
@@ -419,6 +432,10 @@ CHAT_SCHEMA_STATEMENTS = (
     CHAT_EVENTS_SCHEMA,
     CHAT_EVENTS_INDEX_SCHEMA,
 )
+
+# 进程内记忆已初始化的 chat.db 路径（resolve 后），避免每次操作重复跑 WAL/DDL。
+_INITIALIZED_CHAT_DBS: set[Path] = set()
+_CHAT_INIT_LOCK = threading.Lock()
 
 # 建会话没有「来自哪个状态」，用 FROM_NONE 占位（from_state 列 NOT NULL），同 jobs.FROM_NONE。
 FROM_NONE = "none"
@@ -482,6 +499,16 @@ def next_approval_id() -> str:
     return f"apr-{uuid.uuid4().hex[:8]}"
 
 
+def ensure_message_open(conversation: Conversation) -> None:
+    """消息写入守卫：done/cancelled 拒绝新消息（码 31）；failed 允许补输入（09 §8 #13）。"""
+    if conversation.state in MESSAGE_CLOSED_STATES:
+        raise FtwError(
+            f"会话已进入终态（{conversation.state}），不再接受新消息",
+            code=EXIT_INVALID_STATE,
+            hint="新建会话继续，或查看本会话的历史记录",
+        )
+
+
 def init_store(root: Path) -> None:
     """建 chat.db 与全部表/索引（幂等，已有库不重建）；workspace init 与每次连接都会走到。"""
     connection = _connect(root)
@@ -490,14 +517,27 @@ def init_store(root: Path) -> None:
 
 def _connect(root: Path) -> sqlite3.Connection:
     path = store_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    resolved = path.resolve()
+    if not path.is_file():
+        with _CHAT_INIT_LOCK:
+            _INITIALIZED_CHAT_DBS.discard(resolved)
+        path.parent.mkdir(parents=True, exist_ok=True)
     # isolation_level=None：事务自己写，避免驱动隐式 BEGIN 与 BEGIN IMMEDIATE 打架（jobs 同款）。
     connection = sqlite3.connect(path, isolation_level=None)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout=5000")
-    connection.execute("PRAGMA journal_mode=WAL")
-    for statement in CHAT_SCHEMA_STATEMENTS:
-        connection.execute(statement)
+    connection.execute("PRAGMA foreign_keys=ON")
+    if resolved not in _INITIALIZED_CHAT_DBS:
+        try:
+            with _CHAT_INIT_LOCK:
+                if resolved not in _INITIALIZED_CHAT_DBS:
+                    connection.execute("PRAGMA journal_mode=WAL")
+                    for statement in CHAT_SCHEMA_STATEMENTS:
+                        connection.execute(statement)
+                    _INITIALIZED_CHAT_DBS.add(resolved)
+        except BaseException:
+            connection.close()
+            raise
     return connection
 
 
@@ -581,6 +621,25 @@ def get_conversation(root: Path, cid: str) -> Conversation:
             hint="用 ftflow chat list 查看现有会话",
         )
     return _to_conversation(row)
+
+
+def list_conversations(
+    root: Path, *, limit: int = 50, ascending: bool = False
+) -> list[Conversation]:
+    """只读列出会话摘要（默认按 updated_at 倒序）；库不存在时返回空表。"""
+    if not store_path(root).is_file():
+        return []
+    order_sql = (
+        "SELECT * FROM conversations ORDER BY updated_at ASC, id ASC LIMIT ?"
+        if ascending
+        else "SELECT * FROM conversations ORDER BY updated_at DESC, id DESC LIMIT ?"
+    )
+    connection = _connect(root)
+    try:
+        rows = connection.execute(order_sql, (limit,)).fetchall()
+    finally:
+        connection.close()
+    return [_to_conversation(row) for row in rows]
 
 
 def _allocate_seq(connection: sqlite3.Connection, table: str, cid: str) -> int:
@@ -816,6 +875,7 @@ def transition(
     with _transaction(root) as connection:
         row = _conversation_row(connection, cid)
         current = str(row["state"])
+        previous_stage = str(row["stage"])
         validate_transition(current, to_state)
         changed = connection.execute(
             "UPDATE conversations SET state = ?, updated_at = ?,"
@@ -831,6 +891,18 @@ def transition(
         _insert_event(
             connection, cid, EVENT_STATE_CHANGED, current, to_state, actor, reason, detail, now
         )
+        if stage_value is not None and stage_value != previous_stage:
+            _insert_event(
+                connection,
+                cid,
+                EVENT_STAGE_ENTERED,
+                current,
+                to_state,
+                actor,
+                reason,
+                {"from_stage": previous_stage, "stage": stage_value},
+                now,
+            )
         updated = _conversation_row(connection, cid)
         return _to_conversation(updated)
 
@@ -1147,60 +1219,6 @@ def _job_stage_reported(connection: sqlite3.Connection, cid: str, job_id: str, s
     return row is not None
 
 
-def append_job_stage(
-    root: Path,
-    job_id: str,
-    status: str,
-    summary: str = "",
-    refs: list[str] | None = None,
-) -> dict[str, Any] | None:
-    """Job 事件回填一条 stage 消息（09 §2 stage 形状）。
-
-    按 conversations.job_id 反查会话；找不到（该 Job 不挂任何会话）静默返回 None。
-    同一 (job_id, status) 只落一条：重复调用是幂等重放，不再写消息。
-    refs 是证据文件路径（如 run 目录 summary.json/error.json 相对工作区路径）。
-    """
-    with _transaction(root) as connection:
-        row = _conversation_by_job(connection, job_id)
-        if row is None:
-            return None
-        cid = str(row["id"])
-        state = str(row["state"])
-        if _job_stage_reported(connection, cid, job_id, status):
-            return None
-        note = f"{job_id} {status}: {summary}".strip()[:STAGE_NOTE_MAX]
-        content = StageContent(
-            stage=ConversationStage(str(row["stage"])),
-            from_state=ConversationState(state),
-            to_state=ConversationState(state),
-            note=note,
-        )
-        refs_list = _validate_refs(refs)
-        now = _now()
-        content_dict: dict[str, Any] = content.model_dump(mode="json")
-        seq = _insert_message(
-            connection,
-            cid,
-            MessageRole.SYSTEM.value,
-            MessageType.STAGE.value,
-            json.dumps(content_dict, ensure_ascii=False),
-            json.dumps(refs_list, ensure_ascii=False) if refs_list else None,
-            now,
-        )
-        message: dict[str, Any] = {
-            "seq": seq,
-            "role": MessageRole.SYSTEM.value,
-            "type": MessageType.STAGE.value,
-            "content": content_dict,
-            "refs": refs_list,
-            "ts": now,
-        }
-        _insert_event(
-            connection, cid, EVENT_MESSAGE_APPENDED, state, state, "system", None, message, now
-        )
-    return message
-
-
 def _deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
     """deploy 卡片的预检六项（09 §3；M1 口径：METHOD/ENGINE/GPU 真查，其余标 n/a）。
 
@@ -1274,7 +1292,7 @@ def on_job_terminal(
     summary: str = "",
     refs: list[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Job 终态回填入口（T-M1-13）：append_job_stage + 确定性策略 + 监听器。
+    """Job 终态回填入口（T-M1-13）：写 stage 终态消息 + 确定性策略 + 监听器。
 
     策略（core 内的 M1 确定性规则，注释即裁决记录）：
     - state=staging 且 succeeded：构建 Job 完成 → 自动创建 kind=deploy 起训卡片；

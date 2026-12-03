@@ -3,7 +3,7 @@
 口径与既有模块对齐：
 - nvidia-smi 查询模式照 core/vram.py（shutil.which + subprocess + 失败返回缺省，不猜）；
 - 磁盘沿用 deploy/remote PREFLIGHT 的 `df -Pk $HOME` 口径（家目录所在盘）；
-- 远端采集走 deploy/remote 既有 ssh 通道（不新开通道，函数内延迟 import）。
+- 远端采集走已注册的公共 ssh 回调（core 不反向依赖 deploy，由 deploy.remote 注册或 runner 注入）。
 
 字段判定规则（R3）：bf16_supported = CC≥8.0，CC 未知按 True（选型器会附「未确认」
 警告）；MPS 是统一内存，vram_total_mib 恒为 None，显存上限按 memory_gb×0.6 折算。
@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal
@@ -243,35 +244,40 @@ def collect_local() -> HardwareProfile:
     )
 
 
+RemoteRunner = Callable[[Path, str, str], str]
+_REMOTE_RUNNER: RemoteRunner | None = None
+
+
+def register_remote_runner(fn: RemoteRunner | None) -> None:
+    """注册远端脚本执行器（由 deploy.remote 模块加载时注入，避免 core 反向依赖 deploy）。"""
+    global _REMOTE_RUNNER
+    _REMOTE_RUNNER = fn
+
+
 def _remote_script_output(root: Path, alias: str, script: str) -> str:
-    """经 deploy/remote 既有 ssh 通道跑采集脚本；连不上按 PRD §10.4 退 13 语义抛错。
-
-    deploy 依赖 core（§3.1），core 平时不 import deploy：这里用函数内延迟 import
-    收敛（选型器纯函数路径完全不触发 deploy），通道复用不新开。
-    """
-    from ftflow.deploy import remote
-
-    target = remote.get_remote(root, alias)
-    completed = remote._run(remote.ssh_argv(target, script))
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-        message = detail[-1] if detail else f"exit={completed.returncode}"
-        # 退出码 13 = 远端不可达（PRD §10.4）；常量在 deploy/remote，core 不反向 import。
+    """经已注册的远端执行器跑采集脚本；未注册或执行失败抛 FtwError（退出码 13）。"""
+    if _REMOTE_RUNNER is None:
         raise FtwError(
-            f"远端硬件探测失败：{alias}：{message}",
+            f"远端硬件探测失败：{alias}：未注册远端执行器",
             code=13,
-            hint="先 ftflow target test <alias> 确认连通",
+            hint="先导入 ftflow.deploy.remote 或通过 runner 参数注入执行器",
         )
-    return completed.stdout
+    return _REMOTE_RUNNER(root, alias, script)
 
 
-def collect_remote(alias: str, root: Path | None) -> HardwareProfile:
+def collect_remote(
+    alias: str,
+    root: Path | None,
+    *,
+    runner: RemoteRunner | None = None,
+) -> HardwareProfile:
     """采远端画像：一条 ssh 往返；字段拿不到就留 None 并标 stale（警告不阻断）。"""
     if root is None:
         raise FtwError("远端画像需要 workspace 根目录", hint="先 init workspace 并登记目标")
     stale = False
+    execute = runner if runner is not None else _remote_script_output
     try:
-        output = _remote_script_output(root, alias, HARDWARE_SCRIPT)
+        output = execute(root, alias, HARDWARE_SCRIPT)
     except FtwError:
         # 连不上/远端命令失败：给一份「全缺」画像，别让选型器拿到半个假数字。
         return HardwareProfile(

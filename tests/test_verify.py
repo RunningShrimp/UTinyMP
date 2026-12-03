@@ -229,3 +229,20 @@ def test_non_mapping_project_yaml_is_reported_not_crashed(tmp_path: Path) -> Non
 def test_missing_project_yaml_reports_spec(tmp_path: Path) -> None:
     issues = verify_project(tmp_path)
     assert [issue.check for issue in issues] == ["SPEC"]
+
+
+def test_verify_skips_heavy_artifact_and_cache_dirs(tmp_path: Path) -> None:
+    """SEC-14：verify 跳过 artifacts/experiments/reports/datasets/processed 等大目录。"""
+    project = make(tmp_path)
+    skipped_files = (
+        project / "artifacts" / "checkpoints" / "dummy.py",
+        project / "experiments" / "exp-001" / "notes.txt",
+        project / "reports" / "extra.txt",
+        project / "datasets" / "processed" / "v001" / "notes.txt",
+        project / "distill" / "cache" / "cached.txt",
+        project / "distill" / "traces" / "trace.txt",
+    )
+    for path in skipped_files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("import ftflow\nPATH = '/Users/ignored/file.bin'\n", encoding="utf-8")
+    assert verify_project(project) == []

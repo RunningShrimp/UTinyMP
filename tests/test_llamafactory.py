@@ -40,11 +40,82 @@ def test_env_binary_must_exist(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_missing_binary_gives_hint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("FTFLOW_LLAMAFACTORY", raising=False)
     monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(FtwError) as caught:
         llamafactory.binary()
     assert "FTFLOW_LLAMAFACTORY" in (caught.value.hint or "")
+
+
+def test_binary_auto_discovers_train_venv_from_cwd_and_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UX-04：未设环境变量且 PATH 无命中时，自动向上探测 .cache/train-venv/bin/llamafactory-cli。"""
+    venv_bin = tmp_path / ".cache" / "train-venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    discovered = fake_binary(venv_bin)
+    nested = tmp_path / "projects" / "demo"
+    nested.mkdir(parents=True)
+    monkeypatch.delenv("FTFLOW_LLAMAFACTORY", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    monkeypatch.chdir(nested)
+    assert llamafactory.binary() == str(discovered.resolve())
+    # 显式环境变量始终最高优先
+    explicit = fake_binary(tmp_path)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(explicit))
+    assert llamafactory.binary() == str(explicit)
+
+
+def test_parse_metric_rows_preserves_eval_loss_while_series_stays_train_only(
+    tmp_path: Path,
+) -> None:
+    """PERF-04：parse_metric_rows 保留 loss/eval_loss，parse_metric_series 保持纯 loss。"""
+    log = tmp_path / "train.log"
+    log.write_text(
+        "{'loss': '1.5', 'epoch': '0.5'}\n"
+        "{'eval_loss': '1.2', 'epoch': '1.0'}\n"
+        "{'train_runtime': '5.0', 'train_loss': '1.5', 'epoch': '1.0'}\n",
+        encoding="utf-8",
+    )
+    rows = llamafactory.parse_metric_rows(log)
+    assert len(rows) == 2
+    assert rows[0]["loss"] == pytest.approx(1.5)
+    assert rows[1]["eval_loss"] == pytest.approx(1.2)
+    series = llamafactory.parse_metric_series(log)
+    assert len(series) == 1
+    assert "eval_loss" not in series[0]
+
+
+def test_version_and_has_gpu_probe_cache_reduces_subprocess_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PERF-13：冷启探针进程内缓存，二次调用不重复起子进程，clear_probe_cache 可清空。"""
+    llamafactory.clear_probe_cache()
+    engine = fake_binary(tmp_path)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(engine))
+    monkeypatch.setattr(llamafactory.shutil, "which", lambda name: None)
+    calls = {"n": 0}
+
+    def counting_run(argv, **kwargs):
+        calls["n"] += 1
+        if "version" in argv:
+            return SimpleNamespace(returncode=0, stdout="version 0.9.5\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="1\n", stderr="")
+
+    monkeypatch.setattr(llamafactory.subprocess, "run", counting_run)
+    assert llamafactory.version() == "0.9.5"
+    assert llamafactory.version() == "0.9.5"
+    assert calls["n"] == 1
+
+    monkeypatch.setattr(llamafactory, "engine_python", lambda: str(engine))
+    assert llamafactory.has_gpu() is True
+    assert llamafactory.has_gpu() is True
+    assert calls["n"] == 2
+
+    llamafactory.clear_probe_cache()
+    assert llamafactory.has_gpu() is True
+    assert calls["n"] == 3
 
 
 def test_missing_recipe_is_config_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

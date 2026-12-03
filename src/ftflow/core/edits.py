@@ -24,20 +24,38 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import importlib
 import json
-from collections.abc import Mapping
+import os
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import locks, vcs, workspace
+from ftflow.core import locks, vcs
 from ftflow.core.errors import EXIT_CONFIG, FtwError
-from ftflow.core.generator import render_files
+from ftflow.core.paths import PROJECT_NAME_PATTERN, agent_home, workspace_root
 from ftflow.core.spec import Project, load_project
 from ftflow.core.verify import Issue, split_notes, verify_project
-from ftflow.core.workspace import PROJECT_NAME_PATTERN, agent_home
+
+# 渲染器注册槽：由 generator.py 导入时注册，打破 generator ↔ edits 循环依赖。
+_RENDERER: Callable[[Project], dict[str, str]] | None = None
+
+
+def register_renderer(renderer: Callable[[Project], dict[str, str]]) -> None:
+    """注册模板渲染函数（由 generator 模块加载时调用）。"""
+    global _RENDERER
+    _RENDERER = renderer
+
+
+def _render_files(project: Project) -> dict[str, str]:
+    """解析渲染器；未注册时按需加载 generator 模块完成注册。"""
+    if _RENDERER is None:
+        module = importlib.import_module("ftflow.core.generator")
+        return dict(module.render_files(project))
+    return _RENDERER(project)
 
 
 class EditSource(StrEnum):
@@ -68,6 +86,21 @@ FORBIDDEN_FILES: tuple[str, ...] = (
     "experiments/",
     "artifacts/",
     "reports/",
+)
+FORBIDDEN_SUFFIXES: tuple[str, ...] = (".pem", ".key")
+# classify_files 原地剪枝的大目录/禁改目录，避免遍历海量数据/缓存/产物。
+CLASSIFY_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "__pycache__",
+        "artifacts",
+        "experiments",
+        "reports",
+        "datasets",
+        "distill/cache",
+        "distill/traces",
+    }
 )
 
 
@@ -124,16 +157,23 @@ def _sha256_bytes(content: bytes) -> str:
 
 
 def is_forbidden(file: str) -> bool:
-    """相对路径是否命中禁改清单（精确名或目录前缀，大小写不敏感）。
+    """相对路径是否命中禁改清单或凭据/密钥文件（精确名、目录前缀、后缀，大小写不敏感）。
 
     APFS 默认大小写不敏感：`Datasets/Processed/x` 与清单里的
     `datasets/processed/` 是同一个目录，只做逐字比对会被绕过。
+    同时拒绝任意目录下的 `.env` / `.env.*` 与 `*.pem` / `*.key`。
     """
-    text = Path(file).as_posix().casefold()
-    return any(
+    path = Path(file)
+    text = path.as_posix().casefold()
+    if any(
         text == item.casefold() or text.startswith(item.casefold())
         for item in FORBIDDEN_FILES
-    )
+    ):
+        return True
+    name = path.name.casefold()
+    if name == ".env" or name.startswith(".env."):
+        return True
+    return any(name.endswith(suffix) for suffix in FORBIDDEN_SUFFIXES)
 
 
 def _normalize_relative(file: str) -> str:
@@ -246,7 +286,7 @@ def baseline_init(project_dir: Path) -> Path:
             hint="先 ftflow validate <name> 修好 Spec 再记基线",
         )
     entries: dict[str, str] = {}
-    for relative in render_files(project):
+    for relative in _render_files(project):
         path = project_dir / relative
         if not path.is_file():
             continue
@@ -281,47 +321,67 @@ def baseline_update(project_dir: Path, entries: Mapping[str, str]) -> None:
 # --- 文件状态分类 --------------------------------------------------------------
 
 
+def _classify_rendered_file(
+    path: Path, render_hash: str, base_hash: str | None
+) -> FileState:
+    try:
+        disk_hash = _sha256_text(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError):
+        return FileState.GENERATED_MODIFIED  # 读不了按手改保守处理
+    if disk_hash == render_hash:
+        return FileState.GENERATED_CLEAN
+    if base_hash is None:
+        return FileState.GENERATED_MODIFIED
+    if disk_hash == base_hash:
+        return FileState.SPEC_AHEAD if render_hash != base_hash else FileState.GENERATED_CLEAN
+    return FileState.DIVERGED if render_hash != base_hash else FileState.GENERATED_MODIFIED
+
+
 def classify_files(project_dir: Path, project: Project) -> dict[str, FileState]:
-    """磁盘上每个文件的状态（纯计算，不写盘）。
+    """磁盘上每个文件的状态（纯计算，不写盘；os.walk 原地剪枝大目录）。
 
     口径：磁盘==渲染 → generated_clean（内容已收敛，无手改差异可保）；
     磁盘==基线≠渲染 → spec_ahead；两者都不同 → diverged；磁盘≠基线且渲染==基线
     → generated_modified。基线缺失时保守处理：磁盘≠渲染一律按手改（宁可误报，
     不静默覆盖，REQ-EDIT-001）。可渲染集之外的在场文件 → user_added（永不触碰）。
     """
-    rendered = render_files(project)
+    rendered = _render_files(project)
     rendered_hash = {relative: _sha256_text(body) for relative, body in rendered.items()}
     baseline = baseline_read(project_dir)
     states: dict[str, FileState] = {}
-    for path in sorted(project_dir.rglob("*")):
-        if not path.is_file() or ".git" in path.parts:
-            continue
-        relative = path.relative_to(project_dir).as_posix()
-        if relative.endswith(FTFLOW_NEW_SUFFIX):
-            continue  # 再生成暂存 diff 是平台产物，不进分类
-        if relative not in rendered_hash:
-            states[relative] = FileState.USER_ADDED
-            continue
-        try:
-            disk_hash = _sha256_text(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError):
-            states[relative] = FileState.GENERATED_MODIFIED  # 读不了按手改保守处理
-            continue
-        base_hash = baseline.get(relative)
-        render_hash = rendered_hash[relative]
-        if disk_hash == render_hash:
-            states[relative] = FileState.GENERATED_CLEAN
-        elif base_hash is None:
-            states[relative] = FileState.GENERATED_MODIFIED
-        elif disk_hash == base_hash:
-            states[relative] = (
-                FileState.SPEC_AHEAD if render_hash != base_hash else FileState.GENERATED_CLEAN
+    for dirpath, dirnames, filenames in os.walk(project_dir):
+        rel_dir = Path(dirpath).relative_to(project_dir)
+        kept: list[str] = []
+        for dirname in sorted(dirnames):
+            rel_sub = (rel_dir / dirname).as_posix() if rel_dir != Path(".") else dirname
+            if dirname in CLASSIFY_SKIP_DIRS or rel_sub in CLASSIFY_SKIP_DIRS:
+                continue
+            kept.append(dirname)
+        dirnames[:] = kept
+        for filename in sorted(filenames):
+            relative = (rel_dir / filename).as_posix() if rel_dir != Path(".") else filename
+            if relative.endswith(FTFLOW_NEW_SUFFIX):
+                continue  # 再生成暂存 diff 是平台产物，不进分类
+            if relative not in rendered_hash and is_forbidden(relative):
+                continue
+            path = Path(dirpath) / filename
+            if not path.is_file():
+                continue
+            if relative not in rendered_hash:
+                states[relative] = FileState.USER_ADDED
+                continue
+            states[relative] = _classify_rendered_file(
+                path, rendered_hash[relative], baseline.get(relative)
             )
-        else:
-            states[relative] = (
-                FileState.DIVERGED if render_hash != base_hash else FileState.GENERATED_MODIFIED
+    for relative in sorted(rendered_hash):
+        if relative in states:
+            continue
+        path = project_dir / relative
+        if path.is_file():
+            states[relative] = _classify_rendered_file(
+                path, rendered_hash[relative], baseline.get(relative)
             )
-    return states
+    return dict(sorted(states.items()))
 
 
 # --- 审计与报告 ----------------------------------------------------------------
@@ -355,7 +415,7 @@ def _write_verify_report(project_dir: Path, edit_id: str, issues: list[Issue]) -
         ),
         encoding="utf-8",
     )
-    return path.relative_to(workspace.workspace_root(project_dir)).as_posix()
+    return path.relative_to(workspace_root(project_dir)).as_posix()
 
 
 def _next_edit_id(seed: str) -> str:
@@ -423,6 +483,147 @@ def check_target(file: str) -> str:
 # --- 统一落盘入口 --------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _BatchRequest:
+    """内部批次落盘事务的参数对象，避免超过 5 参。"""
+
+    edit_id: str
+    source: str
+    actor: str
+    action: str
+    save_message: str
+    commit_message: str
+    reason: str | None = None
+    update_baseline: bool = False
+
+
+def _audit_entry(
+    request: _BatchRequest,
+    relative: str,
+    content: str,
+    *,
+    verify_passed: bool,
+    commit: str,
+    report: str | None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "edit_id": request.edit_id,
+        "source": request.source,
+        "actor": request.actor,
+        "file": relative,
+        "diff_sha256": _sha256_text(content),
+        "verify_passed": verify_passed,
+        "applied_at": _now(),
+        "action": request.action,
+        "verify_report": report,
+        "commit": commit,
+    }
+    if request.reason is not None:
+        record["reason"] = request.reason
+    if error is not None:
+        record["error"] = error
+    return record
+
+
+def _commit_files_batch(
+    project_dir: Path,
+    normalized: Mapping[str, str],
+    request: _BatchRequest,
+) -> dict[str, Any]:
+    """统一 7 步事务流：检变更 → vcs.save → 留底 → 写盘 → verify → commit/回滚 → 审计。"""
+    changed = {
+        relative: content
+        for relative, content in normalized.items()
+        if _read_current(project_dir, relative) != content
+    }
+    if not changed:
+        return {
+            "written": [],
+            "verify_passed": None,
+            "commit": "",
+            "rolled_back": False,
+            "verify_report": None,
+        }
+    vcs.save(project_dir, request.save_message)
+    pre_states = {relative: _read_current(project_dir, relative) for relative in changed}
+    written: list[str] = []
+    report: str | None = None
+    try:
+        for relative, content in changed.items():
+            _write_file(project_dir, relative, content)
+            written.append(relative)
+        issues = verify_project(project_dir)
+        errors, _notes = split_notes(issues)
+        report = _write_verify_report(project_dir, request.edit_id, issues)
+    except BaseException as exc:
+        for relative in written:
+            with contextlib.suppress(OSError):
+                _revert_file(project_dir, relative, pre_states[relative])
+        with contextlib.suppress(OSError):
+            for relative, content in changed.items():
+                _append_audit(
+                    project_dir,
+                    _audit_entry(
+                        request,
+                        relative,
+                        content,
+                        verify_passed=False,
+                        commit="",
+                        report=report,
+                        error=str(exc),
+                    ),
+                )
+        raise
+    if not errors:
+        commit = vcs.commit_files(project_dir, sorted(changed), request.commit_message)
+        if request.update_baseline:
+            baseline_update(
+                project_dir,
+                {relative: _sha256_text(content) for relative, content in changed.items()},
+            )
+        for relative, content in changed.items():
+            _append_audit(
+                project_dir,
+                _audit_entry(
+                    request,
+                    relative,
+                    content,
+                    verify_passed=True,
+                    commit=commit,
+                    report=report,
+                ),
+            )
+        return {
+            "written": sorted(changed),
+            "verify_passed": True,
+            "commit": commit,
+            "rolled_back": False,
+            "verify_report": report,
+        }
+    for relative, old in pre_states.items():
+        _revert_file(project_dir, relative, old)
+    for relative, content in changed.items():
+        _append_audit(
+            project_dir,
+            _audit_entry(
+                request,
+                relative,
+                content,
+                verify_passed=False,
+                commit="",
+                report=report,
+            ),
+        )
+    return {
+        "written": [],
+        "verify_passed": False,
+        "commit": "",
+        "rolled_back": True,
+        "verify_report": report,
+    }
+
+
 def apply_edit(
     root: Path,
     project_name: str,
@@ -447,74 +648,29 @@ def apply_edit(
     with locks.acquire(root, (f"edit:{project_name}",)):
         project_dir = _require_project_dir(root, project_name)
         relative = check_target(file)
-        current = _read_current(project_dir, relative)
         edit_id_value = edit_id or _next_edit_id(f"{project_name}:{relative}:{new_content}")
-        if current == new_content:
-            return EditResult(
-                edit_id=edit_id_value, file=relative, applied=False, verify_passed=None,
-                rolled_back=False, commit="", verify_report=None,
-            )
-        # 写前留底：把现场（含其他未提交手改）先落一个提交，回滚才有 base。
-        vcs.save(project_dir, "chore: apply_edit 前留底（ADR-0017）")
-        written = False
-        report: str | None = None
-        try:
-            _write_file(project_dir, relative, new_content)
-            written = True
-            issues = verify_project(project_dir)
-            errors, _notes = split_notes(issues)
-            report = _write_verify_report(project_dir, edit_id_value, issues)
-        except BaseException as exc:
-            # 写入后任何一步炸掉都不能把半成品留在盘上：先回滚，再记一条失败审计。
-            # 审计本身失败也不能盖掉原始异常（否则调用方看到的是审计错误）。
-            if written:
-                with contextlib.suppress(OSError):
-                    _revert_file(project_dir, relative, current)
-            with contextlib.suppress(OSError):
-                _append_audit(
-                    project_dir,
-                    {
-                        "edit_id": edit_id_value,
-                        "source": source_value,
-                        "actor": actor,
-                        "file": relative,
-                        "diff_sha256": _sha256_text(new_content),
-                        "verify_passed": False,
-                        "applied_at": _now(),
-                        "action": "apply",
-                        "verify_report": report,
-                        "commit": "",
-                        "error": str(exc),
-                    },
-                )
-            raise
-        audit: dict[str, Any] = {
-            "edit_id": edit_id_value,
-            "source": source_value,
-            "actor": actor,
-            "file": relative,
-            "diff_sha256": _sha256_text(new_content),
-            "verify_passed": not errors,
-            "applied_at": _now(),
-            "action": "apply",
-            "verify_report": report,
-        }
-        if not errors:
-            commit = vcs.commit_files(
-                project_dir, [relative], f"feat: edit {relative}（source={source_value}）"
-            )
-            audit["commit"] = commit
-            _append_audit(project_dir, audit)
-            return EditResult(
-                edit_id=edit_id_value, file=relative, applied=True, verify_passed=True,
-                rolled_back=False, commit=commit, verify_report=report,
-            )
-        _revert_file(project_dir, relative, current)
-        audit["commit"] = ""
-        _append_audit(project_dir, audit)
+        outcome = _commit_files_batch(
+            project_dir,
+            {relative: new_content},
+            _BatchRequest(
+                edit_id=edit_id_value,
+                source=source_value,
+                actor=actor,
+                action="apply",
+                save_message="chore: apply_edit 前留底（ADR-0017）",
+                commit_message=f"feat: edit {relative}（source={source_value}）",
+                reason=None,
+                update_baseline=False,
+            ),
+        )
         return EditResult(
-            edit_id=edit_id_value, file=relative, applied=False, verify_passed=False,
-            rolled_back=True, commit="", verify_report=report,
+            edit_id=edit_id_value,
+            file=relative,
+            applied=bool(outcome["written"]),
+            verify_passed=outcome["verify_passed"],
+            rolled_back=bool(outcome["rolled_back"]),
+            commit=str(outcome["commit"]),
+            verify_report=outcome["verify_report"],
         )
 
 
@@ -528,10 +684,12 @@ def apply_regeneration(
     reason: str,
     edit_id: str | None = None,
     lock_held: bool = False,
+    action: str = "regenerate",
+    update_baseline: bool = True,
 ) -> dict[str, Any]:
-    """多文件再生成落盘：一批一验一提交（ADR-0017 §4）。
+    """多文件批次落盘：一批一验一提交（ADR-0017 §4）。
 
-    spec_field 与 drift resolve 共用：一个批次一次留底 → 一次写入 → 一次
+    spec_field、drift resolve 与多文件 code.apply 共用：一个批次一次留底 → 一次写入 → 一次
     verify → 一次 commit，逐文件审计行共享同一 edit_id；verify 失败整批回滚。
     lock_held=True 表示调用方已持有同一把 edit:<name> 锁（generator.resolve_regeneration
     的全流程锁），此时跳过内层取锁：flock 对同进程第二个 fd 会直接拒绝（errno 35）。
@@ -546,109 +704,27 @@ def apply_regeneration(
     with guard:
         project_dir = _require_project_dir(root, project_name)
         edit_id_value = edit_id or _next_edit_id(f"{project_name}:regen:{sorted(normalized)}")
-        changed = {
-            relative: content
-            for relative, content in normalized.items()
-            if _read_current(project_dir, relative) != content
-        }
-        base: dict[str, Any] = {
+        commit_prefix = "regenerate" if action == "regenerate" else action
+        outcome = _commit_files_batch(
+            project_dir,
+            normalized,
+            _BatchRequest(
+                edit_id=edit_id_value,
+                source=source_value,
+                actor=actor,
+                action=action,
+                save_message="chore: apply_regeneration 前留底（ADR-0017）",
+                commit_message=f"feat: {commit_prefix}（{reason}）",
+                reason=reason,
+                update_baseline=update_baseline,
+            ),
+        )
+        return {
             "edit_id": edit_id_value,
             "source": source_value,
             "actor": actor,
             "reason": reason,
-            "verify_report": None,
-        }
-        if not changed:
-            return {
-                **base,
-                "written": [],
-                "verify_passed": None,
-                "commit": "",
-                "rolled_back": False,
-            }
-        vcs.save(project_dir, "chore: apply_regeneration 前留底（ADR-0017）")
-        # 写入前先留底每个文件的原内容（回滚依据；写入后再读就是新内容了）。
-        pre_states = {
-            relative: _read_current(project_dir, relative) for relative in changed
-        }
-        written: list[str] = []
-        try:
-            for relative, content in changed.items():
-                _write_file(project_dir, relative, content)
-                written.append(relative)
-            issues = verify_project(project_dir)
-            errors, _notes = split_notes(issues)
-            report = _write_verify_report(project_dir, edit_id_value, issues)
-        except BaseException as exc:
-            for relative in written:
-                with contextlib.suppress(OSError):
-                    _revert_file(project_dir, relative, pre_states[relative])
-            with contextlib.suppress(OSError):
-                for relative, content in changed.items():
-                    _append_audit(
-                        project_dir,
-                        {
-                            **base,
-                            "file": relative,
-                            "diff_sha256": _sha256_text(content),
-                            "verify_passed": False,
-                            "commit": "",
-                            "action": "regenerate",
-                            "applied_at": _now(),
-                            "error": str(exc),
-                        },
-                    )
-            raise
-        base["verify_report"] = report
-        if not errors:
-            commit = vcs.commit_files(
-                project_dir, sorted(changed), f"feat: regenerate（{reason}）"
-            )
-            baseline_update(
-                project_dir,
-                {relative: _sha256_text(content) for relative, content in changed.items()},
-            )
-            for relative, content in changed.items():
-                _append_audit(
-                    project_dir,
-                    {
-                        **base,
-                        "file": relative,
-                        "diff_sha256": _sha256_text(content),
-                        "verify_passed": True,
-                        "commit": commit,
-                        "action": "regenerate",
-                        "applied_at": _now(),
-                    },
-                )
-            return {
-                **base,
-                "written": sorted(changed),
-                "verify_passed": True,
-                "commit": commit,
-                "rolled_back": False,
-            }
-        for relative, old in pre_states.items():
-            _revert_file(project_dir, relative, old)
-        for relative, content in changed.items():
-            _append_audit(
-                project_dir,
-                {
-                    **base,
-                    "file": relative,
-                    "diff_sha256": _sha256_text(content),
-                    "verify_passed": False,
-                    "commit": "",
-                    "action": "regenerate",
-                    "applied_at": _now(),
-                },
-            )
-        return {
-            **base,
-            "written": [],
-            "verify_passed": False,
-            "commit": "",
-            "rolled_back": True,
+            **outcome,
         }
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-import re
+import platform
 import shutil
 import subprocess
 from collections.abc import Mapping
@@ -13,12 +13,19 @@ from typing import Any
 
 import yaml
 
+import ftflow
 from ftflow.core import chat, jobs, vcs
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import generate_files
+from ftflow.core.paths import (
+    PROJECT_NAME_PATTERN,
+    TEMP_PROJECT_PREFIX,
+    WORKSPACE_FILE,
+    agent_home,
+    workspace_root,
+)
 from ftflow.core.spec import load_project
 
-WORKSPACE_FILE = "ftflow.yaml"
 WORKSPACE_DIRS = ("projects", "cache", "registry", "runs", "state", "targets", "images", "agent")
 PROJECT_DIRS = (
     "datasets/source",
@@ -43,26 +50,16 @@ TEMPLATE_PRE_COMMIT = (
     Path(__file__).resolve().parents[3] / "templates" / "project" / "hooks" / "pre-commit"
 )
 
-# 工程名规则，与 Canonical Spec 的 Metadata.name 同一条（src/ftflow/core/spec.py）。
-# 名字会拼进 root/projects/<name>，所以落盘前必须先校验，否则就是路径穿越。
-PROJECT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,38}$")
-# 生成期间的临时目录前缀：写完再原子改名，避免留下半成品工程（US-GEN-001）。
-TEMP_PROJECT_PREFIX = ".tmp-"
 # git 不可用时的提示文件名；失败原因一并写进去，不吞错误。
 GIT_NOTE_FILE = "GIT-SETUP-FAILED.txt"
 
-
-def workspace_root(start: Path) -> Path:
-    """从 start 向上找 ftflow.yaml；找不到就报错。"""
-    for candidate in (start, *start.parents):
-        if (candidate / WORKSPACE_FILE).is_file():
-            return candidate
-    raise FtwError(f"当前目录不是 workspace：未找到 {WORKSPACE_FILE}", hint="先运行 ftflow init")
-
-
-def agent_home(project_dir: Path) -> Path:
-    """平台侧 Agent 的产物根：<workspace>/agent，不在生成工程内（ADR-0004）。"""
-    return workspace_root(project_dir) / "agent"
+__all__ = [
+    "PROJECT_NAME_PATTERN",
+    "TEMP_PROJECT_PREFIX",
+    "WORKSPACE_FILE",
+    "agent_home",
+    "workspace_root",
+]
 
 
 def agent_project_dir(project_dir: Path) -> Path:
@@ -164,16 +161,30 @@ def _record_git_failure(path: Path, stage: str, reason: str) -> None:
 
 
 def _build_project(
-    target: Path, name: str, goal: str | None, model: str | None,
+    target: Path,
+    name: str,
+    goal: str | None,
+    model: str | None,
     brief: Mapping[str, Any] | None = None,
+    *,
+    method: str | None = None,
+    auto_method: bool = False,
 ) -> None:
     """在 target 下写出工程骨架、校验 Spec，并 git init + 首个 commit。"""
     template = TEMPLATE_YAML.read_text(encoding="utf-8").replace("__MODEL__", DEFAULT_MODEL)
     spec = yaml.safe_load(template)
     spec["metadata"]["name"] = name
+    spec["metadata"]["generated_by"] = f"ftflow-{ftflow.__version__}"
     spec["metadata"]["goal"] = goal or "未填写：改 project.yaml 的 metadata.goal，再重新生成"
     if model:
         spec["model"]["id"] = model
+    chosen_method = method
+    if chosen_method is None and auto_method and platform.system() == "Darwin":
+        chosen_method = "lora"
+    if chosen_method:
+        steps = spec.get("training", {}).get("steps")
+        if isinstance(steps, list) and steps and isinstance(steps[0], dict):
+            steps[0]["method"] = chosen_method
     if isinstance(brief, Mapping) and brief:
         # 简报是确认后的第一份事实源（ADR-0015）：对话流生成的工程要写进 Spec
         # （§3.2 Spec 唯一事实源、T-M1-19 验收：project.yaml 含 /task/brief）。
@@ -206,13 +217,20 @@ def _build_project(
 
 
 def new_project(
-    root: Path, name: str, goal: str | None, model: str | None,
+    root: Path,
+    name: str,
+    goal: str | None,
+    model: str | None,
     brief: Mapping[str, Any] | None = None,
+    *,
+    method: str | None = None,
+    auto_method: bool = False,
 ) -> Path:
     """按模板生成可独立运行的工程并 git init；已存在则拒绝，不覆盖。
 
     先在临时目录里造好再原子改名，任何一步失败都不留半成品工程（US-GEN-001）。
     brief 是确认后的任务简报（ADR-0015）：给了就写进 /task/brief（§3.2）。
+    auto_method=True 且未显式指定 method 时，macOS（无 CUDA/bitsandbytes）自动选 lora。
     """
     validate_project_name(name)
     projects_dir = root / "projects"
@@ -223,7 +241,9 @@ def new_project(
     temp = projects_dir / f"{TEMP_PROJECT_PREFIX}{name}-{os.getpid()}"
     _cleanup_temp(temp, projects_dir)
     try:
-        _build_project(temp, name, goal, model, brief=brief)
+        _build_project(
+            temp, name, goal, model, brief=brief, method=method, auto_method=auto_method
+        )
         os.replace(temp, target)
     except BaseException:
         _cleanup_temp(temp, projects_dir)
@@ -369,11 +389,27 @@ def project_stage(project_dir: Path, *, valid: bool) -> str:
 
 
 def project_disk_bytes(project_dir: Path) -> int:
-    """工程目录占用：所有文件字节之和（含 .git 与数据；数字大是事实，不是 bug）。"""
+    """工程目录占用：跳过 .git/ 避免重复 stat，使用 os.scandir 降低系统调用开销。"""
     total = 0
-    for path in project_dir.rglob("*"):
-        if path.is_file() and not path.is_symlink():
-            total += path.stat().st_size
+    stack = [project_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name == ".git":
+                            continue
+                        stack.append(Path(entry.path))
+                    elif entry.is_file(follow_symlinks=False):
+                        try:
+                            total += entry.stat(follow_symlinks=False).st_size
+                        except OSError:
+                            continue
+        except OSError:
+            continue
     return total
 
 

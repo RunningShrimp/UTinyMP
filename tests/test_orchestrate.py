@@ -5,16 +5,18 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 
 from ftflow.core import jobs, runner
 from ftflow.core.errors import FtwError
 from ftflow.core.workspace import init_workspace, new_project
-from ftflow.deploy import orchestrate
+from ftflow.deploy import orchestrate, remote
 
 
 def _checks(*codes: str) -> list[runner.Check]:
@@ -208,3 +210,122 @@ def test_deploy_inflight_key_exits_concurrent(
             idempotency_key="busy",
         )
     assert excinfo.value.code == orchestrate.CONCURRENT_EXIT
+
+
+def test_dataset_check_hint_uses_ftflow_run_project_name(workspace: Path) -> None:
+    """UX-12：缺少 validated 数据版本时提示正确命令 `ftflow run <工程名>` 而非 `ftflow build`。"""
+    check = orchestrate._check_dataset(workspace / "projects" / "demo")
+    assert check.ok is False
+    assert "ftflow run demo" in check.hint
+    assert "ftflow build" not in check.hint
+
+
+def test_preflight_remote_container_skips_local_runner_preflight(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PERF-08：远端容器模式绝不调用本机 _runner_preflight_checks。"""
+    spec_path = workspace / "projects" / "demo" / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["runtime"] = {"mode": "container", "image": "ftflow-train:0.1", "gpu": "all"}
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    def boom(_project: Path) -> list[runner.Check]:
+        raise AssertionError("远端容器模式不应调用本机 _runner_preflight_checks")
+
+    monkeypatch.setattr(orchestrate, "_runner_preflight_checks", boom)
+    monkeypatch.setattr(
+        orchestrate, "_check_hardware_remote", lambda *_a: runner.Check("HARDWARE", True, "ok")
+    )
+    monkeypatch.setattr(
+        orchestrate, "_check_image", lambda *_a: runner.Check("IMAGE_DIGEST", True, "ok")
+    )
+    monkeypatch.setattr(
+        orchestrate,
+        "_check_model_reachable",
+        lambda *_a: runner.Check("MODEL_REACHABLE", True, "ok"),
+    )
+
+    checks = orchestrate.preflight_deploy(workspace, "demo", "gpu")
+    by_code = {c.code: c for c in checks}
+    assert by_code["METHOD"].ok and "容器模式" in by_code["METHOD"].message
+    assert by_code["ENGINE"].ok and "容器模式" in by_code["ENGINE"].message
+    assert by_code["HARDWARE"].ok
+
+
+def test_deploy_preflight_failure_attaches_checks_to_exception(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PERF-08：预检失败抛出的 FtwError 附带 checks 列表，避免 API 422 重跑预检。"""
+    expected = [
+        runner.Check("SPEC", True, "ok"),
+        runner.Check("DATA_VERSION", False, "缺失", "ftflow run demo"),
+    ]
+    monkeypatch.setattr(orchestrate, "preflight_deploy", lambda *_a, **_k: expected)
+
+    with pytest.raises(FtwError) as caught:
+        orchestrate.deploy(workspace, "demo", "")
+
+    assert caught.value.code == orchestrate.PREFLIGHT_EXIT
+    assert getattr(caught.value, "checks", None) == [asdict(c) for c in expected]
+
+
+def test_check_model_reachable_uses_public_run_ssh(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PERF-08 / ARCH-01：模型源探测经公共 remote.run_ssh，不碰私有 remote._run。"""
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(
+        remote,
+        "get_remote",
+        lambda _root, _alias: {"host": "10.0.0.5", "user": "rs", "port": 22, "python": "python3"},
+    )
+    monkeypatch.setattr(remote, "ensure_remote_cache", lambda _target: "/home/rs/.ftflow/cache")
+
+    def fake_run_ssh(root: Path, alias: str, script: str, *, timeout: int = 20) -> Any:
+        seen.update(root=root, alias=alias, script=script, timeout=timeout)
+        return SimpleNamespace(returncode=0, stdout="200\n", stderr="")
+
+    monkeypatch.setattr(remote, "run_ssh", fake_run_ssh)
+    monkeypatch.setattr(
+        remote, "_run", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应直调 _run"))
+    )
+
+    check = orchestrate._check_model_reachable(workspace, "gpu", workspace / "projects" / "demo")
+    assert check.ok is True
+    assert seen["alias"] == "gpu"
+    assert seen["timeout"] == orchestrate.PROBE_TIMEOUT_S
+
+
+def test_local_dispatch_uses_registered_callback_when_executors_none(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """executors=None 且本地派发时走显式注册的回调，不硬耦合 supervisor.service。"""
+    monkeypatch.setattr(orchestrate, "preflight_deploy", _ok_preflight)
+    monkeypatch.setattr(
+        runner, "describe_train", lambda _project: ("train.sft", "fake-train", ["x"])
+    )
+    seen: list[str] = []
+
+    def fake_local(
+        root: Path,
+        name: str,
+        kind: str,
+        command: str,
+        *,
+        argv: list[str] | None = None,
+        port: int | None = None,
+        options: runner.RunOptions | None = None,
+    ) -> jobs.Job:
+        seen.append(name)
+        return _new_job(root, name, command, argv or ["x"])
+
+    orchestrate.register_local_executor(fake_local)
+    try:
+        result = orchestrate.deploy(workspace, "demo", "", executors=None)
+    finally:
+        orchestrate.register_local_executor(None)
+
+    assert seen == ["demo"]
+    assert result["target"] == "local"
