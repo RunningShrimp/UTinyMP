@@ -75,6 +75,7 @@ EXEC_START_DETACHED = "start_detached"      # supervisor.service.start_detached
 EXEC_STOP_JOB = "stop_job"                  # supervisor.service.stop_job
 EXEC_DISPATCH_TRAIN = "dispatch_train"      # deploy.dispatch.dispatch_train
 EXEC_DISPATCH_STOP = "dispatch_stop"        # deploy.dispatch.stop_remote
+EXEC_APPROVAL = "_approval"                 # run_tool 透传给条件审批工具（如 data.collect）的上下文
 EXECUTOR_KEYS: tuple[str, ...] = (
     EXEC_START_DETACHED,
     EXEC_STOP_JOB,
@@ -260,6 +261,7 @@ class PlanReviseParams(BaseModel):
     plan_id: Annotated[str, StringConstraints(pattern=r"^plan-v\d{3}$")]
     instruction: Annotated[str, StringConstraints(min_length=1, max_length=2000)]
     scope: list[str] | None = None
+    project: Annotated[str | None, StringConstraints(pattern=PROJECT_NAME)] = None
 
 
 class PlanConfirmParams(BaseModel):
@@ -267,6 +269,7 @@ class PlanConfirmParams(BaseModel):
 
     plan_id: Annotated[str, StringConstraints(pattern=r"^plan-v\d{3}$")]
     idempotency_key: KEY
+    project: Annotated[str | None, StringConstraints(pattern=PROJECT_NAME)] = None
 
 
 class DataSearchParams(BaseModel):
@@ -394,25 +397,28 @@ def validate_tool_params(registry_spec: ToolSpec, params_dict: Any) -> BaseModel
         ) from exc
 
 
-def _approval_view(approval: ApprovalLike) -> tuple[str | None, str | None]:
-    """审批记录 → (status, kind)；接受 ApprovalRecord 形状对象或映射。"""
+def _approval_view(approval: ApprovalLike) -> tuple[str | None, str | None, Mapping[str, Any]]:
+    """审批记录 → (status, kind, payload)；接受 ApprovalRecord 对象或映射。"""
     if approval is None:
-        return None, None
+        return None, None, {}
     if isinstance(approval, Mapping):
         status: Any = approval.get("status")
         kind: Any = approval.get("kind")
+        raw_payload: Any = approval.get("payload")
     else:
         status = getattr(approval, "status", None)
         kind = getattr(approval, "kind", None)
+        raw_payload = getattr(approval, "payload", None)
     kind_text = str(getattr(kind, "value", kind)) if kind is not None else None
-    return (str(status) if status is not None else None), kind_text
+    payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
+    return (str(status) if status is not None else None), kind_text, payload
 
 
 def _require_approval(registry_spec: ToolSpec, approval: ApprovalLike) -> None:
-    """档位门禁：L3 必须 approved（R4）；声明了 approval_kind 的还要 kind 匹配。"""
+    """档位门禁：L3 必须 approved（R4）；声明了 approval_kind 的还要 kind 与动作语义匹配。"""
     if registry_spec.tier != "L3":
         return
-    status, kind = _approval_view(approval)
+    status, kind, payload = _approval_view(approval)
     if status != "approved":
         raise FtwError(
             f"工具 {registry_spec.name} 属 L3 档：需要已批准（approved）的审批记录才能执行",
@@ -427,6 +433,26 @@ def _require_approval(registry_spec: ToolSpec, approval: ApprovalLike) -> None:
                 code=EXIT_APPROVAL,
                 hint="审批 kind 枚举见 09 §1 approvals.kind CHECK",
             )
+    if registry_spec.name == TOOL_TRAIN_STOP:
+        if kind != "deploy" or payload.get("action") != "stop":
+            raise FtwError(
+                "审批载荷不符：train.stop 必须持已批准的 kind=deploy 且 action=stop 停止卡片",
+                code=EXIT_APPROVAL,
+                hint="请先发起停止请求并批准停止卡片（不能用简报/普通部署卡误停训练）",
+            )
+    elif registry_spec.name == TOOL_TRAIN_DEPLOY and payload.get("action") == "stop":
+        raise FtwError(
+            "审批载荷不符：停止卡片（action=stop）不能用于 train.deploy 起训",
+            code=EXIT_APPROVAL,
+            hint="请使用起训审批卡片执行 train.deploy",
+        )
+
+
+def _planner_module() -> Any:
+    """按需加载 planner：planner 顶层 import tools，此处为严格循环依赖隔离点。"""
+    from ftflow.agent import planner
+
+    return planner
 
 
 def _require_root(root: Path | None, tool_name: str) -> Path:
@@ -464,7 +490,9 @@ def run_tool(
             code=EXIT_CONFIG,
             hint="执行链在 T-M1-12 落地：code.generate/train.deploy/train.stop",
         )
-    executors_map: Mapping[str, Any] = executors or {}
+    executors_map: dict[str, Any] = dict(executors or {})
+    if approval is not None:
+        executors_map[EXEC_APPROVAL] = approval
     return registry_spec.handler(executors_map.get("root"), params, executors_map)
 
 
@@ -489,12 +517,8 @@ def _collect_evidence(root: Path, params: TaskAnalyzeParams) -> list[str]:
 def _task_analyze(
     root: Path | None, params: TaskAnalyzeParams, executors: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """槽位解析 + workspace 证据（08 §1 第 1 轮：task.analyze 出缺口）。
-
-    槽位规则表与简报合成的唯一实现在 agent/planner.py；此处惰性 import
-    （planner 顶层引本模块，反向引用只能放函数内，防循环）。
-    """
-    from ftflow.agent import planner  # 惰性 import：planner 顶层引本模块，防循环依赖
+    """槽位解析 + workspace 证据（08 §1 第 1 轮：task.analyze 出缺口）。"""
+    planner = _planner_module()
 
     workspace_root = _require_root(root, TOOL_TASK_ANALYZE)
     evidence = _collect_evidence(workspace_root, params)
@@ -610,7 +634,7 @@ def _evidence(path: str, text: str) -> FindingEvidence:
     return FindingEvidence(path=path, line=0, text=text[:EVIDENCE_EXCERPT_CHARS])
 
 
-def _read_json_file(path: Path) -> dict[str, Any] | None:
+def read_json_file(path: Path) -> dict[str, Any] | None:
     """只读解析；坏文件不写不删，按无材料处理（诊断不改现场）。"""
     if not path.is_file():
         return None
@@ -619,6 +643,10 @@ def _read_json_file(path: Path) -> dict[str, Any] | None:
     except (OSError, json.JSONDecodeError):
         return None
     return loaded if isinstance(loaded, dict) else None
+
+
+# 向后兼容别名（供既有测试或调用方平滑过渡）
+_read_json_file = read_json_file
 
 
 def _attempts_of(payload: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
@@ -695,8 +723,8 @@ def _train_diagnose(
             "retried": False,
         }
     project_dir = workspace_root / "projects" / job.project
-    error_payload = _read_json_file(project_dir / job.run_dir / "error.json")
-    recovery_payload = _read_json_file(project_dir / job.run_dir / RECOVERY_FILE_NAME)
+    error_payload = read_json_file(project_dir / job.run_dir / "error.json")
+    recovery_payload = read_json_file(project_dir / job.run_dir / RECOVERY_FILE_NAME)
     findings: list[Finding] = []
     if error_payload:
         findings.append(_finding_from_error(job, error_payload))
@@ -827,6 +855,8 @@ def _code_propose(
             "verify_ok": result["preflight"]["verify_ok"],
             "issues": result["preflight"]["issues"],
         },
+        "awaiting_edit": bool(result.get("awaiting_edit", False)),
+        "status": str(result.get("status") or ""),
     }
 
 
@@ -1078,7 +1108,7 @@ def _plan_create(
     root: Path | None, params: PlanCreateParams, executors: Mapping[str, Any]
 ) -> dict[str, Any]:
     """plan.create（L2）：五阶段骨架 + 简报 goal 填槽 → plans/plan-vNNN.yaml。"""
-    from ftflow.agent import planner  # 惰性 import：planner 顶层引本模块，防循环依赖
+    planner = _planner_module()
 
     del executors
     workspace_root = _require_root(root, TOOL_PLAN_CREATE)
@@ -1095,13 +1125,13 @@ def _plan_revise(
     root: Path | None, params: PlanReviseParams, executors: Mapping[str, Any]
 ) -> dict[str, Any]:
     """plan.revise（L2）：新版 draft + 相对旧版 unified diff；draft 旧版标 superseded。"""
-    from ftflow.agent import planner  # 惰性 import：planner 顶层引本模块，防循环依赖
+    planner = _planner_module()
 
     del executors
     workspace_root = _require_root(root, TOOL_PLAN_REVISE)
     result = planner.revise_plan(
         workspace_root,
-        project=None,  # 09 §4 无 project 参数：planner 内部跨工程解析
+        project=params.project,
         plan_id=params.plan_id,
         instruction=params.instruction,
         scope=params.scope,
@@ -1113,12 +1143,15 @@ def _plan_confirm(
     root: Path | None, params: PlanConfirmParams, executors: Mapping[str, Any]
 ) -> dict[str, Any]:
     """plan.confirm（L2 + 审计）：新版 confirmed 生效为 active，旧 confirmed 让位。"""
-    from ftflow.agent import planner  # 惰性 import：planner 顶层引本模块，防循环依赖
+    planner = _planner_module()
 
     del executors
     workspace_root = _require_root(root, TOOL_PLAN_CONFIRM)
     result = planner.confirm_plan(
-        workspace_root, project=None, plan_id=params.plan_id, idempotency_key=params.idempotency_key
+        workspace_root,
+        project=params.project,
+        plan_id=params.plan_id,
+        idempotency_key=params.idempotency_key,
     )
     return {"plan_id": result["plan_id"], "active": result["active"]}
 
@@ -1185,11 +1218,11 @@ def _data_select(
 def _data_collect(
     root: Path | None, params: DataCollectParams, executors: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """data.collect（L2；阈值→码 6）：包 collect.collect_sources，scope=collect:{name}。
+    """data.collect（L2；阈值/付费/未知体积→码 6）：scope=collect:{name}。
 
-    阈值审批失败发生在任何数据落地之前，此时释放幂等键，批准后同键可重跑。
+    阈值审批失败发生在任何数据落地之前，此时不占幂等键（或在异常时释放），批准后同键可重跑。
+    若经 run_tool 传入 approval 上下文，须为 status=approved 且 kind=collect。
     """
-    del executors
     workspace_root = _require_root(root, TOOL_DATA_COLLECT)
     project_dir = _require_project_dir(root, params.project, TOOL_DATA_COLLECT)
     manifest = Path(params.manifest_ref).expanduser()
@@ -1199,9 +1232,9 @@ def _data_collect(
     claimed, bound = jobs.idempotency_lookup(
         workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
     )
-    if claimed:
+    if claimed and bound is not None:
         # 同键重放：收集已完成过，来源清单以落盘报告为准，不重复拉取
-        report = _read_json_file(project_dir / collect_module.REPORT_PATH) or {}
+        report = read_json_file(project_dir / collect_module.REPORT_PATH) or {}
         collected = bound.split(",") if bound else [
             str(entry.get("id"))
             for entry in report.get("sources") or []
@@ -1213,7 +1246,34 @@ def _data_collect(
             "requires_approval": False,
             "exit_code": 0,
         }
-    if not jobs.idempotency_claim(
+    specs = collect_module.load_manifest(manifest_path)
+    limit = (
+        min(int(params.max_bytes), collect_module.SIZE_LIMIT_BYTES)
+        if params.max_bytes is not None
+        else collect_module.SIZE_LIMIT_BYTES
+    )
+    plan = collect_module.plan_collect(specs, project_dir, limit=limit)
+    approval = executors.get(EXEC_APPROVAL)
+    approved_via_card = False
+    if plan.approvals:
+        if approval is not None:
+            status, kind, _ = _approval_view(approval)
+            if status != "approved" or kind != "collect":
+                raise FtwError(
+                    "data.collect 需要已批准且 kind=collect 的审批记录，"
+                    f"得到 status={status}, kind={kind}",
+                    code=EXIT_APPROVAL,
+                    hint="请先批准 kind=collect 的审批卡片后重试",
+                )
+            approved_via_card = True
+        elif not params.yes:
+            reasons = "；".join(f"{source_id}：{reason}" for source_id, reason in plan.approvals)
+            raise FtwError(
+                f"以下来源需要审批：{reasons}",
+                code=EXIT_APPROVAL,
+                hint="确认成本后带 yes=true 或附已批准的 kind=collect 审批卡片重试",
+            )
+    if claimed or not jobs.idempotency_claim(
         workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
     ):
         raise FtwError("同一幂等键的收集正在处理", hint="稍后重试，或换一个 Idempotency-Key")
@@ -1221,10 +1281,13 @@ def _data_collect(
         payload = collect_module.collect_sources(
             project_dir,
             manifest_path,
-            approve=params.yes,
+            approve=params.yes or approved_via_card,
             max_bytes=params.max_bytes,
         )
     except FtwError:
+        jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
+        raise
+    except BaseException:
         jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
         raise
     collected_ids = ",".join(str(entry["id"]) for entry in payload["sources"])
@@ -1312,7 +1375,7 @@ def _data_apply(
         workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
     )
     if claimed and bound:
-        leakage = _read_json_file(project_dir / apply_module.LEAKAGE_REPORT) or {}
+        leakage = read_json_file(project_dir / apply_module.LEAKAGE_REPORT) or {}
         return {
             "audit_ref": f"agent/audit/{params.project}.jsonl",
             "snapshot_ref": "",
@@ -1469,8 +1532,8 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         name=TOOL_TRAIN_STOP,
         tier="L3",
         params_model=TrainStopParams,
-        handler=_train_stop,  # R1 唯一杀进程出口；09 §3 未给 stop 定 kind → 不校验 kind
-        approval_kind=None,
+        handler=_train_stop,  # R1 唯一杀进程出口；必须持 kind=deploy 且 payload.action=stop 卡
+        approval_kind="deploy",
     ),
     # --- 11b 数据阶段（00-overview §4.2/§4.6 档位） ---------------------------
     TOOL_PLAN_CREATE: ToolSpec(

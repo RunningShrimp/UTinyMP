@@ -1,0 +1,489 @@
+"""控制面 API 公共基础设施：常量、Problem Details、脱敏、分页、幂等与任务只读视图。"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import contextvars
+import json
+import logging
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse
+
+from ftflow.adapters import llamafactory
+from ftflow.agent import planner, tools
+from ftflow.core import chat, jobs, runner, vram
+from ftflow.core.errors import (
+    ERROR_APPROVAL_DECIDED,
+    ERROR_APPROVAL_REQUIRED,
+    ERROR_CONVERSATION_NOT_FOUND,
+    ERROR_HOST_KEY_MISMATCH,
+    ERROR_HOST_KEY_UNCONFIRMED,
+    ERROR_INVALID_STATE,
+    EXIT_APPROVAL,
+    EXIT_APPROVAL_DECIDED,
+    EXIT_CONCURRENT,
+    EXIT_CONFIG,
+    EXIT_CONVERSATION_NOT_FOUND,
+    EXIT_INVALID_STATE,
+    EXIT_LEAK,
+    EXIT_PARSE,
+    EXIT_PREFLIGHT,
+    EXIT_REMOTE_UNREACHABLE,
+    EXIT_REMOTE_VERIFY,
+    EXIT_SOURCE,
+    FtwError,
+    IdempotencyConflictError,
+)
+from ftflow.core.spec import load_project
+from ftflow.deploy import remote
+from ftflow.supervisor import service
+
+API_PREFIX = "/api"
+MAX_JOBS = 200
+DEFAULT_PAGE_SIZE = 20
+MAX_PAGE_SIZE = 100
+MAX_LIST_BYTES = 256 * 1024
+SORT_FIELDS = ("name", "-name")
+RUN_KINDS = ("data.build", "train")
+IDEMPOTENCY_MAX_CHARS = 64
+CORRELATION_ID_MAX_CHARS = 64
+
+# 页面上能点的动作与等价 CLI（US-UI-006 命令预览）：
+# CLI 形态放在后端是唯一事实源，前端只渲染这里给出的字符串。
+RUN_ACTIONS: tuple[tuple[str, str], ...] = (
+    ("data.build", "ftflow run {name}"),
+    ("train", "ftflow train {name}"),
+)
+
+# SSE 日志与事件流轮询/心跳节拍。
+LOG_POLL_SECONDS = 0.5
+LOG_PING_SECONDS = 15.0
+
+# 会话终态与列表排序白名单（09 §6：终态事件发出即收流）。
+CHAT_TERMINAL_STATES = frozenset(state.value for state in chat.STREAM_TERMINAL_STATES)
+CONVERSATION_SORT_FIELDS = ("updated_at", "-updated_at")
+JOB_TERMINAL_EVENTS = ("job.finished", "job.failed", "job.lost")
+
+# Problem Details 的错误分类：type 用稳定 URN 指明错误类别（RFC 9457 §3.1）。
+PROBLEM_TYPES: dict[int, str] = {
+    400: "urn:ftflow:error:bad-request",
+    401: "urn:ftflow:error:unauthorized",
+    404: "urn:ftflow:error:not-found",
+    409: "urn:ftflow:error:conflict",
+    422: "urn:ftflow:error:validation",
+    500: "urn:ftflow:error:internal",
+    502: "urn:ftflow:error:upstream",
+    507: "urn:ftflow:error:insufficient-storage",
+}
+PROBLEM_TITLES: dict[int, str] = {
+    400: "请求不合法",
+    401: "未授权",
+    404: "资源不存在",
+    409: "请求冲突",
+    422: "参数校验失败",
+    500: "服务内部错误",
+    502: "远端主机不可达",
+    507: "远端资源不足",
+}
+
+# 会话域错误码 → (HTTP 状态, Problem type URN)；其余 FtwError 沿既有路径。
+SESSION_PROBLEM_TYPES: dict[int, tuple[int, str]] = {
+    EXIT_CONVERSATION_NOT_FOUND: (404, ERROR_CONVERSATION_NOT_FOUND),
+    EXIT_INVALID_STATE: (409, ERROR_INVALID_STATE),
+    EXIT_APPROVAL_DECIDED: (409, ERROR_APPROVAL_DECIDED),
+}
+
+# 数据/代码/执行域错误码 → (HTTP 状态, Problem type URN)（09 §7）。
+DATA_PROBLEM_MAP: dict[int, tuple[int, str | None]] = {
+    EXIT_CONFIG: (422, None),
+    EXIT_PARSE: (422, None),
+    EXIT_SOURCE: (502, None),
+    EXIT_APPROVAL: (409, ERROR_APPROVAL_REQUIRED),
+    EXIT_PREFLIGHT: (422, None),
+    EXIT_LEAK: (409, None),
+    EXIT_CONCURRENT: (409, None),
+}
+
+CORRELATION_ID_VAR: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "ftflow_correlation_id", default=""
+)
+logger = logging.getLogger("ftflow.api")
+
+
+@dataclass(frozen=True)
+class AppContext:
+    """应用组合根共享状态：传给各子路由模块，避免闭包散落与全局状态污染。"""
+
+    root: Path
+    guarded: bool
+    executors: planner.Executors
+    executors_map: dict[str, Any]
+    chat_backend: planner.ChatBackend
+
+
+def run_cli(name: str, kind: str) -> str:
+    """动作 → 等价 CLI 命令。命令预览与真实 CLI 同源，不在前端另写一套。"""
+    for action, template in RUN_ACTIONS:
+        if action == kind:
+            return template.format(name=name)
+    return f"ftflow run {name}"
+
+
+# ---------------------------------------------------------------- 脱敏与 Problem Details
+
+
+def scrub(root: Path, text: str) -> str:
+    """把工作区绝对路径从文本里抹掉：响应里不带本机目录结构。"""
+    for candidate in (str(root.resolve()), str(root)):
+        if len(candidate) > 1:
+            text = text.replace(candidate, "")
+    return text
+
+
+def scrub_obj(root: Path, value: Any) -> Any:
+    """递归脱敏：字符串里的工作区绝对路径压成相对路径。"""
+    if isinstance(value, str):
+        return scrub(root, value)
+    if isinstance(value, dict):
+        return {key: scrub_obj(root, item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [scrub_obj(root, item) for item in value]
+    return value
+
+
+def relative_loc(root: Path, loc: str) -> str:
+    """工作区内的绝对路径压成相对路径；JSON Pointer 这类定位串原样保留。"""
+    try:
+        return str(Path(loc).relative_to(root.resolve()))
+    except ValueError:
+        return scrub(root, loc)
+
+
+def problem_body(
+    status: int,
+    detail: str,
+    instance: str,
+    *,
+    title: str | None = None,
+    type_uri: str | None = None,
+) -> dict[str, Any]:
+    """RFC 9457 Problem Details 响应体：前端只认这一种错误形状。"""
+    return {
+        "type": type_uri or PROBLEM_TYPES.get(status, "urn:ftflow:error:unknown"),
+        "title": title or PROBLEM_TITLES.get(status, "请求失败"),
+        "status": status,
+        "detail": detail,
+        "instance": instance,
+    }
+
+
+def problem_response(
+    request: Request,
+    status: int,
+    detail: str,
+    *,
+    title: str | None = None,
+    type_uri: str | None = None,
+) -> JSONResponse:
+    body = problem_body(status, detail, request.url.path, title=title, type_uri=type_uri)
+    return JSONResponse(status_code=status, content=body)
+
+
+def conflict_problem(root: Path, request: Request, exc: IdempotencyConflictError) -> JSONResponse:
+    """幂等冲突（同键异体）统一翻 HTTP 409。"""
+    body = problem_body(409, scrub(root, exc.message), request.url.path)
+    if exc.hint:
+        body["hint"] = exc.hint
+    return JSONResponse(status_code=409, content=body)
+
+
+def data_problem(root: Path, request: Request, exc: FtwError) -> JSONResponse:
+    """数据/代码/执行域 FtwError → Problem Details：幂等冲突统一 409，带字段级 errors 透出。"""
+    if isinstance(exc, IdempotencyConflictError):
+        return conflict_problem(root, request, exc)
+    status, type_uri = DATA_PROBLEM_MAP.get(exc.code, (500, None))
+    body = problem_body(status, scrub(root, exc.message), request.url.path, type_uri=type_uri)
+    if exc.hint:
+        body["hint"] = exc.hint
+    errors = getattr(exc, "errors", None)
+    if errors:
+        body["errors"] = errors
+    return JSONResponse(status_code=status, content=body)
+
+
+def host_key_type(message: str) -> str | None:
+    """三族指纹错误 → Problem type URN；其余失败返回 None（保持 upstream）。"""
+    if message.startswith(remote.HOST_KEY_CONFIRM_PREFIX):
+        return ERROR_HOST_KEY_UNCONFIRMED
+    if message.startswith(remote.HOST_KEY_MISMATCH_PREFIX):
+        return ERROR_HOST_KEY_MISMATCH
+    if message.startswith(remote.HOST_KEY_VERIFY_FAIL_PREFIX):
+        return ERROR_HOST_KEY_MISMATCH
+    return None
+
+
+def target_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
+    """SSH/远端失败映射：RemoteNotFound→404、13/18→502、预检磁盘→507、其余→422。"""
+    if isinstance(exc, IdempotencyConflictError):
+        return conflict_problem(root, request, exc)
+    message = scrub(root, str(exc))
+    code = getattr(exc, "code", EXIT_CONFIG)
+    if isinstance(exc, remote.RemoteNotFound):
+        status = 404
+    elif code in (EXIT_REMOTE_UNREACHABLE, EXIT_REMOTE_VERIFY):
+        status = 502
+    elif code == getattr(remote, "EXIT_ENV_PRECHECK", EXIT_PREFLIGHT):
+        status = 507
+    else:
+        status = 422
+    body = problem_body(status, message, request.url.path, type_uri=host_key_type(message))
+    if getattr(exc, "hint", None):
+        body["hint"] = exc.hint
+    return JSONResponse(status_code=status, content=body)
+
+
+# ---------------------------------------------------------------- 路径与工程摘要
+
+
+def project_dir(root: Path, name: str) -> Path:
+    """解析工程目录并校验边界：拒绝路径穿越（如 ..）与不存在工程（404）。"""
+    base = (root / "projects").resolve()
+    target = (base / name).resolve()
+    if not target.is_relative_to(base) or not (target / "project.yaml").is_file():
+        raise HTTPException(status_code=404, detail=f"工程不存在：{name}")
+    return target
+
+
+def project_names(root: Path) -> list[str]:
+    base = root / "projects"
+    if not base.is_dir():
+        return []
+    return sorted(path.parent.name for path in base.glob("*/project.yaml"))
+
+
+def raw_metadata(path: Path) -> tuple[str | None, str | None]:
+    """从原始 YAML 取 version/goal：校验没过时元数据往往还在，丢掉可惜。"""
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None, None
+    if not isinstance(raw, dict):
+        return None, None
+    metadata = raw.get("metadata")
+    if not isinstance(metadata, dict):
+        return None, None
+    version = metadata.get("version")
+    goal = metadata.get("goal")
+    return (
+        version if isinstance(version, str) else None,
+        goal if isinstance(goal, str) else None,
+    )
+
+
+def project_summary(root: Path, name: str) -> dict[str, Any]:
+    """列表用的摘要：不带完整 Spec，响应大小才不会随工程数线性膨胀。"""
+    path = root / "projects" / name / "project.yaml"
+    _, errors = load_project(path)
+    version, goal = raw_metadata(path)
+    return {
+        "name": name,
+        "valid": not errors,
+        "version": version,
+        "goal": goal,
+        "error_count": len(errors),
+    }
+
+
+def spec_payload(root: Path, name: str) -> dict[str, Any]:
+    """详情：完整 Spec + 校验错误（loc 相对工作区根，不泄露本机路径）。"""
+    path = project_dir(root, name)
+    project, errors = load_project(path / "project.yaml")
+    return {
+        "name": name,
+        "valid": not errors,
+        "errors": [
+            {"loc": relative_loc(root, error.loc), "message": scrub(root, error.message)}
+            for error in errors
+        ],
+        "spec": project.model_dump(mode="json") if not errors else None,
+        "actions": [{"id": action, "cli": run_cli(name, action)} for action, _ in RUN_ACTIONS],
+    }
+
+
+def valid_project(root: Path, name: str) -> tuple[Path, Any]:
+    """工程目录 + 校验通过的 Spec（代码域前置）：Spec 不过 fail-closed 退 422。"""
+    proj_dir = project_dir(root, name)
+    project, errors = load_project(proj_dir / "project.yaml")
+    if errors:
+        detail = "；".join(f"{error.loc}: {error.message}" for error in errors[:3])
+        raise HTTPException(
+            status_code=422, detail=f"工程 Spec 校验不过：{scrub(root, detail)}"
+        )
+    return proj_dir, project
+
+
+# ---------------------------------------------------------------- 分页与幂等
+
+
+def encode_cursor(name: str) -> str:
+    """游标是最后一个条目的名字（base64 变体，调用方不应解析它）。"""
+    return base64.urlsafe_b64encode(name.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_cursor(cursor: str) -> str:
+    padded = cursor + "=" * (-len(cursor) % 4)
+    try:
+        return base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="cursor 不合法") from exc
+
+
+def cap_bytes(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按累计字节数裁剪，保证单次响应不超上限（AGENTS §3.4 #4）。"""
+    kept: list[dict[str, Any]] = []
+    total = 0
+    for item in items:
+        size = len(json.dumps(item, ensure_ascii=False).encode("utf-8"))
+        if kept and total + size > MAX_LIST_BYTES:
+            break
+        kept.append(item)
+        total += size
+    return kept
+
+
+def idempotency_key(request: Request) -> str:
+    """写操作必须带键：缺键直接 400，不让客户端用「重试即新建」的默认语义。"""
+    raw = request.headers.get("idempotency-key", "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="写操作必须带 Idempotency-Key 头")
+    if len(raw) > IDEMPOTENCY_MAX_CHARS:
+        raise HTTPException(
+            status_code=400, detail=f"Idempotency-Key 最长 {IDEMPOTENCY_MAX_CHARS} 字符"
+        )
+    return raw
+
+
+def idempotent_lookup(
+    root: Path, scope: str, key: str, *, fingerprint: str
+) -> tuple[bool, str | None]:
+    """同键不同体：领域层抛 IdempotencyConflictError，HTTP 边界按类型翻 409。"""
+    try:
+        return jobs.idempotency_lookup(root, scope, key, fingerprint=fingerprint)
+    except IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=exc.message) from exc
+
+
+# ---------------------------------------------------------------- 任务只读与 SSE 辅助
+
+
+def sse_frame(payload: dict[str, Any]) -> str:
+    """一条 SSE 帧：data 行 + 空行分隔。"""
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def spec_epochs(proj_dir: Path) -> int:
+    """单次解析 project.yaml 拿训练总轮数；读不到按 1 轮算。"""
+    project, errors = load_project(proj_dir / "project.yaml")
+    if errors:
+        return 1
+    try:
+        return max(1, int(project.training.hyperparameters.get("epochs", 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def metric_source(project: str, data: Mapping[str, Any]) -> runner.MetricSource:
+    """从任务字典建一份指标来源：日志、状态与 run 目录。"""
+    return runner.MetricSource(
+        log_path=str(data.get("log_path") or ""),
+        status=str(data.get("status") or ""),
+        started_at=str(data["started_at"]) if data.get("started_at") is not None else None,
+        project=project,
+        run_dir=str(data.get("run_dir") or ""),
+    )
+
+
+def job_metrics_fast(
+    root: Path, project: str, job: jobs.Job, *, total_epochs: int
+) -> dict[str, Any]:
+    """按预解析 total_epochs 组装任务指标，避免列表重复解析 200 次 project.yaml。
+
+    终态任务优先读 summary.json 拿 duration_s；非训练终态任务不扫描引擎日志；
+    训练任务仍经 llamafactory.parse_metrics 保留 loss/lr/epoch 口径。
+    """
+    metrics: dict[str, Any] = {"phase": job.status}
+    run_dir = root / "projects" / project / job.run_dir if job.run_dir else None
+    is_terminal = job.status in jobs.TERMINAL_STATUSES
+    summary = tools.read_json_file(run_dir / "summary.json") if (is_terminal and run_dir) else None
+    if summary and isinstance(summary.get("duration_s"), (int, float)):
+        metrics["elapsed_s"] = round(float(summary["duration_s"]), 1)
+    if run_dir is not None:
+        peak = vram.read_peak(run_dir / vram.FILE_NAME)
+        if peak is not None:
+            metrics["vram_mib"] = peak
+    is_train = job.kind.startswith("train")
+    if is_terminal and not is_train:
+        return metrics
+    log_path = root / job.log_path if job.log_path else None
+    if log_path is not None and log_path.is_file():
+        metrics.update(llamafactory.parse_metrics(log_path))
+    epoch = metrics.get("epoch")
+    if not isinstance(epoch, (int, float)):
+        return metrics
+    if is_terminal:
+        metrics.setdefault("elapsed_s", round(runner.elapsed_seconds(job.started_at), 1))
+        metrics["eta_s"] = 0.0
+        return metrics
+    elapsed = runner.elapsed_seconds(job.started_at)
+    done = float(metrics.get("epoch_index") or 0) + float(epoch)
+    progress = min(1.0, done / max(1, total_epochs))
+    eta = elapsed * (1 - progress) / progress if progress > 0 else None
+    metrics["elapsed_s"] = round(elapsed, 1)
+    metrics["eta_s"] = round(eta, 1) if eta is not None else None
+    return metrics
+
+
+def job_row_dict(
+    root: Path, project: str, job: jobs.Job, *, total_epochs: int
+) -> dict[str, Any]:
+    data: dict[str, Any] = dict(job.to_dict())
+    data["metrics"] = job_metrics_fast(root, project, job, total_epochs=total_epochs)
+    return data
+
+
+def read_jobs(root: Path, project: str, limit: int) -> list[dict[str, Any]]:
+    """按工程查任务：走 core.jobs 公开只读接口，单次请求仅解析一次 project.yaml。"""
+    rows = jobs.list_project_jobs(root, project, limit=limit)
+    if not rows:
+        return []
+    total_epochs = spec_epochs(root / "projects" / project)
+    return [job_row_dict(root, project, job, total_epochs=total_epochs) for job in rows]
+
+
+def read_job(root: Path, project: str, job_id: str) -> dict[str, Any] | None:
+    """按工程查单条任务：走 core.jobs 公开只读接口。"""
+    job = jobs.get_project_job(root, project, job_id)
+    if job is None:
+        return None
+    total_epochs = spec_epochs(root / "projects" / project)
+    return job_row_dict(root, project, job, total_epochs=total_epochs)
+
+
+def job_payload(root: Path, name: str, job_id: str) -> dict[str, Any]:
+    """按工程取一条任务；不存在时 404，避免跨工程读别人的 job。"""
+    row = read_job(root, name, job_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"job 不存在：{job_id}")
+    return row
+
+
+def terminal_refs_for_planner(_root: Path, job: jobs.Job) -> list[str]:
+    """组合根传给 planner.backfill_job_terminal 的终态证据路径回调。"""
+    return service.terminal_refs(job, job.status)

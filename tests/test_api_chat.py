@@ -251,9 +251,10 @@ def test_approve_brief_runs_staging_chain_with_stub(
     assert len(stub.jobs) == 1
     assert stub.jobs[0].kind == runner.KIND_BUILD
     assert jobs.get_job(workspace, stub.jobs[0].id).kind == runner.KIND_BUILD
-    # 审批落痕：卡片 approved，备注并入 payload（09 §1 decision_note）
+    # 审批落痕：卡片 approved，备注并入 payload（09 §1 decision_note），API 标记 decided_by=gui
     decided = chat.get_approval(workspace, cid, card.approval_id)
     assert decided is not None and decided.status == "approved"
+    assert decided.decided_by == "gui"
     assert decided.payload.get("decision_note") == "验收就按这个"
 
 
@@ -377,3 +378,67 @@ def test_conversation_detail_since_seq(workspace: Path) -> None:
     ).json()
     assert [message["seq"] for message in tail["messages"]] == [3]
     assert tail["messages"][0]["content"] == {"text": "第二条"}
+
+
+def test_post_message_allows_failed_conversation_reenter_clarifying(workspace: Path) -> None:
+    """09 §8 #13：failed 会话允许补输入继续澄清（202），不再被终态守卫误拦 409。"""
+    conversation, _ = chat.create(workspace, "工单分类", "把客服工单分类微调")
+    cid = conversation.id
+    for step in ("clarifying", "briefing", "approved", "staging", "running", "failed"):
+        chat.transition(workspace, cid, step, actor="planner", reason="走到失败态")
+    client = TestClient(create_app(workspace))
+    resp = client.post(
+        f"/api/conversations/{cid}/messages",
+        json={"content": "数据在 raw.jsonl，换个基座重试"},
+        headers={"Idempotency-Key": "failed-retry-01"},
+    )
+    assert resp.status_code == 202
+    assert chat.get_conversation(workspace, cid).state == "clarifying"
+
+
+def test_approve_code_card_applies_immediately_via_api(workspace: Path) -> None:
+    """EXT-09：API 批准 kind=code 审批卡后同回合立即调用 code.apply 落盘。"""
+    from ftflow.agent import code_proposals
+    from ftflow.core import edits
+    from ftflow.core.workspace import new_project
+
+    new_project(workspace, "demo", "客服售后", None)
+    edits.baseline_init(workspace / "projects" / "demo")
+    project_dir = workspace / "projects" / "demo"
+    original = (project_dir / "README.md").read_text(encoding="utf-8")
+    proposal = code_proposals.propose_code_change(
+        workspace,
+        "demo",
+        "加一段说明",
+        files=["README.md"],
+        new_contents={"README.md": original + "\n<!-- api-approved -->\n"},
+    )
+    conversation, _ = chat.create(workspace, "改码", "改 README")
+    cid = conversation.id
+    chat.transition(workspace, cid, "clarifying", actor="planner", project="demo")
+    card = chat.create_approval(
+        workspace,
+        cid,
+        chat.ApprovalKind.CODE.value,
+        {
+            "proposal_id": proposal["proposal_id"],
+            "project": "demo",
+            "files": proposal["files"],
+            "diff_ref": proposal["diff_ref"],
+            "verify_before": True,
+        },
+        summary="修改 README.md",
+        expires_at="2099-01-01T00:00:00+00:00",
+        diff_ref=proposal["diff_ref"],
+    )
+    client = TestClient(create_app(workspace))
+    resp = client.post(
+        f"/api/conversations/{cid}/approvals/{card.approval_id}",
+        json={"decision": "approve"},
+        headers={"Idempotency-Key": "apr-code-apply-1"},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "approved"
+    assert "<!-- api-approved -->" in (project_dir / "README.md").read_text(encoding="utf-8")
+    decided = chat.get_approval(workspace, cid, card.approval_id)
+    assert decided is not None and decided.decided_by == "gui"

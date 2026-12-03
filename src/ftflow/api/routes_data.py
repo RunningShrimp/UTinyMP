@@ -1,0 +1,417 @@
+"""数据域子路由（11b）：计划、搜索、勾选、收集、划分、版本、报告与泄漏审计。"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from ftflow.agent import collect as agent_collect
+from ftflow.agent import planner, proposals, search, tools
+from ftflow.agent.tools import (
+    TOOL_AUDIT_RUN,
+    TOOL_DATA_COLLECT,
+    TOOL_DATA_SEARCH,
+    TOOL_DATA_SELECT,
+    TOOL_PLAN_CREATE,
+)
+from ftflow.api.common import (
+    API_PREFIX,
+    AppContext,
+    data_problem,
+    idempotency_key,
+    idempotent_lookup,
+    problem_body,
+    problem_response,
+    project_dir,
+)
+from ftflow.core import jobs, workspace
+from ftflow.core.errors import ERROR_APPROVAL_REQUIRED, FtwError
+
+
+class PlanCreateRequest(BaseModel):
+    """新建任务计划（09 §4 plan.create 行）。"""
+
+    conversation_id: str
+    brief: dict[str, Any] = Field(default_factory=dict)
+    constraints: dict[str, Any] | None = None
+
+
+class DatasetSearchRequest(BaseModel):
+    """数据集搜索（09 §4 data.search 行）。"""
+
+    query: str
+    source: str = "modelscope"
+    limit: int = 20
+    license_allow: list[str] | None = None
+
+
+class DatasetSelectionRequest(BaseModel):
+    """候选勾选（09 §4 data.select 行）。"""
+
+    candidate_ids: list[str]
+
+
+class DatasetCollectRequest(BaseModel):
+    """收集（09 §4 data.collect 行；幂等键走 Idempotency-Key 头）。"""
+
+    manifest_ref: str
+    yes: bool = False
+    max_bytes: int | None = None
+
+
+class DatasetSplitRequest(BaseModel):
+    """划分提案（02-data §4 / ADR-0018）。"""
+
+    strategy: Literal["random", "stratified", "temporal", "by_source"]
+    ratios: dict[str, float] | None = None
+    key_field: str | None = None
+    seed: int = proposals.DEFAULT_SEED
+
+
+class AuditRunRequest(BaseModel):
+    """泄漏审计（09 §4 audit.run 行）。"""
+
+    require_splits: bool = True
+
+
+def _plan_payload_at(path: Path) -> dict[str, Any]:
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise HTTPException(status_code=422, detail=f"计划无法解析：{exc}") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="计划文件顶层必须是映射")
+    return payload
+
+
+def _plan_file(root: Path, name: str, plan_id: str) -> Path:
+    if not planner.PLAN_NAME_PATTERN.fullmatch(plan_id):
+        raise HTTPException(status_code=404, detail=f"计划不存在：{plan_id}")
+    path = planner.plans_dir(root, name) / f"{plan_id}.yaml"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"计划不存在：{plan_id}")
+    return path
+
+
+def _plan_view(
+    root: Path, path: Path, payload: Mapping[str, Any], *, replayed: bool
+) -> dict[str, Any]:
+    stages = payload.get("stages")
+    return {
+        "plan_id": str(payload.get("plan_id") or path.stem),
+        "path": path.relative_to(root).as_posix(),
+        "stages": [
+            str(stage.get("id")) for stage in stages or [] if isinstance(stage, Mapping)
+        ],
+        "diff": None,
+        "replayed": replayed,
+    }
+
+
+def _search_payload(root: Path, search_id: str) -> dict[str, Any]:
+    _path, payload = search.load_candidates(root, search_id)
+    candidates = [card for card in payload.get("candidates") or [] if isinstance(card, Mapping)]
+    return {
+        "search_id": search_id,
+        "query": payload.get("query"),
+        "source": payload.get("source"),
+        "candidates": [dict(card) for card in candidates],
+        "excluded_deny": [str(item) for item in payload.get("excluded_deny") or []],
+    }
+
+
+def _search_file_or_404(root: Path, search_id: str) -> None:
+    if not search.SEARCH_ID_PATTERN.fullmatch(search_id):
+        raise HTTPException(status_code=404, detail=f"候选清单不存在：{search_id}")
+    if not (search.candidate_dir(root) / f"{search_id}.yaml").is_file():
+        raise HTTPException(status_code=404, detail=f"候选清单不存在：{search_id}")
+
+
+def _split_section(path: Path) -> dict[str, Any] | None:
+    try:
+        payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    split = payload.get("split")
+    return dict(split) if isinstance(split, dict) else None
+
+
+def _read_optional_json(file: Path) -> Any:
+    try:
+        return json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def build_router(ctx: AppContext) -> APIRouter:
+    """装配数据域与计划路由。"""
+    root = ctx.root
+    router = APIRouter()
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/plans", status_code=202)
+    def create_plan(name: str, payload: PlanCreateRequest, request: Request) -> JSONResponse:
+        project_dir(root, name)
+        key = idempotency_key(request)
+        scope = f"plan:create:{name}"
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, plan_id = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+        if found and plan_id is not None:
+            path = _plan_file(root, name, str(plan_id))
+            view = _plan_view(root, path, _plan_payload_at(path), replayed=True)
+            return JSONResponse(status_code=200, content=view)
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        params: dict[str, Any] = {
+            "conversation_id": payload.conversation_id,
+            "project": name,
+            "brief": payload.brief,
+            "constraints": payload.constraints or {},
+        }
+        try:
+            result = tools.run_tool(TOOL_PLAN_CREATE, params, executors={"root": root})
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return data_problem(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, str(result["plan_id"]))
+        path = root / str(result["path"])
+        return JSONResponse(
+            status_code=202,
+            content=_plan_view(root, path, _plan_payload_at(path), replayed=False),
+        )
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/plans")
+    def list_plans(name: str) -> dict[str, Any]:
+        project_dir(root, name)
+        directory = planner.plans_dir(root, name)
+        rows: list[dict[str, Any]] = []
+        if directory.is_dir():
+            for path in sorted(directory.glob("plan-v*.yaml")):
+                if not planner.PLAN_NAME_PATTERN.fullmatch(path.stem):
+                    continue
+                payload = _plan_payload_at(path)
+                rows.append(
+                    {
+                        "plan_id": path.stem,
+                        "status": str(payload.get("status") or ""),
+                        "created_at": str(payload.get("generated_at") or ""),
+                    }
+                )
+        return {"plans": rows, "count": len(rows)}
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/plans/{{plan_id}}")
+    def plan_detail(name: str, plan_id: str) -> dict[str, Any]:
+        project_dir(root, name)
+        path = _plan_file(root, name, plan_id)
+        return _plan_payload_at(path)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/plans/{{plan_id}}/confirm")
+    def confirm_plan(name: str, plan_id: str, request: Request) -> JSONResponse:
+        project_dir(root, name)
+        _plan_file(root, name, plan_id)
+        current = _plan_payload_at(planner.plans_dir(root, name) / f"{plan_id}.yaml")
+        if str(current.get("status")) == planner.PLAN_STATUS_SUPERSEDED:
+            return problem_response(request, 409, f"计划 {plan_id} 已被更新版本取代，不能再确认")
+        key = idempotency_key(request)
+        try:
+            result = planner.confirm_plan(
+                root, project=name, plan_id=plan_id, idempotency_key=key
+            )
+        except FtwError as exc:
+            return data_problem(root, request, exc)
+        return JSONResponse(status_code=200, content=result)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/datasets/searches", status_code=202)
+    def create_dataset_search(
+        name: str, payload: DatasetSearchRequest, request: Request
+    ) -> JSONResponse:
+        project_dir(root, name)
+        key = idempotency_key(request)
+        scope = f"data:search:{name}"
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, search_id = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+        if found and search_id is not None:
+            _search_file_or_404(root, str(search_id))
+            body = _search_payload(root, str(search_id))
+            body["replayed"] = True
+            return JSONResponse(status_code=200, content=body)
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        params: dict[str, Any] = {
+            "query": payload.query,
+            "source": payload.source,
+            "limit": payload.limit,
+            "license_allow": payload.license_allow,
+        }
+        try:
+            result = tools.run_tool(TOOL_DATA_SEARCH, params, executors={"root": root})
+            fresh_id = str(result["search_id"])
+            body = _search_payload(root, fresh_id)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return data_problem(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, fresh_id)
+        return JSONResponse(status_code=202, content=body)
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/datasets/searches/{{search_id}}")
+    def dataset_search_detail(name: str, search_id: str) -> dict[str, Any]:
+        project_dir(root, name)
+        _search_file_or_404(root, search_id)
+        return _search_payload(root, search_id)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/datasets/searches/{{search_id}}/selections")
+    def select_dataset_candidates(
+        name: str, search_id: str, payload: DatasetSelectionRequest, request: Request
+    ) -> JSONResponse:
+        project_dir(root, name)
+        _search_file_or_404(root, search_id)
+        try:
+            result = tools.run_tool(
+                TOOL_DATA_SELECT,
+                {
+                    "search_id": search_id,
+                    "candidate_ids": payload.candidate_ids,
+                    "project": name,
+                },
+                executors={"root": root},
+            )
+        except FtwError as exc:
+            return data_problem(root, request, exc)
+        return JSONResponse(status_code=200, content=result)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/datasets/collect", status_code=202)
+    def collect_datasets(
+        name: str, payload: DatasetCollectRequest, request: Request
+    ) -> JSONResponse:
+        proj_dir = project_dir(root, name)
+        key = idempotency_key(request)
+        manifest = Path(payload.manifest_ref)
+        if manifest.is_absolute():
+            raise HTTPException(status_code=422, detail="manifest_ref 必须是工程内相对路径")
+        manifest_path = (proj_dir / manifest).resolve()
+        if not manifest_path.is_relative_to(proj_dir.resolve()):
+            raise HTTPException(
+                status_code=422, detail=f"manifest_ref 越出工程目录：{payload.manifest_ref}"
+            )
+        try:
+            specs = agent_collect.load_manifest(manifest_path)
+            limit = (
+                min(payload.max_bytes, agent_collect.SIZE_LIMIT_BYTES)
+                if payload.max_bytes is not None and payload.max_bytes > 0
+                else agent_collect.SIZE_LIMIT_BYTES
+            )
+            plan = agent_collect.plan_collect(specs, proj_dir, limit=limit)
+        except FtwError as exc:
+            return data_problem(root, request, exc)
+        if plan.approvals and not payload.yes:
+            reason = "；".join(f"{source_id}：{reason}" for source_id, reason in plan.approvals)
+            known_sizes = [size for size in plan.sizes.values() if size is not None]
+            body = problem_body(
+                409,
+                f"以下来源需要审批：{reason}",
+                request.url.path,
+                type_uri=ERROR_APPROVAL_REQUIRED,
+            )
+            body["reason"] = reason
+            body["total_est_bytes"] = (
+                sum(known_sizes) if len(known_sizes) == len(plan.sizes) else None
+            )
+            body["hint"] = "确认成本后带 yes=true 重试"
+            return JSONResponse(status_code=409, content=body)
+        try:
+            result = tools.run_tool(
+                TOOL_DATA_COLLECT,
+                {
+                    "project": name,
+                    "manifest_ref": payload.manifest_ref,
+                    "idempotency_key": key,
+                    "yes": payload.yes,
+                    "max_bytes": payload.max_bytes,
+                },
+                executors={"root": root},
+            )
+        except FtwError as exc:
+            return data_problem(root, request, exc)
+        body = {**result, "audit_ref": f"agent/audit/{name}.jsonl"}
+        return JSONResponse(status_code=202, content=body)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/datasets/splits")
+    def propose_split(name: str, payload: DatasetSplitRequest, request: Request) -> JSONResponse:
+        proj_dir = project_dir(root, name)
+        ratios = payload.ratios
+        try:
+            proposal = proposals.split_proposal(
+                proj_dir,
+                strategy=payload.strategy,
+                ratios=ratios,
+                key_field=payload.key_field,
+                seed=payload.seed,
+            )
+            preview = proposals.split_preview_counts(
+                proj_dir, ratios if ratios else dict(proposals.DEFAULT_RATIOS)
+            )
+            diff = (proposals.proposal_dir(proj_dir) / proposals.SPLIT_DIFF).read_text(
+                encoding="utf-8"
+            )
+        except FtwError as exc:
+            return data_problem(root, request, exc)
+        proposal_path = proposals.proposal_dir(proj_dir) / proposals.SPLIT_PROPOSAL
+        return JSONResponse(
+            status_code=200,
+            content={
+                "proposal_id": str(proposal.get("proposal_id") or ""),
+                "path": proposal_path.relative_to(root).as_posix(),
+                "diff": diff,
+                "preview_counts": preview,
+                "requires_approval": True,
+            },
+        )
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/datasets/versions")
+    def list_dataset_versions(name: str) -> dict[str, Any]:
+        proj_dir = project_dir(root, name)
+        base = proj_dir / "datasets" / "processed"
+        rows: list[dict[str, Any]] = []
+        if base.is_dir():
+            for path in sorted(base.iterdir()):
+                if not path.is_dir():
+                    continue
+                rows.append({"version": path.name, "split": _split_section(path / "dataset.yaml")})
+        return {"versions": rows, "current": workspace.data_version(proj_dir) or None}
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/reports")
+    def project_reports(name: str) -> dict[str, Any]:
+        proj_dir = project_dir(root, name)
+        return {
+            "leakage": _read_optional_json(proj_dir / "reports" / "leakage.json"),
+            "evaluation": _read_optional_json(proj_dir / "reports" / "evaluation.json"),
+        }
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/audits", status_code=202)
+    def run_leakage_audit(name: str, payload: AuditRunRequest, request: Request) -> JSONResponse:
+        project_dir(root, name)
+        try:
+            result = tools.run_tool(
+                TOOL_AUDIT_RUN,
+                {"project": name, "require_splits": payload.require_splits},
+                executors={"root": root},
+            )
+        except FtwError as exc:
+            return data_problem(root, request, exc)
+        return JSONResponse(status_code=202, content=result)
+
+    return router

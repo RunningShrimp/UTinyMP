@@ -243,3 +243,123 @@ def test_model_probe_script_uses_https_connection() -> None:
     assert "HTTPConnection(" not in script
     # 重定向跟随语义保留（302 → 跟随至多 2 次）
     assert "location" in script
+
+
+def test_job_events_terminal_job_closes_immediately_and_header_last_event_id(
+    demo: Path,
+) -> None:
+    """PERF-01 / EXT-01：终态任务无终态信号时立即收流；Last-Event-ID 头优先于 query。"""
+    root = demo.parent.parent
+    _make_running_job(root)
+    monitor.append_signal(
+        root, JOB_ID, monitor.EVENT_ALERT, {"signal": "loss_swing"}, dedup_key="loss_swing"
+    )
+    monitor.append_signal(
+        root, JOB_ID, monitor.EVENT_ALERT, {"signal": "vram_high"}, dedup_key="vram_high"
+    )
+    jobs.mark_finished(root, JOB_ID, 0)
+    # 游标已到末尾且任务已终态（无终态事件帧）→ 立即收流不挂死
+    frames, produced = _run_frames(root, JOB_ID, 2)
+    assert frames == [] and not produced
+    # HTTP Last-Event-ID 头优先于 query last_event_id=0：只补 seq=2 一帧后立即收流
+    client = TestClient(create_app(root))
+    with client.stream(
+        "GET",
+        f"/api/projects/demo/jobs/{JOB_ID}/events?last_event_id=0",
+        headers={"Last-Event-ID": "1"},
+    ) as resp:
+        assert resp.status_code == 200
+        text = "".join(resp.iter_text())
+    assert "id: 2\n" in text
+    assert "id: 1\n" not in text
+
+
+def test_heal_decision_idempotency_conflict_409_and_404_release(demo: Path) -> None:
+    """EXT-02 / SEC-10：heal/decision 校验工程边界、同键异体 409、404 释放键、成功绑定重放。"""
+    root = demo.parent.parent
+    _make_running_job(root)
+    _craft_recovery(demo)
+    client = TestClient(create_app(root))
+
+    # 未知工程 → 404
+    missing_proj = client.post(
+        f"/api/projects/nope/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-missing-proj"},
+        json={"approved": True},
+    )
+    assert missing_proj.status_code == 404
+
+    # 未知 job → 404 且释放幂等键（不污染后续同键）
+    missing_job = client.post(
+        "/api/projects/demo/jobs/job-nope/heal/decision",
+        headers={"Idempotency-Key": "heal-missing-job"},
+        json={"approved": True},
+    )
+    assert missing_job.status_code == 404
+    found_after_404, _ = jobs.idempotency_lookup(root, "heal:job-nope", "heal-missing-job")
+    assert found_after_404 is False
+
+    # 在途未绑定键 → 409 处理中，不能假装 replayed=True
+    inflight_fp = jobs.request_fingerprint({"job_id": JOB_ID, "approved": True})
+    assert jobs.idempotency_claim(root, f"heal:{JOB_ID}", "heal-inflight", fingerprint=inflight_fp)
+    inflight = client.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-inflight"},
+        json={"approved": True},
+    )
+    assert inflight.status_code == 409
+
+    # 正常决策绑定后：同键同体返回 replayed=True，同键异体（approved 翻转）返回 409
+    first = client.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-ok"},
+        json={"approved": False},
+    )
+    assert first.status_code == 200
+    replay = client.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-ok"},
+        json={"approved": False},
+    )
+    assert replay.status_code == 200 and replay.json()["replayed"] is True
+    conflict = client.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-ok"},
+        json={"approved": True},
+    )
+    assert conflict.status_code == 409
+
+
+def test_deploy_preflight_fail_does_not_rerun_preflight_deploy(
+    demo: Path, monkeypatch: Any
+) -> None:
+    """PERF-10：deploy 捕获 PreflightFailedError 直接取 exc.checks，不再重跑第二遍预检。"""
+    from ftflow.deploy import orchestrate
+
+    root = demo.parent.parent
+    real_preflight = orchestrate.preflight_deploy
+    calls = 0
+
+    def counting_preflight(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_preflight(*args, **kwargs)
+
+    monkeypatch.setattr(orchestrate, "preflight_deploy", counting_preflight)
+    client = TestClient(create_app(root))
+    assert (
+        client.post(
+            "/api/projects/nope/deploy",
+            headers={"Idempotency-Key": "deploy-nope"},
+            json={"target": "local"},
+        ).status_code
+        == 404
+    )
+    response = client.post(
+        "/api/projects/demo/deploy",
+        headers={"Idempotency-Key": "deploy-once"},
+        json={"target": "local"},
+    )
+    assert response.status_code == 422
+    assert calls == 1
+    assert response.json()["checks"]

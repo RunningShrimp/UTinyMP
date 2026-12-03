@@ -382,3 +382,34 @@ def test_req_m1_003_llm_backend_unconfigured_error() -> None:
         build_backend({"provider": "p"}, "llm")  # provider 有但 model 缺，同样报错
     with pytest.raises(ChatBackendError):
         LlmChatBackend(provider="", model="m")  # 直接构造空 provider 也拦
+
+
+def test_build_backend_from_env_modes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """build_backend_from_env：仅在 FTFLOW_LLM_MODEL 显式配置时启用 LLM，否则回退 rule。"""
+    from ftflow.agent.planner import build_backend_from_env
+
+    for var in (
+        "FTFLOW_LLM_MODEL",
+        "FTFLOW_LLM_BASE_URL",
+        "FTFLOW_LLM_API_KEY",
+        "FTFLOW_LLM_PROVIDER",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_KEY",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    assert build_backend_from_env().name == "rule"
+
+    # 仅设置 OPENAI_BASE_URL 不得劫持默认规则模式
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    assert build_backend_from_env().name == "rule"
+
+    # 显式设了 FTFLOW_LLM_MODEL + OPENAI_BASE_URL → 启用 LLM
+    monkeypatch.setenv("FTFLOW_LLM_MODEL", "qwen-test")
+    llm = build_backend_from_env()
+    assert llm.name == "llm" and isinstance(llm, LlmChatBackend)
+
+    # FTFLOW_LLM_BASE_URL + FTFLOW_LLM_API_KEY 优先生效
+    monkeypatch.setenv("FTFLOW_LLM_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("FTFLOW_LLM_API_KEY", "sk-test")
+    llm2 = build_backend_from_env()
+    assert llm2.name == "llm" and isinstance(llm2, LlmChatBackend)

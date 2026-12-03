@@ -333,8 +333,43 @@ def test_unexpected_exception_is_scrubbed_from_user_output(
 
 
 def test_target_add_default_user_matches_api_and_gui() -> None:
-    """CLI 的 --user 默认与 API/GUI 一致（rs），别再悄悄用 root（Fix-5-2）。"""
+    """CLI 与 API 的默认 SSH 用户统一对齐 remote.DEFAULT_USER，不再硬编码个人用户名。"""
+    from ftflow.api.app import TargetAddRequest
     from ftflow.cli.main import build_parser
+    from ftflow.deploy import remote
 
     args = build_parser().parse_args(["target", "add", "lab", "--host", "10.0.0.5"])
-    assert args.user == "rs"
+    assert args.user == remote.DEFAULT_USER
+    assert TargetAddRequest.model_fields["user"].default == remote.DEFAULT_USER
+
+
+def test_regenerate_accept_new_and_keep_mine(
+    workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """UX-14：regenerate 支持 --accept-new（需 --yes 确认丢弃手改）与 --keep-mine。"""
+    assert main(["new", "demo"]) == 0
+    project = workspace / "projects" / "demo"
+    readme = project / "README.md"
+    recipe = project / "train" / "recipe.yaml"
+    original_readme = readme.read_text(encoding="utf-8")
+    readme.write_text("# 手改 README\n", encoding="utf-8")
+    recipe.write_text(
+        recipe.read_text(encoding="utf-8").replace("num_train_epochs: 1", "num_train_epochs: 9"),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert main(["regenerate", "demo"]) == 0
+    assert (project / "README.md.ftflow-new").is_file()
+    # 未带 --yes 丢弃手改 → 退码 6（EXIT_APPROVAL）
+    assert main(["regenerate", "demo", "--accept-new", "README.md"]) == 6
+    assert readme.read_text(encoding="utf-8") == "# 手改 README\n"
+    # 带 --yes 覆盖并清掉 .ftflow-new
+    assert main(["regenerate", "demo", "--accept-new", "README.md", "--yes"]) == 0
+    assert readme.read_text(encoding="utf-8") == original_readme
+    assert not (project / "README.md.ftflow-new").exists()
+    # --keep-mine 标 adopted，保留手改
+    capsys.readouterr()
+    assert main(["--json", "regenerate", "demo", "--keep-mine", "train/recipe.yaml"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "train/recipe.yaml" in payload["data"]["adopted"]
+    assert "num_train_epochs: 9" in recipe.read_text(encoding="utf-8")

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -197,8 +198,9 @@ def test_cli_unexpected_error_never_leaks_exception_text(
 
 
 def test_confirm_plan_uses_request_fingerprint(demo: Path) -> None:
-    """抢占同键但指纹不同（换 plan_id）→ confirm 阶段报冲突，不静默回放。"""
+    """SEC-10：scope 含 project；同键异体冲突；在途未绑定退 17；已绑定重放 replayed=True。"""
     from ftflow.agent.tools import run_tool
+    from ftflow.core import locks
 
     root = demo.parent.parent
     created = run_tool(
@@ -207,20 +209,29 @@ def test_confirm_plan_uses_request_fingerprint(demo: Path) -> None:
         executors={"root": root},
     )
     plan_id = str(created["plan_id"])
+    scope = f"plan:demo:{plan_id}"
     key = "confirm-fingerprint-1"
     foreign = jobs.request_fingerprint({"plan_id": "plan-v999", "project": "demo"})
-    assert jobs.idempotency_claim(root, f"plan:{plan_id}", key, fingerprint=foreign)
+    assert jobs.idempotency_claim(root, scope, key, fingerprint=foreign)
 
-    with pytest.raises(FtwError) as caught:
+    with pytest.raises(IdempotencyConflictError) as caught:
         planner.confirm_plan(root, project="demo", plan_id=plan_id, idempotency_key=key)
     assert "不同的请求内容" in caught.value.message
 
-    # 同键同指纹：正常确认并落 replayed 语义。
-    other_key = "confirm-fingerprint-2"
+    # 在途未绑定（bound is None）→ 退并发码 17，不能误当 replayed=True
+    inflight_key = "confirm-fingerprint-inflight"
     own = jobs.request_fingerprint({"plan_id": plan_id, "project": "demo"})
-    assert jobs.idempotency_claim(root, f"plan:{plan_id}", other_key, fingerprint=own)
-    result = planner.confirm_plan(root, project="demo", plan_id=plan_id, idempotency_key=other_key)
-    assert result["active"] is True
+    assert jobs.idempotency_claim(root, scope, inflight_key, fingerprint=own)
+    with pytest.raises(FtwError) as inflight:
+        planner.confirm_plan(root, project="demo", plan_id=plan_id, idempotency_key=inflight_key)
+    assert inflight.value.code == locks.CONCURRENT_EXIT
+
+    # 正常确认自动 bind，同键重放返回 replayed=True
+    other_key = "confirm-fingerprint-2"
+    first = planner.confirm_plan(root, project="demo", plan_id=plan_id, idempotency_key=other_key)
+    assert first == {"plan_id": plan_id, "active": True, "replayed": False}
+    replay = planner.confirm_plan(root, project="demo", plan_id=plan_id, idempotency_key=other_key)
+    assert replay == {"plan_id": plan_id, "active": True, "replayed": True}
 
 
 # --- 回炉项 5：409 判定不依赖中文串 ------------------------------------------------
@@ -280,3 +291,30 @@ def test_null_legacy_row_is_rejected_with_fingerprint(tmp_path: Path) -> None:
     connection.close()
     assert stored is None
     assert jobs.idempotency_lookup(tmp_path, scope, key) == (True, "job-old")
+
+
+# --- SEC-11：pre-commit 钩子加固（大写后缀、UTF-8 文件名、cat-file fail-closed） ---
+
+
+def test_pre_commit_rejects_uppercase_and_utf8_weight_filenames(workspace: Path) -> None:
+    """SEC-11：大写扩展名与中文文件名均不能绕过 pre-commit 检查。"""
+    project = new_project(workspace, "hook-check", "测试钩子", None)
+    for filename in ("MODEL.SAFETENSORS", "中文权重.PT"):
+        (project / filename).write_text("fake-weight\n", encoding="utf-8")
+        subprocess.run(["git", "add", "-f", filename], cwd=project, check=True)
+        result = subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@local", "commit", "-m", "bad"],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert result.returncode != 0, f"{filename} 不应允许提交"
+        assert "pre-commit 拒绝" in result.stderr
+        subprocess.run(["git", "reset", "--", filename], cwd=project, check=True)
+        (project / filename).unlink()
+
+    # 钩子本身不含 `|| echo 0` 降级放行，且使用 core.quotepath=false
+    hook_body = (project / ".git" / "hooks" / "pre-commit").read_text(encoding="utf-8")
+    assert "|| echo 0" not in hook_body
+    assert "core.quotepath=false" in hook_body

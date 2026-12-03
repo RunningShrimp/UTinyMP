@@ -303,6 +303,75 @@ def test_data_collect_paid_source_needs_approval(demo: Path, tmp_path: Path) -> 
     assert caught.value.code == EXIT_APPROVAL
     assert "付费" in caught.value.message
 
+    # EXT-04：传了错误种类或未批准的 approval 卡即便带 yes=True 也必须退码 6
+    for bad_card in (
+        {"status": "approved", "kind": "brief"},
+        {"status": "pending", "kind": "collect"},
+    ):
+        with pytest.raises(FtwError) as denied:
+            run_tool(
+                "data.collect",
+                {
+                    "project": "demo",
+                    "manifest_ref": "datasets/source/collect.yaml",
+                    "idempotency_key": "collect-paid-bad-card",
+                    "yes": True,
+                },
+                approval=bad_card,
+                executors={"root": demo.parent.parent},
+            )
+        assert denied.value.code == EXIT_APPROVAL
+
+    # 合法 kind=collect 且 approved 卡放行收集（无需重复传 yes=True）
+    ok = run_tool(
+        "data.collect",
+        {
+            "project": "demo",
+            "manifest_ref": "datasets/source/collect.yaml",
+            "idempotency_key": "collect-paid-card-ok",
+        },
+        approval={"status": "approved", "kind": "collect"},
+        executors={"root": demo.parent.parent},
+    )
+    assert ok["exit_code"] == 0
+
+
+def test_plan_revise_and_confirm_accept_explicit_project(demo: Path) -> None:
+    """EXT-10：plan.revise 与 plan.confirm 支持显式 project 参数消歧。"""
+    from ftflow.core.workspace import new_project
+
+    root = demo.parent.parent
+    new_project(root, "other", "另一工程", None)
+    run_tool(
+        "plan.create",
+        {"conversation_id": CID, "project": "demo", "brief": BRIEF},
+        executors={"root": root},
+    )
+    run_tool(
+        "plan.create",
+        {"conversation_id": CID, "project": "other", "brief": BRIEF},
+        executors={"root": root},
+    )
+    revised = run_tool(
+        "plan.revise",
+        {"plan_id": "plan-v001", "instruction": "只改 demo", "project": "demo"},
+        executors={"root": root},
+    )
+    assert revised["new_plan_id"] == "plan-v002"
+    confirmed = run_tool(
+        "plan.confirm",
+        {"plan_id": "plan-v002", "idempotency_key": "k-demo-proj", "project": "demo"},
+        executors={"root": root},
+    )
+    assert confirmed == {"plan_id": "plan-v002", "active": True}
+    # 另一工程的 plan-v001 用相同 idempotency_key 不会碰撞（scope 带 project）
+    other_confirmed = run_tool(
+        "plan.confirm",
+        {"plan_id": "plan-v001", "idempotency_key": "k-demo-proj", "project": "other"},
+        executors={"root": root},
+    )
+    assert other_confirmed == {"plan_id": "plan-v001", "active": True}
+
 
 # --- data.profile / data.split.propose ------------------------------------------
 

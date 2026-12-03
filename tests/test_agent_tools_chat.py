@@ -142,6 +142,44 @@ def test_req_m1_005_l3_with_wrong_kind_rejected() -> None:
     with pytest.raises(FtwError) as caught:
         run_tool(TOOL_TRAIN_DEPLOY, dict(DEPLOY_PARAMS), approval=approved_heal)
     assert caught.value.code == EXIT_APPROVAL
+    # EXT-04：stop 卡不能用于 deploy
+    stop_card = {"status": "approved", "kind": "deploy", "payload": {"action": "stop"}}
+    with pytest.raises(FtwError) as wrong_action:
+        run_tool(TOOL_TRAIN_DEPLOY, dict(DEPLOY_PARAMS), approval=stop_card)
+    assert wrong_action.value.code == EXIT_APPROVAL
+
+
+def test_ext04_train_stop_rejects_brief_and_plain_deploy_cards() -> None:
+    """EXT-04：拿 kind=brief 或普通 deploy 卡调 train.stop 必须退码 6，堵死误杀训练。"""
+    stop_params = {"job_id": JOB_ID, "idempotency_key": "stop-guard-1"}
+    for bad_card in (
+        {"status": "approved", "kind": "brief"},
+        {"status": "approved", "kind": "deploy"},
+        {"status": "approved", "kind": "deploy", "payload": {"project": "demo"}},
+        {"status": "pending", "kind": "deploy", "payload": {"action": "stop"}},
+    ):
+        with pytest.raises(FtwError) as caught:
+            run_tool(TOOL_TRAIN_STOP, dict(stop_params), approval=bad_card)
+        assert caught.value.code == EXIT_APPROVAL
+    # 合法停止卡通过审批门到达 handler（缺 root 时按配置错返回而非码 6）
+    valid_stop_card = {"status": "approved", "kind": "deploy", "payload": {"action": "stop"}}
+    with pytest.raises(FtwError) as reached:
+        run_tool(TOOL_TRAIN_STOP, dict(stop_params), approval=valid_stop_card)
+    assert reached.value.code != EXIT_APPROVAL
+    assert "root" in reached.value.message
+
+
+def test_ext10_code_propose_preserves_awaiting_edit_and_status(
+    workspace: Path, demo: Path
+) -> None:
+    """EXT-10：_code_propose 保留 awaiting_edit 与 status 字段。"""
+    result = run_tool(
+        "code.propose",
+        {"project": "demo", "instruction": "给 eval.py 加指标", "files": ["eval.py"]},
+        executors={"root": workspace},
+    )
+    assert result["awaiting_edit"] is True
+    assert result["status"] == "awaiting_edit"
 
 
 def test_req_m1_005_l3_approved_reaches_handler() -> None:

@@ -160,3 +160,30 @@ def test_recommend_get_rejects_apply_query(workspace: Path) -> None:
     response = client.get("/api/projects/demo/recommend?apply=true")
     assert response.status_code == 422
     assert "POST" in response.json()["detail"]
+
+
+def test_recommend_maps_ftw_error_instead_of_500(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /recommend 捕获 FtwError 转 Problem Details（404/502），不再返 500。"""
+    from ftflow.core.errors import EXIT_REMOTE_UNREACHABLE, FtwError
+    from ftflow.deploy import remote
+
+    client = TestClient(create_app(workspace))
+    monkeypatch.setattr(
+        hardware,
+        "profile",
+        lambda *a, **kw: (_ for _ in ()).throw(remote.RemoteNotFound("ghost")),
+    )
+    not_found = client.get("/api/projects/demo/recommend?target=ghost")
+    assert not_found.status_code == 404
+
+    monkeypatch.setattr(
+        hardware,
+        "profile",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            FtwError("SSH 不可达", code=EXIT_REMOTE_UNREACHABLE)
+        ),
+    )
+    unreachable = client.get("/api/projects/demo/recommend?target=lab")
+    assert unreachable.status_code == 502

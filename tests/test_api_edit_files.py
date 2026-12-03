@@ -314,3 +314,37 @@ def test_get_file_refuses_symlink_outside_project(workspace: Path) -> None:
     assert "符号链接" in response.json()["detail"] or "符号链接" in response.json().get(
         "hint", ""
     )
+
+
+def test_files_and_single_file_render_once_without_full_tree_scan(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PERF-06：GET /files 与 GET /files/{path} 单次请求各只调用 render_files 一次，
+    且单文件读取不触发全树 classify_files 扫描。"""
+    from ftflow.core import edits, generator
+
+    real_render = generator.render_files
+    render_calls = 0
+
+    def counting_render(*args: object, **kwargs: object) -> dict[str, str]:
+        nonlocal render_calls
+        render_calls += 1
+        return real_render(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(generator, "render_files", counting_render)
+    client = client_of(workspace)
+
+    resp_tree = client.get("/api/projects/demo/files")
+    assert resp_tree.status_code == 200
+    assert render_calls == 1
+
+    render_calls = 0
+    monkeypatch.setattr(
+        edits,
+        "classify_files",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("单文件读取不应触发全树扫描")),
+    )
+    resp_one = client.get("/api/projects/demo/files/eval.py")
+    assert resp_one.status_code == 200
+    assert resp_one.json()["state"] == "generated_clean"
+    assert render_calls == 1

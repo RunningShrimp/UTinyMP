@@ -1,0 +1,441 @@
+"""工程、任务、日志流、选型推荐、运行控制与蒸馏子路由。"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import AsyncIterator
+from dataclasses import asdict
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from ftflow import __version__
+from ftflow.api.common import (
+    API_PREFIX,
+    DEFAULT_PAGE_SIZE,
+    LOG_PING_SECONDS,
+    LOG_POLL_SECONDS,
+    MAX_JOBS,
+    MAX_PAGE_SIZE,
+    RUN_KINDS,
+    SORT_FIELDS,
+    AppContext,
+    cap_bytes,
+    decode_cursor,
+    encode_cursor,
+    idempotency_key,
+    idempotent_lookup,
+    job_payload,
+    metric_source,
+    problem_response,
+    project_dir,
+    project_names,
+    project_summary,
+    read_job,
+    read_jobs,
+    run_cli,
+    scrub,
+    spec_payload,
+    sse_frame,
+    target_failure,
+)
+from ftflow.core import generator, hardware, jobs, logs, runner
+from ftflow.core.errors import (
+    EXIT_CONFIG,
+    EXIT_REMOTE_UNREACHABLE,
+    EXIT_REMOTE_VERIFY,
+    FtwError,
+)
+from ftflow.deploy import dispatch
+from ftflow.runtime import distill
+from ftflow.supervisor import service
+
+
+class RunRequest(BaseModel):
+    """起一次运行：kind 只开数据构建与训练，其余动作仍走 CLI。"""
+
+    kind: str = "data.build"
+    container: bool = False
+
+
+class DistillPlanRequest(BaseModel):
+    """成本预估：只读种子与单价，不发教师请求（US-UI-003）。"""
+
+    tokens_per_sample: int = Field(default=1200, ge=64, le=8192)
+
+
+class DistillRunRequest(BaseModel):
+    """起一批合成：limit/concurrency 为空时用 Spec 的值。"""
+
+    limit: int | None = Field(default=None, ge=1)
+    concurrency: int | None = Field(default=None, ge=1, le=16)
+
+
+def _safe_log_path(root: Path, raw: object) -> Path:
+    """日志路径来自任务库，是外部数据：确认落在工作区内才给读。"""
+    text = str(raw or "")
+    if not text:
+        raise HTTPException(status_code=404, detail="任务还没有日志")
+    resolved = (root / text).resolve()
+    if not resolved.is_relative_to(root.resolve()):
+        raise HTTPException(status_code=404, detail="日志不存在")
+    return resolved
+
+
+def _job_status(root: Path, job_id: str) -> str | None:
+    """取任务状态；任务行不见了返回 None，流据此收尾而不是一直挂着。"""
+    try:
+        return jobs.get_job(root, job_id).status
+    except FtwError:
+        return None
+
+
+async def stream_log(root: Path, job_id: str, log_path: Path) -> AsyncIterator[str]:
+    """SSE 日志流：文件 IO 移入线程池，先补历史尾巴再按增量跟到任务终态。"""
+    position = await asyncio.to_thread(logs.tail_start, log_path)
+    last_ping = time.monotonic()
+    while True:
+        try:
+            previous = position
+            chunk, position = await asyncio.to_thread(logs.read_new, log_path, position)
+        except OSError as exc:
+            yield sse_frame({"type": "error", "message": f"读取日志失败：{exc}"})
+            return
+        if previous > 0 and position == 0:
+            yield sse_frame({"type": "note", "message": "日志被截断，从头跟随"})
+            continue
+        if chunk:
+            yield sse_frame({"type": "log", "text": chunk})
+            last_ping = time.monotonic()
+            continue
+        try:
+            status = await asyncio.to_thread(_job_status, root, job_id)
+        except Exception as exc:  # noqa: BLE001 - 状态查询失败也要让前端看见，不能无声断流
+            yield sse_frame({"type": "error", "message": f"查询任务状态失败：{exc}"})
+            return
+        if status is None or status in jobs.TERMINAL_STATUSES:
+            yield sse_frame({"type": "done", "status": status or "gone"})
+            return
+        if time.monotonic() - last_ping >= LOG_PING_SECONDS:
+            yield ": ping\n\n"
+            last_ping = time.monotonic()
+        await asyncio.sleep(LOG_POLL_SECONDS)
+
+
+def build_router(ctx: AppContext) -> APIRouter:
+    """装配健康检查、工程、任务、选型、启停与蒸馏路由。"""
+    root = ctx.root
+    router = APIRouter()
+
+    @router.get(f"{API_PREFIX}/health")
+    def health() -> dict[str, Any]:
+        """探活。配了 token 时只给工作区名，不给绝对路径。"""
+        return {"ok": True, "version": __version__, "root": root.name if ctx.guarded else str(root)}
+
+    @router.get(f"{API_PREFIX}/projects")
+    def list_projects(
+        limit: Annotated[int, Query(ge=1, le=MAX_PAGE_SIZE)] = DEFAULT_PAGE_SIZE,
+        cursor: str | None = None,
+        sort: str = "name",
+        valid: bool | None = None,
+    ) -> dict[str, Any]:
+        """工程摘要列表：cursor 分页，排序字段走白名单，只回摘要不回完整 Spec。"""
+        if sort not in SORT_FIELDS:
+            raise HTTPException(status_code=400, detail=f"不支持的排序字段：{sort}")
+        names = project_names(root)
+        names = sorted(names, reverse=True) if sort == "-name" else names
+        if valid is not None:
+            names = [name for name in names if project_summary(root, name)["valid"] is valid]
+        start = 0
+        if cursor:
+            anchor = decode_cursor(cursor)
+            if anchor not in names:
+                raise HTTPException(status_code=400, detail="cursor 无效或已过期")
+            start = names.index(anchor) + 1
+        window = names[start : start + limit]
+        summaries = cap_bytes([project_summary(root, name) for name in window])
+        more = len(summaries) < len(window) or start + len(window) < len(names)
+        next_cursor = encode_cursor(window[len(summaries) - 1]) if summaries and more else None
+        return {
+            "projects": summaries,
+            "count": len(summaries),
+            "total": len(names),
+            "next_cursor": next_cursor,
+        }
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}")
+    def project(name: str) -> dict[str, Any]:
+        """单个工程详情：完整 Spec + 校验错误。"""
+        return spec_payload(root, name)
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/jobs")
+    def project_jobs(
+        name: str,
+        limit: Annotated[int, Query(ge=1, le=MAX_JOBS)] = MAX_JOBS,
+    ) -> dict[str, Any]:
+        """该工程的任务：过滤下推到 core.jobs，老任务不会被别的工程挤掉。"""
+        project_dir(root, name)
+        rows = read_jobs(root, name, limit)
+        return {"jobs": rows, "count": len(rows)}
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}")
+    def project_job(name: str, job_id: str) -> dict[str, Any]:
+        """单个任务详情：进度指标 + 折线序列（US-UI-004）。"""
+        project_dir(root, name)
+        row = read_job(root, name, job_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"job 不存在：{job_id}")
+        row["series"] = runner.job_series(root, metric_source(name, row))
+        return row
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/logs")
+    def project_job_logs(name: str, job_id: str) -> StreamingResponse:
+        """SSE 实时日志（US-UI-004）：增量追加，任务终态后收流。"""
+        project_dir(root, name)
+        row = job_payload(root, name, job_id)
+        log_path = _safe_log_path(root, row.get("log_path"))
+        return StreamingResponse(
+            stream_log(root, job_id, log_path),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/recommend")
+    def project_recommend(
+        name: str, request: Request, target: str | None = None
+    ) -> JSONResponse:
+        """硬件感知选型（00-overview §4.3、03-selector §4/§5）：只读 dry-run。"""
+        if "apply" in request.query_params:
+            raise HTTPException(
+                status_code=422,
+                detail="GET 不再应用推荐；改用 POST /api/projects/{name}/recommend/apply",
+            )
+        proj_dir = project_dir(root, name)
+        try:
+            chosen = generator.recommend_target(proj_dir, target)
+            profile = hardware.profile(chosen, root)
+            recommendation = generator.project_recommendation(proj_dir, profile)
+        except FtwError as exc:
+            return target_failure(root, request, exc)
+        payload: dict[str, Any] = {
+            "project": name,
+            "target": chosen,
+            "applied": False,
+            **recommendation.model_dump(mode="json"),
+            "spec_diff": None,
+        }
+        generator.save_recommend_card(root, name, payload)
+        return JSONResponse(status_code=200, content=payload)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/recommend/apply")
+    def project_recommend_apply(
+        name: str, request: Request, target: str | None = None
+    ) -> JSONResponse:
+        """把主推荐写进 Spec（L3 确认后的落盘半边，03-selector §5）。"""
+        idempotency_key(request)
+        proj_dir = project_dir(root, name)
+        try:
+            chosen = generator.recommend_target(proj_dir, target)
+            profile = hardware.profile(chosen, root)
+            recommendation = generator.project_recommendation(proj_dir, profile)
+            if not recommendation.choices:
+                raise FtwError(
+                    "没有可写入的主推荐（task 不受支持或候选都放不下）",
+                    code=EXIT_CONFIG,
+                    hint="先换 target 或调整数据规模，再应用推荐",
+                )
+            diff = generator.apply_recommendation(proj_dir, recommendation.choices[0], chosen)
+        except FtwError as exc:
+            return target_failure(root, request, exc)
+        payload: dict[str, Any] = {
+            "project": name,
+            "target": chosen,
+            "applied": True,
+            **recommendation.model_dump(mode="json"),
+            "spec_diff": diff,
+        }
+        generator.save_recommend_card(root, name, payload)
+        return JSONResponse(status_code=200, content=payload)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/runs", status_code=202)
+    def start_run(name: str, payload: RunRequest, request: Request) -> JSONResponse:
+        """一键启动（US-UI-004）：命令与 CLI 同源，同键重放返回同一个任务。"""
+        proj_dir = project_dir(root, name)
+        if payload.kind not in RUN_KINDS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"不支持的 kind：{payload.kind}（可选 {' / '.join(RUN_KINDS)}）",
+            )
+        key = idempotency_key(request)
+        scope = f"run:{name}:{payload.kind}"
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, job_id = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+        if found and job_id is not None:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "job": job_payload(root, name, job_id),
+                    "replayed": True,
+                    "cli": run_cli(name, payload.kind),
+                },
+            )
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        try:
+            if payload.kind == "train":
+                kind, command, argv = runner.describe_train(proj_dir)
+            else:
+                kind, command, argv = runner.describe_build(proj_dir, payload.container)
+            job = service.start_detached(root, name, kind, command, argv=argv)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return problem_response(request, 409, scrub(root, str(exc)))
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, job.id)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job": job.to_dict(),
+                "replayed": False,
+                "command": command,
+                "cli": run_cli(name, payload.kind),
+            },
+        )
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/stop")
+    def stop_job(
+        name: str, job_id: str, request: Request, grace: Annotated[int, Query(ge=0, le=30)] = 5
+    ) -> JSONResponse:
+        """停止任务（US-UI-004）：远端任务分流 dispatch.stop_remote，本机走 service.stop_job。"""
+        proj_dir = project_dir(root, name)
+        job = jobs.get_project_job(root, name, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"job 不存在：{job_id}")
+        key = idempotency_key(request)
+        scope = f"stop:{job_id}"
+        fingerprint = jobs.request_fingerprint(
+            {"name": name, "job_id": job_id, "grace": grace}
+        )
+        found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+        if found and bound is not None:
+            current = jobs.get_project_job(root, name, job_id)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "ok": True,
+                    "job_id": job_id,
+                    "status": current.status if current else "cancelled",
+                    "replayed": True,
+                    "cli": f"ftflow stop {job_id}",
+                },
+            )
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        try:
+            if service.is_remote_job(job):
+                alias = dispatch.alias_of(proj_dir, job)
+                result = dict(dispatch.stop_remote(root, alias, job_id))
+                result.setdefault("status", "cancelled")
+            else:
+                result = service.stop_job(root, job_id, grace_s=grace)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            if exc.code in (EXIT_REMOTE_UNREACHABLE, EXIT_REMOTE_VERIFY):
+                return target_failure(root, request, exc)
+            return problem_response(request, 409, scrub(root, str(exc)))
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, job_id)
+        body = {"ok": True, "replayed": False, "cli": f"ftflow stop {job_id}", **result}
+        return JSONResponse(status_code=200, content=body)
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/distill")
+    def distill_status(name: str, request: Request) -> JSONResponse:
+        """蒸馏进度：只读 trace 与缓存，不发网络请求。"""
+        proj_dir = project_dir(root, name)
+        try:
+            payload = distill.status(proj_dir)
+        except FtwError as exc:
+            return problem_response(request, 422, scrub(root, str(exc)))
+        payload["cli"] = f"ftflow distill status {name}"
+        return JSONResponse(status_code=200, content=payload)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/distill/plan")
+    def distill_plan(
+        name: str, payload: DistillPlanRequest, request: Request
+    ) -> JSONResponse:
+        """成本预估：不调教师 API，预算超限也如实返回。"""
+        proj_dir = project_dir(root, name)
+        try:
+            plan = distill.estimate(proj_dir, payload.tokens_per_sample)
+        except FtwError as exc:
+            return problem_response(request, 422, scrub(root, str(exc)))
+        body = asdict(plan)
+        body["assumptions"] = list(plan.assumptions)
+        body["cli"] = (
+            f"ftflow distill plan {name} --tokens-per-sample {payload.tokens_per_sample}"
+        )
+        return JSONResponse(status_code=200, content=body)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/distill/run", status_code=202)
+    def distill_run(
+        name: str, payload: DistillRunRequest, request: Request
+    ) -> JSONResponse:
+        """开始合成：与 `ftflow distill run` 同源，同键重放同一任务。"""
+        proj_dir = project_dir(root, name)
+        key = idempotency_key(request)
+        scope = f"distill:{name}"
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, job_id = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+        if found and job_id is not None:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "job": job_payload(root, name, job_id),
+                    "replayed": True,
+                    "cli": f"ftflow distill run {name}",
+                },
+            )
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        try:
+            kind, command, argv = runner.describe_distill(
+                proj_dir, limit=payload.limit, concurrency=payload.concurrency
+            )
+            job = service.start_detached(root, name, kind, command, argv=argv)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return problem_response(request, 409, scrub(root, str(exc)))
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, job.id)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job": job.to_dict(),
+                "replayed": False,
+                "command": command,
+                "cli": f"ftflow distill run {name}",
+            },
+        )
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/distill/traces")
+    def distill_traces(
+        name: str,
+        source: Annotated[str, Query(pattern="^(raw|summary|none)?$")] = "",
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    ) -> dict[str, Any]:
+        """trace 表：按 raw / summary / none 过滤（US-UI-003）。"""
+        proj_dir = project_dir(root, name)
+        rows = distill.traces(proj_dir, source=source, limit=limit)
+        return {"traces": rows, "count": len(rows)}
+
+    return router

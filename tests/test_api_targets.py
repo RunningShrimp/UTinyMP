@@ -110,17 +110,19 @@ def test_target_deploy_returns_result(
 ) -> None:
     client = TestClient(create_app(workspace))
     client.post("/api/targets", json={"alias": "lab", "host": "10.0.0.5"})
-    monkeypatch.setattr(
-        app_module.remote,
-        "deploy",
-        lambda root, alias, **kwargs: {
+    seen: dict[str, object] = {}
+
+    def fake_deploy(root: Path, alias: str, **kwargs: object) -> dict[str, object]:
+        seen.update(kwargs)
+        return {
             "alias": alias, "status": "ready", "action": "started",
-            "pid": 42, "port": 55051, "unit": "systemd",
-        },
-    )
+            "pid": 42, "port": 55051, "unit": str(kwargs.get("unit") or "systemd"),
+        }
+
+    monkeypatch.setattr(app_module.remote, "deploy", fake_deploy)
     response = client.post(
         "/api/targets/lab/deploy",
-        json={"unit": "auto", "force": False},
+        json={"unit": "systemd", "force": False},
         headers={"Idempotency-Key": "t-1"},
     )
     assert response.status_code == 202
@@ -128,6 +130,7 @@ def test_target_deploy_returns_result(
     assert body["status"] == "ready"
     assert body["unit"] == "systemd"
     assert body["cli"] == "ftflow target deploy lab"
+    assert seen["unit"] == "systemd"
 
 
 def test_target_status_when_agent_missing(

@@ -281,7 +281,7 @@ def test_train_stop_idempotent_replay(workspace: Path) -> None:
                     "echo train", "runs/demo/train.log")
     jobs.mark_running(workspace, "job-20261113-100000-stop")
     params = {"job_id": "job-20261113-100000-stop", "idempotency_key": "stop-01"}
-    approval = {"status": "approved"}
+    approval = {"status": "approved", "kind": "deploy", "payload": {"action": "stop"}}
     first = run_tool(
         TOOL_TRAIN_STOP, dict(params), approval=approval, executors=stub.executors(workspace)
     )
@@ -292,3 +292,80 @@ def test_train_stop_idempotent_replay(workspace: Path) -> None:
     assert second["signalled"] is False  # 重放不二次发信号（09 §4 stop 行）
     assert second["status"] == "cancelled"
     assert stub.stops == ["job-20261113-100000-stop"]
+
+
+def test_code_edit_awaiting_edit_does_not_issue_empty_card(workspace: Path) -> None:
+    """EXT-10：规则模式 awaiting_edit=True 时输出友好提示，不发空白 kind=code 审批卡。"""
+    from ftflow.core import edits
+
+    new_project(workspace, "demo", "客服售后", None)
+    edits.baseline_init(workspace / "projects" / "demo")
+    conv, _ = chat.create(workspace, "改码", "改评测脚本")
+    cid = conv.id
+    chat.transition(workspace, cid, "clarifying", actor="planner", project="demo")
+    handle_user_message(workspace, cid, "给 eval.py 加 per-class 指标", backend=RuleChatBackend())
+    cards = chat.list_approvals(workspace, cid, kind=chat.ApprovalKind.CODE.value)
+    assert cards == []
+    replies = [
+        m["content"]["text"]
+        for m in _messages(workspace, cid)
+        if m["role"] == "assistant" and m["type"] == "text"
+    ]
+    assert any("规则模式" in text and "不发放空内容审批卡片" in text for text in replies)
+
+
+def test_code_edit_real_proposal_issues_card_with_proposal_id_and_decision_applies(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EXT-10 + EXT-09：非 awaiting 提案发卡写 proposal_id；批准后同回合立即落盘。"""
+    from ftflow.agent import code_proposals, planner
+    from ftflow.core import edits
+
+    new_project(workspace, "demo", "客服售后", None)
+    edits.baseline_init(workspace / "projects" / "demo")
+    project_dir = workspace / "projects" / "demo"
+    readme_orig = (project_dir / "README.md").read_text(encoding="utf-8")
+    real_prop = code_proposals.propose_code_change(
+        workspace,
+        "demo",
+        "给 README.md 加说明",
+        files=["README.md"],
+        new_contents={"README.md": readme_orig + "\n<!-- external-agent -->\n"},
+    )
+    assert real_prop["awaiting_edit"] is False
+
+    conv, _ = chat.create(workspace, "改码", "改 README")
+    cid = conv.id
+    chat.transition(workspace, cid, "clarifying", actor="planner", project="demo")
+
+    monkeypatch.setattr(
+        code_proposals,
+        "propose_code_change",
+        lambda *a, **kw: real_prop,
+    )
+    handle_user_message(workspace, cid, "给 README.md 加一行说明", backend=RuleChatBackend())
+    cards = chat.list_approvals(workspace, cid, kind=chat.ApprovalKind.CODE.value)
+    assert len(cards) == 1
+    card = cards[0]
+    assert card.payload["proposal_id"] == real_prop["proposal_id"]
+
+    # 批准后经 run_decision_consequences 立即落盘，无需等下一条用户消息
+    decided = chat.decide_approval(workspace, cid, card.approval_id, "approve", decided_by="gui")
+    planner.run_decision_consequences(
+        workspace, cid, decided, "approve", executors={"root": workspace}
+    )
+    assert "<!-- external-agent -->" in (project_dir / "README.md").read_text(encoding="utf-8")
+    apply_calls = [
+        m
+        for m in _messages(workspace, cid)
+        if m["type"] == "tool_call" and m["content"]["name"] == "code.apply"
+    ]
+    assert len(apply_calls) == 1
+    # 下一条用户消息正常走澄清/对话，不会被旧 code 卡吞掉
+    handle_user_message(workspace, cid, "当前进展如何", backend=RuleChatBackend())
+    apply_calls_after = [
+        m
+        for m in _messages(workspace, cid)
+        if m["type"] == "tool_call" and m["content"]["name"] == "code.apply"
+    ]
+    assert len(apply_calls_after) == 1

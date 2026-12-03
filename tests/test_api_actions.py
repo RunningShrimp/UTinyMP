@@ -393,3 +393,48 @@ def test_distill_run_same_key_different_body_is_409(
     replay = client.post(url, json=body, headers=headers)
     assert replay.status_code == 200
     assert replay.json()["job"]["id"] == job_id
+
+
+def test_stop_remote_job_routes_to_dispatch_stop(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """远端任务经 POST /jobs/{id}/stop 分流到 dispatch.stop_remote，不误调本地 stop_job。"""
+    from ftflow.deploy import dispatch
+
+    run_dir = workspace / "projects" / "demo" / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "remote.json").write_text(
+        json.dumps({"alias": "gpu-lab"}), encoding="utf-8"
+    )
+    jobs.create_job(
+        workspace,
+        "job-rem-1",
+        "demo",
+        "train.remote",
+        "remote train",
+        "state/logs/job-rem-1.log",
+        run_dir="experiments/exp-001",
+    )
+    jobs.mark_running(workspace, "job-rem-1")
+    seen: list[tuple[str, str]] = []
+
+    def fake_stop_remote(root: Path, alias: str, job_id: str) -> dict[str, object]:
+        seen.append((alias, job_id))
+        jobs.cancel(root, job_id, "远端停止（测试）")
+        return {"job_id": job_id, "remote": {"status": "cancelled"}, "files": []}
+
+    def fail_local(*args: object, **kwargs: object) -> dict[str, object]:
+        raise AssertionError("远端任务不应调本地 service.stop_job")
+
+    monkeypatch.setattr(dispatch, "stop_remote", fake_stop_remote)
+    monkeypatch.setattr(app_module.service, "stop_job", fail_local)
+
+    client = TestClient(create_app(workspace))
+    resp = client.post(
+        "/api/projects/demo/jobs/job-rem-1/stop",
+        headers={"Idempotency-Key": "stop-remote-1"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True and body["status"] == "cancelled"
+    assert seen == [("gpu-lab", "job-rem-1")]

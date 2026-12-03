@@ -219,3 +219,13 @@ def test_static_frontend_mounted(workspace: Path, tmp_path: Path) -> None:
     assert "ftflow" in root.text
     # API 仍优先于静态挂载。
     assert client.get("/api/health").json()["ok"] is True
+
+
+def test_correlation_id_header_generated_and_echoed(workspace: Path) -> None:
+    """中间件自动注入 X-Correlation-ID，客户端传入时原样透传。"""
+    client = TestClient(create_app(workspace))
+    auto = client.get("/api/health")
+    assert auto.status_code == 200
+    assert auto.headers.get("x-correlation-id")
+    echoed = client.get("/api/health", headers={"X-Correlation-ID": "trace-abc-123"})
+    assert echoed.headers.get("x-correlation-id") == "trace-abc-123"

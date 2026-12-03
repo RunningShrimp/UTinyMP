@@ -151,7 +151,7 @@ def test_req_m1_006_repl_approve_card_approved(
     assert card.approval_id in out  # /state 列出待审批卡片
     decided = chat.get_approval(workspace, cid, card.approval_id)
     assert decided.status == "approved"
-    assert decided.decided_by == "human"
+    assert decided.decided_by == "cli"
     assert decided.payload.get("decision_note") == "验收就按这个"
     row = sqlite3.connect(chat.store_path(workspace)).execute(
         "SELECT status FROM approvals WHERE id = ?", (card.approval_id,)
@@ -172,6 +172,23 @@ def test_req_m1_006_repl_approve_compile_fail_keeps_pending(
     assert "保持 pending" in out
     assert chat.get_approval(workspace, cid, card.approval_id).status == "pending"
     assert chat.get_conversation(workspace, cid).state == "briefing"  # 状态不变
+
+
+def test_chat_decide_compile_fail_raises_nonzero(workspace: Path) -> None:
+    """CLI _chat_decide 在简报编译失败时抛非零 FtwError（与 API 422 一致）。"""
+    from ftflow.cli import main as cli_module
+    from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+    cid, card = _to_briefing_with_card(
+        workspace, {key: value for key, value in VALID_BRIEF.items() if key != "goal"}
+    )
+    with pytest.raises(FtwError) as caught:
+        cli_module._chat_decide(
+            workspace, cid, card.approval_id, "approve", None, {"root": workspace}
+        )
+    assert caught.value.code == EXIT_CONFIG
+    assert "/task/brief/goal" in caught.value.message
+    assert chat.get_approval(workspace, cid, card.approval_id).status == "pending"
 
 
 def test_req_m1_006_repl_approve_twice_prints_32(

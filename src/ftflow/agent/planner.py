@@ -74,7 +74,7 @@ from ftflow.agent.tools import (
     TOOL_TRAIN_STOP,
     run_tool,
 )
-from ftflow.core import audit, chat, edits, importer, jobs, profile, runner, vram, workspace
+from ftflow.core import audit, chat, edits, importer, jobs, locks, profile, runner, vram, workspace
 from ftflow.core.chat import (
     ApprovalKind,
     ConversationStage,
@@ -83,7 +83,7 @@ from ftflow.core.chat import (
     MessageType,
     TrainReportContent,
 )
-from ftflow.core.errors import EXIT_CONFIG, EXIT_INVALID_STATE, FtwError
+from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, EXIT_INVALID_STATE, FtwError
 from ftflow.core.spec import validate_mapping
 from ftflow.core.workspace import DEFAULT_MODEL
 
@@ -952,6 +952,37 @@ def _optional_str(config: Mapping[str, Any] | None, key: str) -> str | None:
     return str(value).strip() or None
 
 
+def build_backend_from_env() -> ChatBackend:
+    """按环境变量构造对话后端：显式配了 FTFLOW_LLM_MODEL 与 base_url 时启用 LLM，否则回退 rule。
+
+    OPENAI_BASE_URL 仅在显式配置了 FTFLOW_LLM_MODEL 时作为兜底 base_url，
+    避免宿主环境已有 OPENAI_* 环境变量意外劫持无配置路径与普通测试。
+    """
+    model = os.environ.get("FTFLOW_LLM_MODEL", "").strip()
+    if not model:
+        return RuleChatBackend()
+    base_url = (
+        os.environ.get("FTFLOW_LLM_BASE_URL", "").strip()
+        or os.environ.get("OPENAI_BASE_URL", "").strip()
+    )
+    if not base_url:
+        return RuleChatBackend()
+    provider = os.environ.get("FTFLOW_LLM_PROVIDER", "").strip() or "openai"
+    api_key_env: str | None = None
+    if os.environ.get("FTFLOW_LLM_API_KEY", "").strip():
+        api_key_env = "FTFLOW_LLM_API_KEY"
+    elif os.environ.get("OPENAI_API_KEY", "").strip():
+        api_key_env = "OPENAI_API_KEY"
+    return build_backend(
+        {
+            "provider": provider,
+            "model": model,
+            "base_url": base_url,
+            "api_key_env": api_key_env,
+        }
+    )
+
+
 # ---------------------------------------------------------------------------
 # T-M1-11：planner 编排（同步，M1 口径 08 §0 R4）。
 #
@@ -1189,11 +1220,6 @@ class Executors:
             EXEC_DISPATCH_TRAIN: self.dispatch_train,
             EXEC_DISPATCH_STOP: self.dispatch_stop,
         }
-
-
-def default_executors(root: Path) -> Executors:
-    """批次 4/5 装配前的默认值：只带 root，执行体全空（调用即显式报「未注入」）。"""
-    return Executors(root=root)
 
 
 # ---------------------------------------------------------------------------
@@ -1778,7 +1804,21 @@ def _run_code_edit(
             list(tool_refs), state,
         )
         return
+    if result.get("awaiting_edit"):
+        target_list = "、".join(row["path"] for row in result.get("files") or [])
+        _append_assistant(
+            root,
+            cid,
+            turn.intent,
+            f"当前为规则模式，未自动生成 {target_list or '目标文件'} 的代码改动，"
+            "不发放空内容审批卡片。请在 GUI 文件编辑器中直接编辑保存，"
+            "或通过外部 Agent 提交具体 diff 后再审批落盘。",
+            [ref for ref in [result["diff_ref"], *tool_refs] if ref],
+            state,
+        )
+        return
     payload = {
+        "proposal_id": result["proposal_id"],
         "project": project,
         "files": result["files"],
         "diff_ref": result["diff_ref"],
@@ -1796,14 +1836,9 @@ def _run_code_edit(
         summary=summary[:APPROVAL_SUMMARY_MAX],
         expires_at=expires_at, diff_ref=result["diff_ref"],
     )
-    note = (
-        "（规则模式未生成代码：可在卡片上编辑 diff 后再批准）"
-        if result.get("awaiting_edit")
-        else ""
-    )
     _append_assistant(
         root, cid, turn.intent,
-        f"提案已就绪，待批准落盘。{note}",
+        "提案已就绪，待批准落盘。",
         [ref for ref in [result["diff_ref"], *tool_refs] if ref], state,
     )
 
@@ -1818,7 +1853,10 @@ def _run_code_apply(root: Path, cid: str, state: dict[str, Any]) -> None:
         return  # 已消费的卡不再重复执行（状态文件记 id，消息不刷屏）
     payload = card.payload
     project = str(payload.get("project") or "")
-    proposal_id = Path(str(payload.get("diff_ref") or "")).stem
+    proposal_id = (
+        str(payload.get("proposal_id") or "")
+        or Path(str(payload.get("diff_ref") or "")).stem
+    )
     params = {
         "proposal_id": proposal_id,
         "project": project,
@@ -1870,7 +1908,7 @@ def _existing_refs(root: Path, candidates: list[str]) -> list[str]:
 
 def _read_json(path: Path) -> dict[str, Any] | None:
     """只读解析 JSON 文件；坏文件按无材料处理（tools 同款口径，只读不写）。"""
-    return tools._read_json_file(path)
+    return tools.read_json_file(path)
 
 
 def _report_success(root: Path, cid: str, job_id: str) -> None:
@@ -2216,6 +2254,191 @@ def handle_user_message(
 
 
 # ---------------------------------------------------------------------------
+# 对话编排公共入口（ARCH-03 / EXT-09）：API 与 CLI 共享同一套实现，消除重复胶水。
+# ---------------------------------------------------------------------------
+
+
+def user_message_seq(root: Path, cid: str, text: str) -> int:
+    """本回合 user 消息 seq：planner 会幂等补齐，重复文本复用已有消息（09 §5 seq 不变）。"""
+    messages = chat.messages_after(root, cid, 0)
+    for message in reversed(messages):
+        content = message.get("content")
+        if (
+            message.get("role") == MessageRole.USER.value
+            and isinstance(content, dict)
+            and content.get("text") == text
+        ):
+            return int(message["seq"])
+    return int(messages[-1]["seq"]) if messages else 0
+
+
+def brief_compile_errors(
+    root: Path, cid: str, approval: chat.ApprovalRecord
+) -> list[dict[str, Any]]:
+    """09 §8 #5 前置：brief 卡 approve 先编译校验（G-CHAT-002：失败不落 approved）。"""
+    conversation = chat.get_conversation(root, cid)
+    brief = (
+        approval.payload.get("brief")
+        or conversation.brief
+        or _load_brief_yaml(root, cid)
+        or {}
+    )
+    state = _load_planner_state(root, cid)
+    return [
+        error.model_dump()
+        for error in validate_mapping(draft_spec_mapping(brief, state["slots"]))
+    ]
+
+
+def _default_terminal_refs(root: Path, job: jobs.Job) -> list[str]:
+    """未注入 supervisor.service.terminal_refs 时的轻量兜底，不破坏 agent 分层。"""
+    candidates: list[str] = []
+    if job.run_dir:
+        base = f"projects/{job.project}/{job.run_dir}"
+        candidates.append(f"{base}/summary.json")
+        if job.status == "failed":
+            candidates.append(f"{base}/error.json")
+    if job.log_path:
+        candidates.append(job.log_path)
+    return _existing_refs(root, candidates)
+
+
+def backfill_job_terminal(
+    root: Path,
+    conversation: chat.Conversation,
+    *,
+    terminal_refs_fn: Callable[[Path, jobs.Job], list[str]] | None = None,
+) -> None:
+    """跨进程 Job 终态兜底（09 §8 #9/#10/#11）：读取/回合路径上按 (job_id, status) 幂等补发。"""
+    job_id = conversation.job_id
+    if not job_id:
+        return
+    try:
+        job = jobs.get_job(root, job_id)
+    except FtwError:
+        return
+    if job.status not in jobs.TERMINAL_STATUSES:
+        return
+    refs = (
+        terminal_refs_fn(root, job)
+        if terminal_refs_fn is not None
+        else _default_terminal_refs(root, job)
+    )
+    try:
+        chat.on_job_terminal(
+            root, job_id=job_id, status=job.status, summary="", refs=refs
+        )
+    except FtwError:
+        return  # 会话域故障不阻塞读取路径
+
+
+def run_decision_consequences(
+    root: Path,
+    cid: str,
+    approval: chat.ApprovalRecord,
+    decision: str,
+    *,
+    executors: Mapping[str, Any] | Executors,
+    scrub_fn: Callable[[str], str] | None = None,
+) -> None:
+    """已批卡片的同回合执行（09 §8 #4/#5/#6 + 11c kind=code 落盘）：失败落 error 消息。"""
+    exec_map = executors.as_mapping() if isinstance(executors, Executors) else dict(executors)
+    state = _load_planner_state(root, cid)
+    try:
+        if approval.kind == ApprovalKind.BRIEF:
+            conversation = chat.get_conversation(root, cid)
+            if decision == "approve":
+                if conversation.state == ConversationState.BRIEFING.value:
+                    chat.transition(
+                        root,
+                        cid,
+                        ConversationState.APPROVED.value,
+                        actor="human",
+                        reason="简报审批通过（09 §8 #5）",
+                    )
+                _run_staging_chain(root, cid, state, exec_map)
+            elif conversation.state == ConversationState.BRIEFING.value:
+                chat.transition(
+                    root,
+                    cid,
+                    ConversationState.CLARIFYING.value,
+                    actor="human",
+                    reason="简报卡片被拒（09 §8 #4）",
+                )
+        elif approval.kind == ApprovalKind.DEPLOY and decision == "approve":
+            if approval.payload.get("action") == ACTION_STOP:
+                _run_stop(root, cid, state, exec_map)
+            else:
+                _run_deploy(root, cid, state, exec_map)
+        elif approval.kind == ApprovalKind.CODE and decision == "approve":
+            _run_code_apply(root, cid, state)
+    except FtwError as exc:
+        message = scrub_fn(exc.message) if scrub_fn is not None else exc.message
+        try:
+            chat.append_message(
+                root,
+                cid,
+                MessageRole.SYSTEM.value,
+                MessageType.ERROR.value,
+                {
+                    "code": exc.code,
+                    "message": message[:500],
+                    "retryable": True,
+                    "hint": exc.hint,
+                },
+            )
+        except FtwError:
+            pass  # 会话库不可写：决策已提交，执行失败不覆盖审批落库
+
+
+def run_planner_turn(
+    root: Path,
+    cid: str,
+    content: str,
+    *,
+    backend: ChatBackend,
+    executors: Mapping[str, Any] | Executors,
+    scrub_fn: Callable[[str], str] | None = None,
+    reraise_ftw: bool = False,
+) -> None:
+    """请求内同步执行一回合（08 §0 R4）：API 与 CLI 共用的回合执行与异常兜底。"""
+    exec_map = executors.as_mapping() if isinstance(executors, Executors) else dict(executors)
+    try:
+        handle_user_message(root, cid, content, backend=backend, executors=exec_map)
+    except FtwError as exc:
+        if reraise_ftw:
+            raise
+        raw = str(exc) or type(exc).__name__
+        message = scrub_fn(raw) if scrub_fn is not None else raw
+        chat.append_message(
+            root,
+            cid,
+            MessageRole.SYSTEM.value,
+            MessageType.ERROR.value,
+            {
+                "code": exc.code,
+                "message": message[:500],
+                "retryable": False,
+                "hint": exc.hint,
+            },
+        )
+    except Exception as exc:  # 兜底外异常：落库给用户看见
+        raw = str(exc) or type(exc).__name__
+        message = scrub_fn(raw) if scrub_fn is not None else raw
+        chat.append_message(
+            root,
+            cid,
+            MessageRole.SYSTEM.value,
+            MessageType.ERROR.value,
+            {
+                "code": EXIT_INTERNAL,
+                "message": message[:500],
+                "retryable": False,
+            },
+        )
+
+
+# ---------------------------------------------------------------------------
 # 11b：任务计划产物（agent/<name>/plans/plan-vNNN.yaml，02-data §2 / REQ-TASK-001）。
 #
 # 与 proposals 同风格：只写 workspace，不进生成工程（ADR-0004），rule 模式确定性
@@ -2544,22 +2767,30 @@ def confirm_plan(
 ) -> dict[str, Any]:
     """确认计划（可逆写 + 审计）：新版 confirmed 生效，其余 confirmed 版让位。
 
-    幂等（09 §4）：scope=plan:{plan_id}，同键重放直接返回 active 结果；
-    09 scope 原文含 cid 但 confirm 参数没有 cid，scope 退化为 plan_id（已记录）。
+    幂等（09 §4）：scope=plan:{project}:{plan_id}（防多工程 plan-v001 碰撞），
+    仅已绑定（bound is not None）重放返回 replayed=True；在途未绑定按并发 17 拒绝；
+    失败路径自动释放键，成功后绑定 plan_id。
     """
     if project is None:
         project = _resolve_plan_project(root, plan_id)
     path, payload = _load_plan(root, project, plan_id)
     status = str(payload.get("status"))
-    scope_key = f"plan:{plan_id}"
+    resolved_project = project or "workspace"
+    scope_key = f"plan:{resolved_project}:{plan_id}"
     # 与 api/tools 同口径：同键异体（换 project/plan_id）不能静默回放旧确认。
     fingerprint = jobs.request_fingerprint({"plan_id": plan_id, "project": project})
     if idempotency_key:
-        claimed, _bound = jobs.idempotency_lookup(
+        found, bound = jobs.idempotency_lookup(
             root, scope_key, idempotency_key, fingerprint=fingerprint
         )
-        if claimed:
+        if found and bound is not None:
             return {"plan_id": plan_id, "active": True, "replayed": True}
+        if found:
+            raise FtwError(
+                "同一幂等键的确认正在处理",
+                code=locks.CONCURRENT_EXIT,
+                hint="稍后重试，或换一个 Idempotency-Key",
+            )
     if status == PLAN_STATUS_SUPERSEDED:
         raise FtwError(
             f"计划 {plan_id} 已被更新版本取代，不能确认",
@@ -2570,37 +2801,46 @@ def confirm_plan(
         root, scope_key, idempotency_key, fingerprint=fingerprint
     ):
         raise FtwError(
-            "同一幂等键的确认正在处理", hint="稍后重试，或换一个 Idempotency-Key"
+            "同一幂等键的确认正在处理",
+            code=locks.CONCURRENT_EXIT,
+            hint="稍后重试，或换一个 Idempotency-Key",
         )
-    stamp = datetime.now(UTC).isoformat(timespec="seconds")
-    if status != PLAN_STATUS_CONFIRMED:
-        payload["status"] = PLAN_STATUS_CONFIRMED
-        _dump_plan(path, payload)
-    # active 交接：同目录其余 confirmed 版标 superseded（只可能有一份 active）
-    for other_path in plans_dir(root, project).glob("plan-v*.yaml"):
-        if other_path == path or not PLAN_NAME_PATTERN.match(other_path.stem):
-            continue
-        try:
-            other = yaml.safe_load(other_path.read_text(encoding="utf-8"))
-        except (OSError, yaml.YAMLError):
-            continue
-        if isinstance(other, dict) and other.get("status") == PLAN_STATUS_CONFIRMED:
-            other["status"] = PLAN_STATUS_SUPERSEDED
-            _dump_plan(other_path, other)
-    relative = path.relative_to(root).as_posix()
-    _append_plan_audit(
-        root,
-        project,
-        {
-            "ts": stamp,
-            "approved_at": stamp,
-            "action": "plan.confirm",
-            "actor": "human",
-            "plan_id": plan_id,
-            "path": relative,
-            "status": PLAN_STATUS_CONFIRMED,
-        },
-    )
+    try:
+        stamp = datetime.now(UTC).isoformat(timespec="seconds")
+        if status != PLAN_STATUS_CONFIRMED:
+            payload["status"] = PLAN_STATUS_CONFIRMED
+            _dump_plan(path, payload)
+        # active 交接：同目录其余 confirmed 版标 superseded（只可能有一份 active）
+        for other_path in plans_dir(root, project).glob("plan-v*.yaml"):
+            if other_path == path or not PLAN_NAME_PATTERN.match(other_path.stem):
+                continue
+            try:
+                other = yaml.safe_load(other_path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError):
+                continue
+            if isinstance(other, dict) and other.get("status") == PLAN_STATUS_CONFIRMED:
+                other["status"] = PLAN_STATUS_SUPERSEDED
+                _dump_plan(other_path, other)
+        relative = path.relative_to(root).as_posix()
+        _append_plan_audit(
+            root,
+            project,
+            {
+                "ts": stamp,
+                "approved_at": stamp,
+                "action": "plan.confirm",
+                "actor": "human",
+                "plan_id": plan_id,
+                "path": relative,
+                "status": PLAN_STATUS_CONFIRMED,
+            },
+        )
+    except BaseException:
+        if idempotency_key:
+            jobs.idempotency_release(root, scope_key, idempotency_key)
+        raise
+    if idempotency_key:
+        jobs.idempotency_bind(root, scope_key, idempotency_key, plan_id)
     return {"plan_id": plan_id, "active": True, "replayed": False}
 
 
