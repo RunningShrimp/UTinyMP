@@ -2,7 +2,7 @@ REQ: REQ-UX-003, REQ-UX-004
 
 # ADR-0023 可用模型权重导出、`ftflow up` 极简闭环与 `doctor --fix` 环境自举
 
-- 状态：草案 · 待评审（2026-12-03）
+- 状态：已接受（2026-12-03）
 - 决策者：rs + AI 审查
 - 影响范围：`src/ftflow/core/model_export.py`（新建）、`src/ftflow/core/doctor.py`（新建）、`src/ftflow/cli/main.py`（新增 `model export`、`up`、`doctor` 子命令）、`src/ftflow/core/export.py`（帮助文案澄清，语义不变）、`src/ftflow/adapters/llamafactory.py`（拼装 `llamafactory-cli export` 参数）
 - 相关：ADR-0001（子进程执行）、ADR-0003（生成物契约 G1–G5）、AGENTS §2.6 R1/R4/R5/R6/R7/R12、§3.3 #3（固定版本 CLI 调用引擎）、§6.7（生成物目录契约）

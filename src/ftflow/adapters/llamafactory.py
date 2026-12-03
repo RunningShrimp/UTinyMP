@@ -109,6 +109,36 @@ def train_argv(project_dir: Path, recipe: Path | None = None) -> list[str]:
     return [binary(), "train", str(target)]
 
 
+DEFAULT_EXPORT_TEMPLATE = "qwen"
+DEFAULT_EXPORT_SIZE_GB = 2
+DEFAULT_EXPORT_DEVICE = "auto"
+
+
+def render_export_recipe(
+    *,
+    model_path: str,
+    adapter_path: str,
+    export_dir: str,
+    template: str = DEFAULT_EXPORT_TEMPLATE,
+) -> dict[str, Any]:
+    """生成标准 LLaMA-Factory 权重合并导出 YAML 字典（ADR-0023 §1 / AGENTS §3.3 #3）。"""
+    return {
+        "model_name_or_path": model_path,
+        "adapter_name_or_path": adapter_path,
+        "template": template,
+        "finetuning_type": "lora",
+        "export_dir": export_dir,
+        "export_size": DEFAULT_EXPORT_SIZE_GB,
+        "export_device": DEFAULT_EXPORT_DEVICE,
+        "export_legacy_format": False,
+    }
+
+
+def export_command(recipe_path: Path) -> list[str]:
+    """返回固定版本引擎 CLI 权重合并导出命令：`llamafactory-cli export <recipe>`。"""
+    return [binary(), "export", str(recipe_path)]
+
+
 # 引擎 CLI 的欢迎横幅里版本号长这样：| Welcome to LLaMA Factory, version 0.9.5 |
 VERSION_PATTERN = re.compile(r"version\s+([0-9][0-9A-Za-z.+-]*)")
 

@@ -9,6 +9,7 @@ M0 只做骨架与校验；执行、蒸馏、远程等命令按模块 PRD 后续
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import sys
@@ -36,12 +37,14 @@ from ftflow.core import (
     audit,
     chat,
     confirm,
+    doctor,
     export,
     generator,
     hardware,
     importer,
     jobs,
     logs,
+    model_export,
     models,
     overview,
     registry,
@@ -53,10 +56,13 @@ from ftflow.core import (
 )
 from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import (
+    EXIT_APPROVAL,
     EXIT_CONFIG,
     EXIT_CONVERSATION_NOT_FOUND,
+    EXIT_FINGERPRINT,
     EXIT_INTERNAL,
     EXIT_LEAK,
+    EXIT_PREFLIGHT,
     EXIT_VERIFY,
     FtwError,
 )
@@ -279,9 +285,71 @@ def build_parser() -> argparse.ArgumentParser:
     p_import.add_argument("--format", default="", choices=["", "jsonl", "json", "csv"])
     p_import.add_argument("--from", dest="script", default="", help="已有训练脚本，包装成新工程")
 
-    p_export = add("export", "导出工程为可交付目录（不含数据与产物）")
+    p_export = add(
+        "export",
+        "导出可独立运行的工程代码骨架（不含数据集与模型权重；导出权重请用 ftflow model export）",
+    )
     p_export.add_argument("name", help="工程名")
     p_export.add_argument("--to", required=True, help="导出目标目录")
+
+    p_model = add("model", "模型资产：导出合并权重、GGUF 与 Ollama Modelfile")
+    model_sub = p_model.add_subparsers(dest="model_command", required=True)
+    p_model_export = model_sub.add_parser(
+        "export",
+        help="导出训练产出的可用模型权重（merged / gguf / ollama）",
+        parents=[common],
+    )
+    p_model_export.add_argument("name", help="工程名")
+    p_model_export.add_argument(
+        "--format",
+        dest="fmt",
+        choices=list(model_export.EXPORT_FORMATS),
+        default="merged",
+        help="导出格式：merged / gguf / ollama（默认 merged）",
+    )
+    p_model_export.add_argument("--adapter", default="", help="adapter 目录（默认取最新 exp-NNN）")
+    p_model_export.add_argument(
+        "--out", default=None, help="输出目录（默认 artifacts/exports/exp-NNN-<format>/）"
+    )
+    p_model_export.add_argument(
+        "--quant",
+        choices=list(model_export.QUANT_OPTIONS),
+        default="q4_k_m",
+        help="gguf/ollama 量化档位（默认 q4_k_m）",
+    )
+    p_model_export.add_argument(
+        "--ollama-name", default="", help="Ollama 模型名（仅 format=ollama 生效）"
+    )
+    p_model_export.add_argument(
+        "--register",
+        action="store_true",
+        help="format=ollama 时同时调用本机 ollama create 登记模型",
+    )
+    p_model_export.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="只打印导出计划与命令，不写入文件或启动子进程",
+    )
+
+    p_up = add("up", "一键编排：validate → select → data.build → audit → train（可选 --eval）")
+    p_up.add_argument("name", help="工程名")
+    p_up.add_argument("--target", default="", help="远端目标别名；缺省在本机执行")
+    p_up.add_argument("--eval", dest="run_eval", action="store_true", help="训练成功后自动运行评测")
+    p_up.add_argument(
+        "--dry-run", action="store_true", help="零副作用：只打印每步 run/skip 计划与等价单步 CLI"
+    )
+    p_up.add_argument(
+        "--yes", action="store_true", help="非交互环境确认远端高成本派发（R4 审批门）"
+    )
+
+    p_doctor = add("doctor", "环境体检与受 R4 审批保护的工作区自举修复")
+    p_doctor.add_argument("--target", default="", help="附加检查指定远端目标（别名）")
+    p_doctor.add_argument(
+        "--fix", action="store_true", help="对白名单内工作区目录/权限问题执行修复（需 --yes）"
+    )
+    p_doctor.add_argument(
+        "--yes", action="store_true", help="确认 --fix 变更计划（R4 审批门）"
+    )
 
     p_distill = add("distill", "教师蒸馏：估算/合成/监控/报告/打包")
     dsub = p_distill.add_subparsers(dest="distill_command", required=True)
@@ -1543,6 +1611,565 @@ def _cmd_export(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _cmd_model(args: argparse.Namespace) -> int:
+    if args.model_command == "export":
+        return _cmd_model_export(args)
+    raise FtwError(f"未知动作：{args.model_command}", hint="当前仅支持 ftflow model export")
+
+
+def _cmd_model_export(args: argparse.Namespace) -> int:
+    """导出可用模型权重（merged / gguf / ollama，ADR-0023 §1）。"""
+    root = _project_root()
+    out_dir = Path(args.out).expanduser() if args.out else None
+    result = model_export.export_model(
+        root,
+        args.name,
+        fmt=args.fmt,
+        adapter=args.adapter,
+        out_dir=out_dir,
+        quant=args.quant,
+        ollama_name=args.ollama_name,
+        register=bool(args.register),
+        dry_run=bool(args.dry_run),
+    )
+    if result.get("dry_run"):
+        lines = [
+            f"模型导出计划（dry-run，未写入）：{args.name}（{result['format']}）",
+            f"adapter：{result['adapter']}",
+            f"输出目录：{result['output_dir']}",
+            "将执行的命令：",
+            *[f"  $ {cmd}" for cmd in result.get("commands") or []],
+        ]
+        message = f"模型导出计划（dry-run）：{result['output_dir']}"
+    else:
+        lines = [
+            f"模型已导出：{result['output_dir']}（{result['format']}）",
+            f"adapter：{result['adapter']}",
+            f"清单：{result['manifest_path']}",
+        ]
+        if result.get("modelfile"):
+            lines.append(f"Modelfile：{result['modelfile']}")
+            lines.append(f"Ollama 登记命令：{result['ollama_command']}")
+        message = f"模型已导出：{result['output_dir']}"
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=message, data=result, lines=lines)
+    return EXIT_OK
+
+
+def _data_build_is_fresh(project_dir: Path, project: Any) -> bool:
+    """检查 datasets/validated/dataset.yaml 是否已存在且与当前源数据 sha256 一致。"""
+    meta_path = project_dir / "datasets" / "validated" / "dataset.yaml"
+    if not meta_path.is_file():
+        return False
+    try:
+        meta = yaml.safe_load(meta_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    hashes = meta.get("hashes")
+    if not isinstance(hashes, dict) or not hashes:
+        return False
+    source_rel = (
+        project.data.sources[0].path
+        if project.data.sources
+        else "datasets/source/raw.jsonl"
+    )
+    source_path = project_dir / source_rel
+    if not source_path.is_file():
+        return False
+    source_meta = meta.get("source")
+    recorded_sha = source_meta.get("sha256") if isinstance(source_meta, dict) else None
+    if isinstance(recorded_sha, str) and recorded_sha:
+        digest = hashlib.sha256()
+        with source_path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != recorded_sha:
+            return False
+    return all(
+        (project_dir / "datasets" / "validated" / f"{split}.jsonl").is_file()
+        for split in ("train", "valid", "test")
+    )
+
+
+def _up_step_plan(
+    project_dir: Path,
+    project: Any,
+    name: str,
+    target_alias: str,
+    run_eval: bool,
+) -> list[dict[str, str]]:
+    """构造 `ftflow up` 的确定性编排计划（只读，零副作用）。"""
+    step0 = project.training.steps[0] if project.training.steps else None
+    needs_select = step0 is not None and step0.precision is None
+    data_fresh = _data_build_is_fresh(project_dir, project)
+    select_cli = f"ftflow select {name} --apply" + (
+        f" --target {target_alias}" if target_alias else ""
+    )
+    train_cli = (
+        f"ftflow train {name} --target {target_alias}"
+        if target_alias
+        else f"ftflow train {name}"
+    )
+    step_precision = step0.precision if step0 else "-"
+    steps: list[dict[str, str]] = [
+        {
+            "step": "validate",
+            "action": "run",
+            "reason": "校验 project.yaml",
+            "cli": f"ftflow validate {name}",
+        },
+        {
+            "step": "select",
+            "action": "run" if needs_select else "skip",
+            "reason": (
+                "Spec 尚未选型（precision 为空），自动应用硬件推荐"
+                if needs_select
+                else f"Spec 已有显式配置（precision={step_precision}），保留不覆盖"
+            ),
+            "cli": select_cli,
+        },
+        {
+            "step": "data.build",
+            "action": "skip" if data_fresh else "run",
+            "reason": (
+                "datasets/validated/dataset.yaml 已存在且与源数据一致，幂等跳过"
+                if data_fresh
+                else "数据分片未就绪或源数据已更新，执行构建"
+            ),
+            "cli": f"ftflow run {name}",
+        },
+        {
+            "step": "audit",
+            "action": "run",
+            "reason": "R2 强制泄漏审计（require_splits=True）",
+            "cli": f"ftflow audit {name}",
+        },
+        {
+            "step": "train",
+            "action": "run",
+            "reason": f"向远端目标 {target_alias} 派发训练" if target_alias else "本机执行训练",
+            "cli": train_cli,
+        },
+        {
+            "step": "eval",
+            "action": "run" if run_eval else "skip",
+            "reason": "训练成功后执行基座 vs 微调评测" if run_eval else "未指定 --eval",
+            "cli": f"ftflow eval {name}",
+        },
+    ]
+    return steps
+
+
+def _confirm_remote_up(name: str, target_alias: str, *, yes: bool, as_json: bool) -> None:
+    """远端 GPU 派发命中 R4 审批门：非交互或 --json 必须带 --yes，否则退码 6。"""
+    if yes:
+        return
+    if as_json or not sys.stdin.isatty():
+        raise FtwError(
+            f"向远端目标 {target_alias} 派发训练命中 R4 审批门，需要确认",
+            code=EXIT_APPROVAL,
+            hint=f"确认成本后加 --yes 重跑：ftflow up {name} --target {target_alias} --yes",
+        )
+    sys.stderr.write(
+        f"即将向远端目标 {target_alias} 派发工程 {name} 训练任务（R4 高成本动作）。"
+        "输入 yes 继续："
+    )
+    sys.stderr.flush()
+    answer = sys.stdin.readline().strip().lower()
+    if answer not in confirm.AFFIRMATIONS:
+        raise FtwError(
+            f"已取消向远端目标 {target_alias} 派发训练",
+            code=EXIT_APPROVAL,
+            hint="如需继续请重新执行并输入 yes 或加 --yes",
+        )
+
+
+def _up_apply_select(root: Path, project_dir: Path, name: str, target_alias: str) -> dict[str, Any]:
+    chosen = generator.recommend_target(project_dir, target_alias or None)
+    hw_profile = hardware.profile(chosen, root)
+    recommendation = generator.project_recommendation(project_dir, hw_profile)
+    if not recommendation.choices:
+        raise FtwError(
+            "没有可写入的主推荐（task 不受支持或候选都放不下）",
+            code=EXIT_CONFIG,
+            hint=f"先执行 ftflow select {name} 查看推荐警告",
+        )
+    diff = generator.apply_recommendation(project_dir, recommendation.choices[0], chosen)
+    generator.save_recommend_card(
+        root,
+        name,
+        {
+            "project": name,
+            "target": chosen,
+            "applied": True,
+            **recommendation.model_dump(mode="json"),
+            "spec_diff": diff,
+        },
+    )
+    return {
+        "step": "select",
+        "status": "ok",
+        "target": chosen,
+        "changes": len(diff.get("changes") or []),
+    }
+
+
+def _cmd_up(args: argparse.Namespace) -> int:
+    """一键闭环编排：validate→select→data.build→audit→train（可选 --eval，ADR-0023）。"""
+    root = _project_root()
+    project_dir = _project_dir(args.name)
+    target_alias = str(args.target or "").strip()
+    val_errors = validate_project_file(project_dir / "project.yaml")
+    if val_errors:
+        raise FtwError(
+            f"Spec 校验失败：{val_errors[0]}",
+            code=EXIT_CONFIG,
+            hint=f"先执行 ftflow validate {args.name}",
+        )
+    project, _ = load_project(project_dir / "project.yaml")
+    plan = _up_step_plan(project_dir, project, args.name, target_alias, bool(args.run_eval))
+    if args.dry_run:
+        lines = [f"up 计划（dry-run，未执行）：{args.name}（目标 {target_alias or 'local'}）"]
+        for item in plan:
+            tag = "RUN " if item["action"] == "run" else "SKIP"
+            lines.append(f"  [{tag}] {item['step']:<11} {item['reason']}")
+            lines.append(f"         $ {item['cli']}")
+        _emit(
+            args.as_json,
+            ok=True,
+            code=EXIT_OK,
+            message=f"up 计划已生成（dry-run，未执行）：{args.name}",
+            data={
+                "project": args.name,
+                "dry_run": True,
+                "target": target_alias or "local",
+                "steps": plan,
+            },
+            lines=lines,
+        )
+        return EXIT_OK
+
+    plan_by_step = {item["step"]: item for item in plan}
+    executed: list[dict[str, Any]] = [{"step": "validate", "status": "ok"}]
+
+    if plan_by_step["select"]["action"] == "run":
+        executed.append(_up_apply_select(root, project_dir, args.name, target_alias))
+    else:
+        executed.append(
+            {"step": "select", "status": "skipped", "reason": plan_by_step["select"]["reason"]}
+        )
+
+    if plan_by_step["data.build"]["action"] == "run":
+        build_job = runner.run_build(root, project_dir, args.name)
+        build_code = build_job.exit_code if build_job.exit_code is not None else EXIT_INTERNAL
+        executed.append(
+            {
+                "step": "data.build",
+                "status": build_job.status,
+                "job_id": build_job.id,
+                "exit_code": build_code,
+            }
+        )
+        if build_code != EXIT_OK:
+            _emit(
+                args.as_json,
+                ok=False,
+                code=build_code,
+                message=f"up 在 data.build 失败（exit={build_code}）",
+                data={"project": args.name, "dry_run": False, "steps": executed},
+                lines=[f"data.build 失败（job {build_job.id}, exit={build_code}）"],
+            )
+            return build_code
+    else:
+        executed.append(
+            {
+                "step": "data.build",
+                "status": "skipped",
+                "reason": plan_by_step["data.build"]["reason"],
+            }
+        )
+
+    leakage = audit.audit_overlaps(project_dir, require_splits=True)
+    _write_json(project_dir / "reports" / "leakage.json", leakage)
+    if not leakage["ok"]:
+        raise FtwError(
+            str(leakage.get("message") or "无法核查评测集重叠"),
+            code=int(leakage.get("exit_code", EXIT_LEAK)),
+            hint="明细见 reports/leakage.json；修复数据分片重叠或缺失后重跑",
+        )
+    executed.append({"step": "audit", "status": "ok", "overlaps": 0})
+
+    train_succeeded_locally = False
+    if target_alias:
+        _confirm_remote_up(
+            args.name, target_alias, yes=bool(args.yes), as_json=bool(args.as_json)
+        )
+        deployed = orchestrate.deploy(root, args.name, target_alias)
+        executed.append(
+            {
+                "step": "train",
+                "status": "dispatched",
+                "target": target_alias,
+                "job_id": deployed.get("job_id"),
+            }
+        )
+    else:
+        train_job = runner.run_train(root, project_dir, args.name)
+        train_code = train_job.exit_code if train_job.exit_code is not None else EXIT_INTERNAL
+        executed.append(
+            {
+                "step": "train",
+                "status": train_job.status,
+                "job_id": train_job.id,
+                "exit_code": train_code,
+            }
+        )
+        if train_code != EXIT_OK:
+            _emit(
+                args.as_json,
+                ok=False,
+                code=train_code,
+                message=f"up 在 train 失败（exit={train_code}）",
+                data={"project": args.name, "dry_run": False, "steps": executed},
+                lines=[f"train 失败（job {train_job.id}, exit={train_code}）"],
+            )
+            return train_code
+        train_succeeded_locally = True
+
+    if args.run_eval:
+        if train_succeeded_locally:
+            eval_kind, eval_cmd, eval_argv = runner.describe_eval(project_dir)
+            eval_job = runner.execute(root, project_dir, args.name, eval_kind, eval_cmd, eval_argv)
+            eval_code = eval_job.exit_code if eval_job.exit_code is not None else EXIT_INTERNAL
+            executed.append(
+                {
+                    "step": "eval",
+                    "status": eval_job.status,
+                    "job_id": eval_job.id,
+                    "exit_code": eval_code,
+                }
+            )
+            if eval_code != EXIT_OK:
+                _emit(
+                    args.as_json,
+                    ok=False,
+                    code=eval_code,
+                    message=f"up 在 eval 失败（exit={eval_code}）",
+                    data={"project": args.name, "dry_run": False, "steps": executed},
+                    lines=[f"eval 失败（job {eval_job.id}, exit={eval_code}）"],
+                )
+                return eval_code
+        else:
+            executed.append(
+                {
+                    "step": "eval",
+                    "status": "skipped",
+                    "reason": "远端训练后台运行中，回收产物后再运行 ftflow eval",
+                }
+            )
+
+    lines = [f"up 完成：{args.name}（目标 {target_alias or 'local'}）"]
+    for row in executed:
+        suffix = f" ({row['job_id']})" if row.get("job_id") else ""
+        lines.append(f"  {row['step']:<11} {row['status']}{suffix}")
+    _emit(
+        args.as_json,
+        ok=True,
+        code=EXIT_OK,
+        message=f"up 完成：{args.name}",
+        data={
+            "project": args.name,
+            "dry_run": False,
+            "target": target_alias or "local",
+            "steps": executed,
+        },
+        lines=lines,
+    )
+    return EXIT_OK
+
+
+def _doctor_remote_checker(root: Path, alias: str) -> list[doctor.DoctorCheck]:
+    """组合根注入 core.doctor 的远端体检回调：连通、主机指纹、GPU 与 agent 版本。"""
+    checks: list[doctor.DoctorCheck] = []
+    try:
+        fingerprint = remote.ensure_host_key(root, alias, accept_new=False)
+    except remote.RemoteNotFound:
+        return [
+            doctor.DoctorCheck(
+                "remote_target",
+                False,
+                "error",
+                f"远程目标未登记：{alias}",
+                fix_cmd=f"ftflow target add {alias} --host <host>",
+            )
+        ]
+    except FtwError as exc:
+        check_id = "remote_host_key" if exc.code == EXIT_FINGERPRINT else "remote_ssh"
+        fix = (
+            f"ftflow target test {alias} --accept-new-host-key"
+            if exc.code == EXIT_FINGERPRINT
+            else f"ftflow target test {alias}"
+        )
+        return [doctor.DoctorCheck(check_id, False, "error", exc.message, fix_cmd=fix)]
+
+    checks.append(
+        doctor.DoctorCheck(
+            "remote_host_key",
+            True,
+            "info",
+            f"远端 {alias} 主机指纹已钉住（{fingerprint or 'ok'}）",
+        )
+    )
+    try:
+        info = remote.probe(root, alias)
+    except FtwError as exc:
+        checks.append(
+            doctor.DoctorCheck(
+                "remote_ssh",
+                False,
+                "error",
+                exc.message,
+                fix_cmd=f"ftflow target test {alias}",
+            )
+        )
+        return checks
+
+    checks.append(
+        doctor.DoctorCheck(
+            "remote_ssh",
+            True,
+            "info",
+            f"SSH 连通：{info['host']}（{info['system']}，{info['python']}）",
+        )
+    )
+    if info.get("gpu"):
+        checks.append(
+            doctor.DoctorCheck("remote_gpu", True, "info", f"远端 GPU 工具可用：{info['gpu']}")
+        )
+    else:
+        checks.append(
+            doctor.DoctorCheck(
+                "remote_gpu",
+                False,
+                "warn",
+                f"远端 {alias} 未检测到 nvidia-smi",
+                fix_cmd="检查远端机 NVIDIA 驱动",
+            )
+        )
+
+    try:
+        st = remote.status(root, alias)
+    except FtwError as exc:
+        checks.append(
+            doctor.DoctorCheck(
+                "remote_agent",
+                False,
+                "warn",
+                exc.message,
+                fix_cmd=f"ftflow target deploy {alias}",
+            )
+        )
+        return checks
+
+    if not st.get("installed", True):
+        checks.append(
+            doctor.DoctorCheck(
+                "remote_agent",
+                False,
+                "warn",
+                f"远端 {alias} 尚未安装 agent",
+                fix_cmd=f"ftflow target deploy {alias}",
+            )
+        )
+    elif st.get("running"):
+        ver = st.get("version") or "未知"
+        checks.append(
+            doctor.DoctorCheck(
+                "remote_agent",
+                True,
+                "info",
+                f"远端 agent 运行中（pid={st.get('pid')}, port={st.get('port')}, version={ver}）",
+            )
+        )
+    else:
+        checks.append(
+            doctor.DoctorCheck(
+                "remote_agent",
+                False,
+                "warn",
+                f"远端 {alias} agent 未运行",
+                fix_cmd=f"ftflow target deploy {alias}",
+            )
+        )
+    return checks
+
+
+def _doctor_lines(checks: list[doctor.DoctorCheck]) -> list[str]:
+    lines = [f"{'STATUS':<8}{'SEV':<7}{'ID':<22}DETAIL"]
+    for item in checks:
+        status = "OK" if item.ok else "FAIL"
+        lines.append(f"{status:<8}{item.severity:<7}{item.id:<22}{item.detail}")
+        if not item.ok and item.fix_cmd:
+            lines.append(f"  → 修复：{item.fix_cmd}")
+    return lines
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    """环境体检与受 R4 审批保护的自举修复（ADR-0023 §3）。"""
+    try:
+        root = _project_root()
+    except FtwError:
+        root = Path.cwd()
+    target = str(args.target or "").strip()
+    checks = doctor.run_checks(root, target=target)
+    if not args.fix:
+        has_error = any(not item.ok and item.severity == "error" for item in checks)
+        code = EXIT_PREFLIGHT if has_error else EXIT_OK
+        _emit(
+            args.as_json,
+            ok=not has_error,
+            code=code,
+            message="环境体检发现阻塞项" if has_error else "环境体检通过",
+            data={
+                "ok": not has_error,
+                "root": str(root),
+                "target": target or None,
+                "checks": [item.to_dict() for item in checks],
+            },
+            lines=_doctor_lines(checks),
+        )
+        return code
+
+    fix_plan = doctor.plan_fixes(root, checks)
+    if fix_plan and not args.as_json:
+        print(f"待执行修复计划（{len(fix_plan)} 项）：")
+        for item in fix_plan:
+            print(f"  - [{item['check_id']}] {item['description']}（{item['command']}）")
+    result = doctor.apply_fixes(root, checks, yes=bool(args.yes), target=args.target)
+    applied = result.get("applied") or []
+    lines = [f"doctor --fix 完成：执行 {len(applied)} 项修复"]
+    for entry in applied:
+        lines.append(
+            f"  [{entry['check_id']}] {entry['action']} "
+            f"{entry['target']} (exit={entry['exit_code']})"
+        )
+    if applied:
+        lines.append(f"审计记录：{result['audit_path']}")
+    else:
+        lines.append("没有需要自动修复的白名单项")
+    code = EXIT_OK if result.get("ok") else EXIT_PREFLIGHT
+    _emit(
+        args.as_json,
+        ok=bool(result.get("ok")),
+        code=code,
+        message=f"环境修复完成（{len(applied)} 项）",
+        data={**result, "plan": fix_plan},
+        lines=lines,
+    )
+    return code
+
+
 def _cmd_deploy(args: argparse.Namespace) -> int:
     args.action = "deploy"
     return _cmd_remote(args)
@@ -2430,6 +3057,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     orchestrate.register_local_executor(service.start_detached)
+    doctor.register_remote_checker(_doctor_remote_checker)
     args = build_parser().parse_args(argv)
     handlers = {
         "init": _cmd_init,
@@ -2454,6 +3082,9 @@ def main(argv: list[str] | None = None) -> int:
         "deploy": _cmd_deploy,
         "import": _cmd_import,
         "export": _cmd_export,
+        "model": _cmd_model,
+        "up": _cmd_up,
+        "doctor": _cmd_doctor,
         "distill": _cmd_distill,
         "web": _cmd_web,
         "audit": _cmd_audit,

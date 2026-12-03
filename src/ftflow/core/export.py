@@ -1,11 +1,13 @@
-"""导出工程：把生成物拷成可交付目录（US-GEN-001 / DELIV-001）。
+"""导出工程代码骨架：把生成物拷成可交付目录（US-GEN-001 / DELIV-001，ADR-0023）。
 
-导出的是「代码资产」，不是数据与产物：datasets/ artifacts/ experiments/ reports/
-与 distill 的缓存、轨迹都不进包（AGENTS R12）；distill/teacher.yaml 与 prompts/
-是配置，随工程走。导出后目录里不 import ftflow，
+与 `core/model_export.py` 的「模型权重导出（merged / gguf / ollama）」职责明确区隔：
+本模块仅导出「工程代码骨架（不含数据与权重）」，按 AGENTS R12 显式排除
+datasets/、artifacts/、experiments/、reports/ 与 distill 的缓存及轨迹；
+distill/teacher.yaml 与 prompts/ 属于配置，随工程走。导出后目录里不 import ftflow，
 拷到干净机器上 `pip install -r requirements.txt && bash launch.sh` 能跑（G1–G5）。
 
 导出是复制，不是移动：源工程原样保留。包内不含 .git，交付方自己开版本库。
+若要导出训练产出的合并权重、GGUF 或 Ollama Modelfile，请使用 `core/model_export.py`。
 """
 
 from __future__ import annotations
