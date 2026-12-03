@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import hashlib
 import json
@@ -16,7 +17,8 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -34,9 +36,31 @@ SNAPSHOT_PREFIX = "v"
 PROJECT_YAML = "project.yaml"
 WRAPPER_META = "train/wrapper.json"
 ENV_EXAMPLE = ".env.example"
-ALIASES = {
+SUPPORTED_FORMATS = ("jsonl", "json", "csv")
+MAPPING_KEYS = frozenset({"prompt", "response", "system"})
+CHAT_FIELDS = ("messages", "conversations")
+READ_CHUNK_BYTES = 64 * 1024
+MAX_LINE_BYTES = 1024 * 1024
+MAX_JSON_FILE_BYTES = 100 * 1024 * 1024
+MAX_JSON_DEPTH = 32
+PREVIEW_DEFAULT_MAX_ROWS = 20
+PREVIEW_MAX_ROWS_LIMIT = 200
+PREVIEW_MAX_CELL_CHARS = 200
+PREVIEW_MAX_NESTED_ITEMS = 20
+PREVIEW_MAX_NESTED_KEYS = 50
+ALIASES: dict[str, tuple[str, ...]] = {
     "prompt": ("prompt", "instruction", "question", "input", "问题", "提问", "用户输入"),
     "response": ("response", "output", "answer", "completion", "答案", "回答", "回复"),
+    "system": (
+        "system",
+        "system_prompt",
+        "sys",
+        "系统",
+        "系统提示",
+        "系统提示词",
+        "系统设定",
+        "角色设定",
+    ),
 }
 SHAREGPT_ROLES = {
     "human": "user",
@@ -128,6 +152,32 @@ if __name__ == "__main__":
 '''
 
 
+@dataclass(frozen=True)
+class UploadPreview:
+    """上传文件预览结果：供前端展示样例行与自动推荐列映射（ADR-0022）。"""
+
+    format: str
+    detected_format: str
+    size_bytes: int
+    columns: list[str]
+    suggested_mapping: dict[str, str | None]
+    preview_rows: list[dict[str, Any]]
+    warnings: list[str]
+    sample_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "format": self.format,
+            "detected_format": self.detected_format,
+            "size_bytes": self.size_bytes,
+            "columns": list(self.columns),
+            "suggested_mapping": dict(self.suggested_mapping),
+            "preview_rows": list(self.preview_rows),
+            "warnings": list(self.warnings),
+            "sample_count": self.sample_count,
+        }
+
+
 def _pick(row: dict[str, Any], field: str) -> str | None:
     for key in ALIASES[field]:
         value = row.get(key)
@@ -156,8 +206,80 @@ def _normalize_conversations(conversations: Any) -> dict[str, Any] | None:
     return {"messages": mapped}
 
 
-def normalize(row: dict[str, Any]) -> dict[str, Any]:
-    """统一成 messages；兼容 messages、ShareGPT conversations、Alpaca 及中文问答列名。"""
+def _validate_column_mapping(mapping: Mapping[str, str]) -> dict[str, str]:
+    """校验显式列映射配置：必须含非空 prompt/response，可选 system。"""
+    unknown = sorted(key for key in mapping if key not in MAPPING_KEYS)
+    if unknown:
+        raise FtwError(
+            f"列映射包含不支持的目标字段：{', '.join(unknown)}",
+            code=EXIT_PARSE,
+            hint="只允许指定 prompt、response 与可选的 system",
+        )
+    cleaned: dict[str, str] = {}
+    for required in ("prompt", "response"):
+        column = mapping.get(required)
+        if not isinstance(column, str) or not column.strip():
+            raise FtwError(
+                f"列映射缺少必填字段：{required}",
+                code=EXIT_PARSE,
+                hint="请同时指定非空的 prompt 与 response 列名",
+            )
+        cleaned[required] = column
+    raw_system: Any = mapping.get("system")
+    if raw_system is not None:
+        if not isinstance(raw_system, str):
+            raise FtwError("列映射字段 system 必须是列名字符串", code=EXIT_PARSE)
+        if raw_system.strip():
+            cleaned["system"] = raw_system
+    return cleaned
+
+
+def _extract_mapped_text(row: dict[str, Any], column: str, role: str) -> str:
+    if column not in row:
+        raise ValueError(f"缺少映射列 {role} 对应的字段 {column!r}")
+    value = row.get(column)
+    if value is None:
+        raise ValueError(f"映射列 {role}（字段 {column!r}）为空")
+    if not isinstance(value, str):
+        raise ValueError(f"映射列 {role}（字段 {column!r}）必须是文本")
+    text = value.strip()
+    if not text:
+        raise ValueError(f"映射列 {role}（字段 {column!r}）为空")
+    return text
+
+
+def _normalize_mapped(row: dict[str, Any], mapping: Mapping[str, str]) -> dict[str, Any]:
+    """按显式列映射强制抽取 system/user/assistant，缺列或空值直接拒行。"""
+    prompt_col = mapping.get("prompt")
+    response_col = mapping.get("response")
+    if not isinstance(prompt_col, str) or not prompt_col.strip():
+        raise ValueError("列映射缺少必填字段 prompt")
+    if not isinstance(response_col, str) or not response_col.strip():
+        raise ValueError("列映射缺少必填字段 response")
+    prompt = _extract_mapped_text(row, prompt_col, "prompt")
+    response = _extract_mapped_text(row, response_col, "response")
+    messages: list[dict[str, str]] = []
+    system_col = mapping.get("system")
+    if isinstance(system_col, str) and system_col.strip():
+        if system_col not in row:
+            raise ValueError(f"缺少映射列 system 对应的字段 {system_col!r}")
+        raw_system = row.get(system_col)
+        if raw_system is not None:
+            if not isinstance(raw_system, str):
+                raise ValueError(f"映射列 system（字段 {system_col!r}）必须是文本")
+            if raw_system.strip():
+                messages.append({"role": "system", "content": raw_system.strip()})
+    messages.append({"role": "user", "content": prompt})
+    messages.append({"role": "assistant", "content": response})
+    return {"messages": messages}
+
+
+def normalize(
+    row: dict[str, Any], *, mapping: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """统一成 messages；支持显式列映射，默认兼容 messages、ShareGPT、Alpaca 及中文别名。"""
+    if mapping is not None:
+        return _normalize_mapped(row, mapping)
     messages = row.get("messages")
     if isinstance(messages, list) and messages:
         roles = {message.get("role") for message in messages if isinstance(message, dict)}
@@ -190,28 +312,169 @@ def normalize(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    with path.open("r", encoding="utf-8") as handle:
-        for number, raw_line in enumerate(handle, 1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError as exc:
+def _check_chunk_line_lengths(
+    filename: str,
+    chunk: bytes,
+    carry: int,
+    line_number: int,
+    max_line_bytes: int,
+) -> tuple[int, int]:
+    parts = chunk.split(b"\n")
+    for index, part in enumerate(parts):
+        length = carry + len(part) if index == 0 else len(part)
+        if length > max_line_bytes:
+            raise FtwError(
+                f"{filename}:{line_number} 单行长度超过上限（{max_line_bytes} 字节）",
+                code=EXIT_PARSE,
+                hint="请拆分过长记录或检查文件是否缺少换行符",
+            )
+        if index < len(parts) - 1:
+            line_number += 1
+    last_len = carry + len(parts[0]) if len(parts) == 1 else len(parts[-1])
+    return last_len, line_number
+
+
+def _validate_text_stream(path: Path, *, max_line_bytes: int | None = None) -> None:
+    """流式校验文件为合法 UTF-8 且不含空字节 \\x00；可选限制单行字节长度（AGENTS §2.4）。"""
+    decoder = codecs.getincrementaldecoder("utf-8")()
+    carry = 0
+    line_number = 1
+    try:
+        with path.open("rb") as handle:
+            while True:
+                chunk = handle.read(READ_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if b"\x00" in chunk:
+                    raise FtwError(
+                        f"{path.name} 包含非法空字节（疑似二进制文件）",
+                        code=EXIT_PARSE,
+                        hint="请上传纯文本 UTF-8 格式的 .jsonl / .json / .csv 文件",
+                    )
+                if max_line_bytes is not None:
+                    carry, line_number = _check_chunk_line_lengths(
+                        path.name, chunk, carry, line_number, max_line_bytes
+                    )
+                decoder.decode(chunk, final=False)
+            decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise FtwError(
+            f"{path.name} 不是合法 UTF-8 文本：{exc.reason}",
+            code=EXIT_PARSE,
+            hint="请先将文件转为 UTF-8 编码后重试",
+        ) from exc
+
+
+def _check_string_limit(text: str, max_bytes: int, label: str) -> None:
+    if len(text) * 4 > max_bytes and len(text.encode("utf-8")) > max_bytes:
+        raise FtwError(f"{label}长度超过上限（{max_bytes} 字节）", code=EXIT_PARSE)
+
+
+def _check_json_structure(
+    value: Any,
+    *,
+    max_depth: int = MAX_JSON_DEPTH,
+    max_string_bytes: int = MAX_LINE_BYTES,
+) -> None:
+    """迭代校验 JSON 嵌套深度与字符串长度，防深层嵌套与单值内存炸弹（AGENTS §2.4）。"""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise FtwError(
+                f"JSON 嵌套深度超过上限（{max_depth} 层）",
+                code=EXIT_PARSE,
+                hint="检查数据源是否包含异常深层嵌套结构",
+            )
+        if isinstance(current, dict):
+            for key, child in current.items():
+                if isinstance(key, str):
+                    _check_string_limit(key, max_string_bytes, "JSON 键")
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+                elif isinstance(child, str):
+                    _check_string_limit(child, max_string_bytes, "JSON 字符串")
+        elif isinstance(current, list):
+            for child in current:
+                if isinstance(child, (dict, list)):
+                    stack.append((child, depth + 1))
+                elif isinstance(child, str):
+                    _check_string_limit(child, max_string_bytes, "JSON 字符串")
+
+
+def _iter_bounded_lines(
+    path: Path, *, max_line_bytes: int = MAX_LINE_BYTES
+) -> Iterator[tuple[int, str]]:
+    """逐行流式读取并校验单行上限、空字节与 UTF-8 编码。"""
+    with path.open("rb") as handle:
+        number = 0
+        while True:
+            raw = handle.readline(max_line_bytes + 1)
+            if not raw:
+                break
+            number += 1
+            if len(raw) > max_line_bytes:
                 raise FtwError(
-                    f"{path.name}:{number} JSON 解析失败：{exc.msg}", code=EXIT_PARSE
+                    f"{path.name}:{number} 单行长度超过上限（{max_line_bytes} 字节）",
+                    code=EXIT_PARSE,
+                    hint="请拆分过长记录或检查文件是否缺少换行符",
+                )
+            if b"\x00" in raw:
+                raise FtwError(
+                    f"{path.name}:{number} 包含非法空字节（疑似二进制文件）",
+                    code=EXIT_PARSE,
+                    hint="请上传纯文本 UTF-8 格式的数据文件",
+                )
+            encoding = "utf-8-sig" if number == 1 else "utf-8"
+            try:
+                yield number, raw.decode(encoding)
+            except UnicodeDecodeError as exc:
+                raise FtwError(
+                    f"{path.name}:{number} 不是合法 UTF-8 文本：{exc.reason}",
+                    code=EXIT_PARSE,
+                    hint="请先将文件转为 UTF-8 编码后重试",
                 ) from exc
-            if not isinstance(row, dict):
-                raise FtwError(f"{path.name}:{number} 每行必须是 JSON 对象", code=EXIT_PARSE)
-            yield row
+
+
+def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
+    for number, raw_line in _iter_bounded_lines(path):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise FtwError(
+                f"{path.name}:{number} JSON 解析失败：{exc.msg}", code=EXIT_PARSE
+            ) from exc
+        except RecursionError as exc:
+            raise FtwError(
+                f"{path.name}:{number} JSON 嵌套深度超过上限（{MAX_JSON_DEPTH} 层）",
+                code=EXIT_PARSE,
+            ) from exc
+        if not isinstance(row, dict):
+            raise FtwError(f"{path.name}:{number} 每行必须是 JSON 对象", code=EXIT_PARSE)
+        _check_json_structure(row)
+        yield row
 
 
 def _iter_json(path: Path) -> Iterator[dict[str, Any]]:
+    size = path.stat().st_size
+    if size > MAX_JSON_FILE_BYTES:
+        raise FtwError(
+            f"{path.name} 文件体积超过上限（{MAX_JSON_FILE_BYTES} 字节）",
+            code=EXIT_PARSE,
+        )
+    _validate_text_stream(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         raise FtwError(f"{path.name} 不是合法 JSON：{exc.msg}", code=EXIT_PARSE) from exc
+    except RecursionError as exc:
+        raise FtwError(
+            f"{path.name} JSON 嵌套深度超过上限（{MAX_JSON_DEPTH} 层）", code=EXIT_PARSE
+        ) from exc
+    _check_json_structure(data)
     if isinstance(data, dict):
         data = [data]
     if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
@@ -220,11 +483,14 @@ def _iter_json(path: Path) -> Iterator[dict[str, Any]]:
 
 
 def _iter_csv(path: Path) -> Iterator[dict[str, Any]]:
-    with path.open(encoding="utf-8-sig", newline="") as handle:
-        reader = csv.DictReader(handle)
+    lines = (line for _, line in _iter_bounded_lines(path))
+    reader = csv.DictReader(lines)
+    try:
         if not reader.fieldnames:
             raise FtwError(f"{path.name} 没有表头", code=EXIT_PARSE)
         yield from reader
+    except csv.Error as exc:
+        raise FtwError(f"{path.name} CSV 解析失败：{exc}", code=EXIT_PARSE) from exc
 
 
 def detect(path: Path) -> str:
@@ -236,6 +502,186 @@ def detect(path: Path) -> str:
     if suffix == ".csv":
         return "csv"
     raise FtwError(f"不认识的格式：{suffix or '无后缀'}", hint="用 --format jsonl|json|csv 指定")
+
+
+def _resolve_format(path: Path, fmt: str | None) -> str:
+    if fmt is None:
+        return detect(path)
+    normalized = fmt.strip().lower()
+    if normalized not in SUPPORTED_FORMATS:
+        raise FtwError(
+            f"不支持的格式：{fmt}",
+            code=EXIT_PARSE,
+            hint="仅支持 jsonl / json / csv",
+        )
+    return normalized
+
+
+def _truncate_preview_value(value: Any, *, max_chars: int = PREVIEW_MAX_CELL_CHARS) -> Any:
+    """递归截断预览单元格中的长文本与超大容器，保证前端展示安全。"""
+    if isinstance(value, str):
+        return value if len(value) <= max_chars else value[:max_chars] + "…"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, dict):
+        items = list(value.items())[:PREVIEW_MAX_NESTED_KEYS]
+        return {str(k): _truncate_preview_value(v, max_chars=max_chars) for k, v in items}
+    if isinstance(value, list):
+        truncated = [
+            _truncate_preview_value(item, max_chars=max_chars)
+            for item in value[:PREVIEW_MAX_NESTED_ITEMS]
+        ]
+        if len(value) > PREVIEW_MAX_NESTED_ITEMS:
+            truncated.append("…")
+        return truncated
+    rendered = str(value)
+    return rendered if len(rendered) <= max_chars else rendered[:max_chars] + "…"
+
+
+def _sample_csv(path: Path, max_rows: int) -> tuple[list[str], list[dict[str, Any]], list[str]]:
+    columns: list[str] = []
+    seen: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    lines = (line for _, line in _iter_bounded_lines(path))
+    reader = csv.DictReader(lines)
+    try:
+        fieldnames = reader.fieldnames
+        if not fieldnames:
+            raise FtwError(f"{path.name} 没有表头", code=EXIT_PARSE)
+        for field in fieldnames:
+            if isinstance(field, str) and field and field not in seen:
+                seen.add(field)
+                columns.append(field)
+        has_extra = False
+        for row in reader:
+            if None in row:
+                has_extra = True
+            rows.append({str(k): v for k, v in row.items() if k is not None})
+            if len(rows) >= max_rows:
+                break
+        if has_extra:
+            warnings.append("部分行的列数超出表头，多余列已忽略")
+    except csv.Error as exc:
+        raise FtwError(f"{path.name} CSV 解析失败：{exc}", code=EXIT_PARSE) from exc
+    return columns, rows, warnings
+
+
+def _sample_structured(
+    path: Path, fmt: str, max_rows: int
+) -> tuple[list[str], list[dict[str, Any]], list[str]]:
+    columns: list[str] = []
+    seen: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    iterator = _iter_jsonl(path) if fmt == "jsonl" else _iter_json(path)
+    for row in iterator:
+        for key in row:
+            name = str(key)
+            if name not in seen:
+                seen.add(name)
+                columns.append(name)
+        rows.append(row)
+        if len(rows) >= max_rows:
+            break
+    return columns, rows, []
+
+
+def _match_alias_column(
+    columns: list[str], aliases: tuple[str, ...], used: set[str]
+) -> str | None:
+    lower_map = {col.strip().lower(): col for col in columns if col not in used}
+    for alias in aliases:
+        if alias in columns and alias not in used:
+            return alias
+        matched = lower_map.get(alias.lower())
+        if matched is not None:
+            return matched
+    return None
+
+
+def _infer_preview_schema(
+    columns: list[str], rows: list[dict[str, Any]]
+) -> tuple[str, dict[str, str | None], list[str]]:
+    """根据列名与采样行判断数据形态（chat/tabular）并推荐列映射。"""
+    warnings: list[str] = []
+    if not rows:
+        warnings.append("文件没有可预览的数据行")
+    is_chat = any(
+        field in columns and any(isinstance(row.get(field), list) for row in rows)
+        for field in CHAT_FIELDS
+    )
+    if is_chat:
+        suggested: dict[str, str | None] = {"prompt": None, "response": None, "system": None}
+        invalid = 0
+        first_reason = ""
+        for row in rows:
+            try:
+                normalize(row)
+            except ValueError as exc:
+                invalid += 1
+                if not first_reason:
+                    first_reason = str(exc)
+        if invalid:
+            warnings.append(f"采样中发现 {invalid} 行对话格式不完整（首条：{first_reason}）")
+        return "chat", suggested, warnings
+
+    used: set[str] = set()
+    suggested = {}
+    for role in ("prompt", "response", "system"):
+        matched = _match_alias_column(columns, ALIASES[role], used)
+        suggested[role] = matched
+        if matched is not None:
+            used.add(matched)
+    if suggested["prompt"] is None and suggested["response"] is None:
+        warnings.append("未能自动识别提问列（prompt）与回答列（response），请手动指定列映射")
+    elif suggested["prompt"] is None:
+        warnings.append("未能自动识别提问列（prompt），请手动指定列映射")
+    elif suggested["response"] is None:
+        warnings.append("未能自动识别回答列（response），请手动指定列映射")
+    if (
+        "instruction" in columns
+        and "input" in columns
+        and any(isinstance(r.get("input"), str) and r["input"].strip() for r in rows)
+    ):
+        warnings.append("检测到 instruction 与 input 两列；不指定列映射时默认会合并两列作为提问")
+    return "tabular", suggested, warnings
+
+
+def preview_upload(
+    path: Path, *, fmt: str | None = None, max_rows: int = PREVIEW_DEFAULT_MAX_ROWS
+) -> dict[str, Any]:
+    """安全校验并预览上传的数据文件，返回列名、推荐映射与截断样例行（ADR-0022）。"""
+    if not path.is_file():
+        raise FtwError(f"数据源不存在：{path}", code=EXIT_SOURCE)
+    if max_rows < 1 or max_rows > PREVIEW_MAX_ROWS_LIMIT:
+        raise FtwError(
+            f"预览行数必须在 1 到 {PREVIEW_MAX_ROWS_LIMIT} 之间：{max_rows}",
+            code=EXIT_PARSE,
+        )
+    resolved_fmt = _resolve_format(path, fmt)
+    if resolved_fmt in ("jsonl", "csv"):
+        _validate_text_stream(path, max_line_bytes=MAX_LINE_BYTES)
+        if resolved_fmt == "csv":
+            columns, rows, sample_warnings = _sample_csv(path, max_rows)
+        else:
+            columns, rows, sample_warnings = _sample_structured(path, resolved_fmt, max_rows)
+    else:
+        columns, rows, sample_warnings = _sample_structured(path, resolved_fmt, max_rows)
+    detected_format, suggested, schema_warnings = _infer_preview_schema(columns, rows)
+    preview_rows = [
+        {str(k): _truncate_preview_value(v) for k, v in row.items()} for row in rows
+    ]
+    warnings = list(dict.fromkeys([*sample_warnings, *schema_warnings]))
+    return UploadPreview(
+        format=resolved_fmt,
+        detected_format=detected_format,
+        size_bytes=path.stat().st_size,
+        columns=columns,
+        suggested_mapping=suggested,
+        preview_rows=preview_rows,
+        warnings=warnings,
+        sample_count=len(preview_rows),
+    ).to_dict()
 
 
 def _write_yaml_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -315,13 +761,15 @@ def snapshot_raw(project_dir: Path) -> str | None:
     return f"{SOURCE_DIR}/{folder.name}/{TARGET}"
 
 
-def _find_registered(project_dir: Path, digest: str) -> dict[str, Any] | None:
+def _find_registered(
+    project_dir: Path, digest: str, mapping: dict[str, str] | None = None
+) -> dict[str, Any] | None:
     for item in read_sources_lock(project_dir):
         # kind=collected 是收集来的来源（Agent 的 collect），不是导入目标；
         # 拿它当「已导入」会让新文件永远进不了 raw.jsonl。
         if item.get("kind") == "collected":
             continue
-        if item.get("sha256") == digest:
+        if item.get("sha256") == digest and item.get("mapping") == mapping:
             return item
     return None
 
@@ -403,73 +851,101 @@ def _duplicate_report(source: Path, known: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_import(project_dir: Path, source: Path, fmt: str | None = None) -> dict[str, Any]:
-    """导入外部数据到 datasets/source/raw.jsonl，并登记来源。
-
-    覆盖前先给旧数据留快照；同一文件再导一次不重复拷贝（US-DATA-001）。
-    """
-    if not source.is_file():
-        raise FtwError(f"数据源不存在：{source}", code=EXIT_SOURCE)
-    source_digest = _sha256_file(source)
-    known = _find_registered(project_dir, source_digest)
-    if known is not None:
-        return _duplicate_report(source, known)
-
-    fmt = fmt or detect(source)
-    rows = {"jsonl": _iter_jsonl, "json": _iter_json, "csv": _iter_csv}[fmt](source)
-
-    target = project_dir / SOURCE_DIR / TARGET
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temp = target.with_suffix(target.suffix + ".tmp")
+def _stream_import_rows(
+    rows: Iterator[dict[str, Any]],
+    temp: Path,
+    *,
+    offset: int,
+    mapping: dict[str, str] | None,
+) -> tuple[int, int, list[dict[str, Any]], str]:
+    """流式逐行转换并写入临时文件，返回 (成功数, 拒绝数, 坏行样例, 产物 sha256)。"""
     good_count = 0
     rejected_count = 0
     rejected_samples: list[dict[str, Any]] = []
     digest = hashlib.sha256()
-    offset = 1 if fmt == "csv" else 0  # CSV 首行是表头
+    with temp.open("w", encoding="utf-8") as handle:
+        for number, row in enumerate(rows, 1):
+            try:
+                normalized = normalize(row, mapping=mapping)
+            except ValueError as exc:
+                rejected_count += 1
+                if len(rejected_samples) < 20:
+                    rejected_samples.append({"line": number + offset, "reason": str(exc)})
+                continue
+            line = json.dumps(normalized, ensure_ascii=False) + "\n"
+            handle.write(line)
+            digest.update(line.encode("utf-8"))
+            good_count += 1
+    return good_count, rejected_count, rejected_samples, digest.hexdigest()
+
+
+def run_import(
+    project_dir: Path,
+    source: Path,
+    fmt: str | None = None,
+    *,
+    mapping: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """导入外部数据到 datasets/source/raw.jsonl，并登记来源。
+
+    覆盖前先给旧数据留快照；同一文件再导一次不重复拷贝（US-DATA-001）。
+    支持可选显式列映射 `mapping`（ADR-0022），未传时沿用自动识别。
+    """
+    if not source.is_file():
+        raise FtwError(f"数据源不存在：{source}", code=EXIT_SOURCE)
+    clean_mapping = _validate_column_mapping(mapping) if mapping is not None else None
+    source_digest = _sha256_file(source)
+    known = _find_registered(project_dir, source_digest, mapping=clean_mapping)
+    if known is not None:
+        return _duplicate_report(source, known)
+
+    resolved_fmt = _resolve_format(source, fmt)
+    rows = {"jsonl": _iter_jsonl, "json": _iter_json, "csv": _iter_csv}[resolved_fmt](source)
+
+    target = project_dir / SOURCE_DIR / TARGET
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temp = target.with_suffix(target.suffix + ".tmp")
+    offset = 1 if resolved_fmt == "csv" else 0  # CSV 首行是表头
     try:
-        with temp.open("w", encoding="utf-8") as handle:
-            for number, row in enumerate(rows, 1):
-                try:
-                    normalized = normalize(row)
-                except ValueError as exc:
-                    rejected_count += 1
-                    if len(rejected_samples) < 20:
-                        rejected_samples.append({"line": number + offset, "reason": str(exc)})
-                    continue
-                line = json.dumps(normalized, ensure_ascii=False) + "\n"
-                handle.write(line)
-                digest.update(line.encode("utf-8"))
-                good_count += 1
+        good_count, rejected_count, rejected_samples, digest_hex = _stream_import_rows(
+            rows, temp, offset=offset, mapping=clean_mapping
+        )
         if good_count == 0:
             temp.unlink(missing_ok=True)
-            raise FtwError(
-                f"没有可导入的行：{rejected_count} 行被拒",
-                code=EXIT_PARSE,
-                hint="检查 prompt/response 字段或 messages 角色",
+            detail = rejected_samples[0]["reason"] if rejected_samples else ""
+            hint = (
+                f"检查列映射 {clean_mapping} 是否与数据列名一致"
+                if clean_mapping
+                else "检查 prompt/response 字段或 messages 角色"
             )
+            message = f"没有可导入的行：{rejected_count} 行被拒"
+            if detail:
+                message = f"{message}（首条原因：{detail}）"
+            raise FtwError(message, code=EXIT_PARSE, hint=hint)
         snapshot = snapshot_raw(project_dir)
         os.replace(temp, target)
     except BaseException:
         temp.unlink(missing_ok=True)
         raise
 
-    digest_hex = digest.hexdigest()
-    entry = {
+    entry: dict[str, Any] = {
         "id": "raw",
         "type": "local",
         "path": f"{SOURCE_DIR}/{TARGET}",
         "origin": str(source),
-        "format": fmt,
+        "format": resolved_fmt,
         "size": source.stat().st_size,
         "sha256": source_digest,
         "rows": good_count,
         "registered_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    if clean_mapping is not None:
+        entry["mapping"] = clean_mapping
     _register(project_dir, entry, snapshot)
     write_project_sources(project_dir, f"{SOURCE_DIR}/{TARGET}")
-    report = {
+    report: dict[str, Any] = {
         "source": str(source),
-        "format": fmt,
+        "format": resolved_fmt,
         "target": f"{SOURCE_DIR}/{TARGET}",
         "rows": good_count,
         "rejected": rejected_count,
@@ -481,6 +957,8 @@ def run_import(project_dir: Path, source: Path, fmt: str | None = None) -> dict[
         "status": "imported",
         "imported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    if clean_mapping is not None:
+        report["mapping"] = clean_mapping
     (target.parent / REPORT).write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )

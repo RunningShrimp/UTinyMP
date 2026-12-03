@@ -25,6 +25,7 @@ from ftflow.api import (
     routes_code,
     routes_data,
     routes_ops,
+    routes_playground,
     routes_projects,
     routes_targets,
 )
@@ -36,6 +37,7 @@ from ftflow.api.common import (
     CORRELATION_ID_VAR,
     DATA_PROBLEM_MAP,
     DEFAULT_PAGE_SIZE,
+    EXIT_CODE_PROBLEM_MAP,
     IDEMPOTENCY_MAX_CHARS,
     JOB_TERMINAL_EVENTS,
     LOG_PING_SECONDS,
@@ -52,6 +54,7 @@ from ftflow.api.common import (
     AppContext,
     conflict_problem,
     data_problem,
+    ftw_problem_response,
     idempotent_lookup,
     logger,
     problem_body,
@@ -74,6 +77,7 @@ from ftflow.api.routes_code import (
 )
 from ftflow.api.routes_data import (
     AuditRunRequest,
+    DataImportRequest,
     DatasetCollectRequest,
     DatasetSearchRequest,
     DatasetSelectionRequest,
@@ -85,9 +89,15 @@ from ftflow.api.routes_ops import (
     HealDecisionRequest,
     stream_job_signals,
 )
+from ftflow.api.routes_playground import (
+    PlaygroundCompareRequest,
+    PlaygroundStartRequest,
+)
 from ftflow.api.routes_projects import (
+    CreateProjectRequest,
     DistillPlanRequest,
     DistillRunRequest,
+    EvalRequest,
     RunRequest,
     stream_log,
 )
@@ -97,7 +107,7 @@ from ftflow.api.routes_targets import (
     TargetTestRequest,
 )
 from ftflow.core import chat, logs, runner
-from ftflow.core.errors import FtwError, IdempotencyConflictError
+from ftflow.core.errors import FtwError
 from ftflow.deploy import dispatch, orchestrate, remote
 from ftflow.supervisor import service
 
@@ -111,6 +121,8 @@ _target_failure = target_failure
 _scrub = scrub
 _scrub_obj = scrub_obj
 _project_dir = project_dir
+_problem_body = problem_body
+_conflict_problem = conflict_problem
 
 __all__ = [
     "API_PREFIX",
@@ -120,8 +132,10 @@ __all__ = [
     "CONVERSATION_SORT_FIELDS",
     "ChatMessageRequest",
     "ConversationCreateRequest",
+    "CreateProjectRequest",
     "DATA_PROBLEM_MAP",
     "DEFAULT_PAGE_SIZE",
+    "DataImportRequest",
     "DatasetCollectRequest",
     "DatasetSearchRequest",
     "DatasetSelectionRequest",
@@ -130,6 +144,8 @@ __all__ = [
     "DistillPlanRequest",
     "DistillRunRequest",
     "DriftResolveRequest",
+    "EXIT_CODE_PROBLEM_MAP",
+    "EvalRequest",
     "FileSaveRequest",
     "HealDecisionRequest",
     "IDEMPOTENCY_MAX_CHARS",
@@ -142,6 +158,8 @@ __all__ = [
     "PROBLEM_TITLES",
     "PROBLEM_TYPES",
     "PlanCreateRequest",
+    "PlaygroundCompareRequest",
+    "PlaygroundStartRequest",
     "RUN_ACTIONS",
     "RUN_KINDS",
     "RegenerateResolveRequest",
@@ -152,6 +170,7 @@ __all__ = [
     "TargetDeployRequest",
     "TargetTestRequest",
     "create_app",
+    "ftw_problem_response",
     "logs",
     "remote",
     "runner",
@@ -184,7 +203,15 @@ def _register_exception_handlers(app: FastAPI, root: Path) -> None:
         request: Request, exc: StarletteHTTPException
     ) -> JSONResponse:
         detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
-        return problem_response(request, exc.status_code, detail)
+        code = getattr(exc, "code", None)
+        hint = getattr(exc, "hint", None)
+        return problem_response(
+            request,
+            exc.status_code,
+            detail,
+            code=code if isinstance(code, int) else None,
+            hint=hint if isinstance(hint, str) else None,
+        )
 
     @app.exception_handler(RequestValidationError)
     async def validation_exception_handler(
@@ -198,17 +225,8 @@ def _register_exception_handlers(app: FastAPI, root: Path) -> None:
 
     @app.exception_handler(FtwError)
     async def ftw_error_handler(request: Request, exc: FtwError) -> JSONResponse:
-        """幂等冲突统一 409；会话域 30/31/32 走专用 URN；其余维持 500 兜底。"""
-        if isinstance(exc, IdempotencyConflictError):
-            return conflict_problem(root, request, exc)
-        mapped = SESSION_PROBLEM_TYPES.get(exc.code)
-        if mapped is None:
-            return problem_response(request, 500, scrub(root, exc.message))
-        status, type_uri = mapped
-        body = problem_body(status, scrub(root, exc.message), request.url.path, type_uri=type_uri)
-        if exc.hint:
-            body["hint"] = exc.hint
-        return JSONResponse(status_code=status, content=body)
+        """统一经 EXIT_CODE_PROBLEM_MAP 转换全部 FtwError（ADR-0021 §1）。"""
+        return ftw_problem_response(root, request, exc)
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -291,6 +309,7 @@ def create_app(
         routes_data.build_router,
         routes_code.build_router,
         routes_ops.build_router,
+        routes_playground.build_router,
     ):
         app.include_router(builder(ctx))
 

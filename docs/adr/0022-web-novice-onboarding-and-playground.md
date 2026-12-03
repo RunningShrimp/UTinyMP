@@ -2,7 +2,7 @@ REQ: REQ-UX-001, REQ-UX-002
 
 # ADR-0022 面向零代码小白的 Web 新建/上传引导与在线试聊 Playground
 
-- 状态：草案 · 待评审（2026-12-03）
+- 状态：已接受（2026-12-03）
 - 决策者：rs + AI 审查
 - 影响范围：`src/ftflow/api/app.py`（项目创建、数据上传/映射、`eval`/`playground` 路由）、`src/ftflow/core/importer.py`（上传预览与显式列映射）、`src/ftflow/core/locks.py`（Playground GPU 锁协调）、`templates/project/serve/app.py.tpl`（单进程 base/adapter 切换开关）、`web/src/`（新建向导、拖拽上传、Playground 对比页）
 - 相关：ADR-0001（单体 + 子进程）、ADR-0003（生成物契约 G1–G5）、AGENTS §2.3（数据不丢）、§2.4（信任边界校验）、§2.6 R1/R2/R6、§3.2 #2（三入口同一执行逻辑）
@@ -31,9 +31,9 @@ REQ: REQ-UX-001, REQ-UX-002
 
 上传与落库拆为「上传预览」和「确认导入」两步，确保上传未确认前绝不触碰 `datasets/source/raw.jsonl`（AGENTS §2.3 #1）：
 
-1. **阶段 A：`POST /api/projects/{name}/data/upload`（`multipart/form-data`）**
-   - 接收单文件 `file`，流式落盘到工作区隔离暂存区 `agent/uploads/{name}/{upload_id}/source.<ext>`（不进工程目录、不入 git）。
-   - 解析前 20 行并返回：`{ upload_id, filename, format, size_bytes, columns: [str], suggested_mapping: { prompt, response, system? }, preview_rows: [dict], warnings: [str] }`（自动映射复用 `importer.ALIASES`）。
+1. **阶段 A：`POST /api/projects/{name}/data/upload`（零新依赖原始流上传）**
+   - 接收 `Content-Type: application/octet-stream` 原始二进制流 + `X-Filename` 请求头（避免引入 `python-multipart` 外部依赖，严守 AGENTS §2.1 #4 / §2.6 R4），经 `request.stream()` 分块写盘实时卡 100 MiB 上限，落盘到工作区隔离暂存区 `agent/uploads/{name}/{upload_id}/source.<ext>`（不进工程目录、不入 git）。
+   - 调用 `core/importer.preview_upload` 解析前 20 行并返回：`{ upload_id, filename, format, detected_format, size_bytes, columns: [str], suggested_mapping: { prompt, response, system }, preview_rows: [dict], warnings: [str], sample_count }`（自动映射复用 `importer.ALIASES`）。
 2. **阶段 B：`POST /api/projects/{name}/data/import`（JSON + `Idempotency-Key`）**
    - 请求体：`{ upload_id: str, format?: "jsonl" | "json" | "csv", mapping: { prompt: str, response: str, system?: str } }`。
    - 调用 `core/importer.run_import`（新增可选 `mapping` 参数），按既有不可变快照机制将旧 `raw.jsonl` 归档为 `vNNN`、写入新 `raw.jsonl`、`sources.lock` 与 `import.json`，随后清理该次暂存文件。
@@ -76,7 +76,8 @@ REQ: REQ-UX-001, REQ-UX-002
 ### 被否方案
 
 - **在控制面进程内直接加载 PyTorch/Transformers 做试聊**：违背 ADR-0001（控制面零重依赖、轻量可控）与 G1（生成物独立运行），且 OOM 会连带拖垮整个 `ftflow web` 控制面。
-- **允许前端把上传文件内容直接放进 JSON body 提交**：Base64 膨胀 33% 且一次性读入内存，100 MiB 文件即可能把浏览器与 FastAPI worker 内存打爆；`multipart/form-data` 流式写盘更安全。
+- **允许前端把上传文件内容直接放进 JSON body 提交**：Base64 膨胀 33% 且一次性读入内存，100 MiB 文件即可能把浏览器与 FastAPI worker 内存打爆；`application/octet-stream` 经 `request.stream()` 分块写盘更安全。
+- **采用 `multipart/form-data` 上传**：FastAPI 解析表单文件需新增外部依赖 `python-multipart`（触碰 AGENTS §2.1 #4 / §2.6 R4），且多一层表单边界解析开销；改为 `Content-Type: application/octet-stream` + `X-Filename` 头可实现零新依赖流式上传。
 - **训练启动时自动强杀正在运行的 Playground**：看似省事但违反 R1（不得静默杀在跑任务），且可能打断另一标签页用户正在进行的对比测试；显式提示 + 一键确认停止更可控。
 
 ## 后果

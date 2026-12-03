@@ -398,3 +398,211 @@ def test_import_sharegpt_alpaca_and_chinese_aliases_and_profile_p95(tmp_path: Pa
         assert field["tokens"]["p95"] >= field["tokens"]["p50"]
     p95_total = generator._profile_p95_tokens(project)
     assert p95_total is not None and p95_total > 0
+
+
+# --- ADR-0022：上传预览（preview_upload）与显式列映射（run_import mapping） ---
+
+
+def test_preview_upload_csv_chinese_aliases_and_truncation(tmp_path: Path) -> None:
+    """REQ-UX-001：CSV 预览识别中英文列名、推荐映射、截断超长单元格并限制采样行数。"""
+    source = tmp_path / "qa.csv"
+    long_text = "超长客户描述" * 80
+    lines = ["问题,答案,系统设定"]
+    lines.append(f'"{long_text}","处理流程\n第二步","你是专业售后客服"')
+    for idx in range(25):
+        lines.append(f"问题{idx},答案{idx},设定{idx}")
+    source.write_text("\ufeff" + "\n".join(lines) + "\n", encoding="utf-8")
+
+    preview = importer.preview_upload(source, max_rows=5)
+    assert preview["format"] == "csv"
+    assert preview["detected_format"] == "tabular"
+    assert preview["columns"] == ["问题", "答案", "系统设定"]
+    assert preview["suggested_mapping"] == {
+        "prompt": "问题",
+        "response": "答案",
+        "system": "系统设定",
+    }
+    assert preview["sample_count"] == 5
+    assert len(preview["preview_rows"]) == 5
+    assert preview["preview_rows"][0]["问题"].endswith("…")
+    assert len(preview["preview_rows"][0]["问题"]) == importer.PREVIEW_MAX_CELL_CHARS + 1
+    assert preview["preview_rows"][0]["答案"] == "处理流程\n第二步"
+    assert preview["warnings"] == []
+
+
+def test_preview_upload_detects_chat_and_warns_unmapped_tabular(tmp_path: Path) -> None:
+    """对话格式标注 detected_format='chat'；自定义列无法自动推断时给出清晰告警。"""
+    chat_file = tmp_path / "chat.jsonl"
+    write_source(
+        chat_file,
+        [
+            {
+                "messages": [
+                    {"role": "user", "content": "退款多久到账？"},
+                    {"role": "assistant", "content": "原路退回 1-3 个工作日。"},
+                ]
+            }
+        ],
+    )
+    chat_preview = importer.preview_upload(chat_file)
+    assert chat_preview["detected_format"] == "chat"
+    assert chat_preview["columns"] == ["messages"]
+    assert chat_preview["suggested_mapping"] == {"prompt": None, "response": None, "system": None}
+    assert chat_preview["sample_count"] == 1
+    assert chat_preview["warnings"] == []
+
+    sharegpt_file = tmp_path / "sharegpt.json"
+    sharegpt_file.write_text(
+        json.dumps(
+            [
+                {
+                    "conversations": [
+                        {"from": "human", "value": "你好"},
+                        {"from": "gpt", "value": "您好，请问有什么可以帮您？"},
+                    ]
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    sg_preview = importer.preview_upload(sharegpt_file)
+    assert sg_preview["format"] == "json"
+    assert sg_preview["detected_format"] == "chat"
+    assert sg_preview["sample_count"] == 1
+
+    custom_file = tmp_path / "raw.txt"
+    custom_file.write_text("客户问题,标准答复\n运费谁出,质量问题包邮\n", encoding="utf-8")
+    custom_preview = importer.preview_upload(custom_file, fmt="csv")
+    assert custom_preview["format"] == "csv"
+    assert custom_preview["detected_format"] == "tabular"
+    assert custom_preview["suggested_mapping"] == {"prompt": None, "response": None, "system": None}
+    assert any("手动指定列映射" in w for w in custom_preview["warnings"])
+
+
+def test_preview_upload_security_boundaries(tmp_path: Path) -> None:
+    """AGENTS §2.4：缺文件报 EXIT_SOURCE；空字节、非 UTF-8、超长行、深嵌套均报 EXIT_PARSE。"""
+    with pytest.raises(FtwError) as missing:
+        importer.preview_upload(tmp_path / "missing.jsonl")
+    assert missing.value.code == 4
+
+    nul_file = tmp_path / "binary.jsonl"
+    nul_file.write_bytes(b'{"prompt":"hi","response":"ok"}\x00\n')
+    with pytest.raises(FtwError) as nul_err:
+        importer.preview_upload(nul_file)
+    assert nul_err.value.code == 3
+
+    bad_utf8 = tmp_path / "gbk.csv"
+    bad_utf8.write_bytes("问题,答案\n你好,世界\n".encode("gbk"))
+    with pytest.raises(FtwError) as utf8_err:
+        importer.preview_upload(bad_utf8)
+    assert utf8_err.value.code == 3
+
+    long_line = tmp_path / "bomb.jsonl"
+    huge = "x" * (importer.MAX_LINE_BYTES + 16)
+    long_line.write_text(f'{{"prompt":"{huge}","response":"ok"}}\n', encoding="utf-8")
+    with pytest.raises(FtwError) as line_err:
+        importer.preview_upload(long_line)
+    assert line_err.value.code == 3
+
+    deep_json = tmp_path / "deep.json"
+    depth = importer.MAX_JSON_DEPTH + 10
+    deep_json.write_text('{"a":' * depth + "1" + "}" * depth, encoding="utf-8")
+    with pytest.raises(FtwError) as depth_err:
+        importer.preview_upload(deep_json)
+    assert depth_err.value.code == 3
+
+    extreme_json = tmp_path / "recursion.json"
+    extreme_json.write_text('{"a":' * 2000 + "1" + "}" * 2000, encoding="utf-8")
+    with pytest.raises(FtwError) as rec_err:
+        importer.preview_upload(extreme_json)
+    assert rec_err.value.code == 3
+
+
+def test_run_import_explicit_mapping_and_snapshot_semantics(tmp_path: Path) -> None:
+    """REQ-UX-001：显式列映射支持中文列名与可选 system，坏行如实报错，重映射保留快照。"""
+    project = make(tmp_path)
+    source = tmp_path / "custom.csv"
+    source.write_text(
+        "客户问题,标准答复,备用答复,系统设定\n"
+        "怎么退货,打开订单申请售后,联系在线客服,你是商城售后助手\n"
+        "多久发货,48小时内发货,一般两天内,\n"
+        "缺回答的行,,备用也有,\n",
+        encoding="utf-8",
+    )
+
+    first = importer.run_import(
+        project,
+        source,
+        mapping={"prompt": "客户问题", "response": "标准答复", "system": "系统设定"},
+    )
+    assert first["status"] == "imported"
+    assert first["rows"] == 2
+    assert first["rejected"] == 1
+    assert first["rejected_samples"][0]["line"] == 4
+    assert "标准答复" in first["rejected_samples"][0]["reason"]
+    assert first["mapping"] == {"prompt": "客户问题", "response": "标准答复", "system": "系统设定"}
+
+    raw_rows = [
+        json.loads(line)
+        for line in (project / "datasets" / "source" / "raw.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    ]
+    assert raw_rows[0]["messages"] == [
+        {"role": "system", "content": "你是商城售后助手"},
+        {"role": "user", "content": "怎么退货"},
+        {"role": "assistant", "content": "打开订单申请售后"},
+    ]
+    assert raw_rows[1]["messages"] == [
+        {"role": "user", "content": "多久发货"},
+        {"role": "assistant", "content": "48小时内发货"},
+    ]
+
+    # 同文件 + 同映射 → 判重不重复拷贝
+    dup = importer.run_import(
+        project,
+        source,
+        mapping={"prompt": "客户问题", "response": "标准答复", "system": "系统设定"},
+    )
+    assert dup["status"] == "duplicate"
+
+    # 同文件 + 新映射 → 留 v001 快照并按新列重新导入
+    remapped = importer.run_import(
+        project,
+        source,
+        mapping={"prompt": "客户问题", "response": "备用答复"},
+    )
+    assert remapped["status"] == "imported"
+    assert remapped["rows"] == 3
+    assert remapped["snapshot"] == "datasets/source/v001/raw.jsonl"
+    assert (project / "datasets" / "source" / "v001" / "raw.jsonl").is_file()
+
+
+def test_run_import_explicit_mapping_errors(tmp_path: Path) -> None:
+    """缺失映射列或非法映射配置报 EXIT_PARSE 且不破坏已有 raw.jsonl。"""
+    project = make(tmp_path)
+    target = project / "datasets" / "source" / "raw.jsonl"
+    old_row = {
+        "messages": [
+            {"role": "user", "content": "旧"},
+            {"role": "assistant", "content": "旧"},
+        ]
+    }
+    target.write_text(json.dumps(old_row, ensure_ascii=False) + "\n", encoding="utf-8")
+    source = tmp_path / "data.csv"
+    source.write_text("客户问题,标准答复\n问1,答1\n", encoding="utf-8")
+
+    with pytest.raises(FtwError) as bad_cfg:
+        importer.run_import(project, source, mapping={"prompt": "客户问题"})
+    assert bad_cfg.value.code == 3
+
+    with pytest.raises(FtwError) as missing_col:
+        importer.run_import(
+            project,
+            source,
+            mapping={"prompt": "不存在的提问列", "response": "标准答复"},
+        )
+    assert missing_col.value.code == 3
+    assert "不存在的提问列" in missing_col.value.message
+    assert "旧" in target.read_text(encoding="utf-8")

@@ -187,7 +187,7 @@ def is_gpu_kind(kind: str) -> bool:
     """GPU 类任务：训练、评测、导出与任何容器任务（AGENTS R6）。"""
     if kind.endswith(".container"):
         return True
-    return kind.startswith(("train.", "eval.", "export."))
+    return kind.startswith(("train.", "eval.", "export.", "model.export"))
 
 
 def project_lock(project: str) -> str:
@@ -196,12 +196,19 @@ def project_lock(project: str) -> str:
 
 
 def lock_resources(kind: str, project: str, gpu: str) -> tuple[str, ...]:
-    """任务要拿的锁：同工程锁 + GPU 锁（GPU 类任务才拿）。
+    """任务要拿的锁：同工程锁 + GPU 锁（GPU 类任务才拿；Linux+CUDA 下 serve 同受 R6 保护）。
 
     顺序固定（先工程后 GPU），避免两个任务互相等锁。
     """
     resources = [project_lock(project)]
     if is_gpu_kind(kind):
+        resources.append(f"gpu-{gpu}")
+    elif (
+        kind == KIND_SERVE
+        and gpu != "none"
+        and platform.system() != "Darwin"
+        and llamafactory.has_gpu() is True
+    ):
         resources.append(f"gpu-{gpu}")
     return tuple(resources)
 

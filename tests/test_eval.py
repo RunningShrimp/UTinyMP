@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import signal
 import sys
+import time
 import types
 from pathlib import Path
 from typing import Any
@@ -241,3 +244,168 @@ def test_eval_and_serve_resolve_model_path_and_recipe_priority(
         code = file_path.read_text(encoding="utf-8")
         assert "torch.cuda.is_available()" in code
         assert "torch.backends.mps.is_available()" in code
+
+
+class _FakeTensor:
+    def __init__(self, data: list[Any]) -> None:
+        self.data = data
+        self.shape = (
+            (len(data), len(data[0])) if data and isinstance(data[0], list) else (len(data),)
+        )
+
+    def __getitem__(self, item: Any) -> Any:
+        result = self.data[item]
+        return _FakeTensor(result) if isinstance(result, list) else result
+
+
+class _FakeTokenizer:
+    eos_token_id = 0
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tokenize: bool,
+        add_generation_prompt: bool,
+        return_dict: bool,
+    ) -> list[int]:
+        assert tokenize and add_generation_prompt and not return_dict
+        return [1, 2, 3]
+
+    def decode(self, tokens: Any, *, skip_special_tokens: bool) -> str:
+        assert skip_special_tokens
+        values = tokens.data if isinstance(tokens, _FakeTensor) else list(tokens)
+        return "base-reply" if 100 in values else "finetuned-reply"
+
+
+class _FakePeftModel:
+    def __init__(self) -> None:
+        self.adapter_disabled = False
+        self.disable_enter_count = 0
+        self.disable_exit_count = 0
+        self.seen_disabled_states: list[bool] = []
+
+    def disable_adapter(self) -> Any:
+        model = self
+
+        class _DisableCtx:
+            def __enter__(self) -> None:
+                model.disable_enter_count += 1
+                model.adapter_disabled = True
+
+            def __exit__(self, *args: object) -> bool:
+                model.adapter_disabled = False
+                model.disable_exit_count += 1
+                return False
+
+        return _DisableCtx()
+
+    def generate(self, *, input_ids: Any, **kwargs: Any) -> _FakeTensor:
+        self.seen_disabled_states.append(self.adapter_disabled)
+        prompt = list(input_ids.data[0])
+        suffix = [100] if self.adapter_disabled else [200]
+        return _FakeTensor([prompt + suffix])
+
+
+def test_serve_dual_path_use_adapter_toggle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-UX-002：单进程通过 use_adapter=False 真实调用 disable_adapter() 切换基座推理。"""
+    project = make(tmp_path)
+    code = (project / "serve" / "app.py").read_text(encoding="utf-8")
+    assert "use_adapter" in code
+    assert "disable_adapter" in code
+    assert "--idle-timeout" in code
+
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_dual", monkeypatch
+    )
+    serve_mod.torch.tensor = lambda data, device=None: _FakeTensor(data)
+    fake_model = _FakePeftModel()
+    serve_mod.STATE.update(
+        model=fake_model,
+        tokenizer=_FakeTokenizer(),
+        model_id="Qwen/Qwen2.5-0.5B-Instruct",
+        adapter=True,
+        adapter_path="artifacts/adapters/exp-001",
+        device="cpu",
+        idle_timeout_s=900,
+    )
+    client = TestClient(serve_mod.app)
+    payload = {"messages": [{"role": "user", "content": "怎么退货"}]}
+
+    # 默认 use_adapter=True：走微调 adapter
+    tuned = client.post("/v1/chat/completions", json=payload)
+    assert tuned.status_code == 200
+    assert tuned.json()["mode"] == "finetuned"
+    assert tuned.json()["choices"][0]["message"]["content"] == "finetuned-reply"
+    assert fake_model.disable_enter_count == 0
+
+    # 显式 use_adapter=False：进入 with model.disable_adapter() 走基座前向
+    base = client.post("/v1/chat/completions", json={**payload, "use_adapter": False})
+    assert base.status_code == 200
+    assert base.json()["mode"] == "base"
+    assert base.json()["choices"][0]["message"]["content"] == "base-reply"
+    assert fake_model.disable_enter_count == 1
+    assert fake_model.disable_exit_count == 1
+    assert fake_model.adapter_disabled is False
+    assert fake_model.seen_disabled_states == [False, True]
+
+    # 未加载 adapter 时无论 use_adapter 取值均返回 mode='base' 且不调 disable_adapter
+    serve_mod.STATE["adapter"] = False
+    base_only = client.post("/v1/chat/completions", json={**payload, "use_adapter": False})
+    assert base_only.status_code == 200
+    assert base_only.json()["mode"] == "base"
+    assert fake_model.disable_enter_count == 1
+
+
+def test_serve_idle_timeout_health_and_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-UX-002：/health 暴露 idle_timeout_s，推理刷新活跃时间，空闲超时发 SIGTERM。"""
+    project = make(tmp_path)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_idle", monkeypatch
+    )
+    serve_mod.torch.tensor = lambda data, device=None: _FakeTensor(data)
+    serve_mod.STATE.update(
+        model=_FakePeftModel(),
+        tokenizer=_FakeTokenizer(),
+        model_id="Qwen/Qwen2.5-0.5B-Instruct",
+        adapter=False,
+        adapter_path=None,
+        device="cpu",
+        idle_timeout_s=900,
+    )
+    client = TestClient(serve_mod.app)
+
+    # /health 暴露 idle_timeout_s 且不刷新活跃时间戳
+    stale = time.monotonic() - 120.0
+    serve_mod.STATE["last_request_at"] = stale
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["idle_timeout_s"] == 900
+    assert serve_mod.STATE["last_request_at"] == stale
+
+    # /v1/chat/completions 刷新 last_request_at
+    resp = client.post(
+        "/v1/chat/completions", json={"messages": [{"role": "user", "content": "你好"}]}
+    )
+    assert resp.status_code == 200
+    assert serve_mod.STATE["last_request_at"] > stale
+
+    # timeout=0 禁用 watchdog
+    assert serve_mod.start_idle_watchdog(0) is None
+
+    # 超时后优雅触发 os.kill(os.getpid(), signal.SIGTERM)
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: signals.append((pid, int(sig))))
+    serve_mod.STATE["last_request_at"] = time.monotonic() - 10.0
+    thread = serve_mod.start_idle_watchdog(1, poll_interval=0.01)
+    assert thread is not None
+    thread.join(timeout=2.0)
+    assert signals == [(os.getpid(), int(signal.SIGTERM))]
+
+    # 负数 --idle-timeout 返回配置错误退出码 2
+    monkeypatch.setattr(sys, "argv", ["app.py", "--idle-timeout", "-5"])
+    assert serve_mod.main() == serve_mod.EXIT_CONFIG

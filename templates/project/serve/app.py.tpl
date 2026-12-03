@@ -7,9 +7,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
+import signal
 import sys
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -48,9 +53,14 @@ MIN_TOKENS = 1
 MAX_TEMPERATURE = 2.0
 MAX_MESSAGES = 64
 MAX_CONTENT_CHARS = 8192
+IDLE_CHECK_INTERVAL_S = 5.0
 
 app = FastAPI(title="ftflow serve")
-STATE: dict[str, Any] = {}
+STATE: dict[str, Any] = {
+    "idle_timeout_s": 0,
+    "last_request_at": time.monotonic(),
+}
+INFER_LOCK = threading.Lock()
 
 
 class Message(BaseModel):
@@ -62,6 +72,48 @@ class ChatRequest(BaseModel):
     messages: list[Message] = Field(min_length=1, max_length=MAX_MESSAGES)
     max_tokens: int = Field(128, ge=MIN_TOKENS, le=MAX_TOKENS)
     temperature: float = Field(0.0, ge=0.0, le=MAX_TEMPERATURE)
+    use_adapter: bool = True
+
+
+def touch_activity() -> None:
+    """刷新最近推理活跃时间，供空闲自动回收线程判定。"""
+    STATE["last_request_at"] = time.monotonic()
+
+
+def start_idle_watchdog(
+    timeout_s: int,
+    *,
+    poll_interval: float | None = None,
+    on_timeout: Callable[[], None] | None = None,
+) -> threading.Thread | None:
+    """空闲超时后台守护线程：timeout_s<=0 时禁用，超时优雅发送 SIGTERM。"""
+    if timeout_s <= 0:
+        return None
+    interval = (
+        poll_interval
+        if poll_interval is not None
+        else min(IDLE_CHECK_INTERVAL_S, max(0.1, timeout_s / 4.0))
+    )
+    trigger = (
+        on_timeout
+        if on_timeout is not None
+        else (lambda: os.kill(os.getpid(), signal.SIGTERM))
+    )
+
+    def _watch() -> None:
+        while True:
+            time.sleep(interval)
+            if INFER_LOCK.locked():
+                continue
+            last_at = float(STATE.get("last_request_at", 0.0))
+            if time.monotonic() - last_at >= timeout_s:
+                print(f"空闲超过 {timeout_s}s，自动退出", flush=True)
+                trigger()
+                return
+
+    thread = threading.Thread(target=_watch, name="ftflow-idle-watchdog", daemon=True)
+    thread.start()
+    return thread
 
 
 @app.middleware("http")
@@ -81,6 +133,7 @@ def health() -> dict[str, Any]:
         "adapter": bool(STATE.get("adapter")),
         "adapter_path": STATE.get("adapter_path"),
         "device": STATE.get("device"),
+        "idle_timeout_s": int(STATE.get("idle_timeout_s", 0)),
     }
 
 
@@ -95,29 +148,58 @@ def chat_template(tokenizer: Any, messages: list[dict], add_generation_prompt: b
     return [int(token) for token in ids]
 
 
+def _generate_tokens(
+    model: Any,
+    tokenizer: Any,
+    prompt_ids: list[int],
+    request: ChatRequest,
+) -> tuple[Any, str]:
+    """执行前向生成；use_adapter=False 且支持 disable_adapter() 时临时切回基座。"""
+    has_adapter = bool(STATE.get("adapter"))
+    disable_fn = getattr(model, "disable_adapter", None)
+    if (not request.use_adapter) and has_adapter and callable(disable_fn):
+        adapter_ctx: Any = disable_fn()
+        mode = "base"
+    else:
+        adapter_ctx = contextlib.nullcontext()
+        mode = "finetuned" if has_adapter else "base"
+
+    with INFER_LOCK:
+        try:
+            with torch.no_grad(), adapter_ctx:
+                output = model.generate(
+                    input_ids=torch.tensor([prompt_ids], device=STATE["device"]),
+                    max_new_tokens=request.max_tokens,
+                    do_sample=request.temperature > 0,
+                    temperature=max(request.temperature, 1e-5),
+                    pad_token_id=tokenizer.eos_token_id,
+                )
+        finally:
+            touch_activity()
+    return output, mode
+
+
 @app.post("/v1/chat/completions")
 def chat_completions(request: ChatRequest) -> dict[str, Any]:
+    touch_activity()
     tokenizer = STATE["tokenizer"]
     model = STATE["model"]
     prompt_ids = chat_template(
         tokenizer, [message.model_dump() for message in request.messages], True
     )
     try:
-        with torch.no_grad():
-            output = model.generate(
-                input_ids=torch.tensor([prompt_ids], device=STATE["device"]),
-                max_new_tokens=request.max_tokens,
-                do_sample=request.temperature > 0,
-                temperature=max(request.temperature, 1e-5),
-                pad_token_id=tokenizer.eos_token_id,
-            )
+        output, mode = _generate_tokens(model, tokenizer, prompt_ids, request)
     except ValueError as exc:
         # 生成参数非法是客户端问题，回 400 而不是 500（AGENTS §2.4 #1）。
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        touch_activity()
     generated = output[0][len(prompt_ids) :]
+    completion_tokens = int(generated.shape[-1]) if hasattr(generated, "shape") else len(generated)
     text = tokenizer.decode(generated, skip_special_tokens=True).strip()
     return {
         "model": "ftflow-serve",
+        "mode": mode,
         "choices": [
             {
                 "index": 0,
@@ -127,8 +209,8 @@ def chat_completions(request: ChatRequest) -> dict[str, Any]:
         ],
         "usage": {
             "prompt_tokens": len(prompt_ids),
-            "completion_tokens": int(generated.shape[-1]),
-            "total_tokens": len(prompt_ids) + int(generated.shape[-1]),
+            "completion_tokens": completion_tokens,
+            "total_tokens": len(prompt_ids) + completion_tokens,
         },
     }
 
@@ -145,8 +227,18 @@ def newest_adapter(base: Path) -> Path | None:
     return best[1] if best else None
 
 
-def resolve_adapter() -> Path | None:
-    """adapter 实际位置：指向 exp-NNN 时直接用；指向父目录时取最新 exp。"""
+def resolve_adapter(explicit: str = "") -> Path | None:
+    """adapter 实际位置：显式指定优先（须在工程内且含 adapter_config.json），否则取最新 exp。"""
+    cleaned = explicit.strip()
+    if cleaned:
+        candidate = (ROOT / cleaned).resolve()
+        if not candidate.is_relative_to(ROOT.resolve()):
+            print(f"adapter 路径越出工程目录：{cleaned}（退出码 {EXIT_CONFIG}）", file=sys.stderr)
+            raise SystemExit(EXIT_CONFIG)
+        if not (candidate / "adapter_config.json").is_file():
+            print(f"adapter 缺少 adapter_config.json：{cleaned}（退出码 {EXIT_CONFIG}）", file=sys.stderr)
+            raise SystemExit(EXIT_CONFIG)
+        return candidate
     if (ADAPTERS / "adapter_config.json").is_file():
         return ADAPTERS
     if ADAPTERS.is_dir():
@@ -179,7 +271,7 @@ def _resolve_model_path(model_id: str) -> str:
     return model_id
 
 
-def load(recipe_path: Path | None = None) -> tuple[str, str]:
+def load(recipe_path: Path | None = None, explicit_adapter: str = "") -> tuple[str, str]:
     target_recipe = recipe_path if recipe_path is not None else resolve_recipe()
     try:
         recipe = yaml.safe_load(target_recipe.read_text(encoding="utf-8"))
@@ -191,7 +283,7 @@ def load(recipe_path: Path | None = None) -> tuple[str, str]:
         print("配方缺少 model_name_or_path", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
 
-    adapter = resolve_adapter()
+    adapter = resolve_adapter(explicit_adapter)
     device = (
         "cuda"
         if torch.cuda.is_available()
@@ -220,9 +312,14 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--idle-timeout", type=int, default=0)
+    parser.add_argument("--adapter", default="")
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         print(f"端口非法：{args.port}", file=sys.stderr)
+        return EXIT_CONFIG
+    if args.idle_timeout < 0:
+        print(f"空闲超时不能为负数：{args.idle_timeout}", file=sys.stderr)
         return EXIT_CONFIG
     try:
         import uvicorn
@@ -230,7 +327,10 @@ def main() -> int:
         print("缺少 uvicorn：pip install -r requirements.txt（退出码 9）", file=sys.stderr)
         return EXIT_RUNTIME
 
-    model_id, device = load(resolve_recipe())
+    model_id, device = load(resolve_recipe(), args.adapter)
+    STATE["idle_timeout_s"] = args.idle_timeout
+    touch_activity()
+    start_idle_watchdog(args.idle_timeout)
     print(f"serving {model_id} on http://{args.host}:{args.port}（{device}）", flush=True)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0

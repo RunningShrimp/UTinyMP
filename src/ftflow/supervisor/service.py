@@ -219,7 +219,7 @@ def start_detached(
         )
         base_argv = name_container(base_argv, job_id)
         port_value = port if port is not None else runner.port_from_command(command)
-        if kind == runner.KIND_SERVE and port_value is not None:
+        if kind == runner.KIND_SERVE and argv is None and port_value is not None:
             base_argv = runner.serve_argv(project_dir, port_value)
         run = runner.prepare_run(project_dir, kind, base_argv, settings, options=options)
         jobs.create_job(

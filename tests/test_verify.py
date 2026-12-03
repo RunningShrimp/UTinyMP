@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 import yaml
 
+from ftflow.cli.main import main as cli_main
 from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
 from ftflow.core.workspace import init_workspace, new_project
 
@@ -246,3 +248,19 @@ def test_verify_skips_heavy_artifact_and_cache_dirs(tmp_path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("import ftflow\nPATH = '/Users/ignored/file.bin'\n", encoding="utf-8")
     assert verify_project(project) == []
+
+
+def test_serve_app_playground_features_pass_standalone_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-UX-002：含 use_adapter / disable_adapter / --idle-timeout 的 serve/app.py 过 G1–G6。"""
+    project = make(tmp_path)
+    serve_code = (project / "serve" / "app.py").read_text(encoding="utf-8")
+    assert "use_adapter" in serve_code
+    assert "disable_adapter" in serve_code
+    assert "--idle-timeout" in serve_code
+    assert "idle_timeout_s" in serve_code
+
+    assert verify_project(project) == []
+    monkeypatch.chdir(tmp_path)
+    assert cli_main(["verify", "demo", "--standalone"]) == 0

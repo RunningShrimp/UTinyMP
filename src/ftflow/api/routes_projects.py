@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -27,6 +28,7 @@ from ftflow.api.common import (
     cap_bytes,
     decode_cursor,
     encode_cursor,
+    ftw_problem_response,
     idempotency_key,
     idempotent_lookup,
     job_payload,
@@ -38,21 +40,36 @@ from ftflow.api.common import (
     read_job,
     read_jobs,
     run_cli,
-    scrub,
     spec_payload,
     sse_frame,
     target_failure,
 )
-from ftflow.core import generator, hardware, jobs, logs, runner
+from ftflow.core import audit, generator, hardware, jobs, logs, runner, workspace
 from ftflow.core.errors import (
+    EXIT_CONCURRENT,
     EXIT_CONFIG,
-    EXIT_REMOTE_UNREACHABLE,
-    EXIT_REMOTE_VERIFY,
+    EXIT_LEAK,
     FtwError,
 )
 from ftflow.deploy import dispatch
 from ftflow.runtime import distill
 from ftflow.supervisor import service
+
+
+class CreateProjectRequest(BaseModel):
+    """Web 零代码新建工程（ADR-0022 §1）。"""
+
+    name: str
+    goal: str | None = Field(default=None, max_length=500)
+    base_model: str | None = Field(default=None, max_length=256)
+    task: Literal["sft"] = "sft"
+    method: Literal["lora", "qlora", "full"] | None = None
+
+
+class EvalRequest(BaseModel):
+    """触发基座 vs adapter 对比评测（ADR-0022 §4）。"""
+
+    adapter: str = ""
 
 
 class RunRequest(BaseModel):
@@ -166,6 +183,64 @@ def build_router(ctx: AppContext) -> APIRouter:
             "total": len(names),
             "next_cursor": next_cursor,
         }
+
+    @router.post(f"{API_PREFIX}/projects", status_code=201)
+    def create_project(payload: CreateProjectRequest, request: Request) -> JSONResponse:
+        """Web 零代码新建工程（ADR-0022 §1）：与 `ftflow new` 共用同一执行路径。"""
+        if not workspace.PROJECT_NAME_PATTERN.fullmatch(payload.name):
+            return problem_response(
+                request,
+                422,
+                f"工程名不合法：{payload.name!r}（小写字母开头，仅含小写字母/数字/连字符）",
+                code=EXIT_CONFIG,
+            )
+        key = idempotency_key(request)
+        scope = f"project:create:{payload.name}"
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, bound_name = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+        if found and bound_name is not None:
+            return JSONResponse(
+                status_code=201,
+                content={
+                    "project": spec_payload(root, str(bound_name)),
+                    "replayed": True,
+                    "cli": f"ftflow new {payload.name}",
+                },
+            )
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        goal = payload.goal.strip() or None if payload.goal is not None else None
+        base_model = payload.base_model.strip() or None if payload.base_model is not None else None
+        try:
+            if (root / "projects" / payload.name).exists():
+                raise FtwError(
+                    f"工程已存在：{payload.name}",
+                    code=EXIT_CONCURRENT,
+                    hint="换一个工程名，或先归档旧工程",
+                )
+            workspace.new_project(
+                root,
+                payload.name,
+                goal,
+                base_model,
+                method=payload.method,
+                auto_method=(payload.method is None),
+            )
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return ftw_problem_response(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, payload.name)
+        return JSONResponse(
+            status_code=201,
+            content={
+                "project": spec_payload(root, payload.name),
+                "replayed": False,
+                "cli": f"ftflow new {payload.name}",
+            },
+        )
 
     @router.get(f"{API_PREFIX}/projects/{{name}}")
     def project(name: str) -> dict[str, Any]:
@@ -293,7 +368,7 @@ def build_router(ctx: AppContext) -> APIRouter:
             job = service.start_detached(root, name, kind, command, argv=argv)
         except FtwError as exc:
             jobs.idempotency_release(root, scope, key)
-            return problem_response(request, 409, scrub(root, str(exc)))
+            return ftw_problem_response(root, request, exc)
         except BaseException:
             jobs.idempotency_release(root, scope, key)
             raise
@@ -305,6 +380,70 @@ def build_router(ctx: AppContext) -> APIRouter:
                 "replayed": False,
                 "command": command,
                 "cli": run_cli(name, payload.kind),
+            },
+        )
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/eval", status_code=202)
+    def start_eval(
+        name: str,
+        request: Request,
+        payload: EvalRequest | None = None,
+    ) -> JSONResponse:
+        """触发基座 vs adapter 评测（ADR-0022 §4）：强制前置 R2 泄漏审计（fail-closed）。"""
+        proj_dir = project_dir(root, name)
+        req = payload or EvalRequest()
+        key = idempotency_key(request)
+        scope = f"eval:{name}"
+        fingerprint = jobs.request_fingerprint(req.model_dump())
+        found, job_id = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+        if found and job_id is not None:
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "job": job_payload(root, name, job_id),
+                    "replayed": True,
+                    "cli": f"ftflow eval {name}",
+                },
+            )
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+        try:
+            report = audit.audit_overlaps(proj_dir, require_splits=True)
+            leakage_path = proj_dir / "reports" / "leakage.json"
+            leakage_path.parent.mkdir(parents=True, exist_ok=True)
+            leakage_path.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            if not report["ok"]:
+                raise FtwError(
+                    str(report["message"]),
+                    code=int(report.get("exit_code", EXIT_LEAK)),
+                    hint="先修复数据分片重叠或缺失再运行评测",
+                )
+            adapter_arg = req.adapter.strip()
+            if adapter_arg:
+                resolved = (proj_dir / adapter_arg).resolve()
+                if not resolved.is_relative_to(proj_dir.resolve()):
+                    raise FtwError(
+                        f"adapter 路径越出工程目录：{adapter_arg}",
+                        code=EXIT_CONFIG,
+                        hint="adapter 必须是当前工程内的相对路径",
+                    )
+            kind, command, argv = runner.describe_eval(proj_dir, adapter=adapter_arg)
+            job = service.start_detached(root, name, kind, command, argv=argv)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return ftw_problem_response(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, job.id)
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job": job.to_dict(),
+                "replayed": False,
+                "cli": f"ftflow eval {name}",
             },
         )
 
@@ -346,9 +485,7 @@ def build_router(ctx: AppContext) -> APIRouter:
                 result = service.stop_job(root, job_id, grace_s=grace)
         except FtwError as exc:
             jobs.idempotency_release(root, scope, key)
-            if exc.code in (EXIT_REMOTE_UNREACHABLE, EXIT_REMOTE_VERIFY):
-                return target_failure(root, request, exc)
-            return problem_response(request, 409, scrub(root, str(exc)))
+            return ftw_problem_response(root, request, exc)
         except BaseException:
             jobs.idempotency_release(root, scope, key)
             raise
@@ -363,7 +500,7 @@ def build_router(ctx: AppContext) -> APIRouter:
         try:
             payload = distill.status(proj_dir)
         except FtwError as exc:
-            return problem_response(request, 422, scrub(root, str(exc)))
+            return ftw_problem_response(root, request, exc)
         payload["cli"] = f"ftflow distill status {name}"
         return JSONResponse(status_code=200, content=payload)
 
@@ -376,7 +513,7 @@ def build_router(ctx: AppContext) -> APIRouter:
         try:
             plan = distill.estimate(proj_dir, payload.tokens_per_sample)
         except FtwError as exc:
-            return problem_response(request, 422, scrub(root, str(exc)))
+            return ftw_problem_response(root, request, exc)
         body = asdict(plan)
         body["assumptions"] = list(plan.assumptions)
         body["cli"] = (
@@ -412,7 +549,7 @@ def build_router(ctx: AppContext) -> APIRouter:
             job = service.start_detached(root, name, kind, command, argv=argv)
         except FtwError as exc:
             jobs.idempotency_release(root, scope, key)
-            return problem_response(request, 409, scrub(root, str(exc)))
+            return ftw_problem_response(root, request, exc)
         except BaseException:
             jobs.idempotency_release(root, scope, key)
             raise

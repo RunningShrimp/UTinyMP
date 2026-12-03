@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import re
+import shutil
+import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import unquote
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
@@ -25,14 +32,23 @@ from ftflow.api.common import (
     API_PREFIX,
     AppContext,
     data_problem,
+    ftw_problem_response,
     idempotency_key,
     idempotent_lookup,
+    logger,
     problem_body,
     problem_response,
     project_dir,
 )
-from ftflow.core import jobs, workspace
-from ftflow.core.errors import ERROR_APPROVAL_REQUIRED, FtwError
+from ftflow.core import importer, jobs, profile, workspace
+from ftflow.core.errors import ERROR_APPROVAL_REQUIRED, EXIT_APPROVAL, EXIT_PARSE, FtwError
+
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+MAX_UPLOAD_ENV = "FTFLOW_MAX_UPLOAD_BYTES"
+UPLOAD_TTL_SECONDS = 24 * 3600
+ALLOWED_UPLOAD_EXTENSIONS = frozenset({".jsonl", ".json", ".csv"})
+UPLOAD_ID_PATTERN = re.compile(r"^upl-[0-9a-f]{12}$")
+UPLOAD_META_FILE = "meta.json"
 
 
 class PlanCreateRequest(BaseModel):
@@ -79,6 +95,85 @@ class AuditRunRequest(BaseModel):
     """泄漏审计（09 §4 audit.run 行）。"""
 
     require_splits: bool = True
+
+
+class DataImportRequest(BaseModel):
+    """确认导入已上传的暂存数据文件（ADR-0022 §2）。"""
+
+    upload_id: str
+    format: Literal["jsonl", "json", "csv"] | None = None
+    mapping: dict[str, str | None] | None = None
+
+
+def _effective_max_upload_bytes(request: Request) -> int:
+    """上传字节硬上限：允许通过 app.state 或环境变量下调（便于单测），绝不允许放宽。"""
+    limit = MAX_UPLOAD_BYTES
+    state_limit = getattr(request.app.state, "max_upload_bytes", None)
+    if isinstance(state_limit, int) and 0 < state_limit < limit:
+        limit = state_limit
+    raw_env = os.environ.get(MAX_UPLOAD_ENV, "").strip()
+    if raw_env.isdigit():
+        env_limit = int(raw_env)
+        if 0 < env_limit < limit:
+            limit = env_limit
+    return limit
+
+
+def _cleanup_stale_uploads(upload_root: Path) -> None:
+    """清理超过 24 小时未确认的上传暂存目录，避免磁盘堆积（ADR-0022 §2）。"""
+    if not upload_root.is_dir():
+        return
+    cutoff = time.time() - UPLOAD_TTL_SECONDS
+    try:
+        entries = list(upload_root.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.is_dir() or not UPLOAD_ID_PATTERN.fullmatch(entry.name):
+            continue
+        try:
+            if entry.stat().st_mtime < cutoff:
+                shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def _validate_upload_filename(request: Request) -> tuple[str, str]:
+    """校验 X-Filename 头：拦截路径穿越（400）与非白名单扩展名（422）。"""
+    raw_header = request.headers.get("x-filename", "").strip()
+    if not raw_header:
+        raise HTTPException(status_code=400, detail="上传文件必须提供 X-Filename 请求头")
+    decoded = unquote(raw_header).strip()
+    for text in (raw_header, decoded):
+        if ".." in text or "/" in text or "\\" in text or "\x00" in text:
+            raise HTTPException(status_code=400, detail="X-Filename 包含非法路径字符")
+    safe_name = Path(decoded).name
+    if not safe_name or safe_name in {".", ".."}:
+        raise HTTPException(status_code=400, detail="X-Filename 不合法")
+    ext = Path(safe_name).suffix.lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"不支持的文件扩展名：{ext or '无后缀'}（仅支持 .jsonl / .json / .csv）",
+        )
+    return safe_name, ext
+
+
+def _find_staged_source(staging_dir: Path) -> tuple[Path | None, str]:
+    """定位上传暂存目录内的源文件与原始文件名。"""
+    source_file: Path | None = None
+    for ext in (".jsonl", ".json", ".csv"):
+        candidate = staging_dir / f"source{ext}"
+        if candidate.is_file():
+            source_file = candidate
+            break
+    origin_name = source_file.name if source_file is not None else "<file>"
+    meta_path = staging_dir / UPLOAD_META_FILE
+    if meta_path.is_file():
+        meta = _read_optional_json(meta_path)
+        if isinstance(meta, dict) and isinstance(meta.get("filename"), str) and meta["filename"]:
+            origin_name = meta["filename"]
+    return source_file, origin_name
 
 
 def _plan_payload_at(path: Path) -> dict[str, Any]:
@@ -325,6 +420,7 @@ def build_router(ctx: AppContext) -> APIRouter:
                 f"以下来源需要审批：{reason}",
                 request.url.path,
                 type_uri=ERROR_APPROVAL_REQUIRED,
+                code=EXIT_APPROVAL,
             )
             body["reason"] = reason
             body["total_est_bytes"] = (
@@ -400,6 +496,139 @@ def build_router(ctx: AppContext) -> APIRouter:
             "leakage": _read_optional_json(proj_dir / "reports" / "leakage.json"),
             "evaluation": _read_optional_json(proj_dir / "reports" / "evaluation.json"),
         }
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/data/upload")
+    async def upload_data(name: str, request: Request) -> JSONResponse:
+        """零新依赖原始流式上传并预览（ADR-0022 §2）：不碰 datasets/，超限即删并返 413。"""
+        project_dir(root, name)
+        safe_name, ext = _validate_upload_filename(request)
+        upload_root = (root / "agent" / "uploads" / name).resolve()
+        _cleanup_stale_uploads(upload_root)
+        max_bytes = _effective_max_upload_bytes(request)
+        content_length = request.headers.get("content-length", "").strip()
+        if content_length.isdigit() and int(content_length) > max_bytes:
+            return problem_response(
+                request, 413, f"上传文件超过上限（{max_bytes} 字节）"
+            )
+        upload_id = f"upl-{uuid.uuid4().hex[:12]}"
+        staging_dir = (upload_root / upload_id).resolve()
+        dest_path = (staging_dir / f"source{ext}").resolve()
+        if not staging_dir.is_relative_to(upload_root) or not dest_path.is_relative_to(staging_dir):
+            return problem_response(request, 400, "上传暂存路径不合法")
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        total_bytes = 0
+        try:
+            with dest_path.open("wb") as handle:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        handle.close()
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+                        return problem_response(
+                            request, 413, f"上传文件超过上限（{max_bytes} 字节）"
+                        )
+                    handle.write(chunk)
+        except BaseException:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+        if total_bytes == 0:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            return problem_response(request, 422, "上传文件不能为空", code=EXIT_PARSE)
+        try:
+            preview = await asyncio.to_thread(importer.preview_upload, dest_path)
+            (staging_dir / UPLOAD_META_FILE).write_text(
+                json.dumps({"filename": safe_name}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except FtwError as exc:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            return ftw_problem_response(root, request, exc)
+        except BaseException:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+        return JSONResponse(
+            status_code=200,
+            content={"upload_id": upload_id, "filename": safe_name, **preview},
+        )
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/data/import")
+    def import_uploaded_data(
+        name: str, payload: DataImportRequest, request: Request
+    ) -> JSONResponse:
+        """确认导入上传暂存数据：按列映射落 raw.jsonl + 快照，自动刷新画像并清理暂存。"""
+        proj_dir = project_dir(root, name)
+        if not UPLOAD_ID_PATTERN.fullmatch(payload.upload_id):
+            return problem_response(request, 400, f"非法的 upload_id：{payload.upload_id}")
+        key = idempotency_key(request)
+        scope = f"data:import:{name}:{payload.upload_id}"
+        fingerprint = jobs.request_fingerprint(payload.model_dump())
+        found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+        if found and bound is not None:
+            try:
+                cached = json.loads(bound)
+            except ValueError:
+                cached = None
+            if isinstance(cached, dict):
+                cached["replayed"] = True
+                return JSONResponse(status_code=200, content=cached)
+        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+
+        upload_root = (root / "agent" / "uploads" / name).resolve()
+        staging_dir = (upload_root / payload.upload_id).resolve()
+        if not staging_dir.is_relative_to(upload_root) or not staging_dir.is_dir():
+            jobs.idempotency_release(root, scope, key)
+            return problem_response(
+                request, 404, f"上传暂存不存在或已过期：{payload.upload_id}"
+            )
+        source_file, origin_name = _find_staged_source(staging_dir)
+        if source_file is None:
+            jobs.idempotency_release(root, scope, key)
+            return problem_response(
+                request, 404, f"上传暂存缺少源文件：{payload.upload_id}"
+            )
+
+        clean_mapping: dict[str, str] | None = None
+        if payload.mapping is not None:
+            filtered = {
+                field: col
+                for field, col in payload.mapping.items()
+                if isinstance(col, str) and col.strip()
+            }
+            if filtered:
+                clean_mapping = filtered
+
+        try:
+            report = importer.run_import(
+                proj_dir, source_file, fmt=payload.format, mapping=clean_mapping
+            )
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return ftw_problem_response(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+
+        try:
+            profile.generate_profile(proj_dir)
+        except Exception as exc:  # noqa: BLE001 - 画像失败不阻断已成功的导入
+            logger.warning("导入后生成数据画像失败（%s）：%s", name, exc)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+        body: dict[str, Any] = {
+            "ok": True,
+            "rows": int(report.get("rows", 0)),
+            "bad_rows": int(report.get("rejected", 0)),
+            "format": str(report.get("format", "")),
+            "sha256": str(report.get("sha256", "")),
+            "snapshot": report.get("snapshot"),
+            "replayed": False,
+            "cli": f"ftflow import {name} --source {origin_name}",
+        }
+        jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
+        return JSONResponse(status_code=200, content=body)
 
     @router.post(f"{API_PREFIX}/projects/{{name}}/audits", status_code=202)
     def run_leakage_audit(name: str, payload: AuditRunRequest, request: Request) -> JSONResponse:
