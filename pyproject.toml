@@ -3,6 +3,8 @@ name = "ftflow"
 version = "0.1.0"
 description = "Agent-native 微调工程生成与执行平台"
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115",

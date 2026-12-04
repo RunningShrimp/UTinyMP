@@ -1,7 +1,7 @@
 # 远端真实数据全流程运行记录（2026-11-16）
 
 Qwen2.5-0.5B-Instruct + alpaca-gpt4-data-zh 真实数据，远端 CPU 容器训练 →
-本地评测/审计/推理。目标机 gpu198（gpu198），容器 `ftflow-train:0.1`，
+本地评测/审计/推理。目标机 gpu198（远端训练机别名），容器 `ftflow-train:0.1`，
 `gpu: none`（ADR-0013 口径）。工作区 `~/ftflow-remote-test/`。
 
 ## 1 数据与工程
@@ -58,8 +58,8 @@ audit exit 0（重叠 0）；serve `/health` 返回 `adapter_path=exp-003`，cha
 - CPU 容器 ~4.8 s/step（cutoff 256，batch 1，accum 8）：50 步约 4 分钟，
   更大数据量需 GPU（训练机 4070 Ti 卡空后按 remote-gpu-setup.md 配 CDI）。
 - 本轮实测抓出并修复的回归：reap 曾把远端任务当本地任务误标 failed/9
-  （commit 28a8c42，含回归测试）；serve/eval 生成物自动解析 exp-NNN
-  （commit 37025e6）。
+  （commit bc7164e，含回归测试）；serve/eval 生成物自动解析 exp-NNN
+  （commit fb9ed2d）。
 
 ## 5 GPU 容器训练（2026-11-16 卡空后补测）
 
@@ -86,7 +86,7 @@ ftflow train zh-sft --target gpu198
 经 CDI 由宿主驱动提供。日志确认 `device: cuda:0`。
 
 已知缺口（已修）：远端容器训练不产 vram.json——`vram.sampler` 只挂本地
-执行路径。已修（2026-11-17，6c1606a + 2d53950）：agent 起采样线程，按
+执行路径。已修（2026-11-17，bd02868 + a003864）：agent 起采样线程，按
 **文件路径**加载 core/vram.py（包级 import 会经 `core/__init__` 拉
 pydantic，远端没有——真机部署当场抓出）；峰值与采样序列随产物清单回传。
 实测：exp-008 回传 `vram.json` 峰值 2835 MiB，与外部 nvidia-smi 采样

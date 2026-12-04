@@ -214,3 +214,7 @@ tests/                 Python 用例
 templates/project/     工程骨架与脚本模板
 docs/                  产品、设计、ADR 与指南
 ```
+
+## 许可证
+
+Apache License 2.0，见 [LICENSE](LICENSE)。
