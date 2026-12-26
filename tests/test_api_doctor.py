@@ -1,4 +1,4 @@
-"""Web 环境体检 API 测试（REQ-ONB-004）：只读脱敏、别名校验、R1/R4/R7 守卫与幂等重放。"""
+"""Web 环境体检 API 测试（REQ-ONB-004）：只读脱敏、延迟建库、R1/R4/R7 守卫与幂等重放。"""
 
 from __future__ import annotations
 
@@ -19,6 +19,15 @@ from ftflow.deploy import remote
 
 def _snapshot_tree(root: Path) -> list[str]:
     return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
+
+
+def _read_audit_lines(root: Path) -> list[dict[str, object]]:
+    audit_file = root / doctor.AUDIT_REL_PATH
+    return [
+        json.loads(line)
+        for line in audit_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
 
 
 def _mock_remote_ok(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -76,15 +85,16 @@ def test_api_doctor_readonly_and_scrubbed(
     assert any(item["id"] == "workspace_ready" and not item["ok"] for item in body["checks"])
     assert body["plan"]
 
-    for bad in ("../etc", "-gpu1", ".hidden", "gpu 1", "a" * 33):
+    bad_targets = ("../etc", "-gpu1", ".hidden", "gpu 1", "gpu1\n", "  gpu1  ", "   ", "a" * 33)
+    for idx, bad in enumerate(bad_targets):
         bad_resp = client.get("/api/doctor", params={"target": bad})
-        assert bad_resp.status_code == 422, bad
+        assert bad_resp.status_code == 422, repr(bad)
         bad_fix = client.post(
             "/api/doctor/fix",
-            headers={"Idempotency-Key": f"bad-{len(bad)}-{abs(hash(bad))}"},
+            headers={"Idempotency-Key": f"bad-{idx}"},
             json={"confirm": True, "target": bad},
         )
-        assert bad_fix.status_code == 422, bad
+        assert bad_fix.status_code == 422, repr(bad)
 
     _mock_remote_ok(monkeypatch)
     rem_resp = client.get("/api/doctor", params={"target": "gpu1"})
@@ -97,10 +107,73 @@ def test_api_doctor_readonly_and_scrubbed(
     assert rem_ids["remote_agent"] is True
 
 
-def test_api_doctor_fix_guards_and_audit(
+def test_api_doctor_fix_missing_state_only_and_non_workspace(tmp_path: Path) -> None:
+    """仅缺失 state/ 时 confirm=False 仍拦截 409(码 6) 且零落盘；非工作区不建库。"""
+    root = tmp_path / "ws-state"
+    init_workspace(root, "ws-state")
+    (root / "agent" / "audit").mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(root / "state")
+    client = TestClient(create_app(root))
+
+    denied = client.post(
+        "/api/doctor/fix",
+        headers={"Idempotency-Key": "state-deny"},
+        json={"confirm": False},
+    )
+    assert denied.status_code == 409
+    assert denied.json()["code"] == EXIT_APPROVAL
+    assert denied.json()["type"] == ERROR_APPROVAL_REQUIRED
+    assert not (root / "state").exists()
+    assert not jobs.store_path(root).exists()
+
+    fixed = client.post(
+        "/api/doctor/fix",
+        headers={"Idempotency-Key": "state-fix-1"},
+        json={"confirm": True},
+    )
+    assert fixed.status_code == 200
+    payload = fixed.json()
+    assert payload["ok"] is True
+    assert payload["audit_ref"] == "agent/audit/doctor.jsonl"
+    assert any(
+        entry["action"] == "mkdir" and entry["target"] == "/state"
+        for entry in payload["applied"]
+    )
+    assert (root / "state").is_dir()
+    assert jobs.store_path(root).is_file()
+    audit_lines = _read_audit_lines(root)
+    assert len(audit_lines) == 1
+    assert audit_lines[0]["approved_by"] == "web:confirmed"
+
+    replayed = client.post(
+        "/api/doctor/fix",
+        headers={"Idempotency-Key": "state-fix-1"},
+        json={"confirm": True},
+    )
+    assert replayed.status_code == 200
+    assert replayed.json() == payload
+    assert len(_read_audit_lines(root)) == 1
+
+    # 非工作区空目录：不创建 state/ 或 jobs.db，且 audit_ref 为空串
+    empty = tmp_path / "empty-dir"
+    empty.mkdir()
+    empty_client = TestClient(create_app(empty))
+    empty_resp = empty_client.post(
+        "/api/doctor/fix",
+        headers={"Idempotency-Key": "empty-1"},
+        json={"confirm": True},
+    )
+    assert empty_resp.status_code == 200
+    assert empty_resp.json()["applied"] == []
+    assert empty_resp.json()["audit_ref"] == ""
+    assert not (empty / "state").exists()
+    assert not jobs.store_path(empty).exists()
+
+
+def test_api_doctor_fix_guards_release_conflict_and_corrupt_cache(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """POST /api/doctor/fix 守卫缺键 400、R4 码 6、R1/R7 码 17、审计落盘与幂等重放。"""
+    """POST /api/doctor/fix：缺键 400、R4/R1 拒绝后释键、同键异体 409 与坏缓存 500。"""
     root = tmp_path / "ws"
     init_workspace(root, "ws")
     shutil.rmtree(root / WORKSPACE_CACHE_DIR)
@@ -110,7 +183,7 @@ def test_api_doctor_fix_guards_and_audit(
     # 缺 Idempotency-Key → 400
     assert client.post("/api/doctor/fix", json={"confirm": True}).status_code == 400
 
-    # confirm=False 且有待修项 → 409 (EXIT_APPROVAL=6)
+    # confirm=False 且有待修项 → 409 (EXIT_APPROVAL=6)，键未占死
     denied = client.post(
         "/api/doctor/fix",
         headers={"Idempotency-Key": "doc-deny"},
@@ -120,9 +193,9 @@ def test_api_doctor_fix_guards_and_audit(
     assert denied.json()["code"] == EXIT_APPROVAL
     assert denied.json()["type"] == ERROR_APPROVAL_REQUIRED
     assert not (root / WORKSPACE_CACHE_DIR).exists()
-    assert not (root / "agent" / "audit" / "doctor.jsonl").exists()
+    assert not (root / doctor.AUDIT_REL_PATH).exists()
 
-    # running/lost 任务 → 409 (EXIT_CONCURRENT=17)
+    # running/lost 任务 → 409 (EXIT_CONCURRENT=17)，键未占死
     job_id = "job-doc-lost"
     jobs.create_job(root, job_id, "demo", "train.sft", "train", f"state/logs/{job_id}.log")
     jobs.mark_running(root, job_id)
@@ -136,14 +209,22 @@ def test_api_doctor_fix_guards_and_audit(
     assert blocked.status_code == 409
     assert blocked.json()["code"] == EXIT_CONCURRENT
     assert not (root / WORKSPACE_CACHE_DIR).exists()
-    assert not (root / "agent" / "audit" / "doctor.jsonl").exists()
+    assert not (root / doctor.AUDIT_REL_PATH).exists()
 
-    # 结束任务后 confirm=True 修复并写入审计（approved_by=web:confirmed），且 after 透传远端检查
+    # 仍可复用 doc-deny（R4 拒绝时未占死）；结束后用 doc-block 修复成功（R1/R7 拒绝时已释键）
     jobs.mark_finished(root, job_id, 0)
     _mock_remote_ok(monkeypatch)
+    denied_retry = client.post(
+        "/api/doctor/fix",
+        headers={"Idempotency-Key": "doc-deny"},
+        json={"confirm": False},
+    )
+    assert denied_retry.status_code == 409
+    assert denied_retry.json()["code"] == EXIT_APPROVAL
+
     fixed = client.post(
         "/api/doctor/fix",
-        headers={"Idempotency-Key": "doc-fix-1"},
+        headers={"Idempotency-Key": "doc-block"},
         json={"confirm": True, "target": "gpu1"},
     )
     assert fixed.status_code == 200
@@ -156,28 +237,40 @@ def test_api_doctor_fix_guards_and_audit(
     assert payload["ok"] is True
     assert payload["audit_ref"] == "agent/audit/doctor.jsonl"
     assert (root / WORKSPACE_CACHE_DIR).is_dir()
-    assert (root / "agent" / "audit" / "doctor.jsonl").is_file()
+    assert (root / doctor.AUDIT_REL_PATH).is_file()
     assert any(item["id"] == "remote_ssh" and item["ok"] for item in payload["after"])
 
-    audit_lines = [
-        json.loads(line)
-        for line in (root / "agent" / "audit" / "doctor.jsonl")
-        .read_text(encoding="utf-8")
-        .splitlines()
-        if line.strip()
-    ]
+    audit_lines = _read_audit_lines(root)
     assert len(audit_lines) >= 2
     for rec in audit_lines:
         assert rec["actor"] == "web"
         assert rec["approved_by"] == "web:confirmed"
 
-    # 同键同体幂等重放：不重复执行、不追加新审计行
+    # 同键同体幂等重放
     replayed = client.post(
         "/api/doctor/fix",
-        headers={"Idempotency-Key": "doc-fix-1"},
+        headers={"Idempotency-Key": "doc-block"},
         json={"confirm": True, "target": "gpu1"},
     )
     assert replayed.status_code == 200
     assert replayed.json() == payload
-    after_lines = (root / "agent" / "audit" / "doctor.jsonl").read_text(encoding="utf-8")
-    assert len([line for line in after_lines.splitlines() if line.strip()]) == len(audit_lines)
+    assert len(_read_audit_lines(root)) == len(audit_lines)
+
+    # 同键异体 → 409 冲突
+    conflict = client.post(
+        "/api/doctor/fix",
+        headers={"Idempotency-Key": "doc-block"},
+        json={"confirm": False, "target": "gpu1"},
+    )
+    assert conflict.status_code == 409
+
+    # 缓存的幂等结果 JSON 损坏 → 500（绝不回 200）
+    bad_fp = jobs.request_fingerprint({"confirm": True, "target": ""})
+    assert jobs.idempotency_claim(root, "doctor:fix", "corrupt-key", fingerprint=bad_fp)
+    jobs.idempotency_bind(root, "doctor:fix", "corrupt-key", "{not-json")
+    corrupt = client.post(
+        "/api/doctor/fix",
+        headers={"Idempotency-Key": "corrupt-key"},
+        json={"confirm": True},
+    )
+    assert corrupt.status_code == 500

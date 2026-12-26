@@ -349,3 +349,95 @@ def test_apply_fixes_forwards_remote_check_fn_to_after(tmp_path: Path) -> None:
     assert calls == [(root, "gpu9")]
     assert doctor._REMOTE_CHECKER is None
     assert any(item["id"] == "remote_ssh" and item["ok"] for item in result["after"])
+
+
+def test_symlink_cache_root_escaping_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """工作区内名称的符号链接指向工作区外（含悬空目标）时按外部只读处理且不可自动修复。"""
+    monkeypatch.setattr(
+        doctor.shutil,
+        "which",
+        lambda name: "/usr/bin/modelscope" if name == "modelscope" else None,
+    )
+    monkeypatch.delenv(models.MODELSCOPE_CACHE_ENV, raising=False)
+
+    # 1) 指向已存在外部目录的符号链接
+    ws_real = tmp_path / "ws-sym-real"
+    ext_real = tmp_path / "ext-real"
+    ext_real.mkdir()
+    init_workspace(ws_real, "ws-sym-real")
+    shutil.rmtree(ws_real / WORKSPACE_CACHE_DIR)
+    (ws_real / "agent" / "audit").mkdir(parents=True, exist_ok=True)
+    (ws_real / "linked-cache").symlink_to(ext_real)
+    settings.update_settings(ws_real, settings.SettingsPatch(cache_root="linked-cache"))
+
+    checks_ok = doctor.run_checks(ws_real)
+    assert next(c for c in checks_ok if c.id == "workspace_ready").ok is True
+    assert next(c for c in checks_ok if c.id == "model_cache").ok is True
+
+    os.chmod(ext_real, 0o555)
+    try:
+        checks_ro = doctor.run_checks(ws_real)
+        cache_ro = next(c for c in checks_ro if c.id == "model_cache")
+        assert cache_ro.ok is False
+        assert cache_ro.auto_fixable is False
+        synthetic = [doctor.DoctorCheck("model_cache", False, "warn", "forced", auto_fixable=True)]
+        assert doctor.plan_fixes(ws_real, synthetic) == []
+    finally:
+        os.chmod(ext_real, 0o755)
+
+    # 2) 悬空指向工作区外不存在路径的符号链接
+    ws_dangling = tmp_path / "ws-sym-dangling"
+    ext_missing = tmp_path / "ext-missing"
+    init_workspace(ws_dangling, "ws-sym-dangling")
+    shutil.rmtree(ws_dangling / WORKSPACE_CACHE_DIR)
+    (ws_dangling / "agent" / "audit").mkdir(parents=True, exist_ok=True)
+    (ws_dangling / "dangling-cache").symlink_to(ext_missing)
+    settings.update_settings(ws_dangling, settings.SettingsPatch(cache_root="dangling-cache"))
+    before = _snapshot_tree(tmp_path)
+
+    checks_dangling = doctor.run_checks(ws_dangling)
+    assert _snapshot_tree(tmp_path) == before
+    assert next(c for c in checks_dangling if c.id == "workspace_ready").ok is True
+    cache_dangling = next(c for c in checks_dangling if c.id == "model_cache")
+    assert cache_dangling.ok is False
+    assert cache_dangling.auto_fixable is False
+    assert not ext_missing.exists()
+    synthetic_d = [doctor.DoctorCheck("model_cache", False, "warn", "forced", auto_fixable=True)]
+    assert doctor.plan_fixes(ws_dangling, synthetic_d) == []
+
+
+def test_corrupt_and_symlinked_settings_json(tmp_path: Path) -> None:
+    """state/settings.json 损坏或为符号链接时 run_checks 不崩且 plan_fixes 不修复 model_cache。"""
+    synthetic = [doctor.DoctorCheck("model_cache", False, "warn", "forced", auto_fixable=True)]
+
+    # 1) 损坏 JSON
+    ws_corrupt = tmp_path / "ws-corrupt"
+    init_workspace(ws_corrupt, "ws-corrupt")
+    (ws_corrupt / "agent" / "audit").mkdir(parents=True, exist_ok=True)
+    (ws_corrupt / "state" / "settings.json").write_text("{not valid json", encoding="utf-8")
+
+    checks_corrupt = doctor.run_checks(ws_corrupt)
+    assert next(c for c in checks_corrupt if c.id == "workspace_ready").ok is True
+    cache_corrupt = next(c for c in checks_corrupt if c.id == "model_cache")
+    assert cache_corrupt.ok is False
+    assert cache_corrupt.severity == "error"
+    assert cache_corrupt.auto_fixable is False
+    assert doctor.plan_fixes(ws_corrupt, synthetic) == []
+
+    # 2) 符号链接 settings.json
+    ws_sym = tmp_path / "ws-sym-settings"
+    init_workspace(ws_sym, "ws-sym-settings")
+    (ws_sym / "agent" / "audit").mkdir(parents=True, exist_ok=True)
+    other = tmp_path / "other.json"
+    other.write_text('{"cache_root": "custom"}', encoding="utf-8")
+    (ws_sym / "state" / "settings.json").symlink_to(other)
+
+    checks_sym = doctor.run_checks(ws_sym)
+    assert next(c for c in checks_sym if c.id == "workspace_ready").ok is True
+    cache_sym = next(c for c in checks_sym if c.id == "model_cache")
+    assert cache_sym.ok is False
+    assert cache_sym.severity == "error"
+    assert cache_sym.auto_fixable is False
+    assert doctor.plan_fixes(ws_sym, synthetic) == []

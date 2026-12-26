@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from ftflow.api.common import (
     API_PREFIX,
+    TARGET_ALIAS_PATTERN,
     AppContext,
     problem_response,
     scrub,
@@ -33,7 +34,7 @@ def _target_lock(alias: str) -> threading.Lock:
 class TargetAddRequest(BaseModel):
     """登记一台远端主机；别名只允许字母数字与 ._-。"""
 
-    alias: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+    alias: str = Field(pattern=TARGET_ALIAS_PATTERN)
     host: str = Field(min_length=1, max_length=253)
     user: str = Field(default=remote.DEFAULT_USER, pattern=r"^[A-Za-z0-9._-]{1,32}$")
     port: int = Field(default=22, ge=1, le=65535)

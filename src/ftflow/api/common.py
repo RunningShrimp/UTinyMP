@@ -7,6 +7,7 @@ import binascii
 import contextvars
 import json
 import logging
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,6 +64,8 @@ SORT_FIELDS = ("name", "-name")
 RUN_KINDS = ("data.build", "train")
 IDEMPOTENCY_MAX_CHARS = 64
 CORRELATION_ID_MAX_CHARS = 64
+TARGET_ALIAS_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+TARGET_ALIAS_RE = re.compile(TARGET_ALIAS_PATTERN)
 
 # 页面上能点的动作与等价 CLI（US-UI-006 命令预览）：
 # CLI 形态放在后端是唯一事实源，前端只渲染这里给出的字符串。
