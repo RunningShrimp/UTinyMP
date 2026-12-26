@@ -80,7 +80,8 @@ def test_api_doctor_readonly_and_scrubbed(
     assert str(root.resolve()) not in resp.text
 
     body = resp.json()
-    assert set(body) == {"ok", "target", "checks", "plan"}
+    assert set(body) == {"ok", "target", "checks", "plan", "running_jobs_count"}
+    assert body["running_jobs_count"] == 0
     assert body["target"] is None
     assert any(item["id"] == "workspace_ready" and not item["ok"] for item in body["checks"])
     assert body["plan"]
@@ -274,3 +275,30 @@ def test_api_doctor_fix_guards_release_conflict_and_corrupt_cache(
         json={"confirm": True},
     )
     assert corrupt.status_code == 500
+
+
+def test_api_doctor_running_jobs_count_workspace_wide(tmp_path: Path) -> None:
+    """GET /api/doctor 的 running_jobs_count 覆盖全工作区未归档 running/lost 并排除已归档任务。"""
+    root = tmp_path / "ws-count"
+    init_workspace(root, "ws-count")
+    client = TestClient(create_app(root))
+
+    jobs.create_job(root, "job-live", "other-proj", "train.sft", "train", "state/logs/live.log")
+    jobs.mark_running(root, "job-live")
+    jobs.create_job(root, "job-arch", "gone-proj", "train.sft", "train", "state/logs/arch.log")
+    jobs.mark_running(root, "job-arch")
+    jobs.archive_project_jobs(root, "gone-proj", "trash-1", "2026-12-26T00:00:00Z")
+
+    resp = client.get("/api/doctor")
+    assert resp.status_code == 200
+    assert resp.json()["running_jobs_count"] == 1
+
+    jobs.mark_lost(root, "job-live", "ssh lost")
+    resp_lost = client.get("/api/doctor")
+    assert resp_lost.status_code == 200
+    assert resp_lost.json()["running_jobs_count"] == 1
+
+    jobs.mark_finished(root, "job-live", 0)
+    resp_done = client.get("/api/doctor")
+    assert resp_done.status_code == 200
+    assert resp_done.json()["running_jobs_count"] == 0

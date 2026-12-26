@@ -34,8 +34,8 @@
 | Muted | `~~#272F42~~ → #F1F5F9 (light) / #272F42 (dark)` | `--panel-2` |
 | Muted Foreground | `~~#94A3B8~~ → #475569 (light) / #94A3B8 (dark)` | `--muted` |
 | Border | `~~#475569~~ → #E2E8F0 / #CBD5E1 (light)` | `--line` / `--line-strong` |
-| Destructive | `~~#EF4444~~ → #B91C1C (light) / #F87171 (dark)` | `--bad` |
-| On Destructive | `#FFFFFF (light) / #0F172A (dark)` | `--bad-ink` |
+| Destructive | `~~#EF4444~~ → #B91C1C (light) / #ff9494 (dark)` | `--bad` |
+| On Destructive | `~~#FFFFFF (light) / #0F172A (dark)~~ → 未定义（2026-12-26，`web/src/styles.css` 无此令牌）` | ~~`--bad-ink`~~ |
 | Ring | `~~#FFFFFF~~ → var(--accent)` | `--accent` |
 
 **Color Notes:** Light default slate + run green (WCAG `>= 4.5:1`), switchable to dark slate via `[data-theme="dark"]`.

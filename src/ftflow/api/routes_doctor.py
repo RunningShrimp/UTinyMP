@@ -67,6 +67,7 @@ def _doctor_get_payload(ctx: AppContext, target: str) -> dict[str, Any]:
         "target": target or None,
         "checks": [item.to_dict() for item in checks],
         "plan": plan,
+        "running_jobs_count": len(jobs.active_jobs(root)),
     }
     return dict(scrub_obj(root, payload))
 

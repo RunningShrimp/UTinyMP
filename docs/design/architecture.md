@@ -180,7 +180,7 @@ core 只依赖接口，实现放 `infra/`、`runtime/`、`adapters/`：
 | `TargetStore` | `add`、`fingerprint`、`status` | `src/ftflow/deploy/remote.py` |
 | `BackendAdapter` | `probe()`、`plan(spec) -> Cmd`、`parse_log(line) -> Metric` | `src/ftflow/adapters/*` |
 | `Executor` | `start(job, cmd) -> Handle`、`stop`、`logs` | `src/ftflow/core/runner.py`、`src/ftflow/supervisor/` |
-| `ApprovalGate` | `require(action, payload) -> Approval` | 已按场景实现：会话审批（`src/ftflow/core/chat.py` 的 `approvals` 表与 `/api/conversations/{cid}/approvals/{aid}`）、自愈决策（`/heal/decision`）、体检修复（`core/doctor.py` + `/api/doctor/fix`）、生命周期确认（`core/lifecycle.py`）与蒸馏预算审批（均走 `FtwError(code=6)`） |
+| `ApprovalGate` | `require(action, payload) -> Approval` | 已按场景实现：会话审批（`src/ftflow/core/chat.py` 的 `approvals` 表与 `/api/conversations/{cid}/approvals/{aid}`，已决/并发冲突抛 `EXIT_APPROVAL_DECIDED=32`，从不抛 `EXIT_APPROVAL=6`）、体检修复（`core/doctor.py` + `/api/doctor/fix`）、生命周期确认（`core/lifecycle.py`）与蒸馏预算审批（`runtime/distill.py`）均抛 `FtwError(code=6)`（另 `agent/tools.py`、`agent/collect.py`、`core/generator.py`、`core/drift.py` 与 `api/routes_data.py` 亦在需审批时抛 `code=6`）；自愈暂停由 `supervisor/worker.py` 返回 `EXIT_APPROVAL=6`（决策经 `/heal/decision`） |
 
 约束：接口只出现值对象与 ID，不传 DB 连接、文件句柄、框架对象（AGENTS §3.4）。
 
@@ -538,22 +538,27 @@ CLI 是唯一执行面；GUI 与 SDK 都调同一 core。命令表见 PRD §10.4
 | POST | `/api/projects/tutorial` | 一键创建内置教程示例工程 |
 | GET / PATCH / DELETE | `/api/projects/{name}` | 工程详情 / 改 `display_name` / 移入回收站 |
 | POST | `/api/projects/{name}/clone` | 复制工程配置（不含数据/权重/`.git`） |
-| GET / POST | `/api/projects/{name}/disk` · `/checkpoints/clean` | 磁盘占用 / 清理中间 checkpoint |
-| GET | `/api/trash` | 回收站列表 |
-| POST / DELETE | `/api/trash/{trash_id}/restore` · `/api/trash/{trash_id}` | 恢复 / 彻底清理回收站 |
-| GET / PUT / POST | `/api/settings` · `/api/settings/test` | 工作区设置与机密脱敏视图 / 更新 / 连通性探测 |
-| GET / POST | `/api/doctor` · `/api/doctor/fix` | 环境体检 / 确认修复 |
+| GET / POST | `/api/projects/{name}/disk` · `/api/projects/{name}/checkpoints/clean` | 磁盘占用 / 清理中间 checkpoint |
+| GET / POST / DELETE | `/api/trash` · `/api/trash/{trash_id}/restore` · `/api/trash/{trash_id}` | 回收站列表 / 恢复 / 彻底清理 |
+| GET / PUT / POST | `/api/settings` · `/api/settings/test` | 工作区设置脱敏视图 / 更新 / 连通性探测 |
+| GET / POST | `/api/doctor` · `/api/doctor/fix` | 环境体检（含 `running_jobs_count`）/ 确认修复 |
+| GET / POST / DELETE | `/api/targets` · `/api/targets/{alias}` | 远端 SSH 目标登记、列表与删除 |
+| POST / GET | `/api/targets/{alias}/test` · `/status` · `/deploy` | 远端连通测试 / agent 状态 / 部署 |
 | POST | `/api/projects/{name}/runs` | 创建训练任务 |
 | GET | `/api/projects/{name}/jobs` · `/jobs/{job_id}` | 任务列表与详情 |
-| GET | `/api/projects/{name}/jobs/{job_id}/events` | SSE 任务事件流 |
-| GET | `/api/projects/{name}/jobs/{job_id}/logs` | SSE 日志流 |
+| GET | `/api/projects/{name}/jobs/{job_id}/events` · `/logs` | SSE 任务事件流 / 日志流 |
 | POST | `/api/projects/{name}/jobs/{job_id}/stop` · `/heal/decision` | 停止 / 自愈审批决策 |
 | GET / POST | `/api/projects/{name}/recommend` · `/recommend/apply` | 选型推荐与应用 |
+| GET / POST | `/api/projects/{name}/files` · `/files/{path}` | 工程文件浏览与校验保存 |
+| GET / POST | `/api/projects/{name}/drift` · `/drift/resolve` | 模板漂移检查与处理 |
+| POST | `/api/projects/{name}/regenerate` · `/regenerate/resolve` | 重新生成与冲突处理 |
+| POST / GET | `/api/projects/{name}/playground/start` · `/status` · `/compare` · `/stop` | 在线试聊服务启停、状态与基座/微调对比 |
 | POST | `/api/projects/{name}/data/upload` · `/data/import` | 数据上传与导入 |
-| POST / GET | `/api/projects/{name}/plans` · `/plans/{plan_id}/confirm` | 数据方案生成、查询与确认 |
-| POST / GET | `/api/projects/{name}/datasets/searches` · `/collect` · `/splits` · `/versions` | 公开数据集检索、采集、切分与版本 |
+| POST / GET | `/api/projects/{name}/plans` · `/plans/{plan_id}` · `/plans/{plan_id}/confirm` | 数据方案生成、查询与确认 |
+| POST / GET | `/api/projects/{name}/datasets/searches` · `/searches/{search_id}` · `/selections` | 公开数据集检索、详情与选择 |
+| POST / GET | `/api/projects/{name}/datasets/collect` · `/splits` · `/versions` | 数据采集、切分与版本 |
 | GET / POST | `/api/projects/{name}/reports` · `/audits` | 报告与重叠审计 |
-| GET / POST | `/api/projects/{name}/distill` · `/plan` · `/run` · `/traces` | 蒸馏状态、预算预估、合成与追踪 |
+| GET / POST | `/api/projects/{name}/distill` · `/distill/plan` · `/distill/run` · `/distill/traces` | 蒸馏状态、预算预估、合成与追踪 |
 | POST | `/api/projects/{name}/eval` · `/deploy` | 评测 / 远端部署 |
 | POST / GET | `/api/conversations` · `/conversations/{cid}` | 会话创建、列表与详情 |
 | POST | `/api/conversations/{cid}/messages` | 发送消息 |

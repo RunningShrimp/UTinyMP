@@ -1,4 +1,4 @@
-"""Web 控制面：只读 API、Problem Details、分页与路径边界。"""
+"""Web 控制面：读写 API、Problem Details、分页与路径边界。"""
 
 from __future__ import annotations
 

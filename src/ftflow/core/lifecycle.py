@@ -898,8 +898,8 @@ def purge_trash(
     with _dual_lock(root, target.slug):
         _require_confirm(confirm, "彻底删除回收站工程")
         _assert_no_symlink_chain(target.trash_dir, root)
-        purged_job_ids = jobs.mark_project_jobs_purged(root, trash_id)
         chat.mark_project_conversations_purged(root, trash_id)
+        purged_job_ids = jobs.mark_project_jobs_purged(root, trash_id)
         cleared = jobs.clear_project_idempotency(
             root,
             target.slug,
