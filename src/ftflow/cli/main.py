@@ -109,7 +109,7 @@ CHAT_REPL_PREVIEW = 5
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="ftflow", description="Agent-native 微调工程平台（M0 骨架）"
+        prog="ftflow", description="Agent-native 微调工程生成与执行平台"
     )
     parser.add_argument("--version", action="version", version=f"ftflow {__version__}")
     parser.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 信封")
@@ -273,7 +273,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--port", type=int, default=8000, help="监听端口，默认 8000")
     p_serve.add_argument("--detach", action="store_true", help="后台执行，立即返回")
 
-    p_web = add("web", "启动本地 Web 控制台（只读 API）")
+    p_web = add("web", "启动本地 Web 控制台（读写控制面 API 与引导界面）")
     p_web.add_argument("--host", default="127.0.0.1", help="监听地址，默认仅本机")
     p_web.add_argument("--port", type=int, default=8000, help="端口，默认 8000")
     p_web.add_argument("--token", default="", help="Bearer token；非本机监听时必须给")
@@ -1452,7 +1452,10 @@ def _cmd_web(args: argparse.Namespace) -> int:
 
     static = _resolve_static(args.static)
     url = f"http://{args.host}:{args.port}"
-    lines = [f"控制台：{url}", "只读 API：/api/health /api/projects /api/projects/<name>/jobs"]
+    lines = [
+        f"控制台：{url}",
+        "控制面 API：/api/health /api/projects /api/settings /api/doctor",
+    ]
     if static:
         lines.append(f"前端：{url}/（静态目录 {static}）")
     else:

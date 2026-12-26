@@ -3,9 +3,9 @@
 | 项 | 取值 |
 | --- | --- |
 | 状态 | 设计基线，M1 起按此实现；变更走 ADR |
-| 对应产品 | [prd-v0.2.md](../spec/prd-v0.2.md) + [模块索引](../spec/modules/README.md) |
+| 对应产品 | [prd-v1.0.md](../spec/prd-v1.0.md)（现行）；[prd-v0.2.md](../spec/prd-v0.2.md)（历史基线） + [模块索引](../spec/modules/README.md) |
 | 覆盖范围 | v0.1 全部里程碑 M0–M7；M8（Unsloth）、M9（在线蒸馏）只标扩展点 |
-| 基线日期 | 2026-11-03 |
+| 基线日期 | 2026-12-26（OQ-07 对齐现状） |
 | 图 | C4 上下文 / 容器 / 组件 + UML 类图 / ER / 时序 / 状态机 |
 
 PRD 说明「做什么」，本文说明「怎么做、为什么」。两者冲突时以 PRD 为准，并回改本文。
@@ -174,13 +174,13 @@ core 只依赖接口，实现放 `infra/`、`runtime/`、`adapters/`：
 | `SpecLoader` | `load(path) -> Project`、`validate(raw) -> list[SpecError]` | `src/ftflow/core/spec.py` |
 | `Compiler` | `compile(project) -> Plan` | `src/ftflow/core/compiler.py` |
 | `JobStore` | `create`、`transition(id, to)`、`get`、`list(run)` | `src/ftflow/core/jobs.py`（SQLite） |
-| `EventBus` | `publish(event)`、`subscribe(run) -> Iterator` | `src/ftflow/core/jobs.py` 的 `job_events` 表（SSE 未实现） |
+| `EventBus` | `publish(event)`、`subscribe(run) -> Iterator` | `src/ftflow/core/jobs.py` 的 `job_events` 表；SSE 已实现：`/api/conversations/{cid}/events`、`/api/projects/{name}/jobs/{job_id}/events`、`/api/projects/{name}/jobs/{job_id}/logs` |
 | `ArtifactStore` | `put(bytes) -> hash`、`get(hash) -> Path`、`stat(hash)` | **未实现**（规划 `src/ftflow/infra/`） |
 | `DatasetStore` | `register`、`resolve`、`fingerprint` | `src/ftflow/core/importer.py` 的 `sources.lock` |
 | `TargetStore` | `add`、`fingerprint`、`status` | `src/ftflow/deploy/remote.py` |
 | `BackendAdapter` | `probe()`、`plan(spec) -> Cmd`、`parse_log(line) -> Metric` | `src/ftflow/adapters/*` |
 | `Executor` | `start(job, cmd) -> Handle`、`stop`、`logs` | `src/ftflow/core/runner.py`、`src/ftflow/supervisor/` |
-| `ApprovalGate` | `require(action, payload) -> Approval` | **未实现**（蒸馏预算审批走 `FtwError(code=6)`） |
+| `ApprovalGate` | `require(action, payload) -> Approval` | 已按场景实现：会话审批（`src/ftflow/core/chat.py` 的 `approvals` 表与 `/api/conversations/{cid}/approvals/{aid}`）、自愈决策（`/heal/decision`）、体检修复（`core/doctor.py` + `/api/doctor/fix`）、生命周期确认（`core/lifecycle.py`）与蒸馏预算审批（均走 `FtwError(code=6)`） |
 
 约束：接口只出现值对象与 ID，不传 DB 连接、文件句柄、框架对象（AGENTS §3.4）。
 
@@ -527,32 +527,38 @@ CLI 是唯一执行面；GUI 与 SDK 都调同一 core。命令表见 PRD §10.4
 - 没有 `--json` 时输出人读表格，退出码不变。
 - 任何写操作先算 diff，再落盘；`--dry-run` 输出将改动的文件列表。
 
-### 9.2 HTTP API（v0.1）
+### 9.2 HTTP API（v0.1 现行）
 
-本地 `127.0.0.1:8420`，Bearer token（`state/token`，0600）。
+`ftflow web` 默认监听 `127.0.0.1:8000`；`--token <token>` 可选，非本机监听（如 `--host 0.0.0.0`）时强制校验 Bearer token。全部路由挂载在 `/api` 前缀下（无 `/v1`）：
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/v1/projects` | 工程列表（含 git 状态） |
-| POST | `/api/v1/projects` | 等价 `new` |
-| GET | `/api/v1/projects/{name}` | 工程详情 + Spec |
-| POST | `/api/v1/projects/{name}/validate` | 校验，返回字段级错误 |
-| POST | `/api/v1/projects/{name}/runs` | 建 run（`detach` 可选） |
-| GET | `/api/v1/runs/{id}` | 状态与阶段 |
-| GET | `/api/v1/runs/{id}/events` | SSE 增量事件（`cursor`） |
-| GET | `/api/v1/runs/{id}/logs` | 日志尾部（`tail`） |
-| POST | `/api/v1/runs/{id}/stop` | 停止（走状态机） |
-| POST | `/api/v1/runs/{id}/resume` | 从最新 checkpoint 续训 |
-| POST | `/api/v1/projects/{name}/datasets` | 登记数据源 |
-| POST | `/api/v1/projects/{name}/datasets/{id}/build` | 跑数据管线 |
-| POST | `/api/v1/projects/{name}/distill/estimate` | 成本预估 |
-| POST | `/api/v1/projects/{name}/distill/runs` | 合成任务 |
-| POST | `/api/v1/projects/{name}/eval` | 评测 |
-| POST | `/api/v1/projects/{name}/serve` | 起推理服务 |
-| GET | `/api/v1/targets` / POST | 远程目标 |
-| POST | `/api/v1/projects/{name}/deploy` | 安装/升级远端 agent |
-| GET | `/api/v1/approvals` | 待审批列表 |
-| POST | `/api/v1/approvals/{id}/decide` | 批准/拒绝（留痕） |
+| GET | `/api/health` | 健康检查（含 `auth_required`） |
+| GET / POST | `/api/projects` | 工程列表 / 新建（支持 `display_name`） |
+| POST | `/api/projects/tutorial` | 一键创建内置教程示例工程 |
+| GET / PATCH / DELETE | `/api/projects/{name}` | 工程详情 / 改 `display_name` / 移入回收站 |
+| POST | `/api/projects/{name}/clone` | 复制工程配置（不含数据/权重/`.git`） |
+| GET / POST | `/api/projects/{name}/disk` · `/checkpoints/clean` | 磁盘占用 / 清理中间 checkpoint |
+| GET | `/api/trash` | 回收站列表 |
+| POST / DELETE | `/api/trash/{trash_id}/restore` · `/api/trash/{trash_id}` | 恢复 / 彻底清理回收站 |
+| GET / PUT / POST | `/api/settings` · `/api/settings/test` | 工作区设置与机密脱敏视图 / 更新 / 连通性探测 |
+| GET / POST | `/api/doctor` · `/api/doctor/fix` | 环境体检 / 确认修复 |
+| POST | `/api/projects/{name}/runs` | 创建训练任务 |
+| GET | `/api/projects/{name}/jobs` · `/jobs/{job_id}` | 任务列表与详情 |
+| GET | `/api/projects/{name}/jobs/{job_id}/events` | SSE 任务事件流 |
+| GET | `/api/projects/{name}/jobs/{job_id}/logs` | SSE 日志流 |
+| POST | `/api/projects/{name}/jobs/{job_id}/stop` · `/heal/decision` | 停止 / 自愈审批决策 |
+| GET / POST | `/api/projects/{name}/recommend` · `/recommend/apply` | 选型推荐与应用 |
+| POST | `/api/projects/{name}/data/upload` · `/data/import` | 数据上传与导入 |
+| POST / GET | `/api/projects/{name}/plans` · `/plans/{plan_id}/confirm` | 数据方案生成、查询与确认 |
+| POST / GET | `/api/projects/{name}/datasets/searches` · `/collect` · `/splits` · `/versions` | 公开数据集检索、采集、切分与版本 |
+| GET / POST | `/api/projects/{name}/reports` · `/audits` | 报告与重叠审计 |
+| GET / POST | `/api/projects/{name}/distill` · `/plan` · `/run` · `/traces` | 蒸馏状态、预算预估、合成与追踪 |
+| POST | `/api/projects/{name}/eval` · `/deploy` | 评测 / 远端部署 |
+| POST / GET | `/api/conversations` · `/conversations/{cid}` | 会话创建、列表与详情 |
+| POST | `/api/conversations/{cid}/messages` | 发送消息 |
+| POST | `/api/conversations/{cid}/approvals/{aid}` | 会话审批决策（留痕） |
+| GET | `/api/conversations/{cid}/events` | SSE 会话事件流 |
 
 ### 9.3 事件
 
@@ -651,7 +657,7 @@ HTTP 错误统一采用 Problem Details（RFC 9457）：必填 `type`、`title`�
 ```mermaid
 flowchart LR
   subgraph DEV["本机 macOS · M4 24 GB"]
-    W["ftflow serve<br/>127.0.0.1:8420"]
+    W["ftflow web<br/>127.0.0.1:8000"]
     H["host 冒烟<br/>MPS · ≤1B"]
   end
   subgraph TRAIN["训练机 · Linux + NVIDIA"]
@@ -722,7 +728,7 @@ flowchart LR
 | M4 | `src/ftflow/core/{importer,sweep}.py`、`templates/project/train/` | 导入脚本可跑；2×1 对比报告 | 已达成（`import --from` 包装 + sweep 对比表） |
 | M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 已达成（2026-11-17 复核）：目标登记、探测、agent 安装自启、版本握手与代码指纹升级、任务派发与产物回收、主机指纹钉死、断线心跳（last_contact/lost/collect）、远端容器派发、真实训练镜像（CPU+GPU）与真实远端机（gpu198）真训练全链路验通（ADR-0005/0009/0010/0011/0013）；GPU 容器训练已验（2026-11-16，0.633 s/步）；事件回填已实现（chat 终态对账 + daemon 终态事件补发）；遗留 P2：detached 远端任务的实时信号流（回收前本地日志不更新） |
 | M6 | `src/ftflow/runtime/distill.py`、`templates/project/distill/` | 20 条合成 + 入训冒烟；成本报告可查 | 已达成（2026-11-17 复核）：引擎、缓存续跑、质量闸门、打包已实现并有测试；真实教师 API 已验（MiniMax-M3.1-Flash 经 Anthropic 兼容网关：plan 真实定价 → run 2 样本 HTTP 200 / 通过率 1.0 / $0.0005 → status → build v002 落数据集；单价取自官方定价页并写入 teacher.yaml pricing 段） |
-| M7 | `web/`、`src/ftflow/api/app.py` | 主路径全在页面点通，e2e 通过 | 已达成（2026-11-17 浏览器真机点验）：只读控制面（分页 + Problem Details + 令牌守卫）、写操作（构建/起训/审批，11d）、SSE 日志与对话视图均渲染真实数据；点验抓出并修复审批卡状态显示 bug（恢复历史会话把已批准卡渲染成「待决策」——详情接口补 approvals 状态表，前端据此渲染） |
+| M7 | `web/`、`src/ftflow/api/app.py` | 主路径全在页面点通，e2e 通过 | 已达成（2026-11-17 浏览器真机点验）：控制面读写 API（分页 + Problem Details + 令牌守卫）、写操作（构建/起训/审批，11d）、SSE 日志与对话视图均渲染真实数据；点验抓出并修复审批卡状态显示 bug（恢复历史会话把已批准卡渲染成「待决策」——详情接口补 approvals 状态表，前端据此渲染） |
 
 ## 16 未决与 ADR 候选
 
@@ -743,8 +749,9 @@ M1 开工前的三项已裁决并落 ADR；其余按表中时点冻结。
 | [ADR-0011](../adr/0011-remote-container-dispatch.md) | 远端容器派发：镜像在目标机上构建、digest 跨机钉死 | 远程 | 已接受 2026-11-06 |
 | [ADR-0012](../adr/0012-gpu-device-bind-fallback.md) | CDI 用不了时退回显式设备绑定 | 远程 | 已接受 2026-11-06 |
 | [ADR-0013](../adr/0013-train-image-and-cpu-remote-training.md) | 真实训练镜像与远端 CPU 训练 | 远程 | 已接受 2026-11-06 |
+| [ADR-0014](../adr/0014-chat-session-store-and-sse.md) ~ [ADR-0025](../adr/0025-m1b-onboarding-settings-doctor-lifecycle.md) | 会话存储/SSE、任务简报、planner LLM、编辑回路、数据切分、信号流、远端漂移、错误码、新手引导、权重导出与体检、M1-A 运行时硬化（ADR-0024）、M1-B 设置中心/体检/生命周期底座（ADR-0025）；索引见 [`docs/adr/`](../adr/) | 全局 | 已落地（至 2026-12-26） |
 | Q1 | ~~Podman GPU 映射用 CDI 还是 `--device`~~ → CDI（ADR-0002） | 训练机兼容 | 已裁决 2026-11-03 |
 | Q2 | 容器内写 MLflow 用挂载还是 sidecar | 指标落盘 | M3 首日 |
 | Q3 | 远端 agent 升级的原子性（旧进程退出时机） | 远程可用性 | M5 首日 |
-| Q4 | GUI 实时日志用 SSE 还是 WebSocket | 前端实现 | M7 首日 |
+| Q4 | ~~GUI 实时日志用 SSE 还是 WebSocket~~ → SSE（ADR-0014/0019） | 前端实现 | 已落地 |
 | Q5 | 缓存淘汰参数（默认 50 GB / 每数据集 3 版） | 磁盘水位 | M1 末 |
