@@ -281,8 +281,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_import = add("import", "导入数据，或接管已有训练脚本")
     p_import.add_argument("name", help="工程名")
-    p_import.add_argument("--source", default="", help="数据文件路径（jsonl/json/csv）")
-    p_import.add_argument("--format", default="", choices=["", "jsonl", "json", "csv"])
+    p_import.add_argument("--source", default="", help="数据文件路径（jsonl/json/csv/xlsx）")
+    p_import.add_argument("--format", default="", choices=["", "jsonl", "json", "csv", "xlsx"])
     p_import.add_argument("--from", dest="script", default="", help="已有训练脚本，包装成新工程")
 
     p_export = add(

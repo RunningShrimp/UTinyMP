@@ -40,7 +40,7 @@ from ftflow.api.common import (
     problem_response,
     project_dir,
 )
-from ftflow.core import importer, jobs, locks, profile, runner, tutorial, workspace
+from ftflow.core import importer, jobs, lifecycle, locks, profile, runner, tutorial, workspace
 from ftflow.core.errors import (
     ERROR_APPROVAL_REQUIRED,
     EXIT_APPROVAL,
@@ -166,16 +166,18 @@ def _validate_upload_filename(request: Request) -> tuple[str, str]:
     return safe_name, ext
 
 
-def _find_staged_source(staging_dir: Path) -> tuple[Path | None, str]:
-    """定位上传暂存目录内的源文件与原始文件名。"""
+def _find_staged_source(root: Path, staging_dir: Path) -> tuple[Path | None, str]:
+    """定位上传暂存目录内的源文件与原始文件名（拒绝符号链接叶子文件）。"""
     source_file: Path | None = None
     for ext in (".jsonl", ".json", ".csv", ".xlsx"):
         candidate = staging_dir / f"source{ext}"
+        lifecycle.assert_no_symlink_chain(candidate, root)
         if candidate.is_file():
             source_file = candidate
             break
     origin_name = source_file.name if source_file is not None else "<file>"
     meta_path = staging_dir / UPLOAD_META_FILE
+    lifecycle.assert_no_symlink_chain(meta_path, root)
     if meta_path.is_file():
         meta = _read_optional_json(meta_path)
         if isinstance(meta, dict) and isinstance(meta.get("filename"), str) and meta["filename"]:
@@ -188,14 +190,26 @@ def _resolve_staged_upload(
 ) -> tuple[Path | None, Path | None, str, tuple[int, str] | None]:
     if not UPLOAD_ID_PATTERN.fullmatch(upload_id):
         return None, None, "", (400, f"非法的 upload_id：{upload_id}")
-    upload_root = (root / "agent" / "uploads" / name).resolve()
-    staging_dir = (upload_root / upload_id).resolve()
-    if not staging_dir.is_relative_to(upload_root) or not staging_dir.is_dir():
-        return None, None, "", (404, f"上传暂存不存在或已过期：{upload_id}")
-    source_file, origin_name = _find_staged_source(staging_dir)
+    upload_root = root / "agent" / "uploads" / name
+    staging_path = upload_root / upload_id
+    try:
+        for target in (root / "agent", root / "agent" / "uploads", upload_root, staging_path):
+            lifecycle.assert_no_symlink_chain(target, root)
+        resolved_root = root.resolve()
+        resolved_upload_root = upload_root.resolve()
+        resolved_staging = staging_path.resolve()
+        if (
+            not resolved_staging.is_relative_to(resolved_root)
+            or not resolved_staging.is_relative_to(resolved_upload_root)
+            or not resolved_staging.is_dir()
+        ):
+            return None, None, "", (404, f"上传暂存不存在或已过期：{upload_id}")
+        source_file, origin_name = _find_staged_source(root, staging_path)
+    except FtwError as exc:
+        return None, None, "", (422, exc.message)
     if source_file is None:
-        return staging_dir, None, origin_name, (404, f"上传暂存缺少源文件：{upload_id}")
-    return staging_dir, source_file, origin_name, None
+        return staging_path, None, origin_name, (404, f"上传暂存缺少源文件：{upload_id}")
+    return staging_path, source_file, origin_name, None
 
 
 def _ensure_project_idle(root: Path, name: str) -> None:
@@ -226,7 +240,12 @@ def _import_under_dual_lock(
     options = importer.ImportOptions(mapping=clean_mapping, sheet=payload.sheet)
     with locks.acquire(root, (runner.project_lock(name), f"edit:{name}")):
         _ensure_project_idle(root, name)
-        return importer.run_import(proj_dir, source_file, fmt=payload.format, options=options)
+        report = importer.run_import(proj_dir, source_file, fmt=payload.format, options=options)
+        try:
+            profile.generate_profile(proj_dir)
+        except Exception as exc:  # noqa: BLE001 - 画像失败不阻断已成功的导入
+            logger.warning("导入后生成数据画像失败（%s）：%s", name, exc)
+        return report
 
 
 def _replay_or_claim_json(
@@ -702,8 +721,8 @@ def build_router(ctx: AppContext) -> APIRouter:
     def import_uploaded_data(
         name: str, payload: DataImportRequest, request: Request
     ) -> JSONResponse:
-        """确认导入上传暂存数据：持双锁落 raw.jsonl + 快照，自动刷新画像并清理暂存。"""
-        proj_dir = project_dir(root, name)
+        """确认导入上传暂存数据：持双锁落 raw.jsonl + 快照并刷新画像，随后清理暂存。"""
+        project_dir(root, name)
         if not UPLOAD_ID_PATTERN.fullmatch(payload.upload_id):
             return problem_response(request, 400, f"非法的 upload_id：{payload.upload_id}")
         scope = f"data:import:{name}:{payload.upload_id}"
@@ -725,10 +744,6 @@ def build_router(ctx: AppContext) -> APIRouter:
         except BaseException:
             jobs.idempotency_release(root, scope, key)
             raise
-        try:
-            profile.generate_profile(proj_dir)
-        except Exception as exc:  # noqa: BLE001 - 画像失败不阻断已成功的导入
-            logger.warning("导入后生成数据画像失败（%s）：%s", name, exc)
         shutil.rmtree(staging_dir, ignore_errors=True)
         body = _build_import_body(name, origin_name, report)
         jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))

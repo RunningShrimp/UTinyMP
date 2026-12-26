@@ -83,12 +83,19 @@ def _import_tutorial_asset(project_dir: Path) -> dict[str, Any]:
 def import_tutorial_into_project(root: Path, name: str) -> dict[str, Any]:
     """把内置客服问答样例导入已有工程并刷新画像（调用方负责持双锁与活跃任务守卫）。"""
     project_dir = root / "projects" / name
+    source_dir = project_dir / importer.SOURCE_DIR
     for target in (
         root / "projects",
         project_dir,
-        project_dir / importer.SOURCE_DIR,
-        project_dir / importer.SOURCE_DIR / importer.TARGET,
+        source_dir,
+        source_dir / importer.TARGET,
+        source_dir / f"{importer.TARGET}.tmp",
+        source_dir / importer.LOCK_FILE,
+        source_dir / importer.REPORT,
+        project_dir / importer.PROJECT_YAML,
+        project_dir / "reports",
         project_dir / profile.PROFILE_PATH,
+        project_dir / "reports" / "generation.md",
     ):
         lifecycle.assert_no_symlink_chain(target, root)
     report = _import_tutorial_asset(project_dir)

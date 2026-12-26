@@ -16,6 +16,7 @@ import io
 import json
 import math
 import os
+import posixpath
 import re
 import shutil
 import time
@@ -65,6 +66,12 @@ XLSX_MAX_SHEETS = 50
 XLSX_MAX_COLUMNS = 128
 XLSX_MAX_ROWS = 200_000
 XLSX_MAX_CELL_BYTES = 1024 * 1024
+XLSX_CONTENT_TYPES_MAX_BYTES = 2 * 1024 * 1024
+XLSX_CONTENT_TYPES_NAME = "[content_types].xml"
+XLSX_XML_EXTENSIONS = frozenset({".xml", ".rels"})
+XLSX_BINARY_MEDIA_EXTENSIONS = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".bin"}
+)
 XLSX_FILE_TYPE_MASK = 0o170000
 XLSX_SYMLINK_MODE = 0o120000
 XLSX_XML_PREFIX_BYTES = 256
@@ -669,29 +676,30 @@ def _flush_xml_state(name: str, state: _XmlScanState) -> None:
 
 def _check_xlsx_member_info(info: zipfile.ZipInfo, seen: set[str]) -> str:
     name = info.filename
-    if name in seen:
+    raw_parts = name.split("/")
+    parts = raw_parts[:-1] if name.endswith("/") else raw_parts
+    if (
+        "\x00" in name
+        or "\\" in name
+        or name.startswith("/")
+        or XLSX_DRIVE_PREFIX_RE.match(name)
+        or any(part in ("..", ".", "") for part in parts)
+    ):
+        raise FtwError(f"xlsx 包含非法成员路径：{name}", code=EXIT_PARSE)
+    norm_key = posixpath.normpath(name).casefold()
+    if norm_key in seen:
         raise FtwError(f"xlsx 包含重复成员名：{name}", code=EXIT_PARSE)
-    seen.add(name)
+    seen.add(norm_key)
     if info.flag_bits & 0x1:
         raise FtwError(
             "不支持加密的 xlsx 文件",
             code=EXIT_PARSE,
             hint="请先在表格软件中移除密码保护后再上传",
         )
-    parts = name.split("/")
-    if (
-        "\x00" in name
-        or "\\" in name
-        or name.startswith("/")
-        or XLSX_DRIVE_PREFIX_RE.match(name)
-        or ".." in parts
-    ):
-        raise FtwError(f"xlsx 包含非法成员路径：{name}", code=EXIT_PARSE)
     if ((info.external_attr >> 16) & XLSX_FILE_TYPE_MASK) == XLSX_SYMLINK_MODE:
         raise FtwError(f"xlsx 包含符号链接成员：{name}", code=EXIT_PARSE)
-    cf = name.casefold()
-    base = cf.rsplit("/", 1)[-1]
-    norm_parts = [p for p in cf.split("/") if p and p != "."]
+    base = norm_key.rsplit("/", 1)[-1]
+    norm_parts = norm_key.split("/")
     if (
         ("vbaproject" in base and base.endswith(".bin"))
         or norm_parts[:2] == ["xl", "macrosheets"]
@@ -704,7 +712,39 @@ def _check_xlsx_member_info(info: zipfile.ZipInfo, seen: set[str]) -> str:
         )
     if info.file_size > XLSX_MAX_MEMBER_BYTES:
         raise FtwError(f"xlsx 成员声明体积超过上限：{name}", code=EXIT_PARSE)
-    return name
+    return norm_key
+
+
+def _validate_content_types_xml(data: bytes) -> None:
+    try:
+        ct_root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise FtwError(f"xlsx [Content_Types].xml 解析失败：{exc}", code=EXIT_PARSE) from exc
+    for elem in ct_root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1].casefold()
+        ctype = (elem.attrib.get("ContentType") or "").casefold()
+        if "xml" not in ctype:
+            continue
+        if tag == "override":
+            part = (elem.attrib.get("PartName") or "").strip()
+            if posixpath.splitext(part)[1].casefold() not in XLSX_XML_EXTENSIONS:
+                raise FtwError(
+                    f"xlsx 不允许非 .xml/.rels 部件声明 XML 类型：{part}", code=EXIT_PARSE
+                )
+        elif tag == "default":
+            ext_raw = (elem.attrib.get("Extension") or "").strip().lstrip(".").casefold()
+            ext = f".{ext_raw}" if ext_raw else ""
+            if ext not in XLSX_XML_EXTENSIONS:
+                raise FtwError(
+                    f"xlsx 不允许非 .xml/.rels 扩展名声明 XML 类型：{ext_raw!r}", code=EXIT_PARSE
+                )
+
+
+def _should_scan_xlsx_xml(info: zipfile.ZipInfo, norm_key: str) -> bool:
+    if info.is_dir():
+        return False
+    ext = posixpath.splitext(norm_key)[1].casefold()
+    return ext not in XLSX_BINARY_MEDIA_EXTENSIONS
 
 
 def _stream_validate_xlsx_member(
@@ -714,13 +754,14 @@ def _stream_validate_xlsx_member(
     total_bytes: int,
 ) -> int:
     name = info.filename
-    is_xml = name.casefold().endswith((".xml", ".rels"))
+    norm_key = posixpath.normpath(name).casefold()
+    is_content_types = norm_key == XLSX_CONTENT_TYPES_NAME
     xml_state = (
         _XmlScanState(bytearray(), b"", "", codecs.getincrementaldecoder("utf-8")())
-        if is_xml
+        if _should_scan_xlsx_xml(info, norm_key)
         else None
     )
-    # 压缩比以头字段与实际压缩包体积的较小值为分母，防止伪造大 compress_size 绕过炸弹检测。
+    ct_buf = bytearray() if is_content_types else None
     ratio_denom = max(min(info.compress_size, archive_size), 1)
     member_bytes = 0
     with zf.open(info, "r") as member:
@@ -745,8 +786,14 @@ def _stream_validate_xlsx_member(
                 )
             if xml_state is not None:
                 _check_xml_chunk(name, chunk, xml_state)
+            if ct_buf is not None:
+                if len(ct_buf) + len(chunk) > XLSX_CONTENT_TYPES_MAX_BYTES:
+                    raise FtwError("xlsx [Content_Types].xml 体积超过上限", code=EXIT_PARSE)
+                ct_buf.extend(chunk)
     if xml_state is not None:
         _flush_xml_state(name, xml_state)
+    if ct_buf is not None:
+        _validate_content_types_xml(bytes(ct_buf))
     return total_bytes
 
 
@@ -1218,6 +1265,25 @@ def _infer_preview_schema(
     return "tabular", suggested, warnings
 
 
+def _sample_json_with_total(
+    path: Path, max_rows: int
+) -> tuple[list[str], list[dict[str, Any]], list[str], int]:
+    columns: list[str] = []
+    seen: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    total = 0
+    for row in _iter_json(path):
+        total += 1
+        if len(rows) < max_rows:
+            for key in row:
+                name = str(key)
+                if name not in seen:
+                    seen.add(name)
+                    columns.append(name)
+            rows.append(row)
+    return columns, rows, [], total
+
+
 def _sample_upload_source(
     path: Path, resolved_fmt: str, max_rows: int, sheet: str | None
 ) -> tuple[list[str], list[dict[str, Any]], list[str], list[dict[str, Any]], str | None, int]:
@@ -1234,8 +1300,8 @@ def _sample_upload_source(
         return columns, rows, warnings, [], None, count_effective_rows(
             path, stop_at=READINESS_RECOMMENDED_ROWS
         )
-    columns, rows, warnings = _sample_structured(path, resolved_fmt, max_rows)
-    return columns, rows, warnings, [], None, len(rows)
+    columns, rows, warnings, total_rows = _sample_json_with_total(path, max_rows)
+    return columns, rows, warnings, [], None, total_rows
 
 
 def preview_upload(
@@ -1500,18 +1566,6 @@ def _stream_numbered_import_rows(
             digest.update(line.encode("utf-8"))
             good_count += 1
     return good_count, rejected_count, rejected_samples, digest.hexdigest()
-
-
-def _stream_import_rows(
-    rows: Iterator[dict[str, Any]],
-    temp: Path,
-    *,
-    offset: int,
-    mapping: dict[str, str] | None,
-) -> tuple[int, int, list[dict[str, Any]], str]:
-    """流式逐行转换并写入临时文件，返回 (成功数, 拒绝数, 坏行样例, 产物 sha256)。"""
-    numbered = ((number + offset, row) for number, row in enumerate(rows, 1))
-    return _stream_numbered_import_rows(numbered, temp, mapping=mapping)
 
 
 @dataclass(frozen=True)

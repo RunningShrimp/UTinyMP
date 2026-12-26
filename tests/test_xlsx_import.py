@@ -102,6 +102,7 @@ def _spoof_zip_bomb(dst: Path, payload: bytes) -> Path:
 def test_resolve_xlsx_sheet_validates_before_openpyxl(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _ws, proj = _make_workspace(tmp_path)
     src = _save_minimal_xlsx(tmp_path / "ok.xlsx", {"Data": [["prompt", "response"], ["a", "b"]]})
     calls: list[str] = []
     orig_validate = importer._validate_xlsx_archive
@@ -119,6 +120,19 @@ def test_resolve_xlsx_sheet_validates_before_openpyxl(
     monkeypatch.setattr(importer.openpyxl, "load_workbook", spy_load)
     assert importer.resolve_xlsx_sheet(src) == "Data"
     assert calls == ["validate", "load"]
+
+    calls.clear()
+    importer.preview_upload(src)
+    assert calls[0] == "validate"
+    assert calls == ["validate", "load"]
+
+    calls.clear()
+    importer.run_import(proj, src)
+    assert calls[0] == "validate"
+    assert "load" in calls
+    for idx, event in enumerate(calls):
+        if event == "load":
+            assert idx > 0 and calls[idx - 1] == "validate"
 
     bad = tmp_path / "bad.xlsx"
     bad.write_bytes(b"not a zip archive")
@@ -532,3 +546,200 @@ def test_readiness_tiers_and_prebuild_guard(
         headers={"Idempotency-Key": "run-2"},
     )
     assert allowed.status_code == 202
+
+
+def _build_content_types_override_xlsx(
+    dst: Path,
+    base: Path,
+    *,
+    part_name: str,
+    part_bytes: bytes,
+    override_content_type: str | None = None,
+    default_ext: tuple[str, str] | None = None,
+) -> Path:
+    """在合法 xlsx 中改写 [Content_Types].xml 并注入非 .xml 扩展名部件。"""
+    with zipfile.ZipFile(base, "r") as zin:
+        items = [(info, zin.read(info.filename)) for info in zin.infolist()]
+    with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info, data in items:
+            if info.filename == "[Content_Types].xml":
+                text = data.decode("utf-8")
+                extra = ""
+                if override_content_type is not None:
+                    extra += (
+                        f'<Override PartName="/{part_name}" '
+                        f'ContentType="{override_content_type}"/>'
+                    )
+                if default_ext is not None:
+                    ext, ctype = default_ext
+                    extra += f'<Default Extension="{ext}" ContentType="{ctype}"/>'
+                data = text.replace("</Types>", extra + "</Types>").encode("utf-8")
+            zout.writestr(info, data)
+        zout.writestr(part_name, part_bytes)
+    return dst
+
+
+def test_xlsx_non_xml_part_xxe_billion_laughs_and_normalized_dups(tmp_path: Path) -> None:
+    _ws, proj = _make_workspace(tmp_path)
+    base = _save_minimal_xlsx(tmp_path / "base.xlsx", {"Sheet1": [["prompt", "response"]]})
+    ws_ctype = "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+
+    billion_laughs = (
+        b'<?xml version="1.0"?>'
+        b'<!DOCTYPE lolz [<!ENTITY lol "lol">'
+        b'<!ENTITY lol1 "&lol;&lol;&lol;">'
+        b'<!ENTITY lol2 "&lol1;&lol1;&lol1;">'
+        b'<!ENTITY lol3 "&lol2;&lol2;&lol2;">'
+        b'<!ENTITY lol4 "&lol3;&lol3;&lol3;">]>'
+        b"<worksheet>&lol4;</worksheet>"
+    )
+    utf16_xxe = (
+        '\ufeff<?xml version="1.0" encoding="utf-16"?>'
+        '<!DOCTYPE foo [<!ENTITY x "EXPANDED">]>'
+        "<worksheet>&x;</worksheet>"
+    ).encode("utf-16-le")
+
+    cases = [
+        ("bl_dat.xlsx", "xl/sheet1.dat", billion_laughs, ws_ctype, None),
+        ("utf16_dat.xlsx", "xl/sheet1.dat", utf16_xxe, ws_ctype, None),
+        ("bl_default_dat.xlsx", "xl/sheet1.dat", b"<worksheet/>", None, ("dat", "application/xml")),
+        ("bin_xml_ctype.xlsx", "xl/sheet1.bin", b"<worksheet/>", ws_ctype, None),
+        ("unreg_dat_bl.xlsx", "xl/sheet1.dat", billion_laughs, None, None),
+    ]
+    for fname, part, payload, ov_ctype, def_ext in cases:
+        crafted = _build_content_types_override_xlsx(
+            tmp_path / fname,
+            base,
+            part_name=part,
+            part_bytes=payload,
+            override_content_type=ov_ctype,
+            default_ext=def_ext,
+        )
+        with pytest.raises(FtwError) as p_err:
+            importer.preview_upload(crafted)
+        assert p_err.value.code == EXIT_PARSE, f"preview failed to reject {fname}"
+        with pytest.raises(FtwError) as i_err:
+            importer.run_import(proj, crafted)
+        assert i_err.value.code == EXIT_PARSE, f"import failed to reject {fname}"
+
+    # 规范化路径重复与点/空段绕过均须拒绝。
+    for idx, dup_name in enumerate(("xl/./workbook.xml", "xl//workbook.xml", "xl/WORKBOOK.XML")):
+        dup_zip = _patch_zip_member(
+            base, tmp_path / f"norm_dup_{idx}.xlsx", [(zipfile.ZipInfo(dup_name), b"<x/>")]
+        )
+        with pytest.raises(FtwError) as d_err:
+            importer.preview_upload(dup_zip)
+        assert d_err.value.code == EXIT_PARSE, f"failed to reject {dup_name}"
+
+
+def test_symlinks_in_staged_upload_and_tutorial_leaves_rejected(tmp_path: Path) -> None:
+    from ftflow.core import tutorial
+    from ftflow.core.errors import EXIT_CONFIG
+
+    ws, proj = _make_workspace(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.csv"
+    secret.write_text("prompt,response\nsec,val\n", encoding="utf-8")
+
+    client = TestClient(create_app(ws))
+    uploads_dir = ws / "agent" / "uploads" / "demo"
+    uploads_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) 符号链接暂存目录
+    sym_dir = uploads_dir / "upl-aaaa11112222"
+    sym_dir.symlink_to(outside)
+    assert client.get("/api/projects/demo/data/uploads/upl-aaaa11112222/preview").status_code == 422
+    assert (
+        client.post(
+            "/api/projects/demo/data/import",
+            json={"upload_id": "upl-aaaa11112222"},
+            headers={"Idempotency-Key": "sym-dir-1"},
+        ).status_code
+        == 422
+    )
+
+    # 2) 符号链接源文件与 meta.json
+    leaf_dir = uploads_dir / "upl-bbbb11112222"
+    leaf_dir.mkdir()
+    (leaf_dir / "source.csv").symlink_to(secret)
+    assert client.get("/api/projects/demo/data/uploads/upl-bbbb11112222/preview").status_code == 422
+    assert (
+        client.post(
+            "/api/projects/demo/data/import",
+            json={"upload_id": "upl-bbbb11112222"},
+            headers={"Idempotency-Key": "sym-leaf-1"},
+        ).status_code
+        == 422
+    )
+
+    # 3) tutorial 叶子路径符号链接均须拒绝（EXIT_CONFIG）。
+    leaf_paths = [
+        proj / "datasets" / "source" / "sources.lock",
+        proj / "datasets" / "source" / "import.json",
+        proj / "datasets" / "source" / "raw.jsonl.tmp",
+        proj / "project.yaml",
+        proj / "reports" / "generation.md",
+    ]
+    for leaf in leaf_paths:
+        backup = leaf.read_bytes() if leaf.exists() else None
+        if leaf.exists():
+            leaf.unlink()
+        leaf.parent.mkdir(parents=True, exist_ok=True)
+        leaf.symlink_to(secret)
+        try:
+            with pytest.raises(FtwError) as err:
+                tutorial.import_tutorial_into_project(ws, "demo")
+            assert err.value.code == EXIT_CONFIG, f"failed to reject symlink leaf {leaf}"
+        finally:
+            leaf.unlink()
+            if backup is not None:
+                leaf.write_bytes(backup)
+
+
+def test_import_profile_runs_inside_dual_lock_json_total_and_cli_xlsx(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.cli import main as cli_main
+    from ftflow.core import profile
+
+    ws, _proj = _make_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+    lock_held: list[bool] = []
+    orig_profile = profile.generate_profile
+
+    def spy_profile(project_dir: Path) -> dict[str, Any]:
+        try:
+            with locks.acquire(ws, (runner.project_lock("demo"),)):
+                lock_held.append(False)
+        except FtwError as exc:
+            lock_held.append(exc.code == EXIT_CONCURRENT)
+        return orig_profile(project_dir)
+
+    monkeypatch.setattr(profile, "generate_profile", spy_profile)
+    up = client.post(
+        "/api/projects/demo/data/upload",
+        content=b"prompt,response\nq1,a1\nq2,a2\nq3,a3\n",
+        headers={"X-Filename": "lock.csv"},
+    ).json()
+    imp = client.post(
+        "/api/projects/demo/data/import",
+        json={"upload_id": up["upload_id"]},
+        headers={"Idempotency-Key": "lock-prof-1"},
+    )
+    assert imp.status_code == 200
+    assert lock_held == [True]
+
+    # .json 预览 readiness 按真实总条数计算，而非 max_rows。
+    big_json = tmp_path / "many.json"
+    rows = [{"prompt": f"q{i}", "response": f"a{i}"} for i in range(25)]
+    big_json.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    preview = importer.preview_upload(big_json, max_rows=5)
+    assert preview["sample_count"] == 5
+    assert preview["readiness"]["rows"] == 25
+    assert preview["readiness"]["status"] == "ready"
+
+    # CLI ftflow import 支持 --format xlsx。
+    parser = cli_main.build_parser()
+    parsed = parser.parse_args(["import", "demo", "--source", "a.xlsx", "--format", "xlsx"])
+    assert parsed.format == "xlsx"
