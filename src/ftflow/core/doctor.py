@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ftflow.adapters import llamafactory
-from ftflow.core import hardware, jobs, models
+from ftflow.core import hardware, jobs, models, settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, FtwError
 from ftflow.core.paths import WORKSPACE_CACHE_DIR, WORKSPACE_FILE
 
@@ -69,6 +69,19 @@ class DoctorCheck:
 
 
 RemoteChecker = Callable[[Path, str], list[DoctorCheck]]
+
+
+@dataclass(frozen=True)
+class FixOptions:
+    """环境修复参数对象（收口 <= 5 参数，透传审批人与远端体检回调）。"""
+
+    yes: bool = False
+    actor: str = "human"
+    approved_by: str | None = None
+    target: str = ""
+    remote_check_fn: RemoteChecker | None = None
+
+
 _REMOTE_CHECKER: RemoteChecker | None = None
 
 
@@ -125,6 +138,30 @@ def _check_cli_tool(check_id: str, binary: str, fix_cmd: str) -> DoctorCheck:
     )
 
 
+def _resolve_cache_location(root: Path) -> tuple[Path, str | None, str | None]:
+    """解析 (缓存路径, 工作区内相对路径或 None, 配置错误或 None)，保证零副作用。"""
+    try:
+        cache_path = settings.effective_cache_root(root)
+    except FtwError as exc:
+        return root / WORKSPACE_CACHE_DIR, None, exc.message
+    root_resolved = root.resolve()
+    resolved = cache_path.resolve()
+    if resolved.is_relative_to(root_resolved):
+        return resolved, resolved.relative_to(root_resolved).as_posix(), None
+    return resolved, None, None
+
+
+def _workspace_dirs(root: Path) -> tuple[str, ...]:
+    """工作区受检/可修复目录：自定义工作区内缓存替代默认 cache/，外部缓存不报默认目录缺失。"""
+    _, in_ws_rel, cfg_error = _resolve_cache_location(root)
+    if cfg_error is not None or in_ws_rel is None:
+        return tuple(rel for rel in WHITELIST_WORKSPACE_DIRS if rel != WORKSPACE_CACHE_DIR)
+    dirs = [
+        in_ws_rel if rel == WORKSPACE_CACHE_DIR else rel for rel in WHITELIST_WORKSPACE_DIRS
+    ]
+    return tuple(dict.fromkeys(dirs))
+
+
 def _check_workspace(root: Path) -> DoctorCheck:
     manifest = root / WORKSPACE_FILE
     if not manifest.is_file():
@@ -138,7 +175,7 @@ def _check_workspace(root: Path) -> DoctorCheck:
         )
     missing: list[str] = []
     unwritable: list[str] = []
-    for rel in WHITELIST_WORKSPACE_DIRS:
+    for rel in _workspace_dirs(root):
         path = root / rel
         if not path.is_dir():
             missing.append(f"{rel}/")
@@ -234,46 +271,83 @@ def _check_train_engine() -> DoctorCheck:
     )
 
 
-def _check_model_cache(root: Path) -> DoctorCheck:
-    ms_cli = shutil.which("modelscope")
-    env_cache = os.environ.get(models.MODELSCOPE_CACHE_ENV)
-    ws_cache = root / WORKSPACE_CACHE_DIR
-    ws_cache_ok = _is_writable_dir(ws_cache)
-    env_cache_ok = True
-    env_cache_path: Path | None = None
-    if env_cache:
-        env_cache_path = Path(env_cache).expanduser()
-        probe = env_cache_path if env_cache_path.exists() else env_cache_path.parent
-        env_cache_ok = _is_writable_dir(probe)
+def _probe_env_cache(env_cache: str | None) -> tuple[bool, Path | None]:
+    if not env_cache:
+        return True, None
+    env_cache_path = Path(env_cache).expanduser()
+    probe = env_cache_path if env_cache_path.exists() else env_cache_path.parent
+    return _is_writable_dir(probe), env_cache_path
 
-    if ms_cli and ws_cache_ok and env_cache_ok:
-        shown = env_cache_path if env_cache_path is not None else ws_cache
+
+def _missing_cache_check(root: Path, cache_path: Path, in_workspace: bool) -> DoctorCheck:
+    if not in_workspace:
+        return DoctorCheck(
+            "model_cache",
+            False,
+            "warn",
+            f"modelscope 可用，但外部缓存目录不可用：{cache_path}",
+            fix_cmd=f"手动创建并确保可写：{cache_path}",
+            auto_fixable=False,
+        )
+    is_workspace = (root / WORKSPACE_FILE).is_file()
+    return DoctorCheck(
+        "model_cache",
+        False,
+        "warn",
+        f"modelscope 可用，但 workspace 缓存目录不可用：{cache_path}",
+        fix_cmd="ftflow doctor --fix --yes" if is_workspace else "ftflow init",
+        auto_fixable=is_workspace,
+    )
+
+
+def _cache_issue_check(
+    ms_cli: str | None,
+    cache_path: Path,
+    cache_ok: bool,
+    in_workspace: bool,
+    env_probe: tuple[bool, Path | None],
+) -> DoctorCheck:
+    env_cache_ok, env_cache_path = env_probe
+    issues: list[str] = []
+    if not ms_cli:
+        issues.append("未找到 modelscope CLI")
+    if env_cache_path is not None and not env_cache_ok:
+        issues.append(f"{models.MODELSCOPE_CACHE_ENV} 不可写：{env_cache_path}")
+    if not cache_ok:
+        label = "workspace 缓存目录" if in_workspace else "外部缓存目录"
+        issues.append(f"{label}不可用：{cache_path}")
+    fix = "pip install modelscope" if not ms_cli else f"检查 {models.MODELSCOPE_CACHE_ENV} 目录权限"
+    return DoctorCheck(
+        "model_cache", False, "warn", "；".join(issues), fix_cmd=fix, auto_fixable=False
+    )
+
+
+def _check_model_cache(root: Path) -> DoctorCheck:
+    cache_path, in_ws_rel, cfg_error = _resolve_cache_location(root)
+    if cfg_error is not None:
+        return DoctorCheck(
+            "model_cache",
+            False,
+            "error",
+            f"缓存目录配置无效：{cfg_error}",
+            fix_cmd="检查 state/settings.json 的 cache_root 配置",
+            auto_fixable=False,
+        )
+    ms_cli = shutil.which("modelscope")
+    env_cache_ok, env_cache_path = _probe_env_cache(os.environ.get(models.MODELSCOPE_CACHE_ENV))
+    cache_ok = _is_writable_dir(cache_path)
+    if ms_cli and cache_ok and env_cache_ok:
+        shown = env_cache_path if env_cache_path is not None else cache_path
         return DoctorCheck(
             "model_cache",
             True,
             "info",
             f"modelscope 可用（{ms_cli}），缓存可写：{shown}",
         )
-    if ms_cli and not ws_cache_ok and env_cache_ok:
-        is_workspace = (root / WORKSPACE_FILE).is_file()
-        return DoctorCheck(
-            "model_cache",
-            False,
-            "warn",
-            f"modelscope 可用，但 workspace 缓存目录不可用：{ws_cache}",
-            fix_cmd="ftflow doctor --fix --yes" if is_workspace else "ftflow init",
-            auto_fixable=is_workspace,
-        )
-    issues: list[str] = []
-    if not ms_cli:
-        issues.append("未找到 modelscope CLI")
-    if env_cache_path is not None and not env_cache_ok:
-        issues.append(f"{models.MODELSCOPE_CACHE_ENV} 不可写：{env_cache_path}")
-    if not ws_cache_ok:
-        issues.append(f"workspace 缓存目录不可用：{ws_cache}")
-    fix = "pip install modelscope" if not ms_cli else f"检查 {models.MODELSCOPE_CACHE_ENV} 目录权限"
-    return DoctorCheck(
-        "model_cache", False, "warn", "；".join(issues), fix_cmd=fix, auto_fixable=False
+    if ms_cli and not cache_ok and env_cache_ok:
+        return _missing_cache_check(root, cache_path, in_ws_rel is not None)
+    return _cache_issue_check(
+        ms_cli, cache_path, cache_ok, in_ws_rel is not None, (env_cache_ok, env_cache_path)
     )
 
 
@@ -347,16 +421,15 @@ def _dir_fix_items(root: Path, check_id: str, rel_dirs: tuple[str, ...]) -> list
 
 def plan_fixes(root: Path, checks: list[DoctorCheck]) -> list[dict[str, Any]]:
     """仅针对白名单内可自动修复项产出确定性变更计划（零副作用）。"""
+    _, in_ws_rel, cfg_error = _resolve_cache_location(root)
+    ws_dirs = _workspace_dirs(root)
+    cache_dirs = (in_ws_rel,) if (cfg_error is None and in_ws_rel is not None) else ()
     plan: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for check in checks:
         if check.ok or not check.auto_fixable or check.id not in AUTO_FIX_CHECK_IDS:
             continue
-        rel_dirs = (
-            WHITELIST_WORKSPACE_DIRS
-            if check.id == "workspace_ready"
-            else (WORKSPACE_CACHE_DIR,)
-        )
+        rel_dirs = ws_dirs if check.id == "workspace_ready" else cache_dirs
         for item in _dir_fix_items(root, check.id, rel_dirs):
             key = (str(item["action"]), str(item["relative"]))
             if key in seen:
@@ -368,8 +441,8 @@ def plan_fixes(root: Path, checks: list[DoctorCheck]) -> list[dict[str, Any]]:
 
 def _running_jobs(root: Path) -> list[jobs.Job]:
     """查询在跑任务（含 lost：远端失联仍算在跑，AGENTS §3.4 #2）；无 jobs.db 避免副作用。"""
-    if jobs.list_jobs is _DEFAULT_LIST_JOBS and not jobs.store_path(root).is_file():
-        return []
+    if jobs.list_jobs is _DEFAULT_LIST_JOBS:
+        return jobs.active_jobs(root)
     return [
         job
         for job in jobs.list_jobs(root, limit=JOBS_SCAN_LIMIT)
@@ -403,12 +476,12 @@ def _append_audit_record(audit_path: Path, record: dict[str, Any]) -> None:
 
 
 def _build_audit_record(
-    item: dict[str, Any], actor: str, exit_code: int, error: str
+    item: dict[str, Any], actor: str, approved_by: str, exit_code: int, error: str
 ) -> dict[str, Any]:
     record: dict[str, Any] = {
         "at": _now_iso(),
         "actor": actor,
-        "approved_by": f"{actor}:--yes",
+        "approved_by": approved_by,
         "check_id": item["check_id"],
         "action": item["action"],
         "target": item["target"],
@@ -424,11 +497,10 @@ def apply_fixes(
     root: Path,
     checks: list[DoctorCheck],
     *,
-    yes: bool = False,
-    actor: str = "human",
-    target: str = "",
+    options: FixOptions | None = None,
 ) -> dict[str, Any]:
     """受 R1/R7 在跑保护与 R4 审批门保护的白名单环境修复，写审计并返回前后对比。"""
+    opts = options if options is not None else FixOptions()
     running = _running_jobs(root)
     if running:
         ids = ", ".join(job.id for job in running[:5])
@@ -439,22 +511,23 @@ def apply_fixes(
         )
 
     plan = plan_fixes(root, checks)
-    if plan and not yes:
+    if plan and not opts.yes:
         raise FtwError(
             f"存在 {len(plan)} 项待审批的环境修复（命中 R4 红线）",
             code=EXIT_APPROVAL,
             hint="环境修复命中 R4 审批红线，确认变更计划后加 --yes 执行",
         )
 
+    approved_by = opts.approved_by or f"{opts.actor}:--yes"
     audit_path = root / AUDIT_REL_PATH
     applied: list[dict[str, Any]] = []
     for item in plan:
         exit_code, error = _execute_fix_item(root, item)
-        record = _build_audit_record(item, actor, exit_code, error)
+        record = _build_audit_record(item, opts.actor, approved_by, exit_code, error)
         _append_audit_record(audit_path, record)
         applied.append(record)
 
-    after = run_checks(root, target=target)
+    after = run_checks(root, target=opts.target, remote_check_fn=opts.remote_check_fn)
     return {
         "ok": all(entry["exit_code"] == 0 for entry in applied),
         "applied": applied,

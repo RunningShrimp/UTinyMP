@@ -60,7 +60,6 @@ from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONFIG,
     EXIT_CONVERSATION_NOT_FOUND,
-    EXIT_FINGERPRINT,
     EXIT_INTERNAL,
     EXIT_LEAK,
     EXIT_PREFLIGHT,
@@ -1990,122 +1989,6 @@ def _cmd_up(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
-def _doctor_remote_checker(root: Path, alias: str) -> list[doctor.DoctorCheck]:
-    """组合根注入 core.doctor 的远端体检回调：连通、主机指纹、GPU 与 agent 版本。"""
-    checks: list[doctor.DoctorCheck] = []
-    try:
-        fingerprint = remote.ensure_host_key(root, alias, accept_new=False)
-    except remote.RemoteNotFound:
-        return [
-            doctor.DoctorCheck(
-                "remote_target",
-                False,
-                "error",
-                f"远程目标未登记：{alias}",
-                fix_cmd=f"ftflow target add {alias} --host <host>",
-            )
-        ]
-    except FtwError as exc:
-        check_id = "remote_host_key" if exc.code == EXIT_FINGERPRINT else "remote_ssh"
-        fix = (
-            f"ftflow target test {alias} --accept-new-host-key"
-            if exc.code == EXIT_FINGERPRINT
-            else f"ftflow target test {alias}"
-        )
-        return [doctor.DoctorCheck(check_id, False, "error", exc.message, fix_cmd=fix)]
-
-    checks.append(
-        doctor.DoctorCheck(
-            "remote_host_key",
-            True,
-            "info",
-            f"远端 {alias} 主机指纹已钉住（{fingerprint or 'ok'}）",
-        )
-    )
-    try:
-        info = remote.probe(root, alias)
-    except FtwError as exc:
-        checks.append(
-            doctor.DoctorCheck(
-                "remote_ssh",
-                False,
-                "error",
-                exc.message,
-                fix_cmd=f"ftflow target test {alias}",
-            )
-        )
-        return checks
-
-    checks.append(
-        doctor.DoctorCheck(
-            "remote_ssh",
-            True,
-            "info",
-            f"SSH 连通：{info['host']}（{info['system']}，{info['python']}）",
-        )
-    )
-    if info.get("gpu"):
-        checks.append(
-            doctor.DoctorCheck("remote_gpu", True, "info", f"远端 GPU 工具可用：{info['gpu']}")
-        )
-    else:
-        checks.append(
-            doctor.DoctorCheck(
-                "remote_gpu",
-                False,
-                "warn",
-                f"远端 {alias} 未检测到 nvidia-smi",
-                fix_cmd="检查远端机 NVIDIA 驱动",
-            )
-        )
-
-    try:
-        st = remote.status(root, alias)
-    except FtwError as exc:
-        checks.append(
-            doctor.DoctorCheck(
-                "remote_agent",
-                False,
-                "warn",
-                exc.message,
-                fix_cmd=f"ftflow target deploy {alias}",
-            )
-        )
-        return checks
-
-    if not st.get("installed", True):
-        checks.append(
-            doctor.DoctorCheck(
-                "remote_agent",
-                False,
-                "warn",
-                f"远端 {alias} 尚未安装 agent",
-                fix_cmd=f"ftflow target deploy {alias}",
-            )
-        )
-    elif st.get("running"):
-        ver = st.get("version") or "未知"
-        checks.append(
-            doctor.DoctorCheck(
-                "remote_agent",
-                True,
-                "info",
-                f"远端 agent 运行中（pid={st.get('pid')}, port={st.get('port')}, version={ver}）",
-            )
-        )
-    else:
-        checks.append(
-            doctor.DoctorCheck(
-                "remote_agent",
-                False,
-                "warn",
-                f"远端 {alias} agent 未运行",
-                fix_cmd=f"ftflow target deploy {alias}",
-            )
-        )
-    return checks
-
-
 def _doctor_lines(checks: list[doctor.DoctorCheck]) -> list[str]:
     lines = [f"{'STATUS':<8}{'SEV':<7}{'ID':<22}DETAIL"]
     for item in checks:
@@ -2114,6 +1997,39 @@ def _doctor_lines(checks: list[doctor.DoctorCheck]) -> list[str]:
         if not item.ok and item.fix_cmd:
             lines.append(f"  → 修复：{item.fix_cmd}")
     return lines
+
+
+def _run_doctor_fix(
+    args: argparse.Namespace, root: Path, checks: list[doctor.DoctorCheck], target: str
+) -> int:
+    fix_plan = doctor.plan_fixes(root, checks)
+    if fix_plan and not args.as_json:
+        print(f"待执行修复计划（{len(fix_plan)} 项）：")
+        for item in fix_plan:
+            print(f"  - [{item['check_id']}] {item['description']}（{item['command']}）")
+    result = doctor.apply_fixes(
+        root,
+        checks,
+        options=doctor.FixOptions(yes=bool(args.yes), target=target),
+    )
+    applied = result.get("applied") or []
+    lines = [f"doctor --fix 完成：执行 {len(applied)} 项修复"]
+    for entry in applied:
+        lines.append(
+            f"  [{entry['check_id']}] {entry['action']} "
+            f"{entry['target']} (exit={entry['exit_code']})"
+        )
+    lines.append(f"审计记录：{result['audit_path']}" if applied else "没有需要自动修复的白名单项")
+    code = EXIT_OK if result.get("ok") else EXIT_PREFLIGHT
+    _emit(
+        args.as_json,
+        ok=bool(result.get("ok")),
+        code=code,
+        message=f"环境修复完成（{len(applied)} 项）",
+        data={**result, "plan": fix_plan},
+        lines=lines,
+    )
+    return code
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -2141,34 +2057,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             lines=_doctor_lines(checks),
         )
         return code
-
-    fix_plan = doctor.plan_fixes(root, checks)
-    if fix_plan and not args.as_json:
-        print(f"待执行修复计划（{len(fix_plan)} 项）：")
-        for item in fix_plan:
-            print(f"  - [{item['check_id']}] {item['description']}（{item['command']}）")
-    result = doctor.apply_fixes(root, checks, yes=bool(args.yes), target=args.target)
-    applied = result.get("applied") or []
-    lines = [f"doctor --fix 完成：执行 {len(applied)} 项修复"]
-    for entry in applied:
-        lines.append(
-            f"  [{entry['check_id']}] {entry['action']} "
-            f"{entry['target']} (exit={entry['exit_code']})"
-        )
-    if applied:
-        lines.append(f"审计记录：{result['audit_path']}")
-    else:
-        lines.append("没有需要自动修复的白名单项")
-    code = EXIT_OK if result.get("ok") else EXIT_PREFLIGHT
-    _emit(
-        args.as_json,
-        ok=bool(result.get("ok")),
-        code=code,
-        message=f"环境修复完成（{len(applied)} 项）",
-        data={**result, "plan": fix_plan},
-        lines=lines,
-    )
-    return code
+    return _run_doctor_fix(args, root, checks, target)
 
 
 def _cmd_deploy(args: argparse.Namespace) -> int:
@@ -3059,7 +2948,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     orchestrate.register_local_executor(service.start_detached)
-    doctor.register_remote_checker(_doctor_remote_checker)
+    doctor.register_remote_checker(remote.doctor_remote_checker)
     args = build_parser().parse_args(argv)
     handlers = {
         "init": _cmd_init,

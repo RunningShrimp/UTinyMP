@@ -26,8 +26,8 @@ from typing import Any
 import ftflow
 from ftflow.adapters import container
 from ftflow.agent.service import build_hash
-from ftflow.core import hardware, runner
-from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core import doctor, hardware, runner
+from ftflow.core.errors import EXIT_CONFIG, EXIT_FINGERPRINT, FtwError
 
 STATE_DIR = "state"
 REMOTES_FILE = "remotes.json"
@@ -1391,6 +1391,108 @@ def _hardware_remote_runner(root: Path, alias: str, script: str) -> str:
             hint="先 ftflow target test <alias> 确认连通",
         )
     return completed.stdout
+
+
+def _doctor_host_key_check(root: Path, alias: str) -> tuple[doctor.DoctorCheck, bool]:
+    try:
+        fingerprint = ensure_host_key(root, alias, accept_new=False)
+    except RemoteNotFound:
+        return (
+            doctor.DoctorCheck(
+                "remote_target",
+                False,
+                "error",
+                f"远程目标未登记：{alias}",
+                fix_cmd=f"ftflow target add {alias} --host <host>",
+            ),
+            False,
+        )
+    except FtwError as exc:
+        check_id = "remote_host_key" if exc.code == EXIT_FINGERPRINT else "remote_ssh"
+        fix = (
+            f"ftflow target test {alias} --accept-new-host-key"
+            if exc.code == EXIT_FINGERPRINT
+            else f"ftflow target test {alias}"
+        )
+        return doctor.DoctorCheck(check_id, False, "error", exc.message, fix_cmd=fix), False
+    return (
+        doctor.DoctorCheck(
+            "remote_host_key",
+            True,
+            "info",
+            f"远端 {alias} 主机指纹已钉住（{fingerprint or 'ok'}）",
+        ),
+        True,
+    )
+
+
+def _doctor_probe_checks(root: Path, alias: str) -> tuple[list[doctor.DoctorCheck], bool]:
+    try:
+        info = probe(root, alias)
+    except FtwError as exc:
+        return (
+            [
+                doctor.DoctorCheck(
+                    "remote_ssh",
+                    False,
+                    "error",
+                    exc.message,
+                    fix_cmd=f"ftflow target test {alias}",
+                )
+            ],
+            False,
+        )
+    ssh_check = doctor.DoctorCheck(
+        "remote_ssh",
+        True,
+        "info",
+        f"SSH 连通：{info['host']}（{info['system']}，{info['python']}）",
+    )
+    if info.get("gpu"):
+        gpu_check = doctor.DoctorCheck(
+            "remote_gpu", True, "info", f"远端 GPU 工具可用：{info['gpu']}"
+        )
+    else:
+        gpu_check = doctor.DoctorCheck(
+            "remote_gpu",
+            False,
+            "warn",
+            f"远端 {alias} 未检测到 nvidia-smi",
+            fix_cmd="检查远端机 NVIDIA 驱动",
+        )
+    return [ssh_check, gpu_check], True
+
+
+def _doctor_agent_check(root: Path, alias: str) -> doctor.DoctorCheck:
+    fix = f"ftflow target deploy {alias}"
+    try:
+        st = status(root, alias)
+    except FtwError as exc:
+        return doctor.DoctorCheck("remote_agent", False, "warn", exc.message, fix_cmd=fix)
+    if not st.get("installed", True):
+        return doctor.DoctorCheck(
+            "remote_agent", False, "warn", f"远端 {alias} 尚未安装 agent", fix_cmd=fix
+        )
+    if st.get("running"):
+        ver = st.get("version") or "未知"
+        detail = f"远端 agent 运行中（pid={st.get('pid')}, port={st.get('port')}, version={ver}）"
+        return doctor.DoctorCheck("remote_agent", True, "info", detail)
+    return doctor.DoctorCheck(
+        "remote_agent", False, "warn", f"远端 {alias} agent 未运行", fix_cmd=fix
+    )
+
+
+def doctor_remote_checker(root: Path, alias: str) -> list[doctor.DoctorCheck]:
+    """供 core.doctor 使用的远端体检回调：连通、主机指纹、GPU 与 agent 版本。"""
+    host_check, ok = _doctor_host_key_check(root, alias)
+    if not ok:
+        return [host_check]
+    probe_checks, ok = _doctor_probe_checks(root, alias)
+    checks = [host_check, *probe_checks]
+    if not ok:
+        return checks
+    checks.append(_doctor_agent_check(root, alias))
+    return checks
 
 
 hardware.register_remote_runner(_hardware_remote_runner)

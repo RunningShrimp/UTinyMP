@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from ftflow.core import doctor, jobs, models
+from ftflow.core import doctor, jobs, models, settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, FtwError
 from ftflow.core.paths import WORKSPACE_CACHE_DIR
 from ftflow.core.workspace import init_workspace
@@ -110,7 +110,7 @@ def test_req_ux_004_apply_fixes_blocks_when_job_running_exits_17(tmp_path: Path)
     before = _snapshot_tree(root)
 
     with pytest.raises(FtwError) as caught:
-        doctor.apply_fixes(root, checks, yes=True)
+        doctor.apply_fixes(root, checks, options=doctor.FixOptions(yes=True))
 
     assert caught.value.code == EXIT_CONCURRENT
     assert _snapshot_tree(root) == before
@@ -125,7 +125,7 @@ def test_req_ux_004_apply_fixes_requires_yes_approval_exits_6(tmp_path: Path) ->
     before = _snapshot_tree(root)
 
     with pytest.raises(FtwError) as caught:
-        doctor.apply_fixes(root, checks, yes=False)
+        doctor.apply_fixes(root, checks, options=doctor.FixOptions(yes=False))
 
     assert caught.value.code == EXIT_APPROVAL
     assert _snapshot_tree(root) == before
@@ -144,7 +144,9 @@ def test_req_ux_004_apply_fixes_repairs_dirs_writes_audit_and_turns_green(tmp_pa
         before_ws = next(c for c in checks if c.id == "workspace_ready")
         assert before_ws.ok is False
 
-        result = doctor.apply_fixes(root, checks, yes=True, actor="rs")
+        result = doctor.apply_fixes(
+            root, checks, options=doctor.FixOptions(yes=True, actor="rs")
+        )
 
         assert result["ok"] is True
         assert (root / "state").is_dir()
@@ -206,3 +208,144 @@ def test_model_cache_not_autofixable_outside_workspace(
     assert cache_check.auto_fixable is False
     assert cache_check.fix_cmd == "ftflow init"
     assert WORKSPACE_CACHE_DIR == "cache"
+
+
+def test_active_jobs_catches_running_beyond_200_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-ONB-004：移除 200 行扫描截断，第 201+ 行 running/lost 仍触发退出码 17。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    shutil.rmtree(root / WORKSPACE_CACHE_DIR)
+
+    # 库不存在时 active_jobs / active_project_jobs 零副作用返回空表
+    assert not jobs.store_path(root).exists()
+    assert jobs.active_jobs(root) == []
+    assert jobs.active_project_jobs(root, "demo") == []
+    assert not jobs.store_path(root).exists()
+
+    running_id = "job-000-running"
+    jobs.create_job(root, running_id, "demo", "train.sft", "train", f"state/logs/{running_id}.log")
+    jobs.mark_running(root, running_id)
+    for idx in range(205):
+        jid = f"job-{idx + 1:04d}-done"
+        jobs.create_job(root, jid, "other", "train.sft", "train", f"state/logs/{jid}.log")
+        jobs.mark_running(root, jid)
+        jobs.mark_finished(root, jid, 0)
+
+    queued_id = "job-000-queued"
+    jobs.create_job(root, queued_id, "demo", "data.build", "data", f"state/logs/{queued_id}.log")
+    assert [job.id for job in jobs.active_jobs(root)] == [running_id]
+    assert {job.id for job in jobs.active_project_jobs(root, "demo")} == {running_id, queued_id}
+
+    checks = doctor.run_checks(root)
+    with pytest.raises(FtwError) as caught:
+        doctor.apply_fixes(root, checks, options=doctor.FixOptions(yes=True))
+    assert caught.value.code == EXIT_CONCURRENT
+
+    # 兼容 monkeypatch jobs.list_jobs 的 200 行回退分支
+    assert doctor.JOBS_SCAN_LIMIT == 200
+    seen_limits: list[int] = []
+
+    def _fake_list_jobs(_ws: Path, limit: int = 20) -> list[jobs.Job]:
+        seen_limits.append(limit)
+        return []
+
+    monkeypatch.setattr(jobs, "list_jobs", _fake_list_jobs)
+    assert doctor._running_jobs(root) == []
+    assert seen_limits == [200]
+
+
+def test_in_workspace_and_external_cache_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-ONB-004：工作区内自定义 cache_root 纳入计划与修复；外部 cache_root 只读不越界。"""
+    monkeypatch.setattr(
+        doctor.shutil,
+        "which",
+        lambda name: "/usr/bin/modelscope" if name == "modelscope" else None,
+    )
+    monkeypatch.delenv(models.MODELSCOPE_CACHE_ENV, raising=False)
+
+    # 1) 工作区内自定义子目录
+    ws_in = tmp_path / "ws-in"
+    init_workspace(ws_in, "ws-in")
+    shutil.rmtree(ws_in / WORKSPACE_CACHE_DIR)
+    settings.update_settings(ws_in, settings.SettingsPatch(cache_root="models-cache"))
+
+    checks_in = doctor.run_checks(ws_in)
+    ws_check_in = next(c for c in checks_in if c.id == "workspace_ready")
+    cache_check_in = next(c for c in checks_in if c.id == "model_cache")
+    assert ws_check_in.ok is False
+    assert "models-cache/" in ws_check_in.detail
+    assert "cache/" not in ws_check_in.detail.replace("models-cache/", "")
+    assert cache_check_in.ok is False
+    assert cache_check_in.auto_fixable is True
+
+    plan_in = doctor.plan_fixes(ws_in, checks_in)
+    assert [item["relative"] for item in plan_in] == ["models-cache", "agent/audit"]
+    result_in = doctor.apply_fixes(ws_in, checks_in, options=doctor.FixOptions(yes=True))
+    assert result_in["ok"] is True
+    assert (ws_in / "models-cache").is_dir()
+    assert not (ws_in / WORKSPACE_CACHE_DIR).exists()
+    after_by_id = {item["id"]: item for item in result_in["after"]}
+    assert after_by_id["workspace_ready"]["ok"] is True
+    assert after_by_id["model_cache"]["ok"] is True
+
+    # 2) 工作区外自定义路径（只读探测、不报默认 cache/ 缺失、auto_fixable=False）
+    ws_ext = tmp_path / "ws-ext"
+    ext_cache = tmp_path / "external-cache"
+    init_workspace(ws_ext, "ws-ext")
+    shutil.rmtree(ws_ext / WORKSPACE_CACHE_DIR)
+    (ws_ext / "agent" / "audit").mkdir(parents=True, exist_ok=True)
+    settings.update_settings(ws_ext, settings.SettingsPatch(cache_root=str(ext_cache)))
+    before_ext = _snapshot_tree(tmp_path)
+
+    checks_ext = doctor.run_checks(ws_ext)
+    assert _snapshot_tree(tmp_path) == before_ext
+    ws_check_ext = next(c for c in checks_ext if c.id == "workspace_ready")
+    cache_check_ext = next(c for c in checks_ext if c.id == "model_cache")
+    assert ws_check_ext.ok is True
+    assert cache_check_ext.ok is False
+    assert cache_check_ext.auto_fixable is False
+    assert not ext_cache.exists()
+    synthetic_ext = [
+        doctor.DoctorCheck("model_cache", False, "warn", "forced", auto_fixable=True)
+    ]
+    assert doctor.plan_fixes(ws_ext, synthetic_ext) == []
+
+    ext_cache.mkdir()
+    ok_ext = next(c for c in doctor.run_checks(ws_ext) if c.id == "model_cache")
+    assert ok_ext.ok is True
+
+
+def test_apply_fixes_forwards_remote_check_fn_to_after(tmp_path: Path) -> None:
+    """REQ-ONB-004：apply_fixes 修复后复查透传 opts.remote_check_fn，且不改全局注册表。"""
+    root = _make_workspace_missing_dirs(tmp_path)
+    doctor.register_remote_checker(None)
+    calls: list[tuple[Path, str]] = []
+
+    def _remote_fn(ws: Path, alias: str) -> list[doctor.DoctorCheck]:
+        calls.append((ws, alias))
+        return [
+            doctor.DoctorCheck("remote_ssh", True, "info", f"{alias} checked"),
+        ]
+
+    checks = doctor.run_checks(root, target="gpu9", remote_check_fn=_remote_fn)
+    calls.clear()
+
+    result = doctor.apply_fixes(
+        root,
+        checks,
+        options=doctor.FixOptions(
+            yes=True,
+            actor="web",
+            approved_by="web:confirmed",
+            target="gpu9",
+            remote_check_fn=_remote_fn,
+        ),
+    )
+
+    assert calls == [(root, "gpu9")]
+    assert doctor._REMOTE_CHECKER is None
+    assert any(item["id"] == "remote_ssh" and item["ok"] for item in result["after"])

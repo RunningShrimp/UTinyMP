@@ -404,6 +404,37 @@ def running_job(root: Path, project: str) -> Job | None:
     return _to_job(row) if row is not None else None
 
 
+def active_jobs(root: Path) -> list[Job]:
+    """查询全部在跑任务（含 lost），无 LIMIT 截断；库不存在时直返空表且零副作用。"""
+    if not store_path(root).is_file():
+        return []
+    connection = _connect(root)
+    try:
+        rows = connection.execute(
+            "SELECT * FROM jobs WHERE status IN ('running', 'lost')"
+            " ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+    finally:
+        connection.close()
+    return [_to_job(row) for row in rows]
+
+
+def active_project_jobs(root: Path, project: str) -> list[Job]:
+    """查询指定工程全部活跃任务（含 queued/running/lost）；库不存在时直返空表且零副作用。"""
+    if not store_path(root).is_file():
+        return []
+    connection = _connect(root)
+    try:
+        rows = connection.execute(
+            "SELECT * FROM jobs WHERE project = ? AND status IN ('queued', 'running', 'lost')"
+            " ORDER BY created_at DESC, id DESC",
+            (project,),
+        ).fetchall()
+    finally:
+        connection.close()
+    return [_to_job(row) for row in rows]
+
+
 def mark_running(
     root: Path, job_id: str, *, actor: str = ACTOR_SYSTEM, reason: str | None = None
 ) -> None:
