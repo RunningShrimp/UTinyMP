@@ -12,6 +12,7 @@ llamafactory==0.9.5
 torch==2.15.0
 transformers==5.6.0
 peft==0.18.1
+bitsandbytes==0.51.0; sys_platform == "linux"
 
 # --- serve ---
 # 推理服务段：serve/app.py 直接 import 这几个包。

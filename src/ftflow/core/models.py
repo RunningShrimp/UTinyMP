@@ -54,13 +54,14 @@ def _mtime(path: Path) -> float:
 
 
 def _newest_snapshot(snapshots: Path) -> Path | None:
-    """快照目录里可能有多份（HF 按 commit、ModelScope 一般是 master）：取最新那份。"""
+    """快照目录里可能有多份：优先含 config.json 的最新份，否则回退最新子目录。"""
     if not snapshots.is_dir():
         return None
     candidates = [child for child in snapshots.iterdir() if child.is_dir()]
     if not candidates:
         return None
-    return max(candidates, key=_mtime)
+    with_config = [child for child in candidates if (child / "config.json").is_file()]
+    return max(with_config or candidates, key=_mtime)
 
 
 def platform_cache(project_dir: Path) -> Path | None:

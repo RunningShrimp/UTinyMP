@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import os
 import re
 import signal
@@ -253,22 +254,101 @@ def resolve_recipe() -> Path:
     return FALLBACK_RECIPE
 
 
+def _snapshot_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _newest_snapshot(snapshots: Path) -> Path | None:
+    if not snapshots.is_dir():
+        return None
+    candidates = [child for child in snapshots.iterdir() if child.is_dir()]
+    if not candidates:
+        return None
+    with_config = [child for child in candidates if (child / "config.json").is_file()]
+    return max(with_config or candidates, key=_snapshot_mtime)
+
+
 def _resolve_model_path(model_id: str) -> str:
-    """优先解析已下载到本地缓存的模型目录，不依赖平台包（G1）。"""
+    """优先解析工作区缓存与本地 ModelScope 缓存，不依赖平台包（G1）。"""
     local = Path(model_id)
-    if local.exists():
+    if local.is_dir():
         return str(local)
     roots: list[Path] = []
+    if ROOT.parent.name == "projects":
+        roots.append(ROOT.parent.parent / "cache")
     env_cache = os.environ.get("MODELSCOPE_CACHE", "").strip()
     if env_cache:
         roots.append(Path(env_cache).expanduser())
     roots.append(Path.home() / ".cache" / "modelscope")
+    slug = model_id.replace("/", "--")
     for cache_root in roots:
+        snapshot = _newest_snapshot(cache_root / "models" / slug / "snapshots")
+        if snapshot is not None:
+            return str(snapshot)
         for sub in (("hub", "models"), ("hub",), ("models",), ()):
             candidate = cache_root.joinpath(*sub, model_id)
             if (candidate / "config.json").is_file():
                 return str(candidate)
     return model_id
+
+
+def _select_dtype(device: str, recipe: dict[str, Any]) -> Any:
+    """按设备与配方选择推理精度，CPU 固定 float32。"""
+    if device == "cpu":
+        return getattr(torch, "float32", None)
+    if recipe.get("bf16"):
+        return getattr(torch, "bfloat16", None)
+    if recipe.get("fp16"):
+        return getattr(torch, "float16", None)
+    if device == "cuda":
+        is_bf16 = getattr(torch.cuda, "is_bf16_supported", None)
+        if callable(is_bf16) and is_bf16():
+            return getattr(torch, "bfloat16", None)
+        return getattr(torch, "float16", None)
+    if device == "mps":
+        return getattr(torch, "float16", None)
+    return getattr(torch, "float32", None)
+
+
+def _load_quant_config(device: str, recipe: dict[str, Any], compute_dtype: Any) -> Any | None:
+    """仅在 CUDA 且配方指定 quantization_bit == 4 时启用 NF4；缺包时告警并回退。"""
+    if device != "cuda" or recipe.get("quantization_bit") != 4:
+        return None
+    if importlib.util.find_spec("bitsandbytes") is None:
+        print(
+            "警告：配方要求 4-bit 量化但未安装 bitsandbytes，回退为非量化加载",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    try:
+        from transformers import BitsAndBytesConfig
+    except ImportError as exc:
+        print(
+            f"警告：无法导入 BitsAndBytesConfig（{exc}），回退为非量化加载",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    return BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=compute_dtype,
+    )
+
+
+def _build_load_options(device: str, recipe: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    compute_dtype = _select_dtype(device, recipe)
+    quant_config = _load_quant_config(device, recipe, compute_dtype)
+    kwargs: dict[str, Any] = {"trust_remote_code": True, "dtype": compute_dtype}
+    if quant_config is not None:
+        kwargs["quantization_config"] = quant_config
+        kwargs["device_map"] = {"": 0}
+    return kwargs, quant_config is not None
 
 
 def load(recipe_path: Path | None = None, explicit_adapter: str = "") -> tuple[str, str]:
@@ -278,7 +358,7 @@ def load(recipe_path: Path | None = None, explicit_adapter: str = "") -> tuple[s
     except (OSError, yaml.YAMLError) as exc:
         print(f"读取配方失败：{exc}（退出码 {EXIT_CONFIG}）", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
-    model_id = recipe.get("model_name_or_path")
+    model_id = recipe.get("model_name_or_path") if isinstance(recipe, dict) else None
     if not model_id:
         print("配方缺少 model_name_or_path", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
@@ -290,12 +370,14 @@ def load(recipe_path: Path | None = None, explicit_adapter: str = "") -> tuple[s
         else ("mps" if torch.backends.mps.is_available() else "cpu")
     )
     model_path = _resolve_model_path(str(model_id))
+    model_kwargs, quantized = _build_load_options(device, recipe)
     try:
         tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-        model = AutoModelForCausalLM.from_pretrained(model_path, trust_remote_code=True)
+        model = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
         if adapter:
             model = PeftModel.from_pretrained(model, str(adapter))
-        model = model.to(device)
+        if not quantized:
+            model = model.to(device)
     except torch.cuda.OutOfMemoryError:
         print("OOM_SERVE：显存不足，改用 CPU 或 4bit 量化（退出码 9）", file=sys.stderr)
         raise SystemExit(EXIT_RUNTIME)

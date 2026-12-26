@@ -49,6 +49,33 @@ SKIP_DIRS = {
 # 段标记：`# --- name ---`。名字不能以短横开头，否则 `# -------` 这种分隔线会被当成空段。
 SEGMENT_MARKER = re.compile(r"^#\s*---\s*([^-\s][^#]*?)\s*---\s*$")
 PINNED = re.compile(r"^[A-Za-z0-9_.\-\[\]]+==[^\s=]+$")
+_MARKER_VARS = frozenset(
+    {
+        "python_version",
+        "python_full_version",
+        "os_name",
+        "sys_platform",
+        "platform_release",
+        "platform_system",
+        "platform_version",
+        "platform_machine",
+        "platform_python_implementation",
+        "implementation_name",
+        "implementation_version",
+        "extra",
+    }
+)
+_MARKER_TOKEN = re.compile(
+    r"""
+    \s*(?:
+        (?P<op>===|==|!=|<=|>=|<|>|~=)
+        |(?P<paren>[()])
+        |(?P<str>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")
+        |(?P<ident>[A-Za-z_][A-Za-z0-9_.]*)
+    )
+    """,
+    re.VERBOSE,
+)
 # 绝对路径三类：已知家目录/系统根、盘符路径、引号里的绝对文件路径。
 # 盘符前不许有字母，否则 http:// 会被误判；引号路径要带扩展名，
 # 否则 serve/app.py 的 "/v1/chat/completions" 这类接口路由会被误判。
@@ -279,6 +306,105 @@ def check_g3(project_dir: Path) -> list[Issue]:
     return issues
 
 
+def _split_marker(line: str) -> tuple[str, str | None]:
+    """拆分 `pkg==ver; marker` 为 (spec, marker)；无分号时 marker 为 None。"""
+    spec, sep, marker = line.partition(";")
+    if not sep:
+        return line.strip(), None
+    return spec.strip(), marker.strip()
+
+
+def _tokenize_marker(marker: str) -> list[tuple[str, str]] | None:
+    """将 PEP 508 环境标记切分为 token 列表；含非法字符返回 None。"""
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(marker):
+        if not marker[pos:].strip():
+            break
+        match = _MARKER_TOKEN.match(marker, pos)
+        if match is None:
+            return None
+        kind = match.lastgroup
+        if kind is None:
+            return None
+        tokens.append((kind, match.group(kind)))
+        pos = match.end()
+    return tokens
+
+
+def _parse_marker_value(tokens: list[tuple[str, str]], pos: int) -> int | None:
+    if pos >= len(tokens):
+        return None
+    kind, value = tokens[pos]
+    if kind == "str" or (kind == "ident" and value in _MARKER_VARS):
+        return pos + 1
+    return None
+
+
+def _parse_marker_op(tokens: list[tuple[str, str]], pos: int) -> int | None:
+    if pos >= len(tokens):
+        return None
+    kind, value = tokens[pos]
+    if kind == "op" or (kind == "ident" and value == "in"):
+        return pos + 1
+    if (
+        kind == "ident"
+        and value == "not"
+        and pos + 1 < len(tokens)
+        and tokens[pos + 1] == ("ident", "in")
+    ):
+        return pos + 2
+    return None
+
+
+def _parse_marker_expr(tokens: list[tuple[str, str]], pos: int) -> int | None:
+    if pos >= len(tokens):
+        return None
+    if tokens[pos] == ("paren", "("):
+        end = _parse_marker_or(tokens, pos + 1)
+        if end is None or end >= len(tokens) or tokens[end] != ("paren", ")"):
+            return None
+        return end + 1
+    left = _parse_marker_value(tokens, pos)
+    if left is None:
+        return None
+    op_end = _parse_marker_op(tokens, left)
+    if op_end is None:
+        return None
+    return _parse_marker_value(tokens, op_end)
+
+
+def _parse_marker_and(tokens: list[tuple[str, str]], pos: int) -> int | None:
+    end = _parse_marker_expr(tokens, pos)
+    while end is not None and end < len(tokens) and tokens[end] == ("ident", "and"):
+        end = _parse_marker_expr(tokens, end + 1)
+    return end
+
+
+def _parse_marker_or(tokens: list[tuple[str, str]], pos: int) -> int | None:
+    end = _parse_marker_and(tokens, pos)
+    while end is not None and end < len(tokens) and tokens[end] == ("ident", "or"):
+        end = _parse_marker_and(tokens, end + 1)
+    return end
+
+
+def _valid_marker(marker: str) -> bool:
+    """用纯标准库递归下降校验 PEP 508 环境标记语法。"""
+    tokens = _tokenize_marker(marker)
+    if not tokens:
+        return False
+    end = _parse_marker_or(tokens, 0)
+    return end == len(tokens)
+
+
+def _is_valid_requirement(line: str) -> bool:
+    """判定一行是否为钉死依赖 `pkg==ver[; valid_marker]`。"""
+    spec, marker = _split_marker(line)
+    if not PINNED.match(spec):
+        return False
+    return marker is None or _valid_marker(marker)
+
+
 def _parse_requirements(text: str) -> tuple[list[tuple[str, list[str]]], list[str]]:
     """按 `# --- name ---` 分段解析 requirements.txt。
 
@@ -302,10 +428,10 @@ def _parse_requirements(text: str) -> tuple[list[tuple[str, list[str]]], list[st
             continue
         if line.startswith("#"):
             body = line.lstrip("#").strip()
-            if PINNED.match(body):
+            if _is_valid_requirement(body):
                 problems.append(f"依赖被注释掉，视为未钉死：{body}")
             continue
-        if not PINNED.match(line):
+        if not _is_valid_requirement(line):
             problems.append(f"requirements 未钉版本：{line}")
             continue
         items.append(line)
@@ -321,12 +447,13 @@ def _package_name(requirement: str) -> str:
 
 
 def _pinned_versions(segments: list[tuple[str, list[str]]]) -> dict[str, str]:
-    """段列表 → 包名到版本的映射。"""
+    """段列表 → 包名到版本的映射（剥离 PEP 508 环境标记与空白）。"""
     versions: dict[str, str] = {}
     for _, items in segments:
         for item in items:
-            _, _, version = item.partition("==")
-            versions[_package_name(item)] = version
+            spec, _ = _split_marker(item)
+            _, _, version = spec.partition("==")
+            versions[_package_name(spec)] = version.strip()
     return versions
 
 

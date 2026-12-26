@@ -264,3 +264,62 @@ def test_serve_app_playground_features_pass_standalone_verify(
     assert verify_project(project) == []
     monkeypatch.chdir(tmp_path)
     assert cli_main(["verify", "demo", "--standalone"]) == 0
+
+
+def test_g4_validates_pep508_markers_and_strips_for_lock(tmp_path: Path) -> None:
+    """REQ-FIX-001：G4 校验 PEP 508 标记、注释依赖判定准确，并剥离标记比对 lock。"""
+    from ftflow.core.verify import _parse_requirements, check_g4
+
+    project = make(tmp_path)
+    req_path = project / "requirements.txt"
+    base_req = req_path.read_text(encoding="utf-8")
+
+    # 1. 生成物 requirements.txt 恰好 3 段，且 train 段含 linux 标记的 bitsandbytes
+    segments, problems = _parse_requirements(base_req)
+    assert problems == []
+    assert len(segments) == 3
+    seg_map = dict(segments)
+    assert "train" in seg_map
+    assert 'bitsandbytes==0.51.0; sys_platform == "linux"' in seg_map["train"]
+    assert not [i for i in check_g4(project) if i.is_error]
+
+    # 2. 合法标记（含括号、in、and、版本比较）均通过 G4
+    complex_req = (
+        base_req
+        + 'extra-pkg==1.2.3; ("linux" in sys_platform and python_version >= "3.11")\n'
+    )
+    req_path.write_text(complex_req, encoding="utf-8")
+    assert not [i for i in check_g4(project) if i.is_error]
+
+    # 3. llamafactory 带环境标记时，仍与 ftflow.lock 的 engine.version ("0.9.5") 匹配
+    marked_engine = base_req.replace(
+        "llamafactory==0.9.5", 'llamafactory==0.9.5; sys_platform == "linux"'
+    )
+    req_path.write_text(marked_engine, encoding="utf-8")
+    assert not [i for i in check_g4(project) if i.is_error]
+
+    # 4. 非法依赖/非法标记必须阻断 G4
+    bad_lines = (
+        'bitsandbytes>=0.50; sys_platform == "linux"',
+        "bitsandbytes==0.51.0;",
+        'bitsandbytes==0.51.0; os_name == "posix" bogus',
+        'bitsandbytes==0.51.0; sys_platform === "linux" and',
+    )
+    for bad in bad_lines:
+        req_path.write_text(base_req + f"{bad}\n", encoding="utf-8")
+        g4_errors = [i for i in check_g4(project) if i.is_error]
+        assert g4_errors, f"expected G4 error for: {bad}"
+
+    # 5. 散文注释不误报，被注释掉的带标记钉死依赖必须报「依赖被注释掉，视为未钉死」
+    prose_req = base_req + "# 依赖按段分组，不该被误判为注释依赖\n"
+    req_path.write_text(prose_req, encoding="utf-8")
+    assert not [i for i in check_g4(project) if i.is_error]
+
+    commented = base_req.replace(
+        'bitsandbytes==0.51.0; sys_platform == "linux"',
+        '# bitsandbytes==0.51.0; sys_platform == "linux"',
+    )
+    req_path.write_text(commented, encoding="utf-8")
+    g4_errors = [i for i in check_g4(project) if i.is_error]
+    assert any("依赖被注释掉，视为未钉死" in i.message for i in g4_errors)
+

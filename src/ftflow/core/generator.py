@@ -252,7 +252,7 @@ def _distill_values(project: Project) -> dict[str, str]:
 def _engine_version(package: str) -> str | None:
     """从 requirements 模板取引擎包钉住的版本；取不到返回 None（由 verify 报出来）。"""
     text = (TEMPLATE_DIR / "requirements.txt.tpl").read_text(encoding="utf-8")
-    match = re.search(rf"^{re.escape(package)}==([^\s#]+)", text, re.MULTILINE)
+    match = re.search(rf"^{re.escape(package)}==([^\s;#]+)", text, re.MULTILINE)
     return match.group(1) if match else None
 
 

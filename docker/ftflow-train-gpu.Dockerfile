@@ -11,6 +11,14 @@ RUN pip install --no-cache-dir torch==2.15.0 torchvision torchaudio torchdata
 # 与 CPU 镜像同版本；换引擎版本要重跑冒烟。
 RUN pip install --no-cache-dir llamafactory==0.9.5 modelscope==1.40.2
 
+# GPU 训练依赖：bitsandbytes（QLoRA 4-bit）与加速内核。
+# 注意：python:3.12-slim 缺少 nvcc/g++/ninja 与 CUDA 头文件；若目标机 PyPI
+# 无匹配 Python 3.12 + PyTorch 2.15 + CUDA 13 的预编译 wheel（尤其 flash-attn），
+# 请改用经 SHA-256 校验的预编译 wheel、多阶段 nvcc/g++/ninja 构建镜像，或回退
+# PyTorch 默认 sdpa，避免 Docker 构建无预期硬失败。
+RUN pip install --no-cache-dir bitsandbytes==0.51.0 liger-kernel==0.8.6 \
+    && pip install --no-cache-dir --no-build-isolation flash-attn==2.8.3
+
 ENV TOKENIZERS_PARALLELISM=false \
     WANDB_DISABLED=true
 

@@ -180,3 +180,29 @@ def test_pull_json_output_has_path(
     assert payload["data"]["id"] == MODEL_ID
     assert payload["data"]["path"].endswith("snapshots/master")
     assert payload["data"]["files"] >= 1
+
+
+def test_resolve_snapshot_prefers_config_json_with_fallback(tmp_path: Path) -> None:
+    """优先选含 config.json 的最新快照；都不含 config.json 时回退到最新子目录。"""
+    import os
+
+    cache_root = tmp_path / "cache"
+    snapshots = cache_root / "models" / SLUG / "snapshots"
+    rev_a = snapshots / "rev-a"
+    rev_b = snapshots / "rev-b"
+    rev_a.mkdir(parents=True)
+    rev_b.mkdir(parents=True)
+    (rev_a / "config.json").write_text("{}", encoding="utf-8")
+    os.utime(rev_a, (1000.0, 1000.0))
+    os.utime(rev_b, (2000.0, 2000.0))
+
+    found = models.resolve_snapshot(MODEL_ID, "modelscope", cache_root)
+    assert found == rev_a
+
+    # 移除 config.json 后回退到最新子目录（兼容 test_model_export / test_sweep）。
+    (rev_a / "config.json").unlink()
+    os.utime(rev_a, (1000.0, 1000.0))
+    os.utime(rev_b, (2000.0, 2000.0))
+    found_fallback = models.resolve_snapshot(MODEL_ID, "modelscope", cache_root)
+    assert found_fallback == rev_b
+
