@@ -122,13 +122,29 @@ assert.ok(playgroundSrc.includes("phaseRef"), "PlaygroundPanel.tsx 应使用 pha
 const clearStart = playgroundSrc.indexOf("const clearPollTimer =");
 const clearEnd = playgroundSrc.indexOf("const failStartPoll =");
 assert.ok(clearStart !== -1 && clearEnd > clearStart, "应能定位 clearPollTimer 代码块");
+const clearBody = playgroundSrc.slice(clearStart, clearEnd);
 assert.ok(
-  playgroundSrc.slice(clearStart, clearEnd).includes("pollEpochRef.current += 1"),
+  clearBody.includes("pollEpochRef.current += 1"),
   "clearPollTimer 内应递增 pollEpochRef 以取消在途轮询",
 );
+assert.equal(
+  clearBody.includes("refreshEpochRef"),
+  false,
+  "clearPollTimer 不得耦合 refreshEpochRef",
+);
+
+const pollStart = playgroundSrc.indexOf("const pollUntilReady =");
+const pollEnd = playgroundSrc.indexOf("const refreshStatus =");
+assert.ok(pollStart !== -1 && pollEnd > pollStart, "应能定位 pollUntilReady 代码块（且位于 refreshStatus 之前）");
+const pollBody = playgroundSrc.slice(pollStart, pollEnd);
+assert.ok(
+  (pollBody.match(/pollEpochRef\.current !== pollEpoch/g) ?? []).length >= 3,
+  "pollUntilReady 应在定时器、then 与 catch 中都校验 pollEpochRef",
+);
+assert.ok(pollBody.includes("!next.running"), "pollUntilReady 应在 !next.running 时立即停止轮询");
 
 const refreshStart = playgroundSrc.indexOf("const refreshStatus =");
-const refreshEnd = playgroundSrc.indexOf("const pollUntilReady =");
+const refreshEnd = playgroundSrc.indexOf("// 切换工程时清空历史与轮询并重新拉取状态。");
 assert.ok(refreshStart !== -1 && refreshEnd > refreshStart, "应能定位 refreshStatus 代码块");
 const refreshBody = playgroundSrc.slice(refreshStart, refreshEnd);
 assert.equal(
@@ -136,17 +152,27 @@ assert.equal(
   false,
   "refreshStatus 内不得递增 epochRef，以免 submitCompare 卡在 comparing=true",
 );
-assert.ok(refreshBody.includes("clearPollTimer()"), "refreshStatus 应在就绪/停止/异常时调用 clearPollTimer()");
-
-const pollStart = playgroundSrc.indexOf("const pollUntilReady =");
-const pollEnd = playgroundSrc.indexOf("// 切换工程时清空历史与轮询并重新拉取状态。");
-assert.ok(pollStart !== -1 && pollEnd > pollStart, "应能定位 pollUntilReady 代码块");
-const pollBody = playgroundSrc.slice(pollStart, pollEnd);
-assert.ok(
-  (pollBody.match(/pollEpochRef\.current !== pollEpoch/g) ?? []).length >= 3,
-  "pollUntilReady 应在定时器、then 与 catch 中都校验 pollEpochRef",
+assert.equal(
+  refreshBody.includes("pollEpochRef"),
+  false,
+  "refreshStatus 不得共享 pollEpochRef，以免刷新状态取消在途 pollUntilReady",
 );
-assert.ok(pollBody.includes("!next.running"), "pollUntilReady 应在 !next.running 时立即停止轮询");
+assert.ok(
+  refreshBody.includes("refreshEpochRef.current += 1") &&
+    (refreshBody.match(/refreshEpochRef\.current !== refreshEpoch/g) ?? []).length >= 2,
+  "refreshStatus 应使用独立 refreshEpochRef 防并发乱序",
+);
+const resolveIdx = refreshBody.indexOf("const nextPhase = resolvePlaygroundPhase(");
+const clearIdx = refreshBody.indexOf("clearPollTimer()");
+assert.ok(resolveIdx !== -1 && clearIdx > resolveIdx, "refreshStatus 应先计算 nextPhase 再决定是否 clearPollTimer()");
+assert.ok(
+  refreshBody.includes('if (nextPhase !== "starting") clearPollTimer();'),
+  "refreshStatus 仅应在 nextPhase !== \"starting\" 时取消轮询",
+);
+assert.ok(
+  refreshBody.includes("if (pollTimerRef.current === null) pollUntilReady(0, epoch);"),
+  "refreshStatus 在 starting 且服务 running 但无定时器时应重新挂起 pollUntilReady",
+);
 
 const editSrc = readSrc("../src/components/EditConfirmCard.tsx");
 const onConfirmCalls = editSrc.match(/onConfirm\(/g) ?? [];

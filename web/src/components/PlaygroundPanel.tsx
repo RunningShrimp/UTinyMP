@@ -109,6 +109,7 @@ export function PlaygroundPanel({
   const pollTimerRef = useRef<number | null>(null);
   const epochRef = useRef(0);
   const pollEpochRef = useRef(0);
+  const refreshEpochRef = useRef(0);
   const phaseRef = useRef<PlaygroundPhase>("loading");
   phaseRef.current = phase;
   const onStatusChangeRef = useRef(onStatusChange);
@@ -132,48 +133,6 @@ export function PlaygroundPanel({
       onStatusChangeRef.current?.(false);
     },
     [clearPollTimer],
-  );
-
-  const refreshStatus = useCallback(
-    async (silent = false): Promise<PlaygroundStatus | null> => {
-      const epoch = epochRef.current;
-      const pollEpoch = (pollEpochRef.current += 1);
-      if (!silent) {
-        setBusyAction("refresh");
-        setError(null);
-      }
-      try {
-        const next = await getPlaygroundStatus(name, token);
-        if (epochRef.current !== epoch || pollEpochRef.current !== pollEpoch) return null;
-        setStatus(next);
-        if ((next.running && next.ready) || !next.running) clearPollTimer();
-        const nextPhase = resolvePlaygroundPhase(phaseRef.current, next, silent);
-        phaseRef.current = nextPhase;
-        setPhase(nextPhase);
-        if (nextPhase === "running") {
-          setLastActivityAt((prev) => prev ?? Date.now());
-          onStatusChangeRef.current?.(true);
-        } else if (nextPhase === "starting") {
-          if (next.running) onStatusChangeRef.current?.(true);
-        } else {
-          setLastActivityAt(null);
-          onStatusChangeRef.current?.(false);
-        }
-        return next;
-      } catch (caught) {
-        if (epochRef.current !== epoch || pollEpochRef.current !== pollEpoch) return null;
-        clearPollTimer();
-        if (!silent) setError(formatPlaygroundError(caught, "status"));
-        phaseRef.current = "stopped";
-        setPhase("stopped");
-        setLastActivityAt(null);
-        onStatusChangeRef.current?.(false);
-        return null;
-      } finally {
-        if (!silent && epochRef.current === epoch) setBusyAction(null);
-      }
-    },
-    [name, token, clearPollTimer],
   );
 
   const pollUntilReady = useCallback(
@@ -212,6 +171,51 @@ export function PlaygroundPanel({
       }, START_POLL_INTERVAL_MS);
     },
     [name, token, clearPollTimer, failStartPoll],
+  );
+
+  const refreshStatus = useCallback(
+    async (silent = false): Promise<PlaygroundStatus | null> => {
+      const epoch = epochRef.current;
+      const refreshEpoch = (refreshEpochRef.current += 1);
+      if (!silent) {
+        setBusyAction("refresh");
+        setError(null);
+      }
+      try {
+        const next = await getPlaygroundStatus(name, token);
+        if (epochRef.current !== epoch || refreshEpochRef.current !== refreshEpoch) return null;
+        setStatus(next);
+        const nextPhase = resolvePlaygroundPhase(phaseRef.current, next, silent);
+        if (nextPhase !== "starting") clearPollTimer();
+        phaseRef.current = nextPhase;
+        setPhase(nextPhase);
+        if (nextPhase === "running") {
+          setLastActivityAt((prev) => prev ?? Date.now());
+          onStatusChangeRef.current?.(true);
+        } else if (nextPhase === "starting") {
+          if (next.running) {
+            onStatusChangeRef.current?.(true);
+            if (pollTimerRef.current === null) pollUntilReady(0, epoch);
+          }
+        } else {
+          setLastActivityAt(null);
+          onStatusChangeRef.current?.(false);
+        }
+        return next;
+      } catch (caught) {
+        if (epochRef.current !== epoch || refreshEpochRef.current !== refreshEpoch) return null;
+        clearPollTimer();
+        if (!silent) setError(formatPlaygroundError(caught, "status"));
+        phaseRef.current = "stopped";
+        setPhase("stopped");
+        setLastActivityAt(null);
+        onStatusChangeRef.current?.(false);
+        return null;
+      } finally {
+        if (!silent && epochRef.current === epoch) setBusyAction(null);
+      }
+    },
+    [name, token, clearPollTimer, pollUntilReady],
   );
 
   // 切换工程时清空历史与轮询并重新拉取状态。
@@ -287,6 +291,7 @@ export function PlaygroundPanel({
 
   async function handleStart(): Promise<void> {
     clearPollTimer();
+    refreshEpochRef.current += 1;
     const epoch = epochRef.current;
     setBusyAction("start");
     setError(null);
