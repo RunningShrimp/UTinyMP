@@ -277,7 +277,7 @@ def _lora_rank_option(step_ctx: dict[str, Any]) -> RecoveryOption | None:
     if rank <= MIN_LORA_RANK:
         return None
     new_rank = max(MIN_LORA_RANK, rank // 2)
-    new_alpha = max(MIN_LORA_ALPHA, round(alpha * new_rank / rank))
+    new_alpha = min(alpha, max(MIN_LORA_ALPHA, round(alpha * new_rank / rank)))
     fixes = [Fix("lora.rank", rank, new_rank, "人工审批后将 LoRA rank 减半以降低显存")]
     if new_alpha != alpha:
         fixes.append(Fix("lora.alpha", alpha, new_alpha, "按 rank 比例同步调整 LoRA alpha"))
@@ -797,8 +797,10 @@ def pending_approval(run_dir: Path | None) -> dict[str, Any] | None:
     return None
 
 
-def _select_approval_fixes(record: dict[str, Any], option_id: str | None) -> list[Any]:
-    """从待审批记录选取待执行 fixes：显式 option_id 必须命中；无 plan/options 退 EXIT_CONFIG。"""
+def _select_approval_fixes(
+    record: dict[str, Any], option_id: str | None
+) -> tuple[list[Any], bool]:
+    """从待审批记录选取待执行 fixes 及选项的 requires_new_run 标记。"""
     if option_id is not None:
         options = record.get("options")
         if isinstance(options, list):
@@ -806,7 +808,7 @@ def _select_approval_fixes(record: dict[str, Any], option_id: str | None) -> lis
                 if isinstance(opt, dict) and opt.get("id") == option_id:
                     raw_fixes = opt.get("fixes")
                     if isinstance(raw_fixes, list) and raw_fixes:
-                        return raw_fixes
+                        return raw_fixes, bool(opt.get("requires_new_run", False))
                     raise FtwError(f"自愈选项 {option_id} 缺少可执行 fixes", code=EXIT_CONFIG)
         raise FtwError(
             f"未找到自愈选项：{option_id}",
@@ -815,17 +817,34 @@ def _select_approval_fixes(record: dict[str, Any], option_id: str | None) -> lis
         )
     raw_plan = record.get("plan")
     if isinstance(raw_plan, list) and raw_plan:
-        return raw_plan
+        return raw_plan, False
     options = record.get("options")
     if isinstance(options, list) and options and isinstance(options[0], dict):
         fallback = options[0].get("fixes")
         if isinstance(fallback, list) and fallback:
-            return fallback
+            return fallback, bool(options[0].get("requires_new_run", False))
     raise FtwError(
         "待审批记录没有可执行的自愈计划",
         code=EXIT_CONFIG,
         hint="请人工调整 project.yaml 后重开训练",
     )
+
+
+def _requires_new_run(fixes: tuple[Fix, ...], option_flag: bool) -> bool:
+    """越界自愈（选项标重开、触碰非白名单键或 cutoff_len < 256）必须重开新 run。"""
+    if option_flag:
+        return True
+    for fix in fixes:
+        if fix.field not in RECIPE_KEYS:
+            return True
+        if (
+            fix.field == "cutoff_len"
+            and isinstance(fix.after, int)
+            and not isinstance(fix.after, bool)
+            and fix.after < MIN_CUTOFF_LEN
+        ):
+            return True
+    return False
 
 
 def decide_approval(
@@ -834,29 +853,26 @@ def decide_approval(
     job_id: str,
     decision: ApprovalDecision,
 ) -> dict[str, Any]:
-    """heal/decision 的核心（REQ-OPS-002）：批准→按选定计划校验并 apply_plan；
-    驳回→只留痕。返回 {action, applied?, option_id?}；无待审或无效计划抛 EXIT_CONFIG。
-
-    批准后的重派/重试不在这里：改动只对下次启动生效（R7），重派由调用方发起。
-    """
+    """heal/decision 核心（REQ-OPS-002）：批准→校验并落盘；驳回→只留痕。"""
     record = pending_approval(run_dir)
     if record is None:
         raise FtwError(
             "没有待审批的自愈计划", code=EXIT_CONFIG, hint="看 recovery.json 的最近动作"
         )
+    opt_extra: dict[str, Any] = (
+        {"option_id": decision.option_id} if decision.option_id is not None else {}
+    )
+    common: dict[str, Any] = {"actor": decision.actor, "reason": record.get("reason"), **opt_extra}
     if not decision.approved:
-        reject_record: dict[str, Any] = {
-            "action": "heal_rejected",
-            "actor": decision.actor,
-            "approved_plan": record.get("plan") or [],
-            "reason": record.get("reason"),
-        }
-        if decision.option_id is not None:
-            reject_record["option_id"] = decision.option_id
-        record_attempt(run_dir, job_id, reject_record)
+        record_attempt(
+            run_dir,
+            job_id,
+            {"action": "heal_rejected", "approved_plan": record.get("plan") or [], **common},
+        )
         return {"action": "heal_rejected"}
-    raw_fixes = _select_approval_fixes(record, decision.option_id)
+    raw_fixes, option_new_run = _select_approval_fixes(record, decision.option_id)
     fixes = tuple(_validate_fix_item(item) for item in raw_fixes)
+    needs_new_run = _requires_new_run(fixes, option_new_run)
     plan = Plan(
         fixes=fixes,
         requires_approval=False,
@@ -864,15 +880,19 @@ def decide_approval(
         evidence=tuple(str(item) for item in record.get("evidence") or ()),
     )
     applied = apply_plan(project_dir, run_dir, plan)
-    attempt_record: dict[str, Any] = {
+    record_attempt(
+        run_dir,
+        job_id,
+        {
+            "action": "heal_approved",
+            "approved_plan": [fix_to_dict(fix) for fix in fixes],
+            "requires_new_run": needs_new_run,
+            **common,
+        },
+    )
+    return {
         "action": "heal_approved",
-        "actor": decision.actor,
-        "approved_plan": [fix_to_dict(fix) for fix in fixes],
-        "reason": record.get("reason"),
+        "applied": applied,
+        "requires_new_run": needs_new_run,
+        **opt_extra,
     }
-    result: dict[str, Any] = {"action": "heal_approved", "applied": applied}
-    if decision.option_id is not None:
-        attempt_record["option_id"] = decision.option_id
-        result["option_id"] = decision.option_id
-    record_attempt(run_dir, job_id, attempt_record)
-    return result

@@ -436,6 +436,7 @@ def test_heal_decision_option_id_fingerprint_compat(demo: Path) -> None:
     assert chosen.status_code == 200
     body = chosen.json()
     assert body["action"] == "heal_approved"
+    assert body["requires_new_run"] is True
     assert body["applied"][0]["field"] == "cutoff_len"
     assert body["applied"][0]["after"] == 128
     spec = yaml.safe_load((demo / "project.yaml").read_text(encoding="utf-8"))
@@ -443,4 +444,5 @@ def test_heal_decision_option_id_fingerprint_compat(demo: Path) -> None:
     saved = json.loads((run_dir / "recovery.json").read_text(encoding="utf-8"))
     assert saved["attempts"][-1]["action"] == "heal_approved"
     assert saved["attempts"][-1]["option_id"] == "reduce_cutoff"
+    assert saved["attempts"][-1]["requires_new_run"] is True
 

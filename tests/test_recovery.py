@@ -903,3 +903,121 @@ def test_apply_plan_multifield_and_rollback(
         assert recipe["lora_rank"] == 16
         assert recipe["lora_target"] == "all"
 
+
+def test_lora_rank_option_does_not_increase_small_alpha() -> None:
+    """alpha 小于 MIN_LORA_ALPHA (8) 时，rank 减半不得反向增大 alpha。"""
+    opt = recovery._lora_rank_option(
+        {"method": "qlora", "lora": {"rank": 8, "alpha": 4}}
+    )
+    assert opt is not None
+    assert [(f.field, f.before, f.after) for f in opt.fixes] == [("lora.rank", 8, 4)]
+
+
+def test_decide_approval_requires_new_run_flag(tmp_path: Path) -> None:
+    """越界自愈批准返回并落盘 requires_new_run=True；纯白名单自愈为 False。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 256},
+        },
+    )
+
+    # 纯白名单：batch_size 8 -> 4 => requires_new_run=False
+    in_wl = project / "experiments" / "in-wl"
+    in_wl.mkdir(parents=True, exist_ok=True)
+    recovery.record_attempt(
+        in_wl,
+        "job-in-wl",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "白名单测试",
+            "evidence": ["oom"],
+            "plan": [{"field": "batch_size", "before": 8, "after": 4, "reason": "减半"}],
+        },
+    )
+    res_wl = recovery.decide_approval(
+        in_wl, project, "job-in-wl", recovery.ApprovalDecision(approved=True)
+    )
+    assert res_wl["requires_new_run"] is False
+    saved_wl = json.loads((in_wl / "recovery.json").read_text(encoding="utf-8"))
+    assert saved_wl["attempts"][-1]["requires_new_run"] is False
+
+    # 越界：cutoff_len 256 -> 128 (< MIN_CUTOFF_LEN) => requires_new_run=True
+    low_cut = project / "experiments" / "low-cut"
+    low_cut.mkdir(parents=True, exist_ok=True)
+    recovery.record_attempt(
+        low_cut,
+        "job-low-cut",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "越界压缩",
+            "evidence": ["oom"],
+            "plan": [{"field": "cutoff_len", "before": 256, "after": 128, "reason": "极限压缩"}],
+        },
+    )
+    res_cut = recovery.decide_approval(
+        low_cut, project, "job-low-cut", recovery.ApprovalDecision(approved=True)
+    )
+    assert res_cut["requires_new_run"] is True
+    saved_cut = json.loads((low_cut / "recovery.json").read_text(encoding="utf-8"))
+    assert saved_cut["attempts"][-1]["requires_new_run"] is True
+
+    # 选项显式 requires_new_run=True（即使仅含白名单键）=> requires_new_run=True
+    opt_dir = project / "experiments" / "opt-flag"
+    opt_dir.mkdir(parents=True, exist_ok=True)
+    recovery.record_attempt(
+        opt_dir,
+        "job-opt-flag",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "选项要求重开",
+            "evidence": ["oom"],
+            "options": [
+                {
+                    "id": "restart_opt",
+                    "label": "重开",
+                    "description": "requires_new_run=True",
+                    "fixes": [{"field": "batch_size", "before": 4, "after": 2, "reason": "减半"}],
+                    "requires_new_run": True,
+                }
+            ],
+        },
+    )
+    res_opt = recovery.decide_approval(
+        opt_dir,
+        project,
+        "job-opt-flag",
+        recovery.ApprovalDecision(approved=True, option_id="restart_opt"),
+    )
+    assert res_opt["requires_new_run"] is True
+    saved_opt = json.loads((opt_dir / "recovery.json").read_text(encoding="utf-8"))
+    assert saved_opt["attempts"][-1]["requires_new_run"] is True
+
+    # 非白名单键（precision）且无 option_id => requires_new_run=True
+    prec_dir = project / "experiments" / "prec-flag"
+    prec_dir.mkdir(parents=True, exist_ok=True)
+    recovery.record_attempt(
+        prec_dir,
+        "job-prec-flag",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "改精度",
+            "evidence": ["oom"],
+            "plan": [{"field": "precision", "before": "bf16", "after": "fp16", "reason": "降显存"}],
+        },
+    )
+    res_prec = recovery.decide_approval(
+        prec_dir, project, "job-prec-flag", recovery.ApprovalDecision(approved=True)
+    )
+    assert res_prec["requires_new_run"] is True
+    saved_prec = json.loads((prec_dir / "recovery.json").read_text(encoding="utf-8"))
+    assert saved_prec["attempts"][-1]["requires_new_run"] is True
+
+
