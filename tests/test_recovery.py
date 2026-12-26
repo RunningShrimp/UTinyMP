@@ -21,7 +21,7 @@ from ftflow.core import generator, jobs
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
 from ftflow.core.workspace import init_workspace, new_project
-from ftflow.supervisor import monitor, recovery, service
+from ftflow.supervisor import monitor, recovery, service, worker
 
 EXIT_APPROVAL = 6
 
@@ -821,10 +821,7 @@ def test_decide_approval_empty_legacy_and_bad_types_fail_closed(tmp_path: Path) 
         assert recovery.pending_approval(run_dir) is not None, name
 
 
-def test_apply_plan_multifield_and_rollback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """多字段补丁：bf16->fp16 互斥替换，full->lora 补全 lora_* 与 Spec，失败全量回滚。"""
+def _setup_full_bf16_with_run_recipe(tmp_path: Path) -> tuple[Path, Path]:
     _, project = prepare(tmp_path)
     write_spec(
         project,
@@ -836,14 +833,42 @@ def test_apply_plan_multifield_and_rollback(
             "backend_options": {"cutoff_len": 256},
         },
     )
-    # 模拟未写 lora 段的旧 project.yaml
     spec_path = project / "project.yaml"
     raw_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
     raw_spec["training"]["steps"][0].pop("lora", None)
     spec_path.write_text(
         yaml.safe_dump(raw_spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "recipe.yaml").write_text(
+        (project / generator.TRAIN_RECIPE_PATH).read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    return project, run_dir
 
+
+def _assert_lora_fp16_recipes(recipe_paths: tuple[Path, ...]) -> None:
+    for path in recipe_paths:
+        recipe = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert "bf16" not in recipe and recipe["fp16"] is True
+        assert (recipe["finetuning_type"], recipe["lora_rank"], recipe["lora_alpha"]) == (
+            "lora", 16, 32,
+        )
+        assert recipe["lora_target"] == "all"
+
+
+def test_apply_plan_multifield_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """多字段补丁：含 run_dir/recipe.yaml 三处同步替换，失败逐字节回滚。"""
+    project, run_dir = _setup_full_bf16_with_run_recipe(tmp_path)
+    spec_path = project / "project.yaml"
+    recipe_paths = (
+        project / generator.RECIPE_PATH,
+        project / generator.TRAIN_RECIPE_PATH,
+        run_dir / "recipe.yaml",
+    )
     plan = recovery.Plan(
         fixes=(
             recovery.Fix("method", "full", "lora", "full -> lora"),
@@ -852,56 +877,61 @@ def test_apply_plan_multifield_and_rollback(
         requires_approval=False,
         reason="审批通过",
     )
-    recovery.apply_plan(project, None, plan)
-
-    updated_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
-    step = updated_spec["training"]["steps"][0]
-    assert step["method"] == "lora"
-    assert step["precision"] == "fp16"
+    recovery.apply_plan(project, run_dir, plan)
+    step = yaml.safe_load(spec_path.read_text(encoding="utf-8"))["training"]["steps"][0]
+    assert (step["method"], step["precision"]) == ("lora", "fp16")
     assert step["lora"] == {"rank": 16, "alpha": 32, "target_modules": "all_linear"}
-    for rel in (generator.RECIPE_PATH, generator.TRAIN_RECIPE_PATH):
-        recipe_text = (project / rel).read_text(encoding="utf-8")
-        recipe = yaml.safe_load(recipe_text)
-        assert "bf16" not in recipe
-        assert recipe["fp16"] is True
-        assert recipe["finetuning_type"] == "lora"
-        assert recipe["lora_rank"] == 16
-        assert recipe["lora_alpha"] == 32
-        assert recipe["lora_target"] == "all"
+    _assert_lora_fp16_recipes(recipe_paths)
 
-    # 注入校验失败：project.yaml 与全部配方均完整回滚
     spec_before = spec_path.read_text(encoding="utf-8")
-    recipes_before = {
-        rel: (project / rel).read_text(encoding="utf-8")
-        for rel in (generator.RECIPE_PATH, generator.TRAIN_RECIPE_PATH)
-    }
-
-    def boom_assert(*args: object, **kwargs: object) -> None:
-        raise FtwError("多字段配方校验失败（注入）")
-
+    recipes_before = {path: path.read_text(encoding="utf-8") for path in recipe_paths}
     qlora_plan = recovery.Plan(
         fixes=(recovery.Fix("method", "lora", "qlora", "lora -> qlora"),),
         requires_approval=False,
         reason="审批通过",
     )
+    def _boom(*_a: object, **_kw: object) -> None:
+        raise FtwError("多字段配方校验失败（注入）")
     with monkeypatch.context() as mp:
-        mp.setattr(recovery, "_assert_recipe_values", boom_assert)
+        mp.setattr(recovery, "_assert_recipe_values", _boom)
         with pytest.raises(FtwError, match="多字段配方校验失败"):
-            recovery.apply_plan(project, None, qlora_plan)
+            recovery.apply_plan(project, run_dir, qlora_plan)
     assert spec_path.read_text(encoding="utf-8") == spec_before
-    for rel, original in recipes_before.items():
-        assert (project / rel).read_text(encoding="utf-8") == original
+    assert {path: path.read_text(encoding="utf-8") for path in recipe_paths} == recipes_before
 
-    # 正常 lora -> qlora：写入 quantization_bit: 4，保留既有 lora_* 键
-    recovery.apply_plan(project, None, qlora_plan)
-    qlora_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
-    assert qlora_spec["training"]["steps"][0]["method"] == "qlora"
-    for rel in (generator.RECIPE_PATH, generator.TRAIN_RECIPE_PATH):
-        recipe = yaml.safe_load((project / rel).read_text(encoding="utf-8"))
-        assert recipe["finetuning_type"] == "lora"
-        assert recipe["quantization_bit"] == 4
-        assert recipe["lora_rank"] == 16
-        assert recipe["lora_target"] == "all"
+    recovery.apply_plan(project, run_dir, qlora_plan)
+    method = yaml.safe_load(spec_path.read_text(encoding="utf-8"))["training"]["steps"][0]["method"]
+    assert method == "qlora"
+    for path in recipe_paths:
+        recipe = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert (recipe["finetuning_type"], recipe["quantization_bit"]) == ("lora", 4)
+        assert (recipe["lora_rank"], recipe["lora_target"]) == (16, "all")
+
+
+def test_approval_findings_cites_error_json(tmp_path: Path) -> None:
+    """证据不在日志中但存在于 error.json 时，findings 引用 run_dir/error.json。"""
+    root, project = prepare(tmp_path)
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / recovery.ERROR_REPORT_FILE).write_text(
+        json.dumps({"code": "OOM", "message": "remote gpu exhausted"}), encoding="utf-8"
+    )
+    log_path = root / "state" / "logs" / "job-err.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("clean exit noise\n", encoding="utf-8")
+    job = jobs.create_job(
+        root, "job-err", "demo", "train.llamafactory", "cmd", "state/logs/job-err.log",
+        run_dir="experiments/exp-001",
+    )
+    plan = recovery.Plan((), True, "白名单用尽", evidence=("remote gpu exhausted",))
+    findings = worker._approval_findings(root, job, plan)
+    assert findings[0]["evidence"] == [
+        {
+            "path": f"experiments/exp-001/{recovery.ERROR_REPORT_FILE}",
+            "line": 0,
+            "text": "remote gpu exhausted",
+        }
+    ]
 
 
 def test_lora_rank_option_does_not_increase_small_alpha() -> None:

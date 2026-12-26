@@ -55,6 +55,8 @@ MAX_TEMPERATURE = 2.0
 MAX_MESSAGES = 64
 MAX_CONTENT_CHARS = 8192
 IDLE_CHECK_INTERVAL_S = 5.0
+QUANT_BITS_4BIT = 4
+PRIMARY_CUDA_DEVICE = 0
 
 app = FastAPI(title="ftflow serve")
 STATE: dict[str, Any] = {
@@ -261,14 +263,33 @@ def _snapshot_mtime(path: Path) -> float:
         return 0.0
 
 
-def _newest_snapshot(snapshots: Path) -> Path | None:
+def _newest_snapshot(snapshots: Path, require_config: bool = False) -> Path | None:
     if not snapshots.is_dir():
         return None
     candidates = [child for child in snapshots.iterdir() if child.is_dir()]
     if not candidates:
         return None
     with_config = [child for child in candidates if (child / "config.json").is_file()]
+    if require_config:
+        return max(with_config, key=_snapshot_mtime) if with_config else None
     return max(with_config or candidates, key=_snapshot_mtime)
+
+
+def _find_model_in_root(
+    cache_root: Path, model_id: str, slug: str, *, require_config: bool
+) -> Path | None:
+    snapshot = _newest_snapshot(
+        cache_root / "models" / slug / "snapshots", require_config=require_config
+    )
+    if snapshot is not None:
+        return snapshot
+    if not require_config:
+        return None
+    for sub in (("hub", "models"), ("hub",), ("models",), ()):
+        candidate = cache_root.joinpath(*sub, model_id)
+        if (candidate / "config.json").is_file():
+            return candidate
+    return None
 
 
 def _resolve_model_path(model_id: str) -> str:
@@ -284,14 +305,13 @@ def _resolve_model_path(model_id: str) -> str:
         roots.append(Path(env_cache).expanduser())
     roots.append(Path.home() / ".cache" / "modelscope")
     slug = model_id.replace("/", "--")
-    for cache_root in roots:
-        snapshot = _newest_snapshot(cache_root / "models" / slug / "snapshots")
-        if snapshot is not None:
-            return str(snapshot)
-        for sub in (("hub", "models"), ("hub",), ("models",), ()):
-            candidate = cache_root.joinpath(*sub, model_id)
-            if (candidate / "config.json").is_file():
-                return str(candidate)
+    for require_config in (True, False):
+        for cache_root in roots:
+            found = _find_model_in_root(
+                cache_root, model_id, slug, require_config=require_config
+            )
+            if found is not None:
+                return str(found)
     return model_id
 
 
@@ -314,10 +334,17 @@ def _select_dtype(device: str, recipe: dict[str, Any]) -> Any:
 
 
 def _load_quant_config(device: str, recipe: dict[str, Any], compute_dtype: Any) -> Any | None:
-    """仅在 CUDA 且配方指定 quantization_bit == 4 时启用 NF4；缺包时告警并回退。"""
-    if device != "cuda" or recipe.get("quantization_bit") != 4:
+    """仅在 CUDA 且配方指定 quantization_bit 为 4 或 '4' 时启用 NF4；缺包时告警并回退。"""
+    if device != "cuda" or recipe.get("quantization_bit") not in (
+        QUANT_BITS_4BIT,
+        str(QUANT_BITS_4BIT),
+    ):
         return None
-    if importlib.util.find_spec("bitsandbytes") is None:
+    try:
+        spec = importlib.util.find_spec("bitsandbytes")
+    except (ImportError, ValueError):
+        spec = None
+    if spec is None:
         print(
             "警告：配方要求 4-bit 量化但未安装 bitsandbytes，回退为非量化加载",
             file=sys.stderr,
@@ -347,7 +374,7 @@ def _build_load_options(device: str, recipe: dict[str, Any]) -> tuple[dict[str, 
     kwargs: dict[str, Any] = {"trust_remote_code": True, "dtype": compute_dtype}
     if quant_config is not None:
         kwargs["quantization_config"] = quant_config
-        kwargs["device_map"] = {"": 0}
+        kwargs["device_map"] = {"": PRIMARY_CUDA_DEVICE}
     return kwargs, quant_config is not None
 
 

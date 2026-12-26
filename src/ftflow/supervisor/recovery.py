@@ -61,6 +61,7 @@ OOM_PATTERNS = (
     "cublas_status_alloc_failed",
 )
 EVIDENCE_LINES = 5
+MAX_EVIDENCE_CHARS = 200
 LOG_TAIL_LINES = 120
 ERROR_REPORT_FILE = "error.json"
 # Spec 字段 → 配方字段：复用 generator.SPEC_PARAM_MAP，单一事实源避免双份维护。
@@ -174,7 +175,7 @@ def detect_oom(log_text: str) -> list[str]:
     for line in log_text.splitlines():
         low = line.lower()
         if any(pattern in low for pattern in OOM_PATTERNS):
-            hits.append(line.strip()[:200])
+            hits.append(line.strip()[:MAX_EVIDENCE_CHARS])
     return hits[:EVIDENCE_LINES]
 
 
@@ -196,7 +197,7 @@ def detect_oom_from_error_report(run_dir: Path | None) -> list[str]:
     message = payload.get("message")
     if isinstance(code, str) and code.upper() == "OOM":
         if isinstance(message, str) and message.strip():
-            hits.append(message.strip()[:200])
+            hits.append(message.strip()[:MAX_EVIDENCE_CHARS])
         else:
             hits.append("error.json: code=OOM")
     if isinstance(message, str):
@@ -316,7 +317,9 @@ def _out_of_whitelist_options(
             RecoveryOption(
                 id="reduce_cutoff",
                 label=f"上下文长度降至 {new_cutoff}",
-                description="超出自动自愈下限（256），进一步压缩 cutoff_len 以换取显存余量",
+                description=(
+                    f"超出自动自愈下限（{MIN_CUTOFF_LEN}），进一步压缩 cutoff_len 以换取显存余量"
+                ),
                 fixes=(
                     Fix(
                         "cutoff_len",
@@ -368,30 +371,35 @@ def _read_spec(project_dir: Path) -> dict[str, Any]:
     return raw
 
 
-def read_training_params(project_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """读训练超参与引擎私有参数：(hyperparameters, backend_options)。"""
+def read_recovery_context(
+    project_dir: Path,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    """一次读取 Spec 返回 (hyperparameters, backend_options, steps[0])。"""
     raw = _read_spec(project_dir)
     training = raw.get("training")
     if not isinstance(training, dict):
-        return {}, {}
+        return {}, {}, None
     hyper = training.get("hyperparameters")
     options = training.get("backend_options")
+    steps = training.get("steps")
+    step = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else None
     return (
         hyper if isinstance(hyper, dict) else {},
         options if isinstance(options, dict) else {},
+        step,
     )
+
+
+def read_training_params(project_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """读训练超参与引擎私有参数：(hyperparameters, backend_options)。"""
+    hyper, options, _ = read_recovery_context(project_dir)
+    return hyper, options
 
 
 def read_step_context(project_dir: Path) -> dict[str, Any] | None:
     """读 training.steps[0] 作为越界自愈方案上下文；缺失返回 None。"""
-    raw = _read_spec(project_dir)
-    training = raw.get("training")
-    if not isinstance(training, dict):
-        return None
-    steps = training.get("steps")
-    if isinstance(steps, list) and steps and isinstance(steps[0], dict):
-        return steps[0]
-    return None
+    _, _, step = read_recovery_context(project_dir)
+    return step
 
 
 def _format_recipe_scalar(value: int | float | str | bool) -> str:
@@ -407,14 +415,14 @@ def _format_recipe_scalar(value: int | float | str | bool) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _patch_recipe_line(line: str, values: dict[str, RecipeValue]) -> tuple[bool, str | None]:
-    """按行判定并替换/删除单个配方键；未命中返回 (False, line)。"""
+def _patch_recipe_line(line: str, values: dict[str, RecipeValue]) -> tuple[str | None, str | None]:
+    """按行判定并替换/删除单个配方键；命中返回 (matched_key, replacement)，否则 (None, line)。"""
     key = line.split(":", 1)[0].strip()
     if key not in values:
-        return False, line
+        return None, line
     new_val = values[key]
     if new_val is None:
-        return True, None
+        return key, None
     rendered = _format_recipe_scalar(new_val)
     tail = line.split(":", 1)[1]
     if "#" in tail:
@@ -422,8 +430,8 @@ def _patch_recipe_line(line: str, values: dict[str, RecipeValue]) -> tuple[bool,
         comment = tail[hash_index:]
         prefix = tail[:hash_index]
         sep = " " if prefix and prefix[-1].isspace() else ""
-        return True, f"{key}: {rendered}{sep}{comment}"
-    return True, f"{key}: {rendered}"
+        return key, f"{key}: {rendered}{sep}{comment}"
+    return key, f"{key}: {rendered}"
 
 
 def _patch_recipe_text(text: str, values: dict[str, RecipeValue]) -> str:
@@ -444,9 +452,9 @@ def _patch_recipe_text(text: str, values: dict[str, RecipeValue]) -> str:
                 out.append(line)
                 continue
             block_indent = None
-        matched, replacement = _patch_recipe_line(line, values)
-        if matched:
-            seen.add(line.split(":", 1)[0].strip())
+        matched_key, replacement = _patch_recipe_line(line, values)
+        if matched_key is not None:
+            seen.add(matched_key)
             if replacement is not None:
                 out.append(replacement)
             continue
@@ -470,7 +478,7 @@ def _lora_recipe_entries(step_lora: dict[str, Any]) -> dict[str, RecipeValue]:
             code=EXIT_CONFIG,
         )
     target_modules = str(step_lora.get("target_modules", DEFAULT_LORA_TARGET_MODULES))
-    if target_modules == "all_linear":
+    if target_modules == DEFAULT_LORA_TARGET_MODULES:
         target = "all"
     elif target_modules in generator.TARGET_MODULES:
         target = ", ".join(generator.TARGET_MODULES[target_modules])

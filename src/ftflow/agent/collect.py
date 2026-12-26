@@ -39,6 +39,7 @@ import yaml
 from ftflow.core import edits
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_SOURCE, FtwError
 from ftflow.core.importer import write_sources_lock
+from ftflow.core.paths import WORKSPACE_CACHE_DIR
 from ftflow.core.workspace import agent_audit_path, workspace_root
 
 SOURCE_DIR = "datasets/source"
@@ -62,7 +63,7 @@ SOURCE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 # raw 是导入数据的保留 id，收集来源不能占用。
 RESERVED_IDS = frozenset({"raw"})
 # 下载缓存的落点与清单文件名（cache/ 已在 WORKSPACE_DIRS，ADR-0018）。
-CACHE_SUBDIR = "cache/datasets"
+CACHE_SUBDIR = f"{WORKSPACE_CACHE_DIR}/datasets"
 CACHE_INDEX = "cache.json"
 CACHE_KEY_CHARS = 16
 

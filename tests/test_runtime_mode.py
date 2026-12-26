@@ -200,6 +200,21 @@ def test_worker_argv_prefers_container_branch_and_run_recipe(
     assert "build_data.py" not in fallback_argv
 
 
+def _make_standalone_project(tmp_path: Path, source_project: Path) -> Path:
+    detached = tmp_path / "standalone_demo"
+    detached.mkdir()
+    (detached / "project.yaml").write_text(
+        (source_project / "project.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    src_recipe = llamafactory.recipe_path(detached)
+    src_recipe.parent.mkdir(parents=True, exist_ok=True)
+    src_recipe.write_text(
+        llamafactory.recipe_path(source_project).read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (detached / "experiments" / "exp-001").mkdir(parents=True)
+    return detached
+
+
 def test_write_run_recipe_maps_cache_snapshot_or_keeps_model_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -218,7 +233,7 @@ def test_write_run_recipe_maps_cache_snapshot_or_keeps_model_id(
     data: dict[str, Any] = yaml.safe_load(
         runner.write_run_recipe(project, run_dir, in_container=True).read_text(encoding="utf-8")
     )
-    assert data["model_name_or_path"] == "/cache/models/Org--Model/snapshots/master"
+    assert data["model_name_or_path"] == f"{container.CACHE_DIR}/models/Org--Model/snapshots/master"
 
     host_data: dict[str, Any] = yaml.safe_load(
         runner.write_run_recipe(project, run_dir, in_container=False).read_text(encoding="utf-8")
@@ -233,17 +248,7 @@ def test_write_run_recipe_maps_cache_snapshot_or_keeps_model_id(
     )
     assert out_data["model_name_or_path"] == model_id
 
-    detached = tmp_path / "standalone_demo"
-    detached.mkdir()
-    (detached / "project.yaml").write_text(
-        (project / "project.yaml").read_text(encoding="utf-8"), encoding="utf-8"
-    )
-    src_recipe = llamafactory.recipe_path(detached)
-    src_recipe.parent.mkdir(parents=True, exist_ok=True)
-    src_recipe.write_text(
-        llamafactory.recipe_path(project).read_text(encoding="utf-8"), encoding="utf-8"
-    )
-    (detached / "experiments" / "exp-001").mkdir(parents=True)
+    detached = _make_standalone_project(tmp_path, project)
     assert models.platform_cache(detached) is None
     none_data: dict[str, Any] = yaml.safe_load(
         runner.write_run_recipe(
@@ -251,4 +256,22 @@ def test_write_run_recipe_maps_cache_snapshot_or_keeps_model_id(
         ).read_text(encoding="utf-8")
     )
     assert none_data["model_name_or_path"] == model_id
+
+
+def test_model_reference_resolves_container_cache_safely(tmp_path: Path) -> None:
+    """_model_reference 将 /cache/... 映射回工作区缓存并拦截路径穿越。"""
+    project = make_project(tmp_path)
+    root = project.parent.parent
+    snap = root / "cache" / "models" / "Org--Model" / "snapshots" / "master"
+    snap.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    rel = f"{container.CACHE_DIR}/models/Org--Model/snapshots/master"
+    assert runner._model_reference(project, {"model_name_or_path": rel})["local"] is True
+    missing = f"{container.CACHE_DIR}/models/Org--Model/snapshots/missing"
+    assert runner._model_reference(project, {"model_name_or_path": missing})["local"] is False
+    traversal = f"{container.CACHE_DIR}/../../outside"
+    assert runner._model_reference(project, {"model_name_or_path": traversal})["local"] is False
+    detached = _make_standalone_project(tmp_path, project)
+    assert runner._model_reference(detached, {"model_name_or_path": rel})["local"] is False
 

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ftflow.adapters import container, llamafactory
-from ftflow.core import jobs, logs, models, runner, vram
+from ftflow.core import jobs, logs, runner, vram
 from ftflow.core.errors import EXIT_INTERNAL, FtwError
 from ftflow.supervisor import monitor, recovery, service
 
@@ -81,11 +81,7 @@ def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
                 recipe,
                 settings.image_ref(),
                 settings.gpu,
-                options=container.ContainerTrainOptions(
-                    model_source=settings.model_source,
-                    cache_dir=models.platform_cache(project_dir),
-                    name=runner.container_name(job.id),
-                ),
+                options=runner.container_options(project_dir, settings, job.id),
             )
         return container.build_command(project_dir, settings.image_ref(), settings.gpu)
     if job.kind.startswith("train."):
@@ -241,15 +237,14 @@ def _heal_plan(
     # worker 仅在 _run_with_restart() 返回后才写 error.json，当次本地失败需先直接 diagnose 日志尾。
     diagnosed = llamafactory.diagnose(tail)
     if diagnosed.get("code") == "OOM":
-        msg = str(diagnosed.get("message") or "").strip()[:200]
+        msg = str(diagnosed.get("message") or "").strip()[:recovery.MAX_EVIDENCE_CHARS]
         if msg:
             candidates.append(msg)
     candidates.extend(recovery.detect_oom_from_error_report(run_dir))
     evidence = list(dict.fromkeys(line for line in candidates if line))[:recovery.EVIDENCE_LINES]
     if not evidence:
         return None, []
-    hyper, options = recovery.read_training_params(project_dir)
-    step_context = recovery.read_step_context(project_dir)
+    hyper, options, step_context = recovery.read_recovery_context(project_dir)
     return recovery.plan_fix(hyper, options, evidence, step_context=step_context), evidence
 
 
@@ -271,15 +266,39 @@ def _evidence_line_numbers(log_path: Path, needles: tuple[str, ...]) -> dict[str
     return found
 
 
+def _error_report_evidence(root: Path, job: jobs.Job) -> tuple[str, set[str], str]:
+    """读取运行目录 error.json 的相对路径、OOM 证据集合与原文。"""
+    if not job.run_dir:
+        return "", set(), ""
+    run_dir = root / "projects" / job.project / job.run_dir
+    report_path = run_dir / recovery.ERROR_REPORT_FILE
+    if not report_path.is_file():
+        return "", set(), ""
+    try:
+        raw = report_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        raw = ""
+    return (
+        f"{job.run_dir}/{recovery.ERROR_REPORT_FILE}",
+        set(recovery.detect_oom_from_error_report(run_dir)),
+        raw,
+    )
+
+
 def _approval_findings(
     root: Path, job: jobs.Job, plan: recovery.Plan
 ) -> list[dict[str, Any]]:
-    """按 05-ops §4 与 ADR-0021 §2 构造白名单用尽的 Finding 列表（必带日志行号证据）。"""
+    """按 05-ops §4 与 ADR-0021 §2 构造白名单用尽的 Finding 列表（必带日志或 error.json 证据）。"""
     line_map = _evidence_line_numbers(root / job.log_path, plan.evidence)
-    evidences = [
-        {"path": job.log_path, "line": line_map.get(text, 0), "text": text}
-        for text in plan.evidence
-    ]
+    error_path, error_hits, error_raw = _error_report_evidence(root, job)
+    evidences: list[dict[str, Any]] = []
+    for text in plan.evidence:
+        if text in line_map:
+            evidences.append({"path": job.log_path, "line": line_map[text], "text": text})
+        elif error_path and (text in error_hits or (error_raw and text in error_raw)):
+            evidences.append({"path": error_path, "line": 0, "text": text})
+        else:
+            evidences.append({"path": job.log_path, "line": 0, "text": text})
     if not evidences:
         evidences = [{"path": job.log_path, "line": 0, "text": plan.reason}]
     return [

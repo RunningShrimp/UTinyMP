@@ -206,3 +206,19 @@ def test_resolve_snapshot_prefers_config_json_with_fallback(tmp_path: Path) -> N
     found_fallback = models.resolve_snapshot(MODEL_ID, "modelscope", cache_root)
     assert found_fallback == rev_b
 
+
+def test_resolve_snapshot_two_pass_skips_incomplete_earlier_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """较早根目录仅有缺 config.json 的残缺快照时，仍继续命中较后根目录的完整快照。"""
+    pull_cache = tmp_path / "pull-cache"
+    ms_cache = tmp_path / "ms-cache"
+    incomplete = pull_cache / "models" / SLUG / "snapshots" / "rev-0"
+    complete = ms_cache / "models" / SLUG / "snapshots" / "rev-1"
+    incomplete.mkdir(parents=True)
+    complete.mkdir(parents=True)
+    (complete / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv(models.MODELSCOPE_CACHE_ENV, str(ms_cache))
+
+    assert models.resolve_snapshot(MODEL_ID, "modelscope", pull_cache) == complete
+

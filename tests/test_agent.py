@@ -222,7 +222,7 @@ def test_profile_cjk_token_estimate_and_distribution_max_chars(demo: Path) -> No
 
     project, errors = load_project(demo / "project.yaml")
     assert not errors
-    for bad_max in (None, True, False, 0, -1):
+    for bad_max in (None, True, False, 0, -1, "abc", 10.9, float("inf")):
         steps = proposals._candidate_steps(
             project,
             {"duplicate_rows": 0, "short_rows": 1, "long_rows": 0, "max_chars": bad_max},

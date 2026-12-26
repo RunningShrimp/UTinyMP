@@ -53,14 +53,16 @@ def _mtime(path: Path) -> float:
         return 0.0
 
 
-def _newest_snapshot(snapshots: Path) -> Path | None:
-    """快照目录里可能有多份：优先含 config.json 的最新份，否则回退最新子目录。"""
+def _newest_snapshot(snapshots: Path, require_config: bool = False) -> Path | None:
+    """快照目录里可能有多份：优先含 config.json 的最新份，按需回退最新子目录。"""
     if not snapshots.is_dir():
         return None
     candidates = [child for child in snapshots.iterdir() if child.is_dir()]
     if not candidates:
         return None
     with_config = [child for child in candidates if (child / "config.json").is_file()]
+    if require_config:
+        return max(with_config, key=_mtime) if with_config else None
     return max(with_config or candidates, key=_mtime)
 
 
@@ -88,10 +90,13 @@ def resolve_snapshot(
         roots = [_modelscope_cache() / "models"]
         if pull_cache is not None:
             roots.insert(0, pull_cache / "models")
-        for root in roots:
-            found = _newest_snapshot(root / slug / "snapshots")
-            if found is not None:
-                return found
+        for require_config in (True, False):
+            for root in roots:
+                found = _newest_snapshot(
+                    root / slug / "snapshots", require_config=require_config
+                )
+                if found is not None:
+                    return found
         return None
     if source == "hf":
         return _newest_snapshot(_hf_cache() / f"models--{slug}" / "snapshots")

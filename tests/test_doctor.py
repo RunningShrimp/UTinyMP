@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from ftflow.core import doctor, jobs, models, paths
+from ftflow.core import doctor, jobs, models
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, FtwError
 from ftflow.core.paths import WORKSPACE_CACHE_DIR
 from ftflow.core.workspace import init_workspace
@@ -191,6 +191,7 @@ def test_plan_fixes_enforces_strict_whitelist(tmp_path: Path) -> None:
 def test_model_cache_not_autofixable_outside_workspace(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """非工作区目录缺少 model_cache 时标记不可自动修复并提示 ftflow init。"""
     empty = tmp_path / "not-a-ws"
     empty.mkdir()
     monkeypatch.setattr(
@@ -203,4 +204,5 @@ def test_model_cache_not_autofixable_outside_workspace(
     cache_check = next(c for c in checks if c.id == "model_cache")
     assert cache_check.ok is False
     assert cache_check.auto_fixable is False
-    assert paths.WORKSPACE_CACHE_DIR == "cache"
+    assert cache_check.fix_cmd == "ftflow init"
+    assert WORKSPACE_CACHE_DIR == "cache"

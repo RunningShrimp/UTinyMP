@@ -234,7 +234,7 @@ def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, li
     return KIND_BUILD_CONTAINER, " ".join(argv), argv
 
 
-def _container_options(
+def container_options(
     project_dir: Path, settings: RuntimeSettings, job_id: str | None = None
 ) -> container.ContainerTrainOptions:
     """容器训练选项：模型来源、工作区缓存与可选容器名。"""
@@ -256,7 +256,7 @@ def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
             recipe,
             settings.image_ref(),
             settings.gpu,
-            options=_container_options(project_dir, settings),
+            options=container_options(project_dir, settings),
         )
         return KIND_TRAIN_CONTAINER, " ".join(argv), argv
     argv = llamafactory.train_argv(project_dir)
@@ -456,7 +456,7 @@ def _apply_model_snapshot(
         relative = snapshot.resolve().relative_to(cache_dir.resolve())
     except ValueError:
         return
-    recipe["model_name_or_path"] = f"/cache/{relative.as_posix()}"
+    recipe["model_name_or_path"] = f"{container.CACHE_DIR}/{relative.as_posix()}"
 
 
 def _apply_method(recipe: dict[str, Any], method: str) -> None:
@@ -520,7 +520,7 @@ def _train_argv(
             recipe,
             settings.image_ref(),
             settings.gpu,
-            options=_container_options(project_dir, settings, opts.job_id),
+            options=container_options(project_dir, settings, opts.job_id),
         )
     return llamafactory.train_argv(project_dir, recipe)
 
@@ -723,6 +723,24 @@ def _dataset_reference(project_dir: Path) -> dict[str, Any]:
     return reference
 
 
+def _is_local_model_path(project_dir: Path, path: str) -> bool:
+    """判定配方模型路径在本机是否存在；容器 /cache/... 按工作区缓存校验并防穿越。"""
+    if not path:
+        return False
+    cache_prefix = f"{container.CACHE_DIR}/"
+    if path.startswith(cache_prefix):
+        cache_dir = models.platform_cache(project_dir)
+        if cache_dir is None:
+            return False
+        rel = path[len(cache_prefix) :]
+        if not rel or Path(rel).is_absolute():
+            return False
+        cache_root = cache_dir.resolve()
+        candidate = (cache_root / rel).resolve()
+        return candidate.is_relative_to(cache_root) and candidate.is_dir()
+    return Path(path).is_dir()
+
+
 def _model_reference(project_dir: Path, recipe: dict[str, Any] | None) -> dict[str, Any]:
     """这次训练用的模型：Spec 写的 id 与来源，加上配方副本里实际用的路径。
 
@@ -737,7 +755,7 @@ def _model_reference(project_dir: Path, recipe: dict[str, Any] | None) -> dict[s
         "id": project.model.id,
         "source": project.model.source,
         "path": path,
-        "local": bool(path) and Path(path).is_dir(),
+        "local": _is_local_model_path(project_dir, path),
     }
 
 

@@ -8,6 +8,7 @@ import signal
 import sys
 import time
 import types
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -421,33 +422,15 @@ class _RecordingModel:
         return self
 
 
-def _configure_precision_stubs(
-    monkeypatch: pytest.MonkeyPatch,
-    mod: Any,
-    *,
-    cuda: bool,
-    mps: bool,
-    bf16_supported: bool = False,
-    has_bnb: bool = False,
-) -> dict[str, Any]:
-    recorded: dict[str, Any] = {
-        "from_pretrained_kwargs": None,
-        "base": _RecordingModel("base"),
-        "peft": _RecordingModel("peft"),
-        "bnb_kwargs": None,
-    }
-    mod.torch.float32 = "torch.float32"
-    mod.torch.float16 = "torch.float16"
-    mod.torch.bfloat16 = "torch.bfloat16"
-    mod.torch.cuda = types.SimpleNamespace(
-        OutOfMemoryError=RuntimeError,
-        is_available=lambda: cuda,
-        is_bf16_supported=lambda: bf16_supported,
-    )
-    mod.torch.backends = types.SimpleNamespace(
-        mps=types.SimpleNamespace(is_available=lambda: mps)
-    )
+@dataclass(frozen=True)
+class _StubConfig:
+    cuda: bool
+    mps: bool
+    bf16_supported: bool = False
+    has_bnb: bool = False
 
+
+def _install_precision_classes(mod: Any, recorded: dict[str, Any]) -> None:
     class _FakeTokenizerCls:
         @staticmethod
         def from_pretrained(path: str, **kwargs: Any) -> _FakeTokenizer:
@@ -462,15 +445,41 @@ def _configure_precision_stubs(
     class _FakePeftCls:
         @staticmethod
         def from_pretrained(base: Any, adapter_path: str) -> _RecordingModel:
+            recorded["peft_calls"].append(adapter_path)
             return recorded["peft"]
+
+    mod.AutoTokenizer = _FakeTokenizerCls
+    mod.AutoModelForCausalLM = _FakeModelCls
+    mod.PeftModel = _FakePeftCls
+
+
+def _configure_precision_stubs(
+    monkeypatch: pytest.MonkeyPatch, mod: Any, cfg: _StubConfig
+) -> dict[str, Any]:
+    recorded: dict[str, Any] = {
+        "from_pretrained_kwargs": None,
+        "base": _RecordingModel("base"),
+        "peft": _RecordingModel("peft"),
+        "peft_calls": [],
+        "bnb_kwargs": None,
+    }
+    mod.torch.float32 = "torch.float32"
+    mod.torch.float16 = "torch.float16"
+    mod.torch.bfloat16 = "torch.bfloat16"
+    mod.torch.cuda = types.SimpleNamespace(
+        OutOfMemoryError=RuntimeError,
+        is_available=lambda: cfg.cuda,
+        is_bf16_supported=lambda: cfg.bf16_supported,
+    )
+    mod.torch.backends = types.SimpleNamespace(
+        mps=types.SimpleNamespace(is_available=lambda: cfg.mps)
+    )
+    _install_precision_classes(mod, recorded)
 
     class _FakeBnbConfig:
         def __init__(self, **kwargs: Any) -> None:
             recorded["bnb_kwargs"] = dict(kwargs)
 
-    mod.AutoTokenizer = _FakeTokenizerCls
-    mod.AutoModelForCausalLM = _FakeModelCls
-    mod.PeftModel = _FakePeftCls
     monkeypatch.setattr(
         sys.modules["transformers"], "BitsAndBytesConfig", _FakeBnbConfig, raising=False
     )
@@ -479,7 +488,7 @@ def _configure_precision_stubs(
         importlib.util,
         "find_spec",
         lambda name, package=None: (
-            object() if name == "bitsandbytes" and has_bnb else (
+            object() if name == "bitsandbytes" and cfg.has_bnb else (
                 None if name == "bitsandbytes" else real_find_spec(name, package)
             )
         ),
@@ -511,12 +520,7 @@ def _invoke_mod_load(
     assert mod.main() == 0
 
 
-def test_eval_and_serve_precision_4bit_and_workspace_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """REQ-FIX-002：eval/serve 均支持工作区缓存、自动精度、CUDA 4-bit 及安全静态检查。"""
-    from ftflow.core.verify import ABSOLUTE_PATH
-
+def _prepare_eval_project(tmp_path: Path) -> tuple[Path, Path]:
     project = make(tmp_path)
     test_file = project / "datasets" / "validated" / "test.jsonl"
     test_file.parent.mkdir(parents=True, exist_ok=True)
@@ -524,65 +528,35 @@ def test_eval_and_serve_precision_4bit_and_workspace_cache(
         '{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"}]}\n',
         encoding="utf-8",
     )
+    adapter_dir = project / "artifacts" / "adapters" / "exp-001"
+    adapter_dir.mkdir(parents=True, exist_ok=True)
+    (adapter_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+    return project, adapter_dir
 
-    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_prec", monkeypatch)
-    serve_mod = _load_generated_module(
-        project / "serve" / "app.py", "ftflow_gen_serve_prec", monkeypatch
-    )
 
-    # 静态检查：禁 import accelerate、禁 torch_dtype=、禁 G3 绝对路径（含注释）
-    for script in (project / "eval.py", project / "serve" / "app.py"):
-        code = script.read_text(encoding="utf-8")
-        assert "import accelerate" not in code
-        assert "torch_dtype=" not in code
-        for lineno, line in enumerate(code.splitlines(), 1):
-            assert not ABSOLUTE_PATH.search(line), f"{script.name}:{lineno} matches G3: {line}"
+def _assert_non_quant_device(rec: dict[str, Any], kind: str, device: str) -> None:
+    if kind == "eval":
+        assert rec["base"].to_calls == [device]
+    else:
+        assert rec["base"].to_calls == []
+    assert rec["peft"].to_calls == [device]
 
-    # 统一缓存解析：工作区 cache/models/Org--Name/snapshots 优先于 MODELSCOPE_CACHE 与 home
-    ws_snap_a = tmp_path / "cache" / "models" / "Org--Name" / "snapshots" / "rev-a"
-    ws_snap_b = tmp_path / "cache" / "models" / "Org--Name" / "snapshots" / "rev-b"
-    ws_snap_a.mkdir(parents=True)
-    ws_snap_b.mkdir(parents=True)
-    (ws_snap_a / "config.json").write_text("{}", encoding="utf-8")
-    os.utime(ws_snap_a, (1000.0, 1000.0))
-    os.utime(ws_snap_b, (2000.0, 2000.0))
 
-    ms_cache = tmp_path / "ms-cache"
-    home_cache = tmp_path / "fake-home" / ".cache" / "modelscope"
-    monkeypatch.setenv("MODELSCOPE_CACHE", str(ms_cache))
-    monkeypatch.setattr(Path, "home", lambda: tmp_path / "fake-home")
-    for root in (ms_cache, home_cache):
-        other = root / "models" / "Org--Name" / "snapshots" / "other"
-        other.mkdir(parents=True)
-        (other / "config.json").write_text("{}", encoding="utf-8")
-
-    direct_variants = (
-        ("hub", "models"),
-        ("hub",),
-        ("models",),
-        (),
-    )
-    for mod in (eval_mod, serve_mod):
-        assert mod._resolve_model_path("Org/Name") == str(ws_snap_a)
-        for idx, sub in enumerate(direct_variants):
-            model_id = f"Direct/Model{idx}"
-            target = ms_cache.joinpath(*sub, model_id)
-            target.mkdir(parents=True, exist_ok=True)
-            (target / "config.json").write_text("{}", encoding="utf-8")
-            assert mod._resolve_model_path(model_id) == str(target)
-
-    # 在两个生成模块上逐一验证所有精度与量化分支
-    for kind, mod in (("eval", eval_mod), ("serve", serve_mod)):
-        adapter_dir = project / "artifacts" / "adapters" / "exp-001"
-        adapter_dir.mkdir(parents=True, exist_ok=True)
-        (adapter_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
-
-        # CUDA + 4-bit + bitsandbytes 存在：传 dtype、quantization_config、device_map，且零 .to()
+def _assert_cuda_4bit_cases(
+    project: Path,
+    adapter_dir: Path,
+    pair: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    kind, mod = pair
+    for quant_value in (4, "4"):
         _write_recipe(
-            project, {"model_name_or_path": "Org/Name", "quantization_bit": 4, "bf16": True}
+            project,
+            {"model_name_or_path": "Org/Name", "quantization_bit": quant_value, "bf16": True},
         )
         rec = _configure_precision_stubs(
-            monkeypatch, mod, cuda=True, mps=False, bf16_supported=True, has_bnb=True
+            monkeypatch, mod, _StubConfig(cuda=True, mps=False, bf16_supported=True, has_bnb=True)
         )
         _invoke_mod_load(mod, kind, project, monkeypatch)
         kw = rec["from_pretrained_kwargs"]
@@ -591,69 +565,147 @@ def test_eval_and_serve_precision_4bit_and_workspace_cache(
         assert kw["device_map"] == {"": 0}
         assert rec["bnb_kwargs"]["load_in_4bit"] is True
         assert rec["bnb_kwargs"]["bnb_4bit_compute_dtype"] == "torch.bfloat16"
-        assert rec["base"].to_calls == []
-        assert rec["peft"].to_calls == []
+        assert rec["peft_calls"] == [str(adapter_dir)]
+        assert rec["base"].to_calls == [] and rec["peft"].to_calls == []
 
-        # CUDA + 4-bit 缺 bitsandbytes：stderr 告警并回退 fp16/bf16 非量化加载
-        _write_recipe(
-            project, {"model_name_or_path": "Org/Name", "quantization_bit": 4, "fp16": True}
-        )
-        rec = _configure_precision_stubs(
-            monkeypatch, mod, cuda=True, mps=False, bf16_supported=False, has_bnb=False
-        )
-        capsys.readouterr()
-        _invoke_mod_load(mod, kind, project, monkeypatch)
-        err = capsys.readouterr().err
-        assert "bitsandbytes" in err
-        kw = rec["from_pretrained_kwargs"]
-        assert kw["dtype"] == "torch.float16"
-        assert "quantization_config" not in kw
-        assert "device_map" not in kw
-
-        # CUDA 无 bf16/fp16：按 is_bf16_supported() 选择
-        _write_recipe(project, {"model_name_or_path": "Org/Name"})
-        for supported, expected in ((True, "torch.bfloat16"), (False, "torch.float16")):
-            rec = _configure_precision_stubs(
-                monkeypatch, mod, cuda=True, mps=False, bf16_supported=supported, has_bnb=False
-            )
-            _invoke_mod_load(mod, kind, project, monkeypatch)
-            assert rec["from_pretrained_kwargs"]["dtype"] == expected
-
-        # MPS 从不启用 4-bit：按配方 bf16/fp16，否则 float16
-        for r_extra, expected in (
-            ({"bf16": True}, "torch.bfloat16"),
-            ({"fp16": True}, "torch.float16"),
-            ({}, "torch.float16"),
-        ):
-            _write_recipe(
-                project, {"model_name_or_path": "Org/Name", "quantization_bit": 4, **r_extra}
-            )
-            rec = _configure_precision_stubs(
-                monkeypatch, mod, cuda=False, mps=True, bf16_supported=True, has_bnb=True
-            )
-            _invoke_mod_load(mod, kind, project, monkeypatch)
-            kw = rec["from_pretrained_kwargs"]
-            assert kw["dtype"] == expected
-            assert "quantization_config" not in kw
-
-        # CPU 永远 float32 且从不启用 4-bit
-        _write_recipe(
-            project, {"model_name_or_path": "Org/Name", "quantization_bit": 4, "bf16": True}
-        )
-        rec = _configure_precision_stubs(
-            monkeypatch, mod, cuda=False, mps=False, bf16_supported=True, has_bnb=True
-        )
-        _invoke_mod_load(mod, kind, project, monkeypatch)
-        kw = rec["from_pretrained_kwargs"]
-        assert kw["dtype"] == "torch.float32"
-        assert "quantization_config" not in kw
-
-    # eval.py 遇到不含 adapter_config.json 的空 adapter 目录时跳过 PeftModel 加载
-    empty_adapter = project / "artifacts" / "adapters" / "exp-001" / "adapter_config.json"
-    empty_adapter.unlink()
-    _write_recipe(project, {"model_name_or_path": "Org/Name"})
+    _write_recipe(project, {"model_name_or_path": "Org/Name", "quantization_bit": 4, "fp16": True})
     rec = _configure_precision_stubs(
-        monkeypatch, eval_mod, cuda=False, mps=False, bf16_supported=False, has_bnb=False
+        monkeypatch, mod, _StubConfig(cuda=True, mps=False, bf16_supported=False, has_bnb=False)
+    )
+    capsys.readouterr()
+    _invoke_mod_load(mod, kind, project, monkeypatch)
+    assert "bitsandbytes" in capsys.readouterr().err
+    kw = rec["from_pretrained_kwargs"]
+    assert kw["dtype"] == "torch.float16"
+    assert "quantization_config" not in kw and "device_map" not in kw
+    _assert_non_quant_device(rec, kind, "cuda")
+
+
+def _assert_non_quant_matrix(
+    project: Path,
+    pair: tuple[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    kind, mod = pair
+    _write_recipe(project, {"model_name_or_path": "Org/Name"})
+    for supported, expected in ((True, "torch.bfloat16"), (False, "torch.float16")):
+        rec = _configure_precision_stubs(
+            monkeypatch,
+            mod,
+            _StubConfig(cuda=True, mps=False, bf16_supported=supported, has_bnb=False),
+        )
+        _invoke_mod_load(mod, kind, project, monkeypatch)
+        assert rec["from_pretrained_kwargs"]["dtype"] == expected
+        _assert_non_quant_device(rec, kind, "cuda")
+
+    for r_extra, expected in (
+        ({"bf16": True}, "torch.bfloat16"),
+        ({"fp16": True}, "torch.float16"),
+        ({}, "torch.float16"),
+    ):
+        _write_recipe(
+            project, {"model_name_or_path": "Org/Name", "quantization_bit": 4, **r_extra}
+        )
+        rec = _configure_precision_stubs(
+            monkeypatch, mod, _StubConfig(cuda=False, mps=True, bf16_supported=True, has_bnb=True)
+        )
+        _invoke_mod_load(mod, kind, project, monkeypatch)
+        kw = rec["from_pretrained_kwargs"]
+        assert kw["dtype"] == expected and "quantization_config" not in kw
+        _assert_non_quant_device(rec, kind, "mps")
+
+    _write_recipe(project, {"model_name_or_path": "Org/Name", "quantization_bit": 4, "bf16": True})
+    rec = _configure_precision_stubs(
+        monkeypatch, mod, _StubConfig(cuda=False, mps=False, bf16_supported=True, has_bnb=True)
+    )
+    _invoke_mod_load(mod, kind, project, monkeypatch)
+    kw = rec["from_pretrained_kwargs"]
+    assert kw["dtype"] == "torch.float32" and "quantization_config" not in kw
+    _assert_non_quant_device(rec, kind, "cpu")
+
+
+def _assert_eval_serve_static_checks(project: Path) -> None:
+    from ftflow.core.verify import ABSOLUTE_PATH
+
+    for script in (project / "eval.py", project / "serve" / "app.py"):
+        code = script.read_text(encoding="utf-8")
+        assert "import accelerate" not in code and "torch_dtype=" not in code
+        for lineno, line in enumerate(code.splitlines(), 1):
+            assert not ABSOLUTE_PATH.search(line), f"{script.name}:{lineno} matches G3: {line}"
+
+
+def test_eval_and_serve_workspace_cache_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-FIX-002：静态检查（G3/无 accelerate）与两趟 config.json 优先缓存解析。"""
+    project, _ = _prepare_eval_project(tmp_path)
+    _assert_eval_serve_static_checks(project)
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_cache", monkeypatch)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_cache", monkeypatch
+    )
+
+    ws_snap_a = tmp_path / "cache" / "models" / "Org--Name" / "snapshots" / "rev-a"
+    ws_snap_b = tmp_path / "cache" / "models" / "Org--Name" / "snapshots" / "rev-b"
+    ws_snap_a.mkdir(parents=True)
+    ws_snap_b.mkdir(parents=True)
+    (ws_snap_a / "config.json").write_text("{}", encoding="utf-8")
+    os.utime(ws_snap_a, (1000.0, 1000.0))
+    os.utime(ws_snap_b, (2000.0, 2000.0))
+
+    ws_incomplete = tmp_path / "cache" / "models" / "Partial--Model" / "snapshots" / "rev-0"
+    ws_incomplete.mkdir(parents=True)
+    ms_cache = tmp_path / "ms-cache"
+    later_complete = ms_cache / "models" / "Partial--Model" / "snapshots" / "rev-1"
+    later_complete.mkdir(parents=True)
+    (later_complete / "config.json").write_text("{}", encoding="utf-8")
+    ws_only_incomplete = tmp_path / "cache" / "models" / "NoCfg--Model" / "snapshots" / "rev-0"
+    ws_only_incomplete.mkdir(parents=True)
+
+    home_cache = tmp_path / "fake-home" / ".cache" / "modelscope"
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(ms_cache))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "fake-home")
+    for root in (ms_cache, home_cache):
+        other = root / "models" / "Org--Name" / "snapshots" / "other"
+        other.mkdir(parents=True)
+        (other / "config.json").write_text("{}", encoding="utf-8")
+
+    for mod in (eval_mod, serve_mod):
+        assert mod._resolve_model_path("Org/Name") == str(ws_snap_a)
+        assert mod._resolve_model_path("Partial/Model") == str(later_complete)
+        assert mod._resolve_model_path("NoCfg/Model") == str(ws_only_incomplete)
+        for idx, sub in enumerate((("hub", "models"), ("hub",), ("models",), ())):
+            model_id = f"Direct/Model{idx}"
+            target = ms_cache.joinpath(*sub, model_id)
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "config.json").write_text("{}", encoding="utf-8")
+            assert mod._resolve_model_path(model_id) == str(target)
+
+
+def test_eval_and_serve_precision_and_4bit_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """REQ-FIX-002：eval/serve 自动精度与 CUDA 4-bit（含字符串 '4'）及非量化 .to() 断言。"""
+    project, adapter_dir = _prepare_eval_project(tmp_path)
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_prec", monkeypatch)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_prec", monkeypatch
+    )
+    for pair in (("eval", eval_mod), ("serve", serve_mod)):
+        _assert_cuda_4bit_cases(project, adapter_dir, pair, monkeypatch, capsys)
+        _assert_non_quant_matrix(project, pair, monkeypatch)
+
+
+def test_eval_skips_empty_adapter_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """eval.py 遇到不含 adapter_config.json 的空 adapter 目录时跳过 PeftModel 加载。"""
+    project, adapter_dir = _prepare_eval_project(tmp_path)
+    (adapter_dir / "adapter_config.json").unlink()
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_empty", monkeypatch)
+    _write_recipe(project, {"model_name_or_path": "Org/Name"})
+    _configure_precision_stubs(
+        monkeypatch, eval_mod, _StubConfig(cuda=False, mps=False, bf16_supported=False)
     )
     peft_called: list[str] = []
 

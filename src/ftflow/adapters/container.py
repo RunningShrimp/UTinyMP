@@ -21,6 +21,7 @@ DOCKER_DIR = Path(__file__).resolve().parents[3] / "docker"
 BUILD_TIMEOUT = 900
 EXIT_NO_RUNTIME = 16
 WORK_DIR = "/work"
+CACHE_DIR = "/cache"
 # 训练镜像里引擎二进制的位置；可用 FTFLOW_TRAIN_BINARY 覆盖。
 ENGINE_BINARY = "llamafactory-cli"
 ENV_TRAIN_BINARY = "FTFLOW_TRAIN_BINARY"
@@ -212,11 +213,11 @@ def train_command(
     if opts.cache_dir is not None:
         cache_args = [
             "-v",
-            f"{opts.cache_dir}:/cache",
+            f"{opts.cache_dir}:{CACHE_DIR}",
             "-e",
-            "MODELSCOPE_CACHE=/cache",
+            f"MODELSCOPE_CACHE={CACHE_DIR}",
             "-e",
-            "HF_HOME=/cache/hf",
+            f"HF_HOME={CACHE_DIR}/hf",
         ]
     extra = [*gpu_args(gpu), *cache_args, *hub_env(opts.model_source)]
     return [

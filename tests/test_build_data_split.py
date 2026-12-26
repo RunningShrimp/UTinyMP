@@ -418,8 +418,13 @@ def test_quality_filter_respects_explicit_max_chars_only(tmp_path: Path) -> None
             {"max_chars": False},
             {"max_chars": 0},
             {"max_chars": -1},
+            {"max_chars": "abc"},
+            {"max_chars": 10.9},
+            {"max_chars": float("inf")},
         ):
             assert module.quality_filter(rows, params) == rows, f"params={params!r} 应保留"
+        assert module.quality_filter(rows, {"max_chars": 3000}) == rows
+        assert module.quality_filter(rows, {"min_chars": 3001, "max_chars": 3000}) == []
         assert module.quality_filter(rows, {"max_chars": 2048}) == []
     finally:
         sys.modules.pop(spec.name, None)

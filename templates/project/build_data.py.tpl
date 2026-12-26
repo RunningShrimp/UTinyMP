@@ -261,8 +261,8 @@ def quality_filter(rows: list[dict], params: dict) -> list[dict]:
     min_chars = int(params.get("min_chars", 4))
     raw_max = params.get("max_chars")
     max_chars = (
-        int(raw_max)
-        if raw_max is not None and not isinstance(raw_max, bool) and int(raw_max) > 0
+        raw_max
+        if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0
         else None
     )
     out = []

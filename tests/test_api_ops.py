@@ -365,11 +365,7 @@ def test_deploy_preflight_fail_does_not_rerun_preflight_deploy(
     assert response.json()["checks"]
 
 
-def test_heal_decision_option_id_fingerprint_compat(demo: Path) -> None:
-    """REQ-FIX-006：无 option_id 时指纹兼容旧口径；传 option_id 选中对应方案，未知退 422。"""
-    root = demo.parent.parent
-    _make_running_job(root)
-    run_dir = demo / "experiments" / "exp-001"
+def _seed_heal_approval_options(run_dir: Path) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     options = [
         {
@@ -407,9 +403,16 @@ def test_heal_decision_option_id_fingerprint_compat(demo: Path) -> None:
     (run_dir / "recovery.json").write_text(
         json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8"
     )
+
+
+def test_heal_decision_option_id_fingerprint_compat(demo: Path) -> None:
+    """REQ-FIX-006：无 option_id 时指纹兼容旧口径；传 option_id 选中对应方案，未知退 422。"""
+    root = demo.parent.parent
+    _make_running_job(root)
+    run_dir = demo / "experiments" / "exp-001"
+    _seed_heal_approval_options(run_dir)
     client = TestClient(create_app(root))
 
-    # 无 option_id 时指纹与旧口径完全一致（在途键触发 409）
     legacy_fp = jobs.request_fingerprint({"job_id": JOB_ID, "approved": True})
     assert jobs.idempotency_claim(root, f"heal:{JOB_ID}", "heal-legacy-fp", fingerprint=legacy_fp)
     inflight = client.post(
@@ -419,15 +422,15 @@ def test_heal_decision_option_id_fingerprint_compat(demo: Path) -> None:
     )
     assert inflight.status_code == 409
 
-    # 未知 option_id 返回 422 且不消耗待审批
     unknown = client.post(
         f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
         headers={"Idempotency-Key": "heal-opt-bad"},
         json={"approved": True, "option_id": "nope"},
     )
     assert unknown.status_code == 422
+    found_bad, _ = jobs.idempotency_lookup(root, f"heal:{JOB_ID}", "heal-opt-bad")
+    assert found_bad is False
 
-    # 选中第二个方案：cutoff_len 落为 128
     chosen = client.post(
         f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
         headers={"Idempotency-Key": "heal-opt-ok"},
@@ -435,12 +438,12 @@ def test_heal_decision_option_id_fingerprint_compat(demo: Path) -> None:
     )
     assert chosen.status_code == 200
     body = chosen.json()
-    assert body["action"] == "heal_approved"
-    assert body["requires_new_run"] is True
-    assert body["applied"][0]["field"] == "cutoff_len"
-    assert body["applied"][0]["after"] == 128
+    assert body["action"] == "heal_approved" and body["requires_new_run"] is True
+    assert body["applied"][0]["field"] == "cutoff_len" and body["applied"][0]["after"] == 128
     spec = yaml.safe_load((demo / "project.yaml").read_text(encoding="utf-8"))
     assert spec["training"]["backend_options"]["cutoff_len"] == 128
+    for rel in ("train/recipe.yaml", "recipes/llamafactory_sft.yaml"):
+        assert yaml.safe_load((demo / rel).read_text(encoding="utf-8"))["cutoff_len"] == 128
     saved = json.loads((run_dir / "recovery.json").read_text(encoding="utf-8"))
     assert saved["attempts"][-1]["action"] == "heal_approved"
     assert saved["attempts"][-1]["option_id"] == "reduce_cutoff"

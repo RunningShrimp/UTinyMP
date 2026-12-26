@@ -47,7 +47,7 @@ Agent 只做「看懂数据、给策略、收集数据、报审批」，执行�
 
 **输入约定**：提案的唯一输入是数据画像 `reports/profile.json`（`ftflow new --data` 自动生成，或 `ftflow data profile <name>` 刷新）。画像读的是导入器归一后的 `datasets/source/raw.jsonl`，字段名是 `messages` / `messages[].content` / `messages[].role`。
 
-**边界与代价**：token 数是 `chars/4` 估算（画像里 `token_method` 写明），不是真 tokenizer；无 LLM 时固定走规则模式；提案带真实数据样例，因此 `agent/proposals/` 不入库（与 `datasets/` 同待遇）；提案里的去重参数只写 `build_data.py` 真正认的 `method: exact`，不编造 runtime 不支持的阈值。
+**边界与代价**：token 数是 `cjk-aware (estimate)` 估算（CJK 1.5 chars/token、非 CJK 4.0 chars/token；画像里 `token_method` 写明），不是真 tokenizer；无 LLM 时固定走规则模式；提案带真实数据样例，因此 `agent/proposals/` 不入库（与 `datasets/` 同待遇）；提案里的去重参数只写 `build_data.py` 真正认的 `method: exact`，不编造 runtime 不支持的阈值。
 
 **收集的边界与代价**：清单默认在 `datasets/source/collect.yaml`（只放来源元信息与许可证，不放数据），清单里的相对路径相对工程根解析；体积估不出来的来源（ModelScope）与付费来源都按高成本动作处理——没 `--approve` 就退 6，此时一个字节都不落地；跨来源重复率只报不删，删哪部分由人决定；ModelScope 走官方 `modelscope download`，本机未装该 CLI，真实拉取未实测（AGENTS §1.3）。收集不合并进 `datasets/source/raw.jsonl`——要进训练集再走 `ftflow import`。
 
