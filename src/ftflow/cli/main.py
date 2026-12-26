@@ -51,6 +51,7 @@ from ftflow.core import (
     report,
     runner,
     selector,
+    settings,
     sweep,
     vcs,
 )
@@ -67,7 +68,6 @@ from ftflow.core.errors import (
     FtwError,
 )
 from ftflow.core.generator import patch_lock
-from ftflow.core.paths import WORKSPACE_CACHE_DIR
 from ftflow.core.profile import GENERATION_PATH, PROFILE_PATH, generate_profile
 from ftflow.core.spec import load_project, patch_spec
 from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
@@ -2378,8 +2378,9 @@ def _cmd_pull(args: argparse.Namespace) -> int:
     project, errors = load_project(project_dir / "project.yaml")
     if errors:
         raise FtwError(f"工程 Spec 校验不过：{errors[0].message}", code=EXIT_CONFIG)
-    cache_root = _project_root() / WORKSPACE_CACHE_DIR
-    result = models.pull(project.model.id, project.model.source, cache_root)
+    root = _project_root()
+    cache_root = settings.effective_cache_root(root)
+    result = models.pull(project.model.id, project.model.source, cache_root, root=root)
     size_mb = round(result["bytes"] / 1024 / 1024, 1)
     lines = [
         f"模型已就位：{result['path']}",
@@ -2774,7 +2775,7 @@ def _chat_runtime(root: Path) -> tuple[planner.ChatBackend, dict[str, Any]]:
         dispatch_stop=dispatch.stop_remote,
     )
     _register_chat_job_listener()
-    return planner.build_backend_from_env(), executors.as_mapping()
+    return planner.build_backend_for_workspace(root), executors.as_mapping()
 
 
 def _conversation_summary(conversation: chat.Conversation) -> dict[str, Any]:

@@ -229,3 +229,12 @@ def test_correlation_id_header_generated_and_echoed(workspace: Path) -> None:
     assert auto.headers.get("x-correlation-id")
     echoed = client.get("/api/health", headers={"X-Correlation-ID": "trace-abc-123"})
     assert echoed.headers.get("x-correlation-id") == "trace-abc-123"
+
+
+def test_health_reports_auth_required(workspace: Path) -> None:
+    """GET /api/health 如实报告 auth_required，供前端决定是否提示输入控制面 Token。"""
+    local = TestClient(create_app(workspace)).get("/api/health").json()
+    assert local["auth_required"] is False
+    guarded = TestClient(create_app(workspace, token="s3cret")).get("/api/health").json()
+    assert guarded["auth_required"] is True
+

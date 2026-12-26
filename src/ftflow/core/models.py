@@ -20,8 +20,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from ftflow.core import settings
 from ftflow.core.errors import EXIT_SOURCE, FtwError
-from ftflow.core.paths import WORKSPACE_CACHE_DIR
 
 MODELSCOPE_CACHE_ENV = "MODELSCOPE_CACHE"
 HF_HOME_ENV = "HF_HOME"
@@ -67,10 +67,10 @@ def _newest_snapshot(snapshots: Path, require_config: bool = False) -> Path | No
 
 
 def platform_cache(project_dir: Path) -> Path | None:
-    """工程所在工作区的 pull 缓存根（`<workspace>/cache`）；不在工作区里就返回 None。"""
+    """工程所在工作区的有效 pull 缓存根；不在工作区里就返回 None（零副作用）。"""
     if project_dir.parent.name != "projects":
         return None
-    return project_dir.parent.parent / WORKSPACE_CACHE_DIR
+    return settings.effective_cache_root(project_dir.parent.parent)
 
 
 def resolve_snapshot(
@@ -109,12 +109,19 @@ def _snapshot_stats(snapshot: Path) -> dict[str, Any]:
     return {"files": len(files), "bytes": sum(path.stat().st_size for path in files)}
 
 
-def pull(model_id: str, source: str, cache_root: Path) -> dict[str, Any]:
-    """把模型拉到平台缓存（`<workspace>/cache`），返回落点与统计。
+def _pull_env_and_secrets(root: Path | None) -> tuple[dict[str, str], tuple[str, ...]]:
+    env = os.environ.copy()
+    if root is None:
+        return env, ()
+    secret_env, non_secret = settings.hub_env_values(root)
+    for key, value in non_secret:
+        env[key] = value
+    for key, value in secret_env.items():
+        env[key] = value
+    return env, settings.secret_values_for_scrub(root)
 
-    断点续传与「已在缓存就校验后跳过」都交给 ModelScope 官方 CLI：
-    它自己按缓存校验文件，缺什么补什么。
-    """
+
+def _require_modelscope_binary(source: str) -> str:
     if source != "modelscope":
         hint = (
             "模型已经是本机路径，不用 pull"
@@ -129,17 +136,31 @@ def pull(model_id: str, source: str, cache_root: Path) -> dict[str, Any]:
             code=EXIT_SOURCE,
             hint="pip install modelscope 后重试",
         )
+    return binary
+
+
+def pull(
+    model_id: str, source: str, cache_root: Path, *, root: Path | None = None
+) -> dict[str, Any]:
+    """把模型拉到平台缓存，返回落点与统计。
+
+    给出 root 时将工作区 hub 凭据与镜像合并进子进程 env，并对失败输出做脱敏。
+    """
+    binary = _require_modelscope_binary(source)
     slug = model_id.replace("/", "--")
     existed = (cache_root / "models" / slug / "snapshots").is_dir()
+    env, secret_values = _pull_env_and_secrets(root)
     completed = subprocess.run(
         [binary, "download", "--model", model_id, "--cache-dir", str(cache_root)],
         capture_output=True,
         text=True,
         timeout=DOWNLOAD_TIMEOUT_S,
         check=False,
+        env=env,
     )
     if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip()[-200:]
+        raw_detail = (completed.stderr or completed.stdout or "").strip()
+        detail = settings.scrub_secrets(raw_detail, secret_values)[-200:]
         raise FtwError(
             f"ModelScope 拉取失败：{model_id}",
             code=EXIT_SOURCE,

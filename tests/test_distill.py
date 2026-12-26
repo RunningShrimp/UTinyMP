@@ -1033,3 +1033,163 @@ def test_write_training_split_backs_up_and_rolls_back_on_overlap(
     assert len(backups) == 1
     assert (backups[0] / "train.jsonl").read_text(encoding="utf-8") == old_train
     assert not (validated / "dataset.yaml").exists()
+
+
+def test_distill_teacher_and_judge_isolated_and_scrubbed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """教师与评委认证/协议独立隔离；错误串脱敏；repr 不泄密；可执行白名单不变。"""
+    from ftflow.core import settings
+    from ftflow.core.workspace import init_workspace
+
+    teacher_key = "sk-teacher-only-12345678"
+    judge_key = "sk-judge-only-87654321"
+    monkeypatch.setenv(KEY_ENV, teacher_key)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    # 1) 可执行校验环境变量白名单严格不含任何密钥类变量。
+    assert set(distill.EXECUTABLE_ENV_WHITELIST) == {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "HOME",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "SYSTEMROOT",
+        "WINDIR",
+        "PATHEXT",
+    }
+
+    # 2) 工作区设置中心配置 Anthropic 评委 + 独立密钥；VerifyConfig repr 不泄漏。
+    ws = tmp_path / "ws"
+    init_workspace(ws, "ws")
+    settings.update_settings(
+        ws,
+        settings.SettingsPatch(
+            eval_judge=settings.LlmSlotPatch(
+                provider="anthropic",
+                base_url="http://judge-anth.invalid",
+                model=JUDGE_MODEL,
+                api_key=judge_key,
+            )
+        ),
+    )
+    project = ws / "projects" / "demo"
+    project.mkdir(parents=True)
+    _project(
+        project,
+        teacher=_teacher(),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    cfg = distill.load_teacher(project)
+    assert judge_key not in repr(cfg.verify)
+    assert judge_key not in repr(cfg)
+
+    seen_requests: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request, _index: int) -> httpx.Response:
+        seen_requests.append((str(request.url), {k.lower(): v for k, v in request.headers.items()}))
+        if request.url.path == "/v1/messages":
+            return httpx.Response(
+                200,
+                json={"content": [{"type": "text", "text": '{"score": 0.9, "reason": "通过"}'}]},
+            )
+        return httpx.Response(200, json=_teacher_payload())
+
+    _install(monkeypatch, handler)
+    distill.run(project, limit=1)
+    assert len(seen_requests) == 2
+    teacher_url, teacher_hdrs = seen_requests[0]
+    judge_url, judge_hdrs = seen_requests[1]
+    assert teacher_url == "http://teacher.invalid/v1/chat/completions"
+    assert teacher_hdrs.get("authorization") == f"Bearer {teacher_key}"
+    assert judge_url == "http://judge-anth.invalid/v1/messages"
+    assert judge_hdrs.get("x-api-key") == judge_key
+    assert judge_hdrs.get("anthropic-version") == "2023-06-01"
+    assert "authorization" not in judge_hdrs
+
+    # 3) 未鉴权本地评委与大小写不敏感头守卫均不得泄漏教师密钥。
+    local_ws = tmp_path / "ws_local"
+    init_workspace(local_ws, "ws_local")
+    local_proj = local_ws / "projects" / "demo"
+    local_proj.mkdir(parents=True)
+    _project(
+        local_proj,
+        teacher=_teacher(judge={"base_url": "http://127.0.0.1:11434/v1"}),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    local_seen: list[dict[str, str]] = []
+
+    def local_handler(request: httpx.Request, _index: int) -> httpx.Response:
+        local_seen.append({k.lower(): v for k, v in request.headers.items()})
+        if "127.0.0.1" in str(request.url):
+            return httpx.Response(
+                400, text=f"bad judge key {teacher_key} Bearer {judge_key}"
+            )
+        return httpx.Response(200, json=_teacher_payload())
+
+    _install(monkeypatch, local_handler)
+    with pytest.raises(FtwError) as qexc:
+        distill.run(local_proj, limit=1)
+    assert qexc.value.code == distill.EXIT_QUALITY
+    assert "authorization" not in local_seen[1]
+    assert "x-api-key" not in local_seen[1]
+    row = _rows(local_proj)[0]
+    assert teacher_key not in row["judge"]["reason"]
+    assert judge_key not in row["judge"]["reason"]
+
+    # 4) 小写 authorization 头阻止 _post_json 追加教师 Authorization；超时与网络错误亦脱敏。
+    lower_seen: list[dict[str, str]] = []
+
+    def lower_handler(request: httpx.Request) -> httpx.Response:
+        lower_seen.append({k.lower(): v for k, v in request.headers.items()})
+        return httpx.Response(200, json={})
+
+    dummy_cfg = distill.load_teacher(local_proj)
+    dummy_ctx = distill.RunContext(
+        project_dir=local_proj,
+        cfg=dummy_cfg,
+        prompt=distill._load_prompt(local_proj),
+        trace_path=local_proj / "t.jsonl",
+        fixture=None,
+        client=httpx.Client(transport=httpx.MockTransport(lower_handler)),
+    )
+    distill._post_json(
+        dummy_ctx,
+        {"ok": True},
+        url="http://other.invalid/v1/chat/completions",
+        headers_extra={"authorization": f"Bearer {judge_key}"},
+    )
+    assert lower_seen[0]["authorization"] == f"Bearer {judge_key}"
+
+    monkeypatch.setattr(distill, "_sleep", lambda _s: None)
+
+    def timeout_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout(f"timeout leaking {teacher_key}")
+
+    def net_handler(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"connect fail Bearer {judge_key}")
+
+    for err_handler, leaked in ((timeout_handler, teacher_key), (net_handler, judge_key)):
+        err_ctx = distill.RunContext(
+            project_dir=local_proj,
+            cfg=dummy_cfg,
+            prompt=distill._load_prompt(local_proj),
+            trace_path=local_proj / "t.jsonl",
+            fixture=None,
+            client=httpx.Client(transport=httpx.MockTransport(err_handler)),
+        )
+        outcome = distill._post_json(err_ctx, {"ok": True})
+        assert outcome.body is None
+        assert leaked not in (outcome.error or "")
+

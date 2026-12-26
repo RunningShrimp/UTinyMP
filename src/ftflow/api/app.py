@@ -27,6 +27,7 @@ from ftflow.api import (
     routes_ops,
     routes_playground,
     routes_projects,
+    routes_settings,
     routes_targets,
 )
 from ftflow.api.common import (
@@ -240,8 +241,9 @@ def create_app(
     token: str | None = None,
     static_dir: Path | None = None,
     executors: planner.Executors | None = None,
+    chat_backend: planner.ChatBackend | None = None,
 ) -> FastAPI:
-    """装配控制面（鉴权、关联 ID 中间件、异常映射与七组子路由）。"""
+    """装配控制面（鉴权、关联 ID 中间件、异常映射与八组子路由）。"""
     guarded = token is not None
     app = FastAPI(
         title="ftflow web",
@@ -292,18 +294,25 @@ def create_app(
             dispatch_train=dispatch.dispatch_train,
             dispatch_stop=dispatch.stop_remote,
         )
+    explicit_backend = chat_backend is not None
     ctx = AppContext(
         root=root,
         guarded=guarded,
         executors=executors,
         executors_map=executors.as_mapping(),
-        chat_backend=planner.build_backend_from_env(),
+        chat_backend=(
+            chat_backend
+            if chat_backend is not None
+            else planner.build_backend_for_workspace(root)
+        ),
+        chat_backend_explicit=explicit_backend,
     )
     app.state.ctx = ctx
     _register_chat_job_listener()
 
     for builder in (
         routes_projects.build_router,
+        routes_settings.build_router,
         routes_targets.build_router,
         routes_chat.build_router,
         routes_data.build_router,

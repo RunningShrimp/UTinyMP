@@ -217,3 +217,18 @@ def test_error_json_input_summary_unavailable_without_cmd_json(tmp_path: Path) -
     ):
         assert field in on_disk
     assert on_disk == report
+
+
+def test_write_error_report_works_outside_workspace(tmp_path: Path) -> None:
+    """非工作区目录仍正常写 error.json 并对 Bearer/sk-/hf_ 做正则脱敏。"""
+    project, run_dir = _error_dirs(tmp_path)
+    output = (
+        "ValueError: Authorization: Bearer sk-abc1234567890 "
+        "and hf_ZyxWvU9876543210 failed\n"
+    )
+    report = runner.write_error_report(project, run_dir, output, exit_code=1)
+    rendered = json.dumps(report, ensure_ascii=False)
+    assert "sk-abc1234567890" not in rendered
+    assert "hf_ZyxWvU9876543210" not in rendered
+    assert (run_dir / "error.json").is_file()
+

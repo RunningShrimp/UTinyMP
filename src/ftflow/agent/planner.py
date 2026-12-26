@@ -74,7 +74,19 @@ from ftflow.agent.tools import (
     TOOL_TRAIN_STOP,
     run_tool,
 )
-from ftflow.core import audit, chat, edits, importer, jobs, locks, profile, runner, vram, workspace
+from ftflow.core import (
+    audit,
+    chat,
+    edits,
+    importer,
+    jobs,
+    locks,
+    profile,
+    runner,
+    settings,
+    vram,
+    workspace,
+)
 from ftflow.core.chat import (
     ApprovalKind,
     ConversationStage,
@@ -780,19 +792,87 @@ def _parse_llm_payload(raw: str) -> tuple[str, dict[str, Any], str]:
     return str(intent), clean, reply.strip()
 
 
+ANTHROPIC_PROVIDER = settings.ANTHROPIC_PROVIDER
+ANTHROPIC_VERSION = settings.ANTHROPIC_VERSION
+ANTHROPIC_MAX_TOKENS = 1024
+
+
+@dataclass(frozen=True)
+class LlmEndpoint:
+    """LLM 端点描述：secret_getter 按需读取机密库，禁止把密钥写入 os.environ。"""
+
+    provider: str
+    model: str
+    base_url: str | None = None
+    api_key_env: str | None = None
+    secret_getter: Callable[[], str] | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class LlmBackendConfig:
+    """LlmChatBackend 的装配参数（收口 <= 5 参数）。"""
+
+    endpoint: LlmEndpoint
+    timeout_s: int = LLM_TIMEOUT_S
+    fallback: ChatBackend | None = None
+    caller: Callable[[str], str] | None = None
+
+
+def _resolve_endpoint_key(endpoint: LlmEndpoint) -> str:
+    if endpoint.secret_getter is not None:
+        return endpoint.secret_getter()
+    if endpoint.api_key_env:
+        return os.environ.get(endpoint.api_key_env, "")
+    return ""
+
+
+def _extract_anthropic_text(payload: Any) -> str:
+    blocks = payload.get("content") if isinstance(payload, dict) else None
+    if isinstance(blocks, list):
+        if blocks and isinstance(blocks[0], dict) and isinstance(blocks[0].get("text"), str):
+            return str(blocks[0]["text"])
+        for block in blocks:
+            if isinstance(block, dict) and block.get("type") == "text":
+                text = block.get("text")
+                if isinstance(text, str):
+                    return text
+    raise ValueError("响应缺 content[0].text 字符串")
+
+
 def _http_complete(
-    base_url: str | None, model: str, api_key_env: str | None, timeout_s: int, prompt: str
+    endpoint: LlmEndpoint, prompt: str, timeout_s: int = LLM_TIMEOUT_S
 ) -> str:
-    """OpenAI 兼容 /chat/completions 最小骨架；失败抛异常由 turn 降级，不重试。"""
+    """OpenAI /chat/completions 与 Anthropic /v1/messages；失败抛异常由 turn 降级。"""
     import httpx
 
-    if not base_url:
-        raise ValueError("未配置 base_url（应来自 distill.teacher）")
-    headers: dict[str, str] = {}
-    if api_key_env:
-        headers["Authorization"] = f"Bearer {os.environ.get(api_key_env, '')}"
+    if not endpoint.base_url:
+        raise ValueError("未配置 base_url（应来自工作区设置或 distill.teacher）")
+    base = endpoint.base_url.rstrip("/")
+    api_key = _resolve_endpoint_key(endpoint)
+    if endpoint.provider.strip().lower() == ANTHROPIC_PROVIDER:
+        headers: dict[str, str] = {
+            "anthropic-version": ANTHROPIC_VERSION,
+            "Content-Type": "application/json",
+        }
+        if api_key:
+            headers["x-api-key"] = api_key
+        body: dict[str, Any] = {
+            "model": endpoint.model,
+            "max_tokens": ANTHROPIC_MAX_TOKENS,
+            "system": LLM_SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0,
+        }
+        response = httpx.post(
+            f"{base}/v1/messages", headers=headers, json=body, timeout=timeout_s
+        )
+        response.raise_for_status()
+        return _extract_anthropic_text(response.json())
+    headers = {}
+    if api_key or (endpoint.secret_getter is None and endpoint.api_key_env):
+        headers["Authorization"] = f"Bearer {api_key}"
     body = {
-        "model": model,
+        "model": endpoint.model,
         "messages": [
             {"role": "system", "content": LLM_SYSTEM_PROMPT},
             {"role": "user", "content": prompt},
@@ -800,7 +880,7 @@ def _http_complete(
         "temperature": 0,
     }
     response = httpx.post(
-        base_url.rstrip("/") + "/chat/completions", headers=headers, json=body, timeout=timeout_s
+        f"{base}/chat/completions", headers=headers, json=body, timeout=timeout_s
     )
     response.raise_for_status()
     content = response.json()["choices"][0]["message"]["content"]
@@ -835,13 +915,30 @@ class LlmChatBackend:
                 code=EXIT_CONFIG,
                 hint="在 project.yaml 的 distill.teacher 配 provider/model/base_url/api_key_env",
             )
-        self._provider = provider
-        self._model = model
-        self._api_key_env = api_key_env
+        self._endpoint = LlmEndpoint(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            api_key_env=api_key_env,
+        )
         self._timeout_s = timeout_s
-        self._base_url = base_url
         self._fallback: ChatBackend = fallback if fallback is not None else RuleChatBackend()
         self._caller = caller
+
+    @classmethod
+    def from_config(cls, cfg: LlmBackendConfig) -> LlmChatBackend:
+        """从结构化配置对象装配后端（支持闭包 secret_getter 与 <= 5 参数规则）。"""
+        instance = cls(
+            provider=cfg.endpoint.provider,
+            model=cfg.endpoint.model,
+            api_key_env=cfg.endpoint.api_key_env,
+            timeout_s=cfg.timeout_s,
+            fallback=cfg.fallback,
+            base_url=cfg.endpoint.base_url,
+            caller=cfg.caller,
+        )
+        instance._endpoint = cfg.endpoint
+        return instance
 
     def turn(
         self,
@@ -855,16 +952,16 @@ class LlmChatBackend:
             intent, updates, reply = _parse_llm_payload(self._complete(prompt))
         except Exception as exc:  # ADR-0016 条件 2：任何失败一律降级，不外泄
             base = self._fallback.turn(state, slots, history, user_input)
-            reason = str(exc) or "未知错误"
+            key = _resolve_endpoint_key(self._endpoint)
+            extra = (key,) if key else ()
+            reason = settings.scrub_secrets(str(exc) or "未知错误", extra)
             return replace(base, reply=f"{base.reply}\n（已降级 rule：{reason}）")
         return self._resolve_llm(state, intent, updates, reply, slots, history, user_input)
 
     def _complete(self, prompt: str) -> str:
         if self._caller is not None:
             return self._caller(prompt)
-        return _http_complete(
-            self._base_url, self._model, self._api_key_env, self._timeout_s, prompt
-        )
+        return _http_complete(self._endpoint, prompt, self._timeout_s)
 
     def _build_prompt(
         self,
@@ -981,6 +1078,25 @@ def build_backend_from_env() -> ChatBackend:
             "api_key_env": api_key_env,
         }
     )
+
+
+def build_backend_for_workspace(root: Path) -> ChatBackend:
+    """优先使用工作区 chat_llm 设置（闭包读密钥，不写 os.environ）；否则回退 env。"""
+    slot = settings.load_settings(root).chat_llm
+    provider = slot.provider.strip()
+    model = slot.model.strip()
+    base_url = slot.base_url.strip()
+    if provider and model and base_url:
+        endpoint = LlmEndpoint(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            secret_getter=settings.secret_getter_for_slot(root, "chat_llm"),
+        )
+        return LlmChatBackend.from_config(
+            LlmBackendConfig(endpoint=endpoint, fallback=RuleChatBackend())
+        )
+    return build_backend_from_env()
 
 
 # ---------------------------------------------------------------------------

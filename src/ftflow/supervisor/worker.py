@@ -19,6 +19,7 @@ from typing import Any
 
 from ftflow.adapters import container, llamafactory
 from ftflow.core import jobs, logs, runner, vram
+from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_INTERNAL, FtwError
 from ftflow.supervisor import monitor, recovery, service
 
@@ -146,20 +147,47 @@ def _others_in_group() -> list[int]:
     return [pid for pid in service.group_members(os.getpgrp()) if pid != os.getpid()]
 
 
-def _run_child(argv: list[str], project_dir: Path, log: Any) -> int:
-    """跑一次子进程；锁 fd 传下去，训练进程活着就还占着锁。"""
+def _child_env_and_secrets(
+    project_dir: Path, root: Path | None
+) -> tuple[dict[str, str], tuple[str, ...]]:
+    ws_root = root
+    if ws_root is None and project_dir.parent.name == "projects":
+        ws_root = project_dir.parent.parent
+    env = os.environ.copy()
+    if ws_root is None:
+        return env, ()
+    secret_env, non_secret = ws_settings.hub_env_values(ws_root)
+    for key, value in non_secret:
+        env[key] = value
+    for key, value in secret_env.items():
+        env[key] = value
+    return env, ws_settings.secret_values_for_scrub(ws_root)
+
+
+def _run_child(
+    argv: list[str], project_dir: Path, log: Any, *, root: Path | None = None
+) -> int:
+    """跑一次子进程：合并工作区 hub env，逐行脱敏后写日志，并透传锁 fd。"""
+    merged_env, secret_values = _child_env_and_secrets(project_dir, root)
     try:
-        completed = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=project_dir,
-            stdout=log,
+            stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            check=False,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             pass_fds=_lock_fds(),
+            env=merged_env,
         )
-        return completed.returncode
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            log.write(ws_settings.scrub_secrets(line, secret_values))
+            log.flush()
+        return proc.wait()
     except OSError:
-        log.write(traceback.format_exc())
+        log.write(ws_settings.scrub_secrets(traceback.format_exc(), secret_values))
         return INTERNAL_EXIT
 
 
@@ -535,7 +563,7 @@ def _run_with_restart(
     project_dir = root / "projects" / job.project
     settings = runner.runtime_settings(project_dir)
     restarts = jobs.count_events(root, job.id, actor=jobs.ACTOR_SUPERVISOR, to_status="running")
-    exit_code = _run_child(argv, project_dir, log)
+    exit_code = _run_child(argv, project_dir, log, root=root)
     while exit_code != 0 and restarts < settings.restart_max:
         alive = _others_in_group()
         if alive:
@@ -560,7 +588,7 @@ def _run_with_restart(
         heartbeat.phase("backoff")
         time.sleep(backoff)
         heartbeat.phase("running")
-        exit_code = _run_child(argv, project_dir, log)
+        exit_code = _run_child(argv, project_dir, log, root=root)
         restarts += 1
     if exit_code != 0 and restarts >= settings.restart_max:
         _mark_exhausted(root, job, project_dir, exit_code, restarts)
@@ -591,10 +619,12 @@ def main(args: list[str]) -> int:
     started = time.monotonic()
     heartbeat = _Heartbeat(root, job_id, os.getpid(), os.getpgrp())
     heartbeat.start()
+    secret_values = ws_settings.secret_values_for_scrub(root)
 
     try:
         with log_path.open("w", encoding="utf-8") as log:
-            log.write(f"job {job.id} {job.kind} start\ncommand: {job.command}\n")
+            safe_cmd = ws_settings.scrub_secrets(job.command, secret_values)
+            log.write(f"job {job.id} {job.kind} start\ncommand: {safe_cmd}\n")
             log.flush()
             heartbeat.phase("running")
             sampler_ctx: contextlib.AbstractContextManager[Any] = (
@@ -606,10 +636,11 @@ def main(args: list[str]) -> int:
                         root, job, _argv(job, project_dir), log, heartbeat
                     )
             except FtwError as exc:
-                log.write(f"配置错误：{exc.message}\n{exc.hint or ''}\n")
+                err_text = f"配置错误：{exc.message}\n{exc.hint or ''}\n"
+                log.write(ws_settings.scrub_secrets(err_text, secret_values))
                 exit_code = exc.code
             except OSError:
-                log.write(traceback.format_exc())
+                log.write(ws_settings.scrub_secrets(traceback.format_exc(), secret_values))
                 exit_code = INTERNAL_EXIT
             log.write(f"\nexit={exit_code}\n")
     except OSError:

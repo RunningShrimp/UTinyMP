@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 
 from ftflow.adapters import llamafactory
 from ftflow.agent import planner, tools
-from ftflow.core import chat, jobs, runner, vram
+from ftflow.core import chat, jobs, runner, settings, vram
 from ftflow.core.errors import (
     ERROR_APPROVAL_DECIDED,
     ERROR_APPROVAL_REQUIRED,
@@ -159,6 +159,7 @@ class AppContext:
     executors: planner.Executors
     executors_map: dict[str, Any]
     chat_backend: planner.ChatBackend
+    chat_backend_explicit: bool = False
 
 
 def run_cli(name: str, kind: str) -> str:
@@ -172,23 +173,31 @@ def run_cli(name: str, kind: str) -> str:
 # ---------------------------------------------------------------- 脱敏与 Problem Details
 
 
-def scrub(root: Path, text: str) -> str:
-    """把工作区绝对路径从文本里抹掉：响应里不带本机目录结构。"""
+def _scrub_with_secrets(root: Path, text: str, extra: tuple[str, ...]) -> str:
     for candidate in (str(root.resolve()), str(root)):
         if len(candidate) > 1:
             text = text.replace(candidate, "")
-    return text
+    return settings.scrub_secrets(text, extra)
+
+
+def _scrub_obj_with_secrets(root: Path, value: Any, extra: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return _scrub_with_secrets(root, value, extra)
+    if isinstance(value, dict):
+        return {key: _scrub_obj_with_secrets(root, item, extra) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_obj_with_secrets(root, item, extra) for item in value]
+    return value
+
+
+def scrub(root: Path, text: str) -> str:
+    """把工作区绝对路径与已知机密从文本里抹掉：响应里不带本机目录结构与密钥。"""
+    return _scrub_with_secrets(root, text, settings.secret_values_for_scrub(root))
 
 
 def scrub_obj(root: Path, value: Any) -> Any:
-    """递归脱敏：字符串里的工作区绝对路径压成相对路径。"""
-    if isinstance(value, str):
-        return scrub(root, value)
-    if isinstance(value, dict):
-        return {key: scrub_obj(root, item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [scrub_obj(root, item) for item in value]
-    return value
+    """递归脱敏：字符串里的工作区绝对路径压成相对路径并擦除已知机密。"""
+    return _scrub_obj_with_secrets(root, value, settings.secret_values_for_scrub(root))
 
 
 def relative_loc(root: Path, loc: str) -> str:

@@ -413,3 +413,72 @@ def test_build_backend_from_env_modes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FTFLOW_LLM_API_KEY", "sk-test")
     llm2 = build_backend_from_env()
     assert llm2.name == "llm" and isinstance(llm2, LlmChatBackend)
+
+
+def test_anthropic_messages_payload_and_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anthropic 协议：走 /v1/messages、x-api-key、anthropic-version 与顶层 system。"""
+    import httpx
+
+    from ftflow.agent.planner import LlmBackendConfig, LlmEndpoint
+
+    captured: dict[str, Any] = {}
+    secret = "sk-ant-test-key-123456"
+
+    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        captured["url"] = url
+        captured["headers"] = kwargs["headers"]
+        captured["json"] = kwargs["json"]
+        return httpx.Response(
+            200,
+            json={
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            '{"intent":"provide_info",'
+                            '"slot_updates":{"base_model":"Qwen2.5-0.5B"},'
+                            '"reply":"已收到"}'
+                        ),
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    endpoint = LlmEndpoint(
+        provider="anthropic",
+        model="claude-test",
+        base_url="https://anthropic.invalid",
+        secret_getter=lambda: secret,
+    )
+    assert secret not in repr(endpoint)
+    backend = LlmChatBackend.from_config(LlmBackendConfig(endpoint=endpoint))
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], "用 Qwen2.5-0.5B")
+    assert turn.slot_updates[SLOT_BASE_MODEL] == "Qwen2.5-0.5B"
+    assert captured["url"] == "https://anthropic.invalid/v1/messages"
+    assert captured["headers"]["x-api-key"] == secret
+    assert captured["headers"]["anthropic-version"] == "2023-06-01"
+    assert "system" in captured["json"]
+    assert captured["json"]["messages"][0]["role"] == "user"
+    assert all(msg["role"] != "system" for msg in captured["json"]["messages"])
+
+
+def test_llm_turn_scrubs_secret_in_fallback_error() -> None:
+    secret = "sk-err-secret-99887766"
+
+    def boom(_prompt: str) -> str:
+        raise RuntimeError(f"401 bad key {secret} Bearer {secret}")
+
+    from ftflow.agent.planner import LlmBackendConfig, LlmEndpoint
+
+    endpoint = LlmEndpoint(
+        provider="openai",
+        model="m",
+        base_url="https://x.invalid/v1",
+        secret_getter=lambda: secret,
+    )
+    backend = LlmChatBackend.from_config(LlmBackendConfig(endpoint=endpoint, caller=boom))
+    turn = backend.turn(ChatState.CLARIFYING, {}, [], "你好")
+    assert "已降级 rule" in turn.reply
+    assert secret not in turn.reply
+

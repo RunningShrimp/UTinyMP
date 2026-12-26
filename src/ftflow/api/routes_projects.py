@@ -151,7 +151,12 @@ def build_router(ctx: AppContext) -> APIRouter:
     @router.get(f"{API_PREFIX}/health")
     def health() -> dict[str, Any]:
         """探活。配了 token 时只给工作区名，不给绝对路径。"""
-        return {"ok": True, "version": __version__, "root": root.name if ctx.guarded else str(root)}
+        return {
+            "ok": True,
+            "version": __version__,
+            "root": root.name if ctx.guarded else str(root),
+            "auth_required": ctx.guarded,
+        }
 
     @router.get(f"{API_PREFIX}/projects")
     def list_projects(

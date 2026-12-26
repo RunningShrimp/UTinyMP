@@ -14,7 +14,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 IMAGE = "ftflow-runtime:0.1"
 DOCKER_DIR = Path(__file__).resolve().parents[3] / "docker"
@@ -184,13 +184,34 @@ def train_binary() -> str:
     return os.environ.get(ENV_TRAIN_BINARY) or ENGINE_BINARY
 
 
+def _validate_env_name(name: str) -> str:
+    if not name or "=" in name or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+        raise FtwError(f"容器环境变量名不合法：{name!r}", code=EXIT_CONFIG)
+    return name
+
+
+def _extra_env_args(opts: ContainerTrainOptions) -> list[str]:
+    args: list[str] = []
+    for key, value in opts.extra_env:
+        _validate_env_name(key)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+            raise FtwError(f"容器环境变量 {key} 的值含控制字符", code=EXIT_CONFIG)
+        args.extend(["-e", f"{key}={value}"])
+    for name in opts.forward_env:
+        # 严禁拼 `-e VAR=<val>` 到 argv：只透传变量名，值由子进程 env 字典提供。
+        args.extend(["-e", _validate_env_name(name)])
+    return args
+
+
 @dataclass(frozen=True)
 class ContainerTrainOptions:
-    """容器训练的附加选项：模型来源、宿主模型缓存根与确定性容器名。"""
+    """容器训练的附加选项：模型来源、宿主模型缓存根、容器名、机密变量名与非机密 env。"""
 
     model_source: str = ""
     cache_dir: Path | None = None
     name: str | None = None
+    forward_env: tuple[str, ...] = ()
+    extra_env: tuple[tuple[str, str], ...] = ()
 
 
 def train_command(
@@ -219,7 +240,12 @@ def train_command(
             "-e",
             f"HF_HOME={CACHE_DIR}/hf",
         ]
-    extra = [*gpu_args(gpu), *cache_args, *hub_env(opts.model_source)]
+    extra = [
+        *gpu_args(gpu),
+        *cache_args,
+        *hub_env(opts.model_source),
+        *_extra_env_args(opts),
+    ]
     return [
         podman(),
         "run",

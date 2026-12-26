@@ -163,6 +163,13 @@ async def stream_chat_events(root: Path, cid: str, last_id: int) -> AsyncIterato
         await asyncio.sleep(LOG_POLL_SECONDS)
 
 
+def _resolve_chat_backend(ctx: AppContext) -> planner.ChatBackend:
+    """显式注入优先；否则每回合按工作区设置热重载（空设置回退 env）。"""
+    if ctx.chat_backend_explicit:
+        return ctx.chat_backend
+    return planner.build_backend_for_workspace(ctx.root)
+
+
 def build_router(ctx: AppContext) -> APIRouter:
     """装配会话域五条冻结路由（docs/spec/modules/11-chat.md）。"""
     root = ctx.root
@@ -201,7 +208,7 @@ def build_router(ctx: AppContext) -> APIRouter:
             root,
             conversation.id,
             payload.input,
-            backend=ctx.chat_backend,
+            backend=_resolve_chat_backend(ctx),
             executors=ctx.executors_map,
             scrub_fn=_scrub_text,
             reraise_ftw=False,
@@ -283,7 +290,7 @@ def build_router(ctx: AppContext) -> APIRouter:
                 root,
                 cid,
                 payload.content,
-                backend=ctx.chat_backend,
+                backend=_resolve_chat_backend(ctx),
                 executors=ctx.executors_map,
                 scrub_fn=_scrub_text,
                 reraise_ftw=False,

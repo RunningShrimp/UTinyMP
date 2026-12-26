@@ -34,7 +34,9 @@ from typing import Any
 import yaml
 
 from ftflow.core import audit
+from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
+from ftflow.core.paths import workspace_root
 from ftflow.core.spec import Project, load_project
 
 logger = logging.getLogger("ftflow.distill")
@@ -190,7 +192,7 @@ class BudgetConfig:
 
 @dataclass(frozen=True)
 class VerifyConfig:
-    """质量闸门：可执行校验 + 独立评委。"""
+    """质量闸门：可执行校验 + 独立评委（评委密钥 repr=False 防误打印）。"""
 
     executable_enabled: bool = False
     executable_timeout_s: int = 10
@@ -200,11 +202,14 @@ class VerifyConfig:
     judge_rubric: str = "correctness_then_format"
     judge_threshold: float = 0.8
     min_pass_rate: float = 0.7
+    judge_provider: str | None = None
+    judge_api_key_env: str | None = None
+    judge_secret_key: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
 class TeacherConfig:
-    """教师配置快照：teacher.yaml 优先，其次 Spec 的 distill.teacher。"""
+    """教师配置快照：teacher.yaml 优先，其次 Spec 的 distill.teacher（密钥 repr=False）。"""
 
     provider: str
     model: str
@@ -226,6 +231,7 @@ class TeacherConfig:
     verify: VerifyConfig
     output: dict[str, Any]
     prompt_version: str
+    secret_key: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -330,41 +336,112 @@ class FixtureReplayer:
             return None
 
 
-def load_teacher(project_dir: Path) -> TeacherConfig:
-    """读教师配置：distill/teacher.yaml 优先，否则用 Spec 的 distill.teacher。"""
-    project = _load_spec(project_dir)
-    spec_teacher = _teacher_from_spec(project)
-    override = _read_yaml(project_dir / TEACHER_FILE)
-    provider = str(override.get("provider") or spec_teacher.get("provider") or "").strip()
+def _optional_ws_settings(
+    project_dir: Path,
+) -> tuple[Path | None, ws_settings.WorkspaceSettings, ws_settings.WorkspaceSecrets]:
+    try:
+        ws_root = workspace_root(project_dir)
+    except FtwError:
+        return None, ws_settings.WorkspaceSettings(), ws_settings.WorkspaceSecrets()
+    return ws_root, ws_settings.load_settings(ws_root), ws_settings.load_secrets(ws_root)
+
+
+def _secret_allowed(
+    explicit_no_key: bool, explicit_base: str, ws_base: str, ws_key: str
+) -> str | None:
+    if explicit_no_key or not ws_key:
+        return None
+    if explicit_base and ws_base and explicit_base.rstrip("/") != ws_base.rstrip("/"):
+        return None
+    return ws_key
+
+
+def _build_verify_config(
+    project: Project,
+    override: dict[str, Any],
+    ws_judge: ws_settings.LlmSlotSettings,
+    ws_judge_key: str,
+) -> VerifyConfig:
+    judge = project.distill.verify.judge
+    raw_override = override.get("judge")
+    override_judge = raw_override if isinstance(raw_override, dict) else {}
+    provider = str(override_judge.get("provider") or ws_judge.provider or "").strip() or None
+    explicit_base = _judge_base_url(override) or ""
+    ws_base = ws_judge.base_url.strip()
+    judge_base = explicit_base or ws_base or DEFAULT_BASE_URLS.get(provider or "", "") or None
+    raw_env = override_judge.get("api_key_env")
+    judge_key_env = str(raw_env).strip() if isinstance(raw_env, str) and raw_env.strip() else None
+    no_key = "api_key_env" in override_judge and override_judge["api_key_env"] is None
+    secret_key = _secret_allowed(no_key, explicit_base, ws_base, ws_judge_key)
+    return VerifyConfig(
+        executable_enabled=project.distill.verify.executable.enabled,
+        executable_timeout_s=project.distill.verify.executable.timeout_s,
+        judge_enabled=judge.enabled,
+        judge_model=judge.model or (ws_judge.model.strip() or None),
+        judge_base_url=judge_base,
+        judge_rubric=judge.rubric,
+        judge_threshold=judge.threshold,
+        min_pass_rate=judge.min_pass_rate,
+        judge_provider=provider,
+        judge_api_key_env=judge_key_env,
+        judge_secret_key=secret_key,
+    )
+
+
+def _resolve_teacher_fields(
+    override: dict[str, Any],
+    spec_teacher: dict[str, Any],
+    ws_teacher: ws_settings.LlmSlotSettings,
+) -> tuple[str, str, str, str]:
+    provider = str(
+        override.get("provider") or spec_teacher.get("provider") or ws_teacher.provider or ""
+    ).strip()
     if not provider:
         raise FtwError(
             "没有配置教师：Spec 的 distill.teacher 为空，distill/teacher.yaml 也没有 provider",
             code=EXIT_CONFIG,
             hint="在 project.yaml 写 distill.teacher，或直接编辑 distill/teacher.yaml",
         )
-    model = str(override.get("model") or spec_teacher.get("model") or "").strip()
+    model = str(
+        override.get("model") or spec_teacher.get("model") or ws_teacher.model or ""
+    ).strip()
     if not model:
         raise FtwError("教师缺少 model", code=EXIT_CONFIG, hint="在 teacher.yaml 写 model")
-    base_url = _expand_env(
-        str(override.get("base_url") or spec_teacher.get("base_url") or
-            DEFAULT_BASE_URLS.get(provider, ""))
-    ).strip()
+    explicit_base = str(override.get("base_url") or spec_teacher.get("base_url") or "").strip()
+    raw_base = explicit_base or ws_teacher.base_url or DEFAULT_BASE_URLS.get(provider, "")
+    base_url = _expand_env(raw_base).strip()
     if not base_url:
         raise FtwError(
             f"教师 {provider} 缺少 base_url",
             code=EXIT_CONFIG,
             hint="在 teacher.yaml 写 base_url（OpenAI 兼容端点）",
         )
+    return provider, model, base_url, explicit_base
+
+
+def load_teacher(project_dir: Path) -> TeacherConfig:
+    """读教师配置：distill/teacher.yaml 优先，其次 Spec，再回退工作区设置中心。"""
+    project = _load_spec(project_dir)
+    spec_teacher = _teacher_from_spec(project)
+    override = _read_yaml(project_dir / TEACHER_FILE)
+    _, ws_cfg, ws_secrets = _optional_ws_settings(project_dir)
+    provider, model, base_url, explicit_base = _resolve_teacher_fields(
+        override, spec_teacher, ws_cfg.distill_teacher
+    )
     params = {**spec_teacher.get("params", {}), **(override.get("params") or {})}
     thinking = project.distill.thinking
     price = _resolve_price(provider, override.get("pricing"), thinking.mode != "answer_only")
     tasks = project.distill.tasks
-    judge = project.distill.verify.judge
+    api_key_env = _first_present(override, spec_teacher, "api_key_env")
+    no_key = "api_key_env" in override and override["api_key_env"] is None
+    secret_key = _secret_allowed(
+        no_key, explicit_base, ws_cfg.distill_teacher.base_url, ws_secrets.distill_teacher_api_key
+    )
     return TeacherConfig(
         provider=provider,
         model=model,
         base_url=base_url,
-        api_key_env=_first_present(override, spec_teacher, "api_key_env"),
+        api_key_env=api_key_env,
         params=params,
         currency=price.currency,
         price_in=price.input_per_million,
@@ -382,18 +459,12 @@ def load_teacher(project_dir: Path) -> TeacherConfig:
             on_exceed=project.distill.budget.on_exceed,
         ),
         concurrency=project.distill.concurrency,
-        verify=VerifyConfig(
-            executable_enabled=project.distill.verify.executable.enabled,
-            executable_timeout_s=project.distill.verify.executable.timeout_s,
-            judge_enabled=judge.enabled,
-            judge_model=judge.model,
-            judge_base_url=_judge_base_url(override),
-            judge_rubric=judge.rubric,
-            judge_threshold=judge.threshold,
-            min_pass_rate=judge.min_pass_rate,
+        verify=_build_verify_config(
+            project, override, ws_cfg.eval_judge, ws_secrets.eval_judge_api_key
         ),
         output=dict(project.distill.output),
         prompt_version=_load_prompt(project_dir).version,
+        secret_key=secret_key,
     )
 
 
@@ -891,12 +962,40 @@ def _load_prompt(project_dir: Path) -> PromptTemplate:
 # --- 预算与凭据 ---------------------------------------------------------------
 
 
+def _teacher_api_key(cfg: TeacherConfig) -> str:
+    if cfg.api_key_env:
+        found = os.environ.get(cfg.api_key_env, "")
+        if found:
+            return found
+    return cfg.secret_key or ""
+
+
+def _judge_api_key(verify: VerifyConfig) -> str:
+    if verify.judge_api_key_env:
+        found = os.environ.get(verify.judge_api_key_env, "")
+        if found:
+            return found
+    return verify.judge_secret_key or ""
+
+
+def _scrub_error(ctx: RunContext, text: str) -> str:
+    extra: list[str] = []
+    for candidate in (_teacher_api_key(ctx.cfg), _judge_api_key(ctx.cfg.verify)):
+        if candidate:
+            extra.append(candidate)
+    try:
+        extra.extend(ws_settings.secret_values_for_scrub(workspace_root(ctx.project_dir)))
+    except FtwError:
+        pass
+    return ws_settings.scrub_secrets(text, extra)
+
+
 def _check_api_key(cfg: TeacherConfig) -> None:
     """只报变量名，绝不打印变量值或密钥本身（AGENTS §2.1 #1）。
 
-    配了 fixture 就不需要密钥：录制回放是 PRD §3.1 #7 指定的离线替身。
+    配了 fixture 或工作区密钥时不需要环境变量：录制回放是离线替身，设置中心密钥走闭包/字段。
     """
-    if not cfg.api_key_env or _fixture_configured():
+    if not cfg.api_key_env or _fixture_configured() or cfg.secret_key:
         return
     if os.environ.get(cfg.api_key_env):
         return
@@ -909,7 +1008,7 @@ def _check_api_key(cfg: TeacherConfig) -> None:
 
 def _check_credentials(cfg: TeacherConfig, fixture: FixtureReplayer | None) -> None:
     """没有 key 又没有 fixture 就早失败：别让命令空跑（退出码 2）。"""
-    if cfg.api_key_env or fixture or cfg.provider in LOCAL_PROVIDERS:
+    if cfg.api_key_env or cfg.secret_key or fixture or cfg.provider in LOCAL_PROVIDERS:
         return
     raise FtwError(
         "没有教师凭据：teacher.yaml 未设 api_key_env，也没有可回放的 fixture",
@@ -1124,25 +1223,66 @@ def _build_client(cfg: TeacherConfig) -> Any:
     return httpx.Client(timeout=cfg.timeout_s, transport=HTTP_TRANSPORT)
 
 
+def _request_headers(
+    ctx: RunContext, headers_extra: dict[str, str] | None, *, use_teacher_auth: bool
+) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if headers_extra:
+        headers.update(headers_extra)
+    has_auth = any(key.lower() in {"authorization", "x-api-key"} for key in headers)
+    if use_teacher_auth and not has_auth:
+        teacher_key = _teacher_api_key(ctx.cfg)
+        if ctx.cfg.api_key_env or teacher_key:
+            headers["Authorization"] = f"Bearer {teacher_key}"
+    return headers
+
+
+def _classify_http_response(
+    ctx: RunContext, response: Any, attempt: int
+) -> tuple[HttpOutcome | None, float | None]:
+    """返回 (终态结果, 需重试时的等待秒数)；两者均为 None 表示 2xx 未解析。"""
+    status = response.status_code
+    if status == 429:
+        wait = _retry_after(response)
+        if wait > RETRY_AFTER_MAX_S:
+            ctx.abort.set()
+            raise FtwError(
+                f"教师限流：Retry-After {wait:.0f}s 超过 {RETRY_AFTER_MAX_S}s，暂停不空转",
+                code=EXIT_TEACHER,
+                hint="换个时段再跑；已完成的样本已缓存，不会重复计费",
+            )
+        if attempt < MAX_RETRIES:
+            return None, wait or RETRY_BACKOFF_S[attempt]
+        return HttpOutcome(None, "教师持续限流（429），重试耗尽"), None
+    if status >= 500:
+        if attempt < MAX_RETRIES:
+            return None, RETRY_BACKOFF_S[attempt]
+        return HttpOutcome(None, f"教师服务错误：HTTP {status}"), None
+    if status >= 400:
+        safe_tail = _tail(_scrub_error(ctx, response.text))
+        return HttpOutcome(None, f"教师请求被拒：HTTP {status} {safe_tail}"), None
+    try:
+        body = response.json()
+    except ValueError:
+        return HttpOutcome(None, "教师返回的不是 JSON"), None
+    if not isinstance(body, dict):
+        return HttpOutcome(None, "教师返回的 JSON 不是对象"), None
+    return HttpOutcome(body, None), None
+
+
 def _post_json(
     ctx: RunContext,
     payload: dict[str, Any],
     url: str | None = None,
     headers_extra: dict[str, str] | None = None,
+    *,
+    use_teacher_auth: bool = True,
 ) -> HttpOutcome:
-    """POST 教师端点：超时/5xx 退避重试，429 遵守 Retry-After。
-
-    重试用尽只返回失败（调用方记 failed 并继续下一条）；只有 429 且
-    Retry-After 超过上限才抛错暂停（PRD §12：不空转烧钱）。
-    """
+    """POST 教师/评委端点：超时/5xx 退避重试，429 遵守 Retry-After，错误强制脱敏。"""
     import httpx
 
     target = url or (ctx.cfg.base_url.rstrip("/") + "/chat/completions")
-    headers = {"Content-Type": "application/json"}
-    if headers_extra:
-        headers.update(headers_extra)
-    if ctx.cfg.api_key_env and "x-api-key" not in headers:
-        headers["Authorization"] = f"Bearer {os.environ.get(ctx.cfg.api_key_env, '')}"
+    headers = _request_headers(ctx, headers_extra, use_teacher_auth=use_teacher_auth)
     attempt = 0
     while True:
         try:
@@ -1152,44 +1292,18 @@ def _post_json(
                 _sleep(RETRY_BACKOFF_S[attempt])
                 attempt += 1
                 continue
-            return HttpOutcome(None, f"请求超时：{exc}")
+            return HttpOutcome(None, f"请求超时：{_scrub_error(ctx, str(exc))}")
         except httpx.HTTPError as exc:
             if attempt < MAX_RETRIES:
                 _sleep(RETRY_BACKOFF_S[attempt])
                 attempt += 1
                 continue
-            return HttpOutcome(None, f"网络错误：{exc}")
-        status = response.status_code
-        if status == 429:
-            wait = _retry_after(response)
-            if wait > RETRY_AFTER_MAX_S:
-                # 闸门先关：其余 worker 看到就不再发请求，暂停才是真暂停。
-                ctx.abort.set()
-                raise FtwError(
-                    f"教师限流：Retry-After {wait:.0f}s 超过 {RETRY_AFTER_MAX_S}s，暂停不空转",
-                    code=EXIT_TEACHER,
-                    hint="换个时段再跑；已完成的样本已缓存，不会重复计费",
-                )
-            if attempt < MAX_RETRIES:
-                _sleep(wait or RETRY_BACKOFF_S[attempt])
-                attempt += 1
-                continue
-            return HttpOutcome(None, "教师持续限流（429），重试耗尽")
-        if status >= 500:
-            if attempt < MAX_RETRIES:
-                _sleep(RETRY_BACKOFF_S[attempt])
-                attempt += 1
-                continue
-            return HttpOutcome(None, f"教师服务错误：HTTP {status}")
-        if status >= 400:
-            return HttpOutcome(None, f"教师请求被拒：HTTP {status} {_tail(response.text)}")
-        try:
-            body = response.json()
-        except ValueError:
-            return HttpOutcome(None, "教师返回的不是 JSON")
-        if not isinstance(body, dict):
-            return HttpOutcome(None, "教师返回的 JSON 不是对象")
-        return HttpOutcome(body, None)
+            return HttpOutcome(None, f"网络错误：{_scrub_error(ctx, str(exc))}")
+        outcome, retry_wait = _classify_http_response(ctx, response, attempt)
+        if outcome is not None:
+            return outcome
+        _sleep(retry_wait or 0.0)
+        attempt += 1
 
 
 def _retry_after(response: Any) -> float:
@@ -1216,8 +1330,9 @@ def _sleep(seconds: float) -> None:
 def _anthropic_headers(cfg: TeacherConfig) -> dict[str, str]:
     """Anthropic Messages 协议：x-api-key + 固定版本头，不走 Bearer。"""
     headers = {"anthropic-version": ANTHROPIC_VERSION}
-    if cfg.api_key_env:
-        headers["x-api-key"] = os.environ.get(cfg.api_key_env, "")
+    key = _teacher_api_key(cfg)
+    if key or cfg.api_key_env:
+        headers["x-api-key"] = key
     return headers
 
 
@@ -1692,26 +1807,69 @@ def _verify_cwd(ctx: RunContext, raw: Any) -> Path | None:
     return candidate
 
 
+def _judge_anthropic(
+    ctx: RunContext, system_prompt: str, user_prompt: str
+) -> dict[str, Any]:
+    verify = ctx.cfg.verify
+    base = verify.judge_base_url or (
+        ctx.cfg.base_url if ctx.cfg.provider == ANTHROPIC_PROVIDER else ""
+    )
+    if not base:
+        return {"score": 0.0, "reason": "评委调用失败：未配置 Anthropic 评委 base_url"}
+    judge_key = _judge_api_key(verify)
+    judge_cfg = replace(
+        ctx.cfg,
+        provider=ANTHROPIC_PROVIDER,
+        model=verify.judge_model or "",
+        base_url=base,
+        params={},
+        thinking_mode="answer_only",
+        api_key_env=verify.judge_api_key_env,
+        secret_key=verify.judge_secret_key,
+    )
+    judge_ctx = replace(
+        ctx,
+        cfg=judge_cfg,
+        prompt=PromptTemplate(version=ctx.prompt.version, system=system_prompt, template="{input}"),
+    )
+    payload = _anthropic_payload(judge_ctx, user_prompt)
+    headers = {"anthropic-version": ANTHROPIC_VERSION}
+    if judge_key:
+        headers["x-api-key"] = judge_key
+    outcome = _post_json(
+        ctx,
+        payload,
+        f"{base.rstrip('/')}/v1/messages",
+        headers_extra=headers,
+        use_teacher_auth=False,
+    )
+    if outcome.body is None:
+        return {"score": 0.0, "reason": f"评委调用失败：{outcome.error}"}
+    parsed = _anthropic_response(outcome.body, judge_cfg, user_prompt)
+    return _parse_judge(parsed.content)
+
+
 def _judge_trace(ctx: RunContext, record: dict[str, Any]) -> dict[str, Any]:
-    """独立评委打分：只给分数与理由，不让它改答案。"""
-    rubric = ctx.cfg.verify.judge_rubric
+    """独立评委打分：隔离教师鉴权，支持 OpenAI 与 Anthropic 协议，只给分数与理由。"""
+    verify = ctx.cfg.verify
+    system_prompt = _JUDGE_SYSTEM.replace("{rubric}", verify.judge_rubric)
+    user_prompt = (
+        f"问题：\n{record.get('input') or ''}\n\n"
+        f"候选答案：\n{record.get('content') or ''}"
+    )
+    if (verify.judge_provider or "").strip().lower() == ANTHROPIC_PROVIDER:
+        return _judge_anthropic(ctx, system_prompt, user_prompt)
     payload = {
-        "model": ctx.cfg.verify.judge_model,
+        "model": verify.judge_model,
         "messages": [
-            {"role": "system", "content": _JUDGE_SYSTEM.replace("{rubric}", rubric)},
-            {
-                "role": "user",
-                "content": (
-                    f"问题：\n{record.get('input') or ''}\n\n"
-                    f"候选答案：\n{record.get('content') or ''}"
-                ),
-            },
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
         ],
     }
-    url = None
-    if ctx.cfg.verify.judge_base_url:
-        url = ctx.cfg.verify.judge_base_url.rstrip("/") + "/chat/completions"
-    outcome = _post_json(ctx, payload, url)
+    judge_key = _judge_api_key(verify)
+    headers_extra = {"Authorization": f"Bearer {judge_key}"} if judge_key else None
+    url = f"{verify.judge_base_url.rstrip('/')}/chat/completions" if verify.judge_base_url else None
+    outcome = _post_json(ctx, payload, url, headers_extra=headers_extra, use_teacher_auth=False)
     if outcome.body is None:
         return {"score": 0.0, "reason": f"评委调用失败：{outcome.error}"}
     parsed = _response_from_payload(outcome.body, ctx.cfg, str(record.get("input") or ""))

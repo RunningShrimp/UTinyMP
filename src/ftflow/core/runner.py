@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -30,7 +31,9 @@ import yaml
 
 from ftflow.adapters import container, llamafactory
 from ftflow.core import generator, jobs, locks, models, vram
+from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_INTERNAL, EXIT_PREFLIGHT, FtwError
+from ftflow.core.paths import workspace_root
 from ftflow.core.spec import load_project
 
 KIND_BUILD = "data.build"
@@ -234,14 +237,42 @@ def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, li
     return KIND_BUILD_CONTAINER, " ".join(argv), argv
 
 
+def _optional_workspace_root(project_dir: Path) -> Path | None:
+    try:
+        return workspace_root(project_dir)
+    except FtwError:
+        return None
+
+
+def _runtime_hub_env(project_dir: Path) -> tuple[dict[str, str], tuple[str, ...]]:
+    ws_root = _optional_workspace_root(project_dir)
+    env = os.environ.copy()
+    if ws_root is None:
+        return env, ()
+    secret_env, non_secret = ws_settings.hub_env_values(ws_root)
+    for key, value in non_secret:
+        env[key] = value
+    for key, value in secret_env.items():
+        env[key] = value
+    return env, ws_settings.secret_values_for_scrub(ws_root)
+
+
 def container_options(
     project_dir: Path, settings: RuntimeSettings, job_id: str | None = None
 ) -> container.ContainerTrainOptions:
-    """容器训练选项：模型来源、工作区缓存与可选容器名。"""
+    """容器训练选项：模型来源、工作区缓存、容器名、机密变量名与非机密 env。"""
+    ws_root = _optional_workspace_root(project_dir)
+    forward_env: tuple[str, ...] = ()
+    extra_env: tuple[tuple[str, str], ...] = ()
+    if ws_root is not None:
+        secret_env, extra_env = ws_settings.hub_env_values(ws_root)
+        forward_env = tuple(sorted(secret_env.keys()))
     return container.ContainerTrainOptions(
         model_source=settings.model_source,
         cache_dir=models.platform_cache(project_dir),
         name=container_name(job_id) if job_id else None,
+        forward_env=forward_env,
+        extra_env=extra_env,
     )
 
 
@@ -913,19 +944,24 @@ def write_error_report(
 
     PRD US-RUN-004：OOM 失败要说得清为什么、峰值多少、怎么调；最近 checkpoint
     要留着，好从断点接着跑。input_summary/log_tail 是只增字段，旧报告仍可读。
+    非工作区目录（单测/离线场景）安全回退仅正则脱敏。
     """
-    reason = llamafactory.diagnose(output)
+    ws_root = _optional_workspace_root(project_dir)
+    secret_values = ws_settings.secret_values_for_scrub(ws_root) if ws_root is not None else ()
+    clean_output = ws_settings.scrub_secrets(output, secret_values)
+    reason = llamafactory.diagnose(clean_output)
     peak = vram.read_peak(run_dir / vram.FILE_NAME)
     checkpoint = _latest_checkpoint(project_dir, run_dir)
+    raw_suggestions = _oom_suggestions(project_dir) if reason["code"] == "OOM" else []
     payload = {
         "code": reason["code"],
-        "message": reason["message"],
+        "message": ws_settings.scrub_secrets(str(reason["message"]), secret_values),
         "exit_code": exit_code,
         "peak_vram_mib": peak,
-        "suggestions": _oom_suggestions(project_dir) if reason["code"] == "OOM" else [],
+        "suggestions": [ws_settings.scrub_secrets(str(s), secret_values) for s in raw_suggestions],
         "latest_checkpoint": relative_path(checkpoint, project_dir) if checkpoint else None,
         "input_summary": _error_input_summary(run_dir),
-        "log_tail": _error_log_tail(output),
+        "log_tail": _error_log_tail(clean_output),
         "created_at": timestamp(),
     }
     _write_json(run_dir / "error.json", payload)
@@ -1104,25 +1140,78 @@ def _append_tail(buffer: deque[str], chars: int, chunk: str) -> int:
     return chars
 
 
+@dataclass(frozen=True)
+class StreamOptions:
+    """流式执行子进程选项：继承锁 fd、追加写、头信息、合并 env 与待脱敏机密值。"""
+
+    fds: tuple[int, ...] = ()
+    append: bool = False
+    header: str = ""
+    env: Mapping[str, str] | None = None
+    secrets: tuple[str, ...] = ()
+
+
+def _drain_stream(
+    proc: subprocess.Popen[str],
+    log_file: Any,
+    timeout: int | None,
+    secrets: tuple[str, ...],
+) -> tuple[str, int]:
+    tail_chunks: deque[str] = deque()
+    tail_chars = 0
+    timed_out = threading.Event()
+    timer: threading.Timer | None = None
+    if timeout is not None:
+
+        def _kill_expired() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(timeout, _kill_expired)
+        timer.daemon = True
+        timer.start()
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = ws_settings.scrub_secrets(line, secrets)
+            log_file.write(clean)
+            log_file.flush()
+            tail_chars = _append_tail(tail_chunks, tail_chars, clean)
+        returncode = proc.wait()
+    finally:
+        if timer is not None:
+            timer.cancel()
+    if timed_out.is_set():
+        note = f"\n超时 {timeout}s，任务被终止\n"
+        log_file.write(note)
+        log_file.flush()
+        _append_tail(tail_chunks, tail_chars, note)
+        return "".join(tail_chunks), INTERNAL_EXIT
+    return "".join(tail_chunks), returncode
+
+
 def _stream_to_log(
     argv: list[str],
     cwd: Path,
     kind: str,
     log_path: Path,
-    fds: tuple[int, ...] = (),
     *,
-    append: bool = False,
-    header: str = "",
+    options: StreamOptions | None = None,
 ) -> tuple[str, int]:
-    """Popen 实时把 stdout/stderr 流式写进 log_path，内存只保留尾部用于错误诊断。"""
+    """Popen 实时把 stdout/stderr 脱敏流式写进 log_path，内存仅留尾部供诊断。"""
+    opts = options or StreamOptions()
     timeout = timeout_for_kind(kind)
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    mode = "a" if append else "w"
-    tail_chunks: deque[str] = deque()
-    tail_chars = 0
+    mode = "a" if opts.append else "w"
+    merged_env = os.environ.copy()
+    if opts.env:
+        merged_env.update(opts.env)
     with log_path.open(mode, encoding="utf-8") as log_file:
-        if header:
-            log_file.write(header)
+        if opts.header:
+            log_file.write(ws_settings.scrub_secrets(opts.header, opts.secrets))
             log_file.flush()
         try:
             proc = subprocess.Popen(
@@ -1133,44 +1222,15 @@ def _stream_to_log(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                pass_fds=fds,
+                pass_fds=opts.fds,
+                env=merged_env,
             )
         except OSError as exc:
-            message = f"启动失败：{exc}\n"
+            message = ws_settings.scrub_secrets(f"启动失败：{exc}\n", opts.secrets)
             log_file.write(message)
             log_file.flush()
             return message, INTERNAL_EXIT
-
-        timed_out = threading.Event()
-        timer: threading.Timer | None = None
-        if timeout is not None:
-            def _kill_expired() -> None:
-                timed_out.set()
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-
-            timer = threading.Timer(timeout, _kill_expired)
-            timer.daemon = True
-            timer.start()
-        try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                log_file.write(line)
-                log_file.flush()
-                tail_chars = _append_tail(tail_chunks, tail_chars, line)
-            returncode = proc.wait()
-        finally:
-            if timer is not None:
-                timer.cancel()
-        if timed_out.is_set():
-            note = f"\n超时 {timeout}s，任务被终止\n"
-            log_file.write(note)
-            log_file.flush()
-            _append_tail(tail_chunks, tail_chars, note)
-            return "".join(tail_chunks), INTERNAL_EXIT
-        return "".join(tail_chunks), returncode
+        return _drain_stream(proc, log_file, timeout, opts.secrets)
 
 
 def reject_concurrent(root: Path, project: str, *, exclude: str | None = None) -> None:
@@ -1233,9 +1293,14 @@ def execute(
         write_run_state(run.run_dir, job_id, "running", "running")
         jobs.mark_running(root, job_id)
         started = time.monotonic()
+        child_env, secret_values = _runtime_hub_env(project_dir)
         with vram.sampler(run.run_dir):
             output, exit_code = _stream_to_log(
-                run.argv, project_dir, kind, root / log_relative, held.fds()
+                run.argv,
+                project_dir,
+                kind,
+                root / log_relative,
+                options=StreamOptions(fds=held.fds(), env=child_env, secrets=secret_values),
             )
         write_summary(run, job_id, log_relative, exit_code, time.monotonic() - started)
         if exit_code != 0:
@@ -1396,6 +1461,7 @@ def resume_job(root: Path, project_dir: Path, job_id: str) -> jobs.Job:
             write_run_state(run.run_dir, job_id, "running", "running")
         jobs.mark_running(root, job_id)
         started = time.monotonic()
+        child_env, secret_values = _runtime_hub_env(project_dir)
         sampler = vram.sampler(run.run_dir) if run is not None else nullcontext()
         with sampler:
             output, exit_code = _stream_to_log(
@@ -1403,9 +1469,13 @@ def resume_job(root: Path, project_dir: Path, job_id: str) -> jobs.Job:
                 project_dir,
                 job.kind,
                 root / job.log_path,
-                held.fds(),
-                append=True,
-                header=f"\n[retry] {' '.join(plan.argv)}\n",
+                options=StreamOptions(
+                    fds=held.fds(),
+                    append=True,
+                    header=f"\n[retry] {' '.join(plan.argv)}\n",
+                    env=child_env,
+                    secrets=secret_values,
+                ),
             )
         if run is not None:
             write_summary(run, job.id, job.log_path, exit_code, time.monotonic() - started)
