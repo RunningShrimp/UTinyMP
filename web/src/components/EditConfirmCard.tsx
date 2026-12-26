@@ -167,10 +167,10 @@ export function EditConfirmCard({
         />
       </label>
       <div className="chat-card-actions">
-        <button onClick={() => onConfirm(draft)} disabled={busy || !edited}>
+        <button type="button" className="primary" onClick={() => onConfirm(draft)} disabled={busy || !edited}>
           确认并校验保存
         </button>
-        <button className="danger" onClick={onReject} disabled={busy}>
+        <button type="button" className="danger" onClick={onReject} disabled={busy}>
           拒绝
         </button>
       </div>

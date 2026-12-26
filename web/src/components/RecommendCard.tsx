@@ -106,9 +106,9 @@ export function RecommendCard({ token, name, target, onApplied }: RecommendCardP
             </p>
           ))}
           {recommend.warnings.map((note) => (
-            <p className="banner" key={note.message}>
+            <div className="notice" key={note.message}>
               警告：{note.message}
-            </p>
+            </div>
           ))}
           {recommend.unsupported.length === 0 && recommend.warnings.length === 0 ? (
             <p className="muted">没有可行推荐：候选在目标机上都放不下。</p>
@@ -117,7 +117,7 @@ export function RecommendCard({ token, name, target, onApplied }: RecommendCardP
       ) : null}
       {recommend && choice ? (
         <>
-          <p className="banner">
+          <p className={`banner ${recommend.applied ? "ok-banner" : ""}`}>
             主推荐（rule {choice.rule_id}）· 目标 {recommend.target}
             {recommend.applied ? " · 已应用" : ""}
           </p>

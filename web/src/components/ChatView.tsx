@@ -504,6 +504,7 @@ export default function ChatView({
   const openConversation = useCallback(
     async (id: string): Promise<void> => {
       setError(null);
+      setNotice(null);
       try {
         const detail = await getConversation(token, id, 0);
         setConversation(detail.conversation);
@@ -550,6 +551,7 @@ export default function ChatView({
     setDecided({});
     setStreamLost(false);
     setError(null);
+    setNotice(null);
     void refreshRecent();
   }
 
@@ -606,20 +608,36 @@ export default function ChatView({
       if (!text || creating) return false;
       setCreating(true);
       setError(null);
+      setNotice(null);
       try {
         const result = await createConversation(token, text, title, newIdempotencyKey());
+        let nextConversation = result.conversation;
+        let nextMessages: ChatMessage[] = [result.message];
+        let nextDecided: Record<string, CardDecision> = {};
+        let detailError: string | null = null;
         if (shouldReloadCreatedConversation(result.conversation.state, CHAT_TERMINAL_STATES)) {
-          const detail = await getConversation(token, result.conversation.id, 0);
-          setConversation(detail.conversation);
-          setMessages(sortMessages(detail.messages));
-          setDecided(decisionsFromDetail(detail));
-        } else {
-          setConversation(result.conversation);
-          setMessages([result.message]);
-          setDecided({});
+          try {
+            const detail = await getConversation(token, result.conversation.id, 0);
+            nextConversation = detail.conversation;
+            nextMessages = sortMessages(detail.messages);
+            nextDecided = decisionsFromDetail(detail);
+          } catch (detailCause) {
+            detailError = errorText(detailCause);
+          }
         }
+        setConversation(nextConversation);
+        setMessages(nextMessages);
+        setDecided(nextDecided);
         setStreamLost(false);
         localStorage.setItem(LAST_CID_KEY, result.conversation.id);
+        if (detailError !== null) {
+          setError(detailError);
+        } else if (
+          nextConversation.state === "failed" &&
+          !nextMessages.some((m) => m.type === "error")
+        ) {
+          setError("会话首轮执行失败，请检查后端日志或补充输入重试。");
+        }
         return true;
       } catch (cause) {
         setError(errorText(cause));

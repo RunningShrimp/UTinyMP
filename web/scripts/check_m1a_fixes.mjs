@@ -77,10 +77,15 @@ assert.equal(
   "running",
 );
 
-// 4. 静态约束检查：零 import、语义化样式、纯 updater、单确认按钮。
+// 4. 静态约束检查：零 import/re-export、语义化样式、纯 updater、竞态取消、单确认按钮。
 const m1aSrc = readSrc("../src/lib/m1a_fixes.ts");
 assert.equal(/^\s*import\b/m.test(m1aSrc), false, "m1a_fixes.ts 不得包含 import 语句");
 assert.equal(/\bimport\s*\(/.test(m1aSrc), false, "m1a_fixes.ts 不得包含动态 import()");
+assert.equal(
+  /^\s*export\b[\s\S]*?\bfrom\s*["']/m.test(m1aSrc),
+  false,
+  "m1a_fixes.ts 不得包含 export ... from 语句",
+);
 
 const recommendSrc = readSrc("../src/components/RecommendCard.tsx");
 assert.equal(
@@ -90,6 +95,14 @@ assert.equal(
 );
 assert.ok(recommendSrc.includes('className="warn-list"'), "RecommendCard.tsx 应复用 warn-list");
 assert.ok(recommendSrc.includes('className="notice"'), "RecommendCard.tsx 警告应使用 notice");
+assert.ok(
+  recommendSrc.includes('recommend.applied ? "ok-banner" : ""'),
+  "RecommendCard.tsx 已应用顶部横幅应带 ok-banner",
+);
+assert.ok(
+  /recommend\.warnings\.map\([\s\S]*?<div className="notice"/.test(recommendSrc),
+  "RecommendCard.tsx !choice 分支警告应使用 div.notice",
+);
 assert.ok(recommendSrc.includes("ok-banner"), "RecommendCard.tsx spec_diff 应使用 ok-banner");
 assert.ok(recommendSrc.includes("model.id"), "RecommendCard.tsx 文案应提及 model.id");
 assert.ok(recommendSrc.includes("scheduler"), "RecommendCard.tsx 文案应提及 scheduler");
@@ -105,6 +118,15 @@ for (const body of setPhaseCalls) {
 assert.ok(playgroundSrc.includes("pollEpochRef"), "PlaygroundPanel.tsx 应使用 pollEpochRef 隔离刷新竞态");
 assert.ok(playgroundSrc.includes("resolvePlaygroundPhase("), "PlaygroundPanel.tsx 应调用 resolvePlaygroundPhase");
 assert.ok(playgroundSrc.includes("phaseRef"), "PlaygroundPanel.tsx 应使用 phaseRef 读取最新阶段");
+
+const clearStart = playgroundSrc.indexOf("const clearPollTimer =");
+const clearEnd = playgroundSrc.indexOf("const failStartPoll =");
+assert.ok(clearStart !== -1 && clearEnd > clearStart, "应能定位 clearPollTimer 代码块");
+assert.ok(
+  playgroundSrc.slice(clearStart, clearEnd).includes("pollEpochRef.current += 1"),
+  "clearPollTimer 内应递增 pollEpochRef 以取消在途轮询",
+);
+
 const refreshStart = playgroundSrc.indexOf("const refreshStatus =");
 const refreshEnd = playgroundSrc.indexOf("const pollUntilReady =");
 assert.ok(refreshStart !== -1 && refreshEnd > refreshStart, "应能定位 refreshStatus 代码块");
@@ -114,10 +136,26 @@ assert.equal(
   false,
   "refreshStatus 内不得递增 epochRef，以免 submitCompare 卡在 comparing=true",
 );
+assert.ok(refreshBody.includes("clearPollTimer()"), "refreshStatus 应在就绪/停止/异常时调用 clearPollTimer()");
+
+const pollStart = playgroundSrc.indexOf("const pollUntilReady =");
+const pollEnd = playgroundSrc.indexOf("// 切换工程时清空历史与轮询并重新拉取状态。");
+assert.ok(pollStart !== -1 && pollEnd > pollStart, "应能定位 pollUntilReady 代码块");
+const pollBody = playgroundSrc.slice(pollStart, pollEnd);
+assert.ok(
+  (pollBody.match(/pollEpochRef\.current !== pollEpoch/g) ?? []).length >= 3,
+  "pollUntilReady 应在定时器、then 与 catch 中都校验 pollEpochRef",
+);
+assert.ok(pollBody.includes("!next.running"), "pollUntilReady 应在 !next.running 时立即停止轮询");
 
 const editSrc = readSrc("../src/components/EditConfirmCard.tsx");
 const onConfirmCalls = editSrc.match(/onConfirm\(/g) ?? [];
 assert.equal(onConfirmCalls.length, 1, "EditConfirmCard.tsx 只应有一个 onConfirm( 按钮处理器");
+assert.ok(editSrc.includes('className="primary"'), "EditConfirmCard.tsx 主确认按钮应带 className=\"primary\"");
+assert.ok(
+  (editSrc.match(/type="button"/g) ?? []).length >= 2,
+  "EditConfirmCard.tsx 两个按钮都应显式声明 type=\"button\"",
+);
 assert.ok(editSrc.includes("确认并校验保存"), "EditConfirmCard.tsx 按钮文案应为 确认并校验保存");
 assert.ok(
   editSrc.includes("再点「确认并校验保存」提交"),
@@ -133,5 +171,26 @@ assert.ok(
   chatViewSrc.includes("shouldReloadCreatedConversation("),
   "ChatView.tsx 应调用 shouldReloadCreatedConversation",
 );
+assert.ok(
+  chatViewSrc.includes("catch (detailCause)"),
+  "ChatView.tsx 应对首轮补拉详情使用独立 try/catch (detailCause)",
+);
+assert.ok(
+  chatViewSrc.includes("会话首轮执行失败，请检查后端日志或补充输入重试。"),
+  "ChatView.tsx 应在 failed 且无 error 消息时写入兜底错误文案",
+);
+for (const [label, startMarker, endMarker] of [
+  ["openConversation", "const openConversation =", "useEffect("],
+  ["leaveConversation", "function leaveConversation()", "const reload ="],
+  ["handleCreate", "const handleCreate =", "const sendText ="],
+]) {
+  const s = chatViewSrc.indexOf(startMarker);
+  const e = chatViewSrc.indexOf(endMarker, s);
+  assert.ok(s !== -1 && e > s, `应能定位 ${label} 代码块`);
+  assert.ok(
+    chatViewSrc.slice(s, e).includes("setNotice(null)"),
+    `${label} 内应调用 setNotice(null) 防止旧提示泄漏`,
+  );
+}
 
 console.log("m1a_fixes 自检通过：3 个纯函数与 5 处组件约束符合预期");
