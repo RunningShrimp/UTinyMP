@@ -67,16 +67,33 @@ type RenameTabProps = {
 
 function RenameTab({ token, project, onChanged, onBusyChange }: RenameTabProps) {
   const [displayName, setDisplayName] = useState(project.display_name ?? "");
+  const [dirty, setDirty] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const keyRef = useRef<{ signature: string; key: string } | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setDisplayName(project.display_name ?? "");
+    setDirty(false);
     setError(null);
     setSuccess(null);
-  }, [project.name, project.display_name]);
+    keyRef.current = null;
+  }, [project.name]);
+
+  useEffect(() => {
+    if (!dirty) {
+      setDisplayName(project.display_name ?? "");
+    }
+  }, [project.display_name, dirty]);
 
   useEffect(() => {
     onBusyChange?.(busy);
@@ -105,7 +122,10 @@ function RenameTab({ token, project, onChanged, onBusyChange }: RenameTabProps) 
     setSuccess(null);
     try {
       const result = await renameProject(project.name, trimmed, token, keyRef.current.key);
+      if (!mountedRef.current) return;
       keyRef.current = null;
+      setDisplayName(result.display_name);
+      setDirty(false);
       setSuccess(
         `已更新显示名为「${result.display_name}」，slug 仍为 ${result.name}${
           result.audit_ref ? `（审计：${result.audit_ref}）` : ""
@@ -113,9 +133,12 @@ function RenameTab({ token, project, onChanged, onBusyChange }: RenameTabProps) 
       );
       onChanged?.(project.name);
     } catch (caught) {
+      if (!mountedRef.current) return;
       setError(caught);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -134,14 +157,19 @@ function RenameTab({ token, project, onChanged, onBusyChange }: RenameTabProps) 
           maxLength={MAX_DISPLAY_NAME_LEN}
           placeholder="例如：客服售后问答机器人"
           value={displayName}
-          onChange={(event) => setDisplayName(event.target.value)}
+          onChange={(event) => {
+            setDirty(true);
+            setDisplayName(event.target.value);
+          }}
           disabled={busy}
         />
         {invalidReason ? <span className="field-error">{invalidReason}</span> : null}
       </div>
       {project.goal ? (
         <div className="form-field compact">
-          <label>当前任务目标（只读）</label>
+          <span className="small">
+            <strong>当前任务目标（只读）</strong>
+          </span>
           <div className="settings-readonly-box">
             <span className="small">{project.goal}</span>
           </div>
@@ -179,6 +207,24 @@ function CloneTab({ token, project, onChanged, onBusyChange }: CloneTabProps) {
   const [error, setError] = useState<unknown>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const keyRef = useRef<{ signature: string; key: string } | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setDisplayName(
+      `${project.display_name || project.name} 副本`.slice(0, MAX_DISPLAY_NAME_LEN),
+    );
+    setSlug("");
+    setError(null);
+    setSuccess(null);
+    keyRef.current = null;
+  }, [project.name]);
 
   useEffect(() => {
     onBusyChange?.(busy);
@@ -208,6 +254,7 @@ function CloneTab({ token, project, onChanged, onBusyChange }: CloneTabProps) {
     setSuccess(null);
     try {
       const result = await cloneProject(project.name, payload, token, keyRef.current.key);
+      if (!mountedRef.current) return;
       keyRef.current = null;
       setSuccess(
         `已克隆新工程「${result.display_name || result.name}」（slug：${result.name}）${
@@ -216,9 +263,12 @@ function CloneTab({ token, project, onChanged, onBusyChange }: CloneTabProps) {
       );
       onChanged?.(result.name);
     } catch (caught) {
+      if (!mountedRef.current) return;
       setError(caught);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -249,6 +299,7 @@ function CloneTab({ token, project, onChanged, onBusyChange }: CloneTabProps) {
         <input
           id="manage-clone-slug"
           type="text"
+          maxLength={39}
           placeholder={suggested ? `留空自动派生（建议 ${suggested}）` : "留空由系统自动派生"}
           value={slug}
           onChange={(event) => setSlug(event.target.value)}
@@ -290,6 +341,27 @@ function DiskTab({ token, project, onBusyChange }: DiskTabProps) {
   const [error, setError] = useState<unknown>(null);
   const [message, setMessage] = useState<string | null>(null);
   const cleanKeyRef = useRef<{ signature: string; key: string } | null>(null);
+  const mountedRef = useRef(true);
+  const diskEpochRef = useRef(0);
+  const cleanEpochRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      diskEpochRef.current += 1;
+      cleanEpochRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    setDisk(null);
+    setConfirmOpen(false);
+    setError(null);
+    setMessage(null);
+    setKeepResumable(true);
+    cleanKeyRef.current = null;
+  }, [project.name]);
 
   useEffect(() => {
     onBusyChange?.(cleaning);
@@ -297,15 +369,21 @@ function DiskTab({ token, project, onBusyChange }: DiskTabProps) {
   }, [cleaning, onBusyChange]);
 
   const loadDisk = useCallback(async () => {
+    const epoch = diskEpochRef.current + 1;
+    diskEpochRef.current = epoch;
     setLoading(true);
     setError(null);
     try {
       const next = await getProjectDisk(project.name, token);
+      if (!mountedRef.current || diskEpochRef.current !== epoch) return;
       setDisk(next);
     } catch (caught) {
+      if (!mountedRef.current || diskEpochRef.current !== epoch) return;
       setError(caught);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && diskEpochRef.current === epoch) {
+        setLoading(false);
+      }
     }
   }, [project.name, token]);
 
@@ -319,6 +397,8 @@ function DiskTab({ token, project, onBusyChange }: DiskTabProps) {
     if (!cleanKeyRef.current || cleanKeyRef.current.signature !== signature) {
       cleanKeyRef.current = { signature, key: newIdempotencyKey() };
     }
+    const epoch = cleanEpochRef.current + 1;
+    cleanEpochRef.current = epoch;
     setCleaning(true);
     setError(null);
     setMessage(null);
@@ -329,6 +409,7 @@ function DiskTab({ token, project, onBusyChange }: DiskTabProps) {
         token,
         cleanKeyRef.current.key,
       );
+      if (!mountedRef.current || cleanEpochRef.current !== epoch) return;
       cleanKeyRef.current = null;
       setConfirmOpen(false);
       setMessage(
@@ -338,14 +419,23 @@ function DiskTab({ token, project, onBusyChange }: DiskTabProps) {
       );
       await loadDisk();
     } catch (caught) {
+      if (!mountedRef.current || cleanEpochRef.current !== epoch) return;
       setError(caught);
     } finally {
-      setCleaning(false);
+      if (mountedRef.current && cleanEpochRef.current === epoch) {
+        setCleaning(false);
+      }
     }
   }
 
   const maxBytes = Math.max(disk?.total_bytes ?? 0, 1);
   const categoryEntries = Object.entries(disk?.categories ?? {});
+  const protectedBytes = disk
+    ? disk.protected_checkpoints.reduce((sum, item) => sum + item.bytes, 0)
+    : 0;
+  const removableBytes = disk
+    ? disk.cleanable_checkpoint_bytes + (keepResumable ? 0 : protectedBytes)
+    : 0;
   const removableCount = disk
     ? disk.cleanable_checkpoints.length +
       (keepResumable ? 0 : disk.protected_checkpoints.length)
@@ -377,8 +467,10 @@ function DiskTab({ token, project, onBusyChange }: DiskTabProps) {
               <div className="disk-stat-value">{formatBytes(disk.checkpoints_bytes)}</div>
             </div>
             <div className="disk-stat">
-              <div className="disk-stat-label">默认可清理空间</div>
-              <div className="disk-stat-value">{formatBytes(disk.cleanable_checkpoint_bytes)}</div>
+              <div className="disk-stat-label">
+                {keepResumable ? "默认可清理空间（保留 R8）" : "本次可清理空间（含 R8）"}
+              </div>
+              <div className="disk-stat-value">{formatBytes(removableBytes)}</div>
             </div>
           </div>
 
@@ -418,7 +510,7 @@ function DiskTab({ token, project, onBusyChange }: DiskTabProps) {
                 <div key={item.path} className="checkpoint-item">
                   <code className="mono">{item.path}</code>
                   <div className="trash-item-actions">
-                    <span className="badge ok">
+                    <span className={keepResumable ? "badge ok" : "badge bad"}>
                       {keepResumable ? "R8 保护保留" : "将被清理"}
                     </span>
                     <span className="mono small muted">{formatBytes(item.bytes)}</span>
@@ -452,7 +544,7 @@ function DiskTab({ token, project, onBusyChange }: DiskTabProps) {
                 disabled={cleaning || confirmOpen}
                 onClick={() => setConfirmOpen(true)}
               >
-                清理历史 checkpoint（{removableCount} 项）
+                清理历史 checkpoint（{removableCount} 项 · {formatBytes(removableBytes)}）
               </button>
             </div>
           ) : null}
@@ -463,7 +555,8 @@ function DiskTab({ token, project, onBusyChange }: DiskTabProps) {
                 <AlertTriangleIcon size={15} /> 请确认清理历史 checkpoint（R4）
               </p>
               <p className="small">
-                即将删除 <strong>{removableCount}</strong> 个非符号链接断点目录；
+                即将删除 <strong>{removableCount}</strong> 个非符号链接断点目录（预计释放{" "}
+                <strong>{formatBytes(removableBytes)}</strong>）；
                 {keepResumable ? "已保留失败实验最新可恢复断点。" : "已关闭 R8 保护，相关续训断点也会删除。"}
                 若当前有任务在运行（R1/R6），服务端会拒绝执行。
               </p>
@@ -504,6 +597,32 @@ function TrashTab({ token, project, onChanged, onBusyChange }: TrashTabProps) {
   const [purgeSlugInput, setPurgeSlugInput] = useState("");
   const [error, setError] = useState<unknown>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const trashEpochRef = useRef(0);
+  const prevProjectNameRef = useRef<string | undefined>(project?.name);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      trashEpochRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    const prevName = prevProjectNameRef.current;
+    const nextName = project?.name;
+    prevProjectNameRef.current = nextName;
+    if (prevName !== nextName) {
+      setTrashConfirmOpen(false);
+      if (prevName !== undefined && nextName !== undefined) {
+        setPurgeTargetId(null);
+        setPurgeSlugInput("");
+        setError(null);
+        setMessage(null);
+      }
+    }
+  }, [project?.name]);
 
   useEffect(() => {
     onBusyChange?.(busyId !== null);
@@ -511,15 +630,21 @@ function TrashTab({ token, project, onChanged, onBusyChange }: TrashTabProps) {
   }, [busyId, onBusyChange]);
 
   const loadTrash = useCallback(async () => {
+    const epoch = trashEpochRef.current + 1;
+    trashEpochRef.current = epoch;
     setLoading(true);
     setError(null);
     try {
       const next = await listTrash(token);
+      if (!mountedRef.current || trashEpochRef.current !== epoch) return;
       setItems(next);
     } catch (caught) {
+      if (!mountedRef.current || trashEpochRef.current !== epoch) return;
       setError(caught);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && trashEpochRef.current === epoch) {
+        setLoading(false);
+      }
     }
   }, [token]);
 
@@ -534,16 +659,21 @@ function TrashTab({ token, project, onChanged, onBusyChange }: TrashTabProps) {
     setMessage(null);
     try {
       const result = await trashProject(project.name, true, token);
+      if (!mountedRef.current) return;
       setTrashConfirmOpen(false);
       setMessage(
         `已将「${result.display_name || result.name}」移入回收站（${result.trash_id}，归档任务 ${result.archived_jobs} 条、会话 ${result.archived_conversations} 条）。`,
       );
       await loadTrash();
+      if (!mountedRef.current) return;
       onChanged?.(null);
     } catch (caught) {
+      if (!mountedRef.current) return;
       setError(caught);
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) {
+        setBusyId(null);
+      }
     }
   }
 
@@ -553,15 +683,24 @@ function TrashTab({ token, project, onChanged, onBusyChange }: TrashTabProps) {
     setMessage(null);
     try {
       const result = await restoreTrash(item.trash_id, token);
+      if (!mountedRef.current) return;
+      if (purgeTargetId === item.trash_id) {
+        setPurgeTargetId(null);
+        setPurgeSlugInput("");
+      }
       setMessage(
         `已从回收站恢复「${result.display_name || result.name}」（slug：${result.name}）。`,
       );
       await loadTrash();
+      if (!mountedRef.current) return;
       onChanged?.(result.name);
     } catch (caught) {
+      if (!mountedRef.current) return;
       setError(caught);
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) {
+        setBusyId(null);
+      }
     }
   }
 
@@ -572,17 +711,22 @@ function TrashTab({ token, project, onChanged, onBusyChange }: TrashTabProps) {
     setMessage(null);
     try {
       const result = await purgeTrash(item.trash_id, true, token);
+      if (!mountedRef.current) return;
       setPurgeTargetId(null);
       setPurgeSlugInput("");
       setMessage(
         `已彻底删除 ${result.name}（${result.trash_id}），清理幂等记录 ${result.cleared_idempotency} 条；只增审计与训练信号已永久保留。`,
       );
       await loadTrash();
+      if (!mountedRef.current) return;
       onChanged?.();
     } catch (caught) {
+      if (!mountedRef.current) return;
       setError(caught);
     } finally {
-      setBusyId(null);
+      if (mountedRef.current) {
+        setBusyId(null);
+      }
     }
   }
 
@@ -758,6 +902,12 @@ export function ProjectManageModal({
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    if (!project && tab !== "trash") {
+      setTab("trash");
+    }
+  }, [project, tab]);
+
+  useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
       if (event.key === "Escape" && !busy) onClose();
     }
@@ -765,6 +915,7 @@ export function ProjectManageModal({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [busy, onClose]);
 
+  const activeTab: ProjectManageTab = project ? tab : "trash";
   const title = project
     ? `管理工程 · ${project.display_name || project.name}`
     : "回收站管理";
@@ -815,10 +966,12 @@ export function ProjectManageModal({
             return (
               <button
                 key={entry.id}
+                id={`manage-tab-${entry.id}`}
                 type="button"
                 role="tab"
-                aria-selected={tab === entry.id}
-                className={`modal-tab ${tab === entry.id ? "active" : ""}`}
+                aria-selected={activeTab === entry.id}
+                aria-controls={`manage-panel-${entry.id}`}
+                className={`modal-tab ${activeTab === entry.id ? "active" : ""}`}
                 disabled={busy}
                 onClick={() => setTab(entry.id)}
               >
@@ -828,23 +981,35 @@ export function ProjectManageModal({
           })}
         </div>
 
-        <div className="modal-body">
-          {tab === "rename" && project ? (
+        <div
+          className="modal-body"
+          role="tabpanel"
+          id={`manage-panel-${activeTab}`}
+          aria-labelledby={`manage-tab-${activeTab}`}
+        >
+          {activeTab === "rename" && project ? (
             <RenameTab
+              key={project.name}
               token={token}
               project={project}
               onChanged={onChanged}
               onBusyChange={setBusy}
             />
-          ) : tab === "clone" && project ? (
+          ) : activeTab === "clone" && project ? (
             <CloneTab
+              key={project.name}
               token={token}
               project={project}
               onChanged={onChanged}
               onBusyChange={setBusy}
             />
-          ) : tab === "disk" && project ? (
-            <DiskTab token={token} project={project} onBusyChange={setBusy} />
+          ) : activeTab === "disk" && project ? (
+            <DiskTab
+              key={project.name}
+              token={token}
+              project={project}
+              onBusyChange={setBusy}
+            />
           ) : (
             <TrashTab
               token={token}

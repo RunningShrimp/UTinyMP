@@ -363,7 +363,7 @@ function SlotCard({ meta, saved, draft, probe, disabled, onChange, onTest }: Slo
 
       {showUrlKeyHint ? (
         <div className="notice small">
-          检测到接口地址或协议已变更：点击「测试连通性」时后端不会复用旧密钥，避免向新地址误传凭据；如需鉴权请填写新密钥。
+          检测到接口地址或协议已变更：点击「测试连通性」时后端不会复用旧密钥，避免向新地址误传凭据；但点击「保存设置」会保留旧密钥用于新地址，除非你勾选「清除已保存密钥」或填写新密钥。
         </div>
       ) : null}
 
@@ -488,8 +488,10 @@ function HubCacheCard({
         <input
           id="settings-cache-root"
           type="text"
-          placeholder="留空默认使用工作区 cache/"
-          value={cacheRoot}
+          placeholder={
+            clearCacheRoot ? "保存后将恢复默认工作区 cache/" : "留空默认使用工作区 cache/"
+          }
+          value={clearCacheRoot ? "" : cacheRoot}
           onChange={(event) => onCacheRootChange(event.target.value)}
           disabled={disabled || clearCacheRoot}
         />
@@ -618,6 +620,24 @@ export function SettingsPanel({
     eval_judge: { busy: false, result: null, error: null },
   });
   const saveKeyRef = useRef<{ signature: string; key: string } | null>(null);
+  const mountedRef = useRef(true);
+  const loadEpochRef = useRef(0);
+  const probeEpochRef = useRef<Record<SettingsSlotName, number>>({
+    chat_llm: 0,
+    distill_teacher: 0,
+    eval_judge: 0,
+  });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadEpochRef.current += 1;
+      probeEpochRef.current.chat_llm += 1;
+      probeEpochRef.current.distill_teacher += 1;
+      probeEpochRef.current.eval_judge += 1;
+    };
+  }, []);
 
   const hydrateFromView = useCallback((view: WorkspaceSettingsView) => {
     setSaved(view);
@@ -632,15 +652,21 @@ export function SettingsPanel({
   }, []);
 
   const loadSettings = useCallback(async () => {
+    const epoch = loadEpochRef.current + 1;
+    loadEpochRef.current = epoch;
     setLoading(true);
     setLoadError(null);
     try {
       const view = await getSettings(token);
+      if (!mountedRef.current || loadEpochRef.current !== epoch) return;
       hydrateFromView(view);
     } catch (caught) {
+      if (!mountedRef.current || loadEpochRef.current !== epoch) return;
       setLoadError(caught);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadEpochRef.current === epoch) {
+        setLoading(false);
+      }
     }
   }, [token, hydrateFromView]);
 
@@ -665,28 +691,36 @@ export function SettingsPanel({
     setSaveMessage(null);
     try {
       const updated = await putSettings(token, payload, saveKeyRef.current.key);
+      if (!mountedRef.current) return;
       saveKeyRef.current = null;
       hydrateFromView(updated);
       setSaveMessage("设置已保存，密钥已按 0600 权限原子更新，界面已清空明文输入。");
       onSaved?.(updated);
     } catch (caught) {
+      if (!mountedRef.current) return;
       setSaveError(caught);
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   }
 
   async function handleTestSlot(slotName: SettingsSlotName): Promise<void> {
     if (!saved) return;
     const overrides = buildSlotPatch(saved[slotName], slots[slotName]);
+    const epoch = probeEpochRef.current[slotName] + 1;
+    probeEpochRef.current[slotName] = epoch;
     setProbes((prev) => ({ ...prev, [slotName]: { busy: true, result: null, error: null } }));
     try {
       const result = await testSettings(token, {
         slot: slotName,
         ...(overrides ? { overrides } : {}),
       });
+      if (!mountedRef.current || probeEpochRef.current[slotName] !== epoch) return;
       setProbes((prev) => ({ ...prev, [slotName]: { busy: false, result, error: null } }));
     } catch (caught) {
+      if (!mountedRef.current || probeEpochRef.current[slotName] !== epoch) return;
       setProbes((prev) => ({ ...prev, [slotName]: { busy: false, result: null, error: caught } }));
     }
   }
@@ -772,7 +806,6 @@ export function SettingsPanel({
             onClearCacheRootChange={(checked) => {
               setSaveMessage(null);
               setClearCacheRoot(checked);
-              if (checked) setCacheRoot("");
             }}
           />
 

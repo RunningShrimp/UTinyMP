@@ -2397,7 +2397,13 @@ button.danger {
 button.danger:hover {
   color: var(--bad);
   border-color: var(--bad);
-  background: var(--bad-weak);
+  background: var(--bg);
+}
+
+button.danger:disabled:hover {
+  border-color: var(--line-strong);
+  color: var(--text);
+  background: var(--panel-2);
 }
 
 .settings-card-security {

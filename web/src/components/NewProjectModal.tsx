@@ -397,6 +397,7 @@ export function NewProjectModal({
             <input
               id="ftflow-new-name"
               type="text"
+              maxLength={39}
               placeholder={
                 pureNonAscii ? "留空自动生成（例如 proj-xxxxxxxx）" : "例如：cs-faq-bot（留空自动生成）"
               }

@@ -57,14 +57,20 @@ function severityLabel(group: CheckGroupKey): string {
   return "通过";
 }
 
+type CopyStatus = {
+  id: string;
+  ok: boolean;
+} | null;
+
 type CheckCardProps = {
   check: DoctorCheck;
   group: CheckGroupKey;
-  copiedId: string | null;
+  copyStatus: CopyStatus;
   onCopy: (id: string, cmd: string) => void;
 };
 
-function CheckCard({ check, group, copiedId, onCopy }: CheckCardProps) {
+function CheckCard({ check, group, copyStatus, onCopy }: CheckCardProps) {
+  const isThisCopy = copyStatus?.id === check.id;
   return (
     <div className={`doctor-item ${group}`}>
       <div className="doctor-item-head">
@@ -96,8 +102,12 @@ function CheckCard({ check, group, copiedId, onCopy }: CheckCardProps) {
             className="icon-btn"
             onClick={() => onCopy(check.id, check.fix_cmd)}
           >
-            <CopyIcon size={13} /> {copiedId === check.id ? "已复制" : "复制"}
+            <CopyIcon size={13} />{" "}
+            {isThisCopy ? (copyStatus.ok ? "已复制" : "复制失败") : "复制"}
           </button>
+          {isThisCopy && !copyStatus.ok ? (
+            <span className="field-error">请手动选中命令复制</span>
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -108,11 +118,11 @@ type CheckGroupProps = {
   title: string;
   group: CheckGroupKey;
   items: DoctorCheck[];
-  copiedId: string | null;
+  copyStatus: CopyStatus;
   onCopy: (id: string, cmd: string) => void;
 };
 
-function CheckGroup({ title, group, items, copiedId, onCopy }: CheckGroupProps) {
+function CheckGroup({ title, group, items, copyStatus, onCopy }: CheckGroupProps) {
   if (items.length === 0) return null;
   return (
     <div className="doctor-group">
@@ -125,13 +135,34 @@ function CheckGroup({ title, group, items, copiedId, onCopy }: CheckGroupProps) 
             key={check.id}
             check={check}
             group={group}
-            copiedId={copiedId}
+            copyStatus={copyStatus}
             onCopy={onCopy}
           />
         ))}
       </div>
     </div>
   );
+}
+
+function legacyCopyText(text: string): boolean {
+  if (typeof document === "undefined" || !document.body) return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.readOnly = true;
+  textarea.setAttribute("aria-hidden", "true");
+  textarea.style.position = "fixed";
+  textarea.style.left = "-9999px";
+  textarea.style.top = "0";
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
 }
 
 /** 环境体检与受 R1/R4/R7 保护的白名单修复面板。 */
@@ -150,25 +181,54 @@ export function DoctorPanel({
   const [error, setError] = useState<unknown>(null);
   const [fixResult, setFixResult] = useState<DoctorFixResult | null>(null);
   const [blockedDetail, setBlockedDetail] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copyStatus, setCopyStatus] = useState<CopyStatus>(null);
   const fixKeyRef = useRef<{ signature: string; key: string } | null>(null);
+  const mountedRef = useRef(true);
+  const doctorEpochRef = useRef(0);
+  const fixEpochRef = useRef(0);
+  const copyTimerRef = useRef<number | null>(null);
+  const runningJobsCountRef = useRef(runningJobsCount);
+  runningJobsCountRef.current = runningJobsCount;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      doctorEpochRef.current += 1;
+      fixEpochRef.current += 1;
+      if (copyTimerRef.current !== null) {
+        globalThis.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (runningJobsCount === 0) setBlockedDetail(null);
+  }, [runningJobsCount]);
 
   const runDoctor = useCallback(
     async (target: string) => {
+      const epoch = doctorEpochRef.current + 1;
+      doctorEpochRef.current = epoch;
       setLoading(true);
       setError(null);
       try {
         const nextReport = await getDoctor(token, target || undefined);
+        if (!mountedRef.current || doctorEpochRef.current !== epoch) return;
         setReport(nextReport);
         setConfirmOpen(false);
-        if (runningJobsCount === 0) setBlockedDetail(null);
+        if (runningJobsCountRef.current === 0) setBlockedDetail(null);
       } catch (caught) {
+        if (!mountedRef.current || doctorEpochRef.current !== epoch) return;
         setError(caught);
       } finally {
-        setLoading(false);
+        if (mountedRef.current && doctorEpochRef.current === epoch) {
+          setLoading(false);
+        }
       }
     },
-    [token, runningJobsCount],
+    [token],
   );
 
   useEffect(() => {
@@ -187,45 +247,62 @@ export function DoctorPanel({
   }
 
   async function handleConfirmFix(): Promise<void> {
-    const payload = { confirm: true, target: activeTarget || undefined };
+    const targetAtSubmit = activeTarget;
+    const payload = { confirm: true, target: targetAtSubmit || undefined };
     const signature = JSON.stringify(payload);
     if (!fixKeyRef.current || fixKeyRef.current.signature !== signature) {
       fixKeyRef.current = { signature, key: newIdempotencyKey() };
     }
+    const epoch = fixEpochRef.current + 1;
+    fixEpochRef.current = epoch;
     setFixing(true);
     setError(null);
     setFixResult(null);
     try {
       const result = await fixDoctor(token, payload, fixKeyRef.current.key);
+      if (!mountedRef.current || fixEpochRef.current !== epoch) return;
       fixKeyRef.current = null;
       setFixResult(result);
       setConfirmOpen(false);
-      await runDoctor(activeTarget);
+      await runDoctor(targetAtSubmit);
     } catch (caught) {
+      if (!mountedRef.current || fixEpochRef.current !== epoch) return;
       setError(caught);
       if (caught instanceof ApiError && caught.code === EXIT_CODE_CONCURRENT) {
         setBlockedDetail(caught.detail);
         setConfirmOpen(false);
       }
     } finally {
-      setFixing(false);
+      if (mountedRef.current && fixEpochRef.current === epoch) {
+        setFixing(false);
+      }
     }
+  }
+
+  function recordCopyResult(id: string, ok: boolean): void {
+    if (!mountedRef.current) return;
+    if (copyTimerRef.current !== null) {
+      globalThis.clearTimeout(copyTimerRef.current);
+    }
+    setCopyStatus({ id, ok });
+    copyTimerRef.current = globalThis.setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) {
+        setCopyStatus((current) => (current?.id === id ? null : current));
+      }
+    }, ok ? 1600 : 2800);
   }
 
   function handleCopy(id: string, cmd: string): void {
     const clipboard = globalThis.navigator?.clipboard;
-    if (!clipboard || typeof clipboard.writeText !== "function") return;
-    void clipboard.writeText(cmd).then(
-      () => {
-        setCopiedId(id);
-        globalThis.setTimeout(() => {
-          setCopiedId((current) => (current === id ? null : current));
-        }, 1600);
-      },
-      () => {
-        // 剪贴板受限时静默降级，用户仍可直接选中命令复制。
-      },
-    );
+    if (clipboard && typeof clipboard.writeText === "function") {
+      void clipboard.writeText(cmd).then(
+        () => recordCopyResult(id, true),
+        () => recordCopyResult(id, legacyCopyText(cmd)),
+      );
+      return;
+    }
+    recordCopyResult(id, legacyCopyText(cmd));
   }
 
   const grouped: Record<CheckGroupKey, DoctorCheck[]> = { error: [], warn: [], ok: [] };
@@ -236,6 +313,7 @@ export function DoctorPanel({
   const runningBlocked = runningJobsCount > 0 || blockedDetail !== null;
   const appliedFailedCount =
     fixResult?.applied.filter((entry) => entry.exit_code !== 0).length ?? 0;
+  const isAuditCopied = copyStatus?.id === "audit_ref";
 
   return (
     <div className="doctor-view">
@@ -320,8 +398,20 @@ export function DoctorPanel({
               : `已完成 ${fixResult.applied.length} 项白名单修复并刷新体检结果`}
           </strong>
           {fixResult.audit_ref ? (
-            <div className="small">
-              审计记录：<code className="cli">{fixResult.audit_ref}</code>
+            <div className="doctor-fix-row small">
+              <span>审计记录：</span>
+              <code className="cli">{fixResult.audit_ref}</code>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => handleCopy("audit_ref", fixResult.audit_ref)}
+              >
+                <CopyIcon size={13} />{" "}
+                {isAuditCopied ? (copyStatus.ok ? "已复制" : "复制失败") : "复制"}
+              </button>
+              {isAuditCopied && !copyStatus.ok ? (
+                <span className="field-error">请手动选中路径复制</span>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -404,21 +494,21 @@ export function DoctorPanel({
             title="需要处理（异常）"
             group="error"
             items={grouped.error}
-            copiedId={copiedId}
+            copyStatus={copyStatus}
             onCopy={handleCopy}
           />
           <CheckGroup
             title="建议关注（警告）"
             group="warn"
             items={grouped.warn}
-            copiedId={copiedId}
+            copyStatus={copyStatus}
             onCopy={handleCopy}
           />
           <CheckGroup
             title="检查通过"
             group="ok"
             items={grouped.ok}
-            copiedId={copiedId}
+            copyStatus={copyStatus}
             onCopy={handleCopy}
           />
         </>
