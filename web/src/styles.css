@@ -2386,6 +2386,188 @@ tr:last-child td {
   word-break: break-word;
 }
 
+/* ---- Task 5 补充语义样式：危险按钮、安全令牌隔离卡、体检目标栏与向导辅助 ---- */
+
+button.danger {
+  color: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 45%, var(--line));
+  background: var(--panel-2);
+}
+
+button.danger:hover {
+  color: var(--bad);
+  border-color: var(--bad);
+  background: var(--bad-weak);
+}
+
+.settings-card-security {
+  border-color: color-mix(in srgb, var(--warn) 48%, var(--line));
+  background: var(--surface-subtle);
+}
+
+.settings-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-sm);
+  color: var(--muted);
+  cursor: pointer;
+  margin-top: 4px;
+}
+
+.settings-checkbox-row input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.settings-save-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-sm);
+}
+
+.settings-readonly-box {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.doctor-target-bar {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+}
+
+.doctor-target-field {
+  flex: 1 1 220px;
+  margin-bottom: 0;
+}
+
+.doctor-item-detail {
+  margin: 4px 0 0;
+  font-size: 13px;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.doctor-fix-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.doctor-fix-cmd {
+  word-break: break-all;
+}
+
+.doctor-plan-block {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.doctor-ok-banner {
+  border-left: 3px solid var(--ok);
+  background: var(--ok-weak);
+  color: var(--ok);
+  border-radius: 6px;
+  padding: 10px 12px;
+}
+
+.modal-section-card {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+}
+
+.modal-section-card h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.modal-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.modal-section-head h4 {
+  margin: 0;
+}
+
+.modal-inline-status {
+  margin-top: 10px;
+}
+
+.confirm-inline-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.confirm-inline-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 6px;
+  font-weight: 600;
+  color: var(--bad);
+}
+
+.slug-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.link-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  background: transparent;
+  text-decoration: underline;
+}
+
+.badge.ok-soft {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  background: var(--ok-weak);
+}
+
+.modal-dialog-wide {
+  width: min(880px, 100%);
+}
+
 /* ---- 响应式（375/768 两档断点）---- */
 
 @media (max-width: 768px) {

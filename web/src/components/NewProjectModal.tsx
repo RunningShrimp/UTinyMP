@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { DragEvent, FormEvent } from "react";
 import {
-  ApiError,
   createProject,
-  errorText,
   importUploadedData,
   newIdempotencyKey,
   uploadDataFile,
@@ -13,8 +11,11 @@ import {
   type UploadDataResult,
 } from "../lib/api";
 import { toApiProjectMethod } from "../lib/m1a_fixes";
+import { formatBytes, suggestSlugFromDisplayName } from "../lib/m1b_helpers";
+import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 
 const PROJECT_NAME_RE = /^[a-z][a-z0-9-]{1,38}$/;
+const MAX_DISPLAY_NAME_LEN = 80;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const ALLOWED_EXTENSIONS = [".jsonl", ".json", ".csv"] as const;
 const MAX_PREVIEW_ROWS = 20;
@@ -46,10 +47,12 @@ function hasAllowedExtension(filename: string): boolean {
   return ALLOWED_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
 }
 
 function asImportFormat(raw: string): ImportDataFormat | null {
@@ -73,18 +76,6 @@ function deriveColumns(preview: UploadDataResult): string[] {
     }
   }
   return seen;
-}
-
-function formatUploadError(caught: unknown): string {
-  if (caught instanceof ApiError) {
-    if (caught.status === 413) {
-      return `文件超过 100 MiB 上限：${caught.detail}${caught.hint ? `\n提示：${caught.hint}` : ""}`;
-    }
-    const codePart = caught.code !== null ? ` / 码 ${caught.code}` : "";
-    const hintPart = caught.hint ? `\n提示：${caught.hint}` : "";
-    return `校验未通过（${caught.status}${codePart}）：${caught.detail}${hintPart}`;
-  }
-  return errorText(caught);
 }
 
 function wizardStepLabel(step: WizardStep): string {
@@ -114,27 +105,29 @@ export function NewProjectModal({
     mode === "upload" ? (projectName ?? "") : "",
   );
 
-  // 步骤 1：创建工程表单
+  // 步骤 1：创建工程表单（中文显示名主输入 + 可编辑自动 slug）
+  const [displayNameInput, setDisplayNameInput] = useState("");
   const [nameInput, setNameInput] = useState("");
-  const [nameTouched, setNameTouched] = useState(false);
+  const [slugManuallyEdited, setSlugManuallyEdited] = useState(false);
+  const [formTouched, setFormTouched] = useState(false);
   const [goalInput, setGoalInput] = useState("");
   const [baseModelInput, setBaseModelInput] = useState("");
   const [method, setMethod] = useState<"auto" | CreateProjectMethod>("auto");
   const [createBusy, setCreateBusy] = useState(false);
-  const [createError, setCreateError] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<unknown>(null);
   const [createdCli, setCreatedCli] = useState<string | null>(null);
   const createKeyRef = useRef<{ signature: string; key: string } | null>(null);
 
   // 步骤 2：上传预览 & 列映射
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<unknown>(null);
   const [preview, setPreview] = useState<UploadDataResult | null>(null);
   const [promptCol, setPromptCol] = useState("");
   const [responseCol, setResponseCol] = useState("");
   const [systemCol, setSystemCol] = useState("");
   const [importing, setImporting] = useState(false);
-  const [importError, setImportError] = useState<string | null>(null);
+  const [importError, setImportError] = useState<unknown>(null);
   const importKeyRef = useRef<{ signature: string; key: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -142,8 +135,14 @@ export function NewProjectModal({
   const [importResult, setImportResult] = useState<ImportUploadedDataResult | null>(null);
 
   const anyBusy = createBusy || uploading || importing;
+  const trimmedDisplay = displayNameInput.trim();
   const trimmedName = nameInput.trim();
-  const isNameValid = PROJECT_NAME_RE.test(trimmedName);
+  const displayTooLong = displayNameInput.length > MAX_DISPLAY_NAME_LEN;
+  const displayHasCtrl = hasControlChars(displayNameInput);
+  const isNameValid = trimmedName.length === 0 || PROJECT_NAME_RE.test(trimmedName);
+  const hasIdentity = trimmedDisplay.length > 0 || trimmedName.length > 0;
+  const canCreate = hasIdentity && !displayTooLong && !displayHasCtrl && isNameValid;
+  const suggestedSlug = suggestSlugFromDisplayName(trimmedDisplay);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
@@ -155,15 +154,33 @@ export function NewProjectModal({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [anyBusy, activeProject, onClose]);
 
+  function handleDisplayNameChange(nextValue: string): void {
+    setDisplayNameInput(nextValue);
+    if (!slugManuallyEdited) {
+      setNameInput(suggestSlugFromDisplayName(nextValue));
+    }
+  }
+
   async function handleCreateSubmit(event: FormEvent): Promise<void> {
     event.preventDefault();
-    setNameTouched(true);
+    setFormTouched(true);
+    if (!hasIdentity) {
+      setCreateError(new Error("请填写中文显示名或英文标识（slug），至少填写一项。"));
+      return;
+    }
+    if (displayTooLong || displayHasCtrl) {
+      setCreateError(new Error(`中文显示名不能超过 ${MAX_DISPLAY_NAME_LEN} 个字符，且不能包含控制字符。`));
+      return;
+    }
     if (!isNameValid) {
-      setCreateError("工程名格式不合法：须以小写字母开头，2–39 位，仅含小写字母、数字和连字符 -");
+      setCreateError(
+        new Error("英文标识（slug）格式不合法：须以小写字母开头，2–39 位，仅含小写字母、数字和连字符 -"),
+      );
       return;
     }
     const payload = {
-      name: trimmedName,
+      name: trimmedName || null,
+      display_name: trimmedDisplay || null,
       goal: goalInput.trim() || null,
       base_model: baseModelInput.trim() || null,
       task: "sft" as const,
@@ -177,13 +194,14 @@ export function NewProjectModal({
     setCreateError(null);
     try {
       const result = await createProject(token, payload, createKeyRef.current.key);
+      createKeyRef.current = null;
       const createdName = result.project.name || trimmedName;
       setActiveProject(createdName);
       setCreatedCli(result.cli || null);
       onProjectCreated?.(createdName);
       setStep("upload");
     } catch (caught) {
-      setCreateError(formatUploadError(caught));
+      setCreateError(caught);
     } finally {
       setCreateBusy(false);
     }
@@ -194,16 +212,16 @@ export function NewProjectModal({
     setUploadError(null);
     setImportError(null);
     if (!hasAllowedExtension(file.name)) {
-      setUploadError("仅支持 .jsonl、.json 或 .csv 格式的数据文件。");
+      setUploadError(new Error("仅支持 .jsonl、.json 或 .csv 格式的数据文件。"));
       return;
     }
     if (file.size === 0) {
-      setUploadError("所选文件为空，请选择包含训练数据的文件。");
+      setUploadError(new Error("所选文件为空，请选择包含训练数据的文件。"));
       return;
     }
     if (file.size > MAX_UPLOAD_BYTES) {
       setUploadError(
-        `文件大小（${formatBytes(file.size)}）超过 100 MiB 上限，请拆分或精简后再上传。`,
+        new Error(`文件大小（${formatBytes(file.size)}）超过 100 MiB 上限，请拆分或精简后再上传。`),
       );
       return;
     }
@@ -216,7 +234,7 @@ export function NewProjectModal({
       setSystemCol(result.suggested_mapping.system ?? "");
       importKeyRef.current = null;
     } catch (caught) {
-      setUploadError(formatUploadError(caught));
+      setUploadError(caught);
     } finally {
       setUploading(false);
     }
@@ -253,7 +271,7 @@ export function NewProjectModal({
     if (!preview || !activeProject) return;
     const isChat = preview.detected_format === "chat";
     if (!isChat && (!promptCol || !responseCol)) {
-      setImportError("请先选择「提问（prompt）」与「回答（response）」对应的列。");
+      setImportError(new Error("请先选择「提问（prompt）」与「回答（response）」对应的列。"));
       return;
     }
     const payload = {
@@ -284,7 +302,7 @@ export function NewProjectModal({
       onDataImported?.(activeProject);
       setStep("done");
     } catch (caught) {
-      setImportError(formatUploadError(caught));
+      setImportError(caught);
     } finally {
       setImporting(false);
     }
@@ -321,39 +339,86 @@ export function NewProjectModal({
   }
 
   function renderCreateStep() {
-    const showNameInvalid = nameTouched && trimmedName.length > 0 && !isNameValid;
-    const showNameEmpty = nameTouched && trimmedName.length === 0;
+    const showNameInvalid = trimmedName.length > 0 && !isNameValid;
+    const showIdentityEmpty = formTouched && !hasIdentity;
+    const pureNonAscii = trimmedDisplay.length > 0 && suggestedSlug === "";
     return (
       <form className="modal-form" onSubmit={(event) => void handleCreateSubmit(event)}>
         <div className="modal-body">
           <p className="muted small">
-            先为你的微调任务取一个英文短名，并一句话说明想解决的业务场景；建好后马上可以拖入本地数据。
+            直接填写中文项目名称即可开始；系统会自动生成英文目录标识（slug），也可以按需微调。建好后立即可以拖入本地数据。
           </p>
 
           <div className="form-field">
-            <label htmlFor="ftflow-new-name">
-              工程名 <span className="required-mark">*</span>
+            <label htmlFor="ftflow-new-display-name">
+              项目名称（中文显示名） <span className="required-mark">*</span>
             </label>
+            <input
+              id="ftflow-new-display-name"
+              type="text"
+              autoFocus
+              maxLength={MAX_DISPLAY_NAME_LEN}
+              placeholder="例如：客服售后问答助手"
+              value={displayNameInput}
+              onChange={(event) => handleDisplayNameChange(event.target.value)}
+              onBlur={() => setFormTouched(true)}
+              disabled={createBusy}
+            />
+            {displayHasCtrl ? (
+              <span className="field-error">显示名不能包含控制字符或换行。</span>
+            ) : displayTooLong ? (
+              <span className="field-error">显示名长度不能超过 {MAX_DISPLAY_NAME_LEN} 个字符。</span>
+            ) : showIdentityEmpty ? (
+              <span className="field-error">请填写中文项目名称（或下方英文标识）。</span>
+            ) : (
+              <span className="field-hint">
+                支持中文与空格，会展示在侧边栏与任务标题中，随时可以在「管理工程」里重命名。
+              </span>
+            )}
+          </div>
+
+          <div className="form-field">
+            <div className="slug-label-row">
+              <label htmlFor="ftflow-new-name">英文目录标识（slug，可选）</label>
+              {slugManuallyEdited && trimmedDisplay ? (
+                <button
+                  type="button"
+                  className="link-btn"
+                  disabled={createBusy}
+                  onClick={() => {
+                    setSlugManuallyEdited(false);
+                    setNameInput(suggestSlugFromDisplayName(displayNameInput));
+                  }}
+                >
+                  按名称重新生成
+                </button>
+              ) : null}
+            </div>
             <input
               id="ftflow-new-name"
               type="text"
-              autoFocus
-              placeholder="例如：cs-faq-bot"
+              placeholder={
+                pureNonAscii ? "留空自动生成（例如 proj-xxxxxxxx）" : "例如：cs-faq-bot（留空自动生成）"
+              }
               value={nameInput}
-              onChange={(event) => setNameInput(event.target.value)}
-              onBlur={() => setNameTouched(true)}
+              onChange={(event) => {
+                setSlugManuallyEdited(true);
+                setNameInput(event.target.value);
+              }}
               disabled={createBusy}
             />
-            {showNameEmpty ? (
-              <span className="field-error">请填写工程名。</span>
-            ) : showNameInvalid ? (
+            {showNameInvalid ? (
               <span className="field-error">
                 格式不符合要求：必须以小写字母开头，长度 2–39 位，仅允许小写字母、数字和连字符
                 -（如 cs-faq-bot）。
               </span>
+            ) : pureNonAscii && trimmedName === "" ? (
+              <span className="field-hint">
+                纯中文名称留空后，服务端会确定性生成稳定的 <code className="mono">proj-&lt;8位哈希&gt;</code> 目录标识；也可手动输入英文短名。
+              </span>
             ) : (
               <span className="field-hint">
-                以小写字母开头，2–39 位，仅含 a-z / 0-9 / -（例如 <code className="mono">cs-faq-bot</code>）。
+                以小写字母开头，2–39 位，仅含 a-z / 0-9 / -；留空将由服务端自动派生。
               </span>
             )}
           </div>
@@ -411,7 +476,7 @@ export function NewProjectModal({
             </div>
           </div>
 
-          {createError ? <div className="notice error">{createError}</div> : null}
+          {createError !== null ? <FriendlyErrorBanner error={createError} /> : null}
         </div>
 
         <div className="modal-foot">
@@ -426,7 +491,7 @@ export function NewProjectModal({
           <button
             type="submit"
             className="primary-btn"
-            disabled={createBusy || !isNameValid}
+            disabled={createBusy || !canCreate}
           >
             {createBusy ? "正在创建工程…" : "创建项目并进入下一步"}
           </button>
@@ -451,7 +516,14 @@ export function NewProjectModal({
       <>
         <div className="modal-body">
           <p className="muted small">
-            目标工程：<strong className="mono">{activeProject}</strong>
+            目标工程：
+            {trimmedDisplay ? (
+              <>
+                <strong>{trimmedDisplay}</strong>（<span className="mono">{activeProject}</span>）
+              </>
+            ) : (
+              <strong className="mono">{activeProject}</strong>
+            )}
             {createdCli && !simpleMode ? (
               <>
                 {" · "}
@@ -663,8 +735,8 @@ export function NewProjectModal({
             </div>
           )}
 
-          {uploadError ? <div className="notice error">{uploadError}</div> : null}
-          {importError ? <div className="notice error">{importError}</div> : null}
+          {uploadError !== null ? <FriendlyErrorBanner error={uploadError} /> : null}
+          {importError !== null ? <FriendlyErrorBanner error={importError} /> : null}
         </div>
 
         <div className="modal-foot">
@@ -706,7 +778,15 @@ export function NewProjectModal({
           <div className="done-summary">
             <span className="badge ok">导入成功</span>
             <h4>
-              已向工程 <span className="mono">{activeProject}</span> 成功导入{" "}
+              已向工程{" "}
+              {trimmedDisplay ? (
+                <>
+                  <strong>{trimmedDisplay}</strong>（<span className="mono">{activeProject}</span>）
+                </>
+              ) : (
+                <span className="mono">{activeProject}</span>
+              )}{" "}
+              成功导入{" "}
               {importResult?.rows ?? 0} 条训练样本
             </h4>
             <dl className="kv">

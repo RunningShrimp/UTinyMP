@@ -118,6 +118,21 @@ export function parseFriendlyError(
   return { title: "操作未完成", suggestion: customHint ?? "请展开下方技术详情了解具体原因，或稍后重试。" };
 }
 
+const PROJECT_SLUG_MAX_LEN = 39;
+
+/** 与后端 lifecycle.derive_slug 的 ASCII 规则一致；纯中文等无 ASCII 时返回空串交由后端派生 proj-<sha256[:8]>。 */
+export function suggestSlugFromDisplayName(displayName: string): string {
+  const cleaned = displayName.trim();
+  if (!cleaned) return "";
+  const ascii = cleaned
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  if (!ascii) return "";
+  const prefixed = !/^[a-z]/.test(ascii) || ascii.length < 2 ? `proj-${ascii}` : ascii;
+  return prefixed.slice(0, PROJECT_SLUG_MAX_LEN).replace(/-+$/g, "");
+}
+
 /** 仅当后端要求鉴权或最近请求返回 401 时提示输入控制面访问令牌。 */
 export function shouldShowTokenPrompt(authRequired: boolean, lastStatus: number | null): boolean {
   return authRequired || lastStatus === 401;
