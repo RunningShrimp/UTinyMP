@@ -32,15 +32,27 @@ class SettingsTestRequest(BaseModel):
 
 
 def _resolve_probe(
-    req: SettingsTestRequest, slot_cfg: settings.LlmSlotSettings, saved_key: str
+    req: SettingsTestRequest,
+    slot_cfg: settings.LlmSlotSettings,
+    saved_key: str,
+    *,
+    extra_scrub: tuple[str, ...] = (),
 ) -> settings.EndpointProbe:
     eff_cfg, eff_key = settings.apply_slot_patch(slot_cfg, saved_key, req.overrides)
+    if req.overrides is not None and req.overrides.api_key is None:
+        saved_base = settings.normalize_base_url(slot_cfg.base_url)
+        eff_base = settings.normalize_base_url(eff_cfg.base_url)
+        saved_prov = slot_cfg.provider.strip().lower()
+        eff_prov = eff_cfg.provider.strip().lower()
+        if not saved_base or eff_base != saved_base or eff_prov != saved_prov:
+            eff_key = ""
     return settings.EndpointProbe(
         slot=req.slot,
         provider=eff_cfg.provider,
         base_url=eff_cfg.base_url,
         model=eff_cfg.model,
         api_key=eff_key,
+        extra_scrub=extra_scrub,
     )
 
 
@@ -91,16 +103,15 @@ def build_router(ctx: AppContext) -> APIRouter:
             return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
         try:
             slot_cfg, saved_key = settings.resolve_slot(root, payload.slot)
-            probe = _resolve_probe(payload, slot_cfg, saved_key)
-            raw_result = settings.probe_endpoint(probe)
             extra = tuple(
-                value
-                for value in (probe.api_key, saved_key, *settings.secret_values_for_scrub(root))
-                if value
+                value for value in (saved_key, *settings.secret_values_for_scrub(root)) if value
             )
+            probe = _resolve_probe(payload, slot_cfg, saved_key, extra_scrub=extra)
+            raw_result = settings.probe_endpoint(probe)
+            scrub_all = (*extra, probe.api_key) if probe.api_key else extra
             cleaned = {
                 **raw_result,
-                "detail": settings.scrub_secrets(str(raw_result.get("detail") or ""), extra),
+                "detail": settings.scrub_secrets(str(raw_result.get("detail") or ""), scrub_all),
             }
             content = scrub_obj(root, cleaned)
         except BaseException:

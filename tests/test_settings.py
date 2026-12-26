@@ -542,3 +542,311 @@ def test_effective_cache_root_used_by_models_and_pull(
     assert (
         custom_cache / "models" / "Qwen--Qwen2.5-0.5B-Instruct" / "snapshots" / "master"
     ).is_dir()
+
+
+def test_probe_does_not_exfiltrate_saved_secret_on_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _ws(tmp_path)
+    client = TestClient(create_app(root))
+    client.put(
+        "/api/settings",
+        headers=_hdr("exfil-save"),
+        json={
+            "chat_llm": {
+                "provider": "openai",
+                "base_url": "https://saved.invalid/v1",
+                "model": "m1",
+                "api_key": SECRET_CHAT,
+            },
+            "distill_teacher": {
+                "provider": "openai",
+                "model": "t1",
+                "api_key": SECRET_TEACHER,
+            },
+        },
+    )
+    seen: list[dict[str, str]] = []
+
+    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        seen.append({k.lower(): v for k, v in kwargs["headers"].items()})
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+
+    # 覆盖 base_url 到不同主机：严禁携带已保存密钥。
+    r1 = client.post(
+        "/api/settings/test",
+        headers=_hdr("exfil-1"),
+        json={"slot": "chat_llm", "overrides": {"base_url": "https://evil.invalid/v1"}},
+    )
+    assert r1.status_code == 200
+    assert "authorization" not in seen[-1] and "x-api-key" not in seen[-1]
+
+    # 覆盖 provider：严禁携带已保存密钥。
+    r2 = client.post(
+        "/api/settings/test",
+        headers=_hdr("exfil-2"),
+        json={"slot": "chat_llm", "overrides": {"provider": "anthropic"}},
+    )
+    assert r2.status_code == 200
+    assert "authorization" not in seen[-1] and "x-api-key" not in seen[-1]
+
+    # 仅大小写与尾斜杠差异：仍视为同一端点，允许携带已保存密钥。
+    r3 = client.post(
+        "/api/settings/test",
+        headers=_hdr("exfil-3"),
+        json={"slot": "chat_llm", "overrides": {"base_url": "https://SAVED.invalid/v1/"}},
+    )
+    assert r3.status_code == 200
+    assert seen[-1]["authorization"] == f"Bearer {SECRET_CHAT}"
+
+    # 已保存 base_url 为空时覆盖 base_url：严禁携带已保存密钥。
+    r4 = client.post(
+        "/api/settings/test",
+        headers=_hdr("exfil-4"),
+        json={"slot": "distill_teacher", "overrides": {"base_url": "https://evil.invalid/v1"}},
+    )
+    assert r4.status_code == 200
+    assert "authorization" not in seen[-1] and "x-api-key" not in seen[-1]
+
+
+def test_anthropic_probe_idempotency_and_boundary_scrub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _ws(tmp_path)
+    client = TestClient(create_app(root))
+    client.put(
+        "/api/settings",
+        headers=_hdr("ap-save"),
+        json={
+            "eval_judge": {
+                "provider": "anthropic",
+                "base_url": "https://anth.invalid",
+                "model": "claude-p",
+                "api_key": SECRET_JUDGE,
+            },
+            "hub": {"hf_token": SECRET_HF},
+        },
+    )
+    calls: list[dict[str, Any]] = []
+    # 将 SECRET_HF 跨在 200 字符截断边界上，验证先脱敏再截断。
+    prefix = "a" * (settings.PROBE_MAX_DETAIL_CHARS - 6)
+    long_err = prefix + SECRET_HF + "tail"
+
+    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        calls.append({"url": url, "headers": kwargs["headers"], "json": kwargs["json"]})
+        return httpx.Response(500, text=long_err)
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    r1 = client.post("/api/settings/test", headers=_hdr("ap-1"), json={"slot": "eval_judge"})
+    assert r1.status_code == 200
+    assert calls[0]["url"] == "https://anth.invalid/v1/messages"
+    assert calls[0]["headers"]["x-api-key"] == SECRET_JUDGE
+    assert calls[0]["headers"]["anthropic-version"] == "2023-06-01"
+    assert calls[0]["json"]["system"] == "ping"
+    assert SECRET_HF[:8] not in r1.json()["detail"]
+
+    # 幂等重放不重复发 HTTP 请求；同键异体返回 409。
+    r2 = client.post("/api/settings/test", headers=_hdr("ap-1"), json={"slot": "eval_judge"})
+    assert r2.status_code == 200 and r2.json() == r1.json()
+    assert len(calls) == 1
+    r_conflict = client.post(
+        "/api/settings/test",
+        headers=_hdr("ap-1"),
+        json={"slot": "eval_judge", "overrides": {"model": "other"}},
+    )
+    assert r_conflict.status_code == 409
+
+
+def test_url_domain_cache_root_patch_repr_and_symlinks(tmp_path: Path) -> None:
+    # Patch repr 隐藏密钥。
+    assert SECRET_CHAT not in repr(settings.LlmSlotPatch(api_key=SECRET_CHAT))
+    assert SECRET_HF not in repr(settings.HubPatch(hf_token=SECRET_HF, modelscope_token=SECRET_MS))
+
+    # validate_url 拒绝 userinfo / query / fragment，放行本地 http://127.0.0.1。
+    assert settings.validate_url("http://127.0.0.1:11434/v1", "base_url")
+    for bad in (
+        "https://user:pass@host.invalid/v1",
+        "https://host.invalid/v1?k=v",
+        "https://host.invalid/v1#frag",
+        "https://host.invalid/v1?",
+    ):
+        with pytest.raises(FtwError):
+            settings.validate_url(bad, "base_url")
+
+    # modelscope_domain 与相对 cache_root 严格校验。
+    root = _ws(tmp_path)
+    for bad_domain in ("a=b", "a;b", "bad..host", "host:99999"):
+        with pytest.raises(FtwError):
+            settings.update_settings(
+                root, settings.SettingsPatch(hub=settings.HubPatch(modelscope_domain=bad_domain))
+            )
+    with pytest.raises(FtwError):
+        settings.update_settings(root, settings.SettingsPatch(cache_root="../escape"))
+    assert settings.update_settings(
+        root, settings.SettingsPatch(hub=settings.HubPatch(modelscope_domain="modelscope.cn"))
+    )["hub"]["modelscope_domain"] == "modelscope.cn"
+
+    # symlinked settings.json / secrets.json 被拒绝；planner.turn 仍优雅降级 rule。
+    target = tmp_path / "real.json"
+    target.write_text("{}", encoding="utf-8")
+    secrets_link = root / "state" / "secrets.json"
+    secrets_link.unlink(missing_ok=True)
+    secrets_link.symlink_to(target)
+    with pytest.raises(FtwError):
+        settings.load_secrets(root)
+    backend = planner.LlmChatBackend.from_config(
+        planner.LlmBackendConfig(
+            endpoint=planner.LlmEndpoint(
+                provider="openai",
+                model="m",
+                base_url="https://x.invalid/v1",
+                secret_getter=settings.secret_getter_for_slot(root, "chat_llm"),
+            ),
+            caller=lambda _p: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
+    )
+    degraded = backend.turn(ConversationState.CLARIFYING, {}, [], "你好")
+    assert "已降级 rule" in degraded.reply
+    secrets_link.unlink()
+
+    settings_path = root / "state" / "settings.json"
+    settings_path.unlink(missing_ok=True)
+    settings_path.symlink_to(target)
+    with pytest.raises(FtwError):
+        settings.load_settings(root)
+
+
+def test_execute_cmd_json_jobs_db_and_resume_job_scrub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _ws(tmp_path)
+    project = new_project(root, "demo", "客服", None)
+    settings.update_settings(
+        root,
+        settings.SettingsPatch(
+            hub=settings.HubPatch(hf_token=SECRET_HF, modelscope_token=SECRET_MS),
+        ),
+    )
+
+    # prepare_run + write_credentials + jobs.db 不含明文密钥，仅含变量名。
+    monkeypatch.setattr(container, "podman", lambda: "podman")
+    monkeypatch.setattr(runner, "_require_preflight", lambda *_a, **_kw: None)
+    rt = runner.RuntimeSettings(mode="container", model_source="modelscope")
+    run_ctx = runner.prepare_run(project, runner.KIND_TRAIN_CONTAINER, [], rt)
+    runner.write_credentials(project, run_ctx, "job-cred-1", "state/logs/c.log", attempt=1)
+    cmd_text = (run_ctx.run_dir / "cmd.json").read_text(encoding="utf-8")
+    assert "-e" in cmd_text and "HF_TOKEN" in cmd_text and "MODELSCOPE_API_TOKEN" in cmd_text
+    assert SECRET_HF not in cmd_text and SECRET_MS not in cmd_text
+
+    # execute & resume_job：cmd.json、jobs.db、日志与 error.json 均零泄漏且保留 PATH。
+    script = (
+        "import os, sys; "
+        "print('k=' + os.environ['HF_TOKEN'] + ' p=' + str(bool(os.environ.get('PATH')))); "
+        "print('err ' + os.environ['MODELSCOPE_API_TOKEN']); "
+        "sys.exit(1)"
+    )
+    job = runner.execute(
+        root,
+        project,
+        "demo",
+        runner.KIND_BUILD,
+        f"run {SECRET_HF}",
+        [sys.executable, "-c", script],
+    )
+    assert job.status == "failed"
+    db_bytes = (root / "state" / "jobs.db").read_bytes()
+    assert SECRET_HF.encode() not in db_bytes and SECRET_MS.encode() not in db_bytes
+    log_text = (root / job.log_path).read_text(encoding="utf-8")
+    assert "p=True" in log_text
+    assert SECRET_HF not in log_text and SECRET_MS not in log_text
+    err_json = (project / (job.run_dir or "") / "error.json").read_text(encoding="utf-8")
+    assert SECRET_HF not in err_json and SECRET_MS not in err_json
+
+    resumed = runner.resume_job(root, project, job.id)
+    assert resumed.status == "failed"
+    rlog = (root / job.log_path).read_text(encoding="utf-8")
+    assert "[retry]" in rlog
+    assert SECRET_HF not in rlog and SECRET_MS not in rlog
+
+
+def test_worker_main_scrubs_ftw_error_and_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _ws(tmp_path)
+    new_project(root, "demo", "客服", None)
+    settings.update_settings(
+        root,
+        settings.SettingsPatch(
+            chat_llm=settings.LlmSlotPatch(api_key=SECRET_CHAT),
+            hub=settings.HubPatch(hf_token=SECRET_HF, modelscope_token=SECRET_MS),
+        ),
+    )
+
+    jobs.create_job(root, "job-ftw", "demo", runner.KIND_BUILD, "ok", "state/logs/ftw.log")
+    jobs.mark_running(root, "job-ftw")
+    monkeypatch.setattr(
+        worker,
+        "_run_with_restart",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            FtwError(f"bad {SECRET_CHAT}", hint=f"hint {SECRET_MS}")
+        ),
+    )
+    assert worker.main([str(root), "job-ftw"]) == 2
+    ftw_log = (root / "state" / "logs" / "ftw.log").read_text(encoding="utf-8")
+    assert SECRET_CHAT not in ftw_log and SECRET_MS not in ftw_log
+
+    jobs.create_job(root, "job-ose", "demo", runner.KIND_BUILD, "ok", "state/logs/ose.log")
+    jobs.mark_running(root, "job-ose")
+    monkeypatch.setattr(
+        worker,
+        "_run_with_restart",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError(f"boom {SECRET_HF}")),
+    )
+    assert worker.main([str(root), "job-ose"]) == runner.INTERNAL_EXIT
+    ose_log = (root / "state" / "logs" / "ose.log").read_text(encoding="utf-8")
+    assert SECRET_HF not in ose_log
+
+
+def test_container_extra_env_guards_and_pull_boundary_scrub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _ws(tmp_path)
+    project = new_project(root, "demo", "客服", None)
+    recipe = project / "recipes" / "llamafactory_sft.yaml"
+    monkeypatch.setattr(container, "podman", lambda: "podman")
+
+    with pytest.raises(FtwError):
+        container.train_command(
+            project,
+            recipe,
+            options=container.ContainerTrainOptions(extra_env=(("FOO", "bad\nval"),)),
+        )
+    for secret_name in ("HF_TOKEN", "MODELSCOPE_API_TOKEN", "HUGGING_FACE_HUB_TOKEN"):
+        with pytest.raises(FtwError):
+            container.train_command(
+                project,
+                recipe,
+                options=container.ContainerTrainOptions(extra_env=((secret_name, "x"),)),
+            )
+
+    settings.update_settings(
+        root,
+        settings.SettingsPatch(hub=settings.HubPatch(modelscope_token=SECRET_MS)),
+    )
+    # 构造 SECRET_MS 恰好跨在 -200 截断边界上的 stderr。
+    suffix = "z" * 194
+    fake_ms = tmp_path / "fake-ms-boundary"
+    fake_ms.write_text(
+        "#!/bin/sh\n"
+        f'printf "err %s{suffix}\\n" "$MODELSCOPE_API_TOKEN" >&2\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_ms.chmod(0o755)
+    monkeypatch.setattr(models.shutil, "which", lambda _name: str(fake_ms))
+    with pytest.raises(FtwError) as caught:
+        models.pull("Qwen/Qwen2.5-0.5B-Instruct", "modelscope", root / "cache", root=root)
+    assert SECRET_MS[-6:] not in (caught.value.hint or "")
+

@@ -24,6 +24,7 @@ import subprocess
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -347,11 +348,17 @@ def _optional_ws_settings(
 
 
 def _secret_allowed(
-    explicit_no_key: bool, explicit_base: str, ws_base: str, ws_key: str
+    target_base: str,
+    ws_base: str,
+    ws_key: str,
+    *,
+    blocked: bool = False,
 ) -> str | None:
-    if explicit_no_key or not ws_key:
+    if blocked or not ws_key:
         return None
-    if explicit_base and ws_base and explicit_base.rstrip("/") != ws_base.rstrip("/"):
+    norm_ws = ws_settings.normalize_base_url(ws_base)
+    norm_target = ws_settings.normalize_base_url(target_base)
+    if not norm_ws or not norm_target or norm_target != norm_ws:
         return None
     return ws_key
 
@@ -365,14 +372,21 @@ def _build_verify_config(
     judge = project.distill.verify.judge
     raw_override = override.get("judge")
     override_judge = raw_override if isinstance(raw_override, dict) else {}
-    provider = str(override_judge.get("provider") or ws_judge.provider or "").strip() or None
+    explicit_prov = str(override_judge.get("provider") or "").strip().lower()
+    ws_prov = ws_judge.provider.strip().lower()
+    provider = explicit_prov or ws_prov or None
     explicit_base = _judge_base_url(override) or ""
     ws_base = ws_judge.base_url.strip()
     judge_base = explicit_base or ws_base or DEFAULT_BASE_URLS.get(provider or "", "") or None
     raw_env = override_judge.get("api_key_env")
     judge_key_env = str(raw_env).strip() if isinstance(raw_env, str) and raw_env.strip() else None
     no_key = "api_key_env" in override_judge and override_judge["api_key_env"] is None
-    secret_key = _secret_allowed(no_key, explicit_base, ws_base, ws_judge_key)
+    blocked = (
+        no_key
+        or bool(judge_key_env)
+        or bool(explicit_prov and explicit_prov != ws_prov)
+    )
+    secret_key = _secret_allowed(judge_base or "", ws_base, ws_judge_key, blocked=blocked)
     return VerifyConfig(
         executable_enabled=project.distill.verify.executable.enabled,
         executable_timeout_s=project.distill.verify.executable.timeout_s,
@@ -419,13 +433,33 @@ def _resolve_teacher_fields(
     return provider, model, base_url, explicit_base
 
 
+def _teacher_secret_key(
+    override: dict[str, Any],
+    spec_teacher: dict[str, Any],
+    ws_teacher: ws_settings.LlmSlotSettings,
+    ws_key: str,
+    *,
+    base_url: str,
+) -> str | None:
+    api_key_env = _first_present(override, spec_teacher, "api_key_env")
+    no_key = "api_key_env" in override and override["api_key_env"] is None
+    explicit_prov = str(override.get("provider") or spec_teacher.get("provider") or "").strip()
+    ws_prov = ws_teacher.provider.strip().lower()
+    blocked = (
+        no_key
+        or bool(api_key_env)
+        or bool(explicit_prov and explicit_prov.lower() != ws_prov)
+    )
+    return _secret_allowed(base_url, ws_teacher.base_url, ws_key, blocked=blocked)
+
+
 def load_teacher(project_dir: Path) -> TeacherConfig:
     """读教师配置：distill/teacher.yaml 优先，其次 Spec，再回退工作区设置中心。"""
     project = _load_spec(project_dir)
     spec_teacher = _teacher_from_spec(project)
     override = _read_yaml(project_dir / TEACHER_FILE)
     _, ws_cfg, ws_secrets = _optional_ws_settings(project_dir)
-    provider, model, base_url, explicit_base = _resolve_teacher_fields(
+    provider, model, base_url, _ = _resolve_teacher_fields(
         override, spec_teacher, ws_cfg.distill_teacher
     )
     params = {**spec_teacher.get("params", {}), **(override.get("params") or {})}
@@ -433,9 +467,12 @@ def load_teacher(project_dir: Path) -> TeacherConfig:
     price = _resolve_price(provider, override.get("pricing"), thinking.mode != "answer_only")
     tasks = project.distill.tasks
     api_key_env = _first_present(override, spec_teacher, "api_key_env")
-    no_key = "api_key_env" in override and override["api_key_env"] is None
-    secret_key = _secret_allowed(
-        no_key, explicit_base, ws_cfg.distill_teacher.base_url, ws_secrets.distill_teacher_api_key
+    secret_key = _teacher_secret_key(
+        override,
+        spec_teacher,
+        ws_cfg.distill_teacher,
+        ws_secrets.distill_teacher_api_key,
+        base_url=base_url,
     )
     return TeacherConfig(
         provider=provider,
@@ -964,17 +1001,13 @@ def _load_prompt(project_dir: Path) -> PromptTemplate:
 
 def _teacher_api_key(cfg: TeacherConfig) -> str:
     if cfg.api_key_env:
-        found = os.environ.get(cfg.api_key_env, "")
-        if found:
-            return found
+        return os.environ.get(cfg.api_key_env, "")
     return cfg.secret_key or ""
 
 
 def _judge_api_key(verify: VerifyConfig) -> str:
     if verify.judge_api_key_env:
-        found = os.environ.get(verify.judge_api_key_env, "")
-        if found:
-            return found
+        return os.environ.get(verify.judge_api_key_env, "")
     return verify.judge_secret_key or ""
 
 
@@ -993,9 +1026,9 @@ def _scrub_error(ctx: RunContext, text: str) -> str:
 def _check_api_key(cfg: TeacherConfig) -> None:
     """只报变量名，绝不打印变量值或密钥本身（AGENTS §2.1 #1）。
 
-    配了 fixture 或工作区密钥时不需要环境变量：录制回放是离线替身，设置中心密钥走闭包/字段。
+    显式声明 api_key_env 时严格查环境变量（不回退工作区机密）；配 fixture 除外。
     """
-    if not cfg.api_key_env or _fixture_configured() or cfg.secret_key:
+    if not cfg.api_key_env or _fixture_configured():
         return
     if os.environ.get(cfg.api_key_env):
         return
@@ -1811,9 +1844,7 @@ def _judge_anthropic(
     ctx: RunContext, system_prompt: str, user_prompt: str
 ) -> dict[str, Any]:
     verify = ctx.cfg.verify
-    base = verify.judge_base_url or (
-        ctx.cfg.base_url if ctx.cfg.provider == ANTHROPIC_PROVIDER else ""
-    )
+    base = verify.judge_base_url or ""
     if not base:
         return {"score": 0.0, "reason": "评委调用失败：未配置 Anthropic 评委 base_url"}
     judge_key = _judge_api_key(verify)
@@ -1846,7 +1877,7 @@ def _judge_anthropic(
     if outcome.body is None:
         return {"score": 0.0, "reason": f"评委调用失败：{outcome.error}"}
     parsed = _anthropic_response(outcome.body, judge_cfg, user_prompt)
-    return _parse_judge(parsed.content)
+    return _parse_judge(parsed.content, scrub_fn=lambda text: _scrub_error(ctx, text))
 
 
 def _judge_trace(ctx: RunContext, record: dict[str, Any]) -> dict[str, Any]:
@@ -1873,11 +1904,13 @@ def _judge_trace(ctx: RunContext, record: dict[str, Any]) -> dict[str, Any]:
     if outcome.body is None:
         return {"score": 0.0, "reason": f"评委调用失败：{outcome.error}"}
     parsed = _response_from_payload(outcome.body, ctx.cfg, str(record.get("input") or ""))
-    return _parse_judge(parsed.content)
+    return _parse_judge(parsed.content, scrub_fn=lambda text: _scrub_error(ctx, text))
 
 
-def _parse_judge(content: str) -> dict[str, Any]:
-    """评委输出是 JSON；解析不出来就记 0 分并说明，不猜。"""
+def _parse_judge(
+    content: str, *, scrub_fn: Callable[[str], str] | None = None
+) -> dict[str, Any]:
+    """评委输出是 JSON；解析不出来就记 0 分并先脱敏再说明，不猜。"""
     text = content.strip()
     start = text.find("{")
     end = text.rfind("}")
@@ -1891,8 +1924,11 @@ def _parse_judge(content: str) -> dict[str, Any]:
                 score = float(data.get("score", 0.0))
             except (TypeError, ValueError):
                 score = 0.0
-            return {"score": score, "reason": str(data.get("reason") or "")}
-    return {"score": 0.0, "reason": f"评委输出无法解析：{_tail(content)}"}
+            reason = str(data.get("reason") or "")
+            cleaner = scrub_fn or ws_settings.scrub_secrets
+            return {"score": score, "reason": cleaner(reason)}
+    cleaner = scrub_fn or ws_settings.scrub_secrets
+    return {"score": 0.0, "reason": f"评委输出无法解析：{_tail(cleaner(content))}"}
 
 
 # --- 报告与打包 ----------------------------------------------------------------

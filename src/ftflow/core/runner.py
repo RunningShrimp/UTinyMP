@@ -245,16 +245,7 @@ def _optional_workspace_root(project_dir: Path) -> Path | None:
 
 
 def _runtime_hub_env(project_dir: Path) -> tuple[dict[str, str], tuple[str, ...]]:
-    ws_root = _optional_workspace_root(project_dir)
-    env = os.environ.copy()
-    if ws_root is None:
-        return env, ()
-    secret_env, non_secret = ws_settings.hub_env_values(ws_root)
-    for key, value in non_secret:
-        env[key] = value
-    for key, value in secret_env.items():
-        env[key] = value
-    return env, ws_settings.secret_values_for_scrub(ws_root)
+    return ws_settings.merged_hub_env(_optional_workspace_root(project_dir))
 
 
 def container_options(
@@ -1188,7 +1179,7 @@ def _drain_stream(
         note = f"\n超时 {timeout}s，任务被终止\n"
         log_file.write(note)
         log_file.flush()
-        _append_tail(tail_chunks, tail_chars, note)
+        tail_chunks.append(note)
         return "".join(tail_chunks), INTERNAL_EXIT
     return "".join(tail_chunks), returncode
 

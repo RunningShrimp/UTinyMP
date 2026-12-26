@@ -153,15 +153,7 @@ def _child_env_and_secrets(
     ws_root = root
     if ws_root is None and project_dir.parent.name == "projects":
         ws_root = project_dir.parent.parent
-    env = os.environ.copy()
-    if ws_root is None:
-        return env, ()
-    secret_env, non_secret = ws_settings.hub_env_values(ws_root)
-    for key, value in non_secret:
-        env[key] = value
-    for key, value in secret_env.items():
-        env[key] = value
-    return env, ws_settings.secret_values_for_scrub(ws_root)
+    return ws_settings.merged_hub_env(ws_root)
 
 
 def _run_child(
@@ -181,14 +173,18 @@ def _run_child(
             pass_fds=_lock_fds(),
             env=merged_env,
         )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            log.write(ws_settings.scrub_secrets(line, secret_values))
-            log.flush()
-        return proc.wait()
     except OSError:
         log.write(ws_settings.scrub_secrets(traceback.format_exc(), secret_values))
         return INTERNAL_EXIT
+    try:
+        assert proc.stdout is not None
+        with proc.stdout:
+            for line in proc.stdout:
+                log.write(ws_settings.scrub_secrets(line, secret_values))
+                log.flush()
+    finally:
+        returncode = proc.wait()
+    return returncode
 
 
 def _write_diagnosis(

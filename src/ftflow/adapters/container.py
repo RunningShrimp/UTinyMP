@@ -184,6 +184,9 @@ def train_binary() -> str:
     return os.environ.get(ENV_TRAIN_BINARY) or ENGINE_BINARY
 
 
+SECRET_ENV_NAMES = frozenset({"HF_TOKEN", "MODELSCOPE_API_TOKEN", "HUGGING_FACE_HUB_TOKEN"})
+
+
 def _validate_env_name(name: str) -> str:
     if not name or "=" in name or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
         raise FtwError(f"容器环境变量名不合法：{name!r}", code=EXIT_CONFIG)
@@ -194,6 +197,10 @@ def _extra_env_args(opts: ContainerTrainOptions) -> list[str]:
     args: list[str] = []
     for key, value in opts.extra_env:
         _validate_env_name(key)
+        if key in SECRET_ENV_NAMES:
+            raise FtwError(
+                f"机密环境变量 {key} 必须通过 forward_env 仅传变量名", code=EXIT_CONFIG
+            )
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
             raise FtwError(f"容器环境变量 {key} 的值含控制字符", code=EXIT_CONFIG)
         args.extend(["-e", f"{key}={value}"])

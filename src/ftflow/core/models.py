@@ -110,15 +110,7 @@ def _snapshot_stats(snapshot: Path) -> dict[str, Any]:
 
 
 def _pull_env_and_secrets(root: Path | None) -> tuple[dict[str, str], tuple[str, ...]]:
-    env = os.environ.copy()
-    if root is None:
-        return env, ()
-    secret_env, non_secret = settings.hub_env_values(root)
-    for key, value in non_secret:
-        env[key] = value
-    for key, value in secret_env.items():
-        env[key] = value
-    return env, settings.secret_values_for_scrub(root)
+    return settings.merged_hub_env(root)
 
 
 def _require_modelscope_binary(source: str) -> str:

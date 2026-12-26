@@ -1193,3 +1193,160 @@ def test_distill_teacher_and_judge_isolated_and_scrubbed(
         assert outcome.body is None
         assert leaked not in (outcome.error or "")
 
+
+def test_distill_secret_scope_fail_closed_and_parse_judge_scrub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """跨主机、ws_base 为空、provider 不匹配、显式 api_key_env 均 fail-closed；评委回显脱敏。"""
+    from ftflow.core import settings
+    from ftflow.core.workspace import init_workspace
+
+    ws_teacher_key = "sk-ws-teacher-11112222"
+    ws_judge_key = "sk-ws-judge-33334444"
+    monkeypatch.delenv("UNSET_TEACHER_VAR", raising=False)
+
+    # 1) ws_judge base_url 为空 + 显式本地 judge URL → 不泄漏 eval_judge_api_key。
+    ws1 = tmp_path / "ws1"
+    init_workspace(ws1, "ws1")
+    settings.update_settings(
+        ws1,
+        settings.SettingsPatch(
+            distill_teacher=settings.LlmSlotPatch(
+                provider="deepseek",
+                base_url="http://teacher.invalid/v1",
+                model=TEACHER_MODEL,
+                api_key=ws_teacher_key,
+            ),
+            eval_judge=settings.LlmSlotPatch(api_key=ws_judge_key),
+        ),
+    )
+    proj1 = ws1 / "projects" / "demo"
+    proj1.mkdir(parents=True)
+    teacher_no_env = _teacher(judge={"base_url": "http://127.0.0.1:11434/v1"})
+    teacher_no_env.pop("api_key_env", None)
+    _project(
+        proj1,
+        teacher=teacher_no_env,
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    cfg1 = distill.load_teacher(proj1)
+    assert cfg1.verify.judge_secret_key is None
+    assert cfg1.secret_key == ws_teacher_key
+
+    # 2) judge_base_url 为空时不向教师 base_url 发送 eval_judge_api_key。
+    proj2 = ws1 / "projects" / "demo2"
+    proj2.mkdir(parents=True)
+    _project(
+        proj2,
+        teacher=_teacher(api_key_env=None),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    cfg2 = distill.load_teacher(proj2)
+    assert cfg2.verify.judge_secret_key is None
+
+    # 3) Anthropic 评委缺 judge_base_url 时不回退到 Anthropic 教师 base_url。
+    proj3 = ws1 / "projects" / "demo3"
+    proj3.mkdir(parents=True)
+    _project(
+        proj3,
+        teacher=_teacher(
+            provider="anthropic",
+            base_url="http://anth-teacher.invalid",
+            api_key_env=None,
+            pricing={
+                "input_per_million": 1.0,
+                "output_per_million": 1.0,
+                "currency": "USD",
+                "source": "test",
+                "verified_on": "2026-12-26",
+            },
+            judge={"provider": "anthropic"},
+        ),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    cfg3 = distill.load_teacher(proj3)
+    ctx3 = distill.RunContext(
+        project_dir=proj3,
+        cfg=cfg3,
+        prompt=distill._load_prompt(proj3),
+        trace_path=proj3 / "t.jsonl",
+        fixture=None,
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _r: (_ for _ in ()).throw(AssertionError("should not call teacher URL"))
+            )
+        ),
+    )
+    res3 = distill._judge_trace(ctx3, {"input": "q", "content": "a"})
+    assert res3["score"] == 0.0 and "base_url" in res3["reason"]
+
+    # 4) 同 URL 但 override provider 与 ws_judge provider 不一致 → 拒绝携带 ws_judge_key。
+    ws4 = tmp_path / "ws4"
+    init_workspace(ws4, "ws4")
+    settings.update_settings(
+        ws4,
+        settings.SettingsPatch(
+            eval_judge=settings.LlmSlotPatch(
+                provider="anthropic",
+                base_url="http://same-host.invalid",
+                model=JUDGE_MODEL,
+                api_key=ws_judge_key,
+            )
+        ),
+    )
+    proj4 = ws4 / "projects" / "demo"
+    proj4.mkdir(parents=True)
+    _project(
+        proj4,
+        teacher=_teacher(
+            api_key_env="UNSET_TEACHER_VAR",
+            judge={"provider": "openai", "base_url": "http://same-host.invalid"},
+        ),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    cfg4 = distill.load_teacher(proj4)
+    assert cfg4.verify.judge_secret_key is None
+
+    # 5) 显式 api_key_env 未设置时绝不回退工作区 distill_teacher_api_key。
+    settings.update_settings(
+        ws4,
+        settings.SettingsPatch(
+            distill_teacher=settings.LlmSlotPatch(
+                provider="deepseek",
+                base_url="http://teacher.invalid/v1",
+                model=TEACHER_MODEL,
+                api_key=ws_teacher_key,
+            )
+        ),
+    )
+    cfg5 = distill.load_teacher(proj4)
+    assert cfg5.secret_key is None
+    with pytest.raises(FtwError) as exc:
+        distill._check_api_key(cfg5)
+    assert exc.value.code == 2
+
+    # 6) _parse_judge 非 JSON 回显与 JSON reason 强制脱敏。
+    parsed_bad = distill._parse_judge(
+        f"not json Bearer {ws_teacher_key} hf_AbCdEf1234567890",
+        scrub_fn=lambda text: distill._scrub_error(ctx3, text),
+    )
+    assert ws_teacher_key not in parsed_bad["reason"]
+    assert "hf_AbCdEf1234567890" not in parsed_bad["reason"]
+
+

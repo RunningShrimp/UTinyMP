@@ -952,7 +952,10 @@ class LlmChatBackend:
             intent, updates, reply = _parse_llm_payload(self._complete(prompt))
         except Exception as exc:  # ADR-0016 条件 2：任何失败一律降级，不外泄
             base = self._fallback.turn(state, slots, history, user_input)
-            key = _resolve_endpoint_key(self._endpoint)
+            try:
+                key = _resolve_endpoint_key(self._endpoint)
+            except (FtwError, OSError):
+                key = ""
             extra = (key,) if key else ()
             reason = settings.scrub_secrets(str(exc) or "未知错误", extra)
             return replace(base, reply=f"{base.reply}\n（已降级 rule：{reason}）")

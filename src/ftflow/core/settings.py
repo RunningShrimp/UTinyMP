@@ -49,6 +49,8 @@ MODELSCOPE_ENDPOINT_ENV = "MODELSCOPE_ENDPOINT"
 BEARER_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
 SK_TOKEN_RE = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
 HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{8,}")
+HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::(\d{1,5}))?$")
+MAX_PORT = 65535
 
 
 class LlmSlotSettings(BaseModel):
@@ -153,7 +155,7 @@ class SettingsPatch(BaseModel):
 
 @dataclass(frozen=True)
 class EndpointProbe:
-    """连通性探测参数对象（`repr` 隐藏 api_key，避免意外打印泄漏）。"""
+    """连通性探测参数对象（`repr` 隐藏 api_key 与 extra_scrub，避免意外打印泄漏）。"""
 
     slot: str
     provider: str
@@ -161,6 +163,7 @@ class EndpointProbe:
     model: str
     api_key: str = field(default="", repr=False)
     timeout_s: float = PROBE_TIMEOUT_S
+    extra_scrub: tuple[str, ...] = field(default=(), repr=False)
 
 
 def _settings_path(root: Path) -> Path:
@@ -181,8 +184,20 @@ def _validate_text(value: str, label: str) -> str:
     return value.strip()
 
 
+def normalize_base_url(value: str) -> str:
+    """归一化 base_url（小写 scheme/netloc、去尾斜杠），供跨主机比较使用。"""
+    text = value.strip()
+    if not text:
+        return ""
+    parsed = urlparse(text)
+    if not parsed.scheme or not parsed.netloc:
+        return text.rstrip("/")
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
+
+
 def validate_url(value: str, label: str) -> str:
-    """校验 http/https URL（空串表示清空，拒绝控制字符与非 http(s) 协议）。"""
+    """校验 http/https URL（空串表示清空，拒绝控制字符、userinfo 与 query/fragment）。"""
     text = _validate_text(value, label)
     if not text:
         return ""
@@ -191,6 +206,10 @@ def validate_url(value: str, label: str) -> str:
     parsed = urlparse(text)
     if parsed.scheme.lower() not in ALLOWED_URL_SCHEMES or not parsed.netloc:
         raise FtwError(f"{label} 必须是合法的 http/https URL", code=EXIT_CONFIG)
+    if parsed.username is not None or parsed.password is not None:
+        raise FtwError(f"{label} 不能包含 userinfo 凭据", code=EXIT_CONFIG)
+    if parsed.query or parsed.fragment or "?" in text or "#" in text:
+        raise FtwError(f"{label} 不能包含 query 或 fragment", code=EXIT_CONFIG)
     return text
 
 
@@ -202,11 +221,23 @@ def _validate_domain_or_url(value: str, label: str) -> str:
         raise FtwError(f"{label} 不能包含空白字符", code=EXIT_CONFIG)
     if "://" in text:
         return validate_url(text, label)
+    match = HOSTNAME_RE.fullmatch(text)
+    if not match or ".." in text:
+        raise FtwError(f"{label} 必须是合法域名或 http/https URL", code=EXIT_CONFIG)
+    port = match.group(1)
+    if port is not None and not (1 <= int(port) <= MAX_PORT):
+        raise FtwError(f"{label} 端口号超出合法范围", code=EXIT_CONFIG)
     return text
 
 
 def _validate_cache_root(value: str) -> str:
-    return _validate_text(value, "cache_root")
+    text = _validate_text(value, "cache_root")
+    if not text:
+        return ""
+    candidate = Path(text)
+    if not candidate.is_absolute() and not text.startswith("~") and ".." in candidate.parts:
+        raise FtwError("相对 cache_root 不能包含 .. 路径穿越", code=EXIT_CONFIG)
+    return text
 
 
 def mask_secret(value: str) -> str:
@@ -353,6 +384,19 @@ def hub_env_values(root: Path) -> tuple[dict[str, str], tuple[tuple[str, str], .
     if ws_settings.hub.modelscope_domain:
         non_secret.append((MODELSCOPE_ENDPOINT_ENV, ws_settings.hub.modelscope_domain))
     return secret_env, tuple(non_secret)
+
+
+def merged_hub_env(root: Path | None) -> tuple[dict[str, str], tuple[str, ...]]:
+    """合并工作区 hub 凭据/镜像到 os.environ 副本，并返回待脱敏密钥元组。"""
+    env = os.environ.copy()
+    if root is None:
+        return env, ()
+    secret_env, non_secret = hub_env_values(root)
+    for key, value in non_secret:
+        env[key] = value
+    for key, value in secret_env.items():
+        env[key] = value
+    return env, secret_values_for_scrub(root)
 
 
 def resolve_slot(root: Path, slot: str) -> tuple[LlmSlotSettings, str]:
@@ -502,16 +546,14 @@ def update_settings(root: Path, patch: SettingsPatch) -> dict[str, Any]:
         settings_data["cache_root"] = ""
     elif patch.cache_root is not None:
         settings_data["cache_root"] = _validate_cache_root(patch.cache_root)
-    _write_json_atomic(
-        _settings_path(root),
-        WorkspaceSettings.model_validate(settings_data).model_dump(),
-    )
+    validated_settings = WorkspaceSettings.model_validate(settings_data).model_dump()
     if secrets_dirty:
         _write_json_atomic(
             _secrets_path(root),
             WorkspaceSecrets.model_validate(secrets_data).model_dump(),
             mode=SECRETS_MODE,
         )
+    _write_json_atomic(_settings_path(root), validated_settings)
     return public_settings_view(root)
 
 
@@ -540,7 +582,7 @@ def _probe_request_args(req: EndpointProbe) -> tuple[str, dict[str, str], dict[s
 
 
 def probe_endpoint(req: EndpointProbe) -> dict[str, Any]:
-    """探测 LLM 端点连通性（OpenAI / Anthropic）；错误细节强制脱敏。"""
+    """探测 LLM 端点连通性（OpenAI / Anthropic）；错误细节先全量脱敏再截断。"""
     import httpx
 
     validated_url = validate_url(req.base_url, "base_url")
@@ -556,9 +598,10 @@ def probe_endpoint(req: EndpointProbe) -> dict[str, Any]:
             model=model,
             api_key=req.api_key,
             timeout_s=req.timeout_s,
+            extra_scrub=req.extra_scrub,
         )
     )
-    extra = (req.api_key,) if req.api_key else ()
+    extra = tuple(value for value in (req.api_key, *req.extra_scrub) if value)
     started = time.monotonic()
     try:
         response = httpx.post(url, headers=headers, json=body, timeout=req.timeout_s)
