@@ -70,10 +70,27 @@ XLSX_MAX_CELL_BYTES = 1024 * 1024
 XLSX_CONTENT_TYPES_MAX_BYTES = 2 * 1024 * 1024
 XLSX_RELS_MAX_BYTES = 2 * 1024 * 1024
 XLSX_CONTENT_TYPES_NAME = "[content_types].xml"
+XLSX_WORKBOOK_NAME = "xl/workbook.xml"
+XLSX_WORKBOOK_RELS_NAME = "xl/_rels/workbook.xml.rels"
+XLSX_REL_ID_ATTR = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 XLSX_XML_EXTENSIONS = frozenset({".xml", ".rels"})
 XLSX_BINARY_MEDIA_EXTENSIONS = frozenset(
     {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".bin"}
 )
+XLSX_BINARY_PREFIX_SKIP = frozenset(b" \t\r\n\x00\xef\xbb\xbf\xff\xfe")
+XLSX_BINARY_MAGIC_PREFIX_BYTES = 12
+XLSX_EBCDIC_XML_PREFIX = b"\x4c\x6f\xa7\x94"
+XLSX_WIDE_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")
+XLSX_IMAGE_MAGIC: dict[str, tuple[bytes, ...]] = {
+    ".png": (b"\x89PNG\r\n\x1a\n",),
+    ".jpg": (b"\xff\xd8\xff",),
+    ".jpeg": (b"\xff\xd8\xff",),
+    ".gif": (b"GIF87a", b"GIF89a"),
+    ".bmp": (b"BM",),
+    ".ico": (b"\x00\x00\x01\x00",),
+    ".tif": (b"II*\x00", b"MM\x00*"),
+    ".tiff": (b"II*\x00", b"MM\x00*"),
+}
 XLSX_BINARY_REL_TYPES = frozenset(
     {
         "image",
@@ -731,6 +748,15 @@ def _check_xlsx_member_info(info: zipfile.ZipInfo, seen: set[str]) -> str:
     return norm_key
 
 
+def _is_xml_content_type(content_type: str) -> bool:
+    media = content_type.split(";", 1)[0].strip().casefold()
+    return (
+        media.endswith("+xml")
+        or media in ("application/xml", "text/xml")
+        or media.startswith(("application/xml-", "text/xml-"))
+    )
+
+
 def _validate_content_types_xml(data: bytes) -> None:
     try:
         ct_root = ET.fromstring(data)
@@ -738,8 +764,7 @@ def _validate_content_types_xml(data: bytes) -> None:
         raise FtwError(f"xlsx [Content_Types].xml 解析失败：{exc}", code=EXIT_PARSE) from exc
     for elem in ct_root.iter():
         tag = elem.tag.rsplit("}", 1)[-1].casefold()
-        ctype = (elem.attrib.get("ContentType") or "").casefold()
-        if "xml" not in ctype:
+        if not _is_xml_content_type(elem.attrib.get("ContentType") or ""):
             continue
         if tag == "override":
             part = (elem.attrib.get("PartName") or "").strip()
@@ -756,28 +781,135 @@ def _validate_content_types_xml(data: bytes) -> None:
                 )
 
 
-def _validate_rels_xml(data: bytes, name: str) -> None:
+@dataclass
+class _BinaryScanState:
+    ext: str
+    prefix: bytearray
+    magic_checked: bool = False
+    saw_non_ws: bool = False
+
+
+@dataclass
+class _XlsxArchiveState:
+    archive_size: int
+    total_bytes: int = 0
+    workbook_xml: bytes | None = None
+    workbook_rels: dict[str, tuple[str, str | None, str]] | None = None
+
+
+def _reject_binary_xml_prefix(name: str, prefix: bytes) -> None:
+    if prefix.startswith(XLSX_WIDE_BOMS):
+        raise FtwError(f"xlsx 二进制成员含宽字节 BOM：{name}", code=EXIT_PARSE)
+    if prefix.startswith(XLSX_EBCDIC_XML_PREFIX):
+        raise FtwError(f"xlsx 二进制成员含 EBCDIC XML 声明：{name}", code=EXIT_PARSE)
+
+
+def _check_binary_magic(name: str, ext: str, prefix: bytes, *, final: bool) -> bool:
+    if ext == ".webp":
+        if len(prefix) < XLSX_BINARY_MAGIC_PREFIX_BYTES:
+            if final or (len(prefix) >= 4 and prefix[:4] != b"RIFF"):
+                raise FtwError(f"xlsx 图片文件头与扩展名不符：{name}", code=EXIT_PARSE)
+            return False
+        if prefix[:4] != b"RIFF" or prefix[8:12] != b"WEBP":
+            raise FtwError(f"xlsx 图片文件头与扩展名不符：{name}", code=EXIT_PARSE)
+        return True
+    magics = XLSX_IMAGE_MAGIC.get(ext)
+    if magics is None:
+        return True
+    max_len = max(len(magic) for magic in magics)
+    if len(prefix) < max_len:
+        if final or not any(magic.startswith(prefix) for magic in magics):
+            raise FtwError(f"xlsx 图片文件头与扩展名不符：{name}", code=EXIT_PARSE)
+        return False
+    if not any(prefix.startswith(magic) for magic in magics):
+        raise FtwError(f"xlsx 图片文件头与扩展名不符：{name}", code=EXIT_PARSE)
+    return True
+
+
+def _check_binary_chunk(name: str, chunk: bytes, state: _BinaryScanState) -> None:
+    need = XLSX_BINARY_MAGIC_PREFIX_BYTES - len(state.prefix)
+    if need > 0:
+        state.prefix.extend(chunk[:need])
+        prefix = bytes(state.prefix)
+        _reject_binary_xml_prefix(name, prefix)
+        if not state.magic_checked:
+            state.magic_checked = _check_binary_magic(name, state.ext, prefix, final=False)
+    if not state.saw_non_ws:
+        for byte in chunk:
+            if byte in XLSX_BINARY_PREFIX_SKIP:
+                continue
+            state.saw_non_ws = True
+            if byte == 0x3C:
+                raise FtwError(f"xlsx 二进制成员含 XML 起始标记：{name}", code=EXIT_PARSE)
+            break
+
+
+def _flush_binary_state(name: str, state: _BinaryScanState) -> None:
+    prefix = bytes(state.prefix)
+    _reject_binary_xml_prefix(name, prefix)
+    if not state.magic_checked:
+        _check_binary_magic(name, state.ext, prefix, final=True)
+
+
+def _validate_rels_xml(data: bytes, name: str) -> dict[str, tuple[str, str | None, str]]:
     try:
         rels_root = ET.fromstring(data)
     except ET.ParseError as exc:
         raise FtwError(f"xlsx 关系文件解析失败：{name}（{exc}）", code=EXIT_PARSE) from exc
+    parsed: dict[str, tuple[str, str | None, str]] = {}
     for elem in rels_root.iter():
         if elem.tag.rsplit("}", 1)[-1].casefold() != "relationship":
             continue
-        target_mode = (elem.attrib.get("TargetMode") or "").strip().casefold()
-        if target_mode == "external":
-            continue
+        rel_id = (elem.attrib.get("Id") or "").strip()
+        raw_mode = elem.attrib.get("TargetMode")
+        if raw_mode is not None and raw_mode not in ("Internal", "External"):
+            raise FtwError(f"xlsx 关系文件 {name} 含非法 TargetMode：{raw_mode!r}", code=EXIT_PARSE)
+        rel_type = (elem.attrib.get("Type") or "").strip().rstrip("/").rsplit("/", 1)[-1].casefold()
         raw_target = (elem.attrib.get("Target") or "").strip()
+        if rel_id and rel_id in parsed:
+            raise FtwError(f"xlsx 关系文件 {name} 含重复关系 ID：{rel_id!r}", code=EXIT_PARSE)
+        if raw_mode == "External":
+            if rel_type != "hyperlink":
+                raise FtwError(
+                    f"xlsx 关系文件 {name} 禁止非超链接使用外部目标：{rel_type!r}", code=EXIT_PARSE
+                )
+            if rel_id:
+                parsed[rel_id] = (rel_type, raw_mode, raw_target)
+            continue
         cleaned = unquote(raw_target.split("#", 1)[0].split("?", 1)[0]).strip()
         if not cleaned or "\x00" in cleaned or "\\" in cleaned or urlsplit(cleaned).scheme:
             raise FtwError(f"xlsx 关系文件 {name} 含非法目标：{raw_target!r}", code=EXIT_PARSE)
-        rel_type = (elem.attrib.get("Type") or "").strip().rstrip("/").rsplit("/", 1)[-1].casefold()
-        if rel_type in XLSX_BINARY_REL_TYPES:
+        if rel_type not in XLSX_BINARY_REL_TYPES:
+            if posixpath.splitext(cleaned)[1].casefold() not in XLSX_XML_EXTENSIONS:
+                raise FtwError(
+                    f"xlsx 关系文件 {name} 指向非 .xml/.rels 目标：{raw_target!r}", code=EXIT_PARSE
+                )
+        if rel_id:
+            parsed[rel_id] = (rel_type, raw_mode, cleaned)
+    return parsed
+
+
+def _validate_workbook_sheets(
+    workbook_data: bytes, workbook_rels: dict[str, tuple[str, str | None, str]]
+) -> None:
+    try:
+        wb_root = ET.fromstring(workbook_data)
+    except ET.ParseError as exc:
+        raise FtwError(f"xlsx xl/workbook.xml 解析失败：{exc}", code=EXIT_PARSE) from exc
+    for elem in wb_root.iter():
+        if elem.tag.rsplit("}", 1)[-1].casefold() != "sheet":
             continue
-        if posixpath.splitext(cleaned)[1].casefold() not in XLSX_XML_EXTENSIONS:
-            raise FtwError(
-                f"xlsx 关系文件 {name} 指向非 .xml/.rels 目标：{raw_target!r}", code=EXIT_PARSE
-            )
+        rid = (elem.attrib.get(XLSX_REL_ID_ATTR) or "").strip()
+        entry = workbook_rels.get(rid)
+        if entry is None:
+            raise FtwError(f"xlsx 工作表引用了不存在的关系：{rid!r}", code=EXIT_PARSE)
+        rel_type, raw_mode, target = entry
+        if (
+            raw_mode == "External"
+            or rel_type != "worksheet"
+            or posixpath.splitext(target)[1].casefold() != ".xml"
+        ):
+            raise FtwError(f"xlsx 工作表关系目标不合法：{rid!r} -> {target!r}", code=EXIT_PARSE)
 
 
 def _check_xlsx_stream_limits(
@@ -805,28 +937,43 @@ def _should_scan_xlsx_xml(info: zipfile.ZipInfo, norm_key: str) -> bool:
     return ext not in XLSX_BINARY_MEDIA_EXTENSIONS
 
 
+def _xlsx_meta_limit(info: zipfile.ZipInfo, norm_key: str) -> int:
+    if norm_key == XLSX_CONTENT_TYPES_NAME:
+        return XLSX_CONTENT_TYPES_MAX_BYTES
+    if not info.is_dir() and (norm_key.endswith(".rels") or norm_key == XLSX_WORKBOOK_NAME):
+        return XLSX_RELS_MAX_BYTES
+    return 0
+
+
+def _finalize_xlsx_meta(name: str, norm_key: str, data: bytes, state: _XlsxArchiveState) -> None:
+    if norm_key == XLSX_CONTENT_TYPES_NAME:
+        _validate_content_types_xml(data)
+    elif norm_key == XLSX_WORKBOOK_NAME:
+        state.workbook_xml = data
+    else:
+        parsed_rels = _validate_rels_xml(data, name)
+        if norm_key == XLSX_WORKBOOK_RELS_NAME:
+            state.workbook_rels = parsed_rels
+
+
 def _stream_validate_xlsx_member(
-    zf: zipfile.ZipFile,
-    info: zipfile.ZipInfo,
-    archive_size: int,
-    total_bytes: int,
-) -> int:
+    zf: zipfile.ZipFile, info: zipfile.ZipInfo, state: _XlsxArchiveState
+) -> None:
     name = info.filename
     norm_key = posixpath.normpath(name).casefold()
-    is_content_types = norm_key == XLSX_CONTENT_TYPES_NAME
-    is_rels = not info.is_dir() and norm_key.endswith(".rels")
-    meta_limit = (
-        XLSX_CONTENT_TYPES_MAX_BYTES
-        if is_content_types
-        else (XLSX_RELS_MAX_BYTES if is_rels else 0)
-    )
+    meta_limit = _xlsx_meta_limit(info, norm_key)
     meta_buf = bytearray() if meta_limit > 0 else None
     xml_state = (
         _XmlScanState(bytearray(), b"", "", codecs.getincrementaldecoder("utf-8")())
         if _should_scan_xlsx_xml(info, norm_key)
         else None
     )
-    ratio_denom = max(min(info.compress_size, archive_size), 1)
+    bin_state = (
+        _BinaryScanState(posixpath.splitext(norm_key)[1].casefold(), bytearray())
+        if not info.is_dir() and xml_state is None
+        else None
+    )
+    ratio_denom = max(min(info.compress_size, state.archive_size), 1)
     member_bytes = 0
     with zf.open(info, "r") as member:
         while True:
@@ -834,22 +981,22 @@ def _stream_validate_xlsx_member(
             if not chunk:
                 break
             member_bytes += len(chunk)
-            total_bytes += len(chunk)
-            _check_xlsx_stream_limits(name, member_bytes, total_bytes, ratio_denom)
+            state.total_bytes += len(chunk)
+            _check_xlsx_stream_limits(name, member_bytes, state.total_bytes, ratio_denom)
             if xml_state is not None:
                 _check_xml_chunk(name, chunk, xml_state)
+            elif bin_state is not None:
+                _check_binary_chunk(name, chunk, bin_state)
             if meta_buf is not None:
                 if len(meta_buf) + len(chunk) > meta_limit:
                     raise FtwError(f"xlsx 元数据 XML 体积超过上限：{name}", code=EXIT_PARSE)
                 meta_buf.extend(chunk)
     if xml_state is not None:
         _flush_xml_state(name, xml_state)
+    elif bin_state is not None:
+        _flush_binary_state(name, bin_state)
     if meta_buf is not None:
-        if is_content_types:
-            _validate_content_types_xml(bytes(meta_buf))
-        else:
-            _validate_rels_xml(bytes(meta_buf), name)
-    return total_bytes
+        _finalize_xlsx_meta(name, norm_key, bytes(meta_buf), state)
 
 
 def _validate_xlsx_archive(path: Path) -> None:
@@ -860,7 +1007,7 @@ def _validate_xlsx_archive(path: Path) -> None:
             code=EXIT_PARSE,
             hint="请上传标准 .xlsx 工作簿文件",
         )
-    archive_size = max(path.stat().st_size, 1)
+    state = _XlsxArchiveState(archive_size=max(path.stat().st_size, 1))
     try:
         with zipfile.ZipFile(path, "r") as zf:
             infos = zf.infolist()
@@ -868,13 +1015,14 @@ def _validate_xlsx_archive(path: Path) -> None:
                 raise FtwError(f"xlsx 成员数超过上限（{XLSX_MAX_MEMBERS}）", code=EXIT_PARSE)
             seen: set[str] = set()
             total_header_bytes = 0
-            total_bytes = 0
             for info in infos:
                 _check_xlsx_member_info(info, seen)
                 total_header_bytes += max(info.file_size, 0)
                 if total_header_bytes > XLSX_MAX_UNCOMPRESSED_BYTES:
                     raise FtwError("xlsx 成员声明总体积超过上限", code=EXIT_PARSE)
-                total_bytes = _stream_validate_xlsx_member(zf, info, archive_size, total_bytes)
+                _stream_validate_xlsx_member(zf, info, state)
+        if state.workbook_xml is not None:
+            _validate_workbook_sheets(state.workbook_xml, state.workbook_rels or {})
     except FtwError:
         raise
     except (

@@ -852,3 +852,147 @@ def test_xlsx_rels_target_bypass_blocked_and_benign_media_hyperlink_allowed(
     report = importer.run_import(proj, benign)
     assert report["status"] == "imported"
     assert report["rows"] == 3
+
+
+def test_xlsx_layer1_layer2_binary_magic_target_mode_and_workbook_crosscheck(
+    tmp_path: Path,
+) -> None:
+    _ws, proj = _make_workspace(tmp_path)
+    base = _save_minimal_xlsx(
+        tmp_path / "base.xlsx",
+        {"Sheet1": [["prompt", "response"], ["q1", "a1"], ["q2", "a2"], ["q3", "a3"]]},
+    )
+
+    # 1) TargetMode 空格/小写绕过 & 非超链接使用 External 均须拒绝。
+    mode_cases = [
+        (
+            "mode_space_ext.xlsx",
+            '<Relationship Id="rId90" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+            'Target="/xl/sheet1.bin" TargetMode=" External "/>',
+            None,
+            {"xl/sheet1.bin": b"HP LaserJet\x00\x01\x02"},
+        ),
+        (
+            "mode_lower_ext.xlsx",
+            '<Relationship Id="rId90" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+            'Target="/xl/sheet1.bin" TargetMode="external"/>',
+            None,
+            {"xl/sheet1.bin": b"HP LaserJet\x00\x01\x02"},
+        ),
+        (
+            "mode_ws_external.xlsx",
+            '<Relationship Id="rId90" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            'Target="https://evil.example/s.xml" TargetMode="External"/>',
+            None,
+            {},
+        ),
+    ]
+    for fname, rel_xml, replace_target, files in mode_cases:
+        crafted = _rewrite_workbook_rels_xlsx(
+            tmp_path / fname,
+            base,
+            extra_rels=rel_xml,
+            replace_sheet_target=replace_target,
+            extra_files=files,
+        )
+        with pytest.raises(FtwError) as p_err:
+            importer.preview_upload(crafted)
+        assert p_err.value.code == EXIT_PARSE, f"preview failed to reject {fname}"
+        with pytest.raises(FtwError) as i_err:
+            importer.run_import(proj, crafted)
+        assert i_err.value.code == EXIT_PARSE, f"import failed to reject {fname}"
+
+    # 2) image/printerSettings 伪造 XML / 假 PNG / 跨 64 KiB 填充 / BOM-less UTF-16 / EBCDIC。
+    img_rel = (
+        '<Relationship Id="rId91" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+        'Target="{target}"/>'
+    )
+    ps_rel = (
+        '<Relationship Id="rId92" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/printerSettings" '
+        'Target="{target}"/>'
+    )
+    spoof_cases = [
+        ("img_bin_xml.xlsx", img_rel.format(target="sheet1.bin"), {"xl/sheet1.bin": b"<a/>"}),
+        ("img_fake_png.xlsx", img_rel.format(target="sheet1.png"), {"xl/sheet1.png": b"<a/>"}),
+        ("img_trunc_png.xlsx", img_rel.format(target="t.png"), {"xl/t.png": b"\x89PNG"}),
+        ("img_bad_webp.xlsx", img_rel.format(target="bad.webp"), {"xl/bad.webp": b"RIFF0000AVI "}),
+        ("ps_plain_xml.xlsx", ps_rel.format(target="sheet1.bin"), {"xl/sheet1.bin": b"<x/>"}),
+        (
+            "ps_pad_1k_dtd.xlsx",
+            ps_rel.format(target="sheet1.bin"),
+            {"xl/sheet1.bin": b" " * 1024 + b"<!DOCTYPE x><x/>"},
+        ),
+        (
+            "ps_pad_70k_xml.xlsx",
+            ps_rel.format(target="sheet1.bin"),
+            {"xl/sheet1.bin": b" " * 70_000 + b'<?xml version="1.0"?><x/>'},
+        ),
+        ("ps_utf16_nolbom.xlsx", ps_rel.format(target="sheet1.bin"), {"xl/sheet1.bin": b"<\x00"}),
+        (
+            "ps_ebcdic_xml.xlsx",
+            ps_rel.format(target="sheet1.bin"),
+            {"xl/sheet1.bin": b"\x4c\x6f\xa7\x94\x00"},
+        ),
+    ]
+    for fname, rel_xml, files in spoof_cases:
+        crafted = _rewrite_workbook_rels_xlsx(
+            tmp_path / fname, base, extra_rels=rel_xml, extra_files=files
+        )
+        with pytest.raises(FtwError) as p_err:
+            importer.preview_upload(crafted)
+        assert p_err.value.code == EXIT_PARSE, f"preview failed to reject {fname}"
+        with pytest.raises(FtwError) as i_err:
+            importer.run_import(proj, crafted)
+        assert i_err.value.code == EXIT_PARSE, f"import failed to reject {fname}"
+
+    # 3) workbook <sheet r:id> 改为合法二进制 PNG / 非 worksheet 时须被交叉核验拒绝。
+    sheet_swap = _rewrite_workbook_rels_xlsx(
+        tmp_path / "sheet_to_image.xlsx",
+        base,
+        replace_sheet_target="media/image1.png",
+        extra_files={"xl/media/image1.png": b"\x89PNG\r\n\x1a\n" + b"\x00" * 16},
+    )
+    with pytest.raises(FtwError) as sw_err:
+        importer.preview_upload(sheet_swap)
+    assert sw_err.value.code == EXIT_PARSE
+
+    # 4) 合法工作簿：真 PNG、二进制 printerSettings 与 External 超链接须正常通过。
+    benign_rels = (
+        '<Relationship Id="rId90" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+        'Target="media/image1.png"/>'
+        '<Relationship Id="rId91" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/printerSettings" '
+        'Target="printerSettings/printerSettings1.bin"/>'
+        '<Relationship Id="rId92" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+        'Target="https://example.com/help" TargetMode="External"/>'
+    )
+    benign = _rewrite_workbook_rels_xlsx(
+        tmp_path / "benign_full.xlsx",
+        base,
+        extra_rels=benign_rels,
+        extra_files={
+            "xl/media/image1.png": b"\x89PNG\r\n\x1a\n" + b"\x00" * 16,
+            "xl/printerSettings/printerSettings1.bin": b"HP LaserJet\x00\x01\x02",
+        },
+        extra_content_types=(
+            '<Default Extension="png" ContentType="image/png"/>'
+            '<Default Extension="bin" '
+            'ContentType="application/vnd.openxmlformats-officedocument.'
+            'spreadsheetml.printerSettings"/>'
+        ),
+    )
+    preview = importer.preview_upload(benign)
+    assert preview["selected_sheet"] == "Sheet1"
+    assert preview["sample_count"] == 3
+    report = importer.run_import(proj, benign)
+    assert report["status"] == "imported"
+    assert report["rows"] == 3
