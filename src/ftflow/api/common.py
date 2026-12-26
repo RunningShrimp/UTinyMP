@@ -340,25 +340,31 @@ def project_names(root: Path) -> list[str]:
     base = root / "projects"
     if not base.is_dir():
         return []
-    return sorted(path.parent.name for path in base.glob("*/project.yaml"))
+    return sorted(
+        path.parent.name
+        for path in base.glob("*/project.yaml")
+        if not path.parent.name.startswith(".")
+    )
 
 
-def raw_metadata(path: Path) -> tuple[str | None, str | None]:
-    """从原始 YAML 取 version/goal：校验没过时元数据往往还在，丢掉可惜。"""
+def raw_metadata(path: Path) -> tuple[str | None, str | None, str | None]:
+    """从原始 YAML 取 version/goal/display_name：校验没过时元数据往往还在，丢掉可惜。"""
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError):
-        return None, None
+        return None, None, None
     if not isinstance(raw, dict):
-        return None, None
+        return None, None, None
     metadata = raw.get("metadata")
     if not isinstance(metadata, dict):
-        return None, None
+        return None, None, None
     version = metadata.get("version")
     goal = metadata.get("goal")
+    display_name = metadata.get("display_name")
     return (
         version if isinstance(version, str) else None,
         goal if isinstance(goal, str) else None,
+        display_name if isinstance(display_name, str) else None,
     )
 
 
@@ -366,9 +372,10 @@ def project_summary(root: Path, name: str) -> dict[str, Any]:
     """列表用的摘要：不带完整 Spec，响应大小才不会随工程数线性膨胀。"""
     path = root / "projects" / name / "project.yaml"
     _, errors = load_project(path)
-    version, goal = raw_metadata(path)
+    version, goal, display_name = raw_metadata(path)
     return {
         "name": name,
+        "display_name": display_name,
         "valid": not errors,
         "version": version,
         "goal": goal,

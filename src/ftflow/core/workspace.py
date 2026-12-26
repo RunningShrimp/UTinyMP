@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -175,32 +176,28 @@ def _record_git_failure(path: Path, stage: str, reason: str) -> None:
         pass  # 连提示文件都写不了时不再抛错：生成流程不能因记录失败而中断
 
 
-def _build_project(
-    target: Path,
-    name: str,
-    goal: str | None,
-    model: str | None,
-    brief: Mapping[str, Any] | None = None,
-    *,
-    method: str | None = None,
-    auto_method: bool = False,
-) -> None:
-    """在 target 下写出工程骨架、校验 Spec，并 git init + 首个 commit。"""
-    template = TEMPLATE_YAML.read_text(encoding="utf-8").replace("__MODEL__", DEFAULT_MODEL)
-    spec = yaml.safe_load(template)
-    spec["metadata"]["name"] = name
-    spec["metadata"]["generated_by"] = f"ftflow-{ftflow.__version__}"
-    spec["metadata"]["goal"] = goal or "未填写：改 project.yaml 的 metadata.goal，再重新生成"
-    if model:
-        spec["model"]["id"] = model
-    chosen_method = method
-    if chosen_method is None and auto_method and platform.system() == "Darwin":
+@dataclass(frozen=True)
+class NewProjectOptions:
+    """new_project 可选参数对象（AGENTS §4 #2：收敛至 <= 5 参数）。"""
+
+    brief: Mapping[str, Any] | None = None
+    method: str | None = None
+    auto_method: bool = False
+    display_name: str | None = None
+
+
+def _apply_spec_options(spec: dict[str, Any], opts: NewProjectOptions) -> dict[str, Any]:
+    """把可选 display_name、method 与任务简报写入初始 spec 字典。"""
+    if opts.display_name is not None:
+        spec["metadata"]["display_name"] = opts.display_name
+    chosen_method = opts.method
+    if chosen_method is None and opts.auto_method and platform.system() == "Darwin":
         chosen_method = "lora"
     if chosen_method:
         steps = spec.get("training", {}).get("steps")
         if isinstance(steps, list) and steps and isinstance(steps[0], dict):
             steps[0]["method"] = chosen_method
-    if isinstance(brief, Mapping) and brief:
+    if isinstance(opts.brief, Mapping) and opts.brief:
         # 简报是确认后的第一份事实源（ADR-0015）：对话流生成的工程要写进 Spec
         # （§3.2 Spec 唯一事实源、T-M1-19 验收：project.yaml 含 /task/brief）。
         # 按 Pydantic 字段序把 task 段插在 metadata 之后，YAML 可读。
@@ -208,8 +205,29 @@ def _build_project(
         for key, value in spec.items():
             ordered[key] = value
             if key == "metadata":
-                ordered["task"] = {"brief": dict(brief)}
-        spec = ordered
+                ordered["task"] = {"brief": dict(opts.brief)}
+        return ordered
+    return spec
+
+
+def _build_project(
+    target: Path,
+    name: str,
+    goal: str | None,
+    model: str | None,
+    *,
+    options: NewProjectOptions | None = None,
+) -> None:
+    """在 target 下写出工程骨架、校验 Spec，并 git init + 首个 commit。"""
+    opts = options or NewProjectOptions()
+    template = TEMPLATE_YAML.read_text(encoding="utf-8").replace("__MODEL__", DEFAULT_MODEL)
+    spec = yaml.safe_load(template)
+    spec["metadata"]["name"] = name
+    spec["metadata"]["generated_by"] = f"ftflow-{ftflow.__version__}"
+    spec["metadata"]["goal"] = goal or "未填写：改 project.yaml 的 metadata.goal，再重新生成"
+    if model:
+        spec["model"]["id"] = model
+    spec = _apply_spec_options(spec, opts)
 
     for rel in PROJECT_DIRS:
         (target / rel).mkdir(parents=True, exist_ok=True)
@@ -236,16 +254,13 @@ def new_project(
     name: str,
     goal: str | None,
     model: str | None,
-    brief: Mapping[str, Any] | None = None,
     *,
-    method: str | None = None,
-    auto_method: bool = False,
+    options: NewProjectOptions | None = None,
 ) -> Path:
     """按模板生成可独立运行的工程并 git init；已存在则拒绝，不覆盖。
 
     先在临时目录里造好再原子改名，任何一步失败都不留半成品工程（US-GEN-001）。
-    brief 是确认后的任务简报（ADR-0015）：给了就写进 /task/brief（§3.2）。
-    auto_method=True 且未显式指定 method 时，macOS（无 CUDA/bitsandbytes）自动选 lora。
+    options 承载可选 brief / method / auto_method / display_name。
     """
     validate_project_name(name)
     projects_dir = root / "projects"
@@ -256,9 +271,7 @@ def new_project(
     temp = projects_dir / f"{TEMP_PROJECT_PREFIX}{name}-{os.getpid()}"
     _cleanup_temp(temp, projects_dir)
     try:
-        _build_project(
-            temp, name, goal, model, brief=brief, method=method, auto_method=auto_method
-        )
+        _build_project(temp, name, goal, model, options=options)
         os.replace(temp, target)
     except BaseException:
         _cleanup_temp(temp, projects_dir)

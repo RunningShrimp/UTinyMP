@@ -419,6 +419,19 @@
           "title": "Name",
           "type": "string"
         },
+        "display_name": {
+          "anyOf": [
+            {
+              "maxLength": 80,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Display Name"
+        },
         "version": {
           "default": "0.1.0",
           "title": "Version",

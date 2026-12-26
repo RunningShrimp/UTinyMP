@@ -108,3 +108,29 @@ def update_record(root: Path, name: str, **fields: Any) -> dict[str, Any]:
     payload["projects"] = kept
     write_registry(root, payload)
     return record
+
+
+def remove_record(root: Path, name: str) -> dict[str, Any] | None:
+    """移除指定工程的登记记录并返回原条目；不存在时返回 None 且不写盘。"""
+    if not registry_path(root).is_file():
+        return None
+    payload = read_registry(root)
+    records = [item for item in payload.get("projects", []) if isinstance(item, dict)]
+    removed = next((item for item in records if item.get("name") == name), None)
+    if removed is None:
+        return None
+    payload["projects"] = [item for item in records if item.get("name") != name]
+    write_registry(root, payload)
+    return removed
+
+
+def restore_record(root: Path, record: dict[str, Any]) -> dict[str, Any]:
+    """原样恢复一条登记记录（替换同名旧条目）。"""
+    name = str(record.get("name") or "")
+    payload = read_registry(root)
+    records = [item for item in payload.get("projects", []) if isinstance(item, dict)]
+    kept = [item for item in records if item.get("name") != name]
+    kept.append(dict(record))
+    payload["projects"] = kept
+    write_registry(root, payload)
+    return dict(record)

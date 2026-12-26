@@ -814,8 +814,13 @@ def _code_generate(
     # 简报写进工程 Spec（/task/brief，ADR-0015 + T-M1-19 验收）；形状由
     # load_project 的 TaskBrief 校验兜底，非法映射会在生成时报错。
     workspace.new_project(
-        workspace_root, params.project, goal, model_id,
-        brief=dict(brief) if isinstance(brief, Mapping) and brief else None,
+        workspace_root,
+        params.project,
+        goal,
+        model_id,
+        options=workspace.NewProjectOptions(
+            brief=dict(brief) if isinstance(brief, Mapping) and brief else None
+        ),
     )
     jobs.idempotency_claim(
         workspace_root, scope, params.idempotency_key, fingerprint=fingerprint

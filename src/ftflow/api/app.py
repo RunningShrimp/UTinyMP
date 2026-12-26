@@ -25,6 +25,7 @@ from ftflow.api import (
     routes_code,
     routes_data,
     routes_doctor,
+    routes_lifecycle,
     routes_ops,
     routes_playground,
     routes_projects,
@@ -312,6 +313,7 @@ def create_app(
     _register_chat_job_listener()
 
     for builder in (
+        routes_lifecycle.build_router,
         routes_projects.build_router,
         routes_settings.build_router,
         routes_doctor.build_router,

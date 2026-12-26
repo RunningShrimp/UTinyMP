@@ -340,6 +340,7 @@ def _notify_job_listeners(root: Path, cid: str, job_id: str, status: str) -> Non
 
 
 # 09 §1 建表语句逐字落地；DDL 的唯一出处是 09-contracts.md，改表先改 09 再同步这里。
+# ADR-0025：新增可空归档列 archived_at / trash_id，老库通过 _ensure_columns 原地迁移。
 CONVERSATIONS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
     id          TEXT PRIMARY KEY,            -- conv-<yyyymmdd-HHMMSS>-<hex4>，生成式同 jobs.next_id
@@ -352,7 +353,9 @@ CREATE TABLE IF NOT EXISTS conversations (
     job_id      TEXT,                        -- 训练主 Job；会话不拥有进程（§3.5 #1）
     brief_json  TEXT,                        -- 简报草稿（task.brief 形状），确认前可变
     created_at  TEXT NOT NULL,
-    updated_at  TEXT NOT NULL
+    updated_at  TEXT NOT NULL,
+    archived_at TEXT,
+    trash_id    TEXT
 )
 """
 
@@ -420,11 +423,14 @@ CONVERSATIONS_JOB_INDEX_SCHEMA = (
 CONVERSATIONS_UPDATED_INDEX_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_conversations_updated_at ON conversations (updated_at);"
 )
+CONVERSATIONS_PROJECT_INDEX_SCHEMA = (
+    "CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations (project, archived_at);"
+)
 
 CHAT_SCHEMA_STATEMENTS = (
-    CONVERSATIONS_SCHEMA,
     CONVERSATIONS_JOB_INDEX_SCHEMA,
     CONVERSATIONS_UPDATED_INDEX_SCHEMA,
+    CONVERSATIONS_PROJECT_INDEX_SCHEMA,
     MESSAGES_SCHEMA,
     MESSAGES_INDEX_SCHEMA,
     APPROVALS_SCHEMA,
@@ -515,6 +521,15 @@ def init_store(root: Path) -> None:
     connection.close()
 
 
+def _ensure_columns(connection: sqlite3.Connection) -> None:
+    """按 PRAGMA table_info 补齐老库缺失的归档列（须在建索引之前执行）。"""
+    existing = {row["name"] for row in connection.execute("PRAGMA table_info(conversations)")}
+    if "archived_at" not in existing:
+        connection.execute("ALTER TABLE conversations ADD COLUMN archived_at TEXT")
+    if "trash_id" not in existing:
+        connection.execute("ALTER TABLE conversations ADD COLUMN trash_id TEXT")
+
+
 def _connect(root: Path) -> sqlite3.Connection:
     path = store_path(root)
     resolved = path.resolve()
@@ -532,6 +547,8 @@ def _connect(root: Path) -> sqlite3.Connection:
             with _CHAT_INIT_LOCK:
                 if resolved not in _INITIALIZED_CHAT_DBS:
                     connection.execute("PRAGMA journal_mode=WAL")
+                    connection.execute(CONVERSATIONS_SCHEMA)
+                    _ensure_columns(connection)
                     for statement in CHAT_SCHEMA_STATEMENTS:
                         connection.execute(statement)
                     _INITIALIZED_CHAT_DBS.add(resolved)
@@ -581,7 +598,9 @@ def _load_json(text: str, what: str) -> Any:
 
 
 def _conversation_row(connection: sqlite3.Connection, cid: str) -> sqlite3.Row:
-    row = connection.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
+    row = connection.execute(
+        "SELECT * FROM conversations WHERE id = ? AND archived_at IS NULL", (cid,)
+    ).fetchone()
     if row is None:
         raise FtwError(
             f"会话不存在：{cid}",
@@ -611,7 +630,9 @@ def _to_conversation(row: sqlite3.Row) -> Conversation:
 def get_conversation(root: Path, cid: str) -> Conversation:
     connection = _connect(root)
     try:
-        row = connection.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
+        row = connection.execute(
+            "SELECT * FROM conversations WHERE id = ? AND archived_at IS NULL", (cid,)
+        ).fetchone()
     finally:
         connection.close()
     if row is None:
@@ -624,15 +645,20 @@ def get_conversation(root: Path, cid: str) -> Conversation:
 
 
 def list_conversations(
-    root: Path, *, limit: int = 50, ascending: bool = False
+    root: Path,
+    *,
+    limit: int = 50,
+    ascending: bool = False,
+    include_archived: bool = False,
 ) -> list[Conversation]:
-    """只读列出会话摘要（默认按 updated_at 倒序）；库不存在时返回空表。"""
+    """只读列出会话摘要（默认按 updated_at 倒序并隐藏已归档）；库不存在时返回空表。"""
     if not store_path(root).is_file():
         return []
+    where_sql = "" if include_archived else " WHERE archived_at IS NULL"
     order_sql = (
-        "SELECT * FROM conversations ORDER BY updated_at ASC, id ASC LIMIT ?"
+        f"SELECT * FROM conversations{where_sql} ORDER BY updated_at ASC, id ASC LIMIT ?"
         if ascending
-        else "SELECT * FROM conversations ORDER BY updated_at DESC, id DESC LIMIT ?"
+        else f"SELECT * FROM conversations{where_sql} ORDER BY updated_at DESC, id DESC LIMIT ?"
     )
     connection = _connect(root)
     try:
@@ -1201,12 +1227,48 @@ def list_approvals(
 
 
 def _conversation_by_job(connection: sqlite3.Connection, job_id: str) -> sqlite3.Row | None:
-    """按 job_id 反查会话（09 §1 job_id=训练主 Job）；多行时取最近更新的一个。"""
+    """按 job_id 反查未归档会话（09 §1 job_id=训练主 Job）；多行时取最近更新的一个。"""
     return connection.execute(
-        "SELECT * FROM conversations WHERE job_id = ?"
+        "SELECT * FROM conversations WHERE job_id = ? AND archived_at IS NULL"
         " ORDER BY updated_at DESC, id DESC LIMIT 1",
         (job_id,),
     ).fetchone()
+
+
+def archive_project_conversations(
+    root: Path, project: str, trash_id: str, archived_at: str
+) -> int:
+    """把指定工程尚未归档的会话标为已归档，绑定 trash_id。"""
+    if not store_path(root).is_file():
+        return 0
+    return _write(
+        root,
+        "UPDATE conversations SET archived_at = ?, trash_id = ?"
+        " WHERE project = ? AND archived_at IS NULL",
+        (archived_at, trash_id, project),
+    )
+
+
+def restore_project_conversations(root: Path, trash_id: str) -> int:
+    """按 trash_id 恢复归档会话。"""
+    if not store_path(root).is_file():
+        return 0
+    return _write(
+        root,
+        "UPDATE conversations SET archived_at = NULL, trash_id = NULL WHERE trash_id = ?",
+        (trash_id,),
+    )
+
+
+def mark_project_conversations_purged(root: Path, trash_id: str) -> int:
+    """彻底删除回收站时解除 trash_id 绑定，保留 archived_at 防止同 slug 复活。"""
+    if not store_path(root).is_file():
+        return 0
+    return _write(
+        root,
+        "UPDATE conversations SET trash_id = NULL WHERE trash_id = ?",
+        (trash_id,),
+    )
 
 
 def _job_stage_reported(connection: sqlite3.Connection, cid: str, job_id: str, status: str) -> bool:

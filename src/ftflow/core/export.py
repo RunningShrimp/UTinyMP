@@ -59,8 +59,8 @@ class ExportResult:
         }
 
 
-def _excluded(rel: Path) -> bool:
-    """相对路径是否该被排除出交付包。"""
+def is_excluded(rel: Path) -> bool:
+    """相对路径是否该被排除出交付包或克隆骨架。"""
     if rel.parts and rel.parts[0] in EXCLUDED_DIRS:
         return True
     if any(part in EXCLUDED_DIRS for part in rel.parts[:-1]):
@@ -69,6 +69,11 @@ def _excluded(rel: Path) -> bool:
     if any(text == prefix or text.startswith(f"{prefix}/") for prefix in EXCLUDED_PREFIXES):
         return True
     return any(rel.match(pattern) for pattern in EXCLUDED_PATTERNS)
+
+
+def _excluded(rel: Path) -> bool:
+    """向后兼容内部别名，复用 is_excluded。"""
+    return is_excluded(rel)
 
 
 def export_project(project_dir: Path, target: Path) -> ExportResult:

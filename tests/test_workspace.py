@@ -273,7 +273,13 @@ def test_new_project_generated_by_auto_method_and_paths_reexports(
     root = tmp_path / "ws"
     init_workspace(root, "ws")
     monkeypatch.setattr(workspace.platform, "system", lambda: "Darwin")
-    project = new_project(root, "mac-demo", "本机冒烟", None, auto_method=True)
+    project = new_project(
+        root,
+        "mac-demo",
+        "本机冒烟",
+        None,
+        options=workspace.NewProjectOptions(auto_method=True),
+    )
     spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
     assert spec["metadata"]["generated_by"] == f"ftflow-{ftflow.__version__}"
     assert spec["training"]["steps"][0]["method"] == "lora"

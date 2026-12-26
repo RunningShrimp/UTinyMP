@@ -1331,6 +1331,8 @@ def _latest_checkpoint(project_dir: Path, run_dir: Path | None) -> Path | None:
     best: tuple[int, Path] | None = None
     for base in bases:
         for entry in sorted(base.glob("checkpoint-*")):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
             number = _step_number(entry.name)
             if number is None:
                 continue

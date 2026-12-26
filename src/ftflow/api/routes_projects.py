@@ -44,7 +44,7 @@ from ftflow.api.common import (
     sse_frame,
     target_failure,
 )
-from ftflow.core import audit, generator, hardware, jobs, logs, runner, workspace
+from ftflow.core import audit, generator, hardware, jobs, lifecycle, logs, runner, workspace
 from ftflow.core.errors import (
     EXIT_CONCURRENT,
     EXIT_CONFIG,
@@ -57,9 +57,10 @@ from ftflow.supervisor import service
 
 
 class CreateProjectRequest(BaseModel):
-    """Web 零代码新建工程（ADR-0022 §1）。"""
+    """Web 零代码新建工程（ADR-0022 §1 / ADR-0025）。"""
 
-    name: str
+    name: str | None = None
+    display_name: str | None = Field(default=None, max_length=80)
     goal: str | None = Field(default=None, max_length=500)
     base_model: str | None = Field(default=None, max_length=256)
     task: Literal["sft"] = "sft"
@@ -143,6 +144,114 @@ async def stream_log(root: Path, job_id: str, log_path: Path) -> AsyncIterator[s
         await asyncio.sleep(LOG_POLL_SECONDS)
 
 
+def _parse_create_request(
+    payload: CreateProjectRequest, request: Request
+) -> tuple[str | None, str | None, str] | JSONResponse:
+    """校验新建参数，返回 (explicit_slug, clean_display_name, idempotency_scope)。"""
+    clean_display: str | None = None
+    if payload.display_name is not None:
+        if not payload.display_name.strip():
+            return problem_response(request, 422, "display_name 不能为空白", code=EXIT_CONFIG)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in payload.display_name):
+            return problem_response(request, 422, "display_name 不能包含控制字符", code=EXIT_CONFIG)
+        clean_display = payload.display_name.strip()
+    if payload.name is None:
+        if clean_display is None:
+            return problem_response(
+                request, 422, "name 与 display_name 至少填写一项", code=EXIT_CONFIG
+            )
+        return None, clean_display, "project:create:auto"
+    if not workspace.PROJECT_NAME_PATTERN.fullmatch(payload.name):
+        return problem_response(
+            request,
+            422,
+            f"工程名不合法：{payload.name!r}（小写字母开头，仅含小写字母/数字/连字符）",
+            code=EXIT_CONFIG,
+        )
+    return payload.name, clean_display, f"project:create:{payload.name}"
+
+
+def _existing_project_dirs(root: Path) -> set[str]:
+    base = root / "projects"
+    return {entry.name for entry in base.iterdir()} if base.is_dir() else set()
+
+
+def _execute_create_project(
+    ctx: AppContext,
+    request: Request,
+    payload: CreateProjectRequest,
+    parsed: tuple[str | None, str | None, str],
+) -> JSONResponse:
+    root = ctx.root
+    explicit_slug, display_name, scope = parsed
+    key = idempotency_key(request)
+    slug = (
+        explicit_slug
+        if explicit_slug is not None
+        else lifecycle.derive_slug(display_name or "", _existing_project_dirs(root))
+    )
+    goal = payload.goal.strip() or None if payload.goal is not None else None
+    base_model = payload.base_model.strip() or None if payload.base_model is not None else None
+    try:
+        if (root / "projects" / slug).exists():
+            raise FtwError(
+                f"工程已存在：{slug}", code=EXIT_CONCURRENT, hint="换一个工程名，或先归档旧工程"
+            )
+        workspace.new_project(
+            root,
+            slug,
+            goal,
+            base_model,
+            options=workspace.NewProjectOptions(
+                method=payload.method,
+                auto_method=(payload.method is None),
+                display_name=display_name,
+            ),
+        )
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return ftw_problem_response(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, slug)
+    return JSONResponse(
+        status_code=201,
+        content={
+            "project": spec_payload(root, slug),
+            "replayed": False,
+            "cli": f"ftflow new {slug}",
+        },
+    )
+
+
+def _create_project_response(
+    ctx: AppContext, request: Request, payload: CreateProjectRequest
+) -> JSONResponse:
+    """创建工程并处理自动 slug 派生与幂等键绑定。"""
+    root = ctx.root
+    parsed = _parse_create_request(payload, request)
+    if isinstance(parsed, JSONResponse):
+        return parsed
+    _, _, scope = parsed
+    key = idempotency_key(request)
+    fingerprint = jobs.request_fingerprint(payload.model_dump())
+    found, bound_name = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+    if found and bound_name is not None:
+        resolved = str(bound_name)
+        return JSONResponse(
+            status_code=201,
+            content={
+                "project": spec_payload(root, resolved),
+                "replayed": True,
+                "cli": f"ftflow new {resolved}",
+            },
+        )
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+        return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    return _execute_create_project(ctx, request, payload, parsed)
+
+
 def build_router(ctx: AppContext) -> APIRouter:
     """装配健康检查、工程、任务、选型、启停与蒸馏路由。"""
     root = ctx.root
@@ -191,61 +300,8 @@ def build_router(ctx: AppContext) -> APIRouter:
 
     @router.post(f"{API_PREFIX}/projects", status_code=201)
     def create_project(payload: CreateProjectRequest, request: Request) -> JSONResponse:
-        """Web 零代码新建工程（ADR-0022 §1）：与 `ftflow new` 共用同一执行路径。"""
-        if not workspace.PROJECT_NAME_PATTERN.fullmatch(payload.name):
-            return problem_response(
-                request,
-                422,
-                f"工程名不合法：{payload.name!r}（小写字母开头，仅含小写字母/数字/连字符）",
-                code=EXIT_CONFIG,
-            )
-        key = idempotency_key(request)
-        scope = f"project:create:{payload.name}"
-        fingerprint = jobs.request_fingerprint(payload.model_dump())
-        found, bound_name = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
-        if found and bound_name is not None:
-            return JSONResponse(
-                status_code=201,
-                content={
-                    "project": spec_payload(root, str(bound_name)),
-                    "replayed": True,
-                    "cli": f"ftflow new {payload.name}",
-                },
-            )
-        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
-            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
-        goal = payload.goal.strip() or None if payload.goal is not None else None
-        base_model = payload.base_model.strip() or None if payload.base_model is not None else None
-        try:
-            if (root / "projects" / payload.name).exists():
-                raise FtwError(
-                    f"工程已存在：{payload.name}",
-                    code=EXIT_CONCURRENT,
-                    hint="换一个工程名，或先归档旧工程",
-                )
-            workspace.new_project(
-                root,
-                payload.name,
-                goal,
-                base_model,
-                method=payload.method,
-                auto_method=(payload.method is None),
-            )
-        except FtwError as exc:
-            jobs.idempotency_release(root, scope, key)
-            return ftw_problem_response(root, request, exc)
-        except BaseException:
-            jobs.idempotency_release(root, scope, key)
-            raise
-        jobs.idempotency_bind(root, scope, key, payload.name)
-        return JSONResponse(
-            status_code=201,
-            content={
-                "project": spec_payload(root, payload.name),
-                "replayed": False,
-                "cli": f"ftflow new {payload.name}",
-            },
-        )
+        """Web 零代码新建工程（ADR-0022 §1 / ADR-0025）：与 `ftflow new` 同源。"""
+        return _create_project_response(ctx, request, payload)
 
     @router.get(f"{API_PREFIX}/projects/{{name}}")
     def project(name: str) -> dict[str, Any]:

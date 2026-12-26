@@ -16,7 +16,7 @@ import json
 import sqlite3
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -53,7 +53,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     attempts    INTEGER NOT NULL DEFAULT 0,
     argv        TEXT,
     port        INTEGER,
-    run_dir     TEXT
+    run_dir     TEXT,
+    archived_at TEXT,
+    trash_id    TEXT
 )
 """
 
@@ -88,6 +90,8 @@ IDEMPOTENCY_TTL_HOURS = 24
 JOBS_INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_jobs_project_created ON jobs (project, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_jobs_project_status ON jobs (project, status)",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_project_archived ON jobs (project, archived_at)",
+    "CREATE INDEX IF NOT EXISTS idx_jobs_trash_id ON jobs (trash_id)",
     "CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events (job_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency (created_at)",
 )
@@ -103,6 +107,8 @@ MIGRATIONS: dict[str, dict[str, str]] = {
         "argv": "TEXT",
         "port": "INTEGER",
         "run_dir": "TEXT",
+        "archived_at": "TEXT",
+        "trash_id": "TEXT",
     },
     "job_events": {"detail": "TEXT"},
     "idempotency": {"request_hash": "TEXT"},
@@ -188,6 +194,10 @@ def _ensure_columns(connection: sqlite3.Connection) -> None:
                 connection.execute("ALTER TABLE jobs ADD COLUMN port INTEGER")
             if "run_dir" not in existing:
                 connection.execute("ALTER TABLE jobs ADD COLUMN run_dir TEXT")
+            if "archived_at" not in existing:
+                connection.execute("ALTER TABLE jobs ADD COLUMN archived_at TEXT")
+            if "trash_id" not in existing:
+                connection.execute("ALTER TABLE jobs ADD COLUMN trash_id TEXT")
         elif table == "job_events":
             existing = {row["name"] for row in connection.execute("PRAGMA table_info(job_events)")}
             if "detail" not in existing:
@@ -346,11 +356,12 @@ def get_job(root: Path, job_id: str) -> Job:
     return _to_job(row)
 
 
-def list_jobs(root: Path, limit: int = 20) -> list[Job]:
+def list_jobs(root: Path, limit: int = 20, *, include_archived: bool = False) -> list[Job]:
+    where_sql = "" if include_archived else " WHERE archived_at IS NULL"
     connection = _connect(root)
     try:
         rows = connection.execute(
-            "SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT ?", (limit,)
+            f"SELECT * FROM jobs{where_sql} ORDER BY created_at DESC, id DESC LIMIT ?", (limit,)
         ).fetchall()
     finally:
         connection.close()
@@ -358,13 +369,14 @@ def list_jobs(root: Path, limit: int = 20) -> list[Job]:
 
 
 def list_project_jobs(root: Path, project: str, *, limit: int = 200) -> list[Job]:
-    """按工程列出任务（SQL 下推过滤，最新在前）；库不存在时返回空表。"""
+    """按工程列出未归档任务（SQL 下推过滤，最新在前）；库不存在时返回空表。"""
     if not store_path(root).is_file():
         return []
     connection = _connect(root)
     try:
         rows = connection.execute(
-            "SELECT * FROM jobs WHERE project = ? ORDER BY created_at DESC, id DESC LIMIT ?",
+            "SELECT * FROM jobs WHERE project = ? AND archived_at IS NULL"
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
             (project, limit),
         ).fetchall()
     finally:
@@ -373,13 +385,13 @@ def list_project_jobs(root: Path, project: str, *, limit: int = 200) -> list[Job
 
 
 def get_project_job(root: Path, project: str, job_id: str) -> Job | None:
-    """按工程与 id 查单条任务；库不存在或不属于该工程时返回 None。"""
+    """按工程与 id 查单条未归档任务；库不存在或不属于该工程时返回 None。"""
     if not store_path(root).is_file():
         return None
     connection = _connect(root)
     try:
         row = connection.execute(
-            "SELECT * FROM jobs WHERE project = ? AND id = ?",
+            "SELECT * FROM jobs WHERE project = ? AND id = ? AND archived_at IS NULL",
             (project, job_id),
         ).fetchone()
     finally:
@@ -388,7 +400,7 @@ def get_project_job(root: Path, project: str, job_id: str) -> Job | None:
 
 
 def running_job(root: Path, project: str) -> Job | None:
-    """该工程当前还在跑的任务；没有则 None（PRD 退出码 17 的判定依据）。
+    """该工程当前还在跑的未归档任务；没有则 None（PRD 退出码 17 的判定依据）。
 
     lost 也算「还在跑」：远端任务可能还活着，同工程不该再起一个（不重复启动）。
     """
@@ -396,7 +408,7 @@ def running_job(root: Path, project: str) -> Job | None:
     try:
         row = connection.execute(
             "SELECT * FROM jobs WHERE project = ? AND status IN ('running', 'lost')"
-            " ORDER BY created_at DESC LIMIT 1",
+            " AND archived_at IS NULL ORDER BY created_at DESC LIMIT 1",
             (project,),
         ).fetchone()
     finally:
@@ -405,13 +417,13 @@ def running_job(root: Path, project: str) -> Job | None:
 
 
 def active_jobs(root: Path) -> list[Job]:
-    """查询全部在跑任务（含 lost），无 LIMIT 截断；库不存在时直返空表且零副作用。"""
+    """查询全部未归档在跑任务（含 lost），无 LIMIT 截断；库不存在时直返空表且零副作用。"""
     if not store_path(root).is_file():
         return []
     connection = _connect(root)
     try:
         rows = connection.execute(
-            "SELECT * FROM jobs WHERE status IN ('running', 'lost')"
+            "SELECT * FROM jobs WHERE status IN ('running', 'lost') AND archived_at IS NULL"
             " ORDER BY created_at DESC, id DESC"
         ).fetchall()
     finally:
@@ -420,19 +432,116 @@ def active_jobs(root: Path) -> list[Job]:
 
 
 def active_project_jobs(root: Path, project: str) -> list[Job]:
-    """查询指定工程全部活跃任务（含 queued/running/lost）；库不存在时直返空表且零副作用。"""
+    """查询指定工程全部未归档活跃任务（queued/running/lost）；库不存在时直返空表。"""
     if not store_path(root).is_file():
         return []
     connection = _connect(root)
     try:
         rows = connection.execute(
             "SELECT * FROM jobs WHERE project = ? AND status IN ('queued', 'running', 'lost')"
-            " ORDER BY created_at DESC, id DESC",
+            " AND archived_at IS NULL ORDER BY created_at DESC, id DESC",
             (project,),
         ).fetchall()
     finally:
         connection.close()
     return [_to_job(row) for row in rows]
+
+
+def archive_project_jobs(
+    root: Path, project: str, trash_id: str, archived_at: str
+) -> list[str]:
+    """将指定工程尚未归档的任务标为已归档，返回被归档的 job_id 列表。"""
+    if not store_path(root).is_file():
+        return []
+    with _transaction(root) as connection:
+        rows = connection.execute(
+            "SELECT id FROM jobs WHERE project = ? AND archived_at IS NULL",
+            (project,),
+        ).fetchall()
+        ids = [str(row["id"]) for row in rows]
+        if ids:
+            connection.execute(
+                "UPDATE jobs SET archived_at = ?, trash_id = ?"
+                " WHERE project = ? AND archived_at IS NULL",
+                (archived_at, trash_id, project),
+            )
+    return ids
+
+
+def restore_project_jobs(root: Path, trash_id: str) -> int:
+    """按 trash_id 恢复归档任务。"""
+    if not store_path(root).is_file():
+        return 0
+    return _write(
+        root,
+        "UPDATE jobs SET archived_at = NULL, trash_id = NULL WHERE trash_id = ?",
+        (trash_id,),
+    )
+
+
+def mark_project_jobs_purged(root: Path, trash_id: str) -> list[str]:
+    """彻底删除回收站时清空 trash_id，保留 archived_at 防止同 slug 复活历史任务。"""
+    if not store_path(root).is_file():
+        return []
+    with _transaction(root) as connection:
+        rows = connection.execute(
+            "SELECT id FROM jobs WHERE trash_id = ?",
+            (trash_id,),
+        ).fetchall()
+        ids = [str(row["id"]) for row in rows]
+        if ids:
+            connection.execute(
+                "UPDATE jobs SET trash_id = NULL WHERE trash_id = ?",
+                (trash_id,),
+            )
+    return ids
+
+
+def _matches_project_idempotency(
+    scope: str,
+    job_id: str | None,
+    slug: str,
+    job_scopes: frozenset[str],
+) -> bool:
+    """精准边界匹配工程幂等键（禁止 naive LIKE '%:{slug}%' 误伤 demo-2）。"""
+    if scope == slug or f":{slug}:" in scope or scope.endswith(f":{slug}"):
+        return True
+    if scope == "project:create:auto" and job_id == slug:
+        return True
+    return scope in job_scopes
+
+
+def clear_project_idempotency(
+    root: Path,
+    slug: str,
+    *,
+    archived_job_ids: Sequence[str] = (),
+    exclude_key: tuple[str, str] | None = None,
+) -> int:
+    """精确清理属于指定工程及归档 job_id 的幂等键，跳过活跃删除/purge 请求自身。"""
+    if not store_path(root).is_file():
+        return 0
+    job_scopes = frozenset(
+        name for jid in archived_job_ids for name in (f"stop:{jid}", f"heal:{jid}")
+    )
+    with _transaction(root) as connection:
+        rows = connection.execute("SELECT scope, key, job_id FROM idempotency").fetchall()
+        targets = [
+            (str(row["scope"]), str(row["key"]))
+            for row in rows
+            if (str(row["scope"]), str(row["key"])) != exclude_key
+            and _matches_project_idempotency(
+                str(row["scope"]),
+                None if row["job_id"] is None else str(row["job_id"]),
+                slug,
+                job_scopes,
+            )
+        ]
+        if targets:
+            connection.executemany(
+                "DELETE FROM idempotency WHERE scope = ? AND key = ?", targets
+            )
+    return len(targets)
 
 
 def mark_running(

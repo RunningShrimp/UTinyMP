@@ -32,6 +32,7 @@ def _spec_summary(project_dir: Path) -> dict[str, Any]:
     return {
         "valid": True,
         "name": project.metadata.name,
+        "display_name": project.metadata.display_name,
         "version": project.metadata.version,
         "goal": project.metadata.goal,
         "task": step.task,

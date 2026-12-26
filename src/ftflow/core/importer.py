@@ -832,10 +832,13 @@ def write_project_sources(project_dir: Path, relative_path: str) -> bool:
     return True
 
 
-def _duplicate_report(source: Path, known: dict[str, Any]) -> dict[str, Any]:
+def _duplicate_report(
+    source: Path, known: dict[str, Any], *, origin: str | None = None
+) -> dict[str, Any]:
     """同一文件已登记：不重复拷贝，只报历史副本在哪。"""
+    source_label = origin if origin is not None else str(source)
     return {
-        "source": str(source),
+        "source": source_label,
         "format": known.get("format", ""),
         "target": known.get("path", f"{SOURCE_DIR}/{TARGET}"),
         "rows": int(known.get("rows", 0)),
@@ -879,29 +882,66 @@ def _stream_import_rows(
     return good_count, rejected_count, rejected_samples, digest.hexdigest()
 
 
-def run_import(
+@dataclass(frozen=True)
+class _ImportMeta:
+    source: Path
+    source_label: str
+    resolved_fmt: str
+    source_digest: str
+    digest_hex: str
+    good_count: int
+    rejected_count: int
+    rejected_samples: list[dict[str, Any]]
+    snapshot: str | None
+    clean_mapping: dict[str, str] | None
+
+
+def _finalize_import(project_dir: Path, target: Path, meta: _ImportMeta) -> dict[str, Any]:
+    """登记来源、更新 project.yaml 并写回导入报告。"""
+    entry: dict[str, Any] = {
+        "id": "raw",
+        "type": "local",
+        "path": f"{SOURCE_DIR}/{TARGET}",
+        "origin": meta.source_label,
+        "format": meta.resolved_fmt,
+        "size": meta.source.stat().st_size,
+        "sha256": meta.source_digest,
+        "rows": meta.good_count,
+        "registered_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    if meta.clean_mapping is not None:
+        entry["mapping"] = meta.clean_mapping
+    _register(project_dir, entry, meta.snapshot)
+    write_project_sources(project_dir, f"{SOURCE_DIR}/{TARGET}")
+    report: dict[str, Any] = {
+        "source": meta.source_label,
+        "format": meta.resolved_fmt,
+        "target": f"{SOURCE_DIR}/{TARGET}",
+        "rows": meta.good_count,
+        "rejected": meta.rejected_count,
+        "rejected_samples": meta.rejected_samples,
+        "sha256": meta.digest_hex,
+        "source_sha256": meta.source_digest,
+        "snapshot": meta.snapshot,
+        "sources_lock": f"{SOURCE_DIR}/{LOCK_FILE}",
+        "status": "imported",
+        "imported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    if meta.clean_mapping is not None:
+        report["mapping"] = meta.clean_mapping
+    (target.parent / REPORT).write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    return report
+
+
+def _write_imported_raw(
     project_dir: Path,
     source: Path,
-    fmt: str | None = None,
-    *,
-    mapping: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    """导入外部数据到 datasets/source/raw.jsonl，并登记来源。
-
-    覆盖前先给旧数据留快照；同一文件再导一次不重复拷贝（US-DATA-001）。
-    支持可选显式列映射 `mapping`（ADR-0022），未传时沿用自动识别。
-    """
-    if not source.is_file():
-        raise FtwError(f"数据源不存在：{source}", code=EXIT_SOURCE)
-    clean_mapping = _validate_column_mapping(mapping) if mapping is not None else None
-    source_digest = _sha256_file(source)
-    known = _find_registered(project_dir, source_digest, mapping=clean_mapping)
-    if known is not None:
-        return _duplicate_report(source, known)
-
-    resolved_fmt = _resolve_format(source, fmt)
+    resolved_fmt: str,
+    clean_mapping: dict[str, str] | None,
+) -> tuple[Path, int, int, list[dict[str, Any]], str, str | None]:
     rows = {"jsonl": _iter_jsonl, "json": _iter_json, "csv": _iter_csv}[resolved_fmt](source)
-
     target = project_dir / SOURCE_DIR / TARGET
     target.parent.mkdir(parents=True, exist_ok=True)
     temp = target.with_suffix(target.suffix + ".tmp")
@@ -927,42 +967,46 @@ def run_import(
     except BaseException:
         temp.unlink(missing_ok=True)
         raise
+    return target, good_count, rejected_count, rejected_samples, digest_hex, snapshot
 
-    entry: dict[str, Any] = {
-        "id": "raw",
-        "type": "local",
-        "path": f"{SOURCE_DIR}/{TARGET}",
-        "origin": str(source),
-        "format": resolved_fmt,
-        "size": source.stat().st_size,
-        "sha256": source_digest,
-        "rows": good_count,
-        "registered_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    }
-    if clean_mapping is not None:
-        entry["mapping"] = clean_mapping
-    _register(project_dir, entry, snapshot)
-    write_project_sources(project_dir, f"{SOURCE_DIR}/{TARGET}")
-    report: dict[str, Any] = {
-        "source": str(source),
-        "format": resolved_fmt,
-        "target": f"{SOURCE_DIR}/{TARGET}",
-        "rows": good_count,
-        "rejected": rejected_count,
-        "rejected_samples": rejected_samples,
-        "sha256": digest_hex,
-        "source_sha256": source_digest,
-        "snapshot": snapshot,
-        "sources_lock": f"{SOURCE_DIR}/{LOCK_FILE}",
-        "status": "imported",
-        "imported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    }
-    if clean_mapping is not None:
-        report["mapping"] = clean_mapping
-    (target.parent / REPORT).write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+
+def run_import(
+    project_dir: Path,
+    source: Path,
+    fmt: str | None = None,
+    *,
+    mapping: Mapping[str, str] | None = None,
+    origin: str | None = None,
+) -> dict[str, Any]:
+    """导入外部数据到 datasets/source/raw.jsonl，并登记来源。
+
+    覆盖前先给旧数据留快照；同一文件再导一次不重复拷贝（US-DATA-001）。
+    支持可选显式列映射 `mapping`（ADR-0022）与逻辑来源标识 `origin`（ADR-0025）。
+    """
+    if not source.is_file():
+        raise FtwError(f"数据源不存在：{source}", code=EXIT_SOURCE)
+    clean_mapping = _validate_column_mapping(mapping) if mapping is not None else None
+    source_digest = _sha256_file(source)
+    known = _find_registered(project_dir, source_digest, mapping=clean_mapping)
+    if known is not None:
+        return _duplicate_report(source, known, origin=origin)
+    resolved_fmt = _resolve_format(source, fmt)
+    target, good_count, rejected_count, rejected_samples, digest_hex, snapshot = (
+        _write_imported_raw(project_dir, source, resolved_fmt, clean_mapping)
     )
-    return report
+    meta = _ImportMeta(
+        source=source,
+        source_label=origin if origin is not None else str(source),
+        resolved_fmt=resolved_fmt,
+        source_digest=source_digest,
+        digest_hex=digest_hex,
+        good_count=good_count,
+        rejected_count=rejected_count,
+        rejected_samples=rejected_samples,
+        snapshot=snapshot,
+        clean_mapping=clean_mapping,
+    )
+    return _finalize_import(project_dir, target, meta)
 
 
 def _search(text: str, keys: tuple[str, ...]) -> str | None:

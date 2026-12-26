@@ -31,6 +31,7 @@ class Strict(BaseModel):
 
 class Metadata(Strict):
     name: str = Field(pattern=r"^[a-z][a-z0-9-]{1,38}$")
+    display_name: str | None = Field(default=None, max_length=80)
     version: str = "0.1.0"
     generated_by: str = "ftflow-0.1.0"
     goal: str | None = None
@@ -360,6 +361,18 @@ def _brief_errors(project: Project) -> list[SpecError]:
     return errors
 
 
+def _display_name_errors(project: Project) -> list[SpecError]:
+    """display_name 可选；一旦填写，不得为空白或包含 ASCII 控制字符。"""
+    display_name = project.metadata.display_name
+    if display_name is None:
+        return []
+    if not display_name.strip():
+        return [SpecError(loc="/metadata/display_name", message="display_name 不能为空白")]
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in display_name):
+        return [SpecError(loc="/metadata/display_name", message="display_name 不能包含控制字符")]
+    return []
+
+
 def _semantic_errors(project: Project) -> list[SpecError]:
     errors: list[SpecError] = []
     seen: set[str] = set()
@@ -383,6 +396,7 @@ def _semantic_errors(project: Project) -> list[SpecError]:
                 message="缺少 id=raw 的源：生成器与管线按此约定查找原始数据",
             )
         )
+    errors += _display_name_errors(project)
     errors += _data_step_errors(project)
     errors += _training_errors(project)
     errors += _brief_errors(project)

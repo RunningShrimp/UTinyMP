@@ -40,7 +40,7 @@ def test_projects_list_is_summary_not_full_spec(workspace: Path) -> None:
     """列表只给摘要：完整 Spec 走详情接口，否则响应随工程数线性膨胀。"""
     client = TestClient(create_app(workspace))
     item = client.get("/api/projects").json()["projects"][0]
-    assert set(item) == {"name", "valid", "version", "goal", "error_count"}
+    assert set(item) == {"name", "display_name", "valid", "version", "goal", "error_count"}
     detail = client.get("/api/projects/demo").json()
     assert detail["spec"]["metadata"]["name"] == "demo"
 
