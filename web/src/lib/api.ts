@@ -490,7 +490,7 @@ async function sendJson(
 ): Promise<unknown> {
   const headers: Record<string, string> = {
     ...authHeaders(token),
-    "Idempotency-Key": key ?? newIdempotencyKey(),
+    "Idempotency-Key": key || newIdempotencyKey(),
   };
   if (body !== undefined) headers["content-type"] = "application/json";
   const response = await fetch(`${BASE}${path}`, {
@@ -2715,6 +2715,7 @@ export type DoctorReport = {
   target: string | null;
   checks: DoctorCheck[];
   plan: DoctorFixPlanItem[];
+  running_jobs_count?: number;
 };
 
 export type DoctorFixPayload = {
@@ -2818,6 +2819,7 @@ export async function getDoctor(token: string, target?: string): Promise<DoctorR
     target: readString(obj, "target"),
     checks: parseDoctorChecks(obj.checks),
     plan: parseDoctorPlan(obj.plan),
+    running_jobs_count: readNumber(obj, "running_jobs_count") ?? 0,
   };
 }
 

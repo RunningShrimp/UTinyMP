@@ -126,10 +126,10 @@ export function PlusIcon(props: IconProps) {
 export function SlidersIcon(props: IconProps) {
   return (
     <IconBase {...props}>
-      <path d="M4 6h16M4 12h16M4 18h16" />
-      <circle cx="8" cy="6" r="2" fill="var(--panel)" />
-      <circle cx="16" cy="12" r="2" fill="var(--panel)" />
-      <circle cx="10" cy="18" r="2" fill="var(--panel)" />
+      <path d="M4 6h2M10 6h10M4 12h10M18 12h2M4 18h4M12 18h8" />
+      <circle cx="8" cy="6" r="2" fill="none" />
+      <circle cx="16" cy="12" r="2" fill="none" />
+      <circle cx="10" cy="18" r="2" fill="none" />
     </IconBase>
   );
 }

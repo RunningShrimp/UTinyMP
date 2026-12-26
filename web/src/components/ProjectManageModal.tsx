@@ -67,7 +67,7 @@ type RenameTabProps = {
 
 function RenameTab({ token, project, onChanged, onBusyChange }: RenameTabProps) {
   const [displayName, setDisplayName] = useState(project.display_name ?? "");
-  const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -83,17 +83,17 @@ function RenameTab({ token, project, onChanged, onBusyChange }: RenameTabProps) 
 
   useEffect(() => {
     setDisplayName(project.display_name ?? "");
-    setDirty(false);
+    dirtyRef.current = false;
     setError(null);
     setSuccess(null);
     keyRef.current = null;
   }, [project.name]);
 
   useEffect(() => {
-    if (!dirty) {
+    if (!dirtyRef.current) {
       setDisplayName(project.display_name ?? "");
     }
-  }, [project.display_name, dirty]);
+  }, [project.display_name]);
 
   useEffect(() => {
     onBusyChange?.(busy);
@@ -125,7 +125,7 @@ function RenameTab({ token, project, onChanged, onBusyChange }: RenameTabProps) 
       if (!mountedRef.current) return;
       keyRef.current = null;
       setDisplayName(result.display_name);
-      setDirty(false);
+      dirtyRef.current = false;
       setSuccess(
         `已更新显示名为「${result.display_name}」，slug 仍为 ${result.name}${
           result.audit_ref ? `（审计：${result.audit_ref}）` : ""
@@ -158,7 +158,7 @@ function RenameTab({ token, project, onChanged, onBusyChange }: RenameTabProps) 
           placeholder="例如：客服售后问答机器人"
           value={displayName}
           onChange={(event) => {
-            setDirty(true);
+            dirtyRef.current = true;
             setDisplayName(event.target.value);
           }}
           disabled={busy}

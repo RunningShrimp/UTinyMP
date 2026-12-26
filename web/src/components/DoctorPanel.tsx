@@ -26,6 +26,7 @@ export type DoctorPanelProps = {
   runningJobsCount?: number;
   /** 可选：远端 SSH target 别名候选列表。 */
   targetOptions?: string[];
+  onError?: (caught: unknown) => void;
   onClose?: () => void;
 };
 
@@ -170,6 +171,7 @@ export function DoctorPanel({
   token,
   runningJobsCount = 0,
   targetOptions = [],
+  onError,
   onClose,
 }: DoctorPanelProps) {
   const [targetInput, setTargetInput] = useState("");
@@ -189,6 +191,8 @@ export function DoctorPanel({
   const copyTimerRef = useRef<number | null>(null);
   const runningJobsCountRef = useRef(runningJobsCount);
   runningJobsCountRef.current = runningJobsCount;
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -204,8 +208,10 @@ export function DoctorPanel({
   }, []);
 
   useEffect(() => {
-    if (runningJobsCount === 0) setBlockedDetail(null);
-  }, [runningJobsCount]);
+    if (runningJobsCount === 0 && (report?.running_jobs_count ?? 0) === 0) {
+      setBlockedDetail(null);
+    }
+  }, [runningJobsCount, report?.running_jobs_count]);
 
   const runDoctor = useCallback(
     async (target: string) => {
@@ -218,10 +224,13 @@ export function DoctorPanel({
         if (!mountedRef.current || doctorEpochRef.current !== epoch) return;
         setReport(nextReport);
         setConfirmOpen(false);
-        if (runningJobsCountRef.current === 0) setBlockedDetail(null);
+        if (runningJobsCountRef.current === 0 && (nextReport.running_jobs_count ?? 0) === 0) {
+          setBlockedDetail(null);
+        }
       } catch (caught) {
         if (!mountedRef.current || doctorEpochRef.current !== epoch) return;
         setError(caught);
+        onErrorRef.current?.(caught);
       } finally {
         if (mountedRef.current && doctorEpochRef.current === epoch) {
           setLoading(false);
@@ -268,6 +277,7 @@ export function DoctorPanel({
     } catch (caught) {
       if (!mountedRef.current || fixEpochRef.current !== epoch) return;
       setError(caught);
+      onErrorRef.current?.(caught);
       if (caught instanceof ApiError && caught.code === EXIT_CODE_CONCURRENT) {
         setBlockedDetail(caught.detail);
         setConfirmOpen(false);
@@ -310,7 +320,8 @@ export function DoctorPanel({
     grouped[classifyCheck(check)].push(check);
   }
   const planCount = report?.plan.length ?? 0;
-  const runningBlocked = runningJobsCount > 0 || blockedDetail !== null;
+  const effectiveRunningJobs = Math.max(runningJobsCount, report?.running_jobs_count ?? 0);
+  const runningBlocked = effectiveRunningJobs > 0 || blockedDetail !== null;
   const appliedFailedCount =
     fixResult?.applied.filter((entry) => entry.exit_code !== 0).length ?? 0;
   const isAuditCopied = copyStatus?.id === "audit_ref";
@@ -382,8 +393,8 @@ export function DoctorPanel({
       {runningBlocked ? (
         <div className="notice">
           <strong>R1/R7 运行中任务保护已生效：</strong>
-          {runningJobsCount > 0
-            ? `当前检测到 ${runningJobsCount} 个运行中或失联未落终态的任务，为避免干扰在跑训练/评测进程，一键修复已禁用。`
+          {effectiveRunningJobs > 0
+            ? `当前检测到 ${effectiveRunningJobs} 个运行中或失联未落终态的任务，为避免干扰在跑训练/评测进程，一键修复已禁用。`
             : `服务端检测到活跃任务（${blockedDetail}），已阻止修复；请等待任务结束或先停止任务后再试。`}
         </div>
       ) : null}

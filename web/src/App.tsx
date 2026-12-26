@@ -2311,6 +2311,11 @@ export default function App() {
             token={token}
             runningJobsCount={runningJobsCount}
             targetOptions={targets.map((entry) => entry.alias)}
+            onError={(caught) => {
+              if (caught instanceof ApiError && caught.status === 401) {
+                setLastAuthStatus(401);
+              }
+            }}
             onClose={() => setView("home")}
           />
         );
