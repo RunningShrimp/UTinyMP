@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree as ET
 
 import openpyxl
@@ -67,10 +68,25 @@ XLSX_MAX_COLUMNS = 128
 XLSX_MAX_ROWS = 200_000
 XLSX_MAX_CELL_BYTES = 1024 * 1024
 XLSX_CONTENT_TYPES_MAX_BYTES = 2 * 1024 * 1024
+XLSX_RELS_MAX_BYTES = 2 * 1024 * 1024
 XLSX_CONTENT_TYPES_NAME = "[content_types].xml"
 XLSX_XML_EXTENSIONS = frozenset({".xml", ".rels"})
 XLSX_BINARY_MEDIA_EXTENSIONS = frozenset(
     {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".bin"}
+)
+XLSX_BINARY_REL_TYPES = frozenset(
+    {
+        "image",
+        "printersettings",
+        "thumbnail",
+        "oleobject",
+        "package",
+        "audio",
+        "video",
+        "media",
+        "control",
+        "activex",
+    }
 )
 XLSX_FILE_TYPE_MASK = 0o170000
 XLSX_SYMLINK_MODE = 0o120000
@@ -740,6 +756,48 @@ def _validate_content_types_xml(data: bytes) -> None:
                 )
 
 
+def _validate_rels_xml(data: bytes, name: str) -> None:
+    try:
+        rels_root = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise FtwError(f"xlsx 关系文件解析失败：{name}（{exc}）", code=EXIT_PARSE) from exc
+    for elem in rels_root.iter():
+        if elem.tag.rsplit("}", 1)[-1].casefold() != "relationship":
+            continue
+        target_mode = (elem.attrib.get("TargetMode") or "").strip().casefold()
+        if target_mode == "external":
+            continue
+        raw_target = (elem.attrib.get("Target") or "").strip()
+        cleaned = unquote(raw_target.split("#", 1)[0].split("?", 1)[0]).strip()
+        if not cleaned or "\x00" in cleaned or "\\" in cleaned or urlsplit(cleaned).scheme:
+            raise FtwError(f"xlsx 关系文件 {name} 含非法目标：{raw_target!r}", code=EXIT_PARSE)
+        rel_type = (elem.attrib.get("Type") or "").strip().rstrip("/").rsplit("/", 1)[-1].casefold()
+        if rel_type in XLSX_BINARY_REL_TYPES:
+            continue
+        if posixpath.splitext(cleaned)[1].casefold() not in XLSX_XML_EXTENSIONS:
+            raise FtwError(
+                f"xlsx 关系文件 {name} 指向非 .xml/.rels 目标：{raw_target!r}", code=EXIT_PARSE
+            )
+
+
+def _check_xlsx_stream_limits(
+    name: str, member_bytes: int, total_bytes: int, ratio_denom: int
+) -> None:
+    if member_bytes > XLSX_MAX_MEMBER_BYTES:
+        raise FtwError(f"xlsx 成员解压体积超过上限：{name}", code=EXIT_PARSE)
+    if total_bytes > XLSX_MAX_UNCOMPRESSED_BYTES:
+        raise FtwError("xlsx 解压总体积超过上限", code=EXIT_PARSE)
+    if (
+        member_bytes > XLSX_RATIO_FLOOR_BYTES
+        and member_bytes > ratio_denom * XLSX_MAX_COMPRESSION_RATIO
+    ):
+        raise FtwError(
+            f"xlsx 成员压缩比异常（疑似炸弹）：{name}",
+            code=EXIT_PARSE,
+            hint="请确认文件由正常表格软件导出",
+        )
+
+
 def _should_scan_xlsx_xml(info: zipfile.ZipInfo, norm_key: str) -> bool:
     if info.is_dir():
         return False
@@ -756,12 +814,18 @@ def _stream_validate_xlsx_member(
     name = info.filename
     norm_key = posixpath.normpath(name).casefold()
     is_content_types = norm_key == XLSX_CONTENT_TYPES_NAME
+    is_rels = not info.is_dir() and norm_key.endswith(".rels")
+    meta_limit = (
+        XLSX_CONTENT_TYPES_MAX_BYTES
+        if is_content_types
+        else (XLSX_RELS_MAX_BYTES if is_rels else 0)
+    )
+    meta_buf = bytearray() if meta_limit > 0 else None
     xml_state = (
         _XmlScanState(bytearray(), b"", "", codecs.getincrementaldecoder("utf-8")())
         if _should_scan_xlsx_xml(info, norm_key)
         else None
     )
-    ct_buf = bytearray() if is_content_types else None
     ratio_denom = max(min(info.compress_size, archive_size), 1)
     member_bytes = 0
     with zf.open(info, "r") as member:
@@ -771,29 +835,20 @@ def _stream_validate_xlsx_member(
                 break
             member_bytes += len(chunk)
             total_bytes += len(chunk)
-            if member_bytes > XLSX_MAX_MEMBER_BYTES:
-                raise FtwError(f"xlsx 成员解压体积超过上限：{name}", code=EXIT_PARSE)
-            if total_bytes > XLSX_MAX_UNCOMPRESSED_BYTES:
-                raise FtwError("xlsx 解压总体积超过上限", code=EXIT_PARSE)
-            if (
-                member_bytes > XLSX_RATIO_FLOOR_BYTES
-                and member_bytes > ratio_denom * XLSX_MAX_COMPRESSION_RATIO
-            ):
-                raise FtwError(
-                    f"xlsx 成员压缩比异常（疑似炸弹）：{name}",
-                    code=EXIT_PARSE,
-                    hint="请确认文件由正常表格软件导出",
-                )
+            _check_xlsx_stream_limits(name, member_bytes, total_bytes, ratio_denom)
             if xml_state is not None:
                 _check_xml_chunk(name, chunk, xml_state)
-            if ct_buf is not None:
-                if len(ct_buf) + len(chunk) > XLSX_CONTENT_TYPES_MAX_BYTES:
-                    raise FtwError("xlsx [Content_Types].xml 体积超过上限", code=EXIT_PARSE)
-                ct_buf.extend(chunk)
+            if meta_buf is not None:
+                if len(meta_buf) + len(chunk) > meta_limit:
+                    raise FtwError(f"xlsx 元数据 XML 体积超过上限：{name}", code=EXIT_PARSE)
+                meta_buf.extend(chunk)
     if xml_state is not None:
         _flush_xml_state(name, xml_state)
-    if ct_buf is not None:
-        _validate_content_types_xml(bytes(ct_buf))
+    if meta_buf is not None:
+        if is_content_types:
+            _validate_content_types_xml(bytes(meta_buf))
+        else:
+            _validate_rels_xml(bytes(meta_buf), name)
     return total_bytes
 
 

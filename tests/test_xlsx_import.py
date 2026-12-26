@@ -743,3 +743,112 @@ def test_import_profile_runs_inside_dual_lock_json_total_and_cli_xlsx(
     parser = cli_main.build_parser()
     parsed = parser.parse_args(["import", "demo", "--source", "a.xlsx", "--format", "xlsx"])
     assert parsed.format == "xlsx"
+
+
+def _rewrite_workbook_rels_xlsx(
+    dst: Path,
+    base: Path,
+    *,
+    extra_rels: str = "",
+    replace_sheet_target: str | None = None,
+    extra_files: dict[str, bytes] | None = None,
+    extra_content_types: str = "",
+) -> Path:
+    """改写 xl/_rels/workbook.xml.rels 并注入可选部件，验证 .rels 目标校验。"""
+    with zipfile.ZipFile(base, "r") as zin:
+        items = [(info, zin.read(info.filename)) for info in zin.infolist()]
+    with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info, data in items:
+            if info.filename == "xl/_rels/workbook.xml.rels":
+                text = data.decode("utf-8")
+                if replace_sheet_target is not None:
+                    text = text.replace(
+                        'Target="worksheets/sheet1.xml"', f'Target="{replace_sheet_target}"'
+                    )
+                    text = text.replace(
+                        'Target="/xl/worksheets/sheet1.xml"', f'Target="{replace_sheet_target}"'
+                    )
+                if extra_rels:
+                    text = text.replace("</Relationships>", extra_rels + "</Relationships>")
+                data = text.encode("utf-8")
+            elif info.filename == "[Content_Types].xml" and extra_content_types:
+                text = data.decode("utf-8")
+                data = text.replace("</Types>", extra_content_types + "</Types>").encode("utf-8")
+            zout.writestr(info, data)
+        for fname, content in (extra_files or {}).items():
+            zout.writestr(fname, content)
+    return dst
+
+
+def test_xlsx_rels_target_bypass_blocked_and_benign_media_hyperlink_allowed(
+    tmp_path: Path,
+) -> None:
+    _ws, proj = _make_workspace(tmp_path)
+    base = _save_minimal_xlsx(
+        tmp_path / "base.xlsx",
+        {"Sheet1": [["prompt", "response"], ["q1", "a1"], ["q2", "a2"], ["q3", "a3"]]},
+    )
+    billion_laughs = (
+        b'<?xml version="1.0"?>'
+        b'<!DOCTYPE lolz [<!ENTITY lol "lol">'
+        b'<!ENTITY lol1 "&lol;&lol;&lol;">'
+        b'<!ENTITY lol2 "&lol1;&lol1;&lol1;">'
+        b'<!ENTITY lol3 "&lol2;&lol2;&lol2;">'
+        b'<!ENTITY lol4 "&lol3;&lol3;&lol3;">]>'
+        b"<worksheet>&lol4;</worksheet>"
+    )
+    utf16_xxe = (
+        '\ufeff<?xml version="1.0" encoding="utf-16"?>'
+        '<!DOCTYPE foo [<!ENTITY x "EXPANDED">]>'
+        "<worksheet>&x;</worksheet>"
+    ).encode("utf-16-le")
+
+    attack_cases = [
+        (
+            "bin_octet_utf16.xlsx",
+            "sheet1.bin",
+            {"xl/sheet1.bin": utf16_xxe},
+            '<Override PartName="/xl/sheet1.bin" ContentType="application/octet-stream"/>',
+        ),
+        ("bin_no_ct_bl.xlsx", "sheet1.bin", {"xl/sheet1.bin": billion_laughs}, ""),
+        ("png_no_ct_utf16.xlsx", "sheet1.png", {"xl/sheet1.png": utf16_xxe}, ""),
+        ("encoded_bin_rel.xlsx", "sheet1.%62%69%6e", {"xl/sheet1.bin": billion_laughs}, ""),
+    ]
+    for fname, rel_target, files, ct_extra in attack_cases:
+        crafted = _rewrite_workbook_rels_xlsx(
+            tmp_path / fname,
+            base,
+            replace_sheet_target=rel_target,
+            extra_files=files,
+            extra_content_types=ct_extra,
+        )
+        with pytest.raises(FtwError) as p_err:
+            importer.preview_upload(crafted)
+        assert p_err.value.code == EXIT_PARSE, f"preview failed to reject {fname}"
+        with pytest.raises(FtwError) as i_err:
+            importer.run_import(proj, crafted)
+        assert i_err.value.code == EXIT_PARSE, f"import failed to reject {fname}"
+
+    # 合法工作簿：包含真实 PNG 图片关系与 External 超链接仍须正常放行。
+    benign_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+    benign_rels = (
+        '<Relationship Id="rId90" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+        'Target="media/image1.png"/>'
+        '<Relationship Id="rId91" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+        'Target="https://example.com/docs" TargetMode="External"/>'
+    )
+    benign = _rewrite_workbook_rels_xlsx(
+        tmp_path / "benign.xlsx",
+        base,
+        extra_rels=benign_rels,
+        extra_files={"xl/media/image1.png": benign_png},
+        extra_content_types='<Default Extension="png" ContentType="image/png"/>',
+    )
+    preview = importer.preview_upload(benign)
+    assert preview["selected_sheet"] == "Sheet1"
+    assert preview["sample_count"] == 3
+    report = importer.run_import(proj, benign)
+    assert report["status"] == "imported"
+    assert report["rows"] == 3
