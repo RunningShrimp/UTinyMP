@@ -53,6 +53,7 @@ export function Sidebar({
                 <button
                   type="button"
                   className={`project-item ${entry.name === selected ? "active" : ""}`}
+                  aria-current={entry.name === selected ? "true" : undefined}
                   onClick={() => onSelectProject(entry.name)}
                 >
                   <span className={entry.valid ? "dot ok" : "dot bad"} />

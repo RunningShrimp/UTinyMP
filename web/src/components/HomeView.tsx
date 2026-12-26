@@ -21,6 +21,8 @@ export type HomeViewProps = {
   onStartWithIdea: () => void;
   onTutorialCreated: (projectName: string, displayName: string | null) => void;
   onOpenProject: (projectName: string) => void;
+  onError?: (caught: unknown) => void;
+  getErrorAction?: (caught: unknown) => { actionLabel?: string; onAction?: () => void };
 };
 
 const MAX_RECENT_PROJECTS = 6;
@@ -34,10 +36,13 @@ export function HomeView({
   onStartWithIdea,
   onTutorialCreated,
   onOpenProject,
+  onError,
+  getErrorAction,
 }: HomeViewProps) {
   const [tutorialBusy, setTutorialBusy] = useState(false);
   const [tutorialError, setTutorialError] = useState<unknown>(null);
   const tutorialKeyRef = useRef<string | null>(null);
+  const busyRef = useRef(false);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -48,7 +53,8 @@ export function HomeView({
   }, []);
 
   async function handleStartTutorial(): Promise<void> {
-    if (tutorialBusy) return;
+    if (busyRef.current || tutorialBusy) return;
+    busyRef.current = true;
     if (!tutorialKeyRef.current) {
       tutorialKeyRef.current = newIdempotencyKey();
     }
@@ -67,7 +73,9 @@ export function HomeView({
     } catch (caught) {
       if (!mountedRef.current) return;
       setTutorialError(caught);
+      onError?.(caught);
     } finally {
+      busyRef.current = false;
       if (mountedRef.current) {
         setTutorialBusy(false);
       }
@@ -75,6 +83,8 @@ export function HomeView({
   }
 
   const recentProjects = projects.slice(0, MAX_RECENT_PROJECTS);
+  const errorAction =
+    tutorialError !== null && getErrorAction ? getErrorAction(tutorialError) : {};
 
   return (
     <div className="home-view">
@@ -141,7 +151,13 @@ export function HomeView({
         </button>
       </section>
 
-      {tutorialError !== null ? <FriendlyErrorBanner error={tutorialError} /> : null}
+      {tutorialError !== null ? (
+        <FriendlyErrorBanner
+          error={tutorialError}
+          actionLabel={errorAction.actionLabel}
+          onAction={errorAction.onAction}
+        />
+      ) : null}
 
       {recentProjects.length > 0 ? (
         <section className="home-recent-section" aria-label="最近工程">

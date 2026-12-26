@@ -223,25 +223,33 @@ async function pollJobUntilTerminal(
   }
 }
 
-function readInitialMode(): UiMode {
-  return localStorage.getItem(UI_MODE_KEY) === "developer" ? "developer" : "simple";
-}
-
-function readStoredTheme(): string | null {
+function safeStorageGet(key: string): string | null {
   try {
-    return window.localStorage.getItem(THEME_STORAGE_KEY);
+    return window.localStorage.getItem(key);
   } catch {
     return null;
   }
 }
 
-function applyDocumentTheme(theme: ThemeMode): void {
-  document.documentElement.dataset.theme = theme;
+function safeStorageSet(key: string, value: string): void {
   try {
-    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    window.localStorage.setItem(key, value);
   } catch {
     // 忽略存储受限环境
   }
+}
+
+function readInitialMode(): UiMode {
+  return safeStorageGet(UI_MODE_KEY) === "developer" ? "developer" : "simple";
+}
+
+function readStoredTheme(): string | null {
+  return safeStorageGet(THEME_STORAGE_KEY);
+}
+
+function applyDocumentTheme(theme: ThemeMode): void {
+  document.documentElement.dataset.theme = theme;
+  safeStorageSet(THEME_STORAGE_KEY, theme);
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
     const bg = window.getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
@@ -319,7 +327,7 @@ function isActiveJob(job: Job): boolean {
 }
 
 export default function App() {
-  const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) ?? "");
+  const [token, setToken] = useState(() => safeStorageGet(TOKEN_KEY) ?? "");
   const [lastAuthStatus, setLastAuthStatus] = useState<number | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(() =>
     resolveTheme(
@@ -402,42 +410,75 @@ export default function App() {
 
   function updateUiMode(next: UiMode): void {
     setUiMode(next);
-    localStorage.setItem(UI_MODE_KEY, next);
+    safeStorageSet(UI_MODE_KEY, next);
   }
 
   function updateToken(value: string): void {
     setToken(value);
     setLastAuthStatus(null);
-    localStorage.setItem(TOKEN_KEY, value);
+    safeStorageSet(TOKEN_KEY, value);
   }
 
   const refresh = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [nextHealth, nextProjects, nextTargets] = await Promise.all([
+      const [healthRes, projectsRes, targetsRes] = await Promise.allSettled([
         fetchHealth(token),
         fetchProjects(token),
         fetchTargets(token),
       ]);
-      setHealth(nextHealth);
-      setLastAuthStatus(null);
-      setProjects(nextProjects);
-      setTargets(nextTargets);
-      setSelected((previous) =>
-        previous && nextProjects.some((entry) => entry.name === previous)
-          ? previous
-          : (nextProjects[0]?.name ?? null),
+      if (healthRes.status === "fulfilled") {
+        setHealth(healthRes.value);
+      } else {
+        setHealth(null);
+      }
+      if (projectsRes.status === "fulfilled") {
+        const nextProjects = projectsRes.value;
+        setProjects(nextProjects);
+        setSelected((previous) =>
+          previous && nextProjects.some((entry) => entry.name === previous)
+            ? previous
+            : (nextProjects[0]?.name ?? null),
+        );
+      }
+      if (targetsRes.status === "fulfilled") {
+        setTargets(targetsRes.value);
+      }
+      const failures = [healthRes, projectsRes, targetsRes].flatMap((result) =>
+        result.status === "rejected" ? [result.reason] : [],
       );
-      setDetailTick((tick) => tick + 1);
-      setJobsTick((tick) => tick + 1);
-    } catch (caught) {
-      setHealth(null);
-      recordError(caught);
+      if (failures.length === 0) {
+        setLastAuthStatus(null);
+        setDetailTick((tick) => tick + 1);
+        setJobsTick((tick) => tick + 1);
+      } else {
+        const authFailure = failures.find(
+          (cause) => cause instanceof ApiError && cause.status === 401,
+        );
+        if (authFailure !== undefined) {
+          recordError(authFailure);
+        } else {
+          recordError(failures[0]);
+        }
+        if (projectsRes.status === "fulfilled") {
+          setDetailTick((tick) => tick + 1);
+          setJobsTick((tick) => tick + 1);
+        }
+      }
     } finally {
       setLoading(false);
     }
   }, [token, recordError]);
+
+  function handleApplyToken(next: string): void {
+    if (next === token) {
+      setLastAuthStatus(null);
+      void refresh();
+      return;
+    }
+    updateToken(next);
+  }
 
   useEffect(() => {
     void refresh();
@@ -728,7 +769,6 @@ export default function App() {
           setProjects(rows);
           setSelected((previous) => {
             if (typeof nextSelected === "string") return nextSelected;
-            if (nextSelected === null) return rows[0]?.name ?? null;
             return previous && rows.some((entry) => entry.name === previous)
               ? previous
               : (rows[0]?.name ?? null);
@@ -889,7 +929,7 @@ export default function App() {
           running: false,
           activeStep: null,
           steps: { ...prev.steps, train: "done" },
-          statusMessage: `全部 4 步已完成！训练任务 ${trainRun.job.id} 已启动，可在第 3 步实时观察日志与 loss 曲线。`,
+          statusMessage: `自动串联 4 步已完成！训练任务 ${trainRun.job.id} 已启动，可在下方第 3 步「训练监控」实时观察日志与 loss 曲线。`,
         }));
       } else {
         const deployed = await deployProject(projectName, deployPick, token);
@@ -920,7 +960,7 @@ export default function App() {
           running: false,
           activeStep: null,
           steps: { ...prev.steps, train: "done" },
-          statusMessage: `全部 4 步已完成！远端训练任务 ${deployed.jobId} 已派发到 ${deployPick}。`,
+          statusMessage: `自动串联 4 步已完成！远端训练任务 ${deployed.jobId} 已派发到 ${deployPick}，可在第 3 步「训练监控」查看状态。`,
         }));
       }
     } catch (caught) {
@@ -931,7 +971,7 @@ export default function App() {
           activeStep: null,
           steps: { ...prev.steps, [currentStep]: "cancelled" },
           statusMessage:
-            "已停止自动串联等待。已经启动的后台任务不会被强杀，可在第 3 步任务列表中继续观察或手动停止。",
+            "已停止自动串联等待。已经启动的后台任务不会被强杀，可在第 3 步「训练监控」任务列表中继续观察或手动停止。",
         }));
         return;
       }
@@ -1803,7 +1843,7 @@ export default function App() {
     );
   }
 
-  function renderExportStepCard(projectName: string) {
+  function renderExportStepCard(projectName: string, simpleMode: boolean) {
     return (
       <section className="card">
         <div className="export-card-head">
@@ -1828,7 +1868,9 @@ export default function App() {
           </div>
         </div>
         <p className="banner export-note small">
-          提示：导出前可先在侧栏工程管理（滑块图标）中查看磁盘分布或清理多余历史 checkpoint；如需在浏览器中立即试聊对比，请回到第 4 步「评测验证」。
+          {simpleMode
+            ? "提示：导出前可先在侧栏工程管理（滑块图标）中查看磁盘分布或清理多余历史 checkpoint；如需在浏览器中立即试聊对比，请回到第 4 步「评测验证」。"
+            : "提示：导出前可先在侧栏工程管理（滑块图标）中查看磁盘分布或清理多余历史 checkpoint；如需在浏览器中立即试聊对比，请使用上方「在线试聊」面板。"}
         </p>
       </section>
     );
@@ -2052,7 +2094,7 @@ export default function App() {
 
             <div id="step-5" className="step-block">
               <h2 className="step-title">第 5 步 · 导出使用</h2>
-              {renderExportStepCard(summary.name)}
+              {renderExportStepCard(summary.name, true)}
             </div>
 
             <details
@@ -2197,7 +2239,7 @@ export default function App() {
               simpleMode={false}
               onStatusChange={handlePlaygroundStatusChange}
             />
-            {renderExportStepCard(summary.name)}
+            {renderExportStepCard(summary.name, false)}
             {renderDistillCard(summary.name)}
             {renderSpecValidationCard()}
             {renderJobsCard(summary.name, false)}
@@ -2248,6 +2290,12 @@ export default function App() {
               onStartWithIdea={() => setView("chat")}
               onTutorialCreated={handleTutorialCreated}
               onOpenProject={handleSelectProject}
+              onError={(caught) => {
+                if (caught instanceof ApiError && caught.status === 401) {
+                  setLastAuthStatus(401);
+                }
+              }}
+              getErrorAction={(caught) => quickActionForError(caught, setView)}
             />
           </>
         );
@@ -2293,6 +2341,7 @@ export default function App() {
         onChangeUiMode={updateUiMode}
         token={token}
         onTokenChange={updateToken}
+        onApplyToken={handleApplyToken}
         loading={loading}
         onRefresh={() => void refresh()}
       />

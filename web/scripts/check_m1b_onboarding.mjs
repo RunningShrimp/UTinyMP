@@ -44,7 +44,8 @@ function stripThemeBlocks(css) {
   const blocks = [];
   let cursor = 0;
   let output = "";
-  const themeHeaderRe = /(?:^|\n)\s*(?::root(?:\s*,\s*\[data-theme="light"\])?|\[data-theme="dark"\])\s*\{/g;
+  const themeHeaderRe =
+    /(?:^|\n)\s*(?::root(?:\s*,\s*\[data-theme="light"\])?|\[data-theme="dark"\])\s*\{/g;
   for (;;) {
     themeHeaderRe.lastIndex = cursor;
     const match = themeHeaderRe.exec(css);
@@ -74,6 +75,20 @@ function stripThemeBlocks(css) {
     cursor = braceEnd + 1;
   }
   return { blocks, remainder: output };
+}
+
+/** 按选择器提取 CSS 规则声明体，避免对属性顺序产生脆弱依赖。 */
+function extractRuleBody(css, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`${escaped}\\s*\\{([^}]*)\\}`).exec(css);
+  return match ? match[1] : null;
+}
+
+function hasCssDecl(body, prop, valueRe) {
+  const escaped = prop.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const declRe = new RegExp(`(?:^|;)\\s*${escaped}\\s*:\\s*([^;]+)`, "i");
+  const match = declRe.exec(body);
+  return match !== null && valueRe.test(match[1].trim());
 }
 
 function hexToRgb(hex) {
@@ -161,19 +176,41 @@ assert.equal(suggestSlugFromDisplayName("客服机器人"), "");
 assert.equal(suggestSlugFromDisplayName("Customer Bot v1"), "customer-bot-v1");
 assert.equal(suggestSlugFromDisplayName("123模型"), "proj-123");
 
-// 3. index.html 离线字体与无闪烁主题脚本
+// 3. index.html 离线资源（link/script/img）与无闪烁主题脚本
 const indexHtml = readWeb("index.html");
-assert.equal(/fonts\.googleapis\.com|fonts\.gstatic\.com/i.test(indexHtml), false, "index.html 不得引用 Google Fonts");
-assert.equal(/<link[^>]+href=["']https?:\/\//i.test(indexHtml), false, "index.html 不得引用外部样式或资源链接");
-assert.ok(indexHtml.includes('ftflow.theme'), "index.html 应包含防闪烁主题脚本读取 ftflow.theme");
-assert.ok(indexHtml.includes('document.documentElement.dataset.theme'), "index.html 应提前设置 dataset.theme");
+assert.equal(
+  /fonts\.googleapis\.com|fonts\.gstatic\.com/i.test(indexHtml),
+  false,
+  "index.html 不得引用 Google Fonts",
+);
+assert.equal(
+  /<link[^>]+href=["']https?:\/\//i.test(indexHtml),
+  false,
+  "index.html 不得引用外部样式或资源链接",
+);
+assert.equal(
+  /<script[^>]+src=["']https?:\/\//i.test(indexHtml),
+  false,
+  "index.html 不得引用外部 script 资源",
+);
+assert.equal(
+  /<img[^>]+src=["']https?:\/\//i.test(indexHtml),
+  false,
+  "index.html 不得引用外部图片资源",
+);
+assert.ok(indexHtml.includes("ftflow.theme"), "index.html 应包含防闪烁主题脚本读取 ftflow.theme");
+assert.ok(indexHtml.includes("document.documentElement.dataset.theme"), "index.html 应提前设置 dataset.theme");
 assert.ok(indexHtml.includes('var theme = "light";'), "index.html 默认主题应为 light");
 assert.ok(indexHtml.includes('meta[name="theme-color"]'), "index.html 应同步 theme-color meta");
 
 // 4. styles.css 去注释结构校验（离线资源、双主题令牌、窄屏 popover、深色 --bad 对比度）
 const rawCss = readWeb("src/styles.css");
 const cssNoComments = stripCssComments(rawCss);
-assert.equal(/fonts\.googleapis\.com|fonts\.gstatic\.com/i.test(cssNoComments), false, "styles.css 不得引用 Google Fonts");
+assert.equal(
+  /fonts\.googleapis\.com|fonts\.gstatic\.com/i.test(cssNoComments),
+  false,
+  "styles.css 不得引用 Google Fonts",
+);
 assert.equal(/@import\s+["']?https?:\/\//i.test(cssNoComments), false, "styles.css 不得引用外部 @import");
 assert.equal(/url\(\s*["']?https?:\/\//i.test(cssNoComments), false, "styles.css 不得引用外部 url()");
 
@@ -181,7 +218,7 @@ const { blocks, remainder } = stripThemeBlocks(cssNoComments);
 const lightBlock = blocks.find((b) => b.header.includes(":root"));
 const darkBlock = blocks.find((b) => b.header.includes('[data-theme="dark"]'));
 assert.ok(lightBlock, "styles.css 应定义 :root 亮色主题块");
-assert.ok(darkBlock, "styles.css 应定义 [data-theme=\"dark\"] 暗色主题块");
+assert.ok(darkBlock, 'styles.css 应定义 [data-theme="dark"] 暗色主题块');
 assert.ok(/color-scheme\s*:\s*light\s*;/.test(lightBlock.body), ":root 块必须声明 color-scheme: light");
 assert.ok(/color-scheme\s*:\s*dark\s*;/.test(darkBlock.body), "dark 块必须声明 color-scheme: dark");
 
@@ -198,29 +235,54 @@ assert.equal(
 
 const media768Idx = cssNoComments.indexOf("@media (max-width: 768px)");
 assert.notEqual(media768Idx, -1, "styles.css 应包含 @media (max-width: 768px)");
-const mediaTail = cssNoComments.slice(media768Idx);
-assert.ok(
-  /\.token-popover\s*\{[^}]*position\s*:\s*fixed[^}]*left\s*:\s*12px[^}]*right\s*:\s*12px[^}]*width\s*:\s*auto/s.test(
-    mediaTail,
-  ),
-  "窄屏下 .token-popover 应改为 position: fixed; left: 12px; right: 12px; width: auto;",
-);
+const popoverBody = extractRuleBody(cssNoComments.slice(media768Idx), ".token-popover");
+assert.ok(popoverBody !== null, "窄屏媒体查询内应定义 .token-popover 规则");
+assert.ok(hasCssDecl(popoverBody, "position", /^fixed$/i), "窄屏 .token-popover 应为 position: fixed");
+assert.ok(hasCssDecl(popoverBody, "left", /^12px$/i), "窄屏 .token-popover 应设置 left: 12px");
+assert.ok(hasCssDecl(popoverBody, "right", /^12px$/i), "窄屏 .token-popover 应设置 right: 12px");
+assert.ok(hasCssDecl(popoverBody, "width", /^auto$/i), "窄屏 .token-popover 应设置 width: auto");
+assert.ok(hasCssDecl(popoverBody, "max-height", /100d?vh/i), "窄屏 .token-popover 应设置 max-height 防裁切");
+assert.ok(hasCssDecl(popoverBody, "overflow-y", /^auto$/i), "窄屏 .token-popover 应设置 overflow-y: auto");
 
 const darkBadMatch = darkBlock.body.match(/--bad\s*:\s*(#[0-9a-fA-F]{6})/);
+const darkPanelMatch = darkBlock.body.match(/--panel\s*:\s*(#[0-9a-fA-F]{6})/);
 const darkPanel2Match = darkBlock.body.match(/--panel-2\s*:\s*(#[0-9a-fA-F]{6})/);
+const darkAccentWeakMatch = darkBlock.body.match(
+  /--accent-weak\s*:\s*rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)/,
+);
 const darkBadWeakMatch = darkBlock.body.match(
   /--bad-weak\s*:\s*rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([\d.]+)\s*\)/,
 );
-assert.ok(darkBadMatch && darkPanel2Match && darkBadWeakMatch, "应能读取深色 --bad / --panel-2 / --bad-weak");
-const badRgb = hexToRgb(darkBadMatch[1]);
-const panel2Rgb = hexToRgb(darkPanel2Match[1]);
-const weakFg = [Number(darkBadWeakMatch[1]), Number(darkBadWeakMatch[2]), Number(darkBadWeakMatch[3])];
-const weakAlpha = Number(darkBadWeakMatch[4]);
-const compositedBg = blendRgb(weakFg, weakAlpha, panel2Rgb);
-const darkBadRatio = contrastRatio(badRgb, compositedBg);
 assert.ok(
-  darkBadRatio >= 4.5,
-  `深色 --bad 在 --bad-weak@panel-2 上对比度须 >= 4.5:1，实测 ${darkBadRatio.toFixed(2)}:1`,
+  darkBadMatch && darkPanelMatch && darkPanel2Match && darkAccentWeakMatch && darkBadWeakMatch,
+  "应能读取深色 --bad / --panel / --panel-2 / --accent-weak / --bad-weak",
+);
+const badRgb = hexToRgb(darkBadMatch[1]);
+const panelRgb = hexToRgb(darkPanelMatch[1]);
+const panel2Rgb = hexToRgb(darkPanel2Match[1]);
+const accentWeakFg = [
+  Number(darkAccentWeakMatch[1]),
+  Number(darkAccentWeakMatch[2]),
+  Number(darkAccentWeakMatch[3]),
+];
+const accentWeakAlpha = Number(darkAccentWeakMatch[4]);
+const weakFg = [
+  Number(darkBadWeakMatch[1]),
+  Number(darkBadWeakMatch[2]),
+  Number(darkBadWeakMatch[3]),
+];
+const weakAlpha = Number(darkBadWeakMatch[4]);
+
+const panel2BadRatio = contrastRatio(badRgb, blendRgb(weakFg, weakAlpha, panel2Rgb));
+const activeItemBg = blendRgb(accentWeakFg, accentWeakAlpha, panelRgb);
+const activeBadgeBadRatio = contrastRatio(badRgb, blendRgb(weakFg, weakAlpha, activeItemBg));
+assert.ok(
+  panel2BadRatio >= 4.5,
+  `深色 --bad 在 --bad-weak@panel-2 上对比度须 >= 4.5:1，实测 ${panel2BadRatio.toFixed(2)}:1`,
+);
+assert.ok(
+  activeBadgeBadRatio >= 4.5,
+  `深色 .project-item.active .badge.bad 对比度须 >= 4.5:1，实测 ${activeBadgeBadRatio.toFixed(2)}:1`,
 );
 
 // 5. 递归扫描 web/src/：零明文 token（可选）占位符，.tsx 零硬编码 hex/rgba
@@ -247,13 +309,15 @@ for (const file of allSrcFiles) {
   }
 }
 
-// 6. 新建/重构组件零 any 检查与静态契约断言
+// 6. 零 any 检查（含 App.tsx 与 DataReports.tsx）及静态契约断言
 for (const relPath of [
   "src/lib/m1b_helpers.ts",
   "src/components/HomeView.tsx",
   "src/components/TopBar.tsx",
   "src/components/Sidebar.tsx",
   "src/components/FriendlyErrorBanner.tsx",
+  "src/components/DataReports.tsx",
+  "src/App.tsx",
 ]) {
   const content = readWeb(relPath);
   assert.equal(/:\s*any\b|\bas\s+any\b/.test(content), false, `${relPath} 不得使用 any 逃逸`);
@@ -264,11 +328,15 @@ assert.ok(homeSrc.includes("我有数据，直接微调"), "HomeView.tsx 缺少�
 assert.ok(homeSrc.includes("我只有想法，AI 帮我规划和造数据"), "HomeView.tsx 缺少想法规划入口");
 assert.ok(homeSrc.includes("一键试用示例数据"), "HomeView.tsx 缺少一键试用示例按钮");
 assert.ok(homeSrc.includes("createTutorialProject("), "HomeView.tsx 应调用 createTutorialProject");
+assert.ok(homeSrc.includes("busyRef"), "HomeView.tsx 应使用 busyRef 防止双击并发创建示例工程");
 assert.ok(homeSrc.includes("entry.display_name || entry.name"), "HomeView.tsx 最近工程应优先显示 display_name");
 
 const topBarSrc = readWeb("src/components/TopBar.tsx");
 assert.ok(topBarSrc.includes("shouldShowTokenPrompt("), "TopBar.tsx 应按需显示令牌解锁入口");
+assert.ok(topBarSrc.includes("const [showDraft, setShowDraft] = useState(false);"), "TopBar.tsx 令牌明文开关应默认 false");
 assert.ok(topBarSrc.includes('type={showDraft ? "text" : "password"}'), "TopBar.tsx 令牌输入框应默认掩码");
+assert.ok(topBarSrc.includes("onApplyToken("), "TopBar.tsx 应用令牌时应触发显式刷新回调");
+assert.ok(topBarSrc.includes("aria-pressed={isSimple}"), "TopBar.tsx 模式开关应声明 aria-pressed");
 for (const label of ["首页", "工作台", "在线试聊", "AI 助手", "环境体检", "设置中心"]) {
   assert.ok(topBarSrc.includes(label), `TopBar.tsx 缺少主导航项：${label}`);
 }
@@ -276,10 +344,15 @@ for (const label of ["首页", "工作台", "在线试聊", "AI 助手", "环境
 const sidebarSrc = readWeb("src/components/Sidebar.tsx");
 assert.ok(sidebarSrc.includes("PlusIcon"), "Sidebar.tsx 新建按钮应使用 PlusIcon");
 assert.ok(sidebarSrc.includes("entry.display_name || entry.name"), "Sidebar.tsx 应优先显示 display_name");
+assert.ok(sidebarSrc.includes("aria-current="), "Sidebar.tsx 当前选中工程应声明 aria-current");
 assert.ok(sidebarSrc.includes("SlidersIcon"), "Sidebar.tsx 应包含工程管理图标入口");
 assert.ok(sidebarSrc.includes("回收站"), "Sidebar.tsx 应包含回收站快捷入口");
 
 const settingsSrc = readWeb("src/components/SettingsPanel.tsx");
+assert.ok(settingsSrc.includes("show_key: false"), "SettingsPanel.tsx API 密钥明文开关应默认 false");
+assert.ok(settingsSrc.includes("show_hf_token: false"), "SettingsPanel.tsx HF Token 明文开关应默认 false");
+assert.ok(settingsSrc.includes("show_ms_token: false"), "SettingsPanel.tsx ModelScope Token 明文开关应默认 false");
+assert.ok(settingsSrc.includes("const [show, setShow] = useState(false);"), "SettingsPanel.tsx 控制面令牌明文开关应默认 false");
 assert.ok(settingsSrc.includes('type={show ? "text" : "password"}'), "SettingsPanel.tsx 密钥输入框应默认掩码");
 assert.ok(settingsSrc.includes("控制台访问令牌"), "SettingsPanel.tsx 应隔离控制面访问令牌卡片");
 assert.ok(settingsSrc.includes("secrets.json"), "SettingsPanel.tsx 应说明与工作区 secrets.json 隔离");
@@ -299,6 +372,7 @@ assert.ok(dataReportsSrc.includes("请先在第 1 步完成「构建数据」"),
 
 const appSrc = readWeb("src/App.tsx");
 assert.ok(appSrc.includes('useState<ActiveView>("home")'), "App.tsx 默认初始视图应为 home");
+assert.ok(appSrc.includes("Promise.allSettled(["), "App.tsx refresh 应独立处理 /api/health 避免 401 误标未连接");
 assert.ok(appSrc.includes("runningJobsCount={runningJobsCount}"), "App.tsx 应向 DoctorPanel 传入 runningJobsCount");
 assert.ok(appSrc.includes("M1-E"), "App.tsx 第 5 步应如实标注 M1-E 后续开放一键导出");
 assert.equal(/[✓✗]/.test(appSrc), false, "App.tsx 不得保留裸 ✓/✗ 字符");
@@ -319,5 +393,5 @@ for (let i = 1; i < stepPositions.length; i += 1) {
 }
 
 console.log(
-  `m1b_onboarding 自检通过：helpers 纯函数、离线主题令牌（深色 --bad 对比度 ${darkBadRatio.toFixed(2)}:1）、窄屏 popover、无明文 token 占位与自然 5 步主线均符合预期`,
+  `m1b_onboarding 自检通过：helpers 纯函数、离线主题令牌（panel-2 ${panel2BadRatio.toFixed(2)}:1 / active badge ${activeBadgeBadRatio.toFixed(2)}:1）、窄屏 popover、零明文默认与自然 5 步主线均符合预期`,
 );

@@ -131,7 +131,7 @@ function RenameTab({ token, project, onChanged, onBusyChange }: RenameTabProps) 
           result.audit_ref ? `（审计：${result.audit_ref}）` : ""
         }`,
       );
-      onChanged?.(project.name);
+      onChanged?.(undefined);
     } catch (caught) {
       if (!mountedRef.current) return;
       setError(caught);

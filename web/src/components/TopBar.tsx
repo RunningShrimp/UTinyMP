@@ -29,9 +29,12 @@ export type TopBarProps = {
   onChangeUiMode: (next: UiMode) => void;
   token: string;
   onTokenChange: (next: string) => void;
+  onApplyToken: (next: string) => void;
   loading: boolean;
   onRefresh: () => void;
 };
+
+const NARROW_MEDIA_QUERY = "(max-width: 768px)";
 
 const NAV_ITEMS: ReadonlyArray<{ id: ActiveView; label: string }> = [
   { id: "home", label: "首页" },
@@ -71,13 +74,18 @@ export function TopBar({
   onChangeUiMode,
   token,
   onTokenChange,
+  onApplyToken,
   loading,
   onRefresh,
 }: TopBarProps) {
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [tokenDraft, setTokenDraft] = useState(token);
   const [showDraft, setShowDraft] = useState(false);
+  const [narrowTop, setNarrowTop] = useState<number | null>(null);
+  const topbarRef = useRef<HTMLElement | null>(null);
   const popoverWrapRef = useRef<HTMLDivElement | null>(null);
+  const unlockBtnRef = useRef<HTMLButtonElement | null>(null);
+  const tokenInputRef = useRef<HTMLInputElement | null>(null);
 
   const showUnlock = shouldShowTokenPrompt(health?.auth_required === true, lastAuthStatus);
   const isSimple = uiMode === "simple";
@@ -91,9 +99,30 @@ export function TopBar({
   }, [showUnlock]);
 
   useEffect(() => {
-    if (!popoverOpen) return;
+    if (!popoverOpen) {
+      setNarrowTop(null);
+      return;
+    }
+    const updatePosition = (): void => {
+      const isNarrow =
+        typeof window.matchMedia === "function"
+          ? window.matchMedia(NARROW_MEDIA_QUERY).matches
+          : window.innerWidth <= 768;
+      if (!isNarrow) {
+        setNarrowTop(null);
+        return;
+      }
+      const bottom = topbarRef.current?.getBoundingClientRect().bottom ?? 58;
+      setNarrowTop(Math.max(8, Math.round(bottom + 6)));
+    };
+    updatePosition();
+    tokenInputRef.current?.focus();
+
     function handleKeyDown(event: KeyboardEvent): void {
-      if (event.key === "Escape") setPopoverOpen(false);
+      if (event.key === "Escape") {
+        setPopoverOpen(false);
+        unlockBtnRef.current?.focus();
+      }
     }
     function handleMouseDown(event: MouseEvent): void {
       if (
@@ -105,29 +134,39 @@ export function TopBar({
       }
     }
     window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, { passive: true });
     document.addEventListener("mousedown", handleMouseDown);
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition);
       document.removeEventListener("mousedown", handleMouseDown);
     };
   }, [popoverOpen]);
 
+  function closeAndRestoreFocus(): void {
+    setPopoverOpen(false);
+    unlockBtnRef.current?.focus();
+  }
+
   function handleApplyToken(event: FormEvent): void {
     event.preventDefault();
-    onTokenChange(tokenDraft.trim());
+    const cleaned = tokenDraft.trim();
     setShowDraft(false);
-    setPopoverOpen(false);
+    closeAndRestoreFocus();
+    onApplyToken(cleaned);
   }
 
   function handleClearToken(): void {
     setTokenDraft("");
     setShowDraft(false);
+    closeAndRestoreFocus();
     onTokenChange("");
-    setPopoverOpen(false);
   }
 
   return (
-    <header className="topbar">
+    <header className="topbar" ref={topbarRef}>
       <button
         type="button"
         className="topbar-brand"
@@ -166,6 +205,7 @@ export function TopBar({
         {showUnlock ? (
           <div className="token-popover-wrap" ref={popoverWrapRef}>
             <button
+              ref={unlockBtnRef}
               type="button"
               className={`icon-btn ${popoverOpen || lastAuthStatus === 401 ? "active" : ""}`}
               aria-expanded={popoverOpen}
@@ -179,6 +219,7 @@ export function TopBar({
                 className="token-popover"
                 role="dialog"
                 aria-label="控制面访问令牌解锁"
+                style={narrowTop !== null ? { top: `${narrowTop}px` } : undefined}
                 onSubmit={handleApplyToken}
               >
                 <span className="small muted">
@@ -186,6 +227,7 @@ export function TopBar({
                 </span>
                 <div className="token-popover-row">
                   <input
+                    ref={tokenInputRef}
                     type={showDraft ? "text" : "password"}
                     autoComplete="off"
                     aria-label="控制面访问令牌"
@@ -214,6 +256,7 @@ export function TopBar({
           <button
             type="button"
             className={`chip ${isSimple ? "active" : ""}`}
+            aria-pressed={isSimple}
             onClick={() => onChangeUiMode("simple")}
           >
             简洁模式
@@ -221,6 +264,7 @@ export function TopBar({
           <button
             type="button"
             className={`chip ${!isSimple ? "active" : ""}`}
+            aria-pressed={!isSimple}
             onClick={() => onChangeUiMode("developer")}
           >
             开发者模式
