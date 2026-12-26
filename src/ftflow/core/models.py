@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from ftflow.core.errors import EXIT_SOURCE, FtwError
+from ftflow.core.paths import WORKSPACE_CACHE_DIR
 
 MODELSCOPE_CACHE_ENV = "MODELSCOPE_CACHE"
 HF_HOME_ENV = "HF_HOME"
@@ -66,7 +67,7 @@ def platform_cache(project_dir: Path) -> Path | None:
     """工程所在工作区的 pull 缓存根（`<workspace>/cache`）；不在工作区里就返回 None。"""
     if project_dir.parent.name != "projects":
         return None
-    return project_dir.parent.parent / "cache"
+    return project_dir.parent.parent / WORKSPACE_CACHE_DIR
 
 
 def resolve_snapshot(

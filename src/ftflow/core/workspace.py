@@ -20,13 +20,23 @@ from ftflow.core.generator import generate_files
 from ftflow.core.paths import (
     PROJECT_NAME_PATTERN,
     TEMP_PROJECT_PREFIX,
+    WORKSPACE_CACHE_DIR,
     WORKSPACE_FILE,
     agent_home,
     workspace_root,
 )
 from ftflow.core.spec import load_project
 
-WORKSPACE_DIRS = ("projects", "cache", "registry", "runs", "state", "targets", "images", "agent")
+WORKSPACE_DIRS = (
+    "projects",
+    WORKSPACE_CACHE_DIR,
+    "registry",
+    "runs",
+    "state",
+    "targets",
+    "images",
+    "agent",
+)
 PROJECT_DIRS = (
     "datasets/source",
     "datasets/processed",
@@ -90,7 +100,12 @@ def init_workspace(root: Path, name: str, force: bool = False) -> tuple[Path, li
     if force or not manifest.is_file():
         manifest.write_text(
             yaml.safe_dump(
-                {"apiVersion": "ftflow/v1", "kind": "Workspace", "name": name, "cache": "cache"},
+                {
+                    "apiVersion": "ftflow/v1",
+                    "kind": "Workspace",
+                    "name": name,
+                    "cache": WORKSPACE_CACHE_DIR,
+                },
                 allow_unicode=True,
                 sort_keys=False,
             ),

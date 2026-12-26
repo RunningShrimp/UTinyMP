@@ -9,8 +9,9 @@ from pathlib import Path
 
 import pytest
 
-from ftflow.core import doctor, jobs
+from ftflow.core import doctor, jobs, models, paths
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, FtwError
+from ftflow.core.paths import WORKSPACE_CACHE_DIR
 from ftflow.core.workspace import init_workspace
 
 
@@ -22,7 +23,8 @@ def _make_workspace_missing_dirs(tmp_path: Path) -> Path:
     root = tmp_path / "ws"
     init_workspace(root, "ws")
     shutil.rmtree(root / "state")
-    assert not (root / ".cache").exists()
+    shutil.rmtree(root / WORKSPACE_CACHE_DIR)
+    assert not (root / WORKSPACE_CACHE_DIR).exists()
     assert not (root / "agent" / "audit").exists()
     return root
 
@@ -50,7 +52,7 @@ def test_req_ux_004_run_checks_is_strictly_readonly(tmp_path: Path) -> None:
     assert by_id["workspace_ready"].ok is False
     assert by_id["workspace_ready"].auto_fixable is True
     assert not (root / "state").exists()
-    assert not (root / ".cache").exists()
+    assert not (root / WORKSPACE_CACHE_DIR).exists()
 
 
 def test_req_ux_004_remote_target_checker_callback_and_unregistered_error(tmp_path: Path) -> None:
@@ -97,7 +99,8 @@ def test_req_ux_004_apply_fixes_blocks_when_job_running_exits_17(tmp_path: Path)
     """REQ-UX-004（R1/R7）：存在 running 任务时 apply_fixes(..., yes=True) 退码 17 且零改动。"""
     root = tmp_path / "ws"
     init_workspace(root, "ws")
-    # 故意缺 .cache/ 和 agent/audit/ 使其存在可修复项
+    # 故意缺 cache/ 和 agent/audit/ 使其存在可修复项
+    shutil.rmtree(root / WORKSPACE_CACHE_DIR)
     job_id = jobs.next_id()
     jobs.create_job(root, job_id, "demo", "train.sft", "train", f"state/logs/{job_id}.log")
     jobs.mark_running(root, job_id)
@@ -111,7 +114,7 @@ def test_req_ux_004_apply_fixes_blocks_when_job_running_exits_17(tmp_path: Path)
 
     assert caught.value.code == EXIT_CONCURRENT
     assert _snapshot_tree(root) == before
-    assert not (root / ".cache").exists()
+    assert not (root / WORKSPACE_CACHE_DIR).exists()
     assert not (root / "agent" / "audit" / "doctor.jsonl").exists()
 
 
@@ -145,7 +148,7 @@ def test_req_ux_004_apply_fixes_repairs_dirs_writes_audit_and_turns_green(tmp_pa
 
         assert result["ok"] is True
         assert (root / "state").is_dir()
-        assert (root / ".cache").is_dir()
+        assert (root / WORKSPACE_CACHE_DIR).is_dir()
         assert (root / "agent" / "audit").is_dir()
         assert os.access(projects_dir, os.W_OK | os.X_OK)
 
@@ -183,3 +186,21 @@ def test_plan_fixes_enforces_strict_whitelist(tmp_path: Path) -> None:
         doctor.DoctorCheck("train_engine", False, "warn", "missing", auto_fixable=True),
     ]
     assert doctor.plan_fixes(root, synthetic_non_whitelist) == []
+
+
+def test_model_cache_not_autofixable_outside_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty = tmp_path / "not-a-ws"
+    empty.mkdir()
+    monkeypatch.setattr(
+        doctor.shutil,
+        "which",
+        lambda name: "/usr/bin/modelscope" if name == "modelscope" else None,
+    )
+    monkeypatch.delenv(models.MODELSCOPE_CACHE_ENV, raising=False)
+    checks = doctor.run_checks(empty)
+    cache_check = next(c for c in checks if c.id == "model_cache")
+    assert cache_check.ok is False
+    assert cache_check.auto_fixable is False
+    assert paths.WORKSPACE_CACHE_DIR == "cache"

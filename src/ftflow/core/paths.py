@@ -9,6 +9,7 @@ from pathlib import Path
 from ftflow.core.errors import FtwError
 
 WORKSPACE_FILE = "ftflow.yaml"
+WORKSPACE_CACHE_DIR: str = "cache"
 # 工程名规则，与 Canonical Spec 的 Metadata.name 同一条（src/ftflow/core/spec.py）。
 # 名字会拼进 root/projects/<name>，所以落盘前必须先校验，否则就是路径穿越。
 PROJECT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,38}$")

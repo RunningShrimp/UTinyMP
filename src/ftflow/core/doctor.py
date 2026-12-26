@@ -24,7 +24,7 @@ from typing import Any, Literal
 from ftflow.adapters import llamafactory
 from ftflow.core import hardware, jobs, models
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, FtwError
-from ftflow.core.paths import WORKSPACE_FILE
+from ftflow.core.paths import WORKSPACE_CACHE_DIR, WORKSPACE_FILE
 
 Severity = Literal["error", "warn", "info"]
 
@@ -35,7 +35,12 @@ JOBS_SCAN_LIMIT = 200
 
 # 仅白名单内的检查项与工作区相对目录允许自动修复；严禁触碰系统 Python / 驱动 / ~/.ssh/known_hosts。
 AUTO_FIX_CHECK_IDS = frozenset({"workspace_ready", "model_cache"})
-WHITELIST_WORKSPACE_DIRS: tuple[str, ...] = ("state", "projects", ".cache", "agent/audit")
+WHITELIST_WORKSPACE_DIRS: tuple[str, ...] = (
+    "state",
+    "projects",
+    WORKSPACE_CACHE_DIR,
+    "agent/audit",
+)
 CRITICAL_WORKSPACE_DIRS = frozenset({"state", "projects"})
 AUDIT_REL_PATH = Path("agent") / "audit" / "doctor.jsonl"
 _DEFAULT_LIST_JOBS = jobs.list_jobs
@@ -232,7 +237,7 @@ def _check_train_engine() -> DoctorCheck:
 def _check_model_cache(root: Path) -> DoctorCheck:
     ms_cli = shutil.which("modelscope")
     env_cache = os.environ.get(models.MODELSCOPE_CACHE_ENV)
-    ws_cache = root / ".cache"
+    ws_cache = root / WORKSPACE_CACHE_DIR
     ws_cache_ok = _is_writable_dir(ws_cache)
     env_cache_ok = True
     env_cache_path: Path | None = None
@@ -250,13 +255,14 @@ def _check_model_cache(root: Path) -> DoctorCheck:
             f"modelscope 可用（{ms_cli}），缓存可写：{shown}",
         )
     if ms_cli and not ws_cache_ok and env_cache_ok:
+        is_workspace = (root / WORKSPACE_FILE).is_file()
         return DoctorCheck(
             "model_cache",
             False,
             "warn",
             f"modelscope 可用，但 workspace 缓存目录不可用：{ws_cache}",
-            fix_cmd="ftflow doctor --fix --yes",
-            auto_fixable=True,
+            fix_cmd="ftflow doctor --fix --yes" if is_workspace else "ftflow init",
+            auto_fixable=is_workspace,
         )
     issues: list[str] = []
     if not ms_cli:
@@ -346,7 +352,11 @@ def plan_fixes(root: Path, checks: list[DoctorCheck]) -> list[dict[str, Any]]:
     for check in checks:
         if check.ok or not check.auto_fixable or check.id not in AUTO_FIX_CHECK_IDS:
             continue
-        rel_dirs = WHITELIST_WORKSPACE_DIRS if check.id == "workspace_ready" else (".cache",)
+        rel_dirs = (
+            WHITELIST_WORKSPACE_DIRS
+            if check.id == "workspace_ready"
+            else (WORKSPACE_CACHE_DIR,)
+        )
         for item in _dir_fix_items(root, check.id, rel_dirs):
             key = (str(item["action"]), str(item["relative"]))
             if key in seen:

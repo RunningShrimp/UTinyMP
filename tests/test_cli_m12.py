@@ -16,6 +16,7 @@ from ftflow.adapters import llamafactory
 from ftflow.cli.main import build_parser, main
 from ftflow.core import doctor, hardware, jobs
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, EXIT_CONFIG, EXIT_LEAK
+from ftflow.core.paths import WORKSPACE_CACHE_DIR
 from ftflow.deploy import orchestrate, remote
 
 CARD_12G = hardware.HardwareProfile(
@@ -313,7 +314,8 @@ def test_req_ux_004_cli_doctor_readonly_remote_and_fix_gates(
 ) -> None:
     """REQ-UX-004：`ftflow doctor` 只读体检、远端检查回调、`--fix` R1(17) 与 R4(6) 门禁。"""
     # 1) 只读体检：不创建缺失目录
-    assert not (workspace / ".cache").exists()
+    shutil.rmtree(workspace / WORKSPACE_CACHE_DIR)
+    assert not (workspace / WORKSPACE_CACHE_DIR).exists()
     before = _snapshot_tree(workspace)
     capsys.readouterr()
     assert main(["--json", "doctor"]) == 0
@@ -364,7 +366,7 @@ def test_req_ux_004_cli_doctor_readonly_remote_and_fix_gates(
         assert main(["--json", "doctor", "--fix"]) == EXIT_APPROVAL
         denied = json.loads(capsys.readouterr().out)
         assert denied["code"] == EXIT_APPROVAL
-        assert not (workspace / ".cache").exists()
+        assert not (workspace / WORKSPACE_CACHE_DIR).exists()
 
         # 4) 在跑任务时 --fix --yes → 退码 17（R1/R7），零改动
         job_id = jobs.next_id()
@@ -380,7 +382,7 @@ def test_req_ux_004_cli_doctor_readonly_remote_and_fix_gates(
         assert main(["--json", "doctor", "--fix", "--yes"]) == EXIT_CONCURRENT
         blocked = json.loads(capsys.readouterr().out)
         assert blocked["code"] == EXIT_CONCURRENT
-        assert not (workspace / ".cache").exists()
+        assert not (workspace / WORKSPACE_CACHE_DIR).exists()
 
         # 5) 结束任务后 --fix --yes → 退码 0，补建目录并写审计，复查变绿
         jobs.mark_finished(workspace, job_id, 0)
@@ -388,7 +390,7 @@ def test_req_ux_004_cli_doctor_readonly_remote_and_fix_gates(
         assert main(["--json", "doctor", "--fix", "--yes"]) == 0
         fixed = json.loads(capsys.readouterr().out)
         assert fixed["ok"] is True
-        assert (workspace / ".cache").is_dir()
+        assert (workspace / WORKSPACE_CACHE_DIR).is_dir()
         assert (workspace / "state").is_dir()
         assert (workspace / "agent" / "audit" / "doctor.jsonl").is_file()
         after_ws = next(
