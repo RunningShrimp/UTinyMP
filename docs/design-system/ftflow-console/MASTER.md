@@ -13,6 +13,8 @@
 
 ---
 
+> **PRD v1.0 / ADR-0025 覆盖声明（2026-12-26，`AGENTS.md §0.2 #1`）：** 依据 `docs/spec/prd-v1.0.md`（`REQ-ONB-002`、`NFR-01`）与 `docs/adr/0025-m1b-onboarding-settings-doctor-lifecycle.md` 决策 6，本文件原「深色默认（`#0F172A`）」与「Google Fonts 外链」两条规则已被正式覆盖为：**Light 亮色默认（`#F8FAFC` 背景 / `#FFFFFF` 卡片 / `#0F172A` 文字，WCAG 文本对比度 `>= 4.5:1`）+ 亮/暗双主题可切换（`[data-theme="dark"]`）+ 纯本地系统字体栈（零外部 CDN 请求）**。真实令牌以 `web/src/styles.css` 为准。
+
 ## Global Rules
 
 ### Color Palette
@@ -23,32 +25,29 @@
 | On Primary | `#FFFFFF` | `--color-on-primary` |
 | Secondary | `#334155` | `--color-secondary` |
 | On Secondary | `#FFFFFF` | `--color-on-secondary` |
-| Accent/CTA | `#22C55E` | `--color-accent` |
-| On Accent/CTA | `#0F172A` | `--color-on-accent` |
-| Background | `#0F172A` | `--color-background` |
-| Foreground | `#F8FAFC` | `--color-foreground` |
-| Card | `#1B2336` | `--color-card` |
-| Card Foreground | `#F8FAFC` | `--color-card-foreground` |
-| Muted | `#272F42` | `--color-muted` |
-| Muted Foreground | `#94A3B8` | `--color-muted-foreground` |
-| Border | `#475569` | `--color-border` |
-| Destructive | `#EF4444` | `--color-destructive` |
-| On Destructive | `#000000` | `--color-on-destructive` |
-| Ring | `#FFFFFF` | `--color-ring` |
+| Accent/CTA | `~~#22C55E~~ → #166534 (light) / #22C55E (dark)` | `--accent` |
+| On Accent/CTA | `#FFFFFF (light) / #0F172A (dark)` | `--accent-ink` |
+| Background | `~~#0F172A~~ → #F8FAFC (light) / #0F172A (dark)` | `--bg` |
+| Foreground | `~~#F8FAFC~~ → #0F172A (light) / #F8FAFC (dark)` | `--text` |
+| Card | `~~#1B2336~~ → #FFFFFF (light) / #1B2336 (dark)` | `--panel` |
+| Card Foreground | `~~#F8FAFC~~ → #0F172A (light) / #F8FAFC (dark)` | `--text` |
+| Muted | `~~#272F42~~ → #F1F5F9 (light) / #272F42 (dark)` | `--panel-2` |
+| Muted Foreground | `~~#94A3B8~~ → #475569 (light) / #94A3B8 (dark)` | `--muted` |
+| Border | `~~#475569~~ → #E2E8F0 / #CBD5E1 (light)` | `--line` / `--line-strong` |
+| Destructive | `~~#EF4444~~ → #B91C1C (light) / #F87171 (dark)` | `--bad` |
+| On Destructive | `#FFFFFF (light) / #0F172A (dark)` | `--bad-ink` |
+| Ring | `~~#FFFFFF~~ → var(--accent)` | `--accent` |
 
-**Color Notes:** Code dark + run green
+**Color Notes:** Light default slate + run green (WCAG `>= 4.5:1`), switchable to dark slate via `[data-theme="dark"]`.
 
 ### Typography
 
-- **Heading Font:** JetBrains Mono
-- **Body Font:** IBM Plex Sans
-- **Mood:** code, developer, technical, precise, functional, hacker
-- **Google Fonts:** [JetBrains Mono + IBM Plex Sans](https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap)
+- **UI Font:** `ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", sans-serif`（`--font-ui`，纯本地系统字体）
+- **Mono Font:** `ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace`（`--font-mono`，纯本地等宽字体）
+- **Mood:** clean, technical, precise, offline-ready
+- ~~**Google Fonts:** JetBrains Mono + IBM Plex Sans CDN~~ → 已作废（2026-12-26，`NFR-01` / `ADR-0025` 决策 6：禁止外链字体阻塞离线与国内首屏渲染）
 
-**CSS Import:**
-```css
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap');
-```
+~~**CSS Import:** Google Fonts `@import url(...)`~~ → 已移除（见 `web/index.html` 与 `web/src/styles.css`）
 
 ### Spacing Variables
 
@@ -203,7 +202,7 @@ gsap.from(el, { opacity: 0, y: 12, duration: 0.35, ease: 'power1.out', scrollTri
 
 ## Anti-Patterns (Do NOT Use)
 
-- ❌ Light mode default
+- ~~Light mode default~~ → 已由 PRD v1.0（`REQ-ONB-002`）/ ADR-0025 决策 6 覆盖（2026-12-26）：现默认亮色，支持亮/暗切换
 - ❌ Slow performance
 
 ### Additional Forbidden Patterns

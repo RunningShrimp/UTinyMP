@@ -102,6 +102,7 @@ export type Health = {
   ok: boolean;
   version: string;
   root: string | null;
+  auth_required?: boolean;
 };
 
 function parseHealth(value: unknown): Health | null {
@@ -111,6 +112,9 @@ function parseHealth(value: unknown): Health | null {
     ok: obj.ok === true,
     version: readString(obj, "version") ?? "",
     root: readString(obj, "root"),
+    ...(typeof obj.auth_required === "boolean"
+      ? { auth_required: obj.auth_required }
+      : {}),
   };
 }
 
@@ -121,6 +125,7 @@ export type SpecError = {
 
 export type ProjectSummary = {
   name: string;
+  display_name?: string | null;
   valid: boolean;
   version: string | null;
   goal: string | null;
@@ -134,6 +139,7 @@ function parseSummary(value: unknown): ProjectSummary | null {
   if (name === null) return null;
   return {
     name,
+    display_name: readString(obj, "display_name"),
     valid: obj.valid === true,
     version: readString(obj, "version"),
     goal: readString(obj, "goal"),
@@ -190,7 +196,7 @@ export type TaskBrief = {
 
 export type Spec = {
   apiVersion: string;
-  metadata: { name: string; version: string; goal: string | null };
+  metadata: { name: string; display_name?: string | null; version: string; goal: string | null };
   model: { id: string };
   training: TrainingSpec;
   data: { pipeline: PipelineStep[] };
@@ -313,6 +319,7 @@ function parseSpec(value: unknown): Spec | null {
     apiVersion: readString(obj, "apiVersion") ?? "",
     metadata: {
       name: readString(metadata, "name") ?? "",
+      display_name: readString(metadata, "display_name"),
       version: readString(metadata, "version") ?? "",
       goal: readString(metadata, "goal"),
     },
@@ -474,15 +481,8 @@ export function newIdempotencyKey(): string {
   return `ft-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-async function deleteJson(path: string, token: string): Promise<unknown> {
-  const response = await fetch(`${BASE}${path}`, {
-    method: "DELETE",
-    headers: authHeaders(token),
-  });
-  return readJson(response);
-}
-
-async function postJson(
+async function sendJson(
+  method: "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
   token: string,
   body?: unknown,
@@ -494,11 +494,47 @@ async function postJson(
   };
   if (body !== undefined) headers["content-type"] = "application/json";
   const response = await fetch(`${BASE}${path}`, {
-    method: "POST",
+    method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   return readJson(response);
+}
+
+async function deleteJson(
+  path: string,
+  token: string,
+  body?: unknown,
+  key?: string,
+): Promise<unknown> {
+  return sendJson("DELETE", path, token, body, key);
+}
+
+async function postJson(
+  path: string,
+  token: string,
+  body?: unknown,
+  key?: string,
+): Promise<unknown> {
+  return sendJson("POST", path, token, body, key);
+}
+
+async function putJson(
+  path: string,
+  token: string,
+  body?: unknown,
+  key?: string,
+): Promise<unknown> {
+  return sendJson("PUT", path, token, body, key);
+}
+
+async function patchJson(
+  path: string,
+  token: string,
+  body?: unknown,
+  key?: string,
+): Promise<unknown> {
+  return sendJson("PATCH", path, token, body, key);
 }
 
 export function fetchHealth(token: string): Promise<Health | null> {
@@ -2171,7 +2207,8 @@ export async function resolveRegenerate(
 export type CreateProjectMethod = "lora" | "qlora" | "full";
 
 export type CreateProjectPayload = {
-  name: string;
+  name?: string | null;
+  display_name?: string | null;
   goal?: string | null;
   base_model?: string | null;
   task?: "sft";
@@ -2510,5 +2547,648 @@ export async function stopPlayground(
     stopped: obj.stopped === true,
     job_id: readString(obj, "job_id"),
     cli: readString(obj, "cli") ?? "",
+  };
+}
+
+// ---------------------------------------------------------------- 设置中心（REQ-ONB-003 / ADR-0025 决策 1）
+
+export type SettingsSlotName = "chat_llm" | "distill_teacher" | "eval_judge";
+
+export type LlmSlotView = {
+  provider: string;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_preview: string;
+};
+
+export type HubSettingsView = {
+  hf_mirror: string;
+  modelscope_domain: string;
+  has_hf_token: boolean;
+  hf_token_preview: string;
+  has_modelscope_token: boolean;
+  modelscope_token_preview: string;
+};
+
+export type WorkspaceSettingsView = {
+  chat_llm: LlmSlotView;
+  distill_teacher: LlmSlotView;
+  eval_judge: LlmSlotView;
+  hub: HubSettingsView;
+  cache_root: string;
+  effective_cache_root: string;
+  secrets_mode_warning: string | null;
+};
+
+export type LlmSlotPatch = {
+  provider?: string | null;
+  base_url?: string | null;
+  model?: string | null;
+  api_key?: string | null;
+  clear_api_key?: boolean;
+};
+
+export type HubSettingsPatch = {
+  hf_mirror?: string | null;
+  modelscope_domain?: string | null;
+  hf_token?: string | null;
+  modelscope_token?: string | null;
+  clear_hf_token?: boolean;
+  clear_modelscope_token?: boolean;
+};
+
+export type SettingsUpdatePayload = {
+  chat_llm?: LlmSlotPatch | null;
+  distill_teacher?: LlmSlotPatch | null;
+  eval_judge?: LlmSlotPatch | null;
+  hub?: HubSettingsPatch | null;
+  cache_root?: string | null;
+  clear_chat_llm_api_key?: boolean;
+  clear_distill_teacher_api_key?: boolean;
+  clear_eval_judge_api_key?: boolean;
+  clear_hf_token?: boolean;
+  clear_modelscope_token?: boolean;
+  clear_cache_root?: boolean;
+};
+
+export type SettingsTestPayload = {
+  slot: SettingsSlotName;
+  overrides?: LlmSlotPatch | null;
+};
+
+export type SettingsTestResult = {
+  ok: boolean;
+  latency_ms: number;
+  detail: string;
+};
+
+function parseLlmSlotView(value: unknown): LlmSlotView {
+  const obj = asObject(value);
+  return {
+    provider: obj ? (readString(obj, "provider") ?? "") : "",
+    base_url: obj ? (readString(obj, "base_url") ?? "") : "",
+    model: obj ? (readString(obj, "model") ?? "") : "",
+    has_api_key: obj?.has_api_key === true,
+    api_key_preview: obj ? (readString(obj, "api_key_preview") ?? "") : "",
+  };
+}
+
+function parseWorkspaceSettingsView(value: unknown): WorkspaceSettingsView {
+  const obj = asObject(value);
+  if (!obj) throw new Error("设置响应不合法");
+  const hub = asObject(obj.hub);
+  return {
+    chat_llm: parseLlmSlotView(obj.chat_llm),
+    distill_teacher: parseLlmSlotView(obj.distill_teacher),
+    eval_judge: parseLlmSlotView(obj.eval_judge),
+    hub: {
+      hf_mirror: hub ? (readString(hub, "hf_mirror") ?? "") : "",
+      modelscope_domain: hub ? (readString(hub, "modelscope_domain") ?? "") : "",
+      has_hf_token: hub?.has_hf_token === true,
+      hf_token_preview: hub ? (readString(hub, "hf_token_preview") ?? "") : "",
+      has_modelscope_token: hub?.has_modelscope_token === true,
+      modelscope_token_preview: hub ? (readString(hub, "modelscope_token_preview") ?? "") : "",
+    },
+    cache_root: readString(obj, "cache_root") ?? "",
+    effective_cache_root: readString(obj, "effective_cache_root") ?? "",
+    secrets_mode_warning: readString(obj, "secrets_mode_warning"),
+  };
+}
+
+/** 读取脱敏后的工作区设置视图（GET /api/settings，不含明文密钥）。 */
+export async function getSettings(token: string): Promise<WorkspaceSettingsView> {
+  const body = await getJson("/settings", token);
+  return parseWorkspaceSettingsView(body);
+}
+
+/** 三态更新设置与 0600 机密库（PUT /api/settings）。 */
+export async function putSettings(
+  token: string,
+  payload: SettingsUpdatePayload,
+  idempotencyKey?: string,
+): Promise<WorkspaceSettingsView> {
+  const body = await putJson("/settings", token, payload, idempotencyKey);
+  return parseWorkspaceSettingsView(body);
+}
+
+/** 探测指定 LLM 槽位连通性（POST /api/settings/test）。 */
+export async function testSettings(
+  token: string,
+  payload: SettingsTestPayload,
+  idempotencyKey?: string,
+): Promise<SettingsTestResult> {
+  const body = await postJson("/settings/test", token, payload, idempotencyKey);
+  const obj = asObject(body);
+  if (!obj) throw new Error("连通性探测响应不合法");
+  return {
+    ok: obj.ok === true,
+    latency_ms: readNumber(obj, "latency_ms") ?? 0,
+    detail: readString(obj, "detail") ?? "",
+  };
+}
+
+// ---------------------------------------------------------------- 环境体检（REQ-ONB-004 / ADR-0025 决策 2）
+
+export type DoctorSeverity = "error" | "warn" | "info";
+
+export type DoctorCheck = {
+  id: string;
+  ok: boolean;
+  severity: DoctorSeverity;
+  detail: string;
+  fix_cmd: string;
+  auto_fixable: boolean;
+};
+
+export type DoctorFixPlanItem = {
+  check_id: string;
+  action: string;
+  relative: string;
+  target: string;
+  command: string;
+  description: string;
+};
+
+export type DoctorReport = {
+  ok: boolean;
+  target: string | null;
+  checks: DoctorCheck[];
+  plan: DoctorFixPlanItem[];
+};
+
+export type DoctorFixPayload = {
+  confirm: boolean;
+  target?: string | null;
+};
+
+export type DoctorAuditEntry = {
+  at: string;
+  actor: string;
+  approved_by: string;
+  check_id: string;
+  action: string;
+  target: string;
+  command: string;
+  exit_code: number;
+  error?: string;
+};
+
+export type DoctorFixResult = {
+  ok: boolean;
+  applied: DoctorAuditEntry[];
+  audit_ref: string;
+  before: DoctorCheck[];
+  after: DoctorCheck[];
+};
+
+function parseDoctorSeverity(value: unknown): DoctorSeverity {
+  return value === "error" || value === "warn" ? value : "info";
+}
+
+function parseDoctorChecks(value: unknown): DoctorCheck[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const obj = asObject(item);
+    const id = obj ? readString(obj, "id") : null;
+    if (!obj || id === null) return [];
+    return [
+      {
+        id,
+        ok: obj.ok === true,
+        severity: parseDoctorSeverity(obj.severity),
+        detail: readString(obj, "detail") ?? "",
+        fix_cmd: readString(obj, "fix_cmd") ?? "",
+        auto_fixable: obj.auto_fixable === true,
+      },
+    ];
+  });
+}
+
+function parseDoctorPlan(value: unknown): DoctorFixPlanItem[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const obj = asObject(item);
+    const checkId = obj ? readString(obj, "check_id") : null;
+    if (!obj || checkId === null) return [];
+    return [
+      {
+        check_id: checkId,
+        action: readString(obj, "action") ?? "",
+        relative: readString(obj, "relative") ?? "",
+        target: readString(obj, "target") ?? "",
+        command: readString(obj, "command") ?? "",
+        description: readString(obj, "description") ?? "",
+      },
+    ];
+  });
+}
+
+function parseDoctorAuditEntries(value: unknown): DoctorAuditEntry[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const obj = asObject(item);
+    if (!obj) return [];
+    const error = readString(obj, "error");
+    return [
+      {
+        at: readString(obj, "at") ?? "",
+        actor: readString(obj, "actor") ?? "",
+        approved_by: readString(obj, "approved_by") ?? "",
+        check_id: readString(obj, "check_id") ?? "",
+        action: readString(obj, "action") ?? "",
+        target: readString(obj, "target") ?? "",
+        command: readString(obj, "command") ?? "",
+        exit_code: readNumber(obj, "exit_code") ?? 0,
+        ...(error !== null ? { error } : {}),
+      },
+    ];
+  });
+}
+
+/** 只读环境体检（GET /api/doctor，可选远端 target 别名）。 */
+export async function getDoctor(token: string, target?: string): Promise<DoctorReport> {
+  const cleanTarget = target?.trim() ?? "";
+  const query = cleanTarget ? `?target=${encodeURIComponent(cleanTarget)}` : "";
+  const body = await getJson(`/doctor${query}`, token);
+  const obj = asObject(body);
+  if (!obj) throw new Error("环境体检响应不合法");
+  return {
+    ok: obj.ok === true,
+    target: readString(obj, "target"),
+    checks: parseDoctorChecks(obj.checks),
+    plan: parseDoctorPlan(obj.plan),
+  };
+}
+
+/** 受 R1/R4/R7 保护的白名单环境修复（POST /api/doctor/fix）。 */
+export async function fixDoctor(
+  token: string,
+  payload: DoctorFixPayload,
+  idempotencyKey?: string,
+): Promise<DoctorFixResult> {
+  const requestBody: { confirm: boolean; target?: string } = { confirm: payload.confirm };
+  const cleanTarget = payload.target?.trim() ?? "";
+  if (cleanTarget) requestBody.target = cleanTarget;
+  const body = await postJson("/doctor/fix", token, requestBody, idempotencyKey);
+  const obj = asObject(body);
+  if (!obj) throw new Error("环境修复响应不合法");
+  return {
+    ok: obj.ok === true,
+    applied: parseDoctorAuditEntries(obj.applied),
+    audit_ref: readString(obj, "audit_ref") ?? "",
+    before: parseDoctorChecks(obj.before),
+    after: parseDoctorChecks(obj.after),
+  };
+}
+
+// ---------------------------------------------------------------- 生命周期、回收站与教程示例（REQ-ONB-001/005）
+
+export type RenameProjectResult = {
+  name: string;
+  display_name: string;
+  audit_ref: string;
+  project: ProjectDetail;
+  replayed: boolean;
+};
+
+export type CloneProjectPayload = {
+  name?: string | null;
+  display_name?: string | null;
+};
+
+export type CloneProjectResult = {
+  name: string;
+  display_name: string | null;
+  source: string;
+  audit_ref: string;
+  project: ProjectDetail;
+  replayed: boolean;
+};
+
+export type CheckpointDiskItem = {
+  path: string;
+  bytes: number;
+};
+
+export type ProjectDiskUsage = {
+  name: string;
+  total_bytes: number;
+  checkpoints_bytes: number;
+  cleanable_checkpoint_bytes: number;
+  categories: Record<string, number>;
+  cleanable_checkpoints: CheckpointDiskItem[];
+  protected_checkpoints: CheckpointDiskItem[];
+};
+
+export type CleanCheckpointsPayload = {
+  confirm: boolean;
+  keep_latest_resumable?: boolean;
+};
+
+export type CleanCheckpointsResult = {
+  name: string;
+  removed: CheckpointDiskItem[];
+  removed_count: number;
+  freed_bytes: number;
+  protected: string[];
+  audit_ref: string;
+  replayed: boolean;
+};
+
+export type TrashProjectResult = {
+  name: string;
+  display_name: string | null;
+  trash_id: string;
+  archived_at: string;
+  archived_jobs: number;
+  archived_conversations: number;
+  sidecars: string[];
+  audit_ref: string;
+  replayed: boolean;
+};
+
+export type TrashItem = {
+  trash_id: string;
+  name: string;
+  display_name: string | null;
+  archived_at: string | null;
+  sidecars: string[];
+  archived_jobs: number;
+  archived_conversations: number;
+};
+
+export type RestoreTrashResult = {
+  name: string;
+  display_name: string | null;
+  trash_id: string;
+  audit_ref: string;
+  replayed: boolean;
+};
+
+export type PurgeTrashResult = {
+  name: string;
+  trash_id: string;
+  purged: boolean;
+  cleared_idempotency: number;
+  audit_ref: string;
+  replayed: boolean;
+};
+
+export type TutorialSummary = {
+  name: string;
+  display_name: string;
+  origin: string;
+  profile_path: string;
+  import: JsonObject;
+};
+
+export type CreateTutorialResult = {
+  project: ProjectDetail;
+  tutorial: TutorialSummary;
+  origin: string;
+  replayed: boolean;
+};
+
+function parseCheckpointItems(value: unknown): CheckpointDiskItem[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const obj = asObject(item);
+    const path = obj ? readString(obj, "path") : null;
+    if (!obj || path === null) return [];
+    return [{ path, bytes: readNumber(obj, "bytes") ?? 0 }];
+  });
+}
+
+function parseTrashItem(value: unknown): TrashItem | null {
+  const obj = asObject(value);
+  const trashId = obj ? readString(obj, "trash_id") : null;
+  const name = obj ? readString(obj, "name") : null;
+  if (!obj || trashId === null || name === null) return null;
+  return {
+    trash_id: trashId,
+    name,
+    display_name: readString(obj, "display_name"),
+    archived_at: readString(obj, "archived_at"),
+    sidecars: stringRows(obj, "sidecars"),
+    archived_jobs: readNumber(obj, "archived_jobs") ?? 0,
+    archived_conversations: readNumber(obj, "archived_conversations") ?? 0,
+  };
+}
+
+/** 重命名工程显示名（PATCH /api/projects/{name}，slug 不变）。 */
+export async function renameProject(
+  name: string,
+  displayName: string,
+  token: string,
+  idempotencyKey?: string,
+): Promise<RenameProjectResult> {
+  const body = await patchJson(
+    `/projects/${encodeURIComponent(name)}`,
+    token,
+    { display_name: displayName },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  const project = obj ? parseDetail(obj.project) : null;
+  if (!obj || !project) throw new Error("重命名响应不合法");
+  return {
+    name: readString(obj, "name") ?? name,
+    display_name: readString(obj, "display_name") ?? displayName,
+    audit_ref: readString(obj, "audit_ref") ?? "",
+    project,
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 克隆工程配置骨架（POST /api/projects/{name}/clone）。 */
+export async function cloneProject(
+  name: string,
+  payload: CloneProjectPayload,
+  token: string,
+  idempotencyKey?: string,
+): Promise<CloneProjectResult> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/clone`,
+    token,
+    payload,
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  const project = obj ? parseDetail(obj.project) : null;
+  if (!obj || !project) throw new Error("克隆工程响应不合法");
+  return {
+    name: readString(obj, "name") ?? project.name,
+    display_name: readString(obj, "display_name"),
+    source: readString(obj, "source") ?? name,
+    audit_ref: readString(obj, "audit_ref") ?? "",
+    project,
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 读取工程磁盘分布与可清理 checkpoint（GET /api/projects/{name}/disk）。 */
+export async function getProjectDisk(
+  name: string,
+  token: string,
+): Promise<ProjectDiskUsage> {
+  const body = await getJson(`/projects/${encodeURIComponent(name)}/disk`, token);
+  const obj = asObject(body);
+  if (!obj) throw new Error("磁盘统计响应不合法");
+  const rawCategories = readObject(obj, "categories");
+  const categories: Record<string, number> = {};
+  if (rawCategories) {
+    for (const [key, value] of Object.entries(rawCategories)) {
+      if (typeof value === "number") categories[key] = value;
+    }
+  }
+  return {
+    name: readString(obj, "name") ?? name,
+    total_bytes: readNumber(obj, "total_bytes") ?? 0,
+    checkpoints_bytes: readNumber(obj, "checkpoints_bytes") ?? 0,
+    cleanable_checkpoint_bytes: readNumber(obj, "cleanable_checkpoint_bytes") ?? 0,
+    categories,
+    cleanable_checkpoints: parseCheckpointItems(obj.cleanable_checkpoints),
+    protected_checkpoints: parseCheckpointItems(obj.protected_checkpoints),
+  };
+}
+
+/** 清理真实非 symlink 的 checkpoint-<digits> 目录（POST /api/projects/{name}/checkpoints/clean）。 */
+export async function cleanCheckpoints(
+  name: string,
+  payload: CleanCheckpointsPayload,
+  token: string,
+  idempotencyKey?: string,
+): Promise<CleanCheckpointsResult> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/checkpoints/clean`,
+    token,
+    {
+      confirm: payload.confirm,
+      keep_latest_resumable: payload.keep_latest_resumable ?? true,
+    },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("清理 checkpoint 响应不合法");
+  return {
+    name: readString(obj, "name") ?? name,
+    removed: parseCheckpointItems(obj.removed),
+    removed_count: readNumber(obj, "removed_count") ?? 0,
+    freed_bytes: readNumber(obj, "freed_bytes") ?? 0,
+    protected: stringRows(obj, "protected"),
+    audit_ref: readString(obj, "audit_ref") ?? "",
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 将闲置工程移入回收站（DELETE /api/projects/{name}，须显式 confirm）。 */
+export async function trashProject(
+  name: string,
+  confirm: boolean,
+  token: string,
+  idempotencyKey?: string,
+): Promise<TrashProjectResult> {
+  const body = await deleteJson(
+    `/projects/${encodeURIComponent(name)}`,
+    token,
+    { confirm },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  const trashId = obj ? readString(obj, "trash_id") : null;
+  if (!obj || trashId === null) throw new Error("移入回收站响应不合法");
+  return {
+    name: readString(obj, "name") ?? name,
+    display_name: readString(obj, "display_name"),
+    trash_id: trashId,
+    archived_at: readString(obj, "archived_at") ?? "",
+    archived_jobs: readNumber(obj, "archived_jobs") ?? 0,
+    archived_conversations: readNumber(obj, "archived_conversations") ?? 0,
+    sidecars: stringRows(obj, "sidecars"),
+    audit_ref: readString(obj, "audit_ref") ?? "",
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 列出回收站条目（GET /api/trash）。 */
+export async function listTrash(token: string): Promise<TrashItem[]> {
+  const body = await getJson("/trash", token);
+  const obj = asObject(body);
+  if (!obj) return [];
+  return readArray(obj, "items")
+    .map(parseTrashItem)
+    .filter((item): item is TrashItem => item !== null);
+}
+
+/** 从回收站恢复工程（POST /api/trash/{trash_id}/restore）。 */
+export async function restoreTrash(
+  trashId: string,
+  token: string,
+  idempotencyKey?: string,
+): Promise<RestoreTrashResult> {
+  const body = await postJson(
+    `/trash/${encodeURIComponent(trashId)}/restore`,
+    token,
+    {},
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("恢复回收站响应不合法");
+  return {
+    name: readString(obj, "name") ?? "",
+    display_name: readString(obj, "display_name"),
+    trash_id: readString(obj, "trash_id") ?? trashId,
+    audit_ref: readString(obj, "audit_ref") ?? "",
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 彻底删除回收站工程（DELETE /api/trash/{trash_id}，保留只增审计与信号）。 */
+export async function purgeTrash(
+  trashId: string,
+  confirm: boolean,
+  token: string,
+  idempotencyKey?: string,
+): Promise<PurgeTrashResult> {
+  const body = await deleteJson(
+    `/trash/${encodeURIComponent(trashId)}`,
+    token,
+    { confirm },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("彻底删除响应不合法");
+  return {
+    name: readString(obj, "name") ?? "",
+    trash_id: readString(obj, "trash_id") ?? trashId,
+    purged: obj.purged === true,
+    cleared_idempotency: readNumber(obj, "cleared_idempotency") ?? 0,
+    audit_ref: readString(obj, "audit_ref") ?? "",
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 一键创建内置客服问答示例工程（POST /api/projects/tutorial）。 */
+export async function createTutorialProject(
+  token: string,
+  idempotencyKey?: string,
+): Promise<CreateTutorialResult> {
+  const body = await postJson("/projects/tutorial", token, {}, idempotencyKey);
+  const obj = asObject(body);
+  const project = obj ? parseDetail(obj.project) : null;
+  const tutorial = obj ? asObject(obj.tutorial) : null;
+  if (!obj || !project || !tutorial) throw new Error("创建示例工程响应不合法");
+  return {
+    project,
+    tutorial: {
+      name: readString(tutorial, "name") ?? project.name,
+      display_name: readString(tutorial, "display_name") ?? "",
+      origin: readString(tutorial, "origin") ?? readString(obj, "origin") ?? "",
+      profile_path: readString(tutorial, "profile_path") ?? "",
+      import: readObject(tutorial, "import") ?? {},
+    },
+    origin: readString(obj, "origin") ?? "",
+    replayed: obj.replayed === true,
   };
 }
