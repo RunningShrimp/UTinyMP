@@ -6,8 +6,8 @@
 - 给 Agent 看：Agent 的提案只以画像为输入，所以每条结论都要能指回源文件的行号
   （AGENTS §3.5 #5：没有证据不下结论）。
 
-token 数只做确定性估算（字符数 ÷ 4）：不装 tokenizer（NFR-03 离线可用），
-也不把估算说成真计数——估算方法写在 `token_method` 字段里。
+token 数只做确定性估算（CJK 按 1.5 字符/token，其余按 4.0 字符/token）：不装 tokenizer
+（NFR-03 离线可用），也不把估算说成真计数——估算方法写在 `token_method` 字段里。
 
 本模块只读源数据，不写 `datasets/`（AGENTS §3.5：Agent 与画像都不执行变更）。
 """
@@ -28,17 +28,19 @@ PROFILE_PATH = "reports/profile.json"
 GENERATION_PATH = "reports/generation.md"
 DEFAULT_SOURCE = "datasets/source/raw.jsonl"
 API_VERSION = "ftflow.dev/v1"
-TOKEN_METHOD = "chars/4 (estimate)"
-CHARS_PER_TOKEN = 4
+TOKEN_METHOD = "cjk-aware (estimate)"
+CJK_CHARS_PER_TOKEN = 1.5
+ASCII_CHARS_PER_TOKEN = 4.0
+DEFAULT_MAX_CHARS_FLOOR = 8192
+MAX_CHARS_P99_FACTOR = 1.5
 PREVIEW_ROWS = 50
 SAMPLE_COUNT = 3
 SAMPLE_MAX_CHARS = 120
 # 嵌套深度上限：再深就当整体 JSON 文本统计，避免画像自己失控。
 MAX_DEPTH = 3
-# 与 build_data.py 的 quality_filter 默认阈值一致：画像里的过短/过长行数
-# 必须和管线用同一把尺子，否则提案的影响行数估算会跟真跑对不上。
+# 过短阈值与 build_data.py 的 quality_filter 默认值一致；
+# 过长阈值按数据长度分布 p99 动态推导，不写死固定上限。
 MIN_CHARS = 4
-MAX_CHARS = 2048
 # 这些字段名通常是「一段话」，值得问一句单轮还是多轮。
 TEXT_FIELDS = frozenset(
     {"content", "text", "instruction", "question", "prompt", "answer", "response", "output"}
@@ -89,9 +91,24 @@ def _type_name(value: Any) -> str:
     return "null"
 
 
+def _is_cjk(ch: str) -> bool:
+    """判定字符是否落在 CJK 表意文字、标点或全角/半角码段。"""
+    return (
+        "\u3400" <= ch <= "\u4dbf"
+        or "\u4e00" <= ch <= "\u9fff"
+        or "\uf900" <= ch <= "\ufaff"
+        or "\u3000" <= ch <= "\u303f"
+        or "\uff00" <= ch <= "\uffef"
+    )
+
+
 def _token_estimate(text: str) -> int:
-    """token 估算：字符数 ÷ 4 向上取整。这是估算，不是真 tokenizer 的结果。"""
-    return math.ceil(len(text) / CHARS_PER_TOKEN)
+    """token 估算：CJK 字符 ÷ 1.5 + 其余字符 ÷ 4.0 后向上取整。不是真 tokenizer 结果。"""
+    if not text:
+        return 0
+    cjk = sum(1 for ch in text if _is_cjk(ch))
+    other = len(text) - cjk
+    return math.ceil(cjk / CJK_CHARS_PER_TOKEN + other / ASCII_CHARS_PER_TOKEN)
 
 
 def _length_stats(lengths: list[int]) -> dict[str, Any]:
@@ -197,22 +214,21 @@ def _body_text(row: dict[str, Any]) -> str:
 
 
 def _quality(rows: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
-    """清洗要用的三个事实：重复行、过短行、过长行。"""
+    """清洗要用的三个事实：重复行、过短行、过长行（过长阈值按长度分布 p99 推导）。"""
     seen: set[bytes] = set()
     duplicates = 0
-    short = 0
-    long = 0
+    sizes: list[int] = []
     for _, row in rows:
         blob = json.dumps(row, sort_keys=True, ensure_ascii=False)
         digest = hashlib.blake2b(blob.encode("utf-8"), digest_size=16).digest()
         if digest in seen:
             duplicates += 1
         seen.add(digest)
-        size = len(_body_text(row))
-        if size < MIN_CHARS:
-            short += 1
-        elif size > MAX_CHARS:
-            long += 1
+        sizes.append(len(_body_text(row)))
+    p99 = _percentile(sorted(sizes), 0.99)
+    max_chars = max(DEFAULT_MAX_CHARS_FLOOR, math.ceil(p99 * MAX_CHARS_P99_FACTOR))
+    short = sum(1 for size in sizes if size < MIN_CHARS)
+    long = sum(1 for size in sizes if size > max_chars)
     total = len(rows)
     return {
         "duplicate_rows": duplicates,
@@ -220,7 +236,7 @@ def _quality(rows: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
         "short_rows": short,
         "long_rows": long,
         "min_chars": MIN_CHARS,
-        "max_chars": MAX_CHARS,
+        "max_chars": max_chars,
     }
 
 

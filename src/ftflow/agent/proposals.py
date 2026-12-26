@@ -203,14 +203,15 @@ def _candidate_steps(project: Project, quality: dict[str, Any]) -> list[dict[str
             },
         )
     if filtered > 0 and "quality_filter" not in ids:
+        filter_params: dict[str, Any] = {"min_chars": int(quality.get("min_chars", 4))}
+        raw_max = quality.get("max_chars")
+        if raw_max is not None and not isinstance(raw_max, bool) and int(raw_max) > 0:
+            filter_params["max_chars"] = int(raw_max)
         steps.insert(
             _insert_index(steps),
             {
                 "id": "quality_filter",
-                "params": {
-                    "min_chars": int(quality.get("min_chars", 4)),
-                    "max_chars": int(quality.get("max_chars", 2048)),
-                },
+                "params": filter_params,
                 "impact": filtered,
             },
         )

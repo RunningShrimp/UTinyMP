@@ -259,11 +259,16 @@ def dedupe(rows: list[dict], params: dict) -> list[dict]:
 
 def quality_filter(rows: list[dict], params: dict) -> list[dict]:
     min_chars = int(params.get("min_chars", 4))
-    max_chars = int(params.get("max_chars", 2048))
+    raw_max = params.get("max_chars")
+    max_chars = (
+        int(raw_max)
+        if raw_max is not None and not isinstance(raw_max, bool) and int(raw_max) > 0
+        else None
+    )
     out = []
     for row in rows:
         size = len(content_text(row))
-        if min_chars <= size <= max_chars:
+        if size >= min_chars and (max_chars is None or size <= max_chars):
             out.append(row)
     return out
 

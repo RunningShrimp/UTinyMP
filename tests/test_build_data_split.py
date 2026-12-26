@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import random
 import subprocess
@@ -388,3 +389,37 @@ def test_resolve_source_rejects_path_traversal(tmp_path: Path) -> None:
         )
         result = run_build(project)
         assert result.returncode == 2, f"{bad_path} 应被拒绝"
+
+
+def test_quality_filter_respects_explicit_max_chars_only(tmp_path: Path) -> None:
+    """REQ-FIX-004：quality_filter 仅在显式传入非 bool 正整数 max_chars 时做上限过滤。"""
+    project = make_project(tmp_path / "qf")
+    spec = importlib.util.spec_from_file_location(
+        "generated_build_data_qf", project / "build_data.py"
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+        rows = [
+            {
+                "messages": [
+                    {"role": "user", "content": "a" * 1500},
+                    {"role": "assistant", "content": "b" * 1499},
+                ]
+            }
+        ]
+        assert len(module.content_text(rows[0])) == 3000
+        for params in (
+            {},
+            {"max_chars": None},
+            {"max_chars": True},
+            {"max_chars": False},
+            {"max_chars": 0},
+            {"max_chars": -1},
+        ):
+            assert module.quality_filter(rows, params) == rows, f"params={params!r} 应保留"
+        assert module.quality_filter(rows, {"max_chars": 2048}) == []
+    finally:
+        sys.modules.pop(spec.name, None)

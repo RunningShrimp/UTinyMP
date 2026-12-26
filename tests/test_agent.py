@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 import subprocess
 from pathlib import Path
@@ -16,7 +17,10 @@ import pytest
 import yaml
 
 from conftest import RAW_ROWS
+from ftflow.agent import proposals
 from ftflow.cli.main import main
+from ftflow.core import profile as profile_mod
+from ftflow.core.spec import load_project
 
 
 def _tree_digest(root: Path) -> str:
@@ -41,7 +45,7 @@ def test_new_with_data_writes_profile_and_generation(demo: Path) -> None:
     assert profile["kind"] == "DataProfile"
     assert profile["source"] == "datasets/source/raw.jsonl"
     assert profile["rows"] == len(RAW_ROWS)
-    assert profile["token_method"] == "chars/4 (estimate)"
+    assert profile["token_method"] == "cjk-aware (estimate)"
     names = [field["name"] for field in profile["fields"]]
     assert "messages[].content" in names
     content = next(f for f in profile["fields"] if f["name"] == "messages[].content")
@@ -49,7 +53,7 @@ def test_new_with_data_writes_profile_and_generation(demo: Path) -> None:
     assert content["missing"] == 0
     assert content["length"]["p50"] > 0
     assert content["tokens"]["max"] >= content["tokens"]["min"]
-    assert content["token_method"] == "chars/4 (estimate)"
+    assert content["token_method"] == "cjk-aware (estimate)"
     assert len(profile["preview"]) == len(RAW_ROWS)
 
     generation = generation_path.read_text(encoding="utf-8")
@@ -188,3 +192,50 @@ def test_diff_is_applicable_by_patch(demo: Path) -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_profile_cjk_token_estimate_and_distribution_max_chars(demo: Path) -> None:
+    """REQ-FIX-004：CJK 感知 token 估算、分布驱动 max_chars，及提案省略非法 max_chars。"""
+    assert profile_mod.TOKEN_METHOD == "cjk-aware (estimate)"
+    assert profile_mod._token_estimate("") == 0
+    assert profile_mod._token_estimate("中" * 150) == 100
+    assert profile_mod._token_estimate("a" * 160) == 40
+    # 覆盖全部 CJK 码段：\u3400-\u4dbf、\u4e00-\u9fff、\uf900-\ufaff、\u3000-\u303f、\uff00-\uffef
+    mixed = "你好。world！\u3400\uf900"
+    assert profile_mod._token_estimate(mixed) == math.ceil(6 / 1.5 + 5 / 4.0)
+
+    mid_rows = [(i, {"messages": [{"role": "user", "content": "a" * 3000}]}) for i in range(1, 5)]
+    mid_quality = profile_mod._quality(mid_rows)
+    assert mid_quality["max_chars"] == 8192
+    assert mid_quality["long_rows"] == 0
+
+    # 100 行中 98 行短文本 + 2 行 7000 字符 → p99 恰好为 7000
+    dist_rows = [
+        (i, {"messages": [{"role": "user", "content": "x" * 100}]}) for i in range(1, 99)
+    ] + [
+        (i, {"messages": [{"role": "user", "content": "x" * 7000}]}) for i in range(99, 101)
+    ]
+    dist_quality = profile_mod._quality(dist_rows)
+    assert isinstance(dist_quality["max_chars"], int)
+    assert not isinstance(dist_quality["max_chars"], bool)
+    assert dist_quality["max_chars"] == math.ceil(7000 * 1.5) == 10500
+
+    project, errors = load_project(demo / "project.yaml")
+    assert not errors
+    for bad_max in (None, True, False, 0, -1):
+        steps = proposals._candidate_steps(
+            project,
+            {"duplicate_rows": 0, "short_rows": 1, "long_rows": 0, "max_chars": bad_max},
+        )
+        qf = next(step for step in steps if step["id"] == "quality_filter")
+        assert "max_chars" not in qf["params"], f"max_chars={bad_max!r} 时应省略"
+    omitted_steps = proposals._candidate_steps(
+        project, {"duplicate_rows": 0, "short_rows": 1, "long_rows": 0}
+    )
+    qf_omitted = next(step for step in omitted_steps if step["id"] == "quality_filter")
+    assert "max_chars" not in qf_omitted["params"]
+    valid_steps = proposals._candidate_steps(
+        project, {"duplicate_rows": 0, "short_rows": 1, "long_rows": 0, "max_chars": 8192}
+    )
+    qf_valid = next(step for step in valid_steps if step["id"] == "quality_filter")
+    assert qf_valid["params"]["max_chars"] == 8192
