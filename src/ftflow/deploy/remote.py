@@ -26,7 +26,7 @@ from typing import Any
 import ftflow
 from ftflow.adapters import container
 from ftflow.agent.service import build_hash
-from ftflow.core import hardware
+from ftflow.core import hardware, runner
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 STATE_DIR = "state"
@@ -1255,6 +1255,7 @@ def container_train_argv(target: dict[str, Any], job_id: str, recipe_relative: s
     mount = f"{home}/.ftflow/runs/{job_id}"
     return [
         "podman", "run",
+        "--name", runner.container_name(job_id),
         *container.run_args(mount, extra_args),
         # 模型缓存单独挂一个目录：容器里 HOME 不可写，缓存只能落在挂进来的地方，
         # 跨任务复用也不用每次重下模型。

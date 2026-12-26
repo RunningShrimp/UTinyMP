@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ftflow.adapters import container, llamafactory
-from ftflow.core import jobs, logs, runner, vram
+from ftflow.core import jobs, logs, models, runner, vram
 from ftflow.core.errors import EXIT_INTERNAL, FtwError
 from ftflow.supervisor import monitor, recovery, service
 
@@ -67,11 +67,29 @@ def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
     """
     if job.argv:
         return list(job.argv)
-    if job.kind.startswith("train."):
-        return llamafactory.train_argv(project_dir)
     if job.kind.endswith(".container"):
         settings = runner.runtime_settings(project_dir)
+        if job.kind == runner.KIND_TRAIN_CONTAINER:
+            candidate = (project_dir / job.run_dir / "recipe.yaml") if job.run_dir else None
+            recipe = (
+                candidate
+                if candidate is not None and candidate.is_file()
+                else llamafactory.recipe_path(project_dir)
+            )
+            return container.train_command(
+                project_dir,
+                recipe,
+                settings.image_ref(),
+                settings.gpu,
+                options=container.ContainerTrainOptions(
+                    model_source=settings.model_source,
+                    cache_dir=models.platform_cache(project_dir),
+                    name=runner.container_name(job.id),
+                ),
+            )
         return container.build_command(project_dir, settings.image_ref(), settings.gpu)
+    if job.kind.startswith("train."):
+        return llamafactory.train_argv(project_dir)
     if job.kind == "eval.compare":
         return [_python(project_dir), "eval.py"]
     if job.kind == "serve.http":

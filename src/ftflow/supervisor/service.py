@@ -17,7 +17,7 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -221,7 +221,8 @@ def start_detached(
         port_value = port if port is not None else runner.port_from_command(command)
         if kind == runner.KIND_SERVE and argv is None and port_value is not None:
             base_argv = runner.serve_argv(project_dir, port_value)
-        run = runner.prepare_run(project_dir, kind, base_argv, settings, options=options)
+        run_opts = replace(options or runner.RunOptions(), job_id=job_id)
+        run = runner.prepare_run(project_dir, kind, base_argv, settings, options=run_opts)
         jobs.create_job(
             root,
             job_id,

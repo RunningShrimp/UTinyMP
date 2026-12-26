@@ -11,6 +11,7 @@ import os
 import platform
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from ftflow.core.errors import FtwError
@@ -182,19 +183,47 @@ def train_binary() -> str:
     return os.environ.get(ENV_TRAIN_BINARY) or ENGINE_BINARY
 
 
+@dataclass(frozen=True)
+class ContainerTrainOptions:
+    """容器训练的附加选项：模型来源、宿主模型缓存根与确定性容器名。"""
+
+    model_source: str = ""
+    cache_dir: Path | None = None
+    name: str | None = None
+
+
 def train_command(
-    project_dir: Path, recipe_path: Path, image: str = IMAGE, gpu: str = ""
+    project_dir: Path,
+    recipe_path: Path,
+    image: str = IMAGE,
+    gpu: str = "",
+    *,
+    options: ContainerTrainOptions | None = None,
 ) -> list[str]:
-    """在镜像里跑引擎 CLI：只挂工程目录，配方走工程内相对路径。
+    """在镜像里跑引擎 CLI：挂工程目录与可选模型缓存，配方走工程内相对路径。
 
     配方在工程目录内（experiments/exp-NNN/recipe.yaml），所以容器里用 /work 下的相对路径；
     宿主上的绝对路径在容器里不存在。
     """
+    opts = options or ContainerTrainOptions()
     relative = recipe_path.resolve().relative_to(project_dir.resolve())
+    name_args = ["--name", opts.name] if opts.name else []
+    cache_args: list[str] = []
+    if opts.cache_dir is not None:
+        cache_args = [
+            "-v",
+            f"{opts.cache_dir}:/cache",
+            "-e",
+            "MODELSCOPE_CACHE=/cache",
+            "-e",
+            "HF_HOME=/cache/hf",
+        ]
+    extra = [*gpu_args(gpu), *cache_args, *hub_env(opts.model_source)]
     return [
         podman(),
         "run",
-        *run_args(str(project_dir), gpu_args(gpu)),
+        *name_args,
+        *run_args(str(project_dir), extra),
         image,
         train_binary(),
         "train",

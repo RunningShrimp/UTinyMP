@@ -21,7 +21,7 @@ import threading
 import time
 from collections import deque
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +36,7 @@ from ftflow.core.spec import load_project
 KIND_BUILD = "data.build"
 KIND_BUILD_CONTAINER = "data.build.container"
 KIND_TRAIN = f"train.{llamafactory.KIND}"
+KIND_TRAIN_CONTAINER = f"train.{llamafactory.KIND}.container"
 # 远端派发的训练：跑在目标机上，本机不持有进程（deploy/dispatch.py）。
 KIND_TRAIN_REMOTE = "train.remote"
 # sweep 的每个组合也算一次训练：占 GPU 锁、引擎与超时口径都跟训练一样。
@@ -68,6 +69,7 @@ TIMEOUT_BY_KIND: dict[str, int | None] = {
     KIND_EVAL: 7200,
     KIND_SERVE: None,
     KIND_TRAIN: None,
+    KIND_TRAIN_CONTAINER: None,
 }
 DEFAULT_TIMEOUT = 3600
 
@@ -137,12 +139,13 @@ class Check:
 
 @dataclass(frozen=True)
 class RunOptions:
-    """本次运行的选项：微调方式覆盖、是否允许没有 GPU、是否跑在远端。"""
+    """本次运行的选项：微调方式覆盖、是否允许没有 GPU、是否跑在远端、任务 id。"""
 
     method: str | None = None
     allow_cpu: bool = False
     # 远端训练不在本机跑：本机的引擎与 GPU 跟它无关，预检与模型快照都只对本地起跑有意义。
     remote: bool = False
+    job_id: str | None = None
 
 
 def timestamp() -> str:
@@ -231,14 +234,31 @@ def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, li
     return KIND_BUILD_CONTAINER, " ".join(argv), argv
 
 
+def _container_options(
+    project_dir: Path, settings: RuntimeSettings, job_id: str | None = None
+) -> container.ContainerTrainOptions:
+    """容器训练选项：模型来源、工作区缓存与可选容器名。"""
+    return container.ContainerTrainOptions(
+        model_source=settings.model_source,
+        cache_dir=models.platform_cache(project_dir),
+        name=container_name(job_id) if job_id else None,
+    )
+
+
 def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
     """训练命令：runtime.mode=container 走 podman，host 直接调引擎 CLI（AGENTS R11）。"""
     settings = runtime_settings(project_dir)
     if settings.mode == "container":
         container.podman()
         recipe = llamafactory.recipe_path(project_dir)
-        argv = container.train_command(project_dir, recipe, settings.image_ref(), settings.gpu)
-        return KIND_TRAIN, " ".join(argv), argv
+        argv = container.train_command(
+            project_dir,
+            recipe,
+            settings.image_ref(),
+            settings.gpu,
+            options=_container_options(project_dir, settings),
+        )
+        return KIND_TRAIN_CONTAINER, " ".join(argv), argv
     argv = llamafactory.train_argv(project_dir)
     return KIND_TRAIN, " ".join(argv), argv
 
@@ -341,7 +361,7 @@ def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]
         return describe_build(project_dir, False)
     if kind == KIND_BUILD_CONTAINER:
         return describe_build(project_dir, True)
-    if kind == KIND_TRAIN:
+    if kind in (KIND_TRAIN, KIND_TRAIN_CONTAINER):
         return describe_train(project_dir)
     if kind == KIND_EVAL:
         return describe_eval(project_dir)
@@ -411,20 +431,32 @@ def newest_adapter(project_dir: Path) -> str:
     return f"artifacts/adapters/{best[1]}" if best is not None else ""
 
 
-def _apply_model_snapshot(project_dir: Path, recipe: dict[str, Any]) -> None:
+def _apply_model_snapshot(
+    project_dir: Path, recipe: dict[str, Any], *, in_container: bool = False
+) -> None:
     """把 Spec 里的模型 id 解析成本地快照，解析到了就写进配方副本。
 
     先找平台 pull 出来的缓存（<workspace>/cache），再找工具自己的缓存。
-    解析不到就保留原 id，交给引擎自己下载——本地没缓存不是错误。
+    容器模式只挂载平台缓存到 /cache：命中平台缓存时改成容器内路径，
+    不在平台缓存里或不在工作区内时保留原 id，不把宿主路径写进容器配方。
     """
     project, errors = load_project(project_dir / "project.yaml")
     if errors:
         return
-    snapshot = models.resolve_snapshot(
-        project.model.id, project.model.source, models.platform_cache(project_dir)
-    )
-    if snapshot is not None:
+    cache_dir = models.platform_cache(project_dir)
+    snapshot = models.resolve_snapshot(project.model.id, project.model.source, cache_dir)
+    if snapshot is None:
+        return
+    if not in_container:
         recipe["model_name_or_path"] = str(snapshot)
+        return
+    if cache_dir is None:
+        return
+    try:
+        relative = snapshot.resolve().relative_to(cache_dir.resolve())
+    except ValueError:
+        return
+    recipe["model_name_or_path"] = f"/cache/{relative.as_posix()}"
 
 
 def _apply_method(recipe: dict[str, Any], method: str) -> None:
@@ -437,7 +469,13 @@ def _apply_method(recipe: dict[str, Any], method: str) -> None:
         recipe["quantization_bit"] = quantization_bit
 
 
-def write_run_recipe(project_dir: Path, run_dir: Path, options: RunOptions | None = None) -> Path:
+def write_run_recipe(
+    project_dir: Path,
+    run_dir: Path,
+    options: RunOptions | None = None,
+    *,
+    in_container: bool = False,
+) -> Path:
     """把工程配方复制进运行目录，output_dir 指向本次实验的 adapter 目录。
 
     引擎读的是副本：第二次训练不会覆盖第一次的 adapter（AGENTS §6.7 #3）。
@@ -453,7 +491,7 @@ def write_run_recipe(project_dir: Path, run_dir: Path, options: RunOptions | Non
     recipe["output_dir"] = adapter_dir(run_dir)
     # 远端训练不写本机快照路径：那个路径远端没有，远端按模型 id 自己解析。
     if not opts.remote:
-        _apply_model_snapshot(project_dir, recipe)
+        _apply_model_snapshot(project_dir, recipe, in_container=in_container)
     if opts.method:
         _apply_method(recipe, opts.method)
     target = run_dir / "recipe.yaml"
@@ -468,10 +506,22 @@ def _read_recipe(path: Path) -> dict[str, Any]:
     return loaded if isinstance(loaded, dict) else {}
 
 
-def _train_argv(project_dir: Path, recipe: Path, settings: RuntimeSettings) -> list[str]:
+def _train_argv(
+    project_dir: Path,
+    recipe: Path,
+    settings: RuntimeSettings,
+    options: RunOptions | None = None,
+) -> list[str]:
     """训练命令：容器模式走 podman，host 模式直接调引擎 CLI。"""
+    opts = options or RunOptions()
     if settings.mode == "container":
-        return container.train_command(project_dir, recipe, settings.image_ref(), settings.gpu)
+        return container.train_command(
+            project_dir,
+            recipe,
+            settings.image_ref(),
+            settings.gpu,
+            options=_container_options(project_dir, settings, opts.job_id),
+        )
     return llamafactory.train_argv(project_dir, recipe)
 
 
@@ -585,9 +635,11 @@ def prepare_run(
     recipe: Path | None = None
     final_argv = list(argv or [])
     if kind.startswith("train."):
-        recipe = write_run_recipe(project_dir, run_dir, opts)
+        recipe = write_run_recipe(
+            project_dir, run_dir, opts, in_container=settings.mode == "container"
+        )
         if not opts.remote:
-            final_argv = _train_argv(project_dir, recipe, settings)
+            final_argv = _train_argv(project_dir, recipe, settings, opts)
     return RunContext(
         run_dir=run_dir,
         exp_id=run_dir.name,
@@ -1146,7 +1198,8 @@ def execute(
         reject_concurrent(root, name)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"
-        run = prepare_run(project_dir, kind, argv, settings, options=options)
+        run_opts = replace(options or RunOptions(), job_id=job_id)
+        run = prepare_run(project_dir, kind, argv, settings, options=run_opts)
         jobs.create_job(
             root,
             job_id,

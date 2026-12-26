@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 
-from ftflow.adapters import container
-from ftflow.core import runner
+from ftflow.adapters import container, llamafactory
+from ftflow.core import jobs, models, runner
+from ftflow.core.spec import load_project
 from ftflow.core.workspace import init_workspace, new_project
+from ftflow.supervisor import service, worker
 
 
 def make_project(tmp_path: Path) -> Path:
@@ -49,11 +52,16 @@ def test_container_mode_builds_podman_argv(
     assert settings.image_ref() == "ftflow-train:9@sha256:abc123"
 
     kind, command, argv = runner.describe_train(project)
-    assert kind == runner.KIND_TRAIN
+    ws_cache = project.parent.parent / "cache"
+    assert kind == runner.KIND_TRAIN_CONTAINER
     assert argv[0] == "/usr/bin/podman"
     assert "run" in argv
     assert "ftflow-train:9@sha256:abc123" in argv
     assert f"{project}:/work" in argv
+    assert f"{ws_cache}:/cache" in argv
+    assert "MODELSCOPE_CACHE=/cache" in argv
+    assert "HF_HOME=/cache/hf" in argv
+    assert "USE_MODELSCOPE_HUB=1" in argv
     assert command == " ".join(argv)
 
 
@@ -72,3 +80,175 @@ def test_container_train_command_uses_relative_recipe(
     assert argv[-2] == "train"
     assert argv[-3] == container.train_binary()
     assert "ftflow-train:9" in argv
+
+
+def test_container_train_command_options_and_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ContainerTrainOptions 补齐 --name、缓存挂载与模型源环境变量，且兼容位置参数调用。"""
+    project = make_project(tmp_path)
+    monkeypatch.setattr(container, "podman", lambda: "/usr/bin/podman")
+    recipe = project / "experiments" / "exp-001" / "recipe.yaml"
+    recipe.parent.mkdir(parents=True)
+    recipe.write_text("stage: sft\n", encoding="utf-8")
+    ws_cache = project.parent.parent / "cache"
+
+    opts = container.ContainerTrainOptions(
+        model_source="modelscope",
+        cache_dir=ws_cache,
+        name="ftflow-job-1",
+    )
+    argv = container.train_command(project, recipe, "ftflow-train:9", "none", options=opts)
+    assert argv[0:4] == ["/usr/bin/podman", "run", "--name", "ftflow-job-1"]
+    assert f"{ws_cache}:/cache" in argv
+    assert "MODELSCOPE_CACHE=/cache" in argv
+    assert "HF_HOME=/cache/hf" in argv
+    assert "USE_MODELSCOPE_HUB=1" in argv
+
+    hf_opts = container.ContainerTrainOptions(model_source="hf", cache_dir=ws_cache)
+    hf_argv = container.train_command(project, recipe, "ftflow-train:9", "none", options=hf_opts)
+    assert "--name" not in hf_argv
+    assert "USE_MODELSCOPE_HUB=1" not in hf_argv
+
+    positional = container.train_command(project, recipe, "ftflow-train:9", "none")
+    assert "--name" not in positional
+    assert "MODELSCOPE_CACHE=/cache" not in positional
+
+
+def _make_container_job(job_id: str, run_dir: str | None) -> jobs.Job:
+    return jobs.Job(
+        id=job_id,
+        project="demo",
+        kind=runner.KIND_TRAIN_CONTAINER,
+        status="running",
+        command="train",
+        log_path=f"state/logs/{job_id}.log",
+        created_at="2026-12-26T00:00:00+00:00",
+        started_at=None,
+        finished_at=None,
+        exit_code=None,
+        argv=None,
+        run_dir=run_dir,
+    )
+
+
+def test_prepare_run_and_execute_preserve_container_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """prepare_run/execute/start_detached 均保留容器名，且 describe_for_kind 识别容器训练。"""
+    project = make_project(tmp_path)
+    root = project.parent.parent
+    set_runtime(project, {"mode": "container", "image": "ftflow-train:9", "gpu": "none"})
+    monkeypatch.setattr(container, "podman", lambda: "/usr/bin/podman")
+    monkeypatch.setattr(runner, "_require_preflight", lambda *_a, **_kw: None)
+    monkeypatch.setattr(runner, "_stream_to_log", lambda *_a, **_kw: ("", 0))
+
+    kind, _, _ = runner.describe_for_kind(project, runner.KIND_TRAIN_CONTAINER)
+    assert kind == runner.KIND_TRAIN_CONTAINER
+
+    settings = runner.runtime_settings(project)
+    run = runner.prepare_run(
+        project,
+        runner.KIND_TRAIN_CONTAINER,
+        [],
+        settings,
+        options=runner.RunOptions(job_id="job-123"),
+    )
+    assert run.argv[0:4] == ["/usr/bin/podman", "run", "--name", "ftflow-job-123"]
+
+    executed = runner.execute(root, project, "demo", runner.KIND_TRAIN_CONTAINER, "train", [])
+    assert executed.argv is not None
+    assert executed.argv[0:4] == ["/usr/bin/podman", "run", "--name", f"ftflow-{executed.id}"]
+
+    class _DummyProc:
+        pid = 12345
+
+    monkeypatch.setattr(service, "_spawn_worker", lambda *_a, **_kw: _DummyProc())
+    monkeypatch.setattr(service, "_child_pgid", lambda _proc: 12345)
+    detached = service.start_detached(root, "demo", runner.KIND_TRAIN_CONTAINER, "train")
+    assert detached.argv is not None
+    assert detached.argv[0:4] == ["/usr/bin/podman", "run", "--name", f"ftflow-{detached.id}"]
+
+
+def test_worker_argv_prefers_container_branch_and_run_recipe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """worker._argv 先判 .container 再判 train.，优先用 run_dir/recipe.yaml 并保留容器名。"""
+    project = make_project(tmp_path)
+    root = project.parent.parent
+    set_runtime(project, {"mode": "container", "image": "ftflow-train:9", "gpu": "none"})
+    monkeypatch.setattr(container, "podman", lambda: "/usr/bin/podman")
+    monkeypatch.setattr(
+        llamafactory,
+        "train_argv",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not call train_argv")),
+    )
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True)
+    (run_dir / "recipe.yaml").write_text("stage: sft\n", encoding="utf-8")
+
+    rebuilt = worker._argv(_make_container_job("job-w1", "experiments/exp-001"), project)
+    assert rebuilt[0:4] == ["/usr/bin/podman", "run", "--name", "ftflow-job-w1"]
+    assert f"{root / 'cache'}:/cache" in rebuilt
+    assert rebuilt[-1] == "/work/experiments/exp-001/recipe.yaml"
+    assert "build_data.py" not in rebuilt
+
+    fallback_argv = worker._argv(_make_container_job("job-w2", "experiments/exp-999"), project)
+    expected_rel = llamafactory.recipe_path(project).relative_to(project).as_posix()
+    assert fallback_argv[0:4] == ["/usr/bin/podman", "run", "--name", "ftflow-job-w2"]
+    assert fallback_argv[-1] == f"/work/{expected_rel}"
+    assert "build_data.py" not in fallback_argv
+
+
+def test_write_run_recipe_maps_cache_snapshot_or_keeps_model_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """容器模式仅把 <ws>/cache 内的快照映射到 /cache，其余情况保留 model.id 且不崩。"""
+    project = make_project(tmp_path)
+    root = project.parent.parent
+    loaded, errors = load_project(project / "project.yaml")
+    assert not errors
+    model_id = loaded.model.id
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True)
+
+    in_cache_snap = root / "cache" / "models" / "Org--Model" / "snapshots" / "master"
+    in_cache_snap.mkdir(parents=True)
+    monkeypatch.setattr(models, "resolve_snapshot", lambda *_a, **_kw: in_cache_snap)
+    data: dict[str, Any] = yaml.safe_load(
+        runner.write_run_recipe(project, run_dir, in_container=True).read_text(encoding="utf-8")
+    )
+    assert data["model_name_or_path"] == "/cache/models/Org--Model/snapshots/master"
+
+    host_data: dict[str, Any] = yaml.safe_load(
+        runner.write_run_recipe(project, run_dir, in_container=False).read_text(encoding="utf-8")
+    )
+    assert host_data["model_name_or_path"] == str(in_cache_snap)
+
+    outside_snap = tmp_path / "home_cache" / "models" / "Org--Model" / "snapshots" / "master"
+    outside_snap.mkdir(parents=True)
+    monkeypatch.setattr(models, "resolve_snapshot", lambda *_a, **_kw: outside_snap)
+    out_data: dict[str, Any] = yaml.safe_load(
+        runner.write_run_recipe(project, run_dir, in_container=True).read_text(encoding="utf-8")
+    )
+    assert out_data["model_name_or_path"] == model_id
+
+    detached = tmp_path / "standalone_demo"
+    detached.mkdir()
+    (detached / "project.yaml").write_text(
+        (project / "project.yaml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    src_recipe = llamafactory.recipe_path(detached)
+    src_recipe.parent.mkdir(parents=True, exist_ok=True)
+    src_recipe.write_text(
+        llamafactory.recipe_path(project).read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (detached / "experiments" / "exp-001").mkdir(parents=True)
+    assert models.platform_cache(detached) is None
+    none_data: dict[str, Any] = yaml.safe_load(
+        runner.write_run_recipe(
+            detached, detached / "experiments" / "exp-001", in_container=True
+        ).read_text(encoding="utf-8")
+    )
+    assert none_data["model_name_or_path"] == model_id
+

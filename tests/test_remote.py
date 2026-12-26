@@ -668,13 +668,14 @@ def test_container_train_argv_mounts_the_remote_run_dir(
     """容器命令：挂远端运行目录与模型缓存，配方走容器内路径。"""
     fake = FakeRemote()
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+    job_id = "job-20260101-120000-abcd"
     argv = remote.container_train_argv(
         {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None},
-        "job-20260101-120000-abcd", "experiments/exp-001/recipe.yaml",
+        job_id, "experiments/exp-001/recipe.yaml",
         "ftflow-runtime:0.1", ["--device", "nvidia.com/gpu=all"])
 
-    assert argv[0] == "podman" and argv[1] == "run"
-    assert "/home/rs/.ftflow/runs/job-20260101-120000-abcd:/work" in argv
+    assert argv[0:4] == ["podman", "run", "--name", f"ftflow-{job_id}"]
+    assert f"/home/rs/.ftflow/runs/{job_id}:/work" in argv
     # 模型缓存得落在挂进来的目录：容器里 HOME 不可写。
     assert "/home/rs/.ftflow/cache:/cache" in argv
     assert "MODELSCOPE_CACHE=/cache/modelscope" in argv
