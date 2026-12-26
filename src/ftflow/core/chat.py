@@ -1179,7 +1179,8 @@ def set_brief(root: Path, cid: str, brief: Mapping[str, Any]) -> Conversation:
         raise FtwError("brief 必须是对象（task.brief 形状）", hint="形状见 09 §1 brief_json 列")
     _write(
         root,
-        "UPDATE conversations SET brief_json = ?, updated_at = ? WHERE id = ?",
+        "UPDATE conversations SET brief_json = ?, updated_at = ?"
+        " WHERE id = ? AND archived_at IS NULL",
         (json.dumps(dict(brief), ensure_ascii=False), _now(), cid),
     )
     return get_conversation(root, cid)
@@ -1195,7 +1196,7 @@ def set_job(root: Path, cid: str, job_id: str) -> Conversation:
         raise FtwError("job_id 不能为空", hint="绑定会话主 Job 需要 jobs.create_job 产出的 id")
     _write(
         root,
-        "UPDATE conversations SET job_id = ?, updated_at = ? WHERE id = ?",
+        "UPDATE conversations SET job_id = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL",
         (job_id.strip(), _now(), cid),
     )
     return get_conversation(root, cid)

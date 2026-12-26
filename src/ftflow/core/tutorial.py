@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import edits, importer, profile, workspace
+from ftflow.core import importer, lifecycle, profile, workspace
 
 TUTORIAL_BASE_SLUG = "tutorial-cs"
 TUTORIAL_DISPLAY_NAME = "客服问答示例"
@@ -43,11 +43,11 @@ def _next_tutorial_slug(root: Path) -> str:
     return f"{TUTORIAL_BASE_SLUG}-{index}"
 
 
-def _safe_cleanup_dir(path: Path, parent: Path) -> None:
-    """仅删除位于 parent 内且非符号链接的本次新建目录。"""
-    if parent.is_symlink() or path.is_symlink():
-        return
-    if not path.resolve().is_relative_to(parent.resolve()):
+def _safe_cleanup_dir(path: Path, root: Path) -> None:
+    """仅删除位于 workspace root 内且祖先链无符号链接的本次新建目录。"""
+    try:
+        lifecycle.assert_no_symlink_chain(path, root)
+    except Exception:
         return
     if path.exists():
         try:
@@ -56,13 +56,24 @@ def _safe_cleanup_dir(path: Path, parent: Path) -> None:
             pass  # 清理失败不掩盖原始异常
 
 
+def _check_tutorial_paths(root: Path, project_dir: Path, project_edits_dir: Path) -> None:
+    for path in (
+        root / "projects",
+        project_dir,
+        root / "agent",
+        root / "agent" / "edits",
+        project_edits_dir,
+    ):
+        lifecycle.assert_no_symlink_chain(path, root)
+
+
 def create_tutorial_project(root: Path) -> dict[str, Any]:
     """一键创建带内置客服问答示例数据与画像的体验工程；失败时回滚清理。"""
+    lifecycle.assert_no_symlink_chain(root / "projects", root)
     slug = _next_tutorial_slug(root)
-    projects_dir = root / "projects"
-    edits_dir = root / "agent" / "edits"
-    project_dir = projects_dir / slug
-    project_edits_dir = edits_dir / slug
+    project_dir = root / "projects" / slug
+    project_edits_dir = root / "agent" / "edits" / slug
+    _check_tutorial_paths(root, project_dir, project_edits_dir)
     existed_edits = project_edits_dir.exists()
     created_project = False
     try:
@@ -89,14 +100,9 @@ def create_tutorial_project(root: Path) -> dict[str, Any]:
         profile.generate_profile(project_dir)
     except BaseException:
         if created_project:
-            _safe_cleanup_dir(project_dir, projects_dir)
+            _safe_cleanup_dir(project_dir, root)
         if not existed_edits and project_edits_dir.exists():
-            _safe_cleanup_dir(project_edits_dir, edits_dir)
-        # 若 baseline_init 在异常前残留了本工程目录，兜底按同一安全守卫清理。
-        if created_project:
-            edits_path = edits.edits_home(project_dir)
-            if not existed_edits and edits_path.exists():
-                _safe_cleanup_dir(edits_path, edits_dir)
+            _safe_cleanup_dir(project_edits_dir, root)
         raise
     return {
         "name": slug,

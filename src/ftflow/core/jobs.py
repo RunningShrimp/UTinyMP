@@ -497,18 +497,47 @@ def mark_project_jobs_purged(root: Path, trash_id: str) -> list[str]:
     return ids
 
 
+_EXACT_PROJECT_SCOPE_PREFIXES = (
+    "project:create:",
+    "project:rename:",
+    "project:clone:",
+    "project:checkpoints:",
+    "project:delete:",
+    "eval:",
+    "distill:",
+    "codegen:",
+    "collect:",
+    "plan:create:",
+    "data:search:",
+    "playground:start:",
+)
+_PREFIX_PROJECT_SCOPES = (
+    "run:",
+    "deploy:",
+    "apply_code:",
+    "apply:",
+    "data:import:",
+)
+
+
 def _matches_project_idempotency(
     scope: str,
     job_id: str | None,
     slug: str,
     job_scopes: frozenset[str],
 ) -> bool:
-    """精准边界匹配工程幂等键（禁止 naive LIKE '%:{slug}%' 误伤 demo-2）。"""
-    if scope == slug or f":{slug}:" in scope or scope.endswith(f":{slug}"):
+    """按仓库真实 scope 清单精确匹配工程幂等键，避免保留词 slug 误伤其他工程或设置。"""
+    if scope in job_scopes:
         return True
-    if scope == "project:create:auto" and job_id == slug:
+    # project:create:auto 与 slug="auto" 同名：必须按 job_id 归属判定，不能走精确前缀。
+    if scope == "project:create:auto":
+        return job_id == slug
+    if any(scope == f"{prefix}{slug}" for prefix in _EXACT_PROJECT_SCOPE_PREFIXES):
         return True
-    return scope in job_scopes
+    if any(scope.startswith(f"{prefix}{slug}:") for prefix in _PREFIX_PROJECT_SCOPES):
+        return True
+    # plan:create:{other} 与 plan:{slug}:{plan_id} 共享前缀：slug 为 "create" 时只匹配精确键。
+    return slug != "create" and scope.startswith(f"plan:{slug}:")
 
 
 def clear_project_idempotency(

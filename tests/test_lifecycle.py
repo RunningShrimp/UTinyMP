@@ -441,3 +441,169 @@ def test_disk_usage_rejects_symlink_and_reports_categories(tmp_path: Path) -> No
     with pytest.raises(FtwError) as exc:
         lifecycle.disk_usage(root, "sym-proj")
     assert exc.value.code == EXIT_CONFIG
+
+
+def test_clone_rejects_symlinked_agent_ancestor(tmp_path: Path) -> None:
+    root = _init_ws(tmp_path)
+    workspace.new_project(root, "demo", "客服", None)
+    external = tmp_path / "external-agent"
+    external.mkdir()
+    marker = external / "keep.txt"
+    marker.write_text("safe", encoding="utf-8")
+
+    # 替换 root/agent 为指向外部目录的符号链接。
+    import shutil
+
+    shutil.rmtree(root / "agent")
+    (root / "agent").symlink_to(external)
+
+    with pytest.raises(FtwError) as exc:
+        lifecycle.clone_project(root, "demo", lifecycle.CloneOptions(name="demo-copy"))
+    assert exc.value.code == EXIT_CONFIG
+    assert marker.read_text(encoding="utf-8") == "safe"
+    assert not (root / "projects" / "demo-copy").exists()
+
+
+def test_purge_reserved_slugs_and_untrusted_meta_job_ids(tmp_path: Path) -> None:
+    root = _init_ws(tmp_path)
+    # 预先写入他工程与系统设置幂等键。
+    protected_entries = [
+        ("run:demo:train", "p1", "job-demo-1"),
+        ("plan:create:demo", "p2", "plan-v001"),
+        ("project:create:auto", "p3", "demo"),
+        ("deploy:demo:local", "p4", "job-demo-2"),
+        ("settings:test:chat_llm", "p5", "ok"),
+        ("project:tutorial", "p6", "{}"),
+        ("apply:demo:prop1", "p7", "v1"),
+        ("data:import:demo:up1", "p8", "{}"),
+        ("stop:job-victim", "p9", "job-victim"),
+        ("heal:job-victim", "p10", "job-victim"),
+    ]
+    for scope, key, jid in protected_entries:
+        jobs.idempotency_claim(root, scope, key)
+        jobs.idempotency_bind(root, scope, key, jid)
+
+    for slug in ("train", "create", "auto", "local", "test", "tutorial"):
+        workspace.new_project(root, slug, "保留词测试", None)
+        trash_id = str(lifecycle.trash_project(root, slug, confirm=True)["trash_id"])
+        # 篡改 meta.json 试图诱骗 purge 误删他工程 job-victim 的幂等键。
+        meta_path = root / "state" / "trash" / trash_id / "meta.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["archived_job_ids"] = ["job-victim"]
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        lifecycle.purge_trash(root, trash_id, confirm=True)
+
+    conn = sqlite3.connect(jobs.store_path(root))
+    remaining = {(r[0], r[1]) for r in conn.execute("SELECT scope, key FROM idempotency")}
+    conn.close()
+    assert remaining == {(scope, key) for scope, key, _ in protected_entries}
+
+
+def test_restore_and_list_trash_validate_meta_json(tmp_path: Path) -> None:
+    root = _init_ws(tmp_path)
+    workspace.new_project(root, "demo", "客服", None)
+    trash_id = str(lifecycle.trash_project(root, "demo", confirm=True)["trash_id"])
+    meta_path = root / "state" / "trash" / trash_id / "meta.json"
+    original_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+    # 篡改 registry_record.name 必须被拒绝且不移动工程。
+    tampered_reg = {**original_meta, "registry_record": {"name": "victim", "status": "active"}}
+    meta_path.write_text(json.dumps(tampered_reg, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(FtwError) as reg_exc:
+        lifecycle.restore_project(root, trash_id)
+    assert reg_exc.value.code == EXIT_CONFIG
+    assert not (root / "projects" / "demo").exists()
+
+    # 非列表 sidecars 必须被拒绝。
+    bad_sidecars = {**original_meta, "sidecars": "recommend"}
+    meta_path.write_text(json.dumps(bad_sidecars, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(FtwError) as sc_exc:
+        lifecycle.restore_project(root, trash_id)
+    assert sc_exc.value.code == EXIT_CONFIG
+
+    # list_trash 跳过各种损坏条目，绝不抛异常。
+    corrupt_specs = [
+        ("trash-20261226-000001-aaaaaa", "{bad json"),
+        ("trash-20261226-000002-bbbbbb", json.dumps({"slug": "x1", "sidecars": 123})),
+        (
+            "trash-20261226-000003-cccccc",
+            json.dumps({"slug": "x2", "archived_conversations": "oops"}),
+        ),
+        (
+            "trash-20261226-000004-dddddd",
+            json.dumps({"slug": "x3", "archived_conversations": True}),
+        ),
+    ]
+    for tid, body in corrupt_specs:
+        d = root / "state" / "trash" / tid
+        d.mkdir(parents=True)
+        (d / "meta.json").write_text(body, encoding="utf-8")
+    assert lifecycle.list_trash(root) == []
+
+    # 恢复原元数据后正常恢复。
+    meta_path.write_text(json.dumps(original_meta, ensure_ascii=False), encoding="utf-8")
+    assert len(lifecycle.list_trash(root)) == 1
+    assert lifecycle.restore_project(root, trash_id)["name"] == "demo"
+
+
+def test_rollback_trash_keeps_trash_dir_on_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _init_ws(tmp_path)
+    workspace.new_project(root, "demo", "客服", None)
+    trash_dir = root / "state" / "trash" / "trash-20261226-120000-123456"
+    (trash_dir / "project").mkdir(parents=True)
+    (trash_dir / "project" / "project.yaml").write_text("keep: true\n", encoding="utf-8")
+
+    real_replace = lifecycle.os.replace
+
+    def fail_replace(src: object, dst: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(lifecycle.os, "replace", fail_replace)
+    state = lifecycle._init_trash_state(trash_dir.name, "2026-12-26", "客服")
+    state["moved_project"] = True
+    lifecycle._rollback_trash(root, trash_dir, "demo", state)
+    monkeypatch.setattr(lifecycle.os, "replace", real_replace)
+
+    assert (trash_dir / "project" / "project.yaml").is_file()
+
+
+def test_purge_trash_keeps_trash_dir_on_db_failure_and_archived_setters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _init_ws(tmp_path)
+    workspace.new_project(root, "demo", "客服", None)
+    conv, _ = chat.create(root, "demo-chat", "hello")
+    chat.transition(root, conv.id, "clarifying", project="demo")
+    trash_id = str(lifecycle.trash_project(root, "demo", confirm=True)["trash_id"])
+    trash_dir = root / "state" / "trash" / trash_id
+
+    # set_brief / set_job 不得修改已归档会话。
+    with pytest.raises(FtwError) as brief_exc:
+        chat.set_brief(root, conv.id, {"goal": "mutated"})
+    assert brief_exc.value.code == EXIT_CONVERSATION_NOT_FOUND
+    with pytest.raises(FtwError) as job_exc:
+        chat.set_job(root, conv.id, "job-mutated")
+    assert job_exc.value.code == EXIT_CONVERSATION_NOT_FOUND
+    conn = sqlite3.connect(chat.store_path(root))
+    row = conn.execute(
+        "SELECT brief_json, job_id FROM conversations WHERE id = ?", (conv.id,)
+    ).fetchone()
+    conn.close()
+    assert row == (None, None)
+
+    # DB 更新失败时 trash_dir 须保持完好，且可重试成功。
+    real_mark = lifecycle.jobs.mark_project_jobs_purged
+
+    def boom_db(ws: Path, tid: str) -> list[str]:
+        raise RuntimeError("sqlite busy")
+
+    monkeypatch.setattr(lifecycle.jobs, "mark_project_jobs_purged", boom_db)
+    with pytest.raises(RuntimeError, match="sqlite busy"):
+        lifecycle.purge_trash(root, trash_id, confirm=True)
+    assert trash_dir.is_dir()
+    monkeypatch.setattr(lifecycle.jobs, "mark_project_jobs_purged", real_mark)
+
+    assert lifecycle.purge_trash(root, trash_id, confirm=True)["purged"] is True
+    assert not trash_dir.exists()

@@ -95,7 +95,7 @@ def _validate_display_name(display_name: str) -> str:
     return display_name.strip()
 
 
-def _assert_no_symlink_chain(path: Path, boundary: Path) -> Path:
+def assert_no_symlink_chain(path: Path, boundary: Path) -> Path:
     """拒绝 boundary 下方路径链上的任何符号链接与目录穿越。
 
     不检查 boundary 之上的系统目录（兼容 macOS `/var -> /private/var`）。
@@ -115,6 +115,9 @@ def _assert_no_symlink_chain(path: Path, boundary: Path) -> Path:
     if not resolved.is_relative_to(boundary.resolve()):
         raise FtwError(f"路径解析越出边界：{rel.as_posix()}", code=EXIT_CONFIG)
     return resolved
+
+
+_assert_no_symlink_chain = assert_no_symlink_chain
 
 
 def _project_path(root: Path, slug: str) -> Path:
@@ -355,15 +358,39 @@ def _rewrite_cloned_spec(temp_dir: Path, new_slug: str, display_name: str | None
 
 
 def _cleanup_clone_staging(root: Path, temp: Path, new_slug: str, existed_edits: bool) -> None:
-    projects_dir = root / "projects"
     edits_dir = root / "agent" / "edits"
     with suppress(FtwError, OSError):
-        _safe_rmtree(temp, projects_dir)
+        _safe_rmtree(temp, root)
     with suppress(FtwError, OSError):
-        _safe_rmtree(edits_dir / temp.name, edits_dir)
+        _safe_rmtree(edits_dir / temp.name, root)
     if not existed_edits:
         with suppress(FtwError, OSError):
-            _safe_rmtree(edits_dir / new_slug, edits_dir)
+            _safe_rmtree(edits_dir / new_slug, root)
+
+
+def _stage_and_commit_clone(
+    root: Path,
+    source_dir: Path,
+    temp: Path,
+    target: Path,
+    identity: tuple[str, str | None],
+) -> None:
+    new_slug, display_name = identity
+    edits_target_dir = root / "agent" / "edits" / new_slug
+    _copy_filtered_tree(source_dir, temp)
+    for rel in workspace.PROJECT_DIRS:
+        (temp / rel).mkdir(parents=True, exist_ok=True)
+    _rewrite_cloned_spec(temp, new_slug, display_name)
+    workspace._git_init(temp)
+    workspace._git_commit(temp, f"chore: 从 {source_dir.name} 克隆工程骨架")
+    baseline = edits.baseline_init(temp)
+    edits_target_dir.mkdir(parents=True, exist_ok=True)
+    os.replace(baseline, edits_target_dir / baseline.name)
+    with suppress(OSError):
+        baseline.parent.rmdir()
+    if target.exists():
+        raise FtwError(f"目标工程已存在：{new_slug}", code=EXIT_CONCURRENT)
+    os.replace(temp, target)
 
 
 def clone_project(
@@ -373,33 +400,26 @@ def clone_project(
     source_dir = _project_path(root, source_slug)
     opts = options or CloneOptions()
     new_slug, display_name = _resolve_clone_identity(root, source_slug, opts)
-    projects_dir = root / "projects"
-    target = projects_dir / new_slug
-    temp = projects_dir / f"{TEMP_PROJECT_PREFIX}{new_slug}-{os.getpid()}"
-    edits_target_dir = root / "agent" / "edits" / new_slug
-    existed_edits = edits_target_dir.exists()
-    _assert_no_symlink_chain(temp, root)
-    _assert_no_symlink_chain(target, root)
-    _cleanup_clone_staging(root, temp, new_slug, existed_edits)
-    try:
-        _copy_filtered_tree(source_dir, temp)
-        for rel in workspace.PROJECT_DIRS:
-            (temp / rel).mkdir(parents=True, exist_ok=True)
-        _rewrite_cloned_spec(temp, new_slug, display_name)
-        workspace._git_init(temp)
-        workspace._git_commit(temp, f"chore: 从 {source_slug} 克隆工程骨架")
-        baseline = edits.baseline_init(temp)
-        edits_target_dir.mkdir(parents=True, exist_ok=True)
-        os.replace(baseline, edits_target_dir / baseline.name)
-        with suppress(OSError):
-            baseline.parent.rmdir()
-        os.replace(temp, target)
-    except BaseException:
-        _cleanup_clone_staging(root, temp, new_slug, existed_edits)
-        raise
-    audit_ref = _append_project_audit(
-        root, new_slug, {"action": "project.clone", "source": source_slug}
-    )
+    with _dual_lock(root, new_slug):
+        projects_dir = root / "projects"
+        target = projects_dir / new_slug
+        temp_name = f"{TEMP_PROJECT_PREFIX}{new_slug}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+        temp = projects_dir / temp_name
+        edits_target_dir = root / "agent" / "edits" / new_slug
+        edits_temp_dir = root / "agent" / "edits" / temp.name
+        for candidate in (target, temp, edits_target_dir, edits_temp_dir):
+            _assert_no_symlink_chain(candidate, root)
+        if target.exists():
+            raise FtwError(f"目标工程已存在：{new_slug}", code=EXIT_CONCURRENT)
+        existed_edits = edits_target_dir.exists()
+        try:
+            _stage_and_commit_clone(root, source_dir, temp, target, (new_slug, display_name))
+        except BaseException:
+            _cleanup_clone_staging(root, temp, new_slug, existed_edits)
+            raise
+        audit_ref = _append_project_audit(
+            root, new_slug, {"action": "project.clone", "source": source_slug}
+        )
     return {
         "name": new_slug,
         "display_name": display_name,
@@ -506,8 +526,9 @@ def clean_checkpoints(
     keep_latest_resumable: bool = True,
 ) -> dict[str, Any]:
     """清理真实非 symlink 的 checkpoint-<digits> 目录，默认保留 R8 可恢复最新断点。"""
-    project_dir = _project_path(root, slug)
+    _validate_slug(slug)
     with _dual_lock(root, slug):
+        project_dir = _project_path(root, slug)
         _ensure_no_active_jobs(root, slug, "清理 checkpoint")
         _require_confirm(confirm, "清理 checkpoint")
         cleanable, kept = _scan_checkpoints(
@@ -564,15 +585,21 @@ def _rollback_trash(
     with suppress(Exception):
         if state["saved_reg"] is not None:
             registry.restore_record(root, state["saved_reg"])
+    all_restored = True
     for src, dst in reversed(state["moved_sidecars"]):
-        with suppress(OSError):
+        try:
             src.parent.mkdir(parents=True, exist_ok=True)
             os.replace(dst, src)
+        except OSError:
+            all_restored = False
     if state["moved_project"]:
-        with suppress(OSError):
+        try:
             os.replace(trash_dir / "project", root / "projects" / slug)
-    with suppress(FtwError, OSError):
-        _safe_rmtree(trash_dir, _trash_base(root))
+        except OSError:
+            all_restored = False
+    if all_restored:
+        with suppress(FtwError, OSError):
+            _safe_rmtree(trash_dir, root)
 
 
 def _execute_trash_moves(
@@ -643,8 +670,9 @@ def _init_trash_state(trash_id: str, archived_at: str, display_name: str | None)
 
 def trash_project(root: Path, slug: str, *, confirm: bool = False) -> dict[str, Any]:
     """将闲置工程原子移入 state/trash/<trash_id>/ 并归档数据库行（失败按逆序回滚）。"""
-    project_dir = _project_path(root, slug)
+    _validate_slug(slug)
     with _dual_lock(root, slug):
+        project_dir = _project_path(root, slug)
         _ensure_no_active_jobs(root, slug, "移入回收站")
         _require_confirm(confirm, "移入回收站")
         trash_base = _trash_base(root)
@@ -684,8 +712,32 @@ def trash_project(root: Path, slug: str, *, confirm: bool = False) -> dict[str, 
     }
 
 
+def _parse_trash_summary(entry_name: str, meta: dict[str, Any]) -> dict[str, Any] | None:
+    slug = meta.get("slug")
+    sidecars = meta.get("sidecars")
+    job_ids = meta.get("archived_job_ids")
+    conv_count = meta.get("archived_conversations", 0)
+    if not isinstance(slug, str) or not slug:
+        return None
+    if sidecars is not None and not isinstance(sidecars, list):
+        return None
+    if job_ids is not None and not isinstance(job_ids, list):
+        return None
+    if isinstance(conv_count, bool) or not isinstance(conv_count, int):
+        return None
+    return {
+        "trash_id": entry_name,
+        "name": slug,
+        "display_name": meta.get("display_name"),
+        "archived_at": meta.get("archived_at"),
+        "sidecars": list(sidecars or []),
+        "archived_jobs": len(job_ids or []),
+        "archived_conversations": conv_count,
+    }
+
+
 def list_trash(root: Path) -> list[dict[str, Any]]:
-    """列出回收站条目（按 archived_at 倒序，跳过非法目录与 symlink）。"""
+    """列出回收站条目（按 archived_at 倒序，跳过非法/损坏目录与 symlink）。"""
     trash_base = _trash_base(root)
     if not trash_base.is_dir():
         return []
@@ -698,19 +750,11 @@ def list_trash(root: Path) -> list[dict[str, Any]]:
             continue
         try:
             meta = _read_trash_meta(entry)
-        except FtwError:
+            summary = _parse_trash_summary(entry.name, meta)
+        except (FtwError, TypeError, ValueError):
             continue
-        items.append(
-            {
-                "trash_id": entry.name,
-                "name": str(meta.get("slug") or ""),
-                "display_name": meta.get("display_name"),
-                "archived_at": meta.get("archived_at"),
-                "sidecars": list(meta.get("sidecars") or []),
-                "archived_jobs": len(meta.get("archived_job_ids") or []),
-                "archived_conversations": int(meta.get("archived_conversations") or 0),
-            }
-        )
+        if summary is not None:
+            items.append(summary)
     items.sort(key=lambda item: str(item.get("archived_at") or ""), reverse=True)
     return items
 
@@ -745,12 +789,16 @@ def _rollback_restore(root: Path, target: _TrashTarget, state: dict[str, Any]) -
 
 def _prepare_restore_sidecars(root: Path, target: _TrashTarget) -> list[tuple[Path, Path]]:
     allowed = _sidecar_map(target.slug)
+    raw_sidecars = target.meta.get("sidecars")
+    if raw_sidecars is None:
+        return []
+    if not isinstance(raw_sidecars, list):
+        raise FtwError("回收站记录 sidecars 字段必须是列表", code=EXIT_CONFIG)
     pairs: list[tuple[Path, Path]] = []
-    for raw_key in target.meta.get("sidecars") or []:
-        key = str(raw_key)
-        if key not in allowed:
-            raise FtwError(f"回收站记录含非法 sidecar 项：{key}", code=EXIT_CONFIG)
-        rel = allowed[key]
+    for raw_key in raw_sidecars:
+        if not isinstance(raw_key, str) or raw_key not in allowed:
+            raise FtwError(f"回收站记录含非法 sidecar 项：{raw_key!r}", code=EXIT_CONFIG)
+        rel = allowed[raw_key]
         src = target.trash_dir / "sidecars" / rel
         dst = root / rel
         _assert_no_symlink_chain(src, root)
@@ -763,6 +811,15 @@ def _prepare_restore_sidecars(root: Path, target: _TrashTarget) -> list[tuple[Pa
     return pairs
 
 
+def _validated_registry_record(target: _TrashTarget) -> dict[str, Any] | None:
+    reg_record = target.meta.get("registry_record")
+    if reg_record is None:
+        return None
+    if not isinstance(reg_record, dict) or reg_record.get("name") != target.slug:
+        raise FtwError("回收站记录 registry_record 非法或工程名不匹配", code=EXIT_CONFIG)
+    return reg_record
+
+
 def _execute_restore_moves(
     root: Path,
     target: _TrashTarget,
@@ -770,6 +827,7 @@ def _execute_restore_moves(
     sidecar_pairs: list[tuple[Path, Path]],
     state: dict[str, Any],
 ) -> None:
+    reg_record = _validated_registry_record(target)
     project_dst.parent.mkdir(parents=True, exist_ok=True)
     os.replace(target.trash_dir / "project", project_dst)
     state["restored_project"] = True
@@ -777,15 +835,14 @@ def _execute_restore_moves(
         dst.parent.mkdir(parents=True, exist_ok=True)
         os.replace(src, dst)
         state["restored_sidecars"].append((dst, src))
-    reg_record = target.meta.get("registry_record")
-    if isinstance(reg_record, dict):
+    if reg_record is not None:
         registry.restore_record(root, reg_record)
         state["registry"] = True
     jobs.restore_project_jobs(root, target.trash_id)
     state["db_jobs"] = True
     chat.restore_project_conversations(root, target.trash_id)
     state["db_chat"] = True
-    _safe_rmtree(target.trash_dir, _trash_base(root))
+    _safe_rmtree(target.trash_dir, root)
 
 
 def restore_project(root: Path, trash_id: str) -> dict[str, Any]:
@@ -804,6 +861,7 @@ def restore_project(root: Path, trash_id: str) -> dict[str, Any]:
         _assert_no_symlink_chain(project_src, root)
         if not project_src.is_dir():
             raise FtwError(f"回收站工程目录缺失：{trash_id}", code=EXIT_CONFIG)
+        _validated_registry_record(target)
         sidecar_pairs = _prepare_restore_sidecars(root, target)
         state: dict[str, Any] = {
             "restored_project": False,
@@ -835,21 +893,20 @@ def purge_trash(
     confirm: bool = False,
     keep_idempotency_key: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
-    """彻底删除回收站工程（保留只增审计/信号与 archived_at，精准清理幂等键）。"""
+    """彻底删除回收站工程（先落库后删目录，不信任可变 meta.json 的 archived_job_ids）。"""
     target = _load_trash_target(root, trash_id)
     with _dual_lock(root, target.slug):
         _require_confirm(confirm, "彻底删除回收站工程")
-        _safe_rmtree(target.trash_dir, _trash_base(root))
-        meta_job_ids = [str(item) for item in (target.meta.get("archived_job_ids") or [])]
+        _assert_no_symlink_chain(target.trash_dir, root)
         purged_job_ids = jobs.mark_project_jobs_purged(root, trash_id)
         chat.mark_project_conversations_purged(root, trash_id)
-        all_job_ids = tuple(dict.fromkeys([*meta_job_ids, *purged_job_ids]))
         cleared = jobs.clear_project_idempotency(
             root,
             target.slug,
-            archived_job_ids=all_job_ids,
+            archived_job_ids=purged_job_ids,
             exclude_key=keep_idempotency_key,
         )
+        _safe_rmtree(target.trash_dir, root)
         audit_ref = _append_project_audit(
             root,
             target.slug,

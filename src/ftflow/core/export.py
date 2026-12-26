@@ -98,7 +98,7 @@ def export_project(project_dir: Path, target: Path) -> ExportResult:
         rel = path.relative_to(project_dir)
         if not path.is_file():
             continue
-        if _excluded(rel):
+        if is_excluded(rel):
             skipped.append(str(rel))
             continue
         dest = target / rel

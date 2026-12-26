@@ -72,3 +72,25 @@ def test_tutorial_asset_byte_equal_duplicate_origin_and_fail_clean(
         tutorial.create_tutorial_project(root)
     assert not (root / "projects" / "tutorial-cs-3").exists()
     assert not (root / "agent" / "edits" / "tutorial-cs-3").exists()
+
+
+def test_tutorial_rejects_symlinked_agent_ancestor(tmp_path: Path) -> None:
+    import shutil
+
+    from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+    root = tmp_path / "ws"
+    workspace.init_workspace(root, "ws")
+    external = tmp_path / "external-agent"
+    external.mkdir()
+    marker = external / "keep.txt"
+    marker.write_text("safe", encoding="utf-8")
+
+    shutil.rmtree(root / "agent")
+    (root / "agent").symlink_to(external)
+
+    with pytest.raises(FtwError) as exc:
+        tutorial.create_tutorial_project(root)
+    assert exc.value.code == EXIT_CONFIG
+    assert marker.read_text(encoding="utf-8") == "safe"
+    assert not (root / "projects" / "tutorial-cs").exists()
