@@ -123,14 +123,16 @@ def test_plan_fix_clamps_cutoff_len_to_limit() -> None:
 
 
 def test_plan_fix_requires_approval_when_whitelist_exhausted() -> None:
-    """白名单没得改了（batch=1 且 cutoff 已到下限）：要人工审批，不擅自改。"""
+    """白名单没得改了（batch=1 且 cutoff 已到下限）：要人工审批，并给出可执行越界方案。"""
     plan = recovery.plan_fix(
         {"batch_size": 1, "grad_accum": recovery.MAX_GRAD_ACCUM},
         {"cutoff_len": recovery.MIN_CUTOFF_LEN},
         ["oom"],
     )
     assert plan.requires_approval is True
-    assert plan.fixes == ()
+    assert len(plan.options) >= 1
+    assert len(plan.fixes) >= 1
+    assert plan.fixes == plan.options[0].fixes
     assert "人工" in plan.reason
 
 
@@ -199,7 +201,9 @@ def test_decide_approval_keeps_pending_when_apply_plan_fails(
 
     monkeypatch.setattr(recovery, "apply_plan", boom)
     with pytest.raises(FtwError):
-        recovery.decide_approval(run_dir, project, "job-heal-fail", True)
+        recovery.decide_approval(
+            run_dir, project, "job-heal-fail", recovery.ApprovalDecision(approved=True)
+        )
     assert recovery.pending_approval(run_dir) is not None
 
 
@@ -481,6 +485,8 @@ def test_worker_stops_for_approval_when_whitelist_exhausted(
         item for item in payload["attempts"] if item["action"] == "requires_approval"
     )
     assert approval["evidence"]
+    assert approval["plan"]
+    assert approval["options"]
     diagnosis = (project / str(job.run_dir) / "diagnosis.md").read_text(encoding="utf-8")
     assert "需要人工审批" in diagnosis
     # 白名单外的参数没被动过。
@@ -495,7 +501,8 @@ def test_worker_stops_for_approval_when_whitelist_exhausted(
     assert sig["project"] == "demo"
     assert sig["recovery_ref"] == f"{job.run_dir}/recovery.json"
     assert sig["approval_id"] is None
-    assert sig["plan"] == []
+    assert sig["plan"]
+    assert sig["options"]
     assert "人工" in sig["reason"]
     assert sig["findings"]
     finding = sig["findings"][0]
@@ -627,3 +634,272 @@ def test_apply_plan_rolls_back_spec_on_non_ftw_error(
         recovery.apply_plan(project, None, plan)
 
     assert spec_path.read_text(encoding="utf-8") == before
+
+
+# --- Task 6 (REQ-FIX-006): 扩窗 OOM、结构化 error.json 与可执行越界方案 ----------
+
+
+def test_detect_oom_window_120_cublas_and_error_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """120 行尾窗、CUBLAS 关键字、diagnose(tail) 与既有 error.json 均可命中 OOM。"""
+    from ftflow.supervisor import worker
+
+    assert recovery.LOG_TAIL_LINES == 120
+    root, project = prepare(tmp_path)
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    log_path = root / "state" / "logs" / "job-oom.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"line {i}" for i in range(1, 100)]
+    lines.append("RuntimeError: CUBLAS_STATUS_ALLOC_FAILED when calling cublasCreate")
+    lines.extend(f"traceback {i}" for i in range(24))
+    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    job = jobs.create_job(
+        root, "job-oom", "demo", "train.llamafactory", "cmd", "state/logs/job-oom.log",
+        run_dir="experiments/exp-001",
+    )
+
+    tail = worker._log_tail(log_path)
+    hits = recovery.detect_oom(tail)
+    assert any("cublas_status_alloc_failed" in item.lower() for item in hits)
+
+    # 尚无 error.json 且 detect_oom 漏检时，仍靠 llamafactory.diagnose(tail) 命中
+    monkeypatch.setattr(recovery, "detect_oom", lambda _: [])
+    plan, evidence = worker._heal_plan(root, job, project)
+    assert plan is not None
+    assert any("CUBLAS_STATUS_ALLOC_FAILED" in item for item in evidence)
+
+    # 日志完全无关键字时，既有/远端回传的 error.json(code=OOM) 仍可命中
+    log_path.write_text("clean exit noise\n", encoding="utf-8")
+    (run_dir / "error.json").write_text(
+        json.dumps({"code": "OOM", "message": "remote gpu exhausted"}), encoding="utf-8"
+    )
+    err_hits = recovery.detect_oom_from_error_report(run_dir)
+    assert err_hits and "remote gpu exhausted" in err_hits[0]
+    plan_from_err, ev_from_err = worker._heal_plan(root, job, project)
+    assert plan_from_err is not None
+    assert any("remote gpu exhausted" in item for item in ev_from_err)
+
+
+def test_plan_fix_ranked_out_of_whitelist_options() -> None:
+    """白名单用尽后按显存收益排序输出越界选项，且极限组合下仍非空（256 -> 128）。"""
+    full_plan = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context={"method": "full", "precision": "bf16"},
+    )
+    assert full_plan.requires_approval is True
+    assert [(f.field, f.before, f.after) for f in full_plan.options[0].fixes] == [
+        ("method", "full", "lora")
+    ]
+    assert [(f.field, f.before, f.after) for f in full_plan.options[1].fixes] == [
+        ("precision", "bf16", "fp16")
+    ]
+    assert [(f.field, f.before, f.after) for f in full_plan.options[2].fixes] == [
+        ("cutoff_len", 256, 128)
+    ]
+
+    lora_plan = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context={
+            "method": "lora",
+            "precision": "bf16",
+            "lora": {"rank": 16, "alpha": 32, "target_modules": "all_linear"},
+        },
+    )
+    assert [(f.field, f.before, f.after) for f in lora_plan.options[0].fixes] == [
+        ("method", "lora", "qlora")
+    ]
+    assert [(f.field, f.before, f.after) for f in lora_plan.options[1].fixes] == [
+        ("lora.rank", 16, 8),
+        ("lora.alpha", 32, 16),
+    ]
+    assert [(f.field, f.before, f.after) for f in lora_plan.options[2].fixes] == [
+        ("precision", "bf16", "fp16")
+    ]
+    assert [(f.field, f.before, f.after) for f in lora_plan.options[3].fixes] == [
+        ("cutoff_len", 256, 128)
+    ]
+
+    # rank=8 -> 4，alpha=16 -> 8
+    r8_plan = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context={
+            "method": "qlora",
+            "precision": "fp16",
+            "lora": {"rank": 8, "alpha": 16},
+        },
+    )
+    assert [(f.field, f.before, f.after) for f in r8_plan.options[0].fixes] == [
+        ("lora.rank", 8, 4),
+        ("lora.alpha", 16, 8),
+    ]
+
+    # 极限组合仍给出 256 -> 128 选项（非空）
+    floor_plan = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context={
+            "method": "qlora",
+            "precision": "fp16",
+            "lora": {"rank": 4, "alpha": 8},
+        },
+    )
+    assert floor_plan.requires_approval is True
+    assert len(floor_plan.options) == 1
+    assert [(f.field, f.before, f.after) for f in floor_plan.options[0].fixes] == [
+        ("cutoff_len", 256, 128)
+    ]
+    assert floor_plan.fixes == floor_plan.options[0].fixes
+
+
+def test_decide_approval_empty_legacy_and_bad_types_fail_closed(tmp_path: Path) -> None:
+    """历史空计划、bool 伪装 int、非预期字符串/类型或未知 option_id 均退 EXIT_CONFIG 且保留待审。"""
+    from ftflow.core.errors import EXIT_CONFIG
+
+    _, project = prepare(tmp_path)
+    cases: list[tuple[str, dict[str, object], str | None]] = [
+        ("empty-legacy", {"plan": []}, None),
+        (
+            "bool-batch",
+            {"plan": [{"field": "batch_size", "before": 8, "after": True, "reason": "bad"}]},
+            None,
+        ),
+        (
+            "str-batch",
+            {"plan": [{"field": "batch_size", "before": 8, "after": "bad", "reason": "bad"}]},
+            None,
+        ),
+        (
+            "bool-method",
+            {"plan": [{"field": "method", "before": "full", "after": True, "reason": "bad"}]},
+            None,
+        ),
+        (
+            "int-precision",
+            {"plan": [{"field": "precision", "before": "bf16", "after": 123, "reason": "bad"}]},
+            None,
+        ),
+        (
+            "unknown-opt",
+            {
+                "plan": [{"field": "cutoff_len", "before": 256, "after": 128, "reason": "ok"}],
+                "options": [],
+            },
+            "missing-id",
+        ),
+    ]
+    for name, extra, opt_id in cases:
+        run_dir = project / "experiments" / name
+        run_dir.mkdir(parents=True, exist_ok=True)
+        recovery.record_attempt(
+            run_dir,
+            f"job-{name}",
+            {
+                "exit_code": 6,
+                "action": "requires_approval",
+                "reason": "白名单用尽",
+                "evidence": ["oom"],
+                **extra,
+            },
+        )
+        with pytest.raises(FtwError) as caught:
+            recovery.decide_approval(
+                run_dir,
+                project,
+                f"job-{name}",
+                recovery.ApprovalDecision(approved=True, option_id=opt_id),
+            )
+        assert caught.value.code == EXIT_CONFIG, name
+        assert recovery.pending_approval(run_dir) is not None, name
+
+
+def test_apply_plan_multifield_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """多字段补丁：bf16->fp16 互斥替换，full->lora 补全 lora_* 与 Spec，失败全量回滚。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [
+                {"task": "sft", "method": "full", "backend": "llamafactory", "precision": "bf16"}
+            ],
+            "hyperparameters": {"batch_size": 1, "grad_accum": 8, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 256},
+        },
+    )
+    # 模拟未写 lora 段的旧 project.yaml
+    spec_path = project / "project.yaml"
+    raw_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    raw_spec["training"]["steps"][0].pop("lora", None)
+    spec_path.write_text(
+        yaml.safe_dump(raw_spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    plan = recovery.Plan(
+        fixes=(
+            recovery.Fix("method", "full", "lora", "full -> lora"),
+            recovery.Fix("precision", "bf16", "fp16", "bf16 -> fp16"),
+        ),
+        requires_approval=False,
+        reason="审批通过",
+    )
+    recovery.apply_plan(project, None, plan)
+
+    updated_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    step = updated_spec["training"]["steps"][0]
+    assert step["method"] == "lora"
+    assert step["precision"] == "fp16"
+    assert step["lora"] == {"rank": 16, "alpha": 32, "target_modules": "all_linear"}
+    for rel in (generator.RECIPE_PATH, generator.TRAIN_RECIPE_PATH):
+        recipe_text = (project / rel).read_text(encoding="utf-8")
+        recipe = yaml.safe_load(recipe_text)
+        assert "bf16" not in recipe
+        assert recipe["fp16"] is True
+        assert recipe["finetuning_type"] == "lora"
+        assert recipe["lora_rank"] == 16
+        assert recipe["lora_alpha"] == 32
+        assert recipe["lora_target"] == "all"
+
+    # 注入校验失败：project.yaml 与全部配方均完整回滚
+    spec_before = spec_path.read_text(encoding="utf-8")
+    recipes_before = {
+        rel: (project / rel).read_text(encoding="utf-8")
+        for rel in (generator.RECIPE_PATH, generator.TRAIN_RECIPE_PATH)
+    }
+
+    def boom_assert(*args: object, **kwargs: object) -> None:
+        raise FtwError("多字段配方校验失败（注入）")
+
+    qlora_plan = recovery.Plan(
+        fixes=(recovery.Fix("method", "lora", "qlora", "lora -> qlora"),),
+        requires_approval=False,
+        reason="审批通过",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(recovery, "_assert_recipe_values", boom_assert)
+        with pytest.raises(FtwError, match="多字段配方校验失败"):
+            recovery.apply_plan(project, None, qlora_plan)
+    assert spec_path.read_text(encoding="utf-8") == spec_before
+    for rel, original in recipes_before.items():
+        assert (project / rel).read_text(encoding="utf-8") == original
+
+    # 正常 lora -> qlora：写入 quantization_bit: 4，保留既有 lora_* 键
+    recovery.apply_plan(project, None, qlora_plan)
+    qlora_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    assert qlora_spec["training"]["steps"][0]["method"] == "qlora"
+    for rel in (generator.RECIPE_PATH, generator.TRAIN_RECIPE_PATH):
+        recipe = yaml.safe_load((project / rel).read_text(encoding="utf-8"))
+        assert recipe["finetuning_type"] == "lora"
+        assert recipe["quantization_bit"] == 4
+        assert recipe["lora_rank"] == 16
+        assert recipe["lora_target"] == "all"
+

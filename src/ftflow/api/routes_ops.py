@@ -48,6 +48,7 @@ class HealDecisionRequest(BaseModel):
 
     approved: bool
     note: str | None = None
+    option_id: str | None = None
 
 
 class DeployRequest(BaseModel):
@@ -134,9 +135,10 @@ def build_router(ctx: AppContext) -> APIRouter:
         proj_dir = project_dir(root, name)
         key = idempotency_key(request)
         scope = f"heal:{job_id}"
-        fingerprint = jobs.request_fingerprint(
-            {"job_id": job_id, "approved": payload.approved}
-        )
+        fp_payload: dict[str, Any] = {"job_id": job_id, "approved": payload.approved}
+        if payload.option_id is not None:
+            fp_payload["option_id"] = payload.option_id
+        fingerprint = jobs.request_fingerprint(fp_payload)
         found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
         if found and bound is not None:
             return JSONResponse(
@@ -151,9 +153,12 @@ def build_router(ctx: AppContext) -> APIRouter:
                 jobs.idempotency_release(root, scope, key)
                 return problem_response(request, 404, f"任务不存在：{job_id}")
             run_dir = proj_dir / job.run_dir if job.run_dir else None
-            result = recovery.decide_approval(
-                run_dir, proj_dir, job_id, payload.approved, actor="human"
+            decision = recovery.ApprovalDecision(
+                approved=payload.approved,
+                actor="human",
+                option_id=payload.option_id,
             )
+            result = recovery.decide_approval(run_dir, proj_dir, job_id, decision)
         except FtwError as exc:
             jobs.idempotency_release(root, scope, key)
             return data_problem(root, request, exc)

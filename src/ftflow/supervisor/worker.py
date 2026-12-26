@@ -234,12 +234,23 @@ def _log_tail(log_path: Path, count: int = recovery.LOG_TAIL_LINES) -> str:
 def _heal_plan(
     root: Path, job: jobs.Job, project_dir: Path
 ) -> tuple[recovery.Plan | None, list[str]]:
-    """看日志有没有 OOM 证据；有就按白名单算修复计划。"""
-    evidence = recovery.detect_oom(_log_tail(root / job.log_path))
+    """结合日志尾部、llamafactory.diagnose 与既有 error.json 识别 OOM 并生成修复计划。"""
+    tail = _log_tail(root / job.log_path)
+    run_dir = project_dir / job.run_dir if job.run_dir else None
+    candidates = list(recovery.detect_oom(tail))
+    # worker 仅在 _run_with_restart() 返回后才写 error.json，当次本地失败需先直接 diagnose 日志尾。
+    diagnosed = llamafactory.diagnose(tail)
+    if diagnosed.get("code") == "OOM":
+        msg = str(diagnosed.get("message") or "").strip()[:200]
+        if msg:
+            candidates.append(msg)
+    candidates.extend(recovery.detect_oom_from_error_report(run_dir))
+    evidence = list(dict.fromkeys(line for line in candidates if line))[:recovery.EVIDENCE_LINES]
     if not evidence:
         return None, []
     hyper, options = recovery.read_training_params(project_dir)
-    return recovery.plan_fix(hyper, options, evidence), evidence
+    step_context = recovery.read_step_context(project_dir)
+    return recovery.plan_fix(hyper, options, evidence, step_context=step_context), evidence
 
 
 def _recovery_ref(job: jobs.Job) -> str:
@@ -341,11 +352,9 @@ def _note_approval(
     plan: recovery.Plan,
     exit_code: int,
 ) -> None:
-    """停下等审批的留痕：recovery.json（含 plan 供 11d heal/decision 重建）、任务事件与信号。"""
-    plan_items = [
-        {"field": fix.field, "before": fix.before, "after": fix.after, "reason": fix.reason}
-        for fix in plan.fixes
-    ]
+    """停下等审批的留痕：recovery.json（含 plan/options 供 heal/decision 重建）、任务事件与信号。"""
+    plan_items = [recovery.fix_to_dict(fix) for fix in plan.fixes]
+    option_items = [recovery.option_to_dict(opt) for opt in plan.options]
     recovery.record_attempt(
         run_dir,
         job.id,
@@ -355,13 +364,15 @@ def _note_approval(
             "reason": plan.reason,
             "evidence": list(plan.evidence),
             "plan": plan_items,
+            "options": option_items,
         },
     )
     jobs.append_event(
         root,
         jobs.Event(
             job.id, "running", "running", jobs.ACTOR_SUPERVISOR,
-            f"自愈停下等审批：{plan.reason}", {"evidence": list(plan.evidence)},
+            f"自愈停下等审批：{plan.reason}",
+            {"evidence": list(plan.evidence), "options": option_items},
         ),
     )
     log.flush()
@@ -372,6 +383,7 @@ def _note_approval(
         {
             "reason": plan.reason,
             "plan": plan_items,
+            "options": option_items,
             "findings": _approval_findings(root, job, plan),
             "recovery_ref": _recovery_ref(job),
             "approval_id": None,

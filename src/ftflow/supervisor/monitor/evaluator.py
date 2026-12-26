@@ -118,6 +118,7 @@ class HealApprovalSignal(_DedupOptionalSignal):
     event: Literal["train.heal.approval_required"] = EVENT_HEAL_APPROVAL
     reason: str = Field(min_length=1)
     plan: list[HealPlanItem] = Field(default_factory=list)
+    options: list[dict[str, Any]] = Field(default_factory=list)
     findings: list[Finding] = Field(default_factory=list)
     recovery_ref: str = ""
     approval_id: str | None = None
