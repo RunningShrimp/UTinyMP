@@ -7,7 +7,7 @@
 | 项 | 取值 |
 | --- | --- |
 | 负责人 | rs（单人 + AI 审查） |
-| 基线日期 | 2026-11-16 |
+| 基线日期 | 2026-12-26 |
 | 适用范围 | 本仓库全部代码、测试、文档、配置与模板（`templates/`）；首期 Python 控制面 + CLI + web 界面 + SSH 远端 agent |
 | 项目定位 | Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程，负责调度执行、后台托管、SSH 远端执行、教师蒸馏与对比；Agent 负责规划与诊断，确定性 Runtime 执行 |
 | 本文件预算 | ≤400 行 / <32 KiB |
@@ -56,7 +56,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB；python 3.15.1 / node 26.12.0 / uv 0.13.1 / git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
 | 运行镜像 | `ftflow-runtime:0.1`（python:3.12-slim + pyyaml，数据段）；`ftflow-train:0.1`（同基座 + torch 2.15.0 CPU + LLaMA-Factory 0.9.5）；`ftflow-train-gpu:0.1`（同基座 + torch 2.15.0 CUDA 13，2026-11-16 远端实测 `device: cuda:0` 真训练）；镜像名即 Dockerfile 名（`docker/<name>.Dockerfile`）；digest 可钉进 Spec（`runtime.image_digest`） | `ftflow image build [name]` 退出码 0；`podman image exists <image>` |
-| 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；只跑 ≤1B 验链路；modelscope CLI 经 `~/.local/bin` 链接入训练 venv（collect 实测 31.8MB） | 本机 10 步冒烟退出码 0（`docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
+| 训练环境 | 正式训练 Linux + NVIDIA 单机；本机已装 LLaMA-Factory 0.9.5 + torch 2.15.0（MPS），Qwen2.5-0.5B 在 `.cache/modelscope`；已验 ≤1B 链路；modelscope CLI 经 `~/.local/bin` 链接入训练 venv（collect 实测 31.8MB） | 本机 10 步冒烟退出码 0（`docs/guide/local-training-smoke.md`）；显存/吞吐结论见训练机 |
 | uv 缓存与解释器 | 沙箱内 `~/.cache/uv`、`~/.local/share/uv` 不可写；设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` 后正常 | 设好上面两个变量后 `uv python list` 退出 0 |
 | 分层 | 见 §3.1 | `find . -maxdepth 2 -type d` |
 | 生成物 adapter 解析 | serve/eval 模板自动解析 `artifacts/adapters/exp-NNN`（与平台 `newest_adapter` 同口径，fb9ed2d；实测见 local-training-smoke.md §5） | 改模板后重跑 guide §5 |
@@ -136,7 +136,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | R8 | 续训 | 不改超参、不手动加载权重；从最新可恢复 checkpoint 起 | 命令凭证可比对 | 交付说明附凭证 |
 | R9 | 改 LoRA rank | 先 merge 旧 adapter 再新建训练 | 不覆盖旧权重 | 产物目录 |
 | R10 | 评测 | 走服务化 API，不解析 CLI stdout | 结果结构化落盘 | 评测报告路径 |
-| R11 | 想直接在宿主起正式训练，或绕过 supervisor / 远端 agent 拉容器 | 正式训练只经 supervisor 或远端 agent 起容器；宿主只跑冒烟 | 容器外无正式训练进程 | `ps` + 镜像 digest |
+| R11 | 起正式训练 | 经 supervisor/远端 agent；容器优先，无容器云卡或本机可用托管隔离 venv | 无绕过调度直跑 | `ps` + 模式/digest |
 | R12 | 工程目录要入库 | 生成即 `git init`；权重、数据集、checkpoint 不入库 | 仓库无大文件 | `git status` + 体积检查 |
 
 ## 3 架构契约
@@ -246,7 +246,7 @@ G1 不 `import ftflow`｜G2 `README` 三条命令在干净 venv 跑通｜G3 路�
 | 3 | 想做实验追踪 | 复用 MLflow，不自研指标/产物库 | 无自研 tracking 表 |
 | 4 | 想上重型编排 | 先轻量 DAG Runner；Dagster 等按数据资产/血缘需求引入 | 有引入理由 |
 | 5 | 想拆微服务/上 K8s | 先模块化单体；拆分要有证据（扩缩容/故障隔离/团队规模） | 有数据支撑 |
-| 6 | 本机（macOS）验证 | 单测/API/GUI/CLI + ≤1B 小模型冒烟（CPU/MPS，跑通即停）；正式训练与显存结论在 Linux+NVIDIA 验证 | 冒烟日志留档；显存结论标明来自训练机 |
+| 6 | 本机（macOS）运行与验证 | 单测/API/GUI/CLI + 按统一内存预算跑本地 LoRA（禁 QLoRA）；NVIDIA 显存结论在 Linux 训练机验证 | 日志留档；显存结论标明硬件 |
 
 ## 6 过程与产物
 
