@@ -62,6 +62,8 @@ SPEC_PARAM_MAP: dict[str, str] = {
     "/training/hyperparameters/lr": "learning_rate",
     "/training/hyperparameters/batch_size": "per_device_train_batch_size",
     "/training/hyperparameters/grad_accum": "gradient_accumulation_steps",
+    "/training/hyperparameters/scheduler": "lr_scheduler_type",
+    "/training/hyperparameters/warmup_ratio": "warmup_ratio",
     "/training/backend_options/cutoff_len": "cutoff_len",
 }
 
@@ -171,7 +173,9 @@ def _recipe_values(project: Project) -> dict[str, str]:
       （仅 finetuning_type=lora 时有效，全参不挂 adapter）；
     - efficiency → true 才进配方，false/None = 引擎默认；adamw_8bit 仅全参
       （LoRA 的优化器状态不在基座权重上，8bit 化无意义）；
-    - training.target 不进配方（选型依据字段，供 `ftflow select` 复用）。
+    - training.target 不进配方（选型依据字段，供 `ftflow select` 复用）；
+    - scheduler/warmup_ratio 仅在 hyperparameters 中显式存在且非 None 时写入，
+      避免旧工程产生误报漂移。
     """
     step = _single_step(project)
     hyper = project.training.hyperparameters
@@ -206,6 +210,10 @@ def _recipe_values(project: Project) -> dict[str, str]:
         extra.append("optim: adamw_8bit")
     if "max_steps" in options:
         extra.append(f"max_steps: {int(options['max_steps'])}")
+    if "scheduler" in hyper and hyper["scheduler"] is not None:
+        extra.append(f"lr_scheduler_type: {_scalar(str(hyper['scheduler']))}")
+    if "warmup_ratio" in hyper and hyper["warmup_ratio"] is not None:
+        extra.append(f"warmup_ratio: {_scalar(float(hyper['warmup_ratio']))}")
     return {
         "RECIPE_MODEL": _scalar(project.model.id),
         "RECIPE_STAGE": _scalar(step.task),
@@ -719,12 +727,12 @@ def _change(loc: str, old: Any, new: Any) -> dict[str, Any]:
 def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict[str, Any]:
     """把主推荐写进 Spec（api/cli 共用的唯一写入路径），返回 JSON Pointer diff。
 
-    写入字段（00-overview §4.3 / 03-selector §4）：precision/method/lora 进
-    /training/steps/0（主选卡的方法一并写入：否则 MPS 场景应用推荐后 Spec 仍是
-    跑不了的 qlora，推荐永远落不成）；efficiency/target 进 /training；
-    lr/epochs/batch_size/grad_accum 进 /training/hyperparameters；cutoff_len 进
+    写入字段（00-overview §4.3 / 03-selector §4）：model.id 进 /model/id（保留
+    model.source 等兄弟字段）；precision/method/lora 进 /training/steps/0（主选卡
+    的方法一并写入：否则 MPS 场景应用推荐后 Spec 仍是跑不了的 qlora，推荐永远
+    落不成）；efficiency/target 进 /training；lr/epochs/batch_size/grad_accum/
+    scheduler/warmup_ratio 进 /training/hyperparameters；cutoff_len 进
     /training/backend_options（配方生成从那里取，见 _recipe_values）。
-    model.id 不写：换基座是对话确认/可编辑表单（11c）的事，推荐卡以备选行呈现。
     hyperparameters/backend_options 里用户已有的其他键保留。
     应用是幂等覆写：同值重放产生相同 Spec，diff 为空。
     """
@@ -739,6 +747,7 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
     step = _single_step(project)
     hyper = choice.hyperparams
     changes = [
+        _change("/model/id", project.model.id, choice.model),
         _change("/training/steps/0/precision", step.precision, choice.precision),
         _change("/training/steps/0/method", step.method, choice.method),
     ]
@@ -784,6 +793,8 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
         "epochs": hyper.epochs,
         "batch_size": hyper.bs,
         "grad_accum": hyper.grad_accum,
+        "scheduler": hyper.scheduler,
+        "warmup_ratio": hyper.warmup_ratio,
     }
     for key, hyper_value in recommended_hyper.items():
         changes.append(
@@ -805,13 +816,14 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
     patch_spec(
         project_dir,
         {
+            "model": {**project.model.model_dump(), "id": choice.model},
             "training": {
                 "steps": [new_step],
                 "efficiency": efficiency,
                 "target": target,
                 "hyperparameters": {**training.hyperparameters, **recommended_hyper},
                 "backend_options": {**training.backend_options, "cutoff_len": hyper.cutoff_len},
-            }
+            },
         },
     )
     updated_project, updated_errors = load_project(path)

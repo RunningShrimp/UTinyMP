@@ -166,3 +166,71 @@ def test_resolve_code_wins_method_roundtrip(tmp_path: Path) -> None:
     assert loaded.training.steps[0].method == "lora"
     assert result["verify_passed"]
     assert not drift.detect_drift(project).has_drift
+
+
+def test_scheduler_warmup_no_legacy_drift_and_code_wins_roundtrip(tmp_path: Path) -> None:
+    """REQ-FIX-003：旧工程缺 scheduler/warmup_ratio 零漂移；推荐写回后干净；
+    双配方手改后检出并由 code_wins 迁回 Spec。"""
+    from ftflow.core.generator import apply_recommendation
+    from ftflow.core.selector import Choice, Hyperparams
+
+    _root, project = make(tmp_path)
+    # 1) 旧工程未含 scheduler/warmup_ratio：零误报且配方不输出两键。
+    assert not drift.detect_drift(project).has_drift
+    for relative in ("train/recipe.yaml", "recipes/llamafactory_sft.yaml"):
+        text = (project / relative).read_text(encoding="utf-8")
+        assert "lr_scheduler_type:" not in text
+        assert "warmup_ratio:" not in text
+
+    # 2) apply_recommendation 写入后无漂移。
+    choice = Choice(
+        model="Qwen/Qwen3-4B",
+        method="lora",
+        precision="bf16",
+        vram_est_gb=10.0,
+        formula="4×2+2=10GB",
+        hyperparams=Hyperparams(
+            rank=16, alpha=32, lr=1.0e-4, epochs=3, cutoff_len=1024, bs=1, grad_accum=16
+        ),
+    )
+    apply_recommendation(project, choice, "local")
+    assert not drift.detect_drift(project).has_drift
+
+    # 3) 双配方手改 lr_scheduler_type 与 warmup_ratio。
+    for relative in ("train/recipe.yaml", "recipes/llamafactory_sft.yaml"):
+        path = project / relative
+        updated = (
+            path.read_text(encoding="utf-8")
+            .replace("lr_scheduler_type: cosine", "lr_scheduler_type: linear")
+            .replace("warmup_ratio: 0.03", "warmup_ratio: 0.1")
+        )
+        path.write_text(updated, encoding="utf-8")
+    report = drift.detect_drift(project)
+    for pointer, expected_key, spec_val, code_val in (
+        ("/training/hyperparameters/scheduler", "lr_scheduler_type", "cosine", "linear"),
+        ("/training/hyperparameters/warmup_ratio", "warmup_ratio", 0.03, 0.1),
+    ):
+        entries = [entry for entry in report.drifts if entry.pointer == pointer]
+        assert {entry.file for entry in entries} == {
+            "train/recipe.yaml",
+            "recipes/llamafactory_sft.yaml",
+        }
+        assert all(
+            entry.key == expected_key
+            and entry.spec_value == spec_val
+            and entry.code_value == code_val
+            for entry in entries
+        )
+
+    # 4) code_wins 迁回 Spec 并恢复 GENERATED_CLEAN。
+    result = drift.resolve_code_wins(project, actor="tester")
+    assert "/training/hyperparameters/scheduler" in result["patched"]
+    assert "/training/hyperparameters/warmup_ratio" in result["patched"]
+    assert result["verify_passed"]
+    loaded = load_spec(project)
+    assert loaded.training.hyperparameters["scheduler"] == "linear"
+    assert loaded.training.hyperparameters["warmup_ratio"] == 0.1
+    states = edits.classify_files(project, loaded)
+    assert states["train/recipe.yaml"] == edits.FileState.GENERATED_CLEAN
+    assert states["recipes/llamafactory_sft.yaml"] == edits.FileState.GENERATED_CLEAN
+    assert not drift.detect_drift(project).has_drift

@@ -60,16 +60,22 @@ def test_recommend_dry_run_returns_choices_without_writing_spec(workspace: Path)
 
 
 def test_recommend_apply_writes_spec_and_returns_diff(workspace: Path) -> None:
+    path = workspace / "projects" / "demo" / "project.yaml"
+    before_source = yaml.safe_load(path.read_text(encoding="utf-8"))["model"]["source"]
     client = TestClient(create_app(workspace))
     body = client.post(
         "/api/projects/demo/recommend/apply", headers={"Idempotency-Key": "rec-1"}
     ).json()
     assert body["applied"] is True
     locs = {change["loc"] for change in body["spec_diff"]["changes"]}
+    assert "/model/id" in locs
     assert "/training/steps/0/precision" in locs
     assert "/training/steps/0/method" in locs
-    path = workspace / "projects" / "demo" / "project.yaml"
+    assert "/training/hyperparameters/scheduler" in locs
+    assert "/training/hyperparameters/warmup_ratio" in locs
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert raw["model"]["id"] == "Qwen/Qwen3-4B"
+    assert raw["model"]["source"] == before_source
     step = raw["training"]["steps"][0]
     assert step["precision"] == "bf16"
     assert step["method"] == "lora"
@@ -86,6 +92,8 @@ def test_recommend_apply_writes_spec_and_returns_diff(workspace: Path) -> None:
     assert training["hyperparameters"]["epochs"] == 3  # 样本数未知 → <1k 档（R5）
     assert training["hyperparameters"]["batch_size"] == 1
     assert training["hyperparameters"]["grad_accum"] == 16
+    assert training["hyperparameters"]["scheduler"] == "cosine"
+    assert training["hyperparameters"]["warmup_ratio"] == 0.03
     assert training["backend_options"]["cutoff_len"] == 1024
     assert validate_mapping(raw) == []  # 写完必须仍然合法
 

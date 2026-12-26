@@ -382,7 +382,7 @@ def test_apply_recommendation_diff_and_keeps_user_keys(tmp_path: Path) -> None:
     project_dir = make_project(tmp_path)
     spec = yaml.safe_load((project_dir / "project.yaml").read_text("utf-8"))
     spec["training"]["hyperparameters"]["lr"] = 5.0e-5
-    spec["training"]["hyperparameters"]["scheduler"] = "cosine"
+    spec["training"]["hyperparameters"]["weight_decay"] = 0.01
     spec["training"].setdefault("backend_options", {})["max_steps"] = 5
     (project_dir / "project.yaml").write_text(
         yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
@@ -396,12 +396,40 @@ def test_apply_recommendation_diff_and_keeps_user_keys(tmp_path: Path) -> None:
     training = updated["training"]
     assert training["target"] == "lab"
     assert training["hyperparameters"]["lr"] == 1.0e-4  # 推荐值覆盖
-    assert training["hyperparameters"]["scheduler"] == "cosine"  # 用户键保留
+    assert training["hyperparameters"]["weight_decay"] == 0.01  # 用户键保留
     assert training["backend_options"]["max_steps"] == 5  # 用户键保留
     assert training["backend_options"]["cutoff_len"] == 1280
     assert load_project(project_dir / "project.yaml")[1] == []
     # 幂等重放：同值重写 diff 为空。
     assert apply_recommendation(project_dir, _choice(), "lab")["changes"] == []
+
+
+def test_apply_recommendation_writes_model_scheduler_warmup(tmp_path: Path) -> None:
+    """REQ-FIX-003：apply_recommendation 写回 model.id、scheduler 与 warmup_ratio，
+    保留 model.source，重渲染配方且幂等重放 diff 为空。"""
+    project_dir = make_project(tmp_path)
+    spec_path = project_dir / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text("utf-8"))
+    spec["model"]["source"] = "hf"
+    spec_path.write_text(yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), "utf-8")
+    choice = _choice()
+    diff = apply_recommendation(project_dir, choice, "lab")
+    locs = {change["loc"] for change in diff["changes"]}
+    assert "/model/id" in locs
+    assert "/training/hyperparameters/scheduler" in locs
+    assert "/training/hyperparameters/warmup_ratio" in locs
+    updated = yaml.safe_load(spec_path.read_text("utf-8"))
+    assert updated["model"]["id"] == choice.model
+    assert updated["model"]["source"] == "hf"
+    hyper = updated["training"]["hyperparameters"]
+    assert hyper["scheduler"] == choice.hyperparams.scheduler
+    assert hyper["warmup_ratio"] == choice.hyperparams.warmup_ratio
+    for relative in ("train/recipe.yaml", "recipes/llamafactory_sft.yaml"):
+        recipe = yaml.safe_load((project_dir / relative).read_text("utf-8"))
+        assert recipe["model_name_or_path"] == choice.model
+        assert recipe["lr_scheduler_type"] == choice.hyperparams.scheduler
+        assert recipe["warmup_ratio"] == choice.hyperparams.warmup_ratio
+    assert apply_recommendation(project_dir, choice, "lab")["changes"] == []
 
 
 def test_apply_recommendation_rerenders_clean_recipes_and_protects_hand_edits(
