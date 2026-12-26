@@ -16,7 +16,7 @@ from urllib.parse import unquote
 
 import yaml
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from ftflow.agent import collect as agent_collect
@@ -40,13 +40,19 @@ from ftflow.api.common import (
     problem_response,
     project_dir,
 )
-from ftflow.core import importer, jobs, profile, workspace
-from ftflow.core.errors import ERROR_APPROVAL_REQUIRED, EXIT_APPROVAL, EXIT_PARSE, FtwError
+from ftflow.core import importer, jobs, locks, profile, runner, tutorial, workspace
+from ftflow.core.errors import (
+    ERROR_APPROVAL_REQUIRED,
+    EXIT_APPROVAL,
+    EXIT_CONCURRENT,
+    EXIT_PARSE,
+    FtwError,
+)
 
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_UPLOAD_ENV = "FTFLOW_MAX_UPLOAD_BYTES"
 UPLOAD_TTL_SECONDS = 24 * 3600
-ALLOWED_UPLOAD_EXTENSIONS = frozenset({".jsonl", ".json", ".csv"})
+ALLOWED_UPLOAD_EXTENSIONS = frozenset({".jsonl", ".json", ".csv", ".xlsx"})
 UPLOAD_ID_PATTERN = re.compile(r"^upl-[0-9a-f]{12}$")
 UPLOAD_META_FILE = "meta.json"
 
@@ -98,11 +104,12 @@ class AuditRunRequest(BaseModel):
 
 
 class DataImportRequest(BaseModel):
-    """确认导入已上传的暂存数据文件（ADR-0022 §2）。"""
+    """确认导入已上传的暂存数据文件（ADR-0022 §2 / ADR-0026）。"""
 
     upload_id: str
-    format: Literal["jsonl", "json", "csv"] | None = None
+    format: Literal["jsonl", "json", "csv", "xlsx"] | None = None
     mapping: dict[str, str | None] | None = None
+    sheet: str | None = None
 
 
 def _effective_max_upload_bytes(request: Request) -> int:
@@ -154,7 +161,7 @@ def _validate_upload_filename(request: Request) -> tuple[str, str]:
     if ext not in ALLOWED_UPLOAD_EXTENSIONS:
         raise HTTPException(
             status_code=422,
-            detail=f"不支持的文件扩展名：{ext or '无后缀'}（仅支持 .jsonl / .json / .csv）",
+            detail=f"不支持的文件扩展名：{ext or '无后缀'}（仅支持 .jsonl / .json / .csv / .xlsx）",
         )
     return safe_name, ext
 
@@ -162,7 +169,7 @@ def _validate_upload_filename(request: Request) -> tuple[str, str]:
 def _find_staged_source(staging_dir: Path) -> tuple[Path | None, str]:
     """定位上传暂存目录内的源文件与原始文件名。"""
     source_file: Path | None = None
-    for ext in (".jsonl", ".json", ".csv"):
+    for ext in (".jsonl", ".json", ".csv", ".xlsx"):
         candidate = staging_dir / f"source{ext}"
         if candidate.is_file():
             source_file = candidate
@@ -174,6 +181,89 @@ def _find_staged_source(staging_dir: Path) -> tuple[Path | None, str]:
         if isinstance(meta, dict) and isinstance(meta.get("filename"), str) and meta["filename"]:
             origin_name = meta["filename"]
     return source_file, origin_name
+
+
+def _resolve_staged_upload(
+    root: Path, name: str, upload_id: str
+) -> tuple[Path | None, Path | None, str, tuple[int, str] | None]:
+    if not UPLOAD_ID_PATTERN.fullmatch(upload_id):
+        return None, None, "", (400, f"非法的 upload_id：{upload_id}")
+    upload_root = (root / "agent" / "uploads" / name).resolve()
+    staging_dir = (upload_root / upload_id).resolve()
+    if not staging_dir.is_relative_to(upload_root) or not staging_dir.is_dir():
+        return None, None, "", (404, f"上传暂存不存在或已过期：{upload_id}")
+    source_file, origin_name = _find_staged_source(staging_dir)
+    if source_file is None:
+        return staging_dir, None, origin_name, (404, f"上传暂存缺少源文件：{upload_id}")
+    return staging_dir, source_file, origin_name, None
+
+
+def _ensure_project_idle(root: Path, name: str) -> None:
+    if jobs.active_project_jobs(root, name):
+        raise FtwError(
+            f"工程 {name} 有正在运行的任务，暂不能修改数据",
+            code=EXIT_CONCURRENT,
+            hint="请等待当前任务完成或先停止后再试",
+        )
+
+
+def _import_under_dual_lock(
+    root: Path,
+    name: str,
+    source_file: Path,
+    payload: DataImportRequest,
+) -> dict[str, Any]:
+    clean_mapping: dict[str, str] | None = None
+    if payload.mapping is not None:
+        filtered = {
+            field: col
+            for field, col in payload.mapping.items()
+            if isinstance(col, str) and col.strip()
+        }
+        if filtered:
+            clean_mapping = filtered
+    proj_dir = root / "projects" / name
+    options = importer.ImportOptions(mapping=clean_mapping, sheet=payload.sheet)
+    with locks.acquire(root, (runner.project_lock(name), f"edit:{name}")):
+        _ensure_project_idle(root, name)
+        return importer.run_import(proj_dir, source_file, fmt=payload.format, options=options)
+
+
+def _replay_or_claim_json(
+    root: Path, request: Request, scope: str, payload_obj: Mapping[str, Any]
+) -> tuple[str, JSONResponse | None]:
+    key = idempotency_key(request)
+    fingerprint = jobs.request_fingerprint(dict(payload_obj))
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+    if found and bound is not None:
+        try:
+            cached = json.loads(bound)
+        except ValueError:
+            cached = None
+        if isinstance(cached, dict):
+            cached["replayed"] = True
+            return key, JSONResponse(status_code=200, content=cached)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+        return key, problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    return key, None
+
+
+def _build_import_body(name: str, origin_name: str, report: Mapping[str, Any]) -> dict[str, Any]:
+    rows = int(report.get("rows", 0))
+    return {
+        "ok": True,
+        "rows": rows,
+        "bad_rows": int(report.get("rejected", 0)),
+        "rejected_samples": list(report.get("rejected_samples") or []),
+        "format": str(report.get("format", "")),
+        "sha256": str(report.get("sha256", "")),
+        "snapshot": report.get("snapshot"),
+        "sheet": report.get("sheet"),
+        "status": str(report.get("status", "")),
+        "readiness": report.get("readiness") or importer.assess_readiness(rows),
+        "replayed": False,
+        "cli": f"ftflow import {name} --source {origin_name}",
+    }
 
 
 def _plan_payload_at(path: Path) -> dict[str, Any]:
@@ -553,80 +643,94 @@ def build_router(ctx: AppContext) -> APIRouter:
             content={"upload_id": upload_id, "filename": safe_name, **preview},
         )
 
-    @router.post(f"{API_PREFIX}/projects/{{name}}/data/import")
-    def import_uploaded_data(
-        name: str, payload: DataImportRequest, request: Request
-    ) -> JSONResponse:
-        """确认导入上传暂存数据：按列映射落 raw.jsonl + 快照，自动刷新画像并清理暂存。"""
-        proj_dir = project_dir(root, name)
-        if not UPLOAD_ID_PATTERN.fullmatch(payload.upload_id):
-            return problem_response(request, 400, f"非法的 upload_id：{payload.upload_id}")
-        key = idempotency_key(request)
-        scope = f"data:import:{name}:{payload.upload_id}"
-        fingerprint = jobs.request_fingerprint(payload.model_dump())
-        found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
-        if found and bound is not None:
-            try:
-                cached = json.loads(bound)
-            except ValueError:
-                cached = None
-            if isinstance(cached, dict):
-                cached["replayed"] = True
-                return JSONResponse(status_code=200, content=cached)
-        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
-            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
-
-        upload_root = (root / "agent" / "uploads" / name).resolve()
-        staging_dir = (upload_root / payload.upload_id).resolve()
-        if not staging_dir.is_relative_to(upload_root) or not staging_dir.is_dir():
-            jobs.idempotency_release(root, scope, key)
-            return problem_response(
-                request, 404, f"上传暂存不存在或已过期：{payload.upload_id}"
-            )
-        source_file, origin_name = _find_staged_source(staging_dir)
-        if source_file is None:
-            jobs.idempotency_release(root, scope, key)
-            return problem_response(
-                request, 404, f"上传暂存缺少源文件：{payload.upload_id}"
-            )
-
-        clean_mapping: dict[str, str] | None = None
-        if payload.mapping is not None:
-            filtered = {
-                field: col
-                for field, col in payload.mapping.items()
-                if isinstance(col, str) and col.strip()
-            }
-            if filtered:
-                clean_mapping = filtered
-
+    @router.get(f"{API_PREFIX}/data/templates/{{fmt}}")
+    def download_data_template(fmt: str, request: Request) -> Response:
+        """动态生成并下载数据模板（csv / jsonl / xlsx），走标准 Bearer 鉴权中间件。"""
         try:
-            report = importer.run_import(
-                proj_dir, source_file, fmt=payload.format, mapping=clean_mapping
-            )
+            content, media_type, filename = importer.build_template_bytes(fmt)
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/data/uploads/{{upload_id}}/preview")
+    def preview_uploaded_sheet(
+        name: str, upload_id: str, request: Request, sheet: str | None = None
+    ) -> JSONResponse:
+        """按指定 Sheet 重新采样已暂存的上传文件（ADR-0026 / OQ-02）。"""
+        project_dir(root, name)
+        _staging, source_file, origin_name, err = _resolve_staged_upload(root, name, upload_id)
+        if err is not None or source_file is None:
+            status, detail = err or (404, f"上传暂存缺少源文件：{upload_id}")
+            return problem_response(request, status, detail)
+        try:
+            preview = importer.preview_upload(source_file, sheet=sheet)
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        return JSONResponse(
+            status_code=200,
+            content={"upload_id": upload_id, "filename": origin_name, **preview},
+        )
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/data/sample/tutorial")
+    def load_tutorial_sample(name: str, request: Request) -> JSONResponse:
+        """把内置客服问答样例加载到已有工程，持双锁并检查活跃任务。"""
+        project_dir(root, name)
+        scope = f"data:tutorial:{name}"
+        key, replay = _replay_or_claim_json(
+            root, request, scope, {"action": "tutorial", "project": name}
+        )
+        if replay is not None:
+            return replay
+        try:
+            with locks.acquire(root, (runner.project_lock(name), f"edit:{name}")):
+                _ensure_project_idle(root, name)
+                body = tutorial.import_tutorial_into_project(root, name)
         except FtwError as exc:
             jobs.idempotency_release(root, scope, key)
             return ftw_problem_response(root, request, exc)
         except BaseException:
             jobs.idempotency_release(root, scope, key)
             raise
+        jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
+        return JSONResponse(status_code=200, content=body)
 
+    @router.post(f"{API_PREFIX}/projects/{{name}}/data/import")
+    def import_uploaded_data(
+        name: str, payload: DataImportRequest, request: Request
+    ) -> JSONResponse:
+        """确认导入上传暂存数据：持双锁落 raw.jsonl + 快照，自动刷新画像并清理暂存。"""
+        proj_dir = project_dir(root, name)
+        if not UPLOAD_ID_PATTERN.fullmatch(payload.upload_id):
+            return problem_response(request, 400, f"非法的 upload_id：{payload.upload_id}")
+        scope = f"data:import:{name}:{payload.upload_id}"
+        key, replay = _replay_or_claim_json(root, request, scope, payload.model_dump())
+        if replay is not None:
+            return replay
+        staging_dir, source_file, origin_name, err = _resolve_staged_upload(
+            root, name, payload.upload_id
+        )
+        if err is not None or staging_dir is None or source_file is None:
+            jobs.idempotency_release(root, scope, key)
+            status, detail = err or (404, f"上传暂存不存在：{payload.upload_id}")
+            return problem_response(request, status, detail)
+        try:
+            report = _import_under_dual_lock(root, name, source_file, payload)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return ftw_problem_response(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
         try:
             profile.generate_profile(proj_dir)
         except Exception as exc:  # noqa: BLE001 - 画像失败不阻断已成功的导入
             logger.warning("导入后生成数据画像失败（%s）：%s", name, exc)
         shutil.rmtree(staging_dir, ignore_errors=True)
-
-        body: dict[str, Any] = {
-            "ok": True,
-            "rows": int(report.get("rows", 0)),
-            "bad_rows": int(report.get("rejected", 0)),
-            "format": str(report.get("format", "")),
-            "sha256": str(report.get("sha256", "")),
-            "snapshot": report.get("snapshot"),
-            "replayed": False,
-            "cli": f"ftflow import {name} --source {origin_name}",
-        }
+        body = _build_import_body(name, origin_name, report)
         jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
         return JSONResponse(status_code=200, content=body)
 

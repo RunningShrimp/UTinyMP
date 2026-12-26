@@ -1,9 +1,9 @@
 """导入：把外部数据登记进工程，或把已有训练脚本接进来。
 
-- `run_import`：jsonl / json / csv → chat JSONL 落 `datasets/source/raw.jsonl`，
+- `run_import`：jsonl / json / csv / xlsx → chat JSONL 落 `datasets/source/raw.jsonl`，
   写 `datasets/source/sources.lock`（路径、大小、sha256、时间）与版本快照，
   旧数据不覆盖就消失（AGENTS §2.3）。校验失败的行走报告、不静默丢弃。
-  对应 US-DATA-001（登记来源）与 US-DATA-003（字段映射与转换）。
+  对应 US-DATA-001（登记来源）、US-DATA-003（字段映射与转换）与 ADR-0026。
 - `wrap_script`：把已有 `train.sh` 接进工程，原脚本一字不改（US-IMPORT-001）。
 """
 
@@ -12,17 +12,25 @@ from __future__ import annotations
 import codecs
 import csv
 import hashlib
+import io
 import json
+import math
 import os
 import re
 import shutil
 import time
-from collections.abc import Iterator, Mapping
+import zipfile
+import zlib
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree as ET
 
+import openpyxl
 import yaml
+from openpyxl.utils.exceptions import InvalidFileException
 
 from ftflow.core import workspace
 from ftflow.core.errors import EXIT_INTERNAL, EXIT_PARSE, EXIT_SOURCE, FtwError
@@ -36,7 +44,7 @@ SNAPSHOT_PREFIX = "v"
 PROJECT_YAML = "project.yaml"
 WRAPPER_META = "train/wrapper.json"
 ENV_EXAMPLE = ".env.example"
-SUPPORTED_FORMATS = ("jsonl", "json", "csv")
+SUPPORTED_FORMATS = ("jsonl", "json", "csv", "xlsx")
 MAPPING_KEYS = frozenset({"prompt", "response", "system"})
 CHAT_FIELDS = ("messages", "conversations")
 READ_CHUNK_BYTES = 64 * 1024
@@ -48,6 +56,46 @@ PREVIEW_MAX_ROWS_LIMIT = 200
 PREVIEW_MAX_CELL_CHARS = 200
 PREVIEW_MAX_NESTED_ITEMS = 20
 PREVIEW_MAX_NESTED_KEYS = 50
+XLSX_MAX_MEMBERS = 1000
+XLSX_MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
+XLSX_MAX_MEMBER_BYTES = 100 * 1024 * 1024
+XLSX_RATIO_FLOOR_BYTES = 4096
+XLSX_MAX_COMPRESSION_RATIO = 100
+XLSX_MAX_SHEETS = 50
+XLSX_MAX_COLUMNS = 128
+XLSX_MAX_ROWS = 200_000
+XLSX_MAX_CELL_BYTES = 1024 * 1024
+XLSX_FILE_TYPE_MASK = 0o170000
+XLSX_SYMLINK_MODE = 0o120000
+XLSX_XML_PREFIX_BYTES = 256
+XLSX_XML_OVERLAP_BYTES = 64
+XLSX_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+XLSX_WIDE_ENCODING_RE = re.compile(
+    rb'encoding\s*=\s*["\']?\s*(?:utf-?16|utf-?32|ucs-?[24])',
+    re.IGNORECASE,
+)
+READINESS_MIN_ROWS = 3
+READINESS_RECOMMENDED_ROWS = 20
+REJECTED_SAMPLE_LIMIT = 20
+REJECTED_RAW_PREVIEW_CHARS = 200
+TEMPLATE_COLUMNS = ("prompt", "response", "system")
+TEMPLATE_ROWS: tuple[tuple[str, str, str], ...] = (
+    (
+        "你好，请问订单什么时候发货？",
+        "您好，现货订单通常会在付款后 24 小时内发出，发货后可在订单详情查看物流单号。",
+        "你是礼貌、简洁的电商客服助手。",
+    ),
+    (
+        "收到的商品尺寸不合适，可以退换吗？",
+        "可以的，签收 7 天内保持商品完好且不影响二次销售，可在订单页发起无理由退换。",
+        "你是礼貌、简洁的电商客服助手。",
+    ),
+    (
+        "支持开具电子发票吗？",
+        "支持的，订单完成后在“申请开票”页面填写抬头与邮箱，电子发票会在 1-3 个工作日内发送。",
+        "你是礼貌、简洁的电商客服助手。",
+    ),
+)
 ALIASES: dict[str, tuple[str, ...]] = {
     "prompt": ("prompt", "instruction", "question", "input", "问题", "提问", "用户输入"),
     "response": ("response", "output", "answer", "completion", "答案", "回答", "回复"),
@@ -153,8 +201,17 @@ if __name__ == "__main__":
 
 
 @dataclass(frozen=True)
+class ImportOptions:
+    """导入可选参数（收口参数个数，保持 run_import 签名 ≤5 参）。"""
+
+    mapping: Mapping[str, str] | None = None
+    origin: str | None = None
+    sheet: str | None = None
+
+
+@dataclass(frozen=True)
 class UploadPreview:
-    """上传文件预览结果：供前端展示样例行与自动推荐列映射（ADR-0022）。"""
+    """上传文件预览结果：供前端展示样例行与自动推荐列映射（ADR-0022 / ADR-0026）。"""
 
     format: str
     detected_format: str
@@ -164,6 +221,9 @@ class UploadPreview:
     preview_rows: list[dict[str, Any]]
     warnings: list[str]
     sample_count: int
+    sheets: list[dict[str, Any]] | None = None
+    selected_sheet: str | None = None
+    readiness: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -175,7 +235,60 @@ class UploadPreview:
             "preview_rows": list(self.preview_rows),
             "warnings": list(self.warnings),
             "sample_count": self.sample_count,
+            "sheets": list(self.sheets) if self.sheets is not None else [],
+            "selected_sheet": self.selected_sheet,
+            "readiness": dict(self.readiness) if self.readiness is not None else None,
         }
+
+
+def assess_readiness(row_count: int) -> dict[str, Any]:
+    """按有效样本量评估就绪度：blocked(<3) / low(3..19) / ready(>=20)。"""
+    rows = max(0, int(row_count))
+    if rows < READINESS_MIN_ROWS:
+        status = "blocked"
+        message = f"有效样本仅 {rows} 条，至少需要 {READINESS_MIN_ROWS} 条才能切分训练/验证/测试集"
+        advice = "请补充至少 3 条有效问答样本，或点击「加载内置客服样例」体验完整流程"
+    elif rows < READINESS_RECOMMENDED_ROWS:
+        status = "low"
+        message = (
+            f"当前有效样本 {rows} 条，可运行流程但建议至少准备 "
+            f"{READINESS_RECOMMENDED_ROWS} 条以保证评测稳定"
+        )
+        advice = "样本较少时验证集与测试集代表性不足，正式微调前建议继续补充高质量数据"
+    else:
+        status = "ready"
+        message = f"当前有效样本 {rows} 条，已达到建议规模（≥{READINESS_RECOMMENDED_ROWS} 条）"
+        advice = "可继续构建数据并进入选型配置"
+    return {
+        "status": status,
+        "rows": rows,
+        "min_required": READINESS_MIN_ROWS,
+        "recommended_min": READINESS_RECOMMENDED_ROWS,
+        "message": message,
+        "advice": advice,
+    }
+
+
+def count_effective_rows(path: Path, *, stop_at: int = READINESS_MIN_ROWS) -> int:
+    """流式统计非空行数（O(1) 内存，达到 stop_at 即提前结束）。"""
+    if stop_at <= 0 or not path.is_file():
+        return 0
+    count = 0
+    in_line_nonblank = False
+    with path.open("rb") as handle:
+        while count < stop_at:
+            chunk = handle.readline(READ_CHUNK_BYTES)
+            if not chunk:
+                if in_line_nonblank:
+                    count += 1
+                break
+            if chunk.strip():
+                in_line_nonblank = True
+            if chunk.endswith(b"\n"):
+                if in_line_nonblank:
+                    count += 1
+                    in_line_nonblank = False
+    return count
 
 
 def _pick(row: dict[str, Any], field: str) -> str | None:
@@ -349,7 +462,10 @@ def _validate_text_stream(path: Path, *, max_line_bytes: int | None = None) -> N
                     raise FtwError(
                         f"{path.name} 包含非法空字节（疑似二进制文件）",
                         code=EXIT_PARSE,
-                        hint="请上传纯文本 UTF-8 格式的 .jsonl / .json / .csv 文件",
+                        hint=(
+                            "请上传纯文本 UTF-8 格式的 .jsonl / .json / .csv 文件，"
+                            "或使用 .xlsx 工作簿"
+                        ),
                     )
                 if max_line_bytes is not None:
                     carry, line_number = _check_chunk_line_lengths(
@@ -493,6 +609,456 @@ def _iter_csv(path: Path) -> Iterator[dict[str, Any]]:
         raise FtwError(f"{path.name} CSV 解析失败：{exc}", code=EXIT_PARSE) from exc
 
 
+@dataclass
+class _XmlScanState:
+    prefix: bytearray
+    byte_tail: bytes
+    text_tail: str
+    decoder: codecs.IncrementalDecoder
+    header_checked: bool = False
+
+
+def _reject_wide_xml_prefix(name: str, prefix: bytes) -> None:
+    if prefix.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        raise FtwError(f"不支持 UTF-32 编码的 xlsx XML 成员：{name}", code=EXIT_PARSE)
+    if prefix.startswith((b"\xff\xfe", b"\xfe\xff")):
+        raise FtwError(f"不支持 UTF-16 编码的 xlsx XML 成员：{name}", code=EXIT_PARSE)
+    if b"\x00" in prefix:
+        raise FtwError(f"xlsx XML 成员含非法空字节（疑似宽字节编码）：{name}", code=EXIT_PARSE)
+    if XLSX_WIDE_ENCODING_RE.search(prefix):
+        raise FtwError(f"不支持 UTF-16/UTF-32 声明的 xlsx XML 成员：{name}", code=EXIT_PARSE)
+
+
+def _check_xml_chunk(name: str, chunk: bytes, state: _XmlScanState) -> None:
+    if not state.header_checked:
+        need = XLSX_XML_PREFIX_BYTES - len(state.prefix)
+        if need > 0:
+            state.prefix.extend(chunk[:need])
+        _reject_wide_xml_prefix(name, bytes(state.prefix))
+        if len(state.prefix) >= XLSX_XML_PREFIX_BYTES:
+            state.header_checked = True
+    combined_bytes = (state.byte_tail + chunk).lower()
+    if b"<!doctype" in combined_bytes or b"<!entity" in combined_bytes:
+        raise FtwError(f"xlsx 包含不安全 XML 声明（DTD/实体）：{name}", code=EXIT_PARSE)
+    state.byte_tail = combined_bytes[-XLSX_XML_OVERLAP_BYTES:]
+    try:
+        decoded = state.decoder.decode(chunk, final=False)
+    except UnicodeDecodeError as exc:
+        raise FtwError(
+            f"xlsx XML 成员不是合法 UTF-8：{name}（{exc.reason}）", code=EXIT_PARSE
+        ) from exc
+    combined_text = (state.text_tail + decoded).casefold()
+    if "<!doctype" in combined_text or "<!entity" in combined_text:
+        raise FtwError(f"xlsx 包含不安全 XML 声明（DTD/实体）：{name}", code=EXIT_PARSE)
+    state.text_tail = combined_text[-XLSX_XML_OVERLAP_BYTES:]
+
+
+def _flush_xml_state(name: str, state: _XmlScanState) -> None:
+    if not state.header_checked:
+        _reject_wide_xml_prefix(name, bytes(state.prefix))
+    try:
+        decoded = state.decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise FtwError(
+            f"xlsx XML 成员 UTF-8 结尾截断：{name}（{exc.reason}）", code=EXIT_PARSE
+        ) from exc
+    combined_text = (state.text_tail + decoded).casefold()
+    if "<!doctype" in combined_text or "<!entity" in combined_text:
+        raise FtwError(f"xlsx 包含不安全 XML 声明（DTD/实体）：{name}", code=EXIT_PARSE)
+
+
+def _check_xlsx_member_info(info: zipfile.ZipInfo, seen: set[str]) -> str:
+    name = info.filename
+    if name in seen:
+        raise FtwError(f"xlsx 包含重复成员名：{name}", code=EXIT_PARSE)
+    seen.add(name)
+    if info.flag_bits & 0x1:
+        raise FtwError(
+            "不支持加密的 xlsx 文件",
+            code=EXIT_PARSE,
+            hint="请先在表格软件中移除密码保护后再上传",
+        )
+    parts = name.split("/")
+    if (
+        "\x00" in name
+        or "\\" in name
+        or name.startswith("/")
+        or XLSX_DRIVE_PREFIX_RE.match(name)
+        or ".." in parts
+    ):
+        raise FtwError(f"xlsx 包含非法成员路径：{name}", code=EXIT_PARSE)
+    if ((info.external_attr >> 16) & XLSX_FILE_TYPE_MASK) == XLSX_SYMLINK_MODE:
+        raise FtwError(f"xlsx 包含符号链接成员：{name}", code=EXIT_PARSE)
+    cf = name.casefold()
+    base = cf.rsplit("/", 1)[-1]
+    norm_parts = [p for p in cf.split("/") if p and p != "."]
+    if (
+        ("vbaproject" in base and base.endswith(".bin"))
+        or norm_parts[:2] == ["xl", "macrosheets"]
+        or base.endswith(".xlm")
+    ):
+        raise FtwError(
+            f"不支持包含宏的 xlsx 文件：{name}",
+            code=EXIT_PARSE,
+            hint="请另存为不含宏的标准 .xlsx 文件",
+        )
+    if info.file_size > XLSX_MAX_MEMBER_BYTES:
+        raise FtwError(f"xlsx 成员声明体积超过上限：{name}", code=EXIT_PARSE)
+    return name
+
+
+def _stream_validate_xlsx_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    archive_size: int,
+    total_bytes: int,
+) -> int:
+    name = info.filename
+    is_xml = name.casefold().endswith((".xml", ".rels"))
+    xml_state = (
+        _XmlScanState(bytearray(), b"", "", codecs.getincrementaldecoder("utf-8")())
+        if is_xml
+        else None
+    )
+    # 压缩比以头字段与实际压缩包体积的较小值为分母，防止伪造大 compress_size 绕过炸弹检测。
+    ratio_denom = max(min(info.compress_size, archive_size), 1)
+    member_bytes = 0
+    with zf.open(info, "r") as member:
+        while True:
+            chunk = member.read(READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            member_bytes += len(chunk)
+            total_bytes += len(chunk)
+            if member_bytes > XLSX_MAX_MEMBER_BYTES:
+                raise FtwError(f"xlsx 成员解压体积超过上限：{name}", code=EXIT_PARSE)
+            if total_bytes > XLSX_MAX_UNCOMPRESSED_BYTES:
+                raise FtwError("xlsx 解压总体积超过上限", code=EXIT_PARSE)
+            if (
+                member_bytes > XLSX_RATIO_FLOOR_BYTES
+                and member_bytes > ratio_denom * XLSX_MAX_COMPRESSION_RATIO
+            ):
+                raise FtwError(
+                    f"xlsx 成员压缩比异常（疑似炸弹）：{name}",
+                    code=EXIT_PARSE,
+                    hint="请确认文件由正常表格软件导出",
+                )
+            if xml_state is not None:
+                _check_xml_chunk(name, chunk, xml_state)
+    if xml_state is not None:
+        _flush_xml_state(name, xml_state)
+    return total_bytes
+
+
+def _validate_xlsx_archive(path: Path) -> None:
+    """在交给 openpyxl 打开前，流式校验 ZIP 容器安全性、真实解压体积与 XML/XXE。"""
+    if not zipfile.is_zipfile(path):
+        raise FtwError(
+            f"{path.name} 不是合法的 .xlsx（ZIP）文件",
+            code=EXIT_PARSE,
+            hint="请上传标准 .xlsx 工作簿文件",
+        )
+    archive_size = max(path.stat().st_size, 1)
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > XLSX_MAX_MEMBERS:
+                raise FtwError(f"xlsx 成员数超过上限（{XLSX_MAX_MEMBERS}）", code=EXIT_PARSE)
+            seen: set[str] = set()
+            total_header_bytes = 0
+            total_bytes = 0
+            for info in infos:
+                _check_xlsx_member_info(info, seen)
+                total_header_bytes += max(info.file_size, 0)
+                if total_header_bytes > XLSX_MAX_UNCOMPRESSED_BYTES:
+                    raise FtwError("xlsx 成员声明总体积超过上限", code=EXIT_PARSE)
+                total_bytes = _stream_validate_xlsx_member(zf, info, archive_size, total_bytes)
+    except FtwError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        RuntimeError,
+        zlib.error,
+        EOFError,
+        OSError,
+    ) as exc:
+        raise FtwError(f"{path.name} xlsx 容器损坏或不受支持：{exc}", code=EXIT_PARSE) from exc
+
+
+def _check_cell_bytes(text: str) -> str:
+    if len(text) > XLSX_MAX_CELL_BYTES or (
+        len(text) * 4 > XLSX_MAX_CELL_BYTES and len(text.encode("utf-8")) > XLSX_MAX_CELL_BYTES
+    ):
+        raise FtwError(f"xlsx 单元格内容超过上限（{XLSX_MAX_CELL_BYTES} 字节）", code=EXIT_PARSE)
+    return text
+
+
+def _coerce_xlsx_cell(value: Any) -> str:
+    """严格顺序转换单元格标量：先判字节/bool，再判日期与 float 非有限值。"""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return _check_cell_bytes(value)
+    if isinstance(value, bytes):
+        if len(value) > XLSX_MAX_CELL_BYTES:
+            raise FtwError(
+                f"xlsx 单元格内容超过上限（{XLSX_MAX_CELL_BYTES} 字节）", code=EXIT_PARSE
+            )
+        return _check_cell_bytes(value.decode("utf-8", errors="replace"))
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (datetime, date)):
+        return _check_cell_bytes(value.isoformat())
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return ""
+        text = str(int(value)) if value.is_integer() else str(value)
+        return _check_cell_bytes(text)
+    return _check_cell_bytes(str(value))
+
+
+def _normalize_xlsx_headers(cells: Sequence[Any]) -> list[str]:
+    """表头转标量文本并去空白；空表头命名为 col_<1-based>，重名追加 _2/_3 后缀。"""
+    if len(cells) > XLSX_MAX_COLUMNS:
+        raise FtwError(f"xlsx 列数超过上限（{XLSX_MAX_COLUMNS} 列）", code=EXIT_PARSE)
+    used: set[str] = set()
+    headers: list[str] = []
+    for index, cell in enumerate(cells, 1):
+        raw = _coerce_xlsx_cell(cell).strip()
+        base = raw if raw else f"col_{index}"
+        candidate = base
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        used.add(candidate)
+        headers.append(candidate)
+    return headers
+
+
+def _open_xlsx_workbook(path: Path) -> openpyxl.Workbook:
+    try:
+        return openpyxl.load_workbook(path, read_only=True, data_only=True)
+    except (
+        zipfile.BadZipFile,
+        InvalidFileException,
+        ET.ParseError,
+        KeyError,
+        ValueError,
+        OSError,
+    ) as exc:
+        raise FtwError(f"{path.name} 无法作为 xlsx 工作簿读取：{exc}", code=EXIT_PARSE) from exc
+
+
+def _inspect_xlsx_sheets(wb: openpyxl.Workbook) -> list[dict[str, Any]]:
+    names = list(wb.sheetnames)
+    if not names:
+        raise FtwError("xlsx 工作簿不包含任何工作表", code=EXIT_PARSE)
+    if len(names) > XLSX_MAX_SHEETS:
+        raise FtwError(f"xlsx 工作表数量超过上限（{XLSX_MAX_SHEETS}）", code=EXIT_PARSE)
+    sheets: list[dict[str, Any]] = []
+    for name in names:
+        ws = wb[name]
+        if not hasattr(ws, "iter_rows"):
+            sheets.append({"name": name, "estimated_rows": 0, "is_empty": True})
+            continue
+        non_empty_rows = 0
+        for row_idx, values in enumerate(ws.iter_rows(values_only=True), 1):
+            if row_idx > XLSX_MAX_ROWS:
+                raise FtwError(
+                    f"xlsx 工作表 {name!r} 行数超过上限（{XLSX_MAX_ROWS}）", code=EXIT_PARSE
+                )
+            if len(values) > XLSX_MAX_COLUMNS:
+                raise FtwError(
+                    f"xlsx 工作表 {name!r} 列数超过上限（{XLSX_MAX_COLUMNS}）", code=EXIT_PARSE
+                )
+            if any(_coerce_xlsx_cell(cell).strip() for cell in values):
+                non_empty_rows += 1
+        est = max(0, non_empty_rows - 1)
+        sheets.append({"name": name, "estimated_rows": est, "is_empty": est == 0})
+    return sheets
+
+
+def _select_sheet_from_info(sheets: list[dict[str, Any]], sheet: str | None) -> str:
+    names = [str(item["name"]) for item in sheets]
+    if sheet is not None:
+        if sheet not in names:
+            raise FtwError(
+                f"工作表不存在：{sheet!r}（可选：{', '.join(names)}）",
+                code=EXIT_PARSE,
+            )
+        return sheet
+    for item in sheets:
+        if not item["is_empty"]:
+            return str(item["name"])
+    return names[0]
+
+
+def resolve_xlsx_sheet(path: Path, sheet: str | None = None) -> str:
+    """安全预检并解析实际导入的 xlsx 工作表名（未指定时选首个非空 Sheet）。"""
+    if not path.is_file():
+        raise FtwError(f"数据源不存在：{path}", code=EXIT_SOURCE)
+    _validate_xlsx_archive(path)
+    wb = _open_xlsx_workbook(path)
+    try:
+        names = list(wb.sheetnames)
+        if not names:
+            raise FtwError("xlsx 工作簿不包含任何工作表", code=EXIT_PARSE)
+        if len(names) > XLSX_MAX_SHEETS:
+            raise FtwError(f"xlsx 工作表数量超过上限（{XLSX_MAX_SHEETS}）", code=EXIT_PARSE)
+        if sheet is not None:
+            if sheet not in names:
+                raise FtwError(
+                    f"工作表不存在：{sheet!r}（可选：{', '.join(names)}）",
+                    code=EXIT_PARSE,
+                )
+            return sheet
+        return _select_sheet_from_info(_inspect_xlsx_sheets(wb), None)
+    finally:
+        wb.close()
+
+
+def _iter_worksheet_rows(
+    ws: Any, target: str
+) -> tuple[list[str], Iterator[tuple[int, dict[str, Any]]]]:
+    if not hasattr(ws, "iter_rows"):
+        raise FtwError(f"工作表不是数据表：{target!r}", code=EXIT_PARSE)
+    row_iter = enumerate(ws.iter_rows(values_only=True), 1)
+    headers: list[str] | None = None
+    for excel_row, values in row_iter:
+        if excel_row > XLSX_MAX_ROWS:
+            raise FtwError(
+                f"xlsx 工作表 {target!r} 行数超过上限（{XLSX_MAX_ROWS}）", code=EXIT_PARSE
+            )
+        if len(values) > XLSX_MAX_COLUMNS:
+            raise FtwError(
+                f"xlsx 工作表 {target!r} 列数超过上限（{XLSX_MAX_COLUMNS}）", code=EXIT_PARSE
+            )
+        coerced = [_coerce_xlsx_cell(cell) for cell in values]
+        if any(cell.strip() for cell in coerced):
+            headers = _normalize_xlsx_headers(coerced)
+            break
+    if headers is None:
+        return [], iter(())
+    resolved_headers = headers
+
+    def _gen() -> Iterator[tuple[int, dict[str, Any]]]:
+        for excel_row, values in row_iter:
+            if excel_row > XLSX_MAX_ROWS:
+                raise FtwError(
+                    f"xlsx 工作表 {target!r} 行数超过上限（{XLSX_MAX_ROWS}）", code=EXIT_PARSE
+                )
+            if len(values) > XLSX_MAX_COLUMNS:
+                raise FtwError(
+                    f"xlsx 工作表 {target!r} 列数超过上限（{XLSX_MAX_COLUMNS}）", code=EXIT_PARSE
+                )
+            coerced = [_coerce_xlsx_cell(cell) for cell in values]
+            if not any(cell.strip() for cell in coerced):
+                continue
+            yield excel_row, {
+                header: coerced[idx] if idx < len(coerced) else ""
+                for idx, header in enumerate(resolved_headers)
+            }
+
+    return resolved_headers, _gen()
+
+
+def _iter_xlsx_rows(path: Path, sheet: str | None) -> Iterator[tuple[int, dict[str, Any]]]:
+    """流式读取指定 Sheet，产出真实 1-based Excel 行号与字典行（跳过全空行）。"""
+    _validate_xlsx_archive(path)
+    wb = _open_xlsx_workbook(path)
+    try:
+        target = _select_sheet_from_info(_inspect_xlsx_sheets(wb), sheet)
+        _headers, rows = _iter_worksheet_rows(wb[target], target)
+        yield from rows
+    finally:
+        wb.close()
+
+
+def _sample_xlsx(
+    path: Path, max_rows: int, *, sheet: str | None = None
+) -> tuple[list[str], list[dict[str, Any]], list[str], list[dict[str, Any]], str, int]:
+    """采样 xlsx 指定 Sheet 预览行，并返回全部工作表元信息与预估数据行数。"""
+    _validate_xlsx_archive(path)
+    wb = _open_xlsx_workbook(path)
+    try:
+        sheets = _inspect_xlsx_sheets(wb)
+        selected = _select_sheet_from_info(sheets, sheet)
+        warnings: list[str] = []
+        if all(bool(item["is_empty"]) for item in sheets):
+            warnings.append("所有工作表均为空，已默认选择首个工作表")
+        headers, row_iter = _iter_worksheet_rows(wb[selected], selected)
+        rows: list[dict[str, Any]] = []
+        for _excel_row, row in row_iter:
+            rows.append(row)
+            if len(rows) >= max_rows:
+                break
+        est_rows = next(
+            (int(item["estimated_rows"]) for item in sheets if item["name"] == selected), 0
+        )
+        return headers, rows, warnings, sheets, selected, est_rows
+    finally:
+        wb.close()
+
+
+def _build_xlsx_template() -> bytes:
+    wb = openpyxl.Workbook()
+    try:
+        ws = wb.active
+        if ws is not None:
+            ws.title = "数据模板"
+            ws.append(list(TEMPLATE_COLUMNS))
+            for row in TEMPLATE_ROWS:
+                ws.append(list(row))
+        out = io.BytesIO()
+        wb.save(out)
+        return out.getvalue()
+    finally:
+        wb.close()
+
+
+def build_template_bytes(fmt: str) -> tuple[bytes, str, str]:
+    """动态生成标准中文客服数据模板（csv / jsonl / xlsx），零二进制入库。"""
+    normalized = fmt.strip().lower()
+    if normalized == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(TEMPLATE_COLUMNS)
+        writer.writerows(TEMPLATE_ROWS)
+        return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", "ftflow-template.csv"
+    if normalized == "jsonl":
+        lines = [
+            json.dumps(
+                {
+                    "messages": [
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": prompt},
+                        {"role": "assistant", "content": response},
+                    ]
+                },
+                ensure_ascii=False,
+            )
+            for prompt, response, system in TEMPLATE_ROWS
+        ]
+        return (
+            ("\n".join(lines) + "\n").encode("utf-8"),
+            "application/x-ndjson; charset=utf-8",
+            "ftflow-template.jsonl",
+        )
+    if normalized == "xlsx":
+        return (
+            _build_xlsx_template(),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "ftflow-template.xlsx",
+        )
+    raise FtwError(
+        f"不支持的模板格式：{fmt}",
+        code=EXIT_PARSE,
+        hint="可选格式：csv / jsonl / xlsx",
+    )
+
+
 def detect(path: Path) -> str:
     suffix = path.suffix.lower()
     if suffix == ".jsonl":
@@ -501,7 +1067,12 @@ def detect(path: Path) -> str:
         return "json"
     if suffix == ".csv":
         return "csv"
-    raise FtwError(f"不认识的格式：{suffix or '无后缀'}", hint="用 --format jsonl|json|csv 指定")
+    if suffix == ".xlsx":
+        return "xlsx"
+    raise FtwError(
+        f"不认识的格式：{suffix or '无后缀'}",
+        hint="用 --format jsonl|json|csv|xlsx 指定",
+    )
 
 
 def _resolve_format(path: Path, fmt: str | None) -> str:
@@ -512,7 +1083,7 @@ def _resolve_format(path: Path, fmt: str | None) -> str:
         raise FtwError(
             f"不支持的格式：{fmt}",
             code=EXIT_PARSE,
-            hint="仅支持 jsonl / json / csv",
+            hint="仅支持 jsonl / json / csv / xlsx",
         )
     return normalized
 
@@ -647,10 +1218,34 @@ def _infer_preview_schema(
     return "tabular", suggested, warnings
 
 
+def _sample_upload_source(
+    path: Path, resolved_fmt: str, max_rows: int, sheet: str | None
+) -> tuple[list[str], list[dict[str, Any]], list[str], list[dict[str, Any]], str | None, int]:
+    if resolved_fmt == "xlsx":
+        return _sample_xlsx(path, max_rows, sheet=sheet)
+    if resolved_fmt == "csv":
+        _validate_text_stream(path, max_line_bytes=MAX_LINE_BYTES)
+        columns, rows, warnings = _sample_csv(path, max_rows)
+        est_rows = max(0, count_effective_rows(path, stop_at=READINESS_RECOMMENDED_ROWS + 1) - 1)
+        return columns, rows, warnings, [], None, est_rows
+    if resolved_fmt == "jsonl":
+        _validate_text_stream(path, max_line_bytes=MAX_LINE_BYTES)
+        columns, rows, warnings = _sample_structured(path, resolved_fmt, max_rows)
+        return columns, rows, warnings, [], None, count_effective_rows(
+            path, stop_at=READINESS_RECOMMENDED_ROWS
+        )
+    columns, rows, warnings = _sample_structured(path, resolved_fmt, max_rows)
+    return columns, rows, warnings, [], None, len(rows)
+
+
 def preview_upload(
-    path: Path, *, fmt: str | None = None, max_rows: int = PREVIEW_DEFAULT_MAX_ROWS
+    path: Path,
+    *,
+    fmt: str | None = None,
+    max_rows: int = PREVIEW_DEFAULT_MAX_ROWS,
+    sheet: str | None = None,
 ) -> dict[str, Any]:
-    """安全校验并预览上传的数据文件，返回列名、推荐映射与截断样例行（ADR-0022）。"""
+    """安全校验并预览上传的数据文件，返回列名、推荐映射与截断样例行（ADR-0022 / ADR-0026）。"""
     if not path.is_file():
         raise FtwError(f"数据源不存在：{path}", code=EXIT_SOURCE)
     if max_rows < 1 or max_rows > PREVIEW_MAX_ROWS_LIMIT:
@@ -659,14 +1254,9 @@ def preview_upload(
             code=EXIT_PARSE,
         )
     resolved_fmt = _resolve_format(path, fmt)
-    if resolved_fmt in ("jsonl", "csv"):
-        _validate_text_stream(path, max_line_bytes=MAX_LINE_BYTES)
-        if resolved_fmt == "csv":
-            columns, rows, sample_warnings = _sample_csv(path, max_rows)
-        else:
-            columns, rows, sample_warnings = _sample_structured(path, resolved_fmt, max_rows)
-    else:
-        columns, rows, sample_warnings = _sample_structured(path, resolved_fmt, max_rows)
+    columns, rows, sample_warnings, sheets, selected_sheet, est_rows = _sample_upload_source(
+        path, resolved_fmt, max_rows, sheet
+    )
     detected_format, suggested, schema_warnings = _infer_preview_schema(columns, rows)
     preview_rows = [
         {str(k): _truncate_preview_value(v) for k, v in row.items()} for row in rows
@@ -681,6 +1271,9 @@ def preview_upload(
         preview_rows=preview_rows,
         warnings=warnings,
         sample_count=len(preview_rows),
+        sheets=sheets,
+        selected_sheet=selected_sheet,
+        readiness=assess_readiness(est_rows),
     ).to_dict()
 
 
@@ -762,14 +1355,21 @@ def snapshot_raw(project_dir: Path) -> str | None:
 
 
 def _find_registered(
-    project_dir: Path, digest: str, mapping: dict[str, str] | None = None
+    project_dir: Path,
+    digest: str,
+    mapping: dict[str, str] | None = None,
+    *,
+    sheet: str | None = None,
 ) -> dict[str, Any] | None:
     for item in read_sources_lock(project_dir):
-        # kind=collected 是收集来的来源（Agent 的 collect），不是导入目标；
-        # 拿它当「已导入」会让新文件永远进不了 raw.jsonl。
-        if item.get("kind") == "collected":
+        # 只认当前生效的 raw 条目；归档快照 raw_vNNN 与 collect 收集源都不能判重复。
+        if item.get("id") != "raw" or item.get("kind") == "collected":
             continue
-        if item.get("sha256") == digest and item.get("mapping") == mapping:
+        if (
+            item.get("sha256") == digest
+            and item.get("mapping") == mapping
+            and item.get("sheet") == sheet
+        ):
             return item
     return None
 
@@ -837,11 +1437,12 @@ def _duplicate_report(
 ) -> dict[str, Any]:
     """同一文件已登记：不重复拷贝，只报历史副本在哪。"""
     source_label = origin if origin is not None else str(source)
-    return {
+    rows = int(known.get("rows", 0))
+    report: dict[str, Any] = {
         "source": source_label,
         "format": known.get("format", ""),
         "target": known.get("path", f"{SOURCE_DIR}/{TARGET}"),
-        "rows": int(known.get("rows", 0)),
+        "rows": rows,
         "rejected": 0,
         "rejected_samples": [],
         "sha256": known.get("sha256", ""),
@@ -849,9 +1450,56 @@ def _duplicate_report(
         "snapshot": None,
         "sources_lock": f"{SOURCE_DIR}/{LOCK_FILE}",
         "status": "duplicate",
+        "readiness": assess_readiness(rows),
         "message": "已登记，哈希一致，未重复拷贝",
         "imported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+    if known.get("sheet") is not None:
+        report["sheet"] = known["sheet"]
+    return report
+
+
+def _truncate_rejected_raw(row: dict[str, Any]) -> str:
+    try:
+        rendered = json.dumps(row, ensure_ascii=False)
+    except (TypeError, ValueError):
+        rendered = str(row)
+    if len(rendered) <= REJECTED_RAW_PREVIEW_CHARS:
+        return rendered
+    return rendered[:REJECTED_RAW_PREVIEW_CHARS] + "…"
+
+
+def _stream_numbered_import_rows(
+    rows: Iterator[tuple[int, dict[str, Any]]],
+    temp: Path,
+    *,
+    mapping: dict[str, str] | None,
+) -> tuple[int, int, list[dict[str, Any]], str]:
+    """按真实 1-based 行号流式转换并写入临时文件，坏行附截断原文预览。"""
+    good_count = 0
+    rejected_count = 0
+    rejected_samples: list[dict[str, Any]] = []
+    digest = hashlib.sha256()
+    with temp.open("w", encoding="utf-8") as handle:
+        for line_number, row in rows:
+            try:
+                normalized = normalize(row, mapping=mapping)
+            except ValueError as exc:
+                rejected_count += 1
+                if len(rejected_samples) < REJECTED_SAMPLE_LIMIT:
+                    rejected_samples.append(
+                        {
+                            "line": line_number,
+                            "reason": str(exc),
+                            "raw": _truncate_rejected_raw(row),
+                        }
+                    )
+                continue
+            line = json.dumps(normalized, ensure_ascii=False) + "\n"
+            handle.write(line)
+            digest.update(line.encode("utf-8"))
+            good_count += 1
+    return good_count, rejected_count, rejected_samples, digest.hexdigest()
 
 
 def _stream_import_rows(
@@ -862,24 +1510,8 @@ def _stream_import_rows(
     mapping: dict[str, str] | None,
 ) -> tuple[int, int, list[dict[str, Any]], str]:
     """流式逐行转换并写入临时文件，返回 (成功数, 拒绝数, 坏行样例, 产物 sha256)。"""
-    good_count = 0
-    rejected_count = 0
-    rejected_samples: list[dict[str, Any]] = []
-    digest = hashlib.sha256()
-    with temp.open("w", encoding="utf-8") as handle:
-        for number, row in enumerate(rows, 1):
-            try:
-                normalized = normalize(row, mapping=mapping)
-            except ValueError as exc:
-                rejected_count += 1
-                if len(rejected_samples) < 20:
-                    rejected_samples.append({"line": number + offset, "reason": str(exc)})
-                continue
-            line = json.dumps(normalized, ensure_ascii=False) + "\n"
-            handle.write(line)
-            digest.update(line.encode("utf-8"))
-            good_count += 1
-    return good_count, rejected_count, rejected_samples, digest.hexdigest()
+    numbered = ((number + offset, row) for number, row in enumerate(rows, 1))
+    return _stream_numbered_import_rows(numbered, temp, mapping=mapping)
 
 
 @dataclass(frozen=True)
@@ -894,6 +1526,7 @@ class _ImportMeta:
     rejected_samples: list[dict[str, Any]]
     snapshot: str | None
     clean_mapping: dict[str, str] | None
+    sheet: str | None = None
 
 
 def _finalize_import(project_dir: Path, target: Path, meta: _ImportMeta) -> dict[str, Any]:
@@ -911,6 +1544,8 @@ def _finalize_import(project_dir: Path, target: Path, meta: _ImportMeta) -> dict
     }
     if meta.clean_mapping is not None:
         entry["mapping"] = meta.clean_mapping
+    if meta.sheet is not None:
+        entry["sheet"] = meta.sheet
     _register(project_dir, entry, meta.snapshot)
     write_project_sources(project_dir, f"{SOURCE_DIR}/{TARGET}")
     report: dict[str, Any] = {
@@ -925,10 +1560,13 @@ def _finalize_import(project_dir: Path, target: Path, meta: _ImportMeta) -> dict
         "snapshot": meta.snapshot,
         "sources_lock": f"{SOURCE_DIR}/{LOCK_FILE}",
         "status": "imported",
+        "readiness": assess_readiness(meta.good_count),
         "imported_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
     if meta.clean_mapping is not None:
         report["mapping"] = meta.clean_mapping
+    if meta.sheet is not None:
+        report["sheet"] = meta.sheet
     (target.parent / REPORT).write_text(
         json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -939,16 +1577,23 @@ def _write_imported_raw(
     project_dir: Path,
     source: Path,
     resolved_fmt: str,
-    clean_mapping: dict[str, str] | None,
+    options: ImportOptions,
 ) -> tuple[Path, int, int, list[dict[str, Any]], str, str | None]:
-    rows = {"jsonl": _iter_jsonl, "json": _iter_json, "csv": _iter_csv}[resolved_fmt](source)
+    clean_mapping = dict(options.mapping) if options.mapping is not None else None
+    if resolved_fmt == "xlsx":
+        numbered = _iter_xlsx_rows(source, options.sheet)
+    else:
+        raw_rows = {"jsonl": _iter_jsonl, "json": _iter_json, "csv": _iter_csv}[resolved_fmt](
+            source
+        )
+        offset = 1 if resolved_fmt == "csv" else 0  # CSV 首行是表头
+        numbered = ((number + offset, row) for number, row in enumerate(raw_rows, 1))
     target = project_dir / SOURCE_DIR / TARGET
     target.parent.mkdir(parents=True, exist_ok=True)
     temp = target.with_suffix(target.suffix + ".tmp")
-    offset = 1 if resolved_fmt == "csv" else 0  # CSV 首行是表头
     try:
-        good_count, rejected_count, rejected_samples, digest_hex = _stream_import_rows(
-            rows, temp, offset=offset, mapping=clean_mapping
+        good_count, rejected_count, rejected_samples, digest_hex = _stream_numbered_import_rows(
+            numbered, temp, mapping=clean_mapping
         )
         if good_count == 0:
             temp.unlink(missing_ok=True)
@@ -975,28 +1620,32 @@ def run_import(
     source: Path,
     fmt: str | None = None,
     *,
-    mapping: Mapping[str, str] | None = None,
-    origin: str | None = None,
+    options: ImportOptions | None = None,
 ) -> dict[str, Any]:
     """导入外部数据到 datasets/source/raw.jsonl，并登记来源。
 
-    覆盖前先给旧数据留快照；同一文件再导一次不重复拷贝（US-DATA-001）。
-    支持可选显式列映射 `mapping`（ADR-0022）与逻辑来源标识 `origin`（ADR-0025）。
+    覆盖前先给旧数据留快照；同一文件同映射同 Sheet 再导一次不重复拷贝（US-DATA-001）。
+    支持可选列映射、逻辑来源标识与 Excel Sheet（经 ImportOptions 传入，ADR-0026）。
     """
     if not source.is_file():
         raise FtwError(f"数据源不存在：{source}", code=EXIT_SOURCE)
-    clean_mapping = _validate_column_mapping(mapping) if mapping is not None else None
-    source_digest = _sha256_file(source)
-    known = _find_registered(project_dir, source_digest, mapping=clean_mapping)
-    if known is not None:
-        return _duplicate_report(source, known, origin=origin)
+    opt = options or ImportOptions()
+    clean_mapping = _validate_column_mapping(opt.mapping) if opt.mapping is not None else None
     resolved_fmt = _resolve_format(source, fmt)
+    effective_sheet = resolve_xlsx_sheet(source, opt.sheet) if resolved_fmt == "xlsx" else None
+    source_digest = _sha256_file(source)
+    known = _find_registered(
+        project_dir, source_digest, mapping=clean_mapping, sheet=effective_sheet
+    )
+    if known is not None:
+        return _duplicate_report(source, known, origin=opt.origin)
+    write_opts = ImportOptions(mapping=clean_mapping, origin=opt.origin, sheet=effective_sheet)
     target, good_count, rejected_count, rejected_samples, digest_hex, snapshot = (
-        _write_imported_raw(project_dir, source, resolved_fmt, clean_mapping)
+        _write_imported_raw(project_dir, source, resolved_fmt, write_opts)
     )
     meta = _ImportMeta(
         source=source,
-        source_label=origin if origin is not None else str(source),
+        source_label=opt.origin if opt.origin is not None else str(source),
         resolved_fmt=resolved_fmt,
         source_digest=source_digest,
         digest_hex=digest_hex,
@@ -1005,6 +1654,7 @@ def run_import(
         rejected_samples=rejected_samples,
         snapshot=snapshot,
         clean_mapping=clean_mapping,
+        sheet=effective_sheet,
     )
     return _finalize_import(project_dir, target, meta)
 

@@ -49,7 +49,10 @@ def test_tutorial_asset_byte_equal_duplicate_origin_and_fail_clean(
         dup_src = Path(tmp) / "raw.jsonl"
         dup_src.write_bytes(asset_bytes)
         dup_report = importer.run_import(
-            proj_dir, dup_src, fmt="jsonl", origin="builtin://tutorial/raw.jsonl"
+            proj_dir,
+            dup_src,
+            fmt="jsonl",
+            options=importer.ImportOptions(origin="builtin://tutorial/raw.jsonl"),
         )
     assert dup_report["status"] == "duplicate"
     assert dup_report["source"] == "builtin://tutorial/raw.jsonl"

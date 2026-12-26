@@ -9,6 +9,7 @@ requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115",
   "httpx>=0.27",
+  "openpyxl==3.1.5",
   "pydantic>=2.7,<3",
   "pyyaml>=6.0,<7",
   "uvicorn>=0.30",
@@ -23,6 +24,7 @@ dev = [
   "ruff>=0.6",
   "mypy>=1.10",
   "types-PyYAML>=6.0",
+  "types-openpyxl==3.1.5.20261223",
 ]
 
 [build-system]

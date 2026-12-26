@@ -33,6 +33,7 @@ from ftflow.api.common import (
     idempotent_lookup,
     job_payload,
     metric_source,
+    problem_body,
     problem_response,
     project_dir,
     project_names,
@@ -44,11 +45,22 @@ from ftflow.api.common import (
     sse_frame,
     target_failure,
 )
-from ftflow.core import audit, generator, hardware, jobs, lifecycle, logs, runner, workspace
+from ftflow.core import (
+    audit,
+    generator,
+    hardware,
+    importer,
+    jobs,
+    lifecycle,
+    logs,
+    runner,
+    workspace,
+)
 from ftflow.core.errors import (
     EXIT_CONCURRENT,
     EXIT_CONFIG,
     EXIT_LEAK,
+    EXIT_QUALITY_GATE,
     FtwError,
 )
 from ftflow.deploy import dispatch
@@ -169,6 +181,21 @@ def _parse_create_request(
             code=EXIT_CONFIG,
         )
     return payload.name, clean_display, f"project:create:{payload.name}"
+
+
+def _prebuild_readiness_error(proj_dir: Path, request: Request) -> JSONResponse | None:
+    """raw.jsonl 存在且有效样本不足 3 条时拦在构建前（422 + code=5 + readiness）。"""
+    raw_path = proj_dir / importer.SOURCE_DIR / importer.TARGET
+    if not raw_path.is_file():
+        return None
+    row_count = importer.count_effective_rows(raw_path, stop_at=importer.READINESS_MIN_ROWS)
+    if row_count >= importer.READINESS_MIN_ROWS:
+        return None
+    readiness = importer.assess_readiness(row_count)
+    body = problem_body(422, readiness["message"], request.url.path, code=EXIT_QUALITY_GATE)
+    body["hint"] = readiness["advice"]
+    body["readiness"] = readiness
+    return JSONResponse(status_code=422, content=body)
 
 
 def _existing_project_dirs(root: Path) -> set[str]:
@@ -425,6 +452,10 @@ def build_router(ctx: AppContext) -> APIRouter:
             if payload.kind == "train":
                 kind, command, argv = runner.describe_train(proj_dir)
             else:
+                blocked = _prebuild_readiness_error(proj_dir, request)
+                if blocked is not None:
+                    jobs.idempotency_release(root, scope, key)
+                    return blocked
                 kind, command, argv = runner.describe_build(proj_dir, payload.container)
             job = service.start_detached(root, name, kind, command, argv=argv)
         except FtwError as exc:

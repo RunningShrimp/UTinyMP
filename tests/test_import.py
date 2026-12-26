@@ -534,7 +534,9 @@ def test_run_import_explicit_mapping_and_snapshot_semantics(tmp_path: Path) -> N
     first = importer.run_import(
         project,
         source,
-        mapping={"prompt": "客户问题", "response": "标准答复", "system": "系统设定"},
+        options=importer.ImportOptions(
+            mapping={"prompt": "客户问题", "response": "标准答复", "system": "系统设定"}
+        ),
     )
     assert first["status"] == "imported"
     assert first["rows"] == 2
@@ -563,7 +565,9 @@ def test_run_import_explicit_mapping_and_snapshot_semantics(tmp_path: Path) -> N
     dup = importer.run_import(
         project,
         source,
-        mapping={"prompt": "客户问题", "response": "标准答复", "system": "系统设定"},
+        options=importer.ImportOptions(
+            mapping={"prompt": "客户问题", "response": "标准答复", "system": "系统设定"}
+        ),
     )
     assert dup["status"] == "duplicate"
 
@@ -571,7 +575,7 @@ def test_run_import_explicit_mapping_and_snapshot_semantics(tmp_path: Path) -> N
     remapped = importer.run_import(
         project,
         source,
-        mapping={"prompt": "客户问题", "response": "备用答复"},
+        options=importer.ImportOptions(mapping={"prompt": "客户问题", "response": "备用答复"}),
     )
     assert remapped["status"] == "imported"
     assert remapped["rows"] == 3
@@ -594,14 +598,18 @@ def test_run_import_explicit_mapping_errors(tmp_path: Path) -> None:
     source.write_text("客户问题,标准答复\n问1,答1\n", encoding="utf-8")
 
     with pytest.raises(FtwError) as bad_cfg:
-        importer.run_import(project, source, mapping={"prompt": "客户问题"})
+        importer.run_import(
+            project, source, options=importer.ImportOptions(mapping={"prompt": "客户问题"})
+        )
     assert bad_cfg.value.code == 3
 
     with pytest.raises(FtwError) as missing_col:
         importer.run_import(
             project,
             source,
-            mapping={"prompt": "不存在的提问列", "response": "标准答复"},
+            options=importer.ImportOptions(
+                mapping={"prompt": "不存在的提问列", "response": "标准答复"}
+            ),
         )
     assert missing_col.value.code == 3
     assert "不存在的提问列" in missing_col.value.message

@@ -20,7 +20,8 @@ TUTORIAL_GOAL = "客服物流问答示例：快速体验数据画像、选型与
 TUTORIAL_ORIGIN = "builtin://tutorial/raw.jsonl"
 
 
-def _load_tutorial_bytes() -> bytes:
+def load_tutorial_bytes() -> bytes:
+    """读取随包内置的客服问答示例 JSONL 字节流（不污染 template_hash）。"""
     resource = importlib.resources.files("ftflow.core").joinpath(
         "assets", "tutorial", "raw.jsonl"
     )
@@ -67,6 +68,48 @@ def _check_tutorial_paths(root: Path, project_dir: Path, project_edits_dir: Path
         lifecycle.assert_no_symlink_chain(path, root)
 
 
+def _import_tutorial_asset(project_dir: Path) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="ftflow-tutorial-") as tmp:
+        sample_path = Path(tmp) / "raw.jsonl"
+        sample_path.write_bytes(load_tutorial_bytes())
+        return importer.run_import(
+            project_dir,
+            sample_path,
+            fmt="jsonl",
+            options=importer.ImportOptions(origin=TUTORIAL_ORIGIN),
+        )
+
+
+def import_tutorial_into_project(root: Path, name: str) -> dict[str, Any]:
+    """把内置客服问答样例导入已有工程并刷新画像（调用方负责持双锁与活跃任务守卫）。"""
+    project_dir = root / "projects" / name
+    for target in (
+        root / "projects",
+        project_dir,
+        project_dir / importer.SOURCE_DIR,
+        project_dir / importer.SOURCE_DIR / importer.TARGET,
+        project_dir / profile.PROFILE_PATH,
+    ):
+        lifecycle.assert_no_symlink_chain(target, root)
+    report = _import_tutorial_asset(project_dir)
+    profile.generate_profile(project_dir)
+    rows = int(report.get("rows", 0))
+    return {
+        "ok": True,
+        "origin": TUTORIAL_ORIGIN,
+        "rows": rows,
+        "bad_rows": int(report.get("rejected", 0)),
+        "rejected_samples": list(report.get("rejected_samples") or []),
+        "format": str(report.get("format", "jsonl")),
+        "sha256": str(report.get("sha256", "")),
+        "snapshot": report.get("snapshot"),
+        "status": str(report.get("status", "")),
+        "readiness": report.get("readiness") or importer.assess_readiness(rows),
+        "replayed": False,
+        "cli": f"ftflow import {name} --source examples/tutorial/raw.jsonl",
+    }
+
+
 def create_tutorial_project(root: Path) -> dict[str, Any]:
     """一键创建带内置客服问答示例数据与画像的体验工程；失败时回滚清理。"""
     lifecycle.assert_no_symlink_chain(root / "projects", root)
@@ -88,15 +131,7 @@ def create_tutorial_project(root: Path) -> dict[str, Any]:
             ),
         )
         created_project = True
-        with tempfile.TemporaryDirectory(prefix="ftflow-tutorial-") as tmp:
-            sample_path = Path(tmp) / "raw.jsonl"
-            sample_path.write_bytes(_load_tutorial_bytes())
-            import_report = importer.run_import(
-                project_dir,
-                sample_path,
-                fmt="jsonl",
-                origin=TUTORIAL_ORIGIN,
-            )
+        import_report = _import_tutorial_asset(project_dir)
         profile.generate_profile(project_dir)
     except BaseException:
         if created_project:

@@ -1,0 +1,534 @@
+"""M1-C Task 1 测试：多 Sheet .xlsx 安全导入、模板下载、示例加载与低样本守卫。"""
+
+from __future__ import annotations
+
+import io
+import json
+import struct
+import zipfile
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+import openpyxl
+import pytest
+from fastapi.testclient import TestClient
+
+from ftflow.api import app as app_module
+from ftflow.api.app import create_app
+from ftflow.core import importer, jobs, locks, runner
+from ftflow.core.errors import EXIT_CONCURRENT, EXIT_PARSE, EXIT_QUALITY_GATE, FtwError
+from ftflow.core.workspace import init_workspace, new_project
+
+
+def _make_workspace(tmp_path: Path) -> tuple[Path, Path]:
+    init_workspace(tmp_path, "ws")
+    proj = new_project(tmp_path, "demo", "客服问答", None)
+    return tmp_path, proj
+
+
+def _fake_start(root: Path, name: str, kind: str, command: str, **kwargs: object) -> jobs.Job:
+    job_id = jobs.next_id()
+    jobs.create_job(root, job_id, name, kind, command, f"state/logs/{job_id}.log")
+    jobs.mark_running(root, job_id)
+    return jobs.get_job(root, job_id)
+
+
+def _save_minimal_xlsx(path: Path, rows_by_sheet: dict[str, list[list[Any]]]) -> Path:
+    wb = openpyxl.Workbook()
+    first = True
+    for sheet_name, rows in rows_by_sheet.items():
+        ws = wb.active if first else wb.create_sheet(title=sheet_name)
+        assert ws is not None
+        ws.title = sheet_name
+        first = False
+        for row in rows:
+            ws.append(row)
+    wb.save(path)
+    wb.close()
+    return path
+
+
+def _inject_cached_formula(path: Path, sheet_xml: str, formula: str, cached: str) -> None:
+    """在工作表 XML 中写入带缓存值的公式单元格，验证 data_only=True 读取。"""
+    with zipfile.ZipFile(path, "r") as zin:
+        items = [(info, zin.read(info.filename)) for info in zin.infolist()]
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info, data in items:
+            if info.filename == sheet_xml:
+                xml_text = data.decode("utf-8").replace(
+                    "<t>__FORMULA__</t>", ""
+                )
+                xml_text = xml_text.replace(
+                    't="inlineStr"><is></is>',
+                    f"><f>{formula}</f><v>{cached}</v>",
+                )
+                xml_text = xml_text.replace(
+                    "<v>__FORMULA__</v>",
+                    f"<f>{formula}</f><v>{cached}</v>",
+                )
+                data = xml_text.encode("utf-8")
+            zout.writestr(info, data)
+
+
+def _patch_zip_member(
+    src: Path, dst: Path, extra_entries: list[tuple[zipfile.ZipInfo, bytes]]
+) -> Path:
+    with zipfile.ZipFile(src, "r") as zin:
+        existing = [(info, zin.read(info.filename)) for info in zin.infolist()]
+    with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for info, data in existing:
+            zout.writestr(info, data)
+        for info, data in extra_entries:
+            zout.writestr(info, data)
+    return dst
+
+
+def _spoof_zip_bomb(dst: Path, payload: bytes) -> Path:
+    """构造真实压缩率 >100:1 但中央目录/本地头声明 file_size 与 compress_size 被伪造的 zip。"""
+    raw_buf = io.BytesIO()
+    with zipfile.ZipFile(raw_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/worksheets/sheet1.xml", payload)
+    blob = bytearray(raw_buf.getvalue())
+    # 在本地文件头 (PK\x03\x04) 与中央目录 (PK\x01\x02) 中伪造 compress_size=99999999, file_size=123
+    lfh = blob.find(b"PK\x03\x04")
+    struct.pack_into("<II", blob, lfh + 18, 99_999_999, 123)
+    cdh = blob.find(b"PK\x01\x02")
+    struct.pack_into("<II", blob, cdh + 20, 99_999_999, 123)
+    dst.write_bytes(blob)
+    return dst
+
+
+def test_resolve_xlsx_sheet_validates_before_openpyxl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = _save_minimal_xlsx(tmp_path / "ok.xlsx", {"Data": [["prompt", "response"], ["a", "b"]]})
+    calls: list[str] = []
+    orig_validate = importer._validate_xlsx_archive
+    orig_load = importer.openpyxl.load_workbook
+
+    def spy_validate(path: Path) -> None:
+        calls.append("validate")
+        orig_validate(path)
+
+    def spy_load(*args: Any, **kwargs: Any) -> Any:
+        calls.append("load")
+        return orig_load(*args, **kwargs)
+
+    monkeypatch.setattr(importer, "_validate_xlsx_archive", spy_validate)
+    monkeypatch.setattr(importer.openpyxl, "load_workbook", spy_load)
+    assert importer.resolve_xlsx_sheet(src) == "Data"
+    assert calls == ["validate", "load"]
+
+    bad = tmp_path / "bad.xlsx"
+    bad.write_bytes(b"not a zip archive")
+    calls.clear()
+    with pytest.raises(FtwError) as err:
+        importer.resolve_xlsx_sheet(bad)
+    assert err.value.code == EXIT_PARSE
+    assert calls == ["validate"]
+
+
+def test_xlsx_multisheet_default_resolution_coercion_headers_and_row_numbers(
+    tmp_path: Path,
+) -> None:
+    _ws, proj = _make_workspace(tmp_path)
+    xlsx = tmp_path / "multi.xlsx"
+    _save_minimal_xlsx(
+        xlsx,
+        {
+            "Cover": [],
+            "Data": [
+                ["prompt", None, "response", "prompt", 123],
+                [True, 42.0, 3.14, "dup", date(2026, 12, 26)],
+                [None, None, None, None, None],
+                ["bad_only_prompt", "x", "", "y", datetime(2026, 12, 26, 10, 30)],
+                ["__FORMULA__", "ok", "ans", "dup2", 7],
+            ],
+            "Other": [["prompt", "response"], ["other_q", "other_a"]],
+        },
+    )
+    _inject_cached_formula(xlsx, "xl/worksheets/sheet2.xml", "1+1", "2")
+
+    # 直接验证标量转换顺序（bool 先于 int、isfinite 先于 is_integer）。
+    assert importer._coerce_xlsx_cell(None) == ""
+    assert importer._coerce_xlsx_cell(True) == "true"
+    assert importer._coerce_xlsx_cell(False) == "false"
+    assert importer._coerce_xlsx_cell(42.0) == "42"
+    assert importer._coerce_xlsx_cell(3.14) == "3.14"
+    assert importer._coerce_xlsx_cell(float("nan")) == ""
+    assert importer._coerce_xlsx_cell(float("inf")) == ""
+    assert importer._coerce_xlsx_cell(float("-inf")) == ""
+    assert importer._coerce_xlsx_cell(date(2026, 12, 26)) == "2026-12-26"
+    assert importer._coerce_xlsx_cell(datetime(2026, 12, 26, 8, 9)) == "2026-12-26T08:09:00"
+    with pytest.raises(FtwError) as big_cell:
+        importer._coerce_xlsx_cell("a" * (importer.XLSX_MAX_CELL_BYTES + 1))
+    assert big_cell.value.code == EXIT_PARSE
+
+    # 默认选首个非空 Sheet（跳过空 Cover，选中 Data）。
+    preview = importer.preview_upload(xlsx)
+    assert preview["selected_sheet"] == "Data"
+    assert [s["name"] for s in preview["sheets"]] == ["Cover", "Data", "Other"]
+    assert preview["sheets"][0]["is_empty"] is True
+    assert preview["columns"] == ["prompt", "col_2", "response", "prompt_2", "123"]
+    assert preview["preview_rows"][0]["prompt"] == "true"
+    assert preview["preview_rows"][0]["col_2"] == "42"
+    assert preview["preview_rows"][0]["response"] == "3.14"
+    assert preview["preview_rows"][0]["123"] == "2026-12-26T00:00:00"
+    assert preview["preview_rows"][2]["prompt"] == "2"
+
+    first = importer.run_import(proj, xlsx)
+    assert first["status"] == "imported"
+    assert first["sheet"] == "Data"
+    assert first["rows"] == 2
+    assert first["rejected"] == 1
+    assert first["readiness"]["status"] == "blocked"
+    # 行 1=表头, 行 2=true/3.14, 行 3=全空(跳过), 行 4=bad_only_prompt(拒绝)
+    assert first["rejected_samples"][0]["line"] == 4
+    assert "bad_only_prompt" in first["rejected_samples"][0]["raw"]
+
+    # 显式传 sheet="Data" 与 sheet=None 解析后命中同一判重口径。
+    dup = importer.run_import(proj, xlsx, options=importer.ImportOptions(sheet="Data"))
+    assert dup["status"] == "duplicate"
+    assert dup["sheet"] == "Data"
+
+
+def test_xlsx_all_empty_workbook_and_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty = _save_minimal_xlsx(tmp_path / "empty.xlsx", {"First": [], "Second": []})
+    preview = importer.preview_upload(empty)
+    assert preview["selected_sheet"] == "First"
+    assert preview["preview_rows"] == []
+    assert preview["readiness"]["status"] == "blocked"
+    assert any("空" in msg for msg in preview["warnings"])
+
+    normal = _save_minimal_xlsx(
+        tmp_path / "wide.xlsx", {"S1": [["a", "b", "c"], ["1", "2", "3"]]}
+    )
+    monkeypatch.setattr(importer, "XLSX_MAX_COLUMNS", 2)
+    with pytest.raises(FtwError) as col_err:
+        importer.preview_upload(normal)
+    assert col_err.value.code == EXIT_PARSE
+
+    monkeypatch.setattr(importer, "XLSX_MAX_COLUMNS", 128)
+    monkeypatch.setattr(importer, "XLSX_MAX_ROWS", 1)
+    with pytest.raises(FtwError) as row_err:
+        importer.preview_upload(normal)
+    assert row_err.value.code == EXIT_PARSE
+
+    monkeypatch.setattr(importer, "XLSX_MAX_ROWS", 200_000)
+    monkeypatch.setattr(importer, "XLSX_MAX_SHEETS", 1)
+    two_sheets = _save_minimal_xlsx(tmp_path / "two.xlsx", {"A": [["x"]], "B": [["y"]]})
+    with pytest.raises(FtwError) as sheet_err:
+        importer.resolve_xlsx_sheet(two_sheets)
+    assert sheet_err.value.code == EXIT_PARSE
+
+
+def test_xlsx_security_stream_bomb_encrypted_dup_macro_symlink_and_utf16_xxe(
+    tmp_path: Path,
+) -> None:
+    base = _save_minimal_xlsx(tmp_path / "base.xlsx", {"Sheet1": [["prompt", "response"]]})
+
+    # 1) 非 ZIP 文件
+    fake = tmp_path / "fake.xlsx"
+    fake.write_text("hello", encoding="utf-8")
+    with pytest.raises(FtwError) as err:
+        importer.preview_upload(fake)
+    assert err.value.code == EXIT_PARSE
+
+    # 2) 加密成员 (flag_bits & 0x1)：writestr 会清零加密位，故在头字节中置位。
+    enc = _patch_zip_member(base, tmp_path / "enc.xlsx", [(zipfile.ZipInfo("xl/secret.xml"), b"x")])
+    enc_blob = bytearray(enc.read_bytes())
+    lfh = enc_blob.rfind(b"PK\x03\x04")
+    cdh = enc_blob.rfind(b"PK\x01\x02")
+    flags_lfh = struct.unpack_from("<H", enc_blob, lfh + 6)[0]
+    flags_cdh = struct.unpack_from("<H", enc_blob, cdh + 8)[0]
+    struct.pack_into("<H", enc_blob, lfh + 6, flags_lfh | 0x1)
+    struct.pack_into("<H", enc_blob, cdh + 8, flags_cdh | 0x1)
+    enc.write_bytes(enc_blob)
+    with pytest.raises(FtwError) as err:
+        importer.preview_upload(enc)
+    assert err.value.code == EXIT_PARSE
+
+    # 3) 重复成员名
+    dup = _patch_zip_member(
+        base, tmp_path / "dup.xlsx", [(zipfile.ZipInfo("xl/workbook.xml"), b"<x/>")]
+    )
+    with pytest.raises(FtwError) as err:
+        importer.preview_upload(dup)
+    assert err.value.code == EXIT_PARSE
+
+    # 4) 符号链接成员 (0o120000)
+    sym_info = zipfile.ZipInfo("xl/link.xml")
+    sym_info.external_attr = 0o120777 << 16
+    sym = _patch_zip_member(base, tmp_path / "sym.xlsx", [(sym_info, b"../etc/passwd")])
+    with pytest.raises(FtwError) as err:
+        importer.preview_upload(sym)
+    assert err.value.code == EXIT_PARSE
+
+    # 5) 路径穿越 / 绝对路径 / 反斜杠 / 盘符 / 宏文件
+    bad_names = [
+        "../evil.xml",
+        "/abs.xml",
+        "xl\\evil.xml",
+        "C:/evil.xml",
+        "xl/vbaProject.bin",
+        "xl/vbaProject2.bin",
+        "xl/custom_vbaProject.bin",
+        "xl/macrosheets/sheet1.xml",
+        "xl/legacy.xlm",
+    ]
+    for idx, bad_name in enumerate(bad_names):
+        crafted = _patch_zip_member(
+            base, tmp_path / f"bad_{idx}.xlsx", [(zipfile.ZipInfo(bad_name), b"x")]
+        )
+        with pytest.raises(FtwError) as err:
+            importer.preview_upload(crafted)
+        assert err.value.code == EXIT_PARSE, f"failed to reject {bad_name}"
+
+    # 6) 伪造 ZipInfo.file_size 与 compress_size 的炸弹（真实流式计数拦截）
+    bomb = _spoof_zip_bomb(tmp_path / "bomb.xlsx", b"<x>" + b"A" * 512_000 + b"</x>")
+    with pytest.raises(FtwError) as err:
+        importer.preview_upload(bomb)
+    assert err.value.code == EXIT_PARSE
+
+    # 7) UTF-16 / UTF-32 BOM 与声明 XXE
+    xxe_payloads = [
+        "\ufeff<!DOCTYPE foo [<!ENTITY x 'y'>]><a/>".encode("utf-16-le"),
+        "\ufeff<!DOCTYPE foo><a/>".encode("utf-16-be"),
+        "\ufeff<!ENTITY x 'y'><a/>".encode("utf-32-le"),
+        b'<?xml version="1.0" encoding="utf-16"?><a/>',
+        b"<\x00?\x00x\x00m\x00l\x00",
+        b"<!DOCTYPE foo><a/>",
+        b"A" * (importer.READ_CHUNK_BYTES - 4) + b"<!ENTITY xxe SYSTEM 'file:///etc/passwd'>",
+        b"\xff\xfe" + b"bad",
+        b"\x80\x81\x82",
+    ]
+    for idx, payload in enumerate(xxe_payloads):
+        xxe = _patch_zip_member(
+            base, tmp_path / f"xxe_{idx}.xlsx", [(zipfile.ZipInfo("xl/extra.xml"), payload)]
+        )
+        with pytest.raises(FtwError) as err:
+            importer.preview_upload(xxe)
+        assert err.value.code == EXIT_PARSE, f"failed to reject xxe payload #{idx}"
+
+
+def test_find_registered_checks_active_raw_id_and_sheet(tmp_path: Path) -> None:
+    ws, proj = _make_workspace(tmp_path)
+    xlsx = _save_minimal_xlsx(
+        tmp_path / "sheets.xlsx",
+        {
+            "Sheet1": [["prompt", "response"], ["q1", "a1"], ["q2", "a2"], ["q3", "a3"]],
+            "Sheet2": [
+                ["prompt", "response"],
+                ["s2q1", "s2a1"],
+                ["s2q2", "s2a2"],
+                ["s2q3", "s2a3"],
+            ],
+        },
+    )
+    r1 = importer.run_import(proj, xlsx, options=importer.ImportOptions(sheet="Sheet1"))
+    assert r1["status"] == "imported"
+    assert r1["sheet"] == "Sheet1"
+
+    r_dup = importer.run_import(proj, xlsx, options=importer.ImportOptions(sheet="Sheet1"))
+    assert r_dup["status"] == "duplicate"
+
+    r2 = importer.run_import(proj, xlsx, options=importer.ImportOptions(sheet="Sheet2"))
+    assert r2["status"] == "imported"
+    assert r2["sheet"] == "Sheet2"
+    assert r2["snapshot"] == "datasets/source/v001/raw.jsonl"
+
+    # 切回 Sheet1 时 raw_v001 已归档，不能误判 duplicate。
+    r3 = importer.run_import(proj, xlsx, options=importer.ImportOptions(sheet="Sheet1"))
+    assert r3["status"] == "imported"
+    assert r3["sheet"] == "Sheet1"
+    assert r3["snapshot"] == "datasets/source/v002/raw.jsonl"
+
+    # API 上传 + Sheet 切换预览 + 导入。
+    client = TestClient(create_app(ws))
+    up = client.post(
+        "/api/projects/demo/data/upload",
+        content=xlsx.read_bytes(),
+        headers={"X-Filename": "sheets.xlsx"},
+    )
+    assert up.status_code == 200
+    up_body = up.json()
+    assert up_body["selected_sheet"] == "Sheet1"
+    assert up_body["readiness"]["status"] == "low"
+    upload_id = up_body["upload_id"]
+
+    sw = client.get(
+        f"/api/projects/demo/data/uploads/{upload_id}/preview", params={"sheet": "Sheet2"}
+    )
+    assert sw.status_code == 200
+    assert sw.json()["selected_sheet"] == "Sheet2"
+    assert sw.json()["preview_rows"][0]["prompt"] == "s2q1"
+
+    assert client.get("/api/projects/demo/data/uploads/../bad/preview").status_code in (400, 404)
+    assert client.get("/api/projects/demo/data/uploads/upl-000000000000/preview").status_code == 404
+    assert (
+        client.get(
+            f"/api/projects/demo/data/uploads/{upload_id}/preview", params={"sheet": "NoSuch"}
+        ).status_code
+        == 422
+    )
+
+    imp = client.post(
+        "/api/projects/demo/data/import",
+        json={"upload_id": upload_id, "format": "xlsx", "sheet": "Sheet2"},
+        headers={"Idempotency-Key": "xlsx-imp-1"},
+    )
+    assert imp.status_code == 200
+    imp_body = imp.json()
+    assert imp_body["sheet"] == "Sheet2"
+    assert imp_body["status"] == "imported"
+    assert imp_body["readiness"]["status"] == "low"
+    assert imp_body["rejected_samples"] == []
+
+
+def test_templates_download_and_tutorial_into_project_lock_release(tmp_path: Path) -> None:
+    ws, proj = _make_workspace(tmp_path)
+    client = TestClient(create_app(ws))
+
+    for fmt in ("csv", "jsonl", "xlsx"):
+        resp = client.get(f"/api/data/templates/{fmt}")
+        assert resp.status_code == 200
+        assert "attachment;" in resp.headers["content-disposition"]
+        tpl_path = tmp_path / f"tpl.{fmt}"
+        tpl_path.write_bytes(resp.content)
+        report = importer.run_import(proj, tpl_path, fmt=fmt)
+        assert report["rows"] == 3
+    assert client.get("/api/data/templates/pdf").status_code == 422
+
+    # guarded 模式要求 Bearer token。
+    guarded_client = TestClient(create_app(ws, token="tok-123"))
+    assert guarded_client.get("/api/data/templates/xlsx").status_code == 401
+    ok_tpl = guarded_client.get(
+        "/api/data/templates/xlsx", headers={"Authorization": "Bearer tok-123"}
+    )
+    assert ok_tpl.status_code == 200
+
+    # 活跃任务时，tutorial 与 import 均返回 409/17 且释放幂等键，任务结束后同键可重试成功。
+    job_id = jobs.next_id()
+    jobs.create_job(ws, job_id, "demo", "data.build", "echo hi", f"state/logs/{job_id}.log")
+    jobs.mark_running(ws, job_id)
+
+    busy_tut = client.post(
+        "/api/projects/demo/data/sample/tutorial", headers={"Idempotency-Key": "tut-1"}
+    )
+    assert busy_tut.status_code == 409
+    assert busy_tut.json()["code"] == EXIT_CONCURRENT
+
+    csv_bytes = b"prompt,response\nq1,a1\nq2,a2\nq3,a3\n"
+    up = client.post(
+        "/api/projects/demo/data/upload",
+        content=csv_bytes,
+        headers={"X-Filename": "sample.csv"},
+    ).json()
+    busy_imp = client.post(
+        "/api/projects/demo/data/import",
+        json={"upload_id": up["upload_id"]},
+        headers={"Idempotency-Key": "imp-retry-1"},
+    )
+    assert busy_imp.status_code == 409
+    assert busy_imp.json()["code"] == EXIT_CONCURRENT
+
+    # 结束活跃任务后，用同一 Idempotency-Key 重试均成功。
+    jobs.mark_finished(ws, job_id, 0)
+
+    # 持锁冲突也应返回 409/17 并释放幂等键。
+    with locks.acquire(ws, (runner.project_lock("demo"),)):
+        locked_tut = client.post(
+            "/api/projects/demo/data/sample/tutorial", headers={"Idempotency-Key": "tut-1"}
+        )
+        assert locked_tut.status_code == 409
+        assert locked_tut.json()["code"] == EXIT_CONCURRENT
+
+    ok_tut = client.post(
+        "/api/projects/demo/data/sample/tutorial", headers={"Idempotency-Key": "tut-1"}
+    )
+    assert ok_tut.status_code == 200
+    assert ok_tut.json()["rows"] == 20
+    assert ok_tut.json()["readiness"]["status"] == "ready"
+    assert (proj / "reports" / "profile.json").is_file()
+
+    ok_tut_replay = client.post(
+        "/api/projects/demo/data/sample/tutorial", headers={"Idempotency-Key": "tut-1"}
+    )
+    assert ok_tut_replay.status_code == 200
+    assert ok_tut_replay.json()["replayed"] is True
+
+    ok_imp = client.post(
+        "/api/projects/demo/data/import",
+        json={"upload_id": up["upload_id"]},
+        headers={"Idempotency-Key": "imp-retry-1"},
+    )
+    assert ok_imp.status_code == 200
+    assert ok_imp.json()["rows"] == 3
+
+
+def test_readiness_tiers_and_prebuild_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert importer.assess_readiness(0)["status"] == "blocked"
+    assert importer.assess_readiness(2)["status"] == "blocked"
+    assert importer.assess_readiness(3)["status"] == "low"
+    assert importer.assess_readiness(19)["status"] == "low"
+    assert importer.assess_readiness(20)["status"] == "ready"
+
+    ws, proj = _make_workspace(tmp_path)
+    monkeypatch.setattr(app_module.service, "start_detached", _fake_start)
+    client = TestClient(create_app(ws))
+
+    # 无 raw.jsonl 时放行 202（保留 test_api_actions.py 契约）。
+    no_raw = client.post(
+        "/api/projects/demo/runs",
+        json={"kind": "data.build"},
+        headers={"Idempotency-Key": "run-empty"},
+    )
+    assert no_raw.status_code == 202
+    jobs.mark_finished(ws, no_raw.json()["job"]["id"], 0)
+
+    # 导入 2 行：导入成功，readiness=blocked；POST /runs 返 422 code=5 + readiness。
+    csv2 = b"prompt,response\nq1,a1\nq2,a2\n"
+    up = client.post(
+        "/api/projects/demo/data/upload", content=csv2, headers={"X-Filename": "two.csv"}
+    ).json()
+    imp = client.post(
+        "/api/projects/demo/data/import",
+        json={"upload_id": up["upload_id"]},
+        headers={"Idempotency-Key": "imp-2"},
+    )
+    assert imp.status_code == 200
+    assert imp.json()["readiness"]["status"] == "blocked"
+
+    blocked = client.post(
+        "/api/projects/demo/runs",
+        json={"kind": "data.build"},
+        headers={"Idempotency-Key": "run-2"},
+    )
+    assert blocked.status_code == 422
+    body = blocked.json()
+    assert body["code"] == EXIT_QUALITY_GATE
+    assert body["readiness"]["status"] == "blocked"
+    assert body["readiness"]["rows"] == 2
+
+    # 补到 3 行（含空行验证 count_effective_rows）后，同一幂等键可重试并成功放行。
+    raw_path = proj / "datasets" / "source" / "raw.jsonl"
+    extra = json.dumps(
+        {"messages": [{"role": "user", "content": "q3"}, {"role": "assistant", "content": "a3"}]},
+        ensure_ascii=False,
+    )
+    raw_path.write_text(
+        raw_path.read_text(encoding="utf-8") + "\n   \n" + extra + "\n", encoding="utf-8"
+    )
+    assert importer.count_effective_rows(raw_path) == 3
+
+    allowed = client.post(
+        "/api/projects/demo/runs",
+        json={"kind": "data.build"},
+        headers={"Idempotency-Key": "run-2"},
+    )
+    assert allowed.status_code == 202
