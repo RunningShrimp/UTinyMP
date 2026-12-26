@@ -145,7 +145,7 @@ function formatEvalError(cause: unknown): string {
   if (cause instanceof ApiError) {
     const hintPart = cause.hint ? `\n提示：${cause.hint}` : "";
     if (cause.code === EXIT_CODE_LEAK) {
-      return `评测前防泄漏门禁未通过（码 11）：${cause.detail}${hintPart}\n请先在第 2 步完成「构建数据」，并修复训练集与测试集重叠或缺失分片后再运行评测。`;
+      return `评测前防泄漏门禁未通过（码 11）：${cause.detail}${hintPart}\n请先在第 1 步完成「构建数据」，并修复训练集与测试集重叠或缺失分片后再运行评测。`;
     }
     if (cause.code === EXIT_CODE_CONCURRENT) {
       return `当前 GPU 或工程正被其它任务占用（码 17）：${cause.detail}${hintPart}\n请等待训练结束或先停止在线试聊后再运行评测。`;

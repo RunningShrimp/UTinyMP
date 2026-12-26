@@ -1,11 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { DataReports } from "./components/DataReports";
+import { DoctorPanel } from "./components/DoctorPanel";
+import { FriendlyErrorBanner } from "./components/FriendlyErrorBanner";
+import { HomeView } from "./components/HomeView";
+import {
+  CheckCircleIcon,
+  DownloadIcon,
+  PlusIcon,
+  XCircleIcon,
+} from "./components/Icons";
 import { LogsPanel } from "./components/LogsPanel";
 import { MetricChart } from "./components/MetricChart";
 import { NewProjectModal } from "./components/NewProjectModal";
 import { PlaygroundPanel } from "./components/PlaygroundPanel";
 import { ProjectCodePage } from "./components/ProjectCodePage";
+import {
+  ProjectManageModal,
+  type ProjectManageTab,
+} from "./components/ProjectManageModal";
 import { RecommendCard } from "./components/RecommendCard";
+import { Sidebar } from "./components/Sidebar";
+import { SettingsPanel } from "./components/SettingsPanel";
+import { TopBar, type ActiveView, type UiMode } from "./components/TopBar";
 import ChatView from "./components/ChatView";
 import {
   ApiError,
@@ -50,9 +66,14 @@ import {
   type Target,
   type TargetProbe,
 } from "./lib/api";
+import {
+  NATURAL_STEPS,
+  THEME_STORAGE_KEY,
+  nextTheme,
+  resolveTheme,
+  type ThemeMode,
+} from "./lib/m1b_helpers";
 
-type UiMode = "simple" | "developer";
-type ActiveView = "workspace" | "playground" | "chat";
 type JobFilter = "all" | "running" | "succeeded" | "failed" | "other";
 type AutoStepKey = "recommend" | "build" | "audit" | "train";
 type AutoStepStatus = "idle" | "running" | "done" | "error" | "paused" | "cancelled";
@@ -74,6 +95,10 @@ type ProjectModalState =
   | { open: false }
   | { open: true; mode: "create" }
   | { open: true; mode: "upload"; projectName: string };
+
+type ManageModalState =
+  | { open: false }
+  | { open: true; project: ProjectSummary | null; initialTab: ProjectManageTab };
 
 type TrainConflictState = {
   detail: string;
@@ -202,6 +227,46 @@ function readInitialMode(): UiMode {
   return localStorage.getItem(UI_MODE_KEY) === "developer" ? "developer" : "simple";
 }
 
+function readStoredTheme(): string | null {
+  try {
+    return window.localStorage.getItem(THEME_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function applyDocumentTheme(theme: ThemeMode): void {
+  document.documentElement.dataset.theme = theme;
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // 忽略存储受限环境
+  }
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    const bg = window.getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+    if (bg) meta.setAttribute("content", bg);
+  }
+}
+
+function projectDisplayName(summary: ProjectSummary): string {
+  return summary.display_name || summary.name;
+}
+
+function quickActionForError(
+  err: unknown,
+  onNavigate: (next: ActiveView) => void,
+): { actionLabel?: string; onAction?: () => void } {
+  if (!(err instanceof ApiError)) return {};
+  if (err.status === 401 || err.status === 403 || err.code === 15) {
+    return { actionLabel: "前往设置中心", onAction: () => onNavigate("settings") };
+  }
+  if (err.code === 10) {
+    return { actionLabel: "前往环境体检", onAction: () => onNavigate("doctor") };
+  }
+  return {};
+}
+
 function formatTime(iso: string | null): string {
   if (!iso) return "—";
   const date = new Date(iso);
@@ -255,16 +320,24 @@ function isActiveJob(job: Job): boolean {
 
 export default function App() {
   const [token, setToken] = useState(() => localStorage.getItem(TOKEN_KEY) ?? "");
+  const [lastAuthStatus, setLastAuthStatus] = useState<number | null>(null);
+  const [theme, setTheme] = useState<ThemeMode>(() =>
+    resolveTheme(
+      typeof document !== "undefined"
+        ? (document.documentElement.dataset.theme ?? readStoredTheme())
+        : null,
+    ),
+  );
   const [uiMode, setUiMode] = useState<UiMode>(readInitialMode);
   const [devToolsOpen, setDevToolsOpen] = useState(false);
-  // 视图切换不引路由库：两块内容互斥渲染（T-M1-18）。
-  const [view, setView] = useState<ActiveView>("workspace");
+  // 视图切换不引路由库：主视图互斥渲染，默认首页提供双起点与一键示例体验。
+  const [view, setView] = useState<ActiveView>("home");
   const [health, setHealth] = useState<Health | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [detail, setDetail] = useState<ProjectDetail | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -297,6 +370,7 @@ export default function App() {
   const [deployBusy, setDeployBusy] = useState(false);
   // ADR-0022：新建/上传向导弹窗、一键串联状态机、推荐刷新键与显存占用冲突引导。
   const [projectModal, setProjectModal] = useState<ProjectModalState>({ open: false });
+  const [manageModal, setManageModal] = useState<ManageModalState>({ open: false });
   const [recommendRefreshKey, setRecommendRefreshKey] = useState(0);
   const [autoRun, setAutoRun] = useState<AutoRunState | null>(null);
   const [trainConflict, setTrainConflict] = useState<TrainConflictState | null>(null);
@@ -311,6 +385,20 @@ export default function App() {
   const isSimple = uiMode === "simple";
   const showDevPanels = !isSimple || devToolsOpen;
   const recommendTarget = deployPick === LOCAL_TARGET ? undefined : deployPick;
+  const runningJobsCount = jobs.filter(
+    (job) => job.status === "running" || job.status === "lost",
+  ).length;
+
+  useEffect(() => {
+    applyDocumentTheme(theme);
+  }, [theme]);
+
+  const recordError = useCallback((caught: unknown) => {
+    if (caught instanceof ApiError && caught.status === 401) {
+      setLastAuthStatus(401);
+    }
+    setError(caught);
+  }, []);
 
   function updateUiMode(next: UiMode): void {
     setUiMode(next);
@@ -319,6 +407,7 @@ export default function App() {
 
   function updateToken(value: string): void {
     setToken(value);
+    setLastAuthStatus(null);
     localStorage.setItem(TOKEN_KEY, value);
   }
 
@@ -332,6 +421,7 @@ export default function App() {
         fetchTargets(token),
       ]);
       setHealth(nextHealth);
+      setLastAuthStatus(null);
       setProjects(nextProjects);
       setTargets(nextTargets);
       setSelected((previous) =>
@@ -343,11 +433,11 @@ export default function App() {
       setJobsTick((tick) => tick + 1);
     } catch (caught) {
       setHealth(null);
-      setError(errorText(caught));
+      recordError(caught);
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, [token, recordError]);
 
   useEffect(() => {
     void refresh();
@@ -391,12 +481,12 @@ export default function App() {
         if (alive) setDetail(nextDetail);
       })
       .catch((caught: unknown) => {
-        if (alive) setError(errorText(caught));
+        if (alive) recordError(caught);
       });
     return () => {
       alive = false;
     };
-  }, [selected, token, detailTick]);
+  }, [selected, token, detailTick, recordError]);
 
   // 任务列表：独立于 Spec 详情轮询（PERF-09）。
   useEffect(() => {
@@ -410,12 +500,12 @@ export default function App() {
         if (alive) setJobs(nextJobs);
       })
       .catch((caught: unknown) => {
-        if (alive) setError(errorText(caught));
+        if (alive) recordError(caught);
       });
     return () => {
       alive = false;
     };
-  }, [selected, token, jobsTick]);
+  }, [selected, token, jobsTick, recordError]);
 
   // 运行中任务每 5s 仅刷新 GET /jobs；终态自动停表，且终态瞬间刷新一次数据/报告。
   const hasActiveJob = jobs.some(isActiveJob);
@@ -448,12 +538,12 @@ export default function App() {
         setDistillTraces(nextTraces);
       })
       .catch((caught: unknown) => {
-        if (alive) setError(errorText(caught));
+        if (alive) recordError(caught);
       });
     return () => {
       alive = false;
     };
-  }, [selected, token, traceSource, showDevPanels]);
+  }, [selected, token, traceSource, showDevPanels, recordError]);
 
   const shownJobs = jobs.filter((job) => {
     if (jobFilter === "all") return true;
@@ -502,7 +592,7 @@ export default function App() {
     try {
       setDistillPlan(await planDistill(selected, token, 1200));
     } catch (caught) {
-      setError(errorText(caught));
+      recordError(caught);
     } finally {
       setDistillBusy(false);
     }
@@ -518,7 +608,7 @@ export default function App() {
       setJobs(await fetchJobs(selected, token));
       setDistill(await fetchDistill(selected, token));
     } catch (caught) {
-      setError(errorText(caught));
+      recordError(caught);
     } finally {
       setDistillBusy(false);
     }
@@ -533,7 +623,7 @@ export default function App() {
       const data = await fetchJobSeries(projectName, job.id, token);
       setSeriesTarget({ project: projectName, jobId: job.id, data });
     } catch (caught) {
-      setError(errorText(caught));
+      recordError(caught);
     } finally {
       setBusy(null);
     }
@@ -578,6 +668,19 @@ export default function App() {
     setProjectModal({ open: true, mode: "upload", projectName });
   }
 
+  function openManageModal(project: ProjectSummary, initialTab: ProjectManageTab = "rename"): void {
+    setManageModal({ open: true, project, initialTab });
+  }
+
+  function openTrashModal(): void {
+    setManageModal({ open: true, project: summary, initialTab: "trash" });
+  }
+
+  const handleSelectProject = useCallback((projectName: string) => {
+    setSelected(projectName);
+    setView("workspace");
+  }, []);
+
   const handleProjectCreated = useCallback(
     (projectName: string) => {
       setNotice(`已创建微调工程 ${projectName}`);
@@ -596,6 +699,54 @@ export default function App() {
         });
     },
     [token],
+  );
+
+  const handleTutorialCreated = useCallback(
+    (projectName: string, displayName: string | null) => {
+      setNotice(`已创建示例工程「${displayName || projectName}」，可从第 1 步开始体验。`);
+      setSelected(projectName);
+      setView("workspace");
+      void fetchProjects(token)
+        .then((rows) => {
+          setProjects(rows);
+          setSelected(projectName);
+          setDetailTick((tick) => tick + 1);
+          setJobsTick((tick) => tick + 1);
+          setRecommendRefreshKey((key) => key + 1);
+        })
+        .catch(() => {
+          setDetailTick((tick) => tick + 1);
+        });
+    },
+    [token],
+  );
+
+  const handleProjectManaged = useCallback(
+    (nextSelected?: string | null) => {
+      void fetchProjects(token)
+        .then((rows) => {
+          setProjects(rows);
+          setSelected((previous) => {
+            if (typeof nextSelected === "string") return nextSelected;
+            if (nextSelected === null) return rows[0]?.name ?? null;
+            return previous && rows.some((entry) => entry.name === previous)
+              ? previous
+              : (rows[0]?.name ?? null);
+          });
+          setManageModal((current) => {
+            if (!current.open || !current.project) return current;
+            const refreshedProject =
+              rows.find((entry) => entry.name === current.project?.name) ?? null;
+            return { ...current, project: refreshedProject };
+          });
+          setDetailTick((tick) => tick + 1);
+          setJobsTick((tick) => tick + 1);
+        })
+        .catch((caught: unknown) => {
+          recordError(caught);
+        });
+    },
+    [token, recordError],
   );
 
   const handleDataImported = useCallback((projectName: string) => {
@@ -821,7 +972,7 @@ export default function App() {
       setNotice("已停止在线试聊释放显存，正在重新启动训练…");
       await runAutoPipeline(projectName, "train");
     } catch (caught) {
-      setError(errorText(caught));
+      recordError(caught);
     } finally {
       setStoppingPlayground(false);
     }
@@ -852,7 +1003,7 @@ export default function App() {
           action,
         });
       }
-      setError(errorText(caught));
+      recordError(caught);
     } finally {
       setBusy(null);
     }
@@ -869,7 +1020,7 @@ export default function App() {
       setNotice("已停止在线试聊释放显存，正在重新启动训练…");
       await runAction(retryAction);
     } catch (caught) {
-      setError(errorText(caught));
+      recordError(caught);
     } finally {
       setStoppingPlayground(false);
     }
@@ -886,7 +1037,7 @@ export default function App() {
       setNotice(`已停止 ${job.id}${!isSimple && result.cli ? `（${result.cli}）` : ""}`);
       await reloadJobs(summary.name);
     } catch (caught) {
-      setError(errorText(caught));
+      recordError(caught);
     } finally {
       setBusy(null);
     }
@@ -902,7 +1053,7 @@ export default function App() {
       setDeployResult(result);
       if (result.accepted) setJobsTick((tick) => tick + 1);
     } catch (caught) {
-      setError(errorText(caught));
+      recordError(caught);
     } finally {
       setDeployBusy(false);
     }
@@ -1175,7 +1326,14 @@ export default function App() {
             {deployResult.checks.map((check) => (
               <li key={check.code}>
                 <span className="mono">{check.code}</span>{" "}
-                {check.ok === false ? "✗" : check.ok === true ? "✓" : "—"} {check.message}
+                {check.ok === false ? (
+                      <XCircleIcon size={14} className="check-icon-bad" />
+                    ) : check.ok === true ? (
+                      <CheckCircleIcon size={14} className="check-icon-ok" />
+                    ) : (
+                      "—"
+                    )}{" "}
+                    {check.message}
               </li>
             ))}
           </ul>
@@ -1566,7 +1724,14 @@ export default function App() {
                 {activeAuto.deployChecks.map((check) => (
                   <li key={check.code}>
                     <span className="mono">{check.code}</span>{" "}
-                    {check.ok === false ? "✗" : check.ok === true ? "✓" : "—"} {check.message}
+                    {check.ok === false ? (
+                      <XCircleIcon size={14} className="check-icon-bad" />
+                    ) : check.ok === true ? (
+                      <CheckCircleIcon size={14} className="check-icon-ok" />
+                    ) : (
+                      "—"
+                    )}{" "}
+                    {check.message}
                   </li>
                 ))}
               </ul>
@@ -1638,6 +1803,37 @@ export default function App() {
     );
   }
 
+  function renderExportStepCard(projectName: string) {
+    return (
+      <section className="card">
+        <div className="export-card-head">
+          <DownloadIcon size={16} />
+          <h3>导出独立工程与可用模型</h3>
+        </div>
+        <p className="muted">
+          当前版本（M1-B）已支持通过命令行校验独立训练工程与导出模型权重；Web 一键 GGUF / Ollama 导出将在后续版本（M1-E）开放。
+        </p>
+        <div className="export-cli-list">
+          <div className="export-cli-item">
+            <span className="small muted">1. 验收工程可脱离平台独立运行（G1–G5）</span>
+            <code className="cli">ftflow verify {projectName} --standalone</code>
+          </div>
+          <div className="export-cli-item">
+            <span className="small muted">2. 导出精简训练工程代码包（不含大体积数据与权重）</span>
+            <code className="cli">ftflow export {projectName} --to &lt;dir&gt;</code>
+          </div>
+          <div className="export-cli-item">
+            <span className="small muted">3. 导出合并权重 / GGUF / Ollama 模型</span>
+            <code className="cli">ftflow model export {projectName} --format merged</code>
+          </div>
+        </div>
+        <p className="banner export-note small">
+          提示：导出前可先在侧栏工程管理（滑块图标）中查看磁盘分布或清理多余历史 checkpoint；如需在浏览器中立即试聊对比，请回到第 4 步「评测验证」。
+        </p>
+      </section>
+    );
+  }
+
   function renderEmptyState() {
     return (
       <>
@@ -1647,7 +1843,7 @@ export default function App() {
           </h2>
           <p className="muted">
             {projects.length === 0
-              ? "无需命令行：填写任务目标 → 拖入本地 CSV/JSONL 数据并映射列 → 一键按推荐训练 → 在线对比基座与微调效果。"
+              ? "无需命令行：准备本地数据 → 选型推荐配置 → 启动训练与监控 → 评测验证与导出使用。"
               : "从左侧选择一个已有工程，或点击下方新建一个微调任务。"}
           </p>
           <div className="row-actions empty-actions">
@@ -1656,10 +1852,14 @@ export default function App() {
               className="primary-btn cta-btn"
               onClick={() => openNewProjectModal()}
             >
-              + 新建微调任务
+              <PlusIcon size={14} />
+              <span>新建微调任务</span>
             </button>
             <button type="button" onClick={() => setView("chat")}>
-              进入对话工作流
+              进入 AI 助手
+            </button>
+            <button type="button" onClick={() => setView("home")}>
+              返回首页试用示例
             </button>
           </div>
           {!isSimple ? (
@@ -1682,19 +1882,31 @@ export default function App() {
     );
   }
 
-  function renderWorkspaceView() {
+  function renderTopFeedback() {
+    const errAction = quickActionForError(error, setView);
     return (
       <>
-        {error ? (
-          <p className="banner" style={{ color: "var(--bad)" }}>
-            {error}
-          </p>
+        {error !== null ? (
+          <FriendlyErrorBanner
+            error={error}
+            actionLabel={errAction.actionLabel}
+            onAction={errAction.onAction}
+          />
         ) : null}
-        {notice ? (
-          <p className="banner" style={{ color: "var(--ok)" }}>
-            {notice}
-          </p>
-        ) : null}
+        {notice ? <p className="banner banner-ok">{notice}</p> : null}
+      </>
+    );
+  }
+
+  function renderWorkspaceView() {
+    const activeTitle = summary ? projectDisplayName(summary) : "";
+    const showInlineSlug = Boolean(
+      summary && !isSimple && summary.display_name && summary.display_name !== summary.name,
+    );
+
+    return (
+      <>
+        {renderTopFeedback()}
 
         {!isSimple ? renderRemoteTargetsCard() : null}
 
@@ -1704,7 +1916,7 @@ export default function App() {
           <>
             <div className="simple-header">
               <div>
-                <h1>{summary.name}</h1>
+                <h1>{activeTitle}</h1>
                 <p className="muted">
                   模型 <span className="mono">{spec?.model.id || "—"}</span> · 方式{" "}
                   <span>{step ? `${step.method}` : "—"}</span>
@@ -1721,34 +1933,16 @@ export default function App() {
 
             {renderAutoPipelineBar(summary.name)}
 
-            <nav className="stepper" aria-label="4 步微调主线">
-              <a className="step-pill" href="#step-1">
-                <span className="step-num">1</span> 选型推荐
-              </a>
-              <a className="step-pill" href="#step-2">
-                <span className="step-num">2</span> 上传与构建数据
-              </a>
-              <a className="step-pill" href="#step-3">
-                <span className="step-num">3</span> 一键训练与监控
-              </a>
-              <a className="step-pill" href="#step-4">
-                <span className="step-num">4</span> 评测与在线试聊
-              </a>
+            <nav className="stepper step-rail" aria-label="5 步微调主线">
+              {NATURAL_STEPS.map((item) => (
+                <a key={item.id} className="step-pill" href={`#step-${item.number}`}>
+                  <span className="step-num">{item.number}</span> {item.label}
+                </a>
+              ))}
             </nav>
 
             <div id="step-1" className="step-block">
-              <h2 className="step-title">第 1 步 · 选型推荐</h2>
-              <RecommendCard
-                key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
-                token={token}
-                name={summary.name}
-                target={recommendTarget}
-                onApplied={() => setDetailTick((tick) => tick + 1)}
-              />
-            </div>
-
-            <div id="step-2" className="step-block">
-              <h2 className="step-title">第 2 步 · 上传与构建数据</h2>
+              <h2 className="step-title">第 1 步 · 准备数据</h2>
               <section className="card">
                 <h3>准备与构建训练数据</h3>
                 <p className="muted">
@@ -1785,8 +1979,19 @@ export default function App() {
               />
             </div>
 
+            <div id="step-2" className="step-block">
+              <h2 className="step-title">第 2 步 · 选型配置</h2>
+              <RecommendCard
+                key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
+                token={token}
+                name={summary.name}
+                target={recommendTarget}
+                onApplied={() => setDetailTick((tick) => tick + 1)}
+              />
+            </div>
+
             <div id="step-3" className="step-block">
-              <h2 className="step-title">第 3 步 · 一键训练与监控</h2>
+              <h2 className="step-title">第 3 步 · 训练监控</h2>
               <section className="card">
                 <h3>启动微调</h3>
                 {targets.length > 0 ? (
@@ -1828,7 +2033,7 @@ export default function App() {
             </div>
 
             <div id="step-4" className="step-block">
-              <h2 className="step-title">第 4 步 · 评测对比与在线试聊</h2>
+              <h2 className="step-title">第 4 步 · 评测验证</h2>
               <DataReports
                 name={summary.name}
                 token={token}
@@ -1843,6 +2048,11 @@ export default function App() {
                 simpleMode={true}
                 onStatusChange={handlePlaygroundStatusChange}
               />
+            </div>
+
+            <div id="step-5" className="step-block">
+              <h2 className="step-title">第 5 步 · 导出使用</h2>
+              {renderExportStepCard(summary.name)}
             </div>
 
             <details
@@ -1891,7 +2101,12 @@ export default function App() {
           </>
         ) : (
           <>
-            <h1>{summary.name}</h1>
+            <h1>
+              {activeTitle}
+              {showInlineSlug ? (
+                <span className="project-slug-inline mono">{summary.name}</span>
+              ) : null}
+            </h1>
             <p className="banner">
               {health?.root ? `控制面根目录 ${health.root} · ` : ""}
               启动/停止会创建真实任务；危险操作请先在 CLI 里确认参数
@@ -1982,6 +2197,7 @@ export default function App() {
               simpleMode={false}
               onStatusChange={handlePlaygroundStatusChange}
             />
+            {renderExportStepCard(summary.name)}
             {renderDistillCard(summary.name)}
             {renderSpecValidationCard()}
             {renderJobsCard(summary.name, false)}
@@ -1998,7 +2214,7 @@ export default function App() {
       <>
         <div className="simple-header">
           <div>
-            <h1>在线对比试聊 · {summary.name}</h1>
+            <h1>在线对比试聊 · {projectDisplayName(summary)}</h1>
             <p className="muted">
               模型 <span className="mono">{spec?.model.id || "—"}</span>
               {summary.goal ? ` · ${summary.goal}` : ""}
@@ -2020,12 +2236,45 @@ export default function App() {
 
   function renderActiveView() {
     switch (view) {
+      case "home":
+        return (
+          <>
+            {renderTopFeedback()}
+            <HomeView
+              projects={projects}
+              token={token}
+              isSimple={isSimple}
+              onStartWithData={openNewProjectModal}
+              onStartWithIdea={() => setView("chat")}
+              onTutorialCreated={handleTutorialCreated}
+              onOpenProject={handleSelectProject}
+            />
+          </>
+        );
       case "workspace":
         return renderWorkspaceView();
       case "playground":
         return renderPlaygroundView();
       case "chat":
         return <ChatView token={token} simpleMode={isSimple} />;
+      case "doctor":
+        return (
+          <DoctorPanel
+            token={token}
+            runningJobsCount={runningJobsCount}
+            targetOptions={targets.map((entry) => entry.alias)}
+            onClose={() => setView("home")}
+          />
+        );
+      case "settings":
+        return (
+          <SettingsPanel
+            token={token}
+            authRequired={health?.auth_required === true}
+            onTokenChange={updateToken}
+            onClose={() => setView("home")}
+          />
+        );
       default:
         return assertNever(view);
     }
@@ -2033,98 +2282,33 @@ export default function App() {
 
   return (
     <>
-      <header className="topbar">
-        <div className="brand">
-          ftflow
-          <small>控制面</small>
-        </div>
-        <div className="spacer" />
-        <span className={`dot ${health?.ok ? "ok" : "bad"}`} />
-        <span className="muted mono">{health ? `v${health.version}` : "未连接"}</span>
-        <input
-          className="token"
-          placeholder="token（可选）"
-          value={token}
-          onChange={(event) => updateToken(event.target.value)}
-        />
-        <button onClick={() => void refresh()} disabled={loading}>
-          {loading ? "刷新中…" : "刷新"}
-        </button>
-      </header>
+      <TopBar
+        view={view}
+        onNavigate={setView}
+        health={health}
+        lastAuthStatus={lastAuthStatus}
+        theme={theme}
+        onToggleTheme={() => setTheme((prev) => nextTheme(prev))}
+        uiMode={uiMode}
+        onChangeUiMode={updateUiMode}
+        token={token}
+        onTokenChange={updateToken}
+        loading={loading}
+        onRefresh={() => void refresh()}
+      />
 
       <div className="layout">
-        <aside className="sidebar">
-          <div className="sidebar-head">
-            <h2>工程</h2>
-            <button
-              type="button"
-              className="primary-btn sidebar-new-btn"
-              onClick={() => openNewProjectModal()}
-            >
-              + 新建微调任务
-            </button>
-          </div>
-          {projects.length === 0 ? (
-            <p className="muted small">
-              {isSimple
-                ? "还没有工程，点击上方「+ 新建微调任务」开始，或切到「对话工作流」。"
-                : "还没有工程。点击上方「+ 新建微调任务」，或在终端运行 `ftflow new <name>`。"}
-            </p>
-          ) : (
-            projects.map((entry) => (
-              <button
-                key={entry.name}
-                className={`project-item ${entry.name === selected ? "active" : ""}`}
-                onClick={() => setSelected(entry.name)}
-              >
-                <span className={entry.valid ? "dot ok" : "dot bad"} />
-                <span className="project-name">{entry.name}</span>
-                <span className="spacer" />
-                <span className={`badge ${entry.valid ? "ok" : "bad"}`}>
-                  {entry.valid ? (isSimple ? "就绪" : "valid") : `异常 (${entry.error_count})`}
-                </span>
-              </button>
-            ))
-          )}
-        </aside>
+        <Sidebar
+          projects={projects}
+          selected={selected}
+          isSimple={isSimple}
+          onSelectProject={handleSelectProject}
+          onNewProject={openNewProjectModal}
+          onManageProject={(project) => openManageModal(project, "rename")}
+          onOpenTrash={openTrashModal}
+        />
 
         <main className={`content ${isSimple ? "mode-simple" : "mode-developer"}`}>
-          <div className="chips view-tabs">
-            <button
-              className={`chip ${view === "workspace" ? "active" : ""}`}
-              onClick={() => setView("workspace")}
-            >
-              工程工作台
-            </button>
-            <button
-              className={`chip ${view === "playground" ? "active" : ""}`}
-              onClick={() => setView("playground")}
-            >
-              在线试聊
-            </button>
-            <button
-              className={`chip ${view === "chat" ? "active" : ""}`}
-              onClick={() => setView("chat")}
-            >
-              对话工作流
-            </button>
-            <span className="spacer" />
-            <div className="mode-toggle" role="group" aria-label="界面模式">
-              <button
-                className={`chip ${isSimple ? "active" : ""}`}
-                onClick={() => updateUiMode("simple")}
-              >
-                简洁模式
-              </button>
-              <button
-                className={`chip ${!isSimple ? "active" : ""}`}
-                onClick={() => updateUiMode("developer")}
-              >
-                开发者模式
-              </button>
-            </div>
-          </div>
-
           {renderActiveView()}
         </main>
       </div>
@@ -2138,6 +2322,16 @@ export default function App() {
           onProjectCreated={handleProjectCreated}
           onDataImported={handleDataImported}
           onClose={handleModalClose}
+        />
+      ) : null}
+
+      {manageModal.open ? (
+        <ProjectManageModal
+          token={token}
+          project={manageModal.project}
+          initialTab={manageModal.initialTab}
+          onChanged={handleProjectManaged}
+          onClose={() => setManageModal({ open: false })}
         />
       ) : null}
     </>

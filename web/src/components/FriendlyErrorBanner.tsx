@@ -5,10 +5,17 @@ import { AlertTriangleIcon } from "./Icons";
 export type FriendlyErrorBannerProps = {
   error: unknown;
   className?: string;
+  actionLabel?: string;
+  onAction?: () => void;
 };
 
-/** 三段式友好错误横幅：白话标题 + 可执行建议 + 可折叠原始技术详情（errorText）。 */
-export function FriendlyErrorBanner({ error, className }: FriendlyErrorBannerProps) {
+/** 三段式友好错误横幅：白话标题 + 可执行建议/快捷跳转 + 可折叠原始技术详情（errorText）。 */
+export function FriendlyErrorBanner({
+  error,
+  className,
+  actionLabel,
+  onAction,
+}: FriendlyErrorBannerProps) {
   const status = error instanceof ApiError ? error.status : null;
   const detail = error instanceof ApiError ? error.detail : errorText(error);
   const hint = error instanceof ApiError ? error.hint : null;
@@ -23,6 +30,13 @@ export function FriendlyErrorBanner({ error, className }: FriendlyErrorBannerPro
         <p className="friendly-error-title">{friendly.title}</p>
       </div>
       <p className="friendly-error-suggestion">{friendly.suggestion}</p>
+      {actionLabel && onAction ? (
+        <div className="friendly-error-actions">
+          <button type="button" onClick={onAction}>
+            {actionLabel}
+          </button>
+        </div>
+      ) : null}
       <details className="friendly-error-details">
         <summary>查看技术详情</summary>
         <pre className="friendly-error-raw">{errorText(error)}</pre>
