@@ -19,6 +19,7 @@ import {
   type ConversationSummary,
 } from "../lib/api";
 import { CHAT_TERMINAL_STATES, openConversationEvents } from "../lib/chat";
+import { shouldReloadCreatedConversation } from "../lib/m1a_fixes";
 
 /** 卡片决策的本地视图：服务端在会话详情里给审批当前状态表（approvals），
  *  打开会话时 seed 进来；本次会话内的新决策与 409 approval-decided 兜底
@@ -607,9 +608,16 @@ export default function ChatView({
       setError(null);
       try {
         const result = await createConversation(token, text, title, newIdempotencyKey());
-        setConversation(result.conversation);
-        setMessages([result.message]);
-        setDecided({});
+        if (shouldReloadCreatedConversation(result.conversation.state, CHAT_TERMINAL_STATES)) {
+          const detail = await getConversation(token, result.conversation.id, 0);
+          setConversation(detail.conversation);
+          setMessages(sortMessages(detail.messages));
+          setDecided(decisionsFromDetail(detail));
+        } else {
+          setConversation(result.conversation);
+          setMessages([result.message]);
+          setDecided({});
+        }
         setStreamLost(false);
         localStorage.setItem(LAST_CID_KEY, result.conversation.id);
         return true;

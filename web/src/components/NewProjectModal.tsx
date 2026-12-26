@@ -12,6 +12,7 @@ import {
   type ImportUploadedDataResult,
   type UploadDataResult,
 } from "../lib/api";
+import { toApiProjectMethod } from "../lib/m1a_fixes";
 
 const PROJECT_NAME_RE = /^[a-z][a-z0-9-]{1,38}$/;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
@@ -118,7 +119,7 @@ export function NewProjectModal({
   const [nameTouched, setNameTouched] = useState(false);
   const [goalInput, setGoalInput] = useState("");
   const [baseModelInput, setBaseModelInput] = useState("");
-  const [method, setMethod] = useState<CreateProjectMethod>("qlora");
+  const [method, setMethod] = useState<"auto" | CreateProjectMethod>("auto");
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [createdCli, setCreatedCli] = useState<string | null>(null);
@@ -166,7 +167,7 @@ export function NewProjectModal({
       goal: goalInput.trim() || null,
       base_model: baseModelInput.trim() || null,
       task: "sft" as const,
-      method,
+      method: toApiProjectMethod(method),
     };
     const signature = JSON.stringify(payload);
     if (!createKeyRef.current || createKeyRef.current.signature !== signature) {
@@ -395,15 +396,18 @@ export function NewProjectModal({
                 value={method}
                 onChange={(event) => {
                   const val = event.target.value;
-                  if (val === "lora" || val === "qlora" || val === "full") setMethod(val);
+                  if (val === "auto" || val === "lora" || val === "qlora" || val === "full") {
+                    setMethod(val);
+                  }
                 }}
                 disabled={createBusy}
               >
-                <option value="qlora">QLoRA（推荐，显存占用最低）</option>
+                <option value="auto">自动探测（推荐）</option>
+                <option value="qlora">QLoRA（显存占用最低）</option>
                 <option value="lora">LoRA（标准低秩微调）</option>
                 <option value="full">Full（全参数微调，需大显存）</option>
               </select>
-              <span className="field-hint">默认 SFT 监督微调，小白建议保持 QLoRA。</span>
+              <span className="field-hint">默认 SFT 监督微调，建议保持自动探测，按硬件自动选型。</span>
             </div>
           </div>
 

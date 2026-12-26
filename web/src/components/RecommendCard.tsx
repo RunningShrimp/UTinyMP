@@ -8,8 +8,8 @@ import {
 } from "../lib/api";
 
 // 只读推荐卡（11a / 06-product §4 原则 7 D5 增量）：主选 + 备选与警告 + 应用推荐。
-// 可编辑训练表单归 11c：本组件只读展示，target/onApplied 是留给父级的扩展位，
-// method/基座的换选不在这里做（03-selector §4：GUI 默认值取同一推荐接口）。
+// 可编辑训练表单归 11c：本组件只读展示，target/onApplied 是留给父级的扩展位；
+// 「应用推荐」会同步写回 model.id / method / precision / lora / efficiency / 超参（含 scheduler、warmup_ratio）。
 type RecommendCardProps = {
   token: string;
   name: string;
@@ -90,7 +90,7 @@ export function RecommendCard({ token, name, target, onApplied }: RecommendCardP
       <h3>选型推荐</h3>
       <p className="muted small">
         按目标机硬件画像与数据画像出推荐（03-selector §5）；「应用推荐」把
-        method/precision/lora/efficiency/超参写进 project.yaml，基座换选请走对话流或手改。
+        model.id/method/precision/lora/efficiency/超参（含 scheduler、warmup_ratio）写进 project.yaml。
       </p>
       {error ? (
         <p className="banner" style={{ color: "var(--bad)" }}>
@@ -123,18 +123,22 @@ export function RecommendCard({ token, name, target, onApplied }: RecommendCardP
           </p>
           <ChoiceSummary choice={choice} />
           {recommend.alternatives.length > 0 ? (
-            <ul className="errors">
-              {recommend.alternatives.map((note) => (
-                <li key={note.message}>{note.message}</li>
-              ))}
-            </ul>
+            <div className="banner">
+              <ul className="warn-list">
+                {recommend.alternatives.map((note) => (
+                  <li key={note.message}>{note.message}</li>
+                ))}
+              </ul>
+            </div>
           ) : null}
           {recommend.warnings.length > 0 ? (
-            <ul className="errors">
-              {recommend.warnings.map((note) => (
-                <li key={note.message}>警告：{note.message}</li>
-              ))}
-            </ul>
+            <div className="notice">
+              <ul className="warn-list">
+                {recommend.warnings.map((note) => (
+                  <li key={note.message}>警告：{note.message}</li>
+                ))}
+              </ul>
+            </div>
           ) : null}
           <div className="actions">
             <div className="action">
@@ -149,18 +153,20 @@ export function RecommendCard({ token, name, target, onApplied }: RecommendCardP
             </div>
           </div>
           {recommend.applied && recommend.spec_diff ? (
-            <ul className="errors">
-              {recommend.spec_diff.changes.length === 0 ? (
-                <li>本次应用没有产生变化（Spec 已是推荐值）。</li>
-              ) : (
-                recommend.spec_diff.changes.map((change) => (
-                  <li key={change.loc}>
-                    <span className="mono">{change.loc}</span>：{String(change.old)} →{" "}
-                    {String(change.new)}
-                  </li>
-                ))
-              )}
-            </ul>
+            <div className="banner ok-banner">
+              <ul className="warn-list">
+                {recommend.spec_diff.changes.length === 0 ? (
+                  <li>本次应用没有产生变化（Spec 已是推荐值）。</li>
+                ) : (
+                  recommend.spec_diff.changes.map((change) => (
+                    <li key={change.loc}>
+                      <span className="mono">{change.loc}</span>：{String(change.old)} →{" "}
+                      {String(change.new)}
+                    </li>
+                  ))
+                )}
+              </ul>
+            </div>
           ) : null}
         </>
       ) : null}

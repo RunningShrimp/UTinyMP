@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { EditOutcome } from "../lib/api";
 
 // 确认卡片（04-codegen §6 / D5）：diff 正文 + verify 结论（PASS/FAIL 分组）+
-// 确认 / 编辑后确认 / 拒绝。「编辑后确认」= 在文本域直接改目标内容再提交
+// 确认并校验保存 / 拒绝。可在文本域直接改目标内容后点「确认并校验保存」提交
 // apply——落盘一律走后端 apply_edit（每次保存即完整 verify，verify 不过回滚）。
 type EditConfirmCardProps = {
   path: string;
@@ -158,7 +158,7 @@ export function EditConfirmCard({
         ))}
       </pre>
       <label className="muted small">
-        编辑后确认：直接改下面的目标内容，再点「编辑后确认」提交。
+        编辑内容：直接改下面的目标内容，再点「确认并校验保存」提交。
         <textarea
           className="edit-editor"
           value={draft}
@@ -168,10 +168,7 @@ export function EditConfirmCard({
       </label>
       <div className="chat-card-actions">
         <button onClick={() => onConfirm(draft)} disabled={busy || !edited}>
-          确认（提交当前内容）
-        </button>
-        <button onClick={() => onConfirm(draft)} disabled={busy || !edited}>
-          编辑后确认
+          确认并校验保存
         </button>
         <button className="danger" onClick={onReject} disabled={busy}>
           拒绝

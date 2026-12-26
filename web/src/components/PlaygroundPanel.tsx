@@ -12,6 +12,7 @@ import {
   type PlaygroundCompareResult,
   type PlaygroundStatus,
 } from "../lib/api";
+import { resolvePlaygroundPhase } from "../lib/m1a_fixes";
 
 const DEFAULT_IDLE_TIMEOUT_S = 900;
 const START_POLL_INTERVAL_MS = 2000;
@@ -107,6 +108,9 @@ export function PlaygroundPanel({
 
   const pollTimerRef = useRef<number | null>(null);
   const epochRef = useRef(0);
+  const pollEpochRef = useRef(0);
+  const phaseRef = useRef<PlaygroundPhase>("loading");
+  phaseRef.current = phase;
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
 
@@ -120,33 +124,32 @@ export function PlaygroundPanel({
   const refreshStatus = useCallback(
     async (silent = false): Promise<PlaygroundStatus | null> => {
       const epoch = epochRef.current;
+      const pollEpoch = (pollEpochRef.current += 1);
       if (!silent) {
         setBusyAction("refresh");
         setError(null);
       }
       try {
         const next = await getPlaygroundStatus(name, token);
-        if (epochRef.current !== epoch) return null;
+        if (epochRef.current !== epoch || pollEpochRef.current !== pollEpoch) return null;
         setStatus(next);
-        if (next.running && next.ready) {
-          setPhase("running");
+        const nextPhase = resolvePlaygroundPhase(phaseRef.current, next, silent);
+        phaseRef.current = nextPhase;
+        setPhase(nextPhase);
+        if (nextPhase === "running") {
           setLastActivityAt((prev) => prev ?? Date.now());
           onStatusChangeRef.current?.(true);
-        } else if (next.running) {
-          setPhase("starting");
-          onStatusChangeRef.current?.(true);
+        } else if (nextPhase === "starting") {
+          if (next.running) onStatusChangeRef.current?.(true);
         } else {
-          setPhase((prev) => {
-            if (prev === "starting") return "starting";
-            setLastActivityAt(null);
-            onStatusChangeRef.current?.(false);
-            return "stopped";
-          });
+          setLastActivityAt(null);
+          onStatusChangeRef.current?.(false);
         }
         return next;
       } catch (caught) {
-        if (epochRef.current !== epoch) return null;
+        if (epochRef.current !== epoch || pollEpochRef.current !== pollEpoch) return null;
         if (!silent) setError(formatPlaygroundError(caught, "status"));
+        phaseRef.current = "stopped";
         setPhase("stopped");
         return null;
       } finally {
@@ -192,6 +195,7 @@ export function PlaygroundPanel({
   // 切换工程时清空历史与轮询并重新拉取状态。
   useEffect(() => {
     epochRef.current += 1;
+    pollEpochRef.current += 1;
     const epoch = epochRef.current;
     clearPollTimer();
     setHistory([]);
@@ -227,6 +231,7 @@ export function PlaygroundPanel({
       });
     return () => {
       epochRef.current += 1;
+      pollEpochRef.current += 1;
       clearPollTimer();
     };
   }, [name, token, clearPollTimer, pollUntilReady]);
@@ -262,6 +267,7 @@ export function PlaygroundPanel({
 
   async function handleStart(): Promise<void> {
     clearPollTimer();
+    pollEpochRef.current += 1;
     const epoch = epochRef.current;
     setBusyAction("start");
     setError(null);
@@ -302,6 +308,7 @@ export function PlaygroundPanel({
   async function handleStop(): Promise<void> {
     clearPollTimer();
     epochRef.current += 1;
+    pollEpochRef.current += 1;
     const epoch = epochRef.current;
     setBusyAction("stop");
     setError(null);

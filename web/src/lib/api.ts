@@ -2175,7 +2175,7 @@ export type CreateProjectPayload = {
   goal?: string | null;
   base_model?: string | null;
   task?: "sft";
-  method?: CreateProjectMethod;
+  method?: CreateProjectMethod | null;
 };
 
 export type CreateProjectResult = {
