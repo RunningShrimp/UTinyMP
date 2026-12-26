@@ -9,7 +9,7 @@ import {
 
 // 只读推荐卡（11a / 06-product §4 原则 7 D5 增量）：主选 + 备选与警告 + 应用推荐。
 // 可编辑训练表单归 11c：本组件只读展示，target/onApplied 是留给父级的扩展位；
-// 「应用推荐」会同步写回 model.id / method / precision / lora / efficiency / 超参（含 scheduler、warmup_ratio）。
+// 「应用推荐」会同步写回 model.id / target / method / precision / lora / efficiency / backend_options.cutoff_len / 超参（含 scheduler、warmup_ratio）。
 type RecommendCardProps = {
   token: string;
   name: string;
@@ -90,7 +90,7 @@ export function RecommendCard({ token, name, target, onApplied }: RecommendCardP
       <h3>选型推荐</h3>
       <p className="muted small">
         按目标机硬件画像与数据画像出推荐（03-selector §5）；「应用推荐」把
-        model.id/method/precision/lora/efficiency/超参（含 scheduler、warmup_ratio）写进 project.yaml。
+        model.id/target/method/precision/lora/efficiency/backend_options.cutoff_len/超参（含 scheduler、warmup_ratio）写进 project.yaml。
       </p>
       {error ? (
         <p className="banner" style={{ color: "var(--bad)" }}>
