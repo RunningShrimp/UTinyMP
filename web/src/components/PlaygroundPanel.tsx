@@ -212,12 +212,8 @@ export function PlaygroundPanel({
         onStatusChangeRef.current?.(false);
         return null;
       } finally {
-        if (
-          !silent &&
-          epochRef.current === epoch &&
-          refreshEpochRef.current === refreshEpoch
-        ) {
-          setBusyAction(null);
+        if (epochRef.current === epoch && refreshEpochRef.current === refreshEpoch) {
+          setBusyAction((prev) => (prev === "refresh" ? null : prev));
         }
       }
     },
