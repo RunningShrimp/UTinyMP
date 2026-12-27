@@ -26,15 +26,14 @@ import { RecommendCard } from "./components/RecommendCard";
 import { Sidebar } from "./components/Sidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { SynthDataWizard } from "./components/SynthDataWizard";
+import { TargetsPanel } from "./components/TargetsPanel";
 import { TopBar, type ActiveView, type UiMode } from "./components/TopBar";
 import ChatView from "./components/ChatView";
 import {
   ApiError,
   EXIT_CODE_CONCURRENT,
   EXIT_CODE_LEAK,
-  addTarget,
   deployProject,
-  deployTarget,
   errorText,
   fetchDistill,
   fetchDistillTraces,
@@ -42,17 +41,14 @@ import {
   fetchJobs,
   fetchProject,
   fetchProjects,
-  fetchTargetStatus,
   fetchTargets,
   newIdempotencyKey,
   planDistill,
-  removeTarget,
   startDistill,
   startPipeline,
   startRun,
   stopJob,
   stopPlayground,
-  testTarget,
   type DistillPlan,
   type DistillStatus,
   type DistillTrace,
@@ -65,7 +61,6 @@ import {
   type ProjectSummary,
   type Spec,
   type Target,
-  type TargetProbe,
 } from "./lib/api";
 import {
   NATURAL_STEPS,
@@ -411,12 +406,6 @@ export default function App() {
   const [traceSource, setTraceSource] = useState("");
   const [distillBusy, setDistillBusy] = useState(false);
   const [targets, setTargets] = useState<Target[]>([]);
-  const [targetForm, setTargetForm] = useState({ alias: "", host: "", user: "", port: "22" });
-  const [targetBusy, setTargetBusy] = useState<string | null>(null);
-  const [targetNote, setTargetNote] = useState<string | null>(null);
-  const [targetProbe, setTargetProbe] = useState<TargetProbe | null>(null);
-  const [targetNeedsKey, setTargetNeedsKey] = useState<string | null>(null);
-  const [targetHint, setTargetHint] = useState<string | null>(null);
   // PERF-09：detailTick 仅在 Spec/数据变化时递增；jobsTick 仅供任务轮询使用。
   const [detailTick, setDetailTick] = useState(0);
   const [jobsTick, setJobsTick] = useState(0);
@@ -1203,234 +1192,20 @@ export default function App() {
     }
   }
 
-  async function handleAddTarget(): Promise<void> {
-    setTargetBusy("add");
-    setTargetNote(null);
-    setTargetNeedsKey(null);
-    setTargetHint(null);
-    try {
-      const alias = targetForm.alias.trim();
-      const host = targetForm.host.trim();
-      const user = targetForm.user.trim();
-      const port = Number(targetForm.port);
-      if (!alias || !host || !user) {
-        throw new Error("别名、主机与用户名都要填");
-      }
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        throw new Error("端口要在 1–65535");
-      }
-      const created = await addTarget(token, { alias, host, user, port });
-      setTargets((rows) => [...rows, created].sort((a, b) => a.alias.localeCompare(b.alias)));
-      setTargetForm({ alias: "", host: "", user: "", port: "22" });
-      setTargetNote(`已登记 ${created.alias}；下一步点「测试」确认能连上`);
-    } catch (caught) {
-      setTargetNote(errorText(caught));
-    } finally {
-      setTargetBusy(null);
-    }
-  }
-
-  async function handleTestTarget(alias: string, acceptNewHostKey = false): Promise<void> {
-    setTargetBusy(`test:${alias}`);
-    setTargetNote(null);
-    try {
-      const probe = await testTarget(token, alias, acceptNewHostKey);
-      setTargetProbe(probe);
-      setTargetNeedsKey(null);
-      setTargetHint(null);
-      setTargetNote(null);
-    } catch (caught) {
-      setTargetProbe(null);
-      const message = caught instanceof ApiError ? caught.detail : errorText(caught);
-      // 指纹错误按 type 分族：unconfirmed（首次连接）可确认重试；mismatch（指纹变了）无条件拒绝。
-      setTargetNeedsKey(
-        caught instanceof ApiError && caught.type === "urn:ftflow:error:host-key-unconfirmed"
-          ? alias
-          : null,
-      );
-      setTargetHint(caught instanceof ApiError ? caught.hint : null);
-      setTargetNote(message);
-    } finally {
-      setTargetBusy(null);
-    }
-  }
-
-  async function handleTargetStatus(alias: string): Promise<void> {
-    setTargetBusy(`status:${alias}`);
-    setTargetNote(null);
-    setTargetNeedsKey(null);
-    setTargetHint(null);
-    try {
-      const status = await fetchTargetStatus(token, alias);
-      const state = status.running
-        ? `running pid=${status.pid} port=${status.port} v${status.version ?? "?"}`
-        : status.installed
-          ? "已安装但没在跑"
-          : "未安装";
-      setTargetNote(`${alias}：${state}`);
-    } catch (caught) {
-      setTargetNote(errorText(caught));
-    } finally {
-      setTargetBusy(null);
-    }
-  }
-
-  async function handleDeployTarget(alias: string): Promise<void> {
-    setTargetBusy(`deploy:${alias}`);
-    setTargetNote(null);
-    setTargetNeedsKey(null);
-    setTargetHint(null);
-    try {
-      const result = await deployTarget(token, alias, { python: null, unit: "auto", force: false });
-      setTargetNote(
-        `${alias}：${result.status}（${result.action}）` +
-          (result.pid ? ` pid=${result.pid}` : "") +
-          (result.port ? ` port=${result.port}` : "") +
-          (result.unit ? ` unit=${result.unit}` : ""),
-      );
-      await refresh();
-    } catch (caught) {
-      setTargetNote(errorText(caught));
-    } finally {
-      setTargetBusy(null);
-    }
-  }
-
-  async function handleRemoveTarget(alias: string): Promise<void> {
-    setTargetBusy(`remove:${alias}`);
-    setTargetNote(null);
-    setTargetNeedsKey(null);
-    setTargetHint(null);
-    try {
-      await removeTarget(token, alias);
-      setTargets((rows) => rows.filter((row) => row.alias !== alias));
-      if (deployPick === alias) setDeployPick(LOCAL_TARGET);
-      setTargetNote(`已删除 ${alias}（远端 agent 不会自动停，需要时手动 systemctl --user stop）`);
-    } catch (caught) {
-      setTargetNote(errorText(caught));
-    } finally {
-      setTargetBusy(null);
-    }
-  }
-
-  function renderRemoteTargetsCard() {
+  function renderTargetsNavCard() {
+    const countText =
+      targets.length > 0 ? `已登记 ${targets.length} 台远端算力。` : "尚未登记远端算力。";
     return (
       <section className="card">
-        <h3>远程目标</h3>
-        <p className="muted">
-          登记 SSH 主机 → 测试连通与环境 → 安装/升级远端 agent。安装会在目标机
-          <code> ~/.ftflow/agent </code>
-          下放代码，并按目标机是否有 systemd 决定常驻方式。
+        <h3>算力与云卡</h3>
+        <p className="muted small">
+          {countText}SSH 解析、免密引导、主机指纹确认与远端 agent 管理已独立为专门视图。
         </p>
-        <div className="target-form">
-          <input
-            placeholder="别名，如 linux101"
-            value={targetForm.alias}
-            onChange={(event) => setTargetForm({ ...targetForm, alias: event.target.value })}
-          />
-          <input
-            placeholder="主机或 IP"
-            value={targetForm.host}
-            onChange={(event) => setTargetForm({ ...targetForm, host: event.target.value })}
-          />
-          <input
-            placeholder="例如 ubuntu 或 root"
-            value={targetForm.user}
-            onChange={(event) => setTargetForm({ ...targetForm, user: event.target.value })}
-          />
-          <input
-            className="short"
-            placeholder="22"
-            value={targetForm.port}
-            onChange={(event) => setTargetForm({ ...targetForm, port: event.target.value })}
-          />
-          <button onClick={() => void handleAddTarget()} disabled={targetBusy !== null}>
-            {targetBusy === "add" ? "登记中…" : "登记"}
+        <div className="row-actions">
+          <button type="button" onClick={() => setView("targets")}>
+            去算力与云卡配置
           </button>
         </div>
-        {targetNote && !targetNeedsKey ? <p className="banner">{targetNote}</p> : null}
-        {targetNeedsKey ? (
-          <div className="notice error">
-            <p className="mono fingerprint">{targetNote}</p>
-            <p className="muted small">
-              {targetHint ??
-                "核对 SHA256 无误后再确认；确认后指纹钉住，之后变了直接拒绝（退出码 18）。"}
-            </p>
-            <button
-              onClick={() => void handleTestTarget(targetNeedsKey, true)}
-              disabled={targetBusy !== null}
-            >
-              确认指纹并重试
-            </button>
-          </div>
-        ) : null}
-        {targetProbe ? (
-          <p className="muted mono">
-            {targetProbe.alias} · {targetProbe.system} · python {targetProbe.python} · GPU{" "}
-            {targetProbe.gpu ?? "无"} · agent 目录{targetProbe.agentDirExists ? "存在" : "不存在"}
-          </p>
-        ) : null}
-        {targets.length === 0 ? (
-          <p className="muted">还没有登记远程目标。</p>
-        ) : (
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>别名</th>
-                  <th>地址</th>
-                  <th>agent</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {targets.map((entry) => {
-                  const rowBusy = targetBusy?.endsWith(`:${entry.alias}`) ?? false;
-                  return (
-                    <tr key={entry.alias}>
-                      <td className="mono">{entry.alias}</td>
-                      <td className="mono">
-                        {entry.user}@{entry.host}:{entry.port}
-                      </td>
-                      <td className="muted">
-                        {entry.version ? `${entry.version} · ${entry.unit ?? "nohup"}` : "未安装"}
-                      </td>
-                      <td>
-                        <div className="row-actions">
-                          <button
-                            onClick={() => void handleTestTarget(entry.alias)}
-                            disabled={rowBusy || targetBusy !== null}
-                          >
-                            测试
-                          </button>
-                          <button
-                            onClick={() => void handleTargetStatus(entry.alias)}
-                            disabled={rowBusy || targetBusy !== null}
-                          >
-                            状态
-                          </button>
-                          <button
-                            onClick={() => void handleDeployTarget(entry.alias)}
-                            disabled={rowBusy || targetBusy !== null}
-                          >
-                            {rowBusy ? "部署中…" : "安装/升级"}
-                          </button>
-                          <button
-                            className="danger"
-                            onClick={() => void handleRemoveTarget(entry.alias)}
-                            disabled={rowBusy || targetBusy !== null}
-                          >
-                            删除
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
       </section>
     );
   }
@@ -1933,7 +1708,21 @@ export default function App() {
             onToggle={(event) => setDevToolsOpen(event.currentTarget.open)}
           >
             <summary className="dev-tools-summary">开发者工具（远程服务器配置）</summary>
-            {devToolsOpen ? renderRemoteTargetsCard() : null}
+            {devToolsOpen ? (
+              <div className="dev-tools-body">
+                <p className="muted small">
+                  {targets.length > 0
+                    ? `已登记 ${targets.length} 台远端算力。`
+                    : "尚未登记远端算力。"}{" "}
+                  SSH 解析、免密引导、指纹确认与远端 agent 管理已迁移至独立视图。
+                </p>
+                <div className="row-actions">
+                  <button type="button" onClick={() => setView("targets")}>
+                    去算力与云卡配置
+                  </button>
+                </div>
+              </div>
+            ) : null}
           </details>
         ) : null}
       </>
@@ -1976,7 +1765,7 @@ export default function App() {
       <>
         {renderTopFeedback()}
 
-        {!isSimple ? renderRemoteTargetsCard() : null}
+        {!isSimple ? renderTargetsNavCard() : null}
 
         {!summary ? (
           renderEmptyState()
@@ -2246,7 +2035,7 @@ export default function App() {
                   ) : null}
                   {renderBasicInfoCard(summary)}
                   {renderSpecValidationCard()}
-                  {renderRemoteTargetsCard()}
+                  {renderTargetsNavCard()}
                   {renderPipelineCard()}
                   {renderDistillCard(summary.name)}
                   <DevExportCard
@@ -2462,6 +2251,17 @@ export default function App() {
         return renderWorkspaceView();
       case "playground":
         return renderPlaygroundView();
+      case "targets":
+        return (
+          <>
+            {renderTopFeedback()}
+            <TargetsPanel
+              token={token}
+              onTargetsChanged={refresh}
+              onAuthError={handleChildAuthError}
+            />
+          </>
+        );
       case "chat":
         return (
           <>

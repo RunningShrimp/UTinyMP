@@ -9,6 +9,7 @@ import {
   MessageSquareIcon,
   MoonIcon,
   RefreshIcon,
+  ServerIcon,
   SettingsIcon,
   SparklesIcon,
   StethoscopeIcon,
@@ -16,7 +17,14 @@ import {
 } from "./Icons";
 
 export type UiMode = "simple" | "developer";
-export type ActiveView = "home" | "workspace" | "playground" | "chat" | "doctor" | "settings";
+export type ActiveView =
+  | "home"
+  | "workspace"
+  | "playground"
+  | "targets"
+  | "chat"
+  | "doctor"
+  | "settings";
 
 export type TopBarProps = {
   view: ActiveView;
@@ -43,6 +51,7 @@ const NAV_ITEMS: ReadonlyArray<{ id: ActiveView; label: string }> = [
   { id: "chat", label: "AI 助手" },
   { id: "doctor", label: "环境体检" },
   { id: "settings", label: "设置中心" },
+  { id: "targets", label: "算力与云卡" },
 ];
 
 function renderNavIcon(id: ActiveView) {
@@ -53,6 +62,8 @@ function renderNavIcon(id: ActiveView) {
       return <CpuIcon size={14} />;
     case "playground":
       return <MessageSquareIcon size={14} />;
+    case "targets":
+      return <ServerIcon size={14} />;
     case "chat":
       return <SparklesIcon size={14} />;
     case "doctor":
