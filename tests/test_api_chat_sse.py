@@ -208,3 +208,28 @@ def test_stream_reconnect_last_event_id_backfills_gap_then_resumes_increment(
     assert all(frame_id > gap_ids[-1] for frame_id in inc_ids)  # 增量在补发游标之后
     appended = [data for name, _, data in inc_frames if name == "chat.message.appended"]
     assert [data["content"]["text"] for data in appended] == ["重连后的增量消息"]
+
+
+# --- ⑥ 重开会话（done -> clarifying）：历史终态事件不得提前收流 ------------------
+
+
+def test_reopened_conversation_replays_done_event_without_closing(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.api import routes_chat
+
+    monkeypatch.setattr(routes_chat, "LOG_PING_SECONDS", 0.2)
+    cid = _conversation_to_done(workspace)
+    chat.transition(workspace, cid, "clarifying", actor="human", reason="重开新回合")
+    _, terminal, cursor = routes_chat._collect_chat_events(workspace, cid, 0)
+    assert terminal is False
+    assert cursor > 0
+    chunks = _collect_first_chunks(app_module._stream_chat_events(workspace, cid, 0), 2)
+    replayed = _frames(chunks[0])
+    assert any(
+        name == "chat.state.changed" and data["to_state"] == "done"
+        for name, _, data in replayed
+    )
+    assert replayed[-1][0] == "chat.state.changed"
+    assert replayed[-1][2]["to_state"] == "clarifying"
+    assert chunks[1] == ": ping\n\n"

@@ -442,3 +442,427 @@ def test_approve_code_card_applies_immediately_via_api(workspace: Path) -> None:
     assert "<!-- api-approved -->" in (project_dir / "README.md").read_text(encoding="utf-8")
     decided = chat.get_approval(workspace, cid, card.approval_id)
     assert decided is not None and decided.decided_by == "gui"
+
+
+# --- ⑦ M2-C Task 4：详情扩展、审批目标覆写、建工程前流式上传与 DONE 续聊 --------
+
+
+def _to_staging_deploy_card(
+    root: Path, *, project: str = "demo", target: str = "local"
+) -> tuple[str, chat.ApprovalRecord]:
+    from ftflow.core.workspace import new_project
+
+    if not (root / "projects" / project / "project.yaml").is_file():
+        new_project(root, project, "工单分类", None)
+    conversation, _ = chat.create(root, "部署", "微调工单分类")
+    cid = conversation.id
+    for step in ("clarifying", "briefing", "approved"):
+        chat.transition(root, cid, step, actor="planner", reason="测试直达")
+    chat.transition(root, cid, "staging", actor="planner", project=project, reason="测试直达")
+    card = chat.create_approval(
+        root,
+        cid,
+        chat.ApprovalKind.DEPLOY.value,
+        {
+            "project": project,
+            "target": target,
+            "scope_key": f"deploy:{project}:{target}",
+            "preflight": [],
+        },
+        summary="部署审批测试卡",
+        expires_at="2099-01-01T00:00:00+00:00",
+    )
+    return cid, card
+
+
+def _create_app_with_map(
+    root: Path,
+    *,
+    list_targets: Any = None,
+    preflight_remote: Any = None,
+) -> Any:
+    app = create_app(root)
+    if list_targets is not None:
+        app.state.ctx.executors_map["list_targets"] = list_targets
+    if preflight_remote is not None:
+        app.state.ctx.executors_map["preflight_remote"] = preflight_remote
+    return app
+
+
+def test_detail_includes_canonical_approval_details_targets_and_seq(workspace: Path) -> None:
+    import sqlite3
+
+    cid, card = _to_briefing(workspace, VALID_BRIEF)
+    secret_path = str(workspace / "secret.key")
+    chat.create_approval(
+        workspace,
+        cid,
+        chat.ApprovalKind.DEPLOY.value,
+        {"project": "demo", "target": "gpu-1", "note": f"ref {secret_path}"},
+        summary="部署卡",
+        expires_at="2099-01-01T00:00:00+00:00",
+    )
+
+    def fake_targets(_root: Path) -> dict[str, Any]:
+        return {
+            "local": {"label": "假本机", "key": "/should/drop"},
+            "gpu-1": {
+                "host": f"root@{secret_path}",
+                "key": "/id_rsa",
+                "hardware": {"gpu_name": "RTX 4090", "key": "/nested/id_rsa"},
+            },
+        }
+
+    client = TestClient(_create_app_with_map(workspace, list_targets=fake_targets))
+    body = client.get(f"/api/conversations/{cid}").json()
+    assert body["approvals"][card.approval_id] == "pending"
+    assert set(body["approval_details"]) == set(body["approvals"])
+    detail_card = body["approval_details"][card.approval_id]
+    assert detail_card["approval_id"] == card.approval_id
+    assert detail_card["kind"] == "brief"
+    assert detail_card["status"] == "pending"
+    assert all(str(workspace) not in json.dumps(v) for v in body["approval_details"].values())
+    targets = body["targets"]
+    assert targets[0] == {"alias": "local", "label": "本机", "kind": "local"}
+    assert len(targets) == 2
+    assert targets[1]["alias"] == "gpu-1"
+    assert "key" not in targets[1]
+    assert "key" not in targets[1]["hardware"]
+    assert targets[1]["hardware"]["gpu_name"] == "RTX 4090"
+    assert str(workspace) not in targets[1]["host"]
+    latest = chat.latest_event_seq(workspace, cid)
+    assert body["last_event_seq"] == latest and latest > 0
+
+    def broken_targets(_root: Path) -> list[dict[str, Any]]:
+        raise RuntimeError("ssh config error")
+
+    fallback_client = TestClient(_create_app_with_map(workspace, list_targets=broken_targets))
+    assert fallback_client.get(f"/api/conversations/{cid}").json()["targets"] == [
+        {"alias": "local", "label": "本机", "kind": "local"}
+    ]
+    conn = sqlite3.connect(chat.store_path(workspace))
+    conn.execute("DELETE FROM chat_events WHERE conversation_id = ?", (cid,))
+    conn.commit()
+    conn.close()
+    assert client.get(f"/api/conversations/{cid}").json()["last_event_seq"] == 0
+
+
+def test_approval_target_override_validation_and_fingerprint_conflict(workspace: Path) -> None:
+    cid, card = _to_staging_deploy_card(workspace)
+    url = f"/api/conversations/{cid}/approvals/{card.approval_id}"
+    app = _create_app_with_map(
+        workspace,
+        list_targets=lambda _r: [{"alias": "gpu-1", "kind": "remote"}],
+        preflight_remote=lambda _r, _p, _t: [{"code": "REMOTE_OK", "ok": True, "message": "ok"}],
+    )
+    client = TestClient(app)
+    for bad in ("   ", "../bad", "a/b", "unknown-gpu"):
+        resp = client.post(
+            url,
+            json={"decision": "approve", "target": bad},
+            headers={"Idempotency-Key": "k-override-retry"},
+        )
+        assert resp.status_code == 422
+        assert chat.get_approval(workspace, cid, card.approval_id).status == "pending"  # type: ignore[union-attr]
+    ok = client.post(
+        url,
+        json={"decision": "approve", "target": "gpu-1"},
+        headers={"Idempotency-Key": "k-override-retry"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["status"] == "approved"
+    conflict = client.post(
+        url,
+        json={"decision": "approve", "target": "local"},
+        headers={"Idempotency-Key": "k-override-retry"},
+    )
+    assert conflict.status_code == 409
+    decided_conflict = client.post(
+        url,
+        json={"decision": "approve", "target": "gpu-1"},
+        headers={"Idempotency-Key": "k-override-other"},
+    )
+    assert decided_conflict.status_code == 409
+    assert decided_conflict.json()["code"] == 32
+
+
+@pytest.mark.parametrize(
+    ("exc_code", "exc_msg", "expected_status", "expected_type"),
+    [
+        (13, "远端不可达", 502, "urn:ftflow:error:upstream"),
+        (18, "主机指纹变了：gpu-1", 502, "urn:ftflow:error:host-key-mismatch"),
+    ],
+)
+def test_approval_target_override_preflight_ftw_error_releases_key(
+    workspace: Path,
+    exc_code: int,
+    exc_msg: str,
+    expected_status: int,
+    expected_type: str,
+) -> None:
+    from ftflow.core.errors import FtwError
+
+    cid, card = _to_staging_deploy_card(workspace)
+    url = f"/api/conversations/{cid}/approvals/{card.approval_id}"
+    calls = {"count": 0}
+
+    def preflight(_r: Path, _p: str, _t: str) -> list[dict[str, Any]]:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise FtwError(exc_msg, code=exc_code)
+        return [{"code": "REMOTE_OK", "ok": True, "message": "ok"}]
+
+    app = _create_app_with_map(
+        workspace,
+        list_targets=lambda _r: {"gpu-1": {"host": "h1"}},
+        preflight_remote=preflight,
+    )
+    client = TestClient(app)
+    first = client.post(
+        url,
+        json={"decision": "approve", "target": "gpu-1"},
+        headers={"Idempotency-Key": f"k-pf-{exc_code}"},
+    )
+    assert first.status_code == expected_status
+    assert first.json()["code"] == exc_code
+    assert first.json()["type"] == expected_type
+    pending = chat.get_approval(workspace, cid, card.approval_id)
+    assert pending is not None and pending.status == "pending"
+    second = client.post(
+        url,
+        json={"decision": "approve", "target": "gpu-1"},
+        headers={"Idempotency-Key": f"k-pf-{exc_code}"},
+    )
+    assert second.status_code == 200
+    assert second.json()["status"] == "approved"
+
+
+def test_approval_target_override_preflight_check_false_and_passes_decided(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.agent import planner
+
+    cid, card = _to_staging_deploy_card(workspace)
+    url = f"/api/conversations/{cid}/approvals/{card.approval_id}"
+    state = {"ok": False}
+    seen_approvals: list[chat.ApprovalRecord] = []
+
+    def preflight(_r: Path, _p: str, _t: str) -> list[dict[str, Any]]:
+        msg = "显存不足" if not state["ok"] else "ok"
+        return [{"code": "VRAM", "ok": state["ok"], "message": msg}]
+
+    def fake_consequences(
+        _root: Path, _cid: str, approval: chat.ApprovalRecord, decision: str, **_kw: Any
+    ) -> None:
+        assert decision == "approve"
+        seen_approvals.append(approval)
+
+    monkeypatch.setattr(planner, "run_decision_consequences", fake_consequences)
+    app = _create_app_with_map(
+        workspace,
+        list_targets=lambda _r: {"gpu-1": {"host": "h1"}},
+        preflight_remote=preflight,
+    )
+    client = TestClient(app)
+    blocked = client.post(
+        url,
+        json={"decision": "approve", "target": "gpu-1"},
+        headers={"Idempotency-Key": "k-pf-check"},
+    )
+    assert blocked.status_code == 422
+    assert blocked.json()["code"] == 10
+    assert chat.get_approval(workspace, cid, card.approval_id).status == "pending"  # type: ignore[union-attr]
+    assert not seen_approvals
+    state["ok"] = True
+    approved = client.post(
+        url,
+        json={"decision": "approve", "target": "gpu-1", "note": "切卡起训"},
+        headers={"Idempotency-Key": "k-pf-check"},
+    )
+    assert approved.status_code == 200
+    assert len(seen_approvals) == 1
+    passed = seen_approvals[0]
+    assert passed.status == "approved"
+    assert passed.payload["target"] == "gpu-1"
+    assert passed.payload["scope_key"] == "deploy:demo:gpu-1"
+    assert passed.payload["preflight"] == [{"code": "VRAM", "ok": True, "message": "ok"}]
+    assert passed.payload["decision_note"] == "切卡起训"
+
+
+def test_chat_upload_happy_path_and_idempotency_exempt(workspace: Path) -> None:
+    conversation, _ = chat.create(workspace, "上传测试", "我要上传数据")
+    cid = conversation.id
+    client = TestClient(create_app(workspace))
+    sample = b'{"instruction":"hi","output":"hello"}\n'
+    headers = {
+        "Content-Type": "application/octet-stream",
+        "X-Filename": "sample%20data.jsonl",
+        "Idempotency-Key": "same-key-twice",
+    }
+    first = client.post(f"/api/conversations/{cid}/uploads", content=sample, headers=headers)
+    second = client.post(f"/api/conversations/{cid}/uploads", content=sample, headers=headers)
+    assert first.status_code == 201 and second.status_code == 201
+    b1, b2 = first.json(), second.json()
+    assert b1["upload_id"] != b2["upload_id"]
+    assert b1["filename"] == "sample data.jsonl"
+    assert b1["size_bytes"] == len(sample)
+    assert b1["staging_path"] == f"agent/chat/{cid}/uploads/{b1['upload_id']}/source.jsonl"
+    assert b1["preview"]["sample_count"] == 1
+    meta_path = workspace / "agent" / "chat" / cid / "uploads" / b1["upload_id"] / "meta.json"
+    assert json.loads(meta_path.read_text(encoding="utf-8")) == {"filename": "sample data.jsonl"}
+
+
+def test_chat_upload_size_limit_content_length_and_stream(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FTFLOW_MAX_UPLOAD_BYTES", "32")
+    conversation, _ = chat.create(workspace, "超限", "我要上传数据")
+    cid = conversation.id
+    client = TestClient(create_app(workspace))
+    upload_root = workspace / "agent" / "chat" / cid / "uploads"
+    resp_cl = client.post(
+        f"/api/conversations/{cid}/uploads",
+        content=b"a" * 64,
+        headers={"Content-Type": "application/octet-stream", "X-Filename": "big.jsonl"},
+    )
+    assert resp_cl.status_code == 413
+    assert not upload_root.exists() or list(upload_root.iterdir()) == []
+
+    def chunks() -> Any:
+        yield b"{" + b"x" * 20
+        yield b"y" * 25 + b"}\n"
+
+    resp_stream = client.post(
+        f"/api/conversations/{cid}/uploads",
+        content=chunks(),
+        headers={"Content-Type": "application/octet-stream", "X-Filename": "stream.jsonl"},
+    )
+    assert resp_stream.status_code == 413
+    assert list(upload_root.iterdir()) == []
+
+
+def test_chat_upload_validation_traversal_empty_and_cancelled(workspace: Path) -> None:
+    conversation, _ = chat.create(workspace, "校验", "我要上传数据")
+    cid = conversation.id
+    client = TestClient(create_app(workspace))
+    bad_cid = client.post(
+        "/api/conversations/bad-cid-value/uploads",
+        content=b'{"a":1}\n',
+        headers={"Content-Type": "application/octet-stream", "X-Filename": "a.jsonl"},
+    )
+    assert bad_cid.status_code == 400
+    assert not (workspace / "agent" / "chat" / "bad-cid-value").exists()
+    bad_names = (
+        "",
+        "%2e%2e%2fsecret.jsonl",
+        "a/b.jsonl",
+        "a\\b.jsonl",
+        "a%0ab.jsonl",
+        "a\x7fb.jsonl",
+        ".",
+    )
+    for bad_name in bad_names:
+        resp = client.post(
+            f"/api/conversations/{cid}/uploads",
+            content=b'{"a":1}\n',
+            headers={"Content-Type": "application/octet-stream", "X-Filename": bad_name},
+        )
+        assert resp.status_code == 400, f"expected 400 for {bad_name!r}, got {resp.status_code}"
+    bad_ext = client.post(
+        f"/api/conversations/{cid}/uploads",
+        content=b"MZ",
+        headers={"Content-Type": "application/octet-stream", "X-Filename": "evil.exe"},
+    )
+    assert bad_ext.status_code == 422
+    empty = client.post(
+        f"/api/conversations/{cid}/uploads",
+        content=b"",
+        headers={"Content-Type": "application/octet-stream", "X-Filename": "empty.jsonl"},
+    )
+    assert empty.status_code == 422
+    assert empty.json()["code"] == 3
+    chat.transition(workspace, cid, "clarifying", actor="planner")
+    chat.transition(workspace, cid, "cancelled", actor="human")
+    cancelled = client.post(
+        f"/api/conversations/{cid}/uploads",
+        content=b'{"a":1}\n',
+        headers={"Content-Type": "application/octet-stream", "X-Filename": "a.jsonl"},
+    )
+    assert cancelled.status_code == 409
+    assert cancelled.json()["code"] == 31
+
+
+def test_chat_upload_symlink_reject_preview_cleanup_and_ttl(
+    workspace: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import time
+
+    from ftflow.core import importer
+    from ftflow.core.errors import EXIT_PARSE, FtwError
+
+    conversation, _ = chat.create(workspace, "软链与清理", "我要上传数据")
+    cid = conversation.id
+    client = TestClient(create_app(workspace))
+    outside = tmp_path_factory.mktemp("outside")
+    uploads_link = workspace / "agent" / "chat" / cid / "uploads"
+    uploads_link.parent.mkdir(parents=True, exist_ok=True)
+    uploads_link.symlink_to(outside)
+    sym_resp = client.post(
+        f"/api/conversations/{cid}/uploads",
+        content=b'{"a":1}\n',
+        headers={"Content-Type": "application/octet-stream", "X-Filename": "a.jsonl"},
+    )
+    assert sym_resp.status_code == 422
+    assert list(outside.iterdir()) == []
+    uploads_link.unlink()
+    uploads_link.mkdir(parents=True)
+
+    stale_dir = uploads_link / "upl-000000000001"
+    stale_dir.mkdir()
+    fresh_dir = uploads_link / "upl-000000000002"
+    fresh_dir.mkdir()
+    keep_dir = uploads_link / "custom-keep"
+    keep_dir.mkdir()
+    sym_entry = uploads_link / "upl-000000000003"
+    sym_entry.symlink_to(outside)
+    old_ts = time.time() - 25 * 3600
+    os.utime(stale_dir, (old_ts, old_ts))
+    os.utime(keep_dir, (old_ts, old_ts))
+    os.utime(outside, (old_ts, old_ts))
+
+    def boom(_path: Path) -> dict[str, Any]:
+        raise FtwError("bad jsonl", code=EXIT_PARSE)
+
+    monkeypatch.setattr(importer, "preview_upload", boom)
+    fail_resp = client.post(
+        f"/api/conversations/{cid}/uploads",
+        content=b"not json",
+        headers={"Content-Type": "application/octet-stream", "X-Filename": "bad.jsonl"},
+    )
+    assert fail_resp.status_code == 422
+    assert not stale_dir.exists()
+    assert fresh_dir.exists()
+    assert keep_dir.exists()
+    assert sym_entry.is_symlink()
+    assert outside.exists()
+    assert {entry.name for entry in uploads_link.iterdir()} == {
+        "upl-000000000002",
+        "upl-000000000003",
+        "custom-keep",
+    }
+
+
+def test_post_message_allows_done_conversation(workspace: Path) -> None:
+    conversation, _ = chat.create(workspace, "续聊", "微调工单分类")
+    cid = conversation.id
+    for step in ("clarifying", "briefing", "approved", "staging", "running", "done"):
+        chat.transition(workspace, cid, step, actor="planner", reason="测试直达")
+    client = TestClient(create_app(workspace))
+    resp = client.post(
+        f"/api/conversations/{cid}/messages",
+        json={"content": "开始新回合"},
+        headers={"Idempotency-Key": "done-msg-01"},
+    )
+    assert resp.status_code == 202
+    assert resp.json()["accepted"] is True
