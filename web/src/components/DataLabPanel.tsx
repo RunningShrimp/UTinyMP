@@ -1356,6 +1356,10 @@ function isDeleteAllBlocked(rawTotalRows: number | null, count: number): boolean
   return rawTotalRows !== null && count > 0 && count >= rawTotalRows;
 }
 
+function isDedupeBlocked(rows: number | null): boolean {
+  return rows !== null && rows < MIN_SPLIT_ROWS;
+}
+
 function SamplesTabView(props: {
   samplesState: { page: DataSamplesPage | null; loading: boolean; error: unknown };
   view: { split: DataSampleSplit; queryInput: string; selectedRows: number[]; highlightRow: number | null; editingRow: number | null; editingMessages: EditorMessageDraft[]; editorError: string | null; confirmTarget: ConfirmTarget; busy: boolean };
@@ -1515,7 +1519,7 @@ function buildSampleHandlers(
       }
       return;
     }
-    if (rawTotalRows !== null && rawTotalRows < MIN_SPLIT_ROWS) return;
+    if (isDedupeBlocked(rawTotalRows)) return;
     void mutations.confirmDedupe();
   };
   return {
@@ -1573,7 +1577,7 @@ function DataLabTabBody(props: {
       confirmTarget={ctrl.editor.confirmTarget}
       onOpenDedupeConfirm={() => ctrl.editor.setConfirmTarget({ kind: "dedupe" })}
       onConfirmDedupe={() => {
-        if (rawTotalRows !== null && rawTotalRows < MIN_SPLIT_ROWS) return;
+        if (isDedupeBlocked(rawTotalRows)) return;
         void ctrl.mutations.confirmDedupe();
       }}
       onCancelConfirm={() => ctrl.editor.setConfirmTarget(null)}

@@ -48,11 +48,11 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项目名 | model_train_framework | 本目录 |
 | 技术栈 | Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54 · pytest/ruff/mypy；React 19.3 + TS 5.9 + Vite 8.3（`web/`）；LLaMA-Factory（Unsloth 顺延 M8）；Podman 6.1.4；OpenSSH；教师 OpenAI/Anthropic；SQLite（`jobs.db`/`chat.db` 已落地）；计划：MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
-| 构建 | `uv sync`（32 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：~~964 passed、1 skipped（2026-11-17）~~ → 1194 passed、2 failed（本 VM 基线：缺 podman 与容器 stop 时序）、1 skipped（2026-12-26）（容器需 `FTFLOW_CONTAINER=1`） | 重跑看 passed/failed/skipped |
+| 构建 | `uv sync`（35 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
+| 测试 | `uv run pytest`：~~1194 passed、2 failed、1 skipped（2026-12-26）~~ → 1253 passed、2 failed（本 VM 基线：缺 podman/容器 stop 时序）、1 skipped（2026-12-26，容器需 `FTFLOW_CONTAINER=1`） | 重跑看 passed/failed/skipped |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit`；`scripts/fitness_check.sh`：退出码 0 | 重跑看退出码 |
 | 运行 | `uv run ftflow <子命令>`；命令见 `README.md` 与 `--help`；退出码 0（5 质量门未过、6 需审批、10 预检不过、12 verify 契约破坏、13 远端不可达、14 预算超限、15 教师失败、17 并发、18 指纹/版本不符、30 会话不存在、31 状态非法、32 审批已决） | 重跑看退出码 |
-| 引用与依赖 | `uv lock --check`：退出码 0（32 包）；import 图检查未选工具 | 重跑看退出码 |
+| 引用与依赖 | `uv lock --check`：退出码 0（35 包）；import 图检查未选工具 | 重跑看退出码 |
 | 版本串 | 0.1.0（pyproject；未打 tag） | `uv run ftflow --version`；`git tag` |
 | 本机环境 | macOS arm64，Apple M4 / 24 GB / 10 核 / 799 GB；python 3.15.1 / node 26.12.0 / uv 0.13.1 / git 2.54.0 | `sysctl -n hw.memsize hw.ncpu`；`python3 --version` 等逐条跑 |
 | 运行镜像 | `ftflow-runtime:0.1`（python:3.12-slim + pyyaml，数据段）；`ftflow-train:0.1`（同基座 + torch 2.15.0 CPU + LLaMA-Factory 0.9.5）；`ftflow-train-gpu:0.1`（同基座 + torch 2.15.0 CUDA 13，2026-11-16 远端实测 `device: cuda:0` 真训练）；镜像名即 Dockerfile 名（`docker/<name>.Dockerfile`）；digest 可钉进 Spec（`runtime.image_digest`） | `ftflow image build [name]` 退出码 0；`podman image exists <image>` |
@@ -62,7 +62,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 生成物 adapter 解析 | serve/eval 模板自动解析 `artifacts/adapters/exp-NNN`（与平台 `newest_adapter` 同口径，fb9ed2d；实测见 local-training-smoke.md §5） | 改模板后重跑 guide §5 |
 | 远端派发 | agent 绑 127.0.0.1 经 ssh urllib 调用，不持远端进程；失联 60s 标 lost、重连补收、远端 stop；指纹钉 `~/.ftflow/known_hosts`（变了退 18）；代码指纹自动升级；容器与 gpu198 真数据全流程已通（2026-11-16）；本地 reap 跳过远端；显存采样按文件路径加载 `core/vram.py`（见 `docs/guide/remote-real-data-run.md`） | ssh 跑一次 `ftflow train --target` |
 | 对话闭环 | chat 全回合链真机已通（2026-11-17）；send 回合路径做终态对账；REPL `/approve` 批准，部署 L3 不代批（见 `docs/guide/chat-e2e.md`） | 改槽位提取或 staging 链后按指南重跑 |
-| M1-B 引导底座 | 设置中心（`secrets.json` 0600 + 全链路脱敏）、Web 体检、二阶段回收站与教程示例、亮暗双主题与自然 5 步已落地（ADR-0025） | `uv run pytest tests/test_settings.py tests/test_api_doctor.py tests/test_api_lifecycle.py` |
+| M1-B/C 底座 | 设置/体检/回收站/教程/双主题/5步（ADR-0025）；.xlsx 3层防线/数据工作台/5系列目录/MPS预算/漂移安全写回（ADR-0026） | `uv run pytest tests/test_settings.py tests/test_api_doctor.py tests/test_api_lifecycle.py tests/test_xlsx_import.py tests/test_data_workbench.py tests/test_api_data_workbench.py tests/test_models_cache.py tests/test_visual_config.py` |
 
 训练运行时版本以训练镜像为准（见 §1.3）。
 

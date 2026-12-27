@@ -384,6 +384,7 @@ export default function App() {
   const [manageModal, setManageModal] = useState<ManageModalState>({ open: false });
   const [recommendRefreshKey, setRecommendRefreshKey] = useState(0);
   const [autoRun, setAutoRun] = useState<AutoRunState | null>(null);
+  const [autoConfirmOpen, setAutoConfirmOpen] = useState(false);
   const [trainConflict, setTrainConflict] = useState<TrainConflictState | null>(null);
   const [stoppingPlayground, setStoppingPlayground] = useState(false);
 
@@ -503,6 +504,7 @@ export default function App() {
     autoAbortRef.current?.abort();
     autoAbortRef.current = null;
     setAutoRun(null);
+    setAutoConfirmOpen(false);
     setTrainConflict(null);
     setLogTarget(null);
     setSeriesTarget(null);
@@ -752,6 +754,7 @@ export default function App() {
         })
         .catch(() => {
           setDetailTick((tick) => tick + 1);
+          setRecommendRefreshKey((key) => key + 1);
         });
     },
     [token],
@@ -833,6 +836,7 @@ export default function App() {
 
     setError(null);
     setNotice(null);
+    setAutoConfirmOpen(false);
     setTrainConflict(null);
     setDeployResult(null);
 
@@ -1549,7 +1553,7 @@ export default function App() {
     return (
       <section className="card">
         <h3>Spec 校验</h3>
-        {!detail ? (
+        {!detail || detail.name !== selected ? (
           <p className="muted">读取中…</p>
         ) : detail.valid ? (
           <p style={{ color: "var(--ok)", margin: 0 }}>通过</p>
@@ -1698,6 +1702,40 @@ export default function App() {
     );
   }
 
+  function renderAutoConfirmBar(projectName: string) {
+    const actionDisabled = busy !== null || deployBusy || stoppingPlayground;
+    return (
+      <div className="banner" role="status" style={{ marginTop: 10 }}>
+        <p className="small" style={{ margin: "0 0 8px" }}>
+          注意：「按推荐执行」会覆盖当前已保存的选型与超参配置（且不自动按漂移保护重生成配方）。请选择执行方式：
+        </p>
+        <div className="row-actions">
+          <button
+            type="button"
+            className="primary-btn"
+            disabled={actionDisabled}
+            onClick={() => void runAutoPipeline(projectName, "build")}
+          >
+            按当前配置执行（保留已保存配置）
+          </button>
+          <button
+            type="button"
+            disabled={actionDisabled}
+            onClick={() => void runAutoPipeline(projectName, "recommend")}
+          >
+            按推荐覆盖并执行
+          </button>
+          <button
+            type="button"
+            onClick={() => setAutoConfirmOpen(false)}
+          >
+            取消
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   function renderAutoPipelineBar(projectName: string) {
     const activeAuto = autoRun && autoRun.project === projectName ? autoRun : null;
     const isRunning = activeAuto?.running === true;
@@ -1731,7 +1769,7 @@ export default function App() {
               <button
                 type="button"
                 className="primary-btn"
-                onClick={() => void runAutoPipeline(projectName, "recommend")}
+                onClick={() => setAutoConfirmOpen(true)}
                 disabled={busy !== null || deployBusy || stoppingPlayground}
               >
                 {activeAuto ? "重新一键执行" : "一键按推荐执行"}
@@ -1739,6 +1777,8 @@ export default function App() {
             )}
           </div>
         </div>
+
+        {!isRunning && autoConfirmOpen ? renderAutoConfirmBar(projectName) : null}
 
         <ol className="auto-steps">
           {AUTO_STEPS.map((item) => {

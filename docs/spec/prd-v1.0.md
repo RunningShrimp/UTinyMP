@@ -378,11 +378,10 @@ flowchart TD
 
 ## 13 开放问题
 
-> **已拍板归档**：`OQ-01`（`llama.cpp` 按需确认下载 + SHA-256 校验）、`OQ-08`（修订 R11 放开无嵌套 Docker 云卡/本机隔离 venv 与 Apple Silicon 本地 LoRA）、`OQ-09`（探测环境后由 Agent 动态决策 CUDA 与运行模式）、`OQ-10`（M1 一步到位支持 Linux `bitsandbytes` 平台标记与 GPU 镜像补包）均已由用户于 2026-12-26 拍板，见 `§8.3 #8–#11`；下方仅保留后续低紧迫或远期里程碑待定项。
+> **已拍板归档**：`OQ-01`（`llama.cpp` 按需确认下载 + SHA-256 校验）、`OQ-08`（修订 R11 放开无嵌套 Docker 云卡/本机隔离 venv 与 Apple Silicon 本地 LoRA）、`OQ-09`（探测环境后由 Agent 动态决策 CUDA 与运行模式）、`OQ-10`（M1 一步到位支持 Linux `bitsandbytes` 平台标记与 GPU 镜像补包）均已由用户于 2026-12-26 拍板，见 `§8.3 #8–#11`；`OQ-02`（Excel 多 Sheet 默认首个非空 Sheet + Sheet 下拉选择，见 `ADR-0026`）已随 M1-C 落地归档；下方仅保留后续低紧迫或远期里程碑待定项。
 
 | ID | 问题 | 影响范围 | 负责人 | 截止时机 |
 | --- | --- | --- | --- | --- |
-| **OQ-02** | Excel（`.xlsx`）包含多个 Sheet 时，默认只读首个 Sheet 还是提供 Sheet 选择下拉框？ | `REQ-DATA-201` | rs | M1 实现开工前 |
 | **OQ-03** | 除魔搭（ModelScope）与 HuggingFace 外，M2「公开数据集平台」首批优先接入哪 1~2 家（如 OpenDataLab、Kaggle 等）及是否需要对应账号 Token？ | `REQ-ECO-003` | rs | M2 技术设计评审前 |
 | **OQ-04** | Windows 本地训练支持范围：优先走 **原生 Windows Python+CUDA**，还是 **WSL2** 作为默认推荐路径（影响 PyTorch/`bitsandbytes`/Docker Desktop 兼容性）？ | `REQ-XPLAT-001`、`REQ-XPLAT-003` | rs | M4 技术设计评审前 |
 | **OQ-05** | M4 桌面安装包（`.exe`/`.dmg`）是否购置代码签名与 macOS 公证证书（影响小白双击时是否出现系统拦截弹窗）？ | `REQ-XPLAT-002` | rs | M4 打包发布前 |

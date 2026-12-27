@@ -895,7 +895,7 @@ function ModelConfigPanelInner(props: ModelConfigPanelProps) {
       {state.saveFlow.saveError ? <FriendlyErrorBanner error={state.saveFlow.saveError} /> : null}
       {state.saveFlow.saveResult ? <SaveResultBanner result={state.saveFlow.saveResult} simpleMode={simpleMode} /> : null}
       <ConfigActionsBar dirty={state.dirty} saving={state.saveFlow.saving} specReady={state.effectiveSpec !== null} onRestore={state.restoreSaved} onSave={handleSave} />
-      <ModelCatalogModal open={catalogOpen} token={token} target={target} currentModelId={state.draft.model_id} currentSource={state.draft.model_source} onSelectModel={actions.handleSelectCatalog} onClose={handleCloseCatalog} onError={onError} />
+      <ModelCatalogModal open={catalogOpen && state.effectiveSpec !== null} token={token} target={target} currentModelId={state.draft.model_id} currentSource={state.draft.model_source} onSelectModel={actions.handleSelectCatalog} onClose={handleCloseCatalog} onError={onError} />
       {state.saveFlow.pendingConflict ? <DriftConflictModal conflict={state.saveFlow.pendingConflict.conflict} busy={state.saveFlow.saving} onConfirmOverwrite={handleConfirmOverwrite} onCancel={handleCancelConflict} /> : null}
     </section>
   );

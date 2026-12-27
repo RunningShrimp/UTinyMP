@@ -169,7 +169,7 @@ _SLOT_LABELS: dict[str, str] = {
     SLOT_NON_GOAL: "非目标",
 }
 SLOT_QUESTIONS: dict[str, str] = {
-    SLOT_DATA_PATH: "数据文件在哪？（jsonl/json/csv 的路径）",
+    SLOT_DATA_PATH: "数据文件在哪？（jsonl/json/csv/xlsx 的路径）",
     SLOT_ACCEPTANCE: "验收判据是什么？（指标+阈值，如 loss<2.0、exact-match>=0.6）",
     SLOT_BASE_MODEL: "基座模型用哪个？（如 Qwen2.5-0.5B）",
     SLOT_CONSTRAINT: "有约束吗？（目标机/时限/显存/预算；可答：跳过）",
@@ -181,7 +181,7 @@ SLOT_QUESTIONS: dict[str, str] = {
 _PATH_TOKEN = re.compile(
     r"~/?[A-Za-z0-9.\-_]+(?:/[A-Za-z0-9.\-_]+)*"
     r"|/?[A-Za-z0-9.\-_]+(?:/[A-Za-z0-9.\-_]+)+"
-    r"|/?[A-Za-z0-9.\-_]+\.(?:jsonl|json|csv)"
+    r"|/?[A-Za-z0-9.\-_]+\.(?:jsonl|json|csv|xlsx)"
 )
 # 模型名：qwen|llama|mistral + 规格号（须含数字）；否定的前后缀排除 CJK 粘连。
 _MODEL_TOKEN = re.compile(

@@ -1196,8 +1196,6 @@ def _write_visual_config_locked(
     project_dir = root / "projects" / name
     raw, project = _load_spec_raw_and_model(project_dir)
     profile = opts.target_profile
-    if profile is not None and profile.accelerator == "mps" and patch.method == "qlora":
-        _check_mps_and_warnings(profile, patch, project)
     updated_raw, updated_project, changes = _apply_visual_patch(raw, project, patch)
     warnings = _check_mps_and_warnings(profile, patch, updated_project)
     hand_edited, adopted_recipes, recipe_drifts = _check_recipe_conflicts(

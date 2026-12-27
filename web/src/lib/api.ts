@@ -731,6 +731,8 @@ export type DataReadiness = {
 function parseReadiness(value: unknown): DataReadiness | null {
   const obj = asObject(value);
   if (!obj) return null;
+  const rows = readNumber(obj, "rows");
+  if (rows === null) return null;
   const rawStatus = readString(obj, "status");
   const status: DataReadiness["status"] =
     rawStatus === "ready" || rawStatus === "low" || rawStatus === "blocked"
@@ -738,7 +740,7 @@ function parseReadiness(value: unknown): DataReadiness | null {
       : "blocked";
   return {
     status,
-    rows: readNumber(obj, "rows") ?? 0,
+    rows,
     min_required: readNumber(obj, "min_required") ?? 3,
     recommended_min: readNumber(obj, "recommended_min") ?? 20,
     message: readString(obj, "message") ?? "",
@@ -2524,7 +2526,7 @@ export type { DataTemplateFormat };
 const BLOB_REVOKE_DELAY_MS = 1000;
 
 function isSafeDownloadFilename(name: string): boolean {
-  if (!name || name === "." || name === "..") return false;
+  if (!name || !name.trim() || /^[. ]+$/.test(name)) return false;
   if (
     name.includes("/") ||
     name.includes("\\") ||
@@ -3900,7 +3902,12 @@ export async function fetchModelCatalog(
   const params = new URLSearchParams();
   if (query.series) params.set("series", query.series);
   if (query.tier) params.set("tier", query.tier);
-  if (query.q) params.set("q", query.q);
+  if (query.q) {
+    if (query.q.length > 128) {
+      throw new Error("搜索关键词不能超过 128 个字符");
+    }
+    params.set("q", query.q);
+  }
   if (query.target) params.set("target", query.target);
   const qs = params.toString();
   const body = await getJson(`/models/catalog${qs ? `?${qs}` : ""}`, token);
