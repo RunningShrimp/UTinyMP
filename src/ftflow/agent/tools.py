@@ -23,6 +23,7 @@ EXIT_CONFIG（批次 4/5 装配前的默认桩行为）。
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -45,6 +46,7 @@ from ftflow.agent import proposals as proposals_module
 from ftflow.agent import search as search_module
 from ftflow.core import (
     audit,
+    edits,
     generator,
     hardware,
     jobs,
@@ -60,7 +62,14 @@ from ftflow.core import (
     workspace,
 )
 from ftflow.core.chat import Finding, FindingEvidence
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_LEAK, EXIT_PARSE, FtwError
+from ftflow.core.errors import (
+    EXIT_APPROVAL,
+    EXIT_CONFIG,
+    EXIT_LEAK,
+    EXIT_PARSE,
+    EXIT_RUNTIME,
+    FtwError,
+)
 from ftflow.core.runner import MetricSource, job_metrics
 
 # --- 工具名（注册表键的唯一定义处，planner 按此处常量调用） -------------------
@@ -396,7 +405,11 @@ class EvalRunParams(BaseModel):
 
     project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
     adapter: str = ""
-    max_new_tokens: int = Field(default=256, ge=1, le=4096)
+    max_new_tokens: int = Field(
+        default=256,
+        ge=runner.MIN_EVAL_NEW_TOKENS,
+        le=runner.MAX_EVAL_NEW_TOKENS,
+    )
     idempotency_key: KEY
 
 
@@ -531,6 +544,48 @@ def _check_deploy_action(tool_name: str, payload: Mapping[str, Any]) -> None:
         )
 
 
+def _check_binding_mismatch(tool_name: str, field: str, actual: Any, expected: Any) -> None:
+    raise FtwError(
+        f"审批载荷不符：{tool_name} 的 {field}={expected!r} 与卡片绑定 {actual!r} 不一致",
+        code=EXIT_APPROVAL,
+        hint="严禁跨工程或篡改参数复用审批卡片，请重新发起审批",
+    )
+
+
+def _check_deploy_binding(name: str, payload: Mapping[str, Any], params: Any) -> None:
+    """校验 kind=deploy 审批卡的工程与关键参数绑定，防止跨工程/篡改参数重放。"""
+    if name not in (TOOL_EVAL_RUN, TOOL_MODEL_EXPORT, TOOL_TRAIN_DEPLOY):
+        return
+    project = getattr(params, "project", None)
+    card_project = payload.get("project")
+    if name in (TOOL_EVAL_RUN, TOOL_MODEL_EXPORT):
+        if not isinstance(card_project, str) or not card_project or card_project != project:
+            _check_binding_mismatch(name, "project", card_project, project)
+    elif "project" in payload and card_project is not None:
+        if not isinstance(card_project, str) or card_project != project:
+            _check_binding_mismatch(name, "project", card_project, project)
+    if name == TOOL_EVAL_RUN:
+        if "adapter" in payload and payload["adapter"] is not None:
+            expected_adapter = str(getattr(params, "adapter", ""))
+            if not isinstance(payload["adapter"], str) or payload["adapter"] != expected_adapter:
+                _check_binding_mismatch(name, "adapter", payload["adapter"], expected_adapter)
+        if "max_new_tokens" in payload and payload["max_new_tokens"] is not None:
+            tokens = payload["max_new_tokens"]
+            expected_tokens = getattr(params, "max_new_tokens", None)
+            if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens != expected_tokens:
+                _check_binding_mismatch(name, "max_new_tokens", tokens, expected_tokens)
+    elif name == TOOL_MODEL_EXPORT:
+        for key in ("fmt", "quant", "adapter"):
+            if key in payload and payload[key] is not None:
+                expected = getattr(params, key, None)
+                if not isinstance(payload[key], str) or payload[key] != expected:
+                    _check_binding_mismatch(name, key, payload[key], expected)
+    elif name == TOOL_TRAIN_DEPLOY and "target" in payload and payload["target"] is not None:
+        expected_target = str(getattr(params, "target", "local") or "local")
+        if not isinstance(payload["target"], str) or payload["target"] != expected_target:
+            _check_binding_mismatch(name, "target", payload["target"], expected_target)
+
+
 def _require_approval(
     registry_spec: ToolSpec, approval: ApprovalLike, params: Any = None
 ) -> None:
@@ -554,6 +609,7 @@ def _require_approval(
             hint="审批 kind 枚举见 09 §1 approvals.kind CHECK",
         )
     _check_deploy_action(registry_spec.name, payload)
+    _check_deploy_binding(registry_spec.name, payload, params)
 
 
 def _planner_module() -> Any:
@@ -1669,6 +1725,9 @@ def _apply_step_updates(
                 ),
             ]
         )
+    elif "lora" in step_raw:
+        old_lora = step_raw.pop("lora")
+        changes.append(_change_entry("/training/steps/0/lora", old_lora, None))
     steps_raw[0] = step_raw
     return changes
 
@@ -1739,6 +1798,43 @@ def _build_recommended_spec(
     return effective, updated_raw, [item for item in changes if item["changed"]]
 
 
+def _sync_recipes_after_apply(
+    project_dir: Path,
+    states: Mapping[str, edits.FileState],
+    adopted: set[str],
+) -> list[str]:
+    """按更新后的 project.yaml 重渲染未手改/未采纳配方并更新基线；返回跳过项。"""
+    updated_project, updated_errors = spec.load_project(project_dir / "project.yaml")
+    if updated_errors:
+        return []
+    rendered = generator.render_files(updated_project)
+    fresh_baselines: dict[str, str] = {}
+    skipped: list[str] = []
+    for relative in (paths.RECIPE_PATH, paths.TRAIN_RECIPE_PATH):
+        if relative in adopted or states.get(relative) in edits.HAND_EDITED_STATES:
+            skipped.append(relative)
+            continue
+        body = rendered.get(relative)
+        if body is None:
+            continue
+        dest = project_dir / relative
+        paths.assert_no_symlink_chain(dest, project_dir)
+        _atomic_write_text(dest, body)
+        fresh_baselines[relative] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    if fresh_baselines:
+        edits.baseline_update(project_dir, fresh_baselines)
+    return skipped
+
+
+def _append_skipped_recipe_warning(base: dict[str, Any], skipped: list[str]) -> None:
+    if not skipped:
+        return
+    msg = f"以下配方存在手改或已保留，未自动覆盖：{', '.join(skipped)}"
+    note = {"rule_id": "RECIPE_HAND_EDITED", "basis": "edits.classify_files", "message": msg}
+    base["warnings"] = [*base["warnings"], note]
+    base["warning"] = f"{base['warning']}；{msg}" if base["warning"] else msg
+
+
 def _apply_selector_choice(
     workspace_root: Path,
     project_dir: Path,
@@ -1753,6 +1849,8 @@ def _apply_selector_choice(
         project, errors = spec.load_project(project_yaml)
         if errors:
             raise FtwError(f"工程 Spec 校验不过：{errors[0]}", code=EXIT_CONFIG)
+        states = edits.classify_files(project_dir, project)
+        adopted = set(generator.adopted_files(project_dir))
         effective, updated_raw, changes = _build_recommended_spec(project, raw, choice, params)
         spec_errors = spec.validate_mapping(updated_raw)
         if spec_errors:
@@ -1764,6 +1862,7 @@ def _apply_selector_choice(
         _atomic_write_text(
             project_yaml, yaml.safe_dump(updated_raw, allow_unicode=True, sort_keys=False)
         )
+        skipped_recipes = _sync_recipes_after_apply(project_dir, states, adopted)
     audit_ref = lifecycle.append_project_audit(
         workspace_root,
         params.project,
@@ -1776,12 +1875,14 @@ def _apply_selector_choice(
             "method": effective.method,
             "precision": effective.precision,
             "changes": changes,
+            "skipped_recipes": skipped_recipes,
         },
     )
     return {
         "choice": effective.model_dump(mode="json"),
         "spec_diff": {"path": "project.yaml", "changes": changes},
         "audit_ref": audit_ref,
+        "skipped_recipes": skipped_recipes,
     }
 
 
@@ -1823,6 +1924,7 @@ def _selector_recommend(
     applied = _apply_selector_choice(
         workspace_root, project_dir, recommendation.choices[0], params
     )
+    _append_skipped_recipe_warning(base, applied["skipped_recipes"])
     base.update(
         {
             "applied": True,
@@ -1853,27 +1955,36 @@ def _target_list(
         raw_targets = list_fn(workspace_root)
         if isinstance(raw_targets, Mapping):
             for alias, record in sorted(raw_targets.items()):
-                if isinstance(record, Mapping):
-                    rows.append(_public_target_row(str(alias), record))
+                if not isinstance(record, Mapping):
+                    continue
+                alias_str = str(alias)
+                if params.include_local and alias_str == "local":
+                    continue
+                rows.append(_public_target_row(alias_str, record))
         elif isinstance(raw_targets, list):
             for record in raw_targets:
-                if isinstance(record, Mapping):
-                    row_copy = dict(record)
-                    row_copy.pop("key", None)
-                    rows.append(row_copy)
+                if not isinstance(record, Mapping):
+                    continue
+                if params.include_local and record.get("alias") == "local":
+                    continue
+                row_copy = dict(record)
+                row_copy.pop("key", None)
+                rows.append(row_copy)
     return {"targets": rows, "count": len(rows)}
 
 
 def _validate_eval_adapter(project_dir: Path, adapter_arg: str) -> None:
     if not adapter_arg:
         return
-    if "\x00" in adapter_arg:
-        raise FtwError("adapter 路径包含非法空字节", code=EXIT_CONFIG)
+    if "\x00" in adapter_arg or "\\" in adapter_arg:
+        raise FtwError(f"非法的 adapter 路径：{adapter_arg}", code=EXIT_CONFIG)
     adapter_rel = Path(adapter_arg)
     if adapter_rel.is_absolute() or ".." in adapter_rel.parts:
         raise FtwError(f"adapter 路径越出工程目录：{adapter_arg}", code=EXIT_CONFIG)
     target = project_dir / adapter_rel
     resolved = paths.assert_no_symlink_chain(target, project_dir)
+    if resolved == project_dir.resolve():
+        raise FtwError(f"adapter 路径越出工程目录：{adapter_arg}", code=EXIT_CONFIG)
     cfg = target / "adapter_config.json"
     paths.assert_no_symlink_chain(cfg, project_dir)
     if not resolved.is_dir() or not cfg.is_file():
@@ -1897,6 +2008,17 @@ def _run_eval_audit(workspace_root: Path, project_dir: Path) -> None:
             code=int(result.get("exit_code") or EXIT_LEAK),
             hint=f"修数据后重跑（样例：{samples}）" if samples else "按 reasons 补齐后重跑",
         )
+
+
+def _require_started_job_id(started: Any, tool_name: str) -> str:
+    job_id = str(getattr(started, "id", "") or "").strip()
+    if not job_id:
+        raise FtwError(
+            f"{tool_name} 启动返回缺少有效 job_id",
+            code=EXIT_RUNTIME,
+            hint="任务可能已启动，请先核查运行中任务后再重试",
+        )
+    return job_id
 
 
 def _eval_run(
@@ -1939,7 +2061,7 @@ def _eval_run(
     except BaseException:
         jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
         raise
-    job_id = str(getattr(started, "id", ""))
+    job_id = _require_started_job_id(started, TOOL_EVAL_RUN)
     jobs.idempotency_bind(workspace_root, scope, params.idempotency_key, job_id)
     return {
         "job_id": job_id,
@@ -1988,7 +2110,7 @@ def _dispatch_model_export(
     except BaseException:
         jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
         raise
-    job_id = str(getattr(started, "id", ""))
+    job_id = _require_started_job_id(started, TOOL_MODEL_EXPORT)
     jobs.idempotency_bind(workspace_root, scope, params.idempotency_key, job_id)
     return {
         "job_id": job_id,

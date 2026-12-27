@@ -38,14 +38,23 @@ from ftflow.agent.tools import (
 from ftflow.core import (
     audit,
     chat,
+    generator,
     hardware,
     jobs,
     llama_cpp,
     model_export,
     runner,
+    selector,
 )
 from ftflow.core import workspace as ws_module
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_LEAK, EXIT_PARSE, FtwError
+from ftflow.core.errors import (
+    EXIT_APPROVAL,
+    EXIT_CONFIG,
+    EXIT_LEAK,
+    EXIT_PARSE,
+    EXIT_RUNTIME,
+    FtwError,
+)
 from ftflow.core.spec import load_project
 
 CID = "conv-20261113-100000-abcd"
@@ -738,7 +747,11 @@ def test_eval_run_action_guards_r2_fail_closed_and_idempotency(
             run_tool(TOOL_EVAL_RUN, params, approval=bad_card, executors={"root": workspace})
         assert denied.value.code == EXIT_APPROVAL
 
-    valid_card = {"status": "approved", "kind": "deploy", "payload": {"action": "eval"}}
+    valid_card = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {"action": "eval", "project": "demo"},
+    }
     calls: list[tuple[Any, ...]] = []
 
     def _start(root: Path, project: str, kind: str, command: str, *, argv: list[str]) -> Any:
@@ -864,7 +877,11 @@ def test_model_export_strict_bool_dry_run_and_approval(
             )
         assert denied.value.code == EXIT_APPROVAL
 
-    valid_card = {"status": "approved", "kind": "deploy", "payload": {"action": "export"}}
+    valid_card = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {"action": "export", "project": "demo"},
+    }
     with pytest.raises(ToolParamError):
         run_tool(
             TOOL_MODEL_EXPORT,
@@ -957,3 +974,310 @@ def test_composition_roots_enrich_executors_and_preflight_hook(
         assert chat._REMOTE_DEPLOY_PREFLIGHT(workspace, "demo", "gpu198") == checks
     finally:
         chat.register_remote_deploy_preflight(None)
+
+
+def test_cross_project_and_param_binding_rejected_for_deploy_cards() -> None:
+    # eval.run：跨工程、缺/空 project、adapter/max_new_tokens 不符（含 bool）全部退码 6
+    eval_base = {
+        "project": "proj-b",
+        "adapter": "artifacts/adapters/exp-001",
+        "max_new_tokens": 128,
+        "idempotency_key": "ev-bind-1",
+    }
+    for bad_payload in (
+        {"action": "eval"},
+        {"action": "eval", "project": ""},
+        {"action": "eval", "project": "proj-a"},
+        {"action": "eval", "project": "proj-b", "adapter": "artifacts/adapters/exp-002"},
+        {"action": "eval", "project": "proj-b", "adapter": ""},
+        {"action": "eval", "project": "proj-b", "max_new_tokens": 256},
+        {"action": "eval", "project": "proj-b", "max_new_tokens": True},
+    ):
+        card = {"status": "approved", "kind": "deploy", "payload": bad_payload}
+        with pytest.raises(FtwError) as caught:
+            run_tool(TOOL_EVAL_RUN, dict(eval_base), approval=card)
+        assert caught.value.code == EXIT_APPROVAL
+
+    valid_eval_card = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {
+            "action": "eval",
+            "project": "proj-b",
+            "adapter": "artifacts/adapters/exp-001",
+            "max_new_tokens": 128,
+        },
+    }
+    with pytest.raises(FtwError) as eval_reached:
+        run_tool(TOOL_EVAL_RUN, dict(eval_base), approval=valid_eval_card)
+    assert eval_reached.value.code != EXIT_APPROVAL
+
+    # model.export：跨工程、缺/空 project、fmt/quant/adapter 不符全部退码 6
+    exp_base = {
+        "project": "proj-b",
+        "fmt": "merged",
+        "quant": "q4_k_m",
+        "adapter": "exp-001",
+        "dry_run": False,
+        "idempotency_key": "ex-bind-1",
+    }
+    for bad_payload in (
+        {"action": "export"},
+        {"action": "export", "project": ""},
+        {"action": "export", "project": "proj-a", "fmt": "merged"},
+        {"action": "export", "project": "proj-b", "fmt": "ollama"},
+        {"action": "export", "project": "proj-b", "quant": "q8_0"},
+        {"action": "export", "project": "proj-b", "adapter": "exp-002"},
+    ):
+        card = {"status": "approved", "kind": "deploy", "payload": bad_payload}
+        with pytest.raises(FtwError) as caught:
+            run_tool(TOOL_MODEL_EXPORT, dict(exp_base), approval=card)
+        assert caught.value.code == EXIT_APPROVAL
+
+    valid_exp_card = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {
+            "action": "export",
+            "project": "proj-b",
+            "fmt": "merged",
+            "quant": "q4_k_m",
+            "adapter": "exp-001",
+        },
+    }
+    with pytest.raises(FtwError) as exp_reached:
+        run_tool(TOOL_MODEL_EXPORT, dict(exp_base), approval=valid_exp_card)
+    assert exp_reached.value.code != EXIT_APPROVAL
+
+    # train.deploy：带 project/target 的卡片拒跨工程/跨目标重放（无 payload 旧卡仍放行）
+    train_card = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {"action": "train", "project": "proj-a", "target": "gpu198"},
+    }
+    for bad_params in (
+        {"project": "proj-b", "target": "gpu198", "idempotency_key": "tr-1"},
+        {"project": "proj-a", "target": "local", "idempotency_key": "tr-2"},
+    ):
+        with pytest.raises(FtwError) as caught:
+            run_tool(TOOL_TRAIN_DEPLOY, bad_params, approval=train_card)
+        assert caught.value.code == EXIT_APPROVAL
+
+
+def test_selector_apply_pops_stale_lora_rerenders_recipe_and_warns_hand_edit(
+    workspace: Path, demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_path = demo / "project.yaml"
+    recipe_path = demo / "recipes" / "llamafactory_sft.yaml"
+    train_recipe_path = demo / "train" / "recipe.yaml"
+
+    # 初始工程强制为 qlora + lora 段，先渲染一次建立干净基线
+    raw = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    raw["training"]["steps"][0]["method"] = "qlora"
+    raw["training"]["steps"][0]["lora"] = {
+        "rank": 16,
+        "alpha": 32,
+        "target_modules": "all_linear",
+    }
+    spec_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    initial_project, errs = load_project(spec_path)
+    assert errs == []
+    rendered_initial = generator.render_files(initial_project)
+    recipe_path.write_text(rendered_initial["recipes/llamafactory_sft.yaml"], encoding="utf-8")
+    train_recipe_path.write_text(rendered_initial["train/recipe.yaml"], encoding="utf-8")
+    from ftflow.core import edits
+
+    edits.baseline_init(demo)
+    assert "quantization_bit: 4" in recipe_path.read_text(encoding="utf-8")
+
+    # 切到 lora：配方同步去掉 quantization_bit: 4
+    lora_choice = selector.Choice(
+        model=initial_project.model.id,
+        method="lora",
+        precision="bf16",
+        vram_est_gb=6.0,
+        formula="test",
+        hyperparams=selector.Hyperparams(rank=8, alpha=16),
+    )
+    monkeypatch.setattr(
+        generator,
+        "project_recommendation",
+        lambda _dir, _hw: selector.Recommendation(choices=[lora_choice]),
+    )
+    res_lora = run_tool(
+        TOOL_SELECTOR_RECOMMEND,
+        {"project": "demo", "target": "local", "apply": True},
+        executors={"root": workspace},
+    )
+    assert res_lora["applied"] is True
+    assert "quantization_bit: 4" not in recipe_path.read_text(encoding="utf-8")
+    assert "lora_rank: 8" in recipe_path.read_text(encoding="utf-8")
+
+    # 切到 full（rank=None）：弹掉 stale lora，配方改为 finetuning_type: full 且无 lora/quant
+    full_choice = selector.Choice(
+        model=initial_project.model.id,
+        method="full",
+        precision="bf16",
+        vram_est_gb=12.0,
+        formula="test",
+        hyperparams=selector.Hyperparams(),
+    )
+    monkeypatch.setattr(
+        generator,
+        "project_recommendation",
+        lambda _dir, _hw: selector.Recommendation(choices=[full_choice]),
+    )
+    res_full = run_tool(
+        TOOL_SELECTOR_RECOMMEND,
+        {"project": "demo", "target": "local", "apply": True},
+        executors={"root": workspace},
+    )
+    assert res_full["applied"] is True
+    after_full = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    assert "lora" not in after_full["training"]["steps"][0]
+    recipe_text = recipe_path.read_text(encoding="utf-8")
+    assert "finetuning_type: full" in recipe_text
+    assert "quantization_bit" not in recipe_text
+    assert "lora_rank" not in recipe_text
+
+    # 手改配方不被静默覆盖，并透出 warning
+    recipe_path.write_text(recipe_text + "# hand-edited\n", encoding="utf-8")
+    res_warn = run_tool(
+        TOOL_SELECTOR_RECOMMEND,
+        {"project": "demo", "target": "local", "apply": True},
+        executors={"root": workspace},
+    )
+    assert "# hand-edited" in recipe_path.read_text(encoding="utf-8")
+    assert res_warn["warning"] and "recipes/llamafactory_sft.yaml" in res_warn["warning"]
+
+
+def test_eval_run_bounds_adapter_hardening_target_dedup_and_empty_job_id(
+    workspace: Path, demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. EvalRunParams.max_new_tokens 边界在 Pydantic 层拦截，不落盘 leakage.json
+    eval_card = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {"action": "eval", "project": "demo"},
+    }
+    leakage = demo / "reports" / "leakage.json"
+    for bad_tokens in (1, 4096):
+        with pytest.raises(ToolParamError):
+            run_tool(
+                TOOL_EVAL_RUN,
+                {"project": "demo", "max_new_tokens": bad_tokens, "idempotency_key": "tok-1"},
+                approval=eval_card,
+                executors={"root": workspace},
+            )
+        assert not leakage.exists()
+
+    # 2. _validate_eval_adapter 拒绝反斜杠与 "."（工程根）
+    from ftflow.agent.tools import _validate_eval_adapter
+
+    for bad_adapter in ("a\\b", "."):
+        with pytest.raises(FtwError) as caught:
+            _validate_eval_adapter(demo, bad_adapter)
+        assert caught.value.code == EXIT_CONFIG
+
+    # 3. _target_list 去重 alias="local"
+    listed_map = run_tool(
+        TOOL_TARGET_LIST,
+        {"include_local": True},
+        executors={
+            "root": workspace,
+            EXEC_LIST_TARGETS: lambda _r: {
+                "local": {"host": "127.0.0.1", "key": "/secret"},
+                "gpu198": {"host": "10.0.0.1"},
+            },
+        },
+    )
+    assert [row["alias"] for row in listed_map["targets"]] == ["local", "gpu198"]
+    listed_list = run_tool(
+        TOOL_TARGET_LIST,
+        {"include_local": True},
+        executors={
+            "root": workspace,
+            EXEC_LIST_TARGETS: lambda _r: [
+                {"alias": "local", "host": "127.0.0.1"},
+                {"alias": "gpu198", "host": "10.0.0.1"},
+            ],
+        },
+    )
+    assert [row["alias"] for row in listed_list["targets"]] == ["local", "gpu198"]
+
+    # 4. start_detached 返回空 job_id：抛 EXIT_RUNTIME 且不释放幂等占位
+    monkeypatch.setattr(
+        audit,
+        "audit_overlaps",
+        lambda *_a, **_kw: {"ok": True, "exit_code": 0, "overlaps": [], "checked": {"train": 1}},
+    )
+    eval_calls = 0
+
+    def _empty_eval_start(*_a: Any, **_kw: Any) -> Any:
+        nonlocal eval_calls
+        eval_calls += 1
+        return SimpleNamespace(id="")
+
+    with pytest.raises(FtwError) as eval_empty:
+        run_tool(
+            TOOL_EVAL_RUN,
+            {"project": "demo", "max_new_tokens": 64, "idempotency_key": "empty-ev"},
+            approval=eval_card,
+            executors={"root": workspace, EXEC_START_DETACHED: _empty_eval_start},
+        )
+    assert eval_empty.value.code == EXIT_RUNTIME
+    with pytest.raises(FtwError) as eval_busy:
+        run_tool(
+            TOOL_EVAL_RUN,
+            {"project": "demo", "max_new_tokens": 64, "idempotency_key": "empty-ev"},
+            approval=eval_card,
+            executors={"root": workspace, EXEC_START_DETACHED: _empty_eval_start},
+        )
+    assert "正在处理" in eval_busy.value.message
+    assert eval_calls == 1
+
+    monkeypatch.setattr(
+        model_export,
+        "describe_model_export",
+        lambda _root, name, *, options: (
+            "model.export",
+            f"ftflow model export {name}",
+            ["python", "-m", "ftflow.runtime.model_export_cli"],
+            {
+                "ok": True,
+                "dry_run": options.dry_run,
+                "project": name,
+                "export_id": "exp-001",
+                "output_dir": "artifacts/exports/exp-001",
+            },
+        ),
+    )
+    export_card = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {"action": "export", "project": "demo"},
+    }
+    export_calls = 0
+
+    def _empty_export_start(*_a: Any, **_kw: Any) -> Any:
+        nonlocal export_calls
+        export_calls += 1
+        return SimpleNamespace(id="")
+
+    with pytest.raises(FtwError) as exp_empty:
+        run_tool(
+            TOOL_MODEL_EXPORT,
+            {"project": "demo", "dry_run": False, "idempotency_key": "empty-ex"},
+            approval=export_card,
+            executors={"root": workspace, EXEC_START_DETACHED: _empty_export_start},
+        )
+    assert exp_empty.value.code == EXIT_RUNTIME
+    with pytest.raises(FtwError) as exp_busy:
+        run_tool(
+            TOOL_MODEL_EXPORT,
+            {"project": "demo", "dry_run": False, "idempotency_key": "empty-ex"},
+            approval=export_card,
+            executors={"root": workspace, EXEC_START_DETACHED: _empty_export_start},
+        )
+    assert "正在处理" in exp_busy.value.message
+    assert export_calls == 1
