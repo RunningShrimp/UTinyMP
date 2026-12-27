@@ -373,8 +373,9 @@ def _update_project_config_response(
     return JSONResponse(status_code=200, content=body)
 
 
-MAX_LOG_LINE_BYTES = 1024 * 1024
+MAX_LOG_LINE_CHARS = 1024 * 1024
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_ENDED_JOB_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
 
 def _safe_log_path(root: Path, raw: object) -> Path:
@@ -389,18 +390,19 @@ def _safe_log_path(root: Path, raw: object) -> Path:
 
 
 def _validated_download_log_path(root: Path, raw: object) -> Path:
-    """下载前先拒空/绝对路径，再在 .resolve() 前检查软链链，最后校验存在。"""
+    """下载前先拒空/绝对路径，再在 .resolve() 前检查软链链并限缩在 state/logs 内。"""
     raw_text = str(raw or "")
     if not raw_text or Path(raw_text).is_absolute():
         raise HTTPException(status_code=404, detail="任务还没有日志")
+    logs_root = root / "state" / "logs"
     try:
-        lifecycle.assert_no_symlink_chain(root / raw_text, root)
+        lifecycle.assert_no_symlink_chain(logs_root, root)
+        resolved = lifecycle.assert_no_symlink_chain(root / raw_text, root)
     except FtwError as exc:
         raise HTTPException(status_code=404, detail="日志路径非法") from exc
-    log_path = _safe_log_path(root, raw_text)
-    if not log_path.is_file():
+    if not resolved.is_relative_to(logs_root.resolve()) or not resolved.is_file():
         raise HTTPException(status_code=404, detail="日志不存在")
-    return log_path
+    return resolved
 
 
 def _safe_download_filename(job_id: str) -> str:
@@ -413,13 +415,13 @@ def _safe_download_filename(job_id: str) -> str:
 def _iter_scrubbed_log(root: Path, log_path: Path) -> Iterator[bytes]:
     """流式脱敏日志输出：循环外只取一次密钥，句柄在生成器内关闭。
 
-    注意：单行无换行且超过 MAX_LOG_LINE_BYTES 时会被分段读取，
+    注意：单行无换行且超过 MAX_LOG_LINE_CHARS 时会被分段读取，
     跨分段边界的密钥脱敏属尽力而为。
     """
     extra = settings.secret_values_for_scrub(root)
     with log_path.open("r", encoding="utf-8", errors="replace") as handle:
         while True:
-            line = handle.readline(MAX_LOG_LINE_BYTES)
+            line = handle.readline(MAX_LOG_LINE_CHARS)
             if not line:
                 break
             yield _scrub_with_secrets(root, line, extra).encode("utf-8")
@@ -429,16 +431,45 @@ def _safe_run_dir(root: Path, name: str, raw_run_dir: object) -> Path | None:
     rel_text = str(raw_run_dir or "")
     if not rel_text or Path(rel_text).is_absolute():
         return None
-    candidate = root / "projects" / name / rel_text
+    project_root = root / "projects" / name
+    candidate = project_root / rel_text
     try:
-        lifecycle.assert_no_symlink_chain(candidate, root)
+        resolved = lifecycle.assert_no_symlink_chain(candidate, root)
     except FtwError:
+        return None
+    if not resolved.is_relative_to(project_root.resolve()):
         return None
     return candidate
 
 
+def _safe_run_file(
+    run_dir: Path, filename: str, root: Path, project_root: Path
+) -> Path | None:
+    candidate = run_dir / filename
+    try:
+        resolved = lifecycle.assert_no_symlink_chain(candidate, root)
+    except FtwError:
+        return None
+    if not resolved.is_relative_to(project_root.resolve()):
+        return None
+    return candidate
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    """将非有限浮点（NaN/Infinity）替换为 None，避免 FastAPI JSON 序列化 500。"""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _sanitize_json_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    return value
+
+
 def _health_status_summary(
-    points: list[dict[str, Any]], alerts: list[rules.RuleAlert]
+    points: list[dict[str, Any]],
+    alerts: list[rules.RuleAlert],
+    job_status: str = "",
 ) -> tuple[str, str]:
     if alerts:
         errors = [item for item in alerts if item.severity == "error"]
@@ -452,9 +483,11 @@ def _health_status_summary(
         and isinstance(item.get("loss"), (int, float))
         and math.isfinite(float(item["loss"]))
     ]
-    if len(finite_losses) >= 2 and finite_losses[-1] < finite_losses[0]:
-        return "ok", "损失稳步下降，训练正常"
     if finite_losses or points:
+        if job_status in _ENDED_JOB_STATUSES:
+            return "ok", "任务已结束，未发现指标异常"
+        if len(finite_losses) >= 2 and finite_losses[-1] < finite_losses[0]:
+            return "ok", "损失稳步下降，训练正常"
         return "ok", "训练正常运行中"
     return "unknown", "暂无指标采样"
 
@@ -470,12 +503,18 @@ def compute_job_health(root: Path, name: str, job_row: Mapping[str, Any]) -> dic
         except FtwError:
             tail_text = ""
     points = llamafactory.parse_metric_rows_text(tail_text) if tail_text else []
+    project_root = root / "projects" / name
     run_dir = _safe_run_dir(root, name, job_row.get("run_dir"))
-    peak = vram.read_peak(run_dir / vram.FILE_NAME) if run_dir is not None else None
+    vram_path = (
+        _safe_run_file(run_dir, vram.FILE_NAME, root, project_root)
+        if run_dir is not None
+        else None
+    )
+    peak = vram.read_peak(vram_path) if vram_path is not None else None
     job_obj = jobs.get_project_job(root, name, str(job_row.get("id") or ""))
-    total = job_vram_total_mib(root / "projects" / name, job_obj) if job_obj is not None else None
+    total = job_vram_total_mib(project_root, job_obj) if job_obj is not None else None
     alerts = rules.evaluate(points, vram_peak_mib=peak, vram_total_mib=total)
-    status, summary = _health_status_summary(points, alerts)
+    status, summary = _health_status_summary(points, alerts, str(job_row.get("status") or ""))
     alert_dicts = [
         {
             "rule_id": item.rule_id,
@@ -490,19 +529,26 @@ def compute_job_health(root: Path, name: str, job_row: Mapping[str, Any]) -> dic
 
 
 def _read_job_error_report(root: Path, name: str, job_row: Mapping[str, Any]) -> Any:
+    project_root = root / "projects" / name
     run_dir = _safe_run_dir(root, name, job_row.get("run_dir"))
     if run_dir is None:
         return None
-    report = tools.read_json_file(run_dir / "error.json")
-    return scrub_obj(root, report) if isinstance(report, dict) else None
+    report_path = _safe_run_file(run_dir, "error.json", root, project_root)
+    if report_path is None:
+        return None
+    report = tools.read_json_file(report_path)
+    return scrub_obj(root, _sanitize_json_value(report)) if isinstance(report, dict) else None
 
 
 def _read_job_pending_approval(root: Path, name: str, job_row: Mapping[str, Any]) -> Any:
+    project_root = root / "projects" / name
     run_dir = _safe_run_dir(root, name, job_row.get("run_dir"))
     if run_dir is None:
         return None
+    if _safe_run_file(run_dir, recovery.RECOVERY_FILE, root, project_root) is None:
+        return None
     pending = recovery.pending_approval(run_dir)
-    return scrub_obj(root, pending) if pending is not None else None
+    return scrub_obj(root, _sanitize_json_value(pending)) if pending is not None else None
 
 
 def _job_status(root: Path, job_id: str) -> str | None:

@@ -275,27 +275,42 @@ def _signal_lock(root: Path, job_id: str) -> Iterator[None]:
         os.close(fd)
 
 
+@dataclass(frozen=True)
+class _SignalEntry:
+    job_id: str
+    event: str
+    data: dict[str, Any]
+    meta: SignalMeta
+
+
 def _append_signal_unlocked(
     root: Path,
-    job_id: str,
-    event: str,
-    data: dict[str, Any],
-    meta: SignalMeta,
+    entry: _SignalEntry,
+    *,
+    terminal_once: bool = False,
 ) -> bool:
-    """无锁内部追加逻辑：调用方必须已持有 _signal_lock(root, job_id)。"""
-    path = signals_path(root, job_id)
+    """无锁内部追加逻辑：调用方必须已持有 _signal_lock(root, entry.job_id)。"""
+    path = signals_path(root, entry.job_id)
     rows = _read_rows(path)
-    moment = meta.now or datetime.now(UTC)
-    raw_project: Any = meta.project if meta.project else data.get("project", "")
+    if terminal_once and any(row.get("event") in JOB_TERMINAL_EVENTS for row in rows):
+        return False
+    moment = entry.meta.now or datetime.now(UTC)
+    raw_project: Any = entry.meta.project if entry.meta.project else entry.data.get("project", "")
     if raw_project is None:
         raw_project = ""
-    effective_dedup = meta.dedup_key if meta.dedup_key is not None else data.get("dedup_key")
-    payload: dict[str, Any] = {**data, "job_id": job_id, "project": raw_project}
+    effective_dedup = (
+        entry.meta.dedup_key
+        if entry.meta.dedup_key is not None
+        else entry.data.get("dedup_key")
+    )
+    payload: dict[str, Any] = {**entry.data, "job_id": entry.job_id, "project": raw_project}
     if effective_dedup is not None:
         payload["dedup_key"] = effective_dedup
     seq = max((int(row.get("seq", 0)) for row in rows), default=0) + 1
-    validated = validate_signal({"seq": seq, "event": event, "at": _iso(moment), **payload})
-    if meta.dedup_key is not None and _is_suppressed(rows, event, meta.dedup_key, moment):
+    validated = validate_signal({"seq": seq, "event": entry.event, "at": _iso(moment), **payload})
+    if entry.meta.dedup_key is not None and _is_suppressed(
+        rows, entry.event, entry.meta.dedup_key, moment
+    ):
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
@@ -317,8 +332,9 @@ def append_signal(
     if event not in SIGNAL_MODELS:
         raise ValueError(f"未知执行域事件：{event!r}")
     meta = SignalMeta(project=project, dedup_key=dedup_key, now=now)
+    entry = _SignalEntry(job_id, event, data, meta)
     with _signal_lock(root, job_id):
-        return _append_signal_unlocked(root, job_id, event, data, meta)
+        return _append_signal_unlocked(root, entry)
 
 
 def append_terminal_signal_once(
@@ -331,11 +347,9 @@ def append_terminal_signal_once(
     """叶子锁内去重追加终态信号：信号表中已存在任一终态事件则跳过并返回 False。"""
     if event not in JOB_TERMINAL_EVENTS:
         raise ValueError(f"非终态执行域事件：{event!r}")
+    entry = _SignalEntry(job_id, event, data, meta or SignalMeta())
     with _signal_lock(root, job_id):
-        rows = _read_rows(signals_path(root, job_id))
-        if any(row.get("event") in JOB_TERMINAL_EVENTS for row in rows):
-            return False
-        return _append_signal_unlocked(root, job_id, event, data, meta or SignalMeta())
+        return _append_signal_unlocked(root, entry, terminal_once=True)
 
 
 def _load_tracked(root: Path) -> list[str]:

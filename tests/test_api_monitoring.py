@@ -203,7 +203,7 @@ def test_log_download_guarded_symlink_order_abs_reject_scrub_and_404(
         root, settings.SettingsPatch(chat_llm=settings.LlmSlotPatch(api_key=secret))
     )
 
-    giant_line = "A" * (routes_projects.MAX_LOG_LINE_BYTES + 128)
+    giant_line = "A" * (routes_projects.MAX_LOG_LINE_CHARS + 128)
     job = _make_job(
         root,
         "job-dl-1",
@@ -255,12 +255,132 @@ def test_log_download_guarded_symlink_order_abs_reject_scrub_and_404(
         == 404
     )
 
-    # 6) 文件名清洗兜底
+    # 6) 目录穿越与 state/logs 之外文件（如 state/secrets.json）均 404
+    jobs.create_job(root, "job-trav", "demo", "train", "cmd", "state/logs/../../outside.log")
+    assert (
+        client.get("/api/projects/demo/jobs/job-trav/logs/download", headers=headers).status_code
+        == 404
+    )
+    secrets_file = root / "state" / "secrets.json"
+    secrets_file.write_text('{"api_key": "super-secret"}', encoding="utf-8")
+    jobs.create_job(root, "job-sec", "demo", "train", "cmd", "state/secrets.json")
+    sec_resp = client.get("/api/projects/demo/jobs/job-sec/logs/download", headers=headers)
+    assert sec_resp.status_code == 404
+    assert "super-secret" not in sec_resp.text
+
+    # 7) 跨工程任务下载 404
+    new_project(root, "proj-b", "另一工程", None)
+    b_log = "state/logs/job-b-dl.log"
+    (root / b_log).write_text("PROJ B LOG", encoding="utf-8")
+    jobs.create_job(root, "job-b-dl", "proj-b", "train", "cmd", b_log)
+    cross_resp = client.get("/api/projects/demo/jobs/job-b-dl/logs/download", headers=headers)
+    assert cross_resp.status_code == 404
+    assert "PROJ B LOG" not in cross_resp.text
+
+    # 8) 文件名清洗兜底
     assert routes_projects._safe_download_filename("///") == "job.log"
     assert routes_projects._safe_download_filename('job\r\n"bad') == "job_bad.log"
 
-    # 7) 生成器提前关闭时立即释放 fd（不泄露句柄）
+    # 9) 生成器提前关闭时立即释放 fd（不泄露句柄）
     gen = routes_projects._iter_scrubbed_log(root, root / job.log_path)
     first_chunk = next(gen)
     assert b"start at" in first_chunk
     gen.close()
+
+
+def test_job_detail_blocks_cross_project_run_dir_leaf_symlinks_and_sanitizes_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_dir 跨工程逃逸与叶子软链不泄露内容；非有限浮点不引发 500；终态文案准确。"""
+    root, project_a = _prepare(tmp_path, monkeypatch)
+    project_b = new_project(root, "proj-b", "目标工程", None)
+    _save_cuda_cache("local", 8192)
+
+    # proj-b 放置敏感报告与触发 warn 的显存峰值
+    run_b = project_b / "experiments" / "exp-001"
+    run_b.mkdir(parents=True, exist_ok=True)
+    (run_b / "error.json").write_text(
+        json.dumps({"exit_code": 9, "msg": "B_ERR"}), encoding="utf-8"
+    )
+    (run_b / "recovery.json").write_text(
+        json.dumps({"attempts": [{"action": "requires_approval", "reason": "B_APPROVAL"}]}),
+        encoding="utf-8",
+    )
+    (run_b / "vram.json").write_text(json.dumps({"peak_mib": 7800}), encoding="utf-8")
+
+    # 1) proj-a 任务 run_dir 尝试 ../proj-b/...
+    job_escape = _make_job(
+        root,
+        "job-escape",
+        run_dir="../proj-b/experiments/exp-001",
+        log_text="{'loss': '1.0', 'epoch': '0.5'}\n",
+    )
+
+    # 2) proj-a 合法 run_dir 下的叶子软链指向工作区外
+    outside_err = tmp_path / "outside-error.json"
+    outside_err.write_text(json.dumps({"msg": "OUTSIDE_ERR"}), encoding="utf-8")
+    outside_rec = tmp_path / "outside-recovery.json"
+    outside_rec.write_text(
+        json.dumps({"attempts": [{"action": "requires_approval", "reason": "OUTSIDE_REC"}]}),
+        encoding="utf-8",
+    )
+    outside_vram = tmp_path / "outside-vram.json"
+    outside_vram.write_text(json.dumps({"peak_mib": 7900}), encoding="utf-8")
+    job_sym = _make_job(
+        root,
+        "job-leaf-sym",
+        run_dir="experiments/exp-sym",
+        log_text="{'loss': '1.0', 'epoch': '0.5'}\n",
+    )
+    run_sym = project_a / str(job_sym.run_dir)
+    run_sym.mkdir(parents=True, exist_ok=True)
+    os.symlink(outside_err, run_sym / "error.json")
+    os.symlink(outside_rec, run_sym / "recovery.json")
+    os.symlink(outside_vram, run_sym / "vram.json")
+
+    # 3) error.json / recovery.json 含裸 NaN/Infinity 且任务已终态（succeeded/failed/cancelled）
+    job_done = _make_job(
+        root,
+        "job-done-nan",
+        run_dir="experiments/exp-done",
+        log_text="{'loss': '1.8', 'epoch': '0.2'}\n{'loss': '1.1', 'epoch': '0.8'}\n",
+    )
+    run_done = project_a / str(job_done.run_dir)
+    run_done.mkdir(parents=True, exist_ok=True)
+    (run_done / "error.json").write_text('{"score": NaN, "ratio": Infinity}', encoding="utf-8")
+    (run_done / "recovery.json").write_text(
+        '{"attempts": [{"action": "requires_approval", "val": -Infinity}]}', encoding="utf-8"
+    )
+    jobs.mark_finished(root, job_done.id, 0)
+
+    client = _make_client(root)
+
+    res_escape = client.get(f"/api/projects/demo/jobs/{job_escape.id}")
+    assert res_escape.status_code == 200
+    body_escape = res_escape.json()
+    assert body_escape["error_report"] is None
+    assert body_escape["pending_approval"] is None
+    assert body_escape["health"]["status"] == "ok"
+    assert body_escape["health"]["alerts"] == []
+
+    res_sym = client.get(f"/api/projects/demo/jobs/{job_sym.id}")
+    assert res_sym.status_code == 200
+    body_sym = res_sym.json()
+    assert body_sym["error_report"] is None
+    assert body_sym["pending_approval"] is None
+    assert body_sym["health"]["status"] == "ok"
+    assert body_sym["health"]["alerts"] == []
+
+    res_done = client.get(f"/api/projects/demo/jobs/{job_done.id}")
+    assert res_done.status_code == 200
+    body_done = res_done.json()
+    assert body_done["error_report"] == {"score": None, "ratio": None}
+    assert body_done["pending_approval"] == {"action": "requires_approval", "val": None}
+    assert body_done["health"]["status"] == "ok"
+    assert body_done["health"]["summary"] == "任务已结束，未发现指标异常"
+
+    for ended in ("failed", "cancelled"):
+        assert routes_projects._health_status_summary([{"loss": 1.0}], [], ended) == (
+            "ok",
+            "任务已结束，未发现指标异常",
+        )
