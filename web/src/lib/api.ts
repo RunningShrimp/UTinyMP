@@ -1,5 +1,17 @@
 import type { Point } from "./chart";
 import type { DataTemplateFormat } from "./m1c_helpers";
+import type {
+  ChatCardAction,
+  ChatCardActionKind,
+  ChatCardKind,
+  ChatCardSpec,
+  DeepLinkSpec,
+  DeepLinkStep,
+  DeepLinkSubview,
+  DeepLinkView,
+} from "./m2c_helpers";
+
+export type { ChatCardSpec, DeepLinkSpec };
 
 export const BASE = "/api";
 
@@ -2255,7 +2267,11 @@ export type Conversation = {
   updated_at: string;
 };
 
-export type ChatTextContent = { text: string };
+export type ChatTextContent = {
+  text: string;
+  cards?: ChatCardSpec[];
+  links?: DeepLinkSpec[];
+};
 
 export type ChatToolCallContent = {
   call_id: string;
@@ -2319,6 +2335,37 @@ export type ChatTrainReportContent = {
   findings: ChatFinding[];
   evidence: string[];
   buttons: string[];
+  links?: DeepLinkSpec[];
+};
+
+export type ApprovalDetail = {
+  approval_id: string;
+  kind: string;
+  payload: JsonObject;
+  status: string;
+  expires_at: string;
+  created_at: string;
+  decided_at: string | null;
+  decided_by: string | null;
+};
+
+export type ChatTarget = {
+  alias: string;
+  label: string;
+  kind: string;
+  host: string | null;
+  user: string | null;
+  port: number | null;
+  gpu: string | null;
+  vram_gb: number | null;
+};
+
+export type ChatUploadResult = {
+  upload_id: string;
+  staging_path: string;
+  filename: string;
+  size_bytes: number;
+  preview: JsonObject;
 };
 
 type ChatMessageFields = {
@@ -2349,6 +2396,9 @@ export type ConversationDetail = {
   /** 卡片当前状态表（approval_id → pending/approved/…）：历史会话恢复时
    * 判断卡片是否还能决策的依据（卡片消息是出卡时的快照）。 */
   approvals: Record<string, string>;
+  approval_details?: Record<string, ApprovalDetail>;
+  targets?: ChatTarget[];
+  last_event_seq?: number;
 };
 
 /** 会话列表摘要（09 §5）：七字段，不含 brief 全文。 */
@@ -2405,10 +2455,155 @@ function parseMessageFields(obj: JsonObject): ChatMessageFields | null {
   };
 }
 
+const CHAT_LINK_VIEWS = new Set(["home", "workspace", "playground", "chat", "doctor"]);
+const CHAT_LINK_STEPS = new Set(["step-1", "step-2", "step-3", "step-4", "step-5"]);
+const CHAT_LINK_SUBVIEWS = new Set([
+  "data_lab", "synth", "public_hub", "model_config", "recommend",
+  "eval", "export", "code", "logs", "series",
+]);
+const CHAT_CARD_KINDS_SET = new Set([
+  "upload_data", "data_branch", "selector_summary", "target_picker", "post_train",
+  "export_summary", "eval_summary", "playground_status", "logs_excerpt", "diagnose_summary",
+]);
+const CHAT_CARD_ACTION_KINDS_SET = new Set(["send_message", "deep_link", "open_upload", "reopen"]);
+const CHAT_PROJECT_RE = /^[a-z][a-z0-9-]{1,38}$/;
+const CHAT_JOB_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const CHAT_REPORT_REF_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
+
+function isValidReportRef(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 256 &&
+    CHAT_REPORT_REF_RE.test(value) &&
+    value.split("/").every((seg) => seg !== "." && seg !== "..")
+  );
+}
+
+function readLinkField(
+  obj: JsonObject,
+  key: string,
+  check: (value: unknown) => boolean,
+): { ok: true; value: string | undefined } | { ok: false } {
+  const raw = obj[key];
+  if (raw === undefined || raw === null) return { ok: true, value: undefined };
+  return check(raw) ? { ok: true, value: raw as string } : { ok: false };
+}
+
+/** 运行时校验站内延迟深链（镜像 m2c_helpers.validateDeepLink，保持 api.ts 零运行时 import）。 */
+export function parseDeepLink(raw: unknown): DeepLinkSpec | null {
+  const obj = asObject(raw);
+  if (!obj || typeof obj.view !== "string" || !CHAT_LINK_VIEWS.has(obj.view)) return null;
+  const step = readLinkField(obj, "step", (v) => typeof v === "string" && CHAT_LINK_STEPS.has(v));
+  const subview = readLinkField(obj, "subview", (v) => typeof v === "string" && CHAT_LINK_SUBVIEWS.has(v));
+  const project = readLinkField(obj, "project", (v) => typeof v === "string" && CHAT_PROJECT_RE.test(v));
+  const jobId = readLinkField(obj, "job_id", (v) => typeof v === "string" && CHAT_JOB_ID_RE.test(v));
+  const reportRef = readLinkField(obj, "report_ref", isValidReportRef);
+  const label = readLinkField(obj, "label", (v) => typeof v === "string" && v.length <= 40);
+  if (!step.ok || !subview.ok || !project.ok || !jobId.ok || !reportRef.ok || !label.ok) return null;
+  return {
+    view: obj.view as DeepLinkView,
+    ...(project.value !== undefined ? { project: project.value } : {}),
+    ...(step.value !== undefined ? { step: step.value as DeepLinkStep } : {}),
+    ...(subview.value !== undefined ? { subview: subview.value as DeepLinkSubview } : {}),
+    ...(jobId.value !== undefined ? { job_id: jobId.value } : {}),
+    ...(reportRef.value !== undefined ? { report_ref: reportRef.value } : {}),
+    ...(label.value !== undefined ? { label: label.value } : {}),
+  };
+}
+
+function parseChatLinks(raw: unknown, maxItems = 12): DeepLinkSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DeepLinkSpec[] = [];
+  for (const item of raw) {
+    const link = parseDeepLink(item);
+    if (link !== null) out.push(link);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+function parseChatCardAction(raw: unknown): ChatCardAction | null {
+  const obj = asObject(raw);
+  if (!obj) return null;
+  const id = obj.id;
+  const label = obj.label;
+  const kind = obj.kind;
+  if (typeof id !== "string" || id.length < 1 || id.length > 48) return null;
+  if (typeof label !== "string" || label.length < 1 || label.length > 24) return null;
+  if (typeof kind !== "string" || !CHAT_CARD_ACTION_KINDS_SET.has(kind)) return null;
+  const rawText = obj.text;
+  if (rawText !== undefined && rawText !== null && (typeof rawText !== "string" || rawText.length > 500)) {
+    return null;
+  }
+  const text = typeof rawText === "string" ? rawText : undefined;
+  const hasLink = obj.link !== undefined && obj.link !== null;
+  const link = hasLink ? parseDeepLink(obj.link) : undefined;
+  if (hasLink && link === null) return null;
+  if (kind === "send_message" && (!text || !text.trim())) return null;
+  if (kind === "deep_link" && !link) return null;
+  return {
+    id,
+    label,
+    kind: kind as ChatCardActionKind,
+    ...(text !== undefined ? { text } : {}),
+    ...(link ? { link } : {}),
+  };
+}
+
+/** 运行时校验结构化嵌入卡片（镜像 m2c_helpers.parseChatCards，保持 api.ts 零运行时 import）。 */
+export function parseChatCard(raw: unknown): ChatCardSpec | null {
+  const obj = asObject(raw);
+  if (!obj || typeof obj.kind !== "string" || !CHAT_CARD_KINDS_SET.has(obj.kind)) return null;
+  const title = obj.title;
+  if (typeof title !== "string" || title.length < 1 || title.length > 80 || !title.trim()) return null;
+  const rawSummary = obj.summary;
+  if (rawSummary !== undefined && rawSummary !== null && (typeof rawSummary !== "string" || rawSummary.length > 300)) {
+    return null;
+  }
+  const rawPayload = obj.payload;
+  const payload = rawPayload === undefined || rawPayload === null ? {} : asObject(rawPayload);
+  if (!payload) return null;
+  const actions: ChatCardAction[] = [];
+  if (Array.isArray(obj.actions)) {
+    for (const item of obj.actions) {
+      const action = parseChatCardAction(item);
+      if (action !== null) actions.push(action);
+      if (actions.length >= 8) break;
+    }
+  }
+  return {
+    kind: obj.kind as ChatCardKind,
+    title,
+    summary: typeof rawSummary === "string" ? rawSummary : "",
+    payload,
+    actions,
+    links: parseChatLinks(obj.links, 8),
+  };
+}
+
+function parseChatCards(raw: unknown): ChatCardSpec[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ChatCardSpec[] = [];
+  for (const item of raw) {
+    const card = parseChatCard(item);
+    if (card !== null) out.push(card);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 function parseTextContent(value: unknown): ChatTextContent | null {
   const obj = asObject(value);
   const text = obj ? readString(obj, "text") : null;
-  return text === null ? null : { text };
+  if (!obj || text === null) return null;
+  const cards = parseChatCards(obj.cards);
+  const links = parseChatLinks(obj.links);
+  return {
+    text,
+    ...(cards.length > 0 ? { cards } : {}),
+    ...(links.length > 0 ? { links } : {}),
+  };
 }
 
 function parseToolCallContent(value: unknown): ChatToolCallContent | null {
@@ -2512,6 +2707,7 @@ function parseTrainReportContent(value: unknown): ChatTrainReportContent | null 
   if (!obj) return null;
   const status = readString(obj, "status");
   if (status === null) return null;
+  const links = parseChatLinks(obj.links);
   return {
     status,
     elapsed_s: readNumber(obj, "elapsed_s"),
@@ -2527,6 +2723,50 @@ function parseTrainReportContent(value: unknown): ChatTrainReportContent | null 
       (item): item is string => typeof item === "string",
     ),
     buttons: readArray(obj, "buttons").filter((item): item is string => typeof item === "string"),
+    ...(links.length > 0 ? { links } : {}),
+  };
+}
+
+/** 解析会话详情返回的审批完整记录（payload 原样透传为 JsonObject）。 */
+export function parseApprovalDetail(raw: unknown): ApprovalDetail | null {
+  const obj = asObject(raw);
+  if (!obj) return null;
+  const approvalId = readString(obj, "approval_id");
+  const kind = readString(obj, "kind");
+  const status = readString(obj, "status");
+  if (approvalId === null || kind === null || status === null) return null;
+  return {
+    approval_id: approvalId,
+    kind,
+    payload: readObject(obj, "payload") ?? {},
+    status,
+    expires_at: readString(obj, "expires_at") ?? "",
+    created_at: readString(obj, "created_at") ?? "",
+    decided_at: readString(obj, "decided_at"),
+    decided_by: readString(obj, "decided_by"),
+  };
+}
+
+/** 解析公开执行目标（严格白名单字段，绝不读取或暴露 key）。 */
+export function parseChatTarget(raw: unknown): ChatTarget | null {
+  const obj = asObject(raw);
+  if (!obj) return null;
+  const alias = readString(obj, "alias")?.trim() ?? "";
+  if (!alias) return null;
+  const hw = readObject(obj, "hardware");
+  const gpu =
+    readString(obj, "gpu") ?? (hw ? readString(hw, "gpu_name") ?? readString(hw, "name") : null);
+  const rawVram = readNumber(obj, "vram_gb") ?? (hw ? readNumber(hw, "vram_gb") : null);
+  const rawPort = readNumber(obj, "port");
+  return {
+    alias,
+    label: readString(obj, "label") ?? (alias === "local" ? "本机" : alias),
+    kind: readString(obj, "kind") ?? (alias === "local" ? "local" : "ssh"),
+    host: readString(obj, "host"),
+    user: readString(obj, "user"),
+    port: rawPort !== null && Number.isFinite(rawPort) ? rawPort : null,
+    gpu,
+    vram_gb: rawVram !== null && Number.isFinite(rawVram) ? rawVram : null,
   };
 }
 
@@ -2602,7 +2842,26 @@ export async function getConversation(
   for (const [approvalId, status] of Object.entries(rawApprovals)) {
     if (typeof status === "string") approvals[approvalId] = status;
   }
-  return { conversation, messages, approvals };
+  const approvalDetails: Record<string, ApprovalDetail> = {};
+  const rawDetails = asObject(obj.approval_details) ?? {};
+  for (const [approvalId, rawDetail] of Object.entries(rawDetails)) {
+    const parsed = parseApprovalDetail(rawDetail);
+    if (parsed !== null) approvalDetails[approvalId] = parsed;
+  }
+  const targets = readArray(obj, "targets")
+    .map(parseChatTarget)
+    .filter((target): target is ChatTarget => target !== null);
+  const rawSeq = readNumber(obj, "last_event_seq");
+  const lastEventSeq =
+    rawSeq !== null && Number.isSafeInteger(rawSeq) && rawSeq >= 0 ? rawSeq : 0;
+  return {
+    conversation,
+    messages,
+    approvals,
+    approval_details: approvalDetails,
+    targets,
+    last_event_seq: lastEventSeq,
+  };
 }
 
 /** 会话列表（09 §5）：GUI 恢复/接管既有会话的入口，按 updated_at 倒序。 */
@@ -2661,11 +2920,15 @@ export async function decideApproval(
   decision: ChatDecision,
   note: string | null,
   idempotencyKey: string,
+  options?: { target?: string | null },
 ): Promise<ApprovalDecisionResult> {
+  const trimmedTarget = options?.target?.trim() ?? "";
+  const payload: JsonObject = { decision, note };
+  if (trimmedTarget) payload.target = trimmedTarget;
   const body = await postJson(
     `/conversations/${encodeURIComponent(cid)}/approvals/${encodeURIComponent(approvalId)}`,
     token,
-    { decision, note },
+    payload,
     idempotencyKey,
   );
   const obj = asObject(body);
@@ -2674,6 +2937,41 @@ export async function decideApproval(
     approval_id: readString(obj, "approval_id") ?? approvalId,
     status: readString(obj, "status") ?? "",
     replayed: obj.replayed === true,
+  };
+}
+
+/** 建工程前会话级原始流式上传（与 uploadDataFile 同一零依赖二进制流协议）。 */
+export async function uploadConversationData(
+  cid: string,
+  token: string,
+  file: File,
+): Promise<ChatUploadResult> {
+  const response = await fetch(
+    `${BASE}/conversations/${encodeURIComponent(cid)}/uploads`,
+    {
+      method: "POST",
+      headers: {
+        ...authHeaders(token),
+        "Content-Type": "application/octet-stream",
+        "X-Filename": encodeURIComponent(file.name),
+      },
+      body: file,
+    },
+  );
+  const body = await readJson(response);
+  const obj = asObject(body);
+  const uploadId = obj ? readString(obj, "upload_id") : null;
+  const stagingPath = obj ? readString(obj, "staging_path") : null;
+  if (!obj || uploadId === null || stagingPath === null) {
+    throw new Error("会话上传响应不合法");
+  }
+  const rawSize = readNumber(obj, "size_bytes");
+  return {
+    upload_id: uploadId,
+    staging_path: stagingPath,
+    filename: readString(obj, "filename") ?? file.name,
+    size_bytes: rawSize !== null && Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : file.size,
+    preview: readObject(obj, "preview") ?? {},
   };
 }
 

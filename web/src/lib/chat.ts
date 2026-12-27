@@ -1,4 +1,5 @@
 import {
+  ApiError,
   asObject,
   authHeaders,
   BASE,
@@ -75,6 +76,12 @@ export type ConversationStreamOptions = {
   token?: string;
   /** 外部中断信号：abort 即收流，不再重连。 */
   signal?: AbortSignal;
+  /** 初始事件游标（例如刚重开会话的 last_event_seq），避免重放历史终态帧。 */
+  initialCursor?: number;
+  /** 调用方已知的当前会话状态；非终态时忽略 id <= initialCursor 的终态回放帧。 */
+  currentState?: string | null;
+  /** 401 鉴权失败回调：立即停流并停止重连。 */
+  onAuthError?: (error: unknown) => void;
 };
 
 export type ConversationStream = {
@@ -122,6 +129,28 @@ function parseStageEvent(payload: JsonObject): ChatStageEvent | null {
   };
 }
 
+function drainSseBuffer(
+  rawBuffer: string,
+  flushTail: boolean,
+  onFrame: (frame: string) => boolean,
+  isClosed: () => boolean,
+): { remaining: string; sawData: boolean } {
+  let buffer = rawBuffer.replace(/\r\n/g, "\n");
+  let sawData = false;
+  let boundary = buffer.indexOf("\n\n");
+  while (boundary >= 0) {
+    if (onFrame(buffer.slice(0, boundary))) sawData = true;
+    if (isClosed()) return { remaining: "", sawData };
+    buffer = buffer.slice(boundary + 2);
+    boundary = buffer.indexOf("\n\n");
+  }
+  if (flushTail && !isClosed() && buffer.trim().length > 0) {
+    if (onFrame(buffer)) sawData = true;
+    return { remaining: "", sawData };
+  }
+  return { remaining: buffer, sawData };
+}
+
 /**
  * 会话事件流（T-M1-17）：EventSource 订阅 /api/conversations/{cid}/events。
  *
@@ -138,7 +167,12 @@ export function openConversationEvents(
 ): ConversationStream {
   let closed = false;
   let failures = 0;
-  let cursor = 0;
+  const rawInitial = options.initialCursor;
+  const initialCursor =
+    typeof rawInitial === "number" && Number.isFinite(rawInitial) && rawInitial > 0
+      ? Math.floor(rawInitial)
+      : 0;
+  let cursor = initialCursor;
   let source: EventSource | null = null;
   let activeController: AbortController | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -183,8 +217,16 @@ export function openConversationEvents(
     if (eventName === EVENT_STATE_CHANGED) {
       const event = parseStateEvent(payload);
       if (event !== null) {
+        const isTerminal = CHAT_TERMINAL_STATES.has(event.toState);
+        const isKnownNonTerminal =
+          typeof options.currentState === "string" &&
+          options.currentState.length > 0 &&
+          !CHAT_TERMINAL_STATES.has(options.currentState);
+        if (isKnownNonTerminal && isTerminal && Number.isFinite(id) && id <= initialCursor) {
+          return;
+        }
         handlers.onState(event);
-        if (CHAT_TERMINAL_STATES.has(event.toState)) {
+        if (isTerminal) {
           close();
           handlers.onTerminal(event.toState);
         }
@@ -242,6 +284,11 @@ export function openConversationEvents(
     try {
       const response = await fetch(url, { headers, signal: controller.signal });
       if (closed) return;
+      if (response.status === 401) {
+        close();
+        options.onAuthError?.(new ApiError(401, "未授权"));
+        return;
+      }
       if (!response.ok || !response.body) {
         scheduleReconnect();
         return;
@@ -254,15 +301,19 @@ export function openConversationEvents(
       try {
         for (;;) {
           const { done, value } = await reader.read();
-          if (done || closed) break;
-          buffer += decoder.decode(value, { stream: true });
-          let boundary = buffer.indexOf("\n\n");
-          while (boundary >= 0) {
-            if (handleRawFrame(buffer.slice(0, boundary))) sawData = true;
-            if (closed) return; // 终态帧已收流
-            buffer = buffer.slice(boundary + 2);
-            boundary = buffer.indexOf("\n\n");
+          if (closed) return;
+          if (done) {
+            buffer += decoder.decode();
+            const flushed = drainSseBuffer(buffer, true, handleRawFrame, () => closed);
+            if (flushed.sawData) sawData = true;
+            if (closed) return;
+            break;
           }
+          buffer += decoder.decode(value, { stream: true });
+          const drained = drainSseBuffer(buffer, false, handleRawFrame, () => closed);
+          buffer = drained.remaining;
+          if (drained.sawData) sawData = true;
+          if (closed) return;
         }
       } finally {
         if (closed) void reader.cancel().catch(() => {});
