@@ -14,13 +14,15 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ftflow.adapters import container, llamafactory
-from ftflow.core import jobs, logs, runner, vram
+from ftflow.core import hardware, jobs, logs, runner, vram
 from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_INTERNAL, FtwError
+from ftflow.deploy import dispatch
 from ftflow.supervisor import monitor, recovery, service
 
 INTERNAL_EXIT = EXIT_INTERNAL
@@ -37,6 +39,10 @@ HEARTBEAT_INTERVAL_S = 5.0
 LOCK_FDS_ENV = "FTFLOW_LOCK_FDS"
 DIAGNOSIS_LINES = 20
 ERROR_REPORT_TAIL_LINES = 200
+# AGENTS §3.5 #5：OOM 自动自愈最多 2 次，默认退避 30s / 120s（spec.py 冻结）。
+OOM_HEAL_MAX_RETRIES = recovery.MAX_OOM_HEALS
+OOM_HEAL_BACKOFF_S: tuple[int, ...] = (30, 120)
+OOM_HEAL_REASON_PREFIX = "白名单自愈"
 
 
 def _python(project_dir: Path | None = None) -> str:
@@ -251,6 +257,29 @@ def _log_tail(log_path: Path, count: int = recovery.LOG_TAIL_LINES) -> str:
     return "\n".join(logs.tail_lines(log_path, count))
 
 
+def _resolve_target_profile(
+    project_dir: Path, job: jobs.Job
+) -> hardware.HardwareProfile | None:
+    """按任务真实目标别名读取硬件画像缓存；远端解析失败绝不回退 local。"""
+    alias: str | None = "local"
+    if service.is_remote_job(job):
+        try:
+            alias = dispatch.alias_of(project_dir, job)
+        except (FtwError, OSError):
+            alias = None
+    if alias is None:
+        return None
+    try:
+        return hardware.load_cached(alias)
+    except (FtwError, OSError):
+        return None
+
+
+def _build_plan_context(root: Path, job: jobs.Job, project_dir: Path) -> recovery.PlanContext:
+    profile = _resolve_target_profile(project_dir, job)
+    return recovery.read_plan_context(project_dir, root=root, profile=profile)
+
+
 def _heal_plan(
     root: Path, job: jobs.Job, project_dir: Path
 ) -> tuple[recovery.Plan | None, list[str]]:
@@ -269,7 +298,11 @@ def _heal_plan(
     if not evidence:
         return None, []
     hyper, options, step_context = recovery.read_recovery_context(project_dir)
-    return recovery.plan_fix(hyper, options, evidence, step_context=step_context), evidence
+    ctx = _build_plan_context(root, job, project_dir)
+    return (
+        recovery.plan_fix(hyper, options, evidence, step_context=step_context, context=ctx),
+        evidence,
+    )
 
 
 def _recovery_ref(job: jobs.Job) -> str:
@@ -456,7 +489,9 @@ def _recover(
     if plan.requires_approval:
         _note_approval(root, job, log, run_dir, plan, exit_code)
         return plan.reason
-    applied = recovery.apply_plan(project_dir, run_dir, plan)
+    profile = _resolve_target_profile(project_dir, job)
+    accel = profile.accelerator if profile is not None else None
+    applied = recovery.apply_plan(project_dir, run_dir, plan, accelerator=accel)
     _note_heal(root, job, log, run_dir, plan, applied, exit_code)
     return None
 
@@ -514,16 +549,46 @@ def _should_retry(exit_code: int) -> bool:
     return 128 < exit_code <= 128 + 31 and (exit_code - 128) not in DELIBERATE_SIGNALS
 
 
-def _note_retry_scheduled(
-    root: Path,
-    job: jobs.Job,
-    settings: runner.RuntimeSettings,
-    restarts: int,
-    exit_code: int,
-) -> int:
+@dataclass(frozen=True)
+class _RetryNote:
+    restarts: int
+    exit_code: int
+    max_restarts: int
+    backoff_s: int
+
+
+def _oom_heal_count(root: Path, job_id: str, run_dir: Path | None) -> int:
+    """仅统计白名单自愈次数，严禁混入计划内重启或审批事件。"""
+    from_file = recovery.count_oom_heals(run_dir)
+    from_events = sum(
+        1
+        for event in jobs.list_events(root, job_id)
+        if str(event.get("reason") or "").startswith(OOM_HEAL_REASON_PREFIX)
+    )
+    return max(from_file, from_events)
+
+
+def _oom_backoff_s(settings: runner.RuntimeSettings, oom_heals: int) -> int:
+    """OOM 自愈默认退避 30s/120s；若工程显式配置全零退避则尊重 0（便于单测）。"""
+    if settings.restart_backoff_s and all(val == 0 for val in settings.restart_backoff_s):
+        return 0
+    idx = min(max(oom_heals, 0), len(OOM_HEAL_BACKOFF_S) - 1)
+    return OOM_HEAL_BACKOFF_S[idx]
+
+
+def _escalate_oom_plan(
+    root: Path, job: jobs.Job, project_dir: Path, evidence: list[str]
+) -> recovery.Plan:
+    hyper, options, step_context = recovery.read_recovery_context(project_dir)
+    ctx = _build_plan_context(root, job, project_dir)
+    return recovery.exhausted_plan(
+        hyper, options, evidence, step_context=step_context, context=ctx
+    )
+
+
+def _note_retry_scheduled(root: Path, job: jobs.Job, note: _RetryNote) -> int:
     """重试退避调度留痕（任务事件 + 执行信号流），返回退避秒数。"""
-    attempt = restarts + 1
-    backoff = settings.backoff_at(restarts)
+    attempt = note.restarts + 1
     jobs.append_event(
         root,
         jobs.Event(
@@ -531,8 +596,8 @@ def _note_retry_scheduled(
             "running",
             "running",
             jobs.ACTOR_SUPERVISOR,
-            f"第 {attempt}/{settings.restart_max} 次重启",
-            {"exit_code": exit_code, "backoff_s": backoff},
+            f"第 {attempt}/{note.max_restarts} 次重启",
+            {"exit_code": note.exit_code, "backoff_s": note.backoff_s},
         ),
     )
     monitor.append_signal(
@@ -541,44 +606,77 @@ def _note_retry_scheduled(
         monitor.EVENT_RETRY,
         {
             "attempt": attempt,
-            "delay_s": int(backoff),
-            "reason": f"第 {attempt}/{settings.restart_max} 次重启（退出码 {exit_code}）",
+            "delay_s": int(note.backoff_s),
+            "reason": f"第 {attempt}/{note.max_restarts} 次重启（退出码 {note.exit_code}）",
         },
         project=job.project,
     )
-    return backoff
+    return note.backoff_s
+
+
+def _handle_post_loop_exit(
+    root: Path,
+    job: jobs.Job,
+    log: Any,
+    exit_code: int,
+    state: tuple[int, bool, runner.RuntimeSettings],
+) -> int:
+    restarts, group_still_alive, settings = state
+    if exit_code == 0 or group_still_alive:
+        return exit_code
+    project_dir = root / "projects" / job.project
+    run_dir = project_dir / job.run_dir if job.run_dir else None
+    if settings.restart_max > 0 and _oom_heal_count(root, job.id, run_dir) >= OOM_HEAL_MAX_RETRIES:
+        plan, _ = _heal_plan(root, job, project_dir)
+        if plan is not None:
+            escalated = _escalate_oom_plan(root, job, project_dir, list(plan.evidence))
+            reason = _recover(root, job, log, exit_code, escalated)
+            if reason is not None:
+                _write_diagnosis(root, job, recovery.EXIT_APPROVAL, restarts, extra=[reason])
+                return recovery.EXIT_APPROVAL
+    if restarts >= settings.restart_max:
+        _mark_exhausted(root, job, project_dir, exit_code, restarts)
+    return exit_code
 
 
 def _run_with_restart(
     root: Path, job: jobs.Job, argv: list[str], log: Any, heartbeat: _Heartbeat
 ) -> tuple[int, int]:
-    """跑子进程；非零退出按 runtime.restart 上限重启（退避 10/30/60）。
-
-    上一轮子进程已被 subprocess.run 回收才谈重启，不打断活着的训练（AGENTS R1）。
-    """
+    """跑子进程；OOM 白名单自愈封顶 2 次（30s/120s），其余按 runtime.restart 策略重启。"""
     project_dir = root / "projects" / job.project
+    run_dir = project_dir / job.run_dir if job.run_dir else None
     settings = runner.runtime_settings(project_dir)
     restarts = jobs.count_events(root, job.id, actor=jobs.ACTOR_SUPERVISOR, to_status="running")
+    group_still_alive = False
     exit_code = _run_child(argv, project_dir, log, root=root)
     while exit_code != 0 and restarts < settings.restart_max:
         alive = _others_in_group()
         if alive:
             # 组里还有别的进程在跑：不能起第二次（AGENTS R1 不打断在跑的进程）
+            group_still_alive = True
             log.write(f"\n[restart] 进程组里还有活进程 {alive}，不重启，等它们退出\n")
             log.flush()
             break
-        # 证据判定在前：有 OOM 证据就走自愈/审批；退出码白名单只拦「救不了、也不值得重试」的失败。
         plan, _ = _heal_plan(root, job, project_dir)
         if plan is None and not _should_retry(exit_code):
             log.write(f"\n[no-retry] 退出码 {exit_code} 不在可重试白名单内，按策略不重启\n")
             log.flush()
             _mark_no_retry(root, job, project_dir, exit_code, restarts)
             return exit_code, restarts
+        oom_heals = _oom_heal_count(root, job.id, run_dir) if plan is not None else 0
+        if plan is not None and not plan.requires_approval and oom_heals >= OOM_HEAL_MAX_RETRIES:
+            plan = _escalate_oom_plan(root, job, project_dir, list(plan.evidence))
         reason = _recover(root, job, log, exit_code, plan)
         if reason is not None:
             _write_diagnosis(root, job, recovery.EXIT_APPROVAL, restarts, extra=[reason])
             return recovery.EXIT_APPROVAL, restarts
-        backoff = _note_retry_scheduled(root, job, settings, restarts, exit_code)
+        delay = (
+            _oom_backoff_s(settings, oom_heals)
+            if plan is not None
+            else settings.backoff_at(restarts)
+        )
+        note = _RetryNote(restarts, exit_code, settings.restart_max, delay)
+        backoff = _note_retry_scheduled(root, job, note)
         log.write(f"\n[restart] 第 {restarts + 1} 次重启，退避 {backoff}s，退出码 {exit_code}\n")
         log.flush()
         heartbeat.phase("backoff")
@@ -586,8 +684,9 @@ def _run_with_restart(
         heartbeat.phase("running")
         exit_code = _run_child(argv, project_dir, log, root=root)
         restarts += 1
-    if exit_code != 0 and restarts >= settings.restart_max:
-        _mark_exhausted(root, job, project_dir, exit_code, restarts)
+    exit_code = _handle_post_loop_exit(
+        root, job, log, exit_code, (restarts, group_still_alive, settings)
+    )
     return exit_code, restarts
 
 

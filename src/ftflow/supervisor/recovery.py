@@ -22,21 +22,24 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from ftflow.core import generator, runner
+from ftflow.core import generator, hardware, jobs, lifecycle, models, runner, selector
 
 # EXIT_APPROVAL 本模块不直接用：worker.py 按 recovery.EXIT_APPROVAL 取「停下等审批」
 # 的退出码，模块属性必须继续存在（worker.py 不在本模块改动范围）。
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError  # noqa: F401
 from ftflow.core.spec import validate_mapping
+from ftflow.supervisor import monitor
 
 SPEC_PATH = "project.yaml"
 RECOVERY_FILE = "recovery.json"
+MAX_OOM_HEALS = 2
 # 白名单的边界：再往下就不是「自救」，得人工决定。
 MIN_BATCH_SIZE = 1
 MAX_GRAD_ACCUM = 1024
@@ -77,6 +80,9 @@ RECIPE_KEYS: dict[str, str] = {
 _INT_FIX_FIELDS = frozenset({"batch_size", "grad_accum", "cutoff_len", "lora.rank", "lora.alpha"})
 _VALID_METHODS = frozenset({"full", "lora", "qlora"})
 _VALID_PRECISIONS = frozenset({"bf16", "fp16"})
+_VALID_MODEL_SOURCES = frozenset({"local", "modelscope", "hf"})
+_SWITCH_TARGET_SOURCES = frozenset({"modelscope", "hf"})
+_DECISION_ACTIONS = frozenset({"heal_approved", "heal_rejected"})
 # 仅可选的扩展配方键允许在缺失时追加；核心必填键缺失时必须走回读校验回滚。
 _INSERTABLE_RECIPE_KEYS = frozenset({
     "fp16",
@@ -90,6 +96,16 @@ RecipeValue = int | float | str | bool | None
 # 块标量宿主行：`note: |` / `note: >-` / `note: |2` / `note: |-2` 这类
 # （缩进指示与 chomping 两个先后顺序都是合法 YAML）；其后缩进更深的行是文本。
 _BLOCK_SCALAR = re.compile(r"^(\s*)([^:#\s][^:]*):\s*[|>](?:[0-9][+-]?|[+-][0-9]?)?\s*(?:#.*)?$")
+
+
+@dataclass(frozen=True)
+class PlanContext:
+    """越界规划上下文（保持 plan_fix / exhausted_plan <= 5 参数）。"""
+
+    model_id: str | None = None
+    model_source: str | None = None
+    profile: hardware.HardwareProfile | None = None
+    root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +127,8 @@ class RecoveryOption:
     description: str
     fixes: tuple[Fix, ...]
     requires_new_run: bool = True
+    download_gb: float | None = None
+    cached: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -145,13 +163,18 @@ def fix_to_dict(fix: Fix) -> dict[str, Any]:
 
 def option_to_dict(option: RecoveryOption) -> dict[str, Any]:
     """序列化单条 RecoveryOption，供 recovery.json 与信号流复用。"""
-    return {
+    payload: dict[str, Any] = {
         "id": option.id,
         "label": option.label,
         "description": option.description,
         "fixes": [fix_to_dict(fix) for fix in option.fixes],
         "requires_new_run": option.requires_new_run,
     }
+    if option.download_gb is not None:
+        payload["download_gb"] = option.download_gb
+    if option.cached is not None:
+        payload["cached"] = option.cached
+    return payload
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -248,8 +271,8 @@ def _whitelist_fixes(batch: int, accum: int, cutoff: int) -> list[Fix]:
     return fixes
 
 
-def _method_option(method: Any) -> RecoveryOption | None:
-    """方法降级选项：full -> lora 或 lora -> qlora。"""
+def _method_option(method: Any, *, accelerator: str | None = None) -> RecoveryOption | None:
+    """方法降级选项：full -> lora 或 lora -> qlora（MPS 禁 qlora）。"""
     if method == "full":
         return RecoveryOption(
             id="method_lora",
@@ -258,6 +281,8 @@ def _method_option(method: Any) -> RecoveryOption | None:
             fixes=(Fix("method", "full", "lora", "full 全参显存超限，人工审批后改为 lora"),),
         )
     if method == "lora":
+        if accelerator == "mps":
+            return None
         return RecoveryOption(
             id="method_qlora",
             label="降级为 QLoRA 4-bit",
@@ -290,13 +315,114 @@ def _lora_rank_option(step_ctx: dict[str, Any]) -> RecoveryOption | None:
     )
 
 
+def _model_vram_fits(
+    candidate: selector.CatalogModel, profile: hardware.HardwareProfile | None
+) -> bool:
+    if profile is None:
+        return True
+    budget = selector.budget_gb(profile)
+    if budget is None:
+        return True
+    min_method = "lora" if profile.accelerator == "mps" else "qlora"
+    return selector.vram_est_gb(candidate.params_b, min_method) <= budget
+
+
+def _switch_model_fixes(
+    current_id: str, current_source: str, candidate: selector.CatalogModel
+) -> tuple[Fix, ...] | None:
+    reason = f"人工审批后切换更小基座 {candidate.id}（{candidate.params_b:g}B）以降低显存"
+    if current_source == "hf":
+        target_id = candidate.hf_id or candidate.id
+        return (Fix("model.id", current_id, target_id, reason),)
+    if current_source == "local":
+        return (
+            Fix(
+                "model.source",
+                "local",
+                "modelscope",
+                "从本地路径切换至模型目录，来源改为 modelscope",
+            ),
+            Fix("model.id", current_id, candidate.id, reason),
+        )
+    if current_source == "modelscope":
+        return (Fix("model.id", current_id, candidate.id, reason),)
+    return None
+
+
+def _switch_cache_info(
+    candidate: selector.CatalogModel, root: Path | None
+) -> tuple[bool | None, float | None, str]:
+    cached: bool | None = None
+    download_gb: float | None = candidate.download_gb
+    if root is not None:
+        cached = models.is_model_cached(root, candidate.id, hf_id=candidate.hf_id)
+        download_gb = 0.0 if cached else candidate.download_gb
+    note = (
+        "已本地缓存，无需下载"
+        if cached is True
+        else f"预计需下载约 {candidate.download_gb:g} GB（不会自动下载）"
+    )
+    return cached, download_gb, note
+
+
+def _switch_model_option(
+    current_model_id: str | None, *, context: PlanContext | None = None
+) -> RecoveryOption | None:
+    """从五系列目录挑选严格更小且满足硬件预算的最大模型；不自动下载。"""
+    if not current_model_id or not current_model_id.strip():
+        return None
+    ctx = context or PlanContext()
+    source = (ctx.model_source or "modelscope").strip() or "modelscope"
+    current_entry = selector.lookup_catalog_model(current_model_id)
+    current_params = selector.params_b_of(current_model_id)
+    current_series = current_entry.series if current_entry is not None else None
+    candidates = [
+        item
+        for item in selector.MODEL_CATALOG
+        if item.params_b < current_params and _model_vram_fits(item, ctx.profile)
+    ]
+    if not candidates:
+        return None
+    candidate = max(
+        candidates,
+        key=lambda item: (
+            item.params_b,
+            1 if current_series is not None and item.series == current_series else 0,
+            item.chinese_score,
+        ),
+    )
+    fixes = _switch_model_fixes(current_model_id, source, candidate)
+    if fixes is None:
+        return None
+    cached, download_gb, cache_note = _switch_cache_info(candidate, ctx.root)
+    baseline_note = (
+        ""
+        if current_entry is not None
+        else f"；未收录自定义模型，按估算基准 {current_params:g}B 筛选更小模型"
+    )
+    desc = f"降低模型参数规模，{cache_note}；须新建 exp-NNN+1 运行（R8/R9）{baseline_note}"
+    return RecoveryOption(
+        id="switch_model",
+        label=f"切换更小基座（{candidate.id}，{candidate.params_b:g}B）",
+        description=desc,
+        fixes=fixes,
+        requires_new_run=True,
+        download_gb=download_gb,
+        cached=cached,
+    )
+
+
 def _out_of_whitelist_options(
-    cutoff: int, step_context: dict[str, Any] | None
+    cutoff: int,
+    step_context: dict[str, Any] | None,
+    *,
+    context: PlanContext | None = None,
 ) -> tuple[RecoveryOption, ...]:
-    """按显存收益排序生成越界候选方案：方法 → LoRA rank → 精度 → 极限 cutoff_len。"""
+    """按显存收益排序生成越界候选方案：方法 → LoRA rank → 精度 → cutoff → 换模型。"""
     ctx = step_context if isinstance(step_context, dict) else {}
+    accel = context.profile.accelerator if (context and context.profile) else None
     options: list[RecoveryOption] = []
-    method_opt = _method_option(ctx.get("method"))
+    method_opt = _method_option(ctx.get("method"), accelerator=accel)
     if method_opt is not None:
         options.append(method_opt)
     lora_opt = _lora_rank_option(ctx)
@@ -330,7 +456,33 @@ def _out_of_whitelist_options(
                 ),
             )
         )
+    switch_opt = _switch_model_option(context.model_id if context else None, context=context)
+    if switch_opt is not None:
+        options.append(switch_opt)
     return tuple(options)
+
+
+def exhausted_plan(
+    hyper: dict[str, Any],
+    options: dict[str, Any],
+    evidence: list[str],
+    *,
+    step_context: dict[str, Any] | None = None,
+    context: PlanContext | None = None,
+) -> Plan:
+    """始终生成停下等人工审批的计划及排序后的越界候选方案。"""
+    del hyper
+    cutoff = _as_int(options.get("cutoff_len"), 1024)
+    ranked = _out_of_whitelist_options(cutoff, step_context, context=context)
+    default_fixes = ranked[0].fixes if ranked else ()
+    return Plan(
+        default_fixes,
+        True,
+        "白名单内的手段已用尽或已达自动自愈上限；"
+        "继续救要改方法/精度/模型，超出白名单，需要人工审批",
+        tuple(evidence),
+        ranked,
+    )
 
 
 def plan_fix(
@@ -339,6 +491,7 @@ def plan_fix(
     evidence: list[str],
     *,
     step_context: dict[str, Any] | None = None,
+    context: PlanContext | None = None,
 ) -> Plan:
     """白名单内的修复计划；没得改了就产出排序后的越界选项并等待人工审批。"""
     batch = _as_int(hyper.get("batch_size"), 1)
@@ -347,16 +500,7 @@ def plan_fix(
     fixes = _whitelist_fixes(batch, accum, cutoff)
     if fixes:
         return Plan(tuple(fixes), False, "白名单内自愈", tuple(evidence))
-    ranked = _out_of_whitelist_options(cutoff, step_context)
-    default_fixes = ranked[0].fixes if ranked else ()
-    return Plan(
-        default_fixes,
-        True,
-        "白名单内的手段已用尽（batch_size 已最小、cutoff_len 已达下限）；"
-        "继续救要改方法/精度/模型，超出白名单，需要人工审批",
-        tuple(evidence),
-        ranked,
-    )
+    return exhausted_plan(hyper, options, evidence, step_context=step_context, context=context)
 
 
 def _read_spec(project_dir: Path) -> dict[str, Any]:
@@ -387,6 +531,27 @@ def read_recovery_context(
         hyper if isinstance(hyper, dict) else {},
         options if isinstance(options, dict) else {},
         step,
+    )
+
+
+def read_plan_context(
+    project_dir: Path,
+    *,
+    root: Path | None = None,
+    profile: hardware.HardwareProfile | None = None,
+) -> PlanContext:
+    """从 project.yaml 读取模型 ID 与来源，构造越界规划上下文。"""
+    raw = _read_spec(project_dir)
+    model = raw.get("model")
+    if not isinstance(model, dict):
+        return PlanContext(profile=profile, root=root)
+    raw_id = model.get("id")
+    raw_src = model.get("source")
+    return PlanContext(
+        model_id=raw_id if isinstance(raw_id, str) else None,
+        model_source=raw_src if isinstance(raw_src, str) else None,
+        profile=profile,
+        root=root,
     )
 
 
@@ -523,6 +688,10 @@ def _recipe_values(
             if not _is_strict_int(after):
                 raise FtwError(f"{field} 的新值必须是整数，实际 {after!r}", code=EXIT_CONFIG)
             values["lora_rank" if field == "lora.rank" else "lora_alpha"] = after
+        elif field == "model.id":
+            if not isinstance(after, str) or not models.is_safe_hub_id(after):
+                raise FtwError(f"model.id 新值不合法：{after!r}", code=EXIT_CONFIG)
+            values["model_name_or_path"] = after
     return values
 
 
@@ -611,8 +780,26 @@ def _restore_text(path: Path, text: str | None) -> None:
         path.write_text(text, encoding="utf-8")
 
 
-def _validate_fix(field: str, before: Any, after: Any, reason: str) -> Fix:
-    """按字段校验 Fix 类型（拒绝 bool 伪装 int 与非法枚举值）。"""
+def _validate_model_id_fix(
+    before: Any, after: Any, *, allow_local_before: bool
+) -> None:
+    if not isinstance(before, str) or not before.strip():
+        raise FtwError(f"自愈字段 model.id.before 非法：{before!r}", code=EXIT_CONFIG)
+    if not allow_local_before and not models.is_safe_hub_id(before):
+        raise FtwError(f"自愈字段 model.id.before 非安全 Hub ID：{before!r}", code=EXIT_CONFIG)
+    if not isinstance(after, str) or not models.is_safe_hub_id(after):
+        raise FtwError(f"自愈字段 model.id.after 非安全 Hub ID：{after!r}", code=EXIT_CONFIG)
+
+
+def _validate_fix(
+    field: str,
+    before: Any,
+    after: Any,
+    reason: str,
+    *,
+    allow_local_before: bool = False,
+) -> Fix:
+    """按字段校验 Fix 类型（拒绝 bool 伪装 int、非法枚举与不安全 Hub ID）。"""
     if field in _INT_FIX_FIELDS:
         if not _is_strict_int(before) or before < 0:
             raise FtwError(
@@ -632,12 +819,35 @@ def _validate_fix(field: str, before: Any, after: Any, reason: str) -> Fix:
             raise FtwError(f"自愈字段 precision.before 非法：{before!r}", code=EXIT_CONFIG)
         if not isinstance(after, str) or after not in _VALID_PRECISIONS:
             raise FtwError(f"自愈字段 precision.after 非法：{after!r}", code=EXIT_CONFIG)
+    elif field == "model.id":
+        _validate_model_id_fix(before, after, allow_local_before=allow_local_before)
+    elif field == "model.source":
+        if not isinstance(before, str) or before not in _VALID_MODEL_SOURCES:
+            raise FtwError(f"自愈字段 model.source.before 非法：{before!r}", code=EXIT_CONFIG)
+        if not isinstance(after, str) or after not in _SWITCH_TARGET_SOURCES:
+            raise FtwError(f"自愈字段 model.source.after 非法：{after!r}", code=EXIT_CONFIG)
     else:
         raise FtwError(f"不支持的自愈字段：{field!r}", code=EXIT_CONFIG)
     return Fix(field=field, before=before, after=after, reason=reason)
 
 
-def _validate_fix_item(raw: Any) -> Fix:
+def _switching_from_local(items: Sequence[Any]) -> bool:
+    for item in items:
+        field: Any
+        before: Any
+        after: Any
+        if isinstance(item, Fix):
+            field, before, after = item.field, item.before, item.after
+        elif isinstance(item, dict):
+            field, before, after = item.get("field"), item.get("before"), item.get("after")
+        else:
+            continue
+        if field == "model.source" and before == "local" and after in _SWITCH_TARGET_SOURCES:
+            return True
+    return False
+
+
+def _validate_fix_item(raw: Any, *, allow_local_before: bool = False) -> Fix:
     """把 recovery.json 里的单条计划 dict 校验并转回 Fix。"""
     if not isinstance(raw, dict):
         raise FtwError(f"自愈计划条目必须是对象，实际 {raw!r}", code=EXIT_CONFIG)
@@ -646,7 +856,9 @@ def _validate_fix_item(raw: Any) -> Fix:
         raise FtwError(f"自愈计划条目缺少合法 field：{raw!r}", code=EXIT_CONFIG)
     reason_raw = raw.get("reason", "")
     reason = "" if reason_raw is None else str(reason_raw)
-    return _validate_fix(field, raw.get("before"), raw.get("after"), reason)
+    return _validate_fix(
+        field, raw.get("before"), raw.get("after"), reason, allow_local_before=allow_local_before
+    )
 
 
 def _ensure_primary_step(training: dict[str, Any]) -> dict[str, Any]:
@@ -672,6 +884,19 @@ def _ensure_lora_dict(step: dict[str, Any]) -> dict[str, Any]:
     lora.setdefault("alpha", DEFAULT_LORA_ALPHA)
     lora.setdefault("target_modules", DEFAULT_LORA_TARGET_MODULES)
     return lora
+
+
+def _apply_model_fix(raw: dict[str, Any], fix: Fix, *, allow_local_before: bool = False) -> None:
+    _validate_fix(
+        fix.field, fix.before, fix.after, fix.reason, allow_local_before=allow_local_before
+    )
+    model = raw.get("model")
+    if not isinstance(model, dict):
+        raise FtwError(f"{SPEC_PATH} 缺 model 段", code=EXIT_CONFIG)
+    if fix.field == "model.id":
+        model["id"] = fix.after
+    elif fix.field == "model.source":
+        model["source"] = fix.after
 
 
 def _apply_single_fix(training: dict[str, Any], fix: Fix) -> None:
@@ -706,9 +931,13 @@ def _apply_to_spec(raw: dict[str, Any], plan: Plan) -> list[dict[str, Any]]:
     training = raw.get("training")
     if not isinstance(training, dict):
         raise FtwError(f"{SPEC_PATH} 缺 training 段", code=EXIT_CONFIG)
+    allow_local_before = _switching_from_local(plan.fixes)
     applied: list[dict[str, Any]] = []
     for fix in plan.fixes:
-        _apply_single_fix(training, fix)
+        if fix.field in ("model.id", "model.source"):
+            _apply_model_fix(raw, fix, allow_local_before=allow_local_before)
+        else:
+            _apply_single_fix(training, fix)
         applied.append(fix_to_dict(fix))
     errors = validate_mapping(raw)
     if errors:
@@ -716,15 +945,26 @@ def _apply_to_spec(raw: dict[str, Any], plan: Plan) -> list[dict[str, Any]]:
     return applied
 
 
-def apply_plan(
-    project_dir: Path, run_dir: Path | None, plan: Plan
-) -> list[dict[str, Any]]:
-    """把修复落到 Spec 与配方上；返回 before/after 记录。
+def _assert_accelerator_allowed(fixes: Sequence[Fix], accelerator: str | None) -> None:
+    if accelerator != "mps":
+        return
+    if any(fix.field == "method" and fix.after == "qlora" for fix in fixes):
+        raise FtwError(
+            "MPS 硬件不支持 QLoRA（bitsandbytes 无 MPS 后端）",
+            code=EXIT_CONFIG,
+            hint="请改选 LoRA rank 减半、fp16、压缩 cutoff_len 或切换更小模型",
+        )
 
-    Spec 是事实源，配方是它的渲染物：两边都要改，否则下一次重启跑的还是旧参数。
-    Spec 先落盘、配方后 patch 不是原子操作：配方 patch 失败时把 Spec 一并写回
-    原文，保证「要么全改要么全不改」。
-    """
+
+def apply_plan(
+    project_dir: Path,
+    run_dir: Path | None,
+    plan: Plan,
+    *,
+    accelerator: str | None = None,
+) -> list[dict[str, Any]]:
+    """把修复落到 Spec 与配方上；返回 before/after 记录（严禁在此抢 project_lock）。"""
+    _assert_accelerator_allowed(plan.fixes, accelerator)
     if not plan.fixes:
         return []
     raw = _read_spec(project_dir)
@@ -776,33 +1016,70 @@ def record_attempt(
     return path
 
 
+def _read_attempts(run_dir: Path | None) -> list[dict[str, Any]]:
+    if run_dir is None:
+        return []
+    path = run_dir / RECOVERY_FILE
+    if not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    attempts = payload.get("attempts")
+    if not isinstance(attempts, list):
+        return []
+    return [item for item in attempts if isinstance(item, dict)]
+
+
+def count_oom_heals(run_dir: Path | None) -> int:
+    """统计 recovery.json 中已执行的白名单自愈（action='heal'）次数。"""
+    return sum(1 for item in _read_attempts(run_dir) if item.get("action") == "heal")
+
+
 def pending_approval(run_dir: Path | None) -> dict[str, Any] | None:
     """最近一条「停下等审批」且尚未被决策的记录（含计划本身）。
 
     worker._note_approval 现在随记录落 plan（11d heal/decision 的输入）；
     历史记录没有 plan 字段时仍返回，由调用方按「缺 plan 无法执行」处理。
     """
-    if run_dir is None:
-        return None
-    path = run_dir / RECOVERY_FILE
-    if not path.is_file():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    attempts = payload.get("attempts")
-    if not isinstance(attempts, list):
-        return None
-    for record in reversed(attempts):
-        if not isinstance(record, dict):
-            continue
+    for record in reversed(_read_attempts(run_dir)):
         action = record.get("action")
-        if action in ("heal_approved", "heal_rejected"):
+        if action in _DECISION_ACTIONS:
             return None  # 最近一次已是决策：当前没有待审批
         if action == "requires_approval":
             return record
     return None
+
+
+def read_recovery_state(
+    root: Path,
+    project_dir: Path,
+    job: jobs.Job,
+    *,
+    accelerator: str | None = None,
+) -> dict[str, Any]:
+    """读取只读自愈状态视图，供 GET /jobs/{job_id}/recovery 返回。"""
+    del root
+    run_dir = project_dir / job.run_dir if job.run_dir else None
+    attempts = _read_attempts(run_dir)
+    last_decision = next(
+        (item for item in reversed(attempts) if item.get("action") in _DECISION_ACTIONS),
+        None,
+    )
+    return {
+        "job_id": job.id,
+        "run_dir": job.run_dir or "",
+        "recovery_ref": f"{job.run_dir}/{RECOVERY_FILE}" if job.run_dir else "",
+        "pending": pending_approval(run_dir),
+        "attempts": attempts,
+        "oom_heal_count": count_oom_heals(run_dir),
+        "max_oom_heals": MAX_OOM_HEALS,
+        "last_decision": last_decision,
+        "accelerator": accelerator,
+    }
 
 
 def _select_approval_fixes(
@@ -855,49 +1132,108 @@ def _requires_new_run(fixes: tuple[Fix, ...], option_flag: bool) -> bool:
     return False
 
 
-def decide_approval(
-    run_dir: Path | None,
+def _recovery_rel_ref(project_dir: Path, run_dir: Path | None) -> str:
+    if run_dir is None:
+        return ""
+    try:
+        rel = run_dir.resolve().relative_to(project_dir.resolve()).as_posix()
+    except ValueError:
+        return ""
+    return f"{rel}/{RECOVERY_FILE}"
+
+
+def _emit_decision_audit(
     project_dir: Path,
     job_id: str,
     decision: ApprovalDecision,
-) -> dict[str, Any]:
-    """heal/decision 核心（REQ-OPS-002）：批准→校验并落盘；驳回→只留痕。"""
-    record = pending_approval(run_dir)
-    if record is None:
-        raise FtwError(
-            "没有待审批的自愈计划", code=EXIT_CONFIG, hint="看 recovery.json 的最近动作"
-        )
-    opt_extra: dict[str, Any] = (
-        {"option_id": decision.option_id} if decision.option_id is not None else {}
-    )
-    common: dict[str, Any] = {"actor": decision.actor, "reason": record.get("reason"), **opt_extra}
-    if not decision.approved:
-        record_attempt(
-            run_dir,
+    payload: dict[str, Any],
+) -> None:
+    """写审计、job_events；仅批准时发射 train.heal.applied（严守 9 事件契约）。"""
+    if project_dir.parent.name != "projects":
+        return
+    root, project_name = project_dir.parent.parent, project_dir.name
+    fixes = list(payload.get("fixes") or ())
+    needs_new_run = bool(payload.get("requires_new_run", False))
+    meta = {
+        "job_id": job_id,
+        "actor": decision.actor,
+        "option_id": decision.option_id,
+        "requires_new_run": needs_new_run,
+        "fixes": fixes,
+    }
+    action_name = "heal.approved" if decision.approved else "heal.rejected"
+    lifecycle.append_project_audit(root, project_name, {"action": action_name, **meta})
+    if jobs.store_path(root).is_file():
+        job = jobs.get_project_job(root, project_name, job_id)
+        if job is not None:
+            summary = "自愈审批通过" if decision.approved else "自愈审批被驳回"
+            detail = {k: meta[k] for k in ("fixes", "option_id", "requires_new_run")}
+            jobs.append_event(
+                root, jobs.Event(job_id, job.status, job.status, decision.actor, summary, detail)
+            )
+    if decision.approved:
+        monitor.append_signal(
+            root,
             job_id,
-            {"action": "heal_rejected", "approved_plan": record.get("plan") or [], **common},
+            monitor.EVENT_HEAL_APPLIED,
+            {"plan": fixes, "recovery_ref": str(payload.get("recovery_ref") or "")},
+            project=project_name,
         )
-        return {"action": "heal_rejected"}
-    raw_fixes, option_new_run = _select_approval_fixes(record, decision.option_id)
-    fixes = tuple(_validate_fix_item(item) for item in raw_fixes)
-    needs_new_run = _requires_new_run(fixes, option_new_run)
+
+
+def _prepare_approved_plan(
+    record: dict[str, Any], option_id: str | None, accelerator: str | None
+) -> tuple[Plan, bool]:
+    raw_fixes, option_new_run = _select_approval_fixes(record, option_id)
+    allow_local_before = _switching_from_local(raw_fixes)
+    fixes = tuple(
+        _validate_fix_item(item, allow_local_before=allow_local_before) for item in raw_fixes
+    )
+    _assert_accelerator_allowed(fixes, accelerator)
     plan = Plan(
         fixes=fixes,
         requires_approval=False,
         reason=str(record.get("reason", "")),
         evidence=tuple(str(item) for item in record.get("evidence") or ()),
     )
-    applied = apply_plan(project_dir, run_dir, plan)
-    record_attempt(
-        run_dir,
-        job_id,
-        {
-            "action": "heal_approved",
-            "approved_plan": [fix_to_dict(fix) for fix in fixes],
-            "requires_new_run": needs_new_run,
-            **common,
-        },
-    )
+    return plan, _requires_new_run(fixes, option_new_run)
+
+
+def decide_approval(
+    run_dir: Path | None,
+    project_dir: Path,
+    job_id: str,
+    decision: ApprovalDecision,
+    *,
+    accelerator: str | None = None,
+) -> dict[str, Any]:
+    """heal/decision 核心（REQ-OPS-002 / REQ-RUN-103）：批准→校验落盘并留痕；驳回→留痕。"""
+    record = pending_approval(run_dir)
+    if record is None:
+        raise FtwError(
+            "没有待审批的自愈计划", code=EXIT_CONFIG, hint="看 recovery.json 的最近动作"
+        )
+    opt_extra = {"option_id": decision.option_id} if decision.option_id is not None else {}
+    common: dict[str, Any] = {"actor": decision.actor, "reason": record.get("reason"), **opt_extra}
+    recovery_ref = _recovery_rel_ref(project_dir, run_dir)
+    if not decision.approved:
+        entry = {"action": "heal_rejected", "approved_plan": record.get("plan") or [], **common}
+        record_attempt(run_dir, job_id, entry)
+        _emit_decision_audit(
+            project_dir, job_id, decision, {"fixes": [], "recovery_ref": recovery_ref}
+        )
+        return {"action": "heal_rejected"}
+    plan, needs_new_run = _prepare_approved_plan(record, decision.option_id, accelerator)
+    applied = apply_plan(project_dir, run_dir, plan, accelerator=accelerator)
+    entry = {
+        "action": "heal_approved",
+        "approved_plan": [fix_to_dict(fix) for fix in plan.fixes],
+        "requires_new_run": needs_new_run,
+        **common,
+    }
+    record_attempt(run_dir, job_id, entry)
+    audit_data = {"fixes": applied, "requires_new_run": needs_new_run, "recovery_ref": recovery_ref}
+    _emit_decision_audit(project_dir, job_id, decision, audit_data)
     return {
         "action": "heal_approved",
         "applied": applied,

@@ -449,3 +449,430 @@ def test_heal_decision_option_id_fingerprint_compat(demo: Path) -> None:
     assert saved["attempts"][-1]["option_id"] == "reduce_cutoff"
     assert saved["attempts"][-1]["requires_new_run"] is True
 
+
+# --- M1-D Task 3 (REQ-RUN-103): GET /recovery、边界防护、NaN 清洗与 rerun -------
+
+
+def _make_ops_client(root: Path, *, executors: Any = None) -> TestClient:
+    app = create_app(root, executors=executors)
+    app.state.pipeline_worker_enabled = False
+    return TestClient(app)
+
+
+def test_get_job_recovery_state_remote_accelerator_and_unknown_404(
+    demo: Path, monkeypatch: Any
+) -> None:
+    """GET /recovery 返回状态、真实目标 accelerator（绝不回退 local）及 404。"""
+    import os
+
+    from ftflow.core import hardware, runner, settings
+
+    root = demo.parent.parent
+    fake_home = root.parent / "fake-home-ops"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    hardware.save_cache(
+        hardware.HardwareProfile(target="local", accelerator="mps", memory_gb=24)
+    )
+    hardware.save_cache(
+        hardware.HardwareProfile(target="gpu1", accelerator="cuda", vram_total_mib=24576)
+    )
+    secret = "sk-recovery-secret-123456"
+    settings.update_settings(
+        root, settings.SettingsPatch(chat_llm=settings.LlmSlotPatch(api_key=secret))
+    )
+
+    _make_running_job(root)
+    _craft_recovery(demo, reason=f"need approval at {root}/x key={secret}")
+
+    remote_id = "job-rem-gpu1"
+    (root / "state" / "logs" / f"{remote_id}.log").write_text("", encoding="utf-8")
+    jobs.create_job(
+        root, remote_id, "demo", runner.KIND_TRAIN_REMOTE, "cmd",
+        f"state/logs/{remote_id}.log", run_dir="experiments/exp-rem-1",
+    )
+    rem_dir = demo / "experiments" / "exp-rem-1"
+    rem_dir.mkdir(parents=True, exist_ok=True)
+    (rem_dir / "remote.json").write_text(json.dumps({"alias": "gpu1"}), encoding="utf-8")
+
+    remote_miss_id = "job-rem-miss"
+    (root / "state" / "logs" / f"{remote_miss_id}.log").write_text("", encoding="utf-8")
+    jobs.create_job(
+        root, remote_miss_id, "demo", runner.KIND_TRAIN_REMOTE, "cmd",
+        f"state/logs/{remote_miss_id}.log", run_dir="experiments/exp-rem-miss",
+    )
+    (demo / "experiments" / "exp-rem-miss").mkdir(parents=True, exist_ok=True)
+
+    assert os.environ.get("HOME") == str(fake_home)
+    client = _make_ops_client(root)
+
+    res_local = client.get(f"/api/projects/demo/jobs/{JOB_ID}/recovery")
+    assert res_local.status_code == 200
+    body_local = res_local.json()
+    assert body_local["job_id"] == JOB_ID
+    assert body_local["accelerator"] == "mps"
+    assert body_local["max_oom_heals"] == 2
+    assert body_local["oom_heal_count"] == 0
+    assert body_local["pending"] is not None
+    assert secret not in json.dumps(body_local, ensure_ascii=False)
+    assert str(root) not in json.dumps(body_local, ensure_ascii=False)
+
+    res_rem = client.get(f"/api/projects/demo/jobs/{remote_id}/recovery")
+    assert res_rem.status_code == 200
+    assert res_rem.json()["accelerator"] == "cuda"
+
+    res_miss = client.get(f"/api/projects/demo/jobs/{remote_miss_id}/recovery")
+    assert res_miss.status_code == 200
+    assert res_miss.json()["accelerator"] is None
+
+    assert client.get("/api/projects/nope/jobs/job-1/recovery").status_code == 404
+    assert client.get("/api/projects/demo/jobs/job-nope/recovery").status_code == 404
+
+
+def test_get_recovery_and_heal_decision_block_traversal_symlinks_and_sanitize_nan(
+    demo: Path,
+) -> None:
+    """run_dir 跨工程逃逸/绝对路径与 recovery.json 叶子软链均被拦截；NaN/Inf 转 null。"""
+    import os
+
+    from ftflow.core.workspace import new_project
+
+    root = demo.parent.parent
+    proj_b = new_project(root, "proj-b", "他工程", None)
+    run_b = proj_b / "experiments" / "exp-001"
+    run_b.mkdir(parents=True, exist_ok=True)
+    (run_b / "recovery.json").write_text(
+        json.dumps(
+            {
+                "attempts": [
+                    {
+                        "action": "requires_approval",
+                        "reason": "SECRET_B_APPROVAL",
+                        "plan": [
+                            {"field": "batch_size", "before": 8, "after": 4, "reason": "b"}
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    outside_rec = root.parent / "outside-ops-recovery.json"
+    outside_rec.write_text(
+        json.dumps(
+            {
+                "attempts": [
+                    {
+                        "action": "requires_approval",
+                        "reason": "OUTSIDE_SECRET",
+                        "plan": [
+                            {"field": "batch_size", "before": 8, "after": 4, "reason": "out"}
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) 跨工程 ../proj-b/...
+    esc_id = "job-esc-dir"
+    jobs.create_job(
+        root, esc_id, "demo", "train", "cmd", f"state/logs/{esc_id}.log",
+        run_dir="../proj-b/experiments/exp-001",
+    )
+    # 2) 绝对路径
+    abs_id = "job-abs-dir"
+    jobs.create_job(
+        root, abs_id, "demo", "train", "cmd", f"state/logs/{abs_id}.log",
+        run_dir=str(run_b),
+    )
+    # 3) 叶子软链指向工作区外
+    sym_id = "job-sym-rec"
+    jobs.create_job(
+        root, sym_id, "demo", "train", "cmd", f"state/logs/{sym_id}.log",
+        run_dir="experiments/exp-sym-rec",
+    )
+    sym_dir = demo / "experiments" / "exp-sym-rec"
+    sym_dir.mkdir(parents=True, exist_ok=True)
+    os.symlink(outside_rec, sym_dir / "recovery.json")
+
+    # 4) recovery.json 含裸 NaN/Infinity/-Infinity
+    nan_id = "job-nan-rec"
+    jobs.create_job(
+        root, nan_id, "demo", "train", "cmd", f"state/logs/{nan_id}.log",
+        run_dir="experiments/exp-nan-rec",
+    )
+    nan_dir = demo / "experiments" / "exp-nan-rec"
+    nan_dir.mkdir(parents=True, exist_ok=True)
+    (nan_dir / "recovery.json").write_text(
+        '{"attempts": [{"action": "requires_approval", "a": NaN, "b": Infinity, "c": -Infinity}]}',
+        encoding="utf-8",
+    )
+
+    client = _make_ops_client(root)
+
+    for bad_id in (esc_id, abs_id, sym_id):
+        res_get = client.get(f"/api/projects/demo/jobs/{bad_id}/recovery")
+        assert res_get.status_code == 200
+        text = res_get.text
+        assert "SECRET_B_APPROVAL" not in text
+        assert "OUTSIDE_SECRET" not in text
+        assert res_get.json()["pending"] is None
+        assert res_get.json()["attempts"] == []
+
+        res_post = client.post(
+            f"/api/projects/demo/jobs/{bad_id}/heal/decision",
+            headers={"Idempotency-Key": f"bad-{bad_id}"},
+            json={"approved": True},
+        )
+        assert res_post.status_code == 422
+        found, _ = jobs.idempotency_lookup(root, f"heal:{bad_id}", f"bad-{bad_id}")
+        assert found is False
+
+    res_nan = client.get(f"/api/projects/demo/jobs/{nan_id}/recovery")
+    assert res_nan.status_code == 200
+    pending_nan = res_nan.json()["pending"]
+    assert pending_nan == {"action": "requires_approval", "a": None, "b": None, "c": None}
+
+
+def test_heal_decision_rerun_guards_local_remote_and_r6_error_keeps_applied(
+    demo: Path, monkeypatch: Any
+) -> None:
+    """heal/decision 覆盖 422 拒组合、None 执行体、本机/远端重跑、R6 保持 applied 与 MPS 拦截。"""
+    from ftflow.agent import planner
+    from ftflow.core import hardware, runner
+    from ftflow.core.errors import EXIT_CONCURRENT, FtwError
+
+    root = demo.parent.parent
+    fake_home = root.parent / "fake-home-rerun"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    hardware.save_cache(hardware.HardwareProfile(target="local", accelerator="mps", memory_gb=24))
+    hardware.save_cache(
+        hardware.HardwareProfile(target="gpu1", accelerator="cuda", vram_total_mib=24576)
+    )
+
+    _make_running_job(root)
+    _craft_recovery(demo)
+    spec_path = demo / "project.yaml"
+    spec_before = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+
+    # 1) approved=False, rerun=True -> 422 且不认领幂等键
+    client_none = _make_ops_client(root, executors=planner.Executors(root=root))
+    bad = client_none.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-bad-combo"},
+        json={"approved": False, "rerun": True},
+    )
+    assert bad.status_code == 422
+    found_bad, _ = jobs.idempotency_lookup(root, f"heal:{JOB_ID}", "heal-bad-combo")
+    assert found_bad is False
+    assert yaml.safe_load(spec_path.read_text(encoding="utf-8")) == spec_before
+
+    # 2) start_detached=None -> HTTP 200 + applied + rerun_job=None + rerun_error（不 500）
+    res_none = client_none.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-none-exec"},
+        json={"approved": True, "rerun": True},
+    )
+    assert res_none.status_code == 200
+    body_none = res_none.json()
+    assert body_none["action"] == "heal_approved"
+    assert body_none["applied"]
+    assert body_none["rerun_job"] is None
+    assert body_none["rerun_error"]["code"]
+
+    # 3) 本机成功 rerun（mock start_detached）
+    monkeypatch.setattr(
+        runner, "describe_train", lambda proj_dir: ("train.llamafactory", "cmd", ["echo"])
+    )
+    spawned = jobs.create_job(
+        root, "job-rerun-local", "demo", "train.llamafactory", "cmd", "state/logs/r1.log"
+    )
+    _craft_recovery(demo, plan=[{"field": "batch_size", "before": 4, "after": 2, "reason": "r"}])
+
+    def _start(*args: Any, **kwargs: Any) -> jobs.Job:
+        return spawned
+
+    client_local = _make_ops_client(
+        root, executors=planner.Executors(root=root, start_detached=_start)
+    )
+    res_ok = client_local.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-rerun-ok"},
+        json={"approved": True, "rerun": True},
+    )
+    assert res_ok.status_code == 200
+    body_ok = res_ok.json()
+    assert body_ok["rerun_job"]["id"] == "job-rerun-local"
+    assert body_ok["rerun_error"] is None
+
+    # 4) R6 EXIT_CONCURRENT (17)：保留 applied 配置与幂等绑定，返 HTTP 200 + rerun_error
+    _craft_recovery(demo, plan=[{"field": "batch_size", "before": 2, "after": 1, "reason": "r6"}])
+
+    def _busy(*args: Any, **kwargs: Any) -> jobs.Job:
+        raise FtwError("同工程已有 run 在跑", code=EXIT_CONCURRENT, hint="先 stop")
+
+    client_r6 = _make_ops_client(
+        root, executors=planner.Executors(root=root, start_detached=_busy)
+    )
+    res_r6 = client_r6.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-rerun-r6"},
+        json={"approved": True, "rerun": True},
+    )
+    assert res_r6.status_code == 200
+    body_r6 = res_r6.json()
+    assert body_r6["action"] == "heal_approved"
+    assert body_r6["rerun_job"] is None
+    assert body_r6["rerun_error"]["code"] == EXIT_CONCURRENT
+    assert yaml.safe_load(spec_path.read_text(encoding="utf-8"))["training"]["hyperparameters"][
+        "batch_size"
+    ] == 1
+    replay_r6 = client_r6.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-rerun-r6"},
+        json={"approved": True, "rerun": True},
+    )
+    assert replay_r6.status_code == 200 and replay_r6.json()["replayed"] is True
+
+    # 5) 远端任务：从 MPS 本机监控 CUDA 远端允许批准 method_qlora 并走 dispatch_train(detach=True)
+    rem_job_id = "job-rem-heal"
+    jobs.create_job(
+        root, rem_job_id, "demo", runner.KIND_TRAIN_REMOTE, "cmd",
+        f"state/logs/{rem_job_id}.log", run_dir="experiments/exp-rem-heal",
+    )
+    rem_dir = demo / "experiments" / "exp-rem-heal"
+    rem_dir.mkdir(parents=True, exist_ok=True)
+    (rem_dir / "remote.json").write_text(json.dumps({"alias": "gpu1"}), encoding="utf-8")
+    raw_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    raw_spec["training"]["steps"][0]["method"] = "lora"
+    spec_path.write_text(
+        yaml.safe_dump(raw_spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    (rem_dir / "recovery.json").write_text(
+        json.dumps(
+            {
+                "attempts": [
+                    {
+                        "action": "requires_approval",
+                        "reason": "白名单用尽",
+                        "evidence": ["oom"],
+                        "options": [
+                            {
+                                "id": "method_qlora",
+                                "label": "QLoRA",
+                                "description": "4-bit",
+                                "fixes": [
+                                    {
+                                        "field": "method",
+                                        "before": "lora",
+                                        "after": "qlora",
+                                        "reason": "r",
+                                    }
+                                ],
+                                "requires_new_run": True,
+                            }
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rem_spawned = jobs.create_job(
+        root, "job-rerun-rem", "demo", runner.KIND_TRAIN_REMOTE, "cmd", "state/logs/rr.log"
+    )
+    seen_detach: list[bool] = []
+
+    def _dispatch(*args: Any, **kwargs: Any) -> jobs.Job:
+        seen_detach.append(bool(kwargs.get("detach")))
+        return rem_spawned
+
+    # 先验证 dispatch_train=None 不 500
+    client_rem_none = _make_ops_client(root, executors=planner.Executors(root=root))
+    res_rem_none = client_rem_none.post(
+        f"/api/projects/demo/jobs/{rem_job_id}/heal/decision",
+        headers={"Idempotency-Key": "heal-rem-none"},
+        json={"approved": True, "option_id": "method_qlora", "rerun": True},
+    )
+    assert res_rem_none.status_code == 200
+    assert res_rem_none.json()["rerun_job"] is None
+    assert res_rem_none.json()["rerun_error"]["code"]
+
+    # 再重置待审与 method=lora 验证 dispatch_train(detach=True)
+    raw_spec["training"]["steps"][0]["method"] = "lora"
+    spec_path.write_text(
+        yaml.safe_dump(raw_spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    from ftflow.supervisor import recovery
+
+    recovery.record_attempt(
+        rem_dir,
+        rem_job_id,
+        {
+            "action": "requires_approval",
+            "reason": "白名单用尽",
+            "evidence": ["oom"],
+            "options": [
+                {
+                    "id": "method_qlora",
+                    "label": "QLoRA",
+                    "description": "4-bit",
+                    "fixes": [
+                        {"field": "method", "before": "lora", "after": "qlora", "reason": "r"}
+                    ],
+                    "requires_new_run": True,
+                }
+            ],
+        },
+    )
+    client_rem = _make_ops_client(
+        root, executors=planner.Executors(root=root, dispatch_train=_dispatch)
+    )
+    res_rem_ok = client_rem.post(
+        f"/api/projects/demo/jobs/{rem_job_id}/heal/decision",
+        headers={"Idempotency-Key": "heal-rem-ok"},
+        json={"approved": True, "option_id": "method_qlora", "rerun": True},
+    )
+    assert res_rem_ok.status_code == 200
+    assert res_rem_ok.json()["rerun_job"]["id"] == "job-rerun-rem"
+    assert res_rem_ok.json()["rerun_error"] is None
+    assert seen_detach == [True]
+
+    # 6) 本机 MPS 拒绝 method_qlora（422）
+    local_dir = demo / "experiments" / "exp-001"
+    raw_spec["training"]["steps"][0]["method"] = "lora"
+    spec_path.write_text(
+        yaml.safe_dump(raw_spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    recovery.record_attempt(
+        local_dir,
+        JOB_ID,
+        {
+            "action": "requires_approval",
+            "reason": "白名单用尽",
+            "evidence": ["oom"],
+            "options": [
+                {
+                    "id": "method_qlora",
+                    "label": "QLoRA",
+                    "description": "4-bit",
+                    "fixes": [
+                        {"field": "method", "before": "lora", "after": "qlora", "reason": "r"}
+                    ],
+                    "requires_new_run": True,
+                }
+            ],
+        },
+    )
+    res_mps_ban = client_local.post(
+        f"/api/projects/demo/jobs/{JOB_ID}/heal/decision",
+        headers={"Idempotency-Key": "heal-mps-ban"},
+        json={"approved": True, "option_id": "method_qlora"},
+    )
+    assert res_mps_ban.status_code == 422
+
+

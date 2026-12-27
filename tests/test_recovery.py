@@ -1056,3 +1056,394 @@ def test_decide_approval_requires_new_run_flag(tmp_path: Path) -> None:
     assert saved_prec["attempts"][-1]["requires_new_run"] is True
 
 
+# --- M1-D Task 3 (REQ-RUN-103): MPS 禁 qlora、switch_model、2 次封顶与审计闭环 ---
+
+
+def test_mps_forbids_method_qlora_in_options_and_apply(tmp_path: Path) -> None:
+    """MPS 禁 method_qlora（生成与落盘双重防线），远端 CUDA 仍允许。"""
+    import inspect
+
+    from ftflow.core import hardware
+    from ftflow.core.errors import EXIT_CONFIG
+
+    assert len(inspect.signature(recovery.plan_fix).parameters) == 5
+    assert len(inspect.signature(recovery.exhausted_plan).parameters) == 5
+
+    mps_profile = hardware.HardwareProfile(target="local", accelerator="mps", memory_gb=24)
+    cuda_profile = hardware.HardwareProfile(
+        target="gpu1", accelerator="cuda", vram_total_mib=24576
+    )
+    step = {
+        "method": "lora",
+        "precision": "bf16",
+        "lora": {"rank": 16, "alpha": 32, "target_modules": "all_linear"},
+    }
+    mps_plan = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context=step,
+        context=recovery.PlanContext(model_id="Qwen/Qwen3-8B", profile=mps_profile),
+    )
+    assert "method_qlora" not in [opt.id for opt in mps_plan.options]
+
+    cuda_plan = recovery.exhausted_plan(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context=step,
+        context=recovery.PlanContext(model_id="Qwen/Qwen3-8B", profile=cuda_profile),
+    )
+    assert "method_qlora" in [opt.id for opt in cuda_plan.options]
+
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 1, "grad_accum": 8, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 256},
+        },
+    )
+    run_dir = project / "experiments" / "exp-mps"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    qlora_fix = {"field": "method", "before": "lora", "after": "qlora", "reason": "强制"}
+    recovery.record_attempt(
+        run_dir,
+        "job-mps-ban",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "白名单用尽",
+            "evidence": ["oom"],
+            "options": [
+                {
+                    "id": "method_qlora",
+                    "label": "QLoRA",
+                    "description": "4-bit",
+                    "fixes": [qlora_fix],
+                    "requires_new_run": True,
+                }
+            ],
+        },
+    )
+    with pytest.raises(FtwError) as caught:
+        recovery.decide_approval(
+            run_dir,
+            project,
+            "job-mps-ban",
+            recovery.ApprovalDecision(approved=True, option_id="method_qlora"),
+            accelerator="mps",
+        )
+    assert caught.value.code == EXIT_CONFIG
+    assert recovery.pending_approval(run_dir) is not None
+
+    with pytest.raises(FtwError) as apply_caught:
+        recovery.apply_plan(
+            project,
+            run_dir,
+            recovery.Plan(
+                fixes=(recovery.Fix("method", "lora", "qlora", "强制"),),
+                requires_approval=False,
+                reason="mps",
+            ),
+            accelerator="mps",
+        )
+    assert apply_caught.value.code == EXIT_CONFIG
+    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
+    assert spec["training"]["steps"][0]["method"] == "lora"
+
+
+def test_switch_model_option_cache_source_hf_local_and_fallback_params(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """switch_model 覆盖缓存检测、MPS 预算、hf_id、local->modelscope 及非法 ID 拦截。"""
+    from ftflow.core import hardware
+    from ftflow.core.errors import EXIT_CONFIG
+
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "empty-ms"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty-hf"))
+    root, project = prepare(tmp_path)
+    step = {"method": "lora", "precision": "bf16"}
+
+    # 1) Qwen3-8B 未缓存：置于 reduce_cutoff 之后，选择同系最大 <8B（Qwen2.5-7B）
+    plan_uncached = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context=step,
+        context=recovery.PlanContext(
+            model_id="Qwen/Qwen3-8B", model_source="modelscope", root=root
+        ),
+    )
+    ids = [opt.id for opt in plan_uncached.options]
+    assert ids.index("switch_model") == ids.index("reduce_cutoff") + 1
+    sw = next(opt for opt in plan_uncached.options if opt.id == "switch_model")
+    assert sw.requires_new_run is True
+    assert sw.cached is False
+    assert sw.download_gb == pytest.approx(14.5)
+    assert [(f.field, f.before, f.after) for f in sw.fixes] == [
+        ("model.id", "Qwen/Qwen3-8B", "Qwen/Qwen2.5-7B-Instruct")
+    ]
+
+    # 2) 已本地缓存：cached=True、download_gb=0.0，无下载警告
+    snap = root / "cache" / "models" / "Qwen--Qwen2.5-7B-Instruct" / "snapshots" / "rev1"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}", encoding="utf-8")
+    plan_cached = recovery.plan_fix(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context=step,
+        context=recovery.PlanContext(
+            model_id="Qwen/Qwen3-8B", model_source="modelscope", root=root
+        ),
+    )
+    sw_cached = next(opt for opt in plan_cached.options if opt.id == "switch_model")
+    assert sw_cached.cached is True
+    assert sw_cached.download_gb == 0.0
+    assert "缓存" in sw_cached.description
+
+    # 3) MPS 24GB（预算 14.4GB）排除 LoRA 超预算的 Qwen2.5-7B（16GB），选 Qwen3-4B（10GB）
+    mps_24 = hardware.HardwareProfile(target="local", accelerator="mps", memory_gb=24)
+    plan_mps = recovery.exhausted_plan(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context=step,
+        context=recovery.PlanContext(
+            model_id="Qwen/Qwen3-8B", model_source="modelscope", profile=mps_24, root=root
+        ),
+    )
+    sw_mps = next(opt for opt in plan_mps.options if opt.id == "switch_model")
+    assert sw_mps.fixes[0].after == "Qwen/Qwen3-4B"
+
+    # 4) model.source=hf 使用 candidate.hf_id（<3B 最大为 gemma-2-2b-it）
+    plan_hf = recovery.exhausted_plan(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context=step,
+        context=recovery.PlanContext(
+            model_id="LLM-Research/Llama-3.2-3B-Instruct", model_source="hf", root=root
+        ),
+    )
+    sw_hf = next(opt for opt in plan_hf.options if opt.id == "switch_model")
+    assert sw_hf.fixes[0].after == "google/gemma-2-2b-it"
+
+    # 5) 未收录自定义 local 模型回退 4.0B，并显式 emit Fix(model.source, local -> modelscope)
+    write_spec(
+        project,
+        model={"id": "/models/qwen-8b", "source": "local"},
+        training={
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 1, "grad_accum": 8, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 256},
+        },
+    )
+    plan_local = recovery.exhausted_plan(
+        {"batch_size": 1, "grad_accum": 8},
+        {"cutoff_len": 256},
+        ["oom"],
+        step_context=step,
+        context=recovery.PlanContext(
+            model_id="/models/qwen-8b", model_source="local", root=root
+        ),
+    )
+    sw_local = next(opt for opt in plan_local.options if opt.id == "switch_model")
+    assert "4" in sw_local.description
+    assert {(f.field, f.before, f.after) for f in sw_local.fixes} == {
+        ("model.source", "local", "modelscope"),
+        ("model.id", "/models/qwen-8b", "Qwen/Qwen2.5-3B-Instruct"),
+    }
+
+    # 6) 批准 local->modelscope 同步改 project.yaml 与两份配方 model_name_or_path
+    run_dir = project / "experiments" / "exp-sw"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    recovery.record_attempt(
+        run_dir,
+        "job-sw",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "白名单用尽",
+            "evidence": ["oom"],
+            "options": [recovery.option_to_dict(sw_local)],
+        },
+    )
+    decided = recovery.decide_approval(
+        run_dir,
+        project,
+        "job-sw",
+        recovery.ApprovalDecision(approved=True, option_id="switch_model"),
+    )
+    assert decided["requires_new_run"] is True
+    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
+    assert spec["model"] == {"id": "Qwen/Qwen2.5-3B-Instruct", "source": "modelscope"}
+    for rel in (generator.RECIPE_PATH, generator.TRAIN_RECIPE_PATH):
+        recipe = yaml.safe_load((project / rel).read_text(encoding="utf-8"))
+        assert recipe["model_name_or_path"] == "Qwen/Qwen2.5-3B-Instruct"
+
+    # 7) 拒绝非法 after="../x"，及未切 source 时的路径型 before
+    bad_dir = project / "experiments" / "exp-bad-id"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    recovery.record_attempt(
+        bad_dir,
+        "job-bad-id",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "恶意",
+            "evidence": ["oom"],
+            "plan": [
+                {"field": "model.id", "before": "Qwen/Qwen3-4B", "after": "../x", "reason": "x"}
+            ],
+        },
+    )
+    with pytest.raises(FtwError) as bad_caught:
+        recovery.decide_approval(
+            bad_dir, project, "job-bad-id", recovery.ApprovalDecision(approved=True)
+        )
+    assert bad_caught.value.code == EXIT_CONFIG
+    assert recovery.pending_approval(bad_dir) is not None
+
+    with pytest.raises(FtwError) as before_caught:
+        recovery.apply_plan(
+            project,
+            None,
+            recovery.Plan(
+                fixes=(recovery.Fix("model.id", "/models/qwen-8b", "Qwen/Qwen3-4B", "x"),),
+                requires_approval=False,
+                reason="missing source fix",
+            ),
+        )
+    assert before_caught.value.code == EXIT_CONFIG
+
+
+def test_worker_caps_oom_auto_heal_at_two_and_ignores_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """默认 Restart.max=3 下 OOM 最多自愈 2 次，第 3 次转审批（退 6）；重试不计入 oom_heals。"""
+    from ftflow.core import locks, runner
+
+    default_settings = runner.RuntimeSettings(restart_max=3, restart_backoff_s=(10, 30, 60))
+    assert worker._oom_backoff_s(default_settings, 0) == 30
+    assert worker._oom_backoff_s(default_settings, 1) == 120
+    zero_settings = runner.RuntimeSettings(restart_max=3, restart_backoff_s=(0,))
+    assert worker._oom_backoff_s(zero_settings, 0) == 0
+
+    root, project = prepare(tmp_path)
+    write_spec(
+        project,
+        runtime={"mode": "host", "restart": {"max": 3, "backoff_s": [0]}},
+        training={
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 1024},
+        },
+    )
+    # 持有 project_lock 时 apply_plan 绝不能再抢锁（防 worker 继承 fd 自死锁码 17）
+    with locks.acquire(root, (runner.project_lock("demo"),)):
+        applied = recovery.apply_plan(
+            project,
+            None,
+            recovery.Plan(
+                fixes=(recovery.Fix("batch_size", 8, 8, "noop-check"),),
+                requires_approval=False,
+                reason="lock check",
+            ),
+        )
+        assert applied and applied[0]["field"] == "batch_size"
+
+    engine_log = tmp_path / "engine-cap.log"
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(write_fake_engine(tmp_path)))
+    monkeypatch.setenv("FTFLOW_TEST_ENGINE_LOG", str(engine_log))
+
+    job = service.start_detached(root, "demo", "train.llamafactory", "fake train")
+    finished = wait_finished(root, job.id)
+
+    assert finished.status == "failed"
+    assert finished.exit_code == EXIT_APPROVAL
+    attempts = engine_log.read_text(encoding="utf-8").splitlines()
+    assert attempts == ["batch=8 accum=4", "batch=4 accum=8", "batch=2 accum=16"]
+    run_dir = project / str(job.run_dir)
+    assert recovery.count_oom_heals(run_dir) == 2
+    payload = json.loads((run_dir / "recovery.json").read_text(encoding="utf-8"))
+    approval = next(
+        item for item in payload["attempts"] if item["action"] == "requires_approval"
+    )
+    assert approval["options"]
+    signals = monitor.read_signals(root, job.id)
+    assert [row["event"] for row in signals] == [
+        monitor.EVENT_HEAL_APPLIED,
+        monitor.EVENT_RETRY,
+        monitor.EVENT_HEAL_APPLIED,
+        monitor.EVENT_RETRY,
+        monitor.EVENT_HEAL_APPROVAL,
+        monitor.EVENT_JOB_FAILED,
+    ]
+    # 计划内重试事件不 inflate oom_heals
+    assert worker._oom_heal_count(root, job.id, run_dir) == 2
+
+
+def test_decide_approval_writes_audit_job_events_and_applied_signal(tmp_path: Path) -> None:
+    """批准写审计/job_events/train.heal.applied；驳回写审计/job_events 不新增第 10 类信号。"""
+    root, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 256},
+        },
+    )
+
+    def _seed(job_id: str, exp: str) -> Path:
+        run_dir = project / "experiments" / exp
+        run_dir.mkdir(parents=True, exist_ok=True)
+        jobs.create_job(
+            root, job_id, "demo", "train.llamafactory", "cmd", f"state/logs/{job_id}.log",
+            run_dir=f"experiments/{exp}",
+        )
+        jobs.mark_running(root, job_id)
+        recovery.record_attempt(
+            run_dir,
+            job_id,
+            {
+                "exit_code": 6,
+                "action": "requires_approval",
+                "reason": "白名单用尽",
+                "evidence": ["oom"],
+                "plan": [{"field": "batch_size", "before": 8, "after": 4, "reason": "减半"}],
+            },
+        )
+        return run_dir
+
+    run_ok = _seed("job-audit-ok", "exp-audit-ok")
+    recovery.decide_approval(
+        run_ok, project, "job-audit-ok", recovery.ApprovalDecision(approved=True)
+    )
+    audit_path = root / "agent" / "audit" / "demo.jsonl"
+    audit_rows = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert audit_rows[-1]["action"] == "heal.approved"
+    assert audit_rows[-1]["job_id"] == "job-audit-ok"
+    ok_events = jobs.list_events(root, "job-audit-ok")
+    assert any("审批通过" in (ev["reason"] or "") for ev in ok_events)
+    ok_signals = monitor.read_signals(root, "job-audit-ok")
+    assert [row["event"] for row in ok_signals] == [monitor.EVENT_HEAL_APPLIED]
+    monitor.validate_signal(ok_signals[0])
+
+    run_no = _seed("job-audit-no", "exp-audit-no")
+    recovery.decide_approval(
+        run_no, project, "job-audit-no", recovery.ApprovalDecision(approved=False)
+    )
+    audit_rows = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert audit_rows[-1]["action"] == "heal.rejected"
+    assert audit_rows[-1]["job_id"] == "job-audit-no"
+    no_events = jobs.list_events(root, "job-audit-no")
+    assert any("驳回" in (ev["reason"] or "") for ev in no_events)
+    assert monitor.read_signals(root, "job-audit-no") == []
+    assert len(monitor.ALL_SIGNAL_EVENTS) == 9
+
+
+

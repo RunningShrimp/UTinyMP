@@ -721,3 +721,53 @@ def test_reap_uses_active_jobs_and_sweeps_only_terminal_or_missing_pids(
     assert not orphan_pid.exists()
     assert service.pid_path(root, race_live_id).exists()
 
+
+def test_worker_post_loop_oom_approval_skips_when_group_still_alive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """进程组仍有存活进程（group_still_alive=True）时，退出循环后不得误触 OOM 审批。"""
+    import io
+
+    from ftflow.supervisor import recovery
+
+    root, project = prepare(tmp_path)
+    set_restart_policy(project, maximum=2, backoff=[0])
+    log_path = root / "state" / "logs" / "job-live-grp.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("CUDA out of memory\n", encoding="utf-8")
+    run_dir = project / "experiments" / "exp-live-grp"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    job = jobs.create_job(
+        root, "job-live-grp", "demo", "train.llamafactory", "cmd",
+        "state/logs/job-live-grp.log", run_dir="experiments/exp-live-grp",
+    )
+    jobs.mark_running(root, job.id)
+    # 预置 2 次自愈记录，使 loop 触发时已达上限
+    for _ in range(2):
+        recovery.record_attempt(run_dir, job.id, {"exit_code": 1, "action": "heal", "fixes": []})
+
+    monkeypatch.setattr(worker, "_run_child", lambda *a, **kw: 1)
+    monkeypatch.setattr(worker, "_others_in_group", lambda: [99999])
+    hb = worker._Heartbeat(root, job.id, os.getpid(), os.getpgrp())
+    buf = io.StringIO()
+    exit_code, _ = worker._run_with_restart(root, job, ["fake"], buf, hb)
+    assert exit_code == 1
+    assert recovery.pending_approval(run_dir) is None
+    assert monitor.read_signals(root, job.id) == []
+
+    # 进程组空（group_still_alive=False）且已达 2 次自愈、restart_max=2 时，退出循环后应转审批
+    jobs.append_event(
+        root, jobs.Event(job.id, "running", "running", jobs.ACTOR_SUPERVISOR, "第 1/2 次重启")
+    )
+    jobs.append_event(
+        root, jobs.Event(job.id, "running", "running", jobs.ACTOR_SUPERVISOR, "第 2/2 次重启")
+    )
+    monkeypatch.setattr(worker, "_others_in_group", lambda: [])
+    exit_code2, _ = worker._run_with_restart(root, job, ["fake"], buf, hb)
+    assert exit_code2 == recovery.EXIT_APPROVAL
+    assert recovery.pending_approval(run_dir) is not None
+    assert [r["event"] for r in monitor.read_signals(root, job.id)] == [
+        monitor.EVENT_HEAL_APPROVAL
+    ]
+
+

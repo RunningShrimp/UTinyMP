@@ -6,7 +6,7 @@ import asyncio
 import json
 import time
 from collections.abc import AsyncIterator
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -27,28 +27,37 @@ from ftflow.api.common import (
     problem_body,
     problem_response,
     project_dir,
+    resolve_job_target_alias,
     scrub,
     scrub_obj,
     sse_frame,
     target_failure,
 )
-from ftflow.core import jobs, locks, pipelines, runner
+from ftflow.api.routes_projects import (
+    _safe_run_dir,
+    _safe_run_file,
+    _sanitize_json_value,
+)
+from ftflow.core import hardware, jobs, locks, pipelines, runner
 from ftflow.core.errors import (
+    EXIT_CONFIG,
+    EXIT_INTERNAL,
     EXIT_REMOTE_UNREACHABLE,
     EXIT_REMOTE_VERIFY,
     FtwError,
     IdempotencyConflictError,
 )
-from ftflow.deploy import orchestrate
-from ftflow.supervisor import monitor, recovery
+from ftflow.deploy import dispatch, orchestrate
+from ftflow.supervisor import monitor, recovery, service
 
 
 class HealDecisionRequest(BaseModel):
-    """白名单外自愈的审批决策体（05-ops §4 L3；REQ-OPS-002）。"""
+    """白名单外自愈的审批决策体（05-ops §4 L3；REQ-OPS-002 / REQ-RUN-103）。"""
 
     approved: bool
     note: str | None = None
     option_id: str | None = None
+    rerun: bool = False
 
 
 class DeployRequest(BaseModel):
@@ -146,47 +155,17 @@ def build_router(ctx: AppContext) -> APIRouter:
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
+    @router.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/recovery")
+    def get_job_recovery(name: str, job_id: str, request: Request) -> JSONResponse:
+        """只读自愈状态：待审批卡、历史尝试、OOM 自愈计数与目标硬件 accelerator。"""
+        return _handle_get_recovery(root, name, job_id, request)
+
     @router.post(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/heal/decision")
     def heal_decision(
         name: str, job_id: str, payload: HealDecisionRequest, request: Request
     ) -> JSONResponse:
-        """白名单外自愈审批决策（05-ops §4 L3）：边界校验 + 完整幂等生命周期。"""
-        proj_dir = project_dir(root, name)
-        key = idempotency_key(request)
-        scope = f"heal:{job_id}"
-        fp_payload: dict[str, Any] = {"job_id": job_id, "approved": payload.approved}
-        if payload.option_id is not None:
-            fp_payload["option_id"] = payload.option_id
-        fingerprint = jobs.request_fingerprint(fp_payload)
-        found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
-        if found and bound is not None:
-            return JSONResponse(
-                status_code=200,
-                content={"replayed": True, "decision": payload.approved, "job_id": job_id},
-            )
-        if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
-            return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
-        try:
-            job = jobs.get_project_job(root, name, job_id)
-            if job is None:
-                jobs.idempotency_release(root, scope, key)
-                return problem_response(request, 404, f"任务不存在：{job_id}")
-            run_dir = proj_dir / job.run_dir if job.run_dir else None
-            decision = recovery.ApprovalDecision(
-                approved=payload.approved,
-                actor="human",
-                option_id=payload.option_id,
-            )
-            result = recovery.decide_approval(run_dir, proj_dir, job_id, decision)
-        except FtwError as exc:
-            jobs.idempotency_release(root, scope, key)
-            return data_problem(root, request, exc)
-        except BaseException:
-            jobs.idempotency_release(root, scope, key)
-            raise
-        jobs.idempotency_bind(root, scope, key, job_id)
-        result["cli"] = f"ftflow status {job_id}"
-        return JSONResponse(status_code=200, content=scrub_obj(root, result))
+        """白名单外自愈审批决策（05-ops §4 L3）：边界校验 + 完整幂等生命周期 + 可选重跑。"""
+        return _handle_heal_decision(ctx, name, job_id, payload, request)
 
     @router.post(f"{API_PREFIX}/projects/{{name}}/deploy", status_code=202)
     def deploy_project(name: str, payload: DeployRequest, request: Request) -> JSONResponse:
@@ -335,3 +314,146 @@ def _handle_cancel_pipeline(
         status_code=200,
         content={"pipeline": scrub_obj(root, record.to_dict()), "replayed": False},
     )
+
+
+def _resolve_job_accelerator(proj_dir: Path, job: jobs.Job) -> str | None:
+    """解析任务真实目标硬件 accelerator；远端解析失败返回 None（绝不回退 local）。"""
+    alias = resolve_job_target_alias(proj_dir, job)
+    if alias is None:
+        return None
+    try:
+        profile = hardware.load_cached(alias)
+    except (FtwError, OSError):
+        return None
+    return profile.accelerator if profile is not None else None
+
+
+def _safe_recovery_paths(
+    root: Path, name: str, proj_dir: Path, raw_run_dir: object
+) -> tuple[Path | None, Path | None]:
+    """校验 run_dir 与 recovery.json 均在工程边界内且无符号链接逃逸。"""
+    safe_dir = _safe_run_dir(root, name, raw_run_dir)
+    if safe_dir is None:
+        return None, None
+    safe_file = _safe_run_file(safe_dir, recovery.RECOVERY_FILE, root, proj_dir)
+    return safe_dir, safe_file
+
+
+def _handle_get_recovery(
+    root: Path, name: str, job_id: str, request: Request
+) -> JSONResponse:
+    proj_dir = project_dir(root, name)
+    job = jobs.get_project_job(root, name, job_id)
+    if job is None:
+        return problem_response(request, 404, f"任务不存在：{job_id}")
+    accel = _resolve_job_accelerator(proj_dir, job)
+    safe_dir, safe_file = _safe_recovery_paths(root, name, proj_dir, job.run_dir)
+    safe_job = job if (safe_dir is not None and safe_file is not None) else replace(job, run_dir="")
+    state = recovery.read_recovery_state(root, proj_dir, safe_job, accelerator=accel)
+    return JSONResponse(status_code=200, content=scrub_obj(root, _sanitize_json_value(state)))
+
+
+def _rerun_error(code: int, message: str, hint: str = "") -> dict[str, Any]:
+    return {"code": code, "message": message, "hint": hint}
+
+
+def _trigger_heal_rerun(
+    ctx: AppContext, name: str, proj_dir: Path, job: jobs.Job
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """按任务类型触发本地或远端新 run；缺失执行体或 FtwError 均降级返回 rerun_error。"""
+    executors = getattr(ctx, "executors", None)
+    try:
+        if service.is_remote_job(job):
+            if executors is None or executors.dispatch_train is None:
+                return None, _rerun_error(
+                    EXIT_INTERNAL,
+                    "未接线远端派发执行体 dispatch_train",
+                    "请重启完整 Web 服务或手动执行 ftflow train --target",
+                )
+            alias = dispatch.alias_of(proj_dir, job)
+            new_job = executors.dispatch_train(ctx.root, proj_dir, name, alias, detach=True)
+        else:
+            if executors is None or executors.start_detached is None:
+                return None, _rerun_error(
+                    EXIT_INTERNAL,
+                    "未接线本机启动执行体 start_detached",
+                    "请重启完整 Web 服务或手动执行 ftflow train",
+                )
+            kind, command, argv = runner.describe_train(proj_dir)
+            new_job = executors.start_detached(ctx.root, name, kind, command, argv=argv)
+    except FtwError as exc:
+        return None, _rerun_error(exc.code, exc.message, exc.hint or "")
+    return dict(new_job.to_dict()), None
+
+
+def _execute_heal_decision(
+    ctx: AppContext, name: str, job_id: str, payload: HealDecisionRequest, request: Request
+) -> JSONResponse:
+    root = ctx.root
+    proj_dir = root / "projects" / name
+    key = idempotency_key(request)
+    scope = f"heal:{job_id}"
+    try:
+        job = jobs.get_project_job(root, name, job_id)
+        if job is None:
+            jobs.idempotency_release(root, scope, key)
+            return problem_response(request, 404, f"任务不存在：{job_id}")
+        run_dir: Path | None = None
+        if job.run_dir:
+            safe_dir, safe_file = _safe_recovery_paths(root, name, proj_dir, job.run_dir)
+            if safe_dir is None or safe_file is None:
+                jobs.idempotency_release(root, scope, key)
+                return problem_response(
+                    request, 422, "运行目录或自愈记录路径不安全", code=EXIT_CONFIG
+                )
+            run_dir = safe_dir
+        accel = _resolve_job_accelerator(proj_dir, job)
+        decision = recovery.ApprovalDecision(
+            approved=payload.approved, actor="human", option_id=payload.option_id
+        )
+        result = recovery.decide_approval(
+            run_dir, proj_dir, job_id, decision, accelerator=accel
+        )
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return data_problem(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, job_id)
+    if payload.approved and payload.rerun:
+        rerun_job, rerun_err = _trigger_heal_rerun(ctx, name, proj_dir, job)
+        result["rerun_job"] = rerun_job
+        result["rerun_error"] = rerun_err
+    result["cli"] = f"ftflow status {job_id}"
+    return JSONResponse(status_code=200, content=scrub_obj(root, _sanitize_json_value(result)))
+
+
+def _handle_heal_decision(
+    ctx: AppContext, name: str, job_id: str, payload: HealDecisionRequest, request: Request
+) -> JSONResponse:
+    root = ctx.root
+    project_dir(root, name)
+    # 拒绝非法组合必须在幂等认领与任何磁盘副作用之前执行。
+    if not payload.approved and payload.rerun:
+        return problem_response(
+            request, 422, "驳回自愈方案时不能同时设置 rerun=true", code=EXIT_CONFIG
+        )
+    key = idempotency_key(request)
+    scope = f"heal:{job_id}"
+    fp_payload: dict[str, Any] = {"job_id": job_id, "approved": payload.approved}
+    if payload.option_id is not None:
+        fp_payload["option_id"] = payload.option_id
+    if payload.rerun:
+        fp_payload["rerun"] = True
+    fingerprint = jobs.request_fingerprint(fp_payload)
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+    if found and bound is not None:
+        return JSONResponse(
+            status_code=200,
+            content={"replayed": True, "decision": payload.approved, "job_id": job_id},
+        )
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+        return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    return _execute_heal_decision(ctx, name, job_id, payload, request)
+
