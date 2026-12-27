@@ -997,7 +997,6 @@ def _prepare_stream_serve_mod(
         def __init__(self, tokenizer: Any, **kwargs: Any) -> None:
             streamer_calls.append(dict(kwargs))
             self._queue: std_queue.Queue[Any] = std_queue.Queue()
-            self._mode = kwargs.get("timeout")
 
         def put(self, value: Any) -> None:
             self._queue.put(value)
@@ -1022,7 +1021,6 @@ def _prepare_stream_serve_mod(
         def __init__(self) -> None:
             super().__init__()
             self.fail_with: Exception | None = None
-            self.hang = False
 
         def generate(self, *, input_ids: Any, streamer: Any = None, **kwargs: Any) -> _FakeTensor:
             lock_at_start.append(serve_mod.INFER_LOCK.locked())
@@ -1030,8 +1028,6 @@ def _prepare_stream_serve_mod(
             if self.fail_with is not None:
                 raise self.fail_with
             if streamer is not None:
-                if self.hang:
-                    return _FakeTensor([[1, 2, 3]])
                 prefix = "base-" if self.adapter_disabled else "tuned-"
                 streamer.put(prefix)
                 streamer.put("chunk")
@@ -1059,6 +1055,7 @@ def test_serve_streaming_sse_and_non_stream_compat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """REQ-EVAL-102：serve/app.py 支持 stream SSE、预加 INFER_LOCK、超时与异常收流。"""
+    import asyncio
     import inspect
     import json
     import queue as std_queue
@@ -1110,6 +1107,8 @@ def test_serve_streaming_sse_and_non_stream_compat(
     assert all(c["object"] == "chat.completion.chunk" and c["mode"] == "finetuned" for c in parsed)
     assert parsed[-1]["choices"][0]["finish_reason"] == "stop"
     assert streamer_calls[-1]["timeout"] == serve_mod.STREAM_TOKEN_TIMEOUT_SECONDS
+    assert streamer_calls[-1]["skip_prompt"] is True
+    assert streamer_calls[-1]["skip_special_tokens"] is True
     assert thread_start_locks == [True]
     assert lock_at_start[-1] is True
     assert touch_calls >= 4
@@ -1124,7 +1123,23 @@ def test_serve_streaming_sse_and_non_stream_compat(
     assert all(c["mode"] == "base" for c in base_parsed)
     assert not serve_mod.INFER_LOCK.locked()
 
-    # 4. generation 异常：发 error SSE + [DONE] 且释放 INFER_LOCK
+    # 4. GeneratorExit（客户端中途断连）后 worker 仍能收尾并释放 INFER_LOCK
+    async def _disconnect_mid_stream() -> None:
+        resp = serve_mod._stream_chat_response(
+            serve_mod.STATE["model"],
+            serve_mod.STATE["tokenizer"],
+            [1, 2, 3],
+            serve_mod.ChatRequest(messages=[{"role": "user", "content": "hi"}], stream=True),
+        )
+        first = await resp.body_iterator.__anext__()
+        assert "tuned-" in first
+        await resp.body_iterator.aclose()
+
+    asyncio.run(_disconnect_mid_stream())
+    assert serve_mod.INFER_LOCK.acquire(timeout=2.0)
+    serve_mod.INFER_LOCK.release()
+
+    # 5. generation 异常：发 error SSE + [DONE] 且释放 INFER_LOCK
     serve_mod.STATE["model"].fail_with = RuntimeError("cuda boom")
     err_resp = client.post("/v1/chat/completions", json={**payload, "stream": True})
     err_events = _parse_sse_lines(err_resp.text)
@@ -1134,7 +1149,7 @@ def test_serve_streaming_sse_and_non_stream_compat(
     assert not serve_mod.INFER_LOCK.locked()
     serve_mod.STATE["model"].fail_with = None
 
-    # 5. queue.Empty 超时：发 error SSE + [DONE] 且释放 INFER_LOCK
+    # 6. queue.Empty 超时：发 error SSE + [DONE] 且释放 INFER_LOCK
     class _TimeoutStreamer:
         def __init__(self, tokenizer: Any, **kwargs: Any) -> None:
             streamer_calls.append(dict(kwargs))
@@ -1157,7 +1172,14 @@ def test_serve_streaming_sse_and_non_stream_compat(
     assert "error" in json.loads(timeout_events[0])
     assert not serve_mod.INFER_LOCK.locked()
 
-    # 6. thread.start() 抛异常时立即释放 INFER_LOCK
+    # 7. TextIteratorStreamer ImportError -> 501 且不持有 INFER_LOCK
+    with monkeypatch.context() as mp:
+        mp.delattr(sys.modules["transformers"], "TextIteratorStreamer")
+        missing_streamer = client.post("/v1/chat/completions", json={**payload, "stream": True})
+    assert missing_streamer.status_code == 501
+    assert not serve_mod.INFER_LOCK.locked()
+
+    # 8. thread.start() 抛异常时立即释放 INFER_LOCK
     def _boom_start(self: threading.Thread) -> None:
         raise RuntimeError("cannot spawn thread")
 

@@ -95,10 +95,11 @@ def test_playground_start_returns_409_on_changed_adapter_without_killing(
     active_job_id = started.json()["job_id"]
 
     # health 返回当前加载的 exp-001
-    monkeypatch.setattr(
-        routes_playground.httpx,
-        "get",
-        lambda url, timeout=2.0: httpx.Response(
+    health_get_kwargs: list[dict[str, Any]] = []
+
+    def _ok_health_get(url: str, timeout: float = 2.0, **kwargs: Any) -> httpx.Response:
+        health_get_kwargs.append(dict(kwargs))
+        return httpx.Response(
             200,
             json={
                 "status": "ok",
@@ -108,8 +109,9 @@ def test_playground_start_returns_409_on_changed_adapter_without_killing(
                 "device": "cpu",
                 "idle_timeout_s": 900,
             },
-        ),
-    )
+        )
+
+    monkeypatch.setattr(routes_playground.httpx, "get", _ok_health_get)
 
     # 空串 / 空白 / 同版本均复用 200
     for idx, req_adapter in enumerate(("", "   ", "artifacts/adapters/exp-001")):
@@ -120,6 +122,10 @@ def test_playground_start_returns_409_on_changed_adapter_without_killing(
         )
         assert reused.status_code == 200
         assert reused.json()["job_id"] == active_job_id
+    assert all(
+        kw.get("follow_redirects") is False and kw.get("trust_env") is False
+        for kw in health_get_kwargs
+    )
 
     # 显式切换不同版本 -> 409 Problem Details，绝不调 stop_job
     conflict = client.post(
@@ -148,11 +154,13 @@ def test_playground_start_returns_409_on_changed_adapter_without_killing(
     assert stop_calls == []
 
     # health 不可达（预热中）仍从 argv 回退比对 adapter
-    monkeypatch.setattr(
-        routes_playground.httpx,
-        "get",
-        lambda url, timeout=2.0: (_ for _ in ()).throw(httpx.ConnectError("warming")),
-    )
+    warming_kwargs: list[dict[str, Any]] = []
+
+    def _warming_get(url: str, timeout: float = 2.0, **kwargs: Any) -> httpx.Response:
+        warming_kwargs.append(dict(kwargs))
+        raise httpx.ConnectError("warming")
+
+    monkeypatch.setattr(routes_playground.httpx, "get", _warming_get)
     warming_conflict = client.post(
         "/api/projects/demo/playground/start",
         json={"adapter": "artifacts/adapters/exp-002"},
@@ -161,6 +169,10 @@ def test_playground_start_returns_409_on_changed_adapter_without_killing(
     assert warming_conflict.status_code == 409
     assert warming_conflict.json()["current_adapter"] == "artifacts/adapters/exp-001"
     assert stop_calls == []
+    assert all(
+        kw.get("follow_redirects") is False and kw.get("trust_env") is False
+        for kw in warming_kwargs
+    )
 
 
 def test_playground_r6_conflict_includes_blocking_job(
@@ -562,7 +574,13 @@ def test_playground_compare_stream_sequential_isolated_lanes_and_json_fallback(
             )
 
     sync_client = _SyncCompareClient()
-    monkeypatch.setattr(routes_playground.httpx, "Client", lambda timeout=60.0: sync_client)
+    sync_client_kwargs: list[dict[str, Any]] = []
+
+    def _sync_client_factory(**kwargs: Any) -> _SyncCompareClient:
+        sync_client_kwargs.append(dict(kwargs))
+        return sync_client
+
+    monkeypatch.setattr(routes_playground.httpx, "Client", _sync_client_factory)
     sync_resp = client.post(
         "/api/projects/demo/playground/compare",
         json={"prompt": "", "base_messages": base_msgs, "finetuned_messages": tuned_msgs},
@@ -570,6 +588,10 @@ def test_playground_compare_stream_sequential_isolated_lanes_and_json_fallback(
     assert sync_resp.status_code == 200
     assert sync_resp.json()["prompt"] == "第二问"
     assert sync_client.seen == [(False, base_msgs), (True, tuned_msgs)]
+    assert sync_client_kwargs and all(
+        kw.get("follow_redirects") is False and kw.get("trust_env") is False
+        for kw in sync_client_kwargs
+    )
 
 
 def test_playground_status_snippets_and_test_sample_symlink_guard(
@@ -591,10 +613,11 @@ def test_playground_status_snippets_and_test_sample_symlink_guard(
         headers={"Idempotency-Key": "pg-snip"},
     )
     port = started.json()["port"]
-    monkeypatch.setattr(
-        routes_playground.httpx,
-        "get",
-        lambda url, timeout=2.0: httpx.Response(
+    status_get_kwargs: list[dict[str, Any]] = []
+
+    def _status_get(url: str, timeout: float = 2.0, **kwargs: Any) -> httpx.Response:
+        status_get_kwargs.append(dict(kwargs))
+        return httpx.Response(
             200,
             json={
                 "status": "ok",
@@ -604,9 +627,14 @@ def test_playground_status_snippets_and_test_sample_symlink_guard(
                 "device": "cpu",
                 "idle_timeout_s": 900,
             },
-        ),
-    )
+        )
+
+    monkeypatch.setattr(routes_playground.httpx, "get", _status_get)
     status = client.get("/api/projects/demo/playground/status").json()
+    assert status_get_kwargs and all(
+        kw.get("follow_redirects") is False and kw.get("trust_env") is False
+        for kw in status_get_kwargs
+    )
     expected_url = f"http://127.0.0.1:{port}/v1/chat/completions"
     assert status["endpoint_url"] == expected_url
     assert expected_url in status["curl_snippet"]
@@ -650,3 +678,337 @@ def test_playground_status_snippets_and_test_sample_symlink_guard(
     test_file.symlink_to(outside_jsonl)
     sym_resp = client.get("/api/projects/demo/playground/test-sample")
     assert sym_resp.status_code == 422
+
+
+def _set_project_gpu(proj_dir: Path, gpu: str) -> None:
+    cfg = proj_dir / "project.yaml"
+    text = cfg.read_text(encoding="utf-8")
+    if "runtime:" in text:
+        updated = text.replace("gpu: all", f"gpu: {gpu}")
+    else:
+        updated = f"{text.rstrip()}\nruntime:\n  gpu: {gpu}\n"
+    cfg.write_text(updated, encoding="utf-8")
+
+
+def _insert_job(workspace: Path, project: str, kind: str, status: str) -> str:
+    job_id = jobs.next_id()
+    jobs.create_job(workspace, job_id, project, kind, kind, f"state/logs/{job_id}.log")
+    jobs.mark_running(workspace, job_id)
+    if status == "lost":
+        jobs.mark_lost(workspace, job_id, "远端失联")
+    return job_id
+
+
+def test_playground_lock_blocker_skips_remote_and_non_gpu_serve(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """外部持有 gpu-all 锁时跳过 train.remote（running/lost）与非 GPU serve.http。"""
+    new_project(workspace, "demo", "客服", None)
+    cpu_proj = new_project(workspace, "cpu-srv", "无卡服务", None)
+    _set_project_gpu(cpu_proj, "none")
+    new_project(workspace, "gpu-proj", "有卡工程", None)
+    client = TestClient(create_app(workspace))
+
+    monkeypatch.setattr(routes_playground.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(routes_playground.llamafactory, "has_gpu", lambda: True)
+    monkeypatch.setattr(
+        routes_playground, "_playground_lock_names", lambda proj, name: ("project-demo", "gpu-all")
+    )
+
+    with locks.acquire(workspace, ("gpu-all",)):
+        # 1. running / lost 的 train.remote 均不得被误报为本地 gpu-all 阻塞任务
+        remote_run = _insert_job(workspace, "gpu-proj", "train.remote", "running")
+        resp = client.post(
+            "/api/projects/demo/playground/start",
+            json={},
+            headers={"Idempotency-Key": "blk-remote-run"},
+        )
+        assert resp.status_code == 409
+        assert resp.json()["blocking_job"] is None
+        jobs.mark_finished(workspace, remote_run, 0)
+
+        remote_lost = _insert_job(workspace, "gpu-proj", "train.remote", "lost")
+        resp_lost = client.post(
+            "/api/projects/demo/playground/start",
+            json={},
+            headers={"Idempotency-Key": "blk-remote-lost"},
+        )
+        assert resp_lost.status_code == 409
+        assert resp_lost.json()["blocking_job"] is None
+
+        # 2. gpu: "none" 的 serve.http 也不得被误报
+        cpu_serve = _insert_job(workspace, "cpu-srv", "serve.http", "running")
+        resp_cpu = client.post(
+            "/api/projects/demo/playground/start",
+            json={},
+            headers={"Idempotency-Key": "blk-cpu-srv"},
+        )
+        assert resp_cpu.status_code == 409
+        assert resp_cpu.json()["blocking_job"] is None
+        jobs.mark_finished(workspace, remote_lost, 0)
+        jobs.mark_finished(workspace, cpu_serve, 0)
+
+        # 3. 真实本地训练不得被更新的 train.remote 或非 GPU serve.http 遮蔽
+        local_train = _insert_job(workspace, "gpu-proj", "train.llamafactory", "running")
+        newer_remote = _insert_job(workspace, "gpu-proj", "train.remote", "running")
+        newer_cpu_srv = _insert_job(workspace, "cpu-srv", "serve.http", "running")
+        shadow_resp = client.post(
+            "/api/projects/demo/playground/start",
+            json={},
+            headers={"Idempotency-Key": "blk-no-shadow"},
+        )
+        assert shadow_resp.status_code == 409
+        assert shadow_resp.json()["blocking_job"]["id"] == local_train
+        jobs.mark_finished(workspace, local_train, 0)
+        jobs.mark_finished(workspace, newer_remote, 0)
+        jobs.mark_finished(workspace, newer_cpu_srv, 0)
+
+        # 4. Linux+CUDA 下持有 gpu-all 的 serve.http 仍准确命中
+        gpu_serve = _insert_job(workspace, "gpu-proj", "serve.http", "running")
+        srv_resp = client.post(
+            "/api/projects/demo/playground/start",
+            json={},
+            headers={"Idempotency-Key": "blk-gpu-srv"},
+        )
+        assert srv_resp.status_code == 409
+        assert srv_resp.json()["blocking_job"]["id"] == gpu_serve
+        jobs.mark_finished(workspace, gpu_serve, 0)
+
+        # 5. 缺失 project.yaml 的活跃任务安全跳过，不抛 500
+        ghost_id = _insert_job(workspace, "ghost-missing-proj", "train.llamafactory", "running")
+        ghost_resp = client.post(
+            "/api/projects/demo/playground/start",
+            json={},
+            headers={"Idempotency-Key": "blk-ghost"},
+        )
+        assert ghost_resp.status_code == 409
+        assert ghost_resp.json()["blocking_job"] is None
+        jobs.mark_finished(workspace, ghost_id, 0)
+
+
+def test_playground_start_toctou_concurrent_and_unreachable_reuse_adapter(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """start_detached 的并发异常转 409+blocking_job；/health 不可达复用时沿用任务 --adapter。"""
+    proj_dir = new_project(workspace, "demo", "客服", None)
+    new_project(workspace, "other", "其他", None)
+    _make_adapter(proj_dir, "exp-001")
+    client = TestClient(create_app(workspace))
+
+    # 1. TOCTOU: pre-check 放行，但 start_detached 抛 gpu-all 冲突 -> 409 + blocking_job
+    other_train = _insert_job(workspace, "other", "train.llamafactory", "running")
+
+    def _race_gpu(*args: Any, **kwargs: Any) -> jobs.Job:
+        raise FtwError("资源被占用：gpu-all", code=EXIT_CONCURRENT, hint="忙")
+
+    monkeypatch.setattr(app_module.service, "start_detached", _race_gpu)
+    toctou_resp = client.post(
+        "/api/projects/demo/playground/start",
+        json={},
+        headers={"Idempotency-Key": "toctou-gpu"},
+    )
+    assert toctou_resp.status_code == 409
+    assert toctou_resp.json()["code"] == EXIT_CONCURRENT
+    assert toctou_resp.json()["blocking_job"]["id"] == other_train
+    jobs.mark_finished(workspace, other_train, 0)
+
+    # 2. TOCTOU: start_detached 抛 reject_concurrent 同工程冲突 -> 409 + blocking_job
+    demo_train = _insert_job(workspace, "demo", "train.llamafactory", "running")
+    monkeypatch.setattr(routes_playground.runner, "reject_concurrent", lambda *a, **kw: None)
+
+    def _race_same(*args: Any, **kwargs: Any) -> jobs.Job:
+        raise FtwError(
+            f"同工程已有 run 在跑：{demo_train}（train.llamafactory）",
+            code=EXIT_CONCURRENT,
+        )
+
+    monkeypatch.setattr(app_module.service, "start_detached", _race_same)
+    same_toctou = client.post(
+        "/api/projects/demo/playground/start",
+        json={},
+        headers={"Idempotency-Key": "toctou-same"},
+    )
+    assert same_toctou.status_code == 409
+    assert same_toctou.json()["blocking_job"]["id"] == demo_train
+    jobs.mark_finished(workspace, demo_train, 0)
+
+    # 3. 200 复用且 /health 不可达时返回任务 --adapter（exp-001），而非 newest_adapter（exp-002）
+    monkeypatch.setattr(app_module.service, "start_detached", _fake_start)
+    started = client.post(
+        "/api/projects/demo/playground/start",
+        json={"adapter": "artifacts/adapters/exp-001"},
+        headers={"Idempotency-Key": "reuse-start"},
+    )
+    assert started.status_code == 202
+    _make_adapter(proj_dir, "exp-002")
+
+    def _down(*args: Any, **kwargs: Any) -> httpx.Response:
+        raise httpx.ConnectError("warming")
+
+    monkeypatch.setattr(routes_playground.httpx, "get", _down)
+    for idx, adapter in enumerate(("", "artifacts/adapters/exp-001")):
+        reused = client.post(
+            "/api/projects/demo/playground/start",
+            json={"adapter": adapter},
+            headers={"Idempotency-Key": f"reuse-down-{idx}"},
+        )
+        assert reused.status_code == 200
+        assert reused.json()["adapter_path"] == "artifacts/adapters/exp-001"
+
+
+def test_playground_compare_edge_cases_and_eof(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """覆盖 64+system 超限、extra=forbid、无 [DONE] EOF 转 lane_error 与无 adapter 仅 finetuned。"""
+    new_project(workspace, "demo", "客服", None)
+    monkeypatch.setattr(app_module.service, "start_detached", _fake_start)
+    client = TestClient(create_app(workspace))
+    assert (
+        client.post(
+            "/api/projects/demo/playground/start",
+            json={},
+            headers={"Idempotency-Key": "edge-start"},
+        ).status_code
+        == 202
+    )
+
+    # 1. PlaygroundMessage extra="forbid" -> 422
+    extra_resp = client.post(
+        "/api/projects/demo/playground/compare/stream",
+        json={"messages": [{"role": "user", "content": "hi", "extra": "nope"}]},
+    )
+    assert extra_resp.status_code == 422
+
+    # 2. 64 条消息 + non-empty system（无现有 system）-> 422 Problem Details
+    msgs_64 = [{"role": "user", "content": f"q{i}"} for i in range(64)]
+    for path in (
+        "/api/projects/demo/playground/compare/stream",
+        "/api/projects/demo/playground/compare",
+    ):
+        over = client.post(path, json={"system": "你是客服", "messages": msgs_64})
+        assert over.status_code == 422
+        assert "application/json" in over.headers["content-type"]
+
+    # 3. 63 条消息 + system（拼接后恰 64）以及已有 system 的 64 条消息均放行
+    ok_health = httpx.Response(200, json={"status": "ok", "adapter": True, "device": "cpu"})
+    ok_factory = _SequentialClientFactory(
+        health_resp=ok_health,
+        stream_responses={
+            False: _FakeStreamResp(lines=["data: [DONE]"]),
+            True: _FakeStreamResp(lines=["data: [DONE]"]),
+        },
+        events=[],
+        payloads=[],
+        client_kwargs=[],
+    )
+    monkeypatch.setattr(routes_playground.httpx, "Client", ok_factory)
+    msgs_63 = [{"role": "user", "content": f"q{i}"} for i in range(63)]
+    assert (
+        client.post(
+            "/api/projects/demo/playground/compare/stream",
+            json={"system": "你是客服", "messages": msgs_63},
+        ).status_code
+        == 200
+    )
+    msgs_64_sys = [{"role": "system", "content": "已有"}, *msgs_63]
+    assert (
+        client.post(
+            "/api/projects/demo/playground/compare/stream",
+            json={"system": "忽略", "messages": msgs_64_sys},
+        ).status_code
+        == 200
+    )
+
+    # 4. 上游 SSE 提前 EOF（未收到 [DONE]）-> 发 lane_error 而非 lane_done
+    eof_factory = _SequentialClientFactory(
+        health_resp=ok_health,
+        stream_responses={
+            False: _FakeStreamResp(
+                lines=['data: {"mode":"base","choices":[{"delta":{"content":"半截"}}]}']
+            ),
+            True: _FakeStreamResp(lines=["data: [DONE]"]),
+        },
+        events=[],
+        payloads=[],
+        client_kwargs=[],
+    )
+    monkeypatch.setattr(routes_playground.httpx, "Client", eof_factory)
+    eof_resp = client.post(
+        "/api/projects/demo/playground/compare/stream", json={"prompt": "你好"}
+    )
+    eof_sse = _parse_sse(eof_resp.text)
+    assert [e["type"] for e in eof_sse] == [
+        "meta",
+        "lane_start",
+        "delta",
+        "lane_error",
+        "lane_start",
+        "lane_done",
+        "done",
+    ]
+    assert eof_sse[3]["lane"] == "base"
+    assert "中断" in eof_sse[3]["message"]
+
+    # 5. has_adapter=False 且仅提供 finetuned_messages -> 422 Problem Details
+    no_adapter_health = httpx.Response(
+        200, json={"status": "ok", "adapter": False, "device": "cpu"}
+    )
+    no_adapter_factory = _SequentialClientFactory(
+        health_resp=no_adapter_health,
+        stream_responses={},
+        events=[],
+        payloads=[],
+        client_kwargs=[],
+    )
+    monkeypatch.setattr(routes_playground.httpx, "Client", no_adapter_factory)
+    ft_only_stream = client.post(
+        "/api/projects/demo/playground/compare/stream",
+        json={"prompt": "", "finetuned_messages": [{"role": "user", "content": "你好"}]},
+    )
+    assert ft_only_stream.status_code == 422
+    assert "application/json" in ft_only_stream.headers["content-type"]
+
+    ft_only_sync = client.post(
+        "/api/projects/demo/playground/compare",
+        json={"prompt": "", "finetuned_messages": [{"role": "user", "content": "你好"}]},
+    )
+    assert ft_only_sync.status_code == 422
+    assert "application/json" in ft_only_sync.headers["content-type"]
+
+
+def test_pick_test_sample_bounds_single_line_read(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """无换行超大单行不得被无界读入内存，须按 MAX_TEST_SAMPLE_BYTES - bytes_read + 1 限读。"""
+    big_file = workspace / "huge.jsonl"
+    big_file.write_bytes(b"a" * 500)
+    monkeypatch.setattr(routes_playground, "MAX_TEST_SAMPLE_BYTES", 64)
+    seen_sizes: list[int] = []
+    real_open = Path.open
+
+    class _BoundedReader:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __enter__(self) -> _BoundedReader:
+            return self
+
+        def __exit__(self, *args: object) -> bool:
+            self._inner.close()
+            return False
+
+        def readline(self, size: int = -1) -> Any:
+            seen_sizes.append(size)
+            return self._inner.readline(size)
+
+        def __iter__(self) -> Any:
+            raise AssertionError("must not iterate unbounded lines")
+
+    def _wrapped_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(self, mode, *args, **kwargs)
+        return _BoundedReader(handle) if self == big_file else handle
+
+    monkeypatch.setattr(Path, "open", _wrapped_open)
+    assert routes_playground._pick_test_sample(big_file) is None
+    assert seen_sizes == [65]
+

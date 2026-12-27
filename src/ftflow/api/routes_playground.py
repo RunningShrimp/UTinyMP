@@ -49,6 +49,7 @@ COMPARE_TIMEOUT_S = 60.0
 TEST_SAMPLE_REL_PATH = Path("datasets/validated/test.jsonl")
 VALID_MESSAGE_ROLES = frozenset({"system", "user", "assistant"})
 SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+_UNPROBED: Any = object()
 
 
 class PlaygroundStartRequest(BaseModel):
@@ -165,13 +166,7 @@ def _job_idle_timeout(job: jobs.Job) -> int:
     return DEFAULT_IDLE_TIMEOUT_S
 
 
-def _probe_serve_health(port: int) -> dict[str, Any] | None:
-    """探测本地回环试聊子进程 /health；连接失败视为启动中，绝不抛 500。"""
-    url = f"http://{runner.SERVE_HOST}:{port}/health"
-    try:
-        resp = httpx.get(url, timeout=HEALTH_TIMEOUT_S)
-    except httpx.HTTPError:
-        return None
+def _parse_health_response(resp: httpx.Response) -> dict[str, Any] | None:
     if resp.status_code != 200:
         return None
     try:
@@ -179,6 +174,18 @@ def _probe_serve_health(port: int) -> dict[str, Any] | None:
     except ValueError:
         return None
     return data if isinstance(data, dict) else None
+
+
+def _probe_serve_health(port: int) -> dict[str, Any] | None:
+    """探测本地回环试聊子进程 /health；禁重定向与环境代理，失败返回 None。"""
+    url = f"http://{runner.SERVE_HOST}:{port}/health"
+    try:
+        resp = httpx.get(
+            url, timeout=HEALTH_TIMEOUT_S, follow_redirects=False, trust_env=False
+        )
+    except httpx.HTTPError:
+        return None
+    return _parse_health_response(resp)
 
 
 def _probe_stream_health(base_url: str) -> dict[str, Any] | None:
@@ -190,13 +197,7 @@ def _probe_stream_health(base_url: str) -> dict[str, Any] | None:
             resp = client.get(f"{base_url}/health", timeout=HEALTH_TIMEOUT_S)
     except httpx.HTTPError:
         return None
-    if resp.status_code != 200:
-        return None
-    try:
-        data = resp.json()
-    except ValueError:
-        return None
-    return data if isinstance(data, dict) else None
+    return _parse_health_response(resp)
 
 
 def _normalize_adapter_str(raw: str | None) -> str | None:
@@ -263,11 +264,28 @@ def _playground_lock_names(proj_dir: Path, name: str) -> tuple[str, ...]:
     return tuple(resources)
 
 
+def _job_lock_resources(root: Path, job: jobs.Job) -> tuple[str, ...]:
+    proj_dir = root / "projects" / job.project
+    try:
+        resolved = paths.assert_no_symlink_chain(proj_dir / "project.yaml", root)
+        if not resolved.is_file():
+            return ()
+        gpu = runner.runtime_settings(proj_dir).gpu
+    except (FtwError, OSError, ValueError):
+        return ()
+    return runner.lock_resources(job.kind, job.project, gpu)
+
+
 def _find_lock_blocker(root: Path, name: str, message: str) -> jobs.Job | None:
-    if f"project-{name}" in message:
+    contended = message.split("：", 1)[1].strip() if "：" in message else ""
+    if "同工程已有 run 在跑" in message or contended == runner.project_lock(name):
         return jobs.running_job(root, name)
+    if not contended.startswith("gpu-"):
+        return None
     for job in jobs.active_jobs(root):
-        if runner.is_gpu_kind(job.kind) or job.kind == runner.KIND_SERVE:
+        if service.is_remote_job(job):
+            continue
+        if contended in _job_lock_resources(root, job):
             return job
     return None
 
@@ -334,15 +352,11 @@ def _active_start_payload(
     job: jobs.Job,
     *,
     replayed: bool,
-    health: dict[str, Any] | None = None,
+    health: Any = _UNPROBED,
 ) -> dict[str, Any]:
     port = _job_port(job)
-    probed = health if health is not None else (_probe_serve_health(port) if port else None)
-    adapter_path = (
-        probed.get("adapter_path")
-        if isinstance(probed, dict) and probed.get("adapter_path")
-        else (runner.newest_adapter(proj_dir) or None)
-    )
+    probed = (_probe_serve_health(port) if port else None) if health is _UNPROBED else health
+    adapter_path = _active_serve_adapter(proj_dir, job, probed)
     idle_timeout = (
         int(probed["idle_timeout_s"])
         if isinstance(probed, dict) and isinstance(probed.get("idle_timeout_s"), int)
@@ -366,16 +380,9 @@ def _check_active_start(
     """统一复用/冲突规则：空 adapter 或相同版本复用 200；显式不同版本 409 不杀进程。"""
     port = _job_port(active)
     health = _probe_serve_health(port) if port is not None else None
-    if not req.adapter.strip():
-        return JSONResponse(
-            status_code=200,
-            content=_active_start_payload(
-                proj_dir, proj_dir.name, active, replayed=False, health=health
-            ),
-        )
-    requested = _resolve_adapter_path(proj_dir, req.adapter)
-    current = _active_serve_adapter(proj_dir, active, health)
-    if requested == current:
+    requested = _resolve_adapter_path(proj_dir, req.adapter) if req.adapter.strip() else None
+    current = _active_serve_adapter(proj_dir, active, health) if requested is not None else None
+    if not req.adapter.strip() or requested == current:
         return JSONResponse(
             status_code=200,
             content=_active_start_payload(
@@ -420,7 +427,12 @@ def _launch_serve_job(
     if req.adapter.strip() and adapter_path:
         argv.extend(["--adapter", adapter_path])
         command += f" --adapter {adapter_path}"
-    job = service.start_detached(root, name, kind, command, argv=argv, port=port)
+    try:
+        job = service.start_detached(root, name, kind, command, argv=argv, port=port)
+    except FtwError as exc:
+        if exc.code == EXIT_CONCURRENT:
+            raise _ConcurrentConflict(exc, _find_lock_blocker(root, name, exc.message)) from exc
+        raise
     return job, port, adapter_path
 
 
@@ -446,6 +458,11 @@ def _normalize_messages(
 def _prepend_system(msgs: list[dict[str, str]], system_text: str) -> list[dict[str, str]]:
     if not msgs or not system_text or any(m["role"] == "system" for m in msgs):
         return msgs
+    if len(msgs) >= MAX_COMPARE_MESSAGES:
+        raise FtwError(
+            f"拼接 system 消息后消息数超过上限 {MAX_COMPARE_MESSAGES}",
+            code=EXIT_CONFIG,
+        )
     return [{"role": "system", "content": system_text}, *msgs]
 
 
@@ -522,12 +539,14 @@ def _consume_upstream_sse(
     root: Path, resp: httpx.Response, req: _LaneRequest, started: float
 ) -> Iterator[str]:
     mode = "finetuned" if req.use_adapter else "base"
+    saw_done = False
     for line in resp.iter_lines():
         text = line.strip()
         if not text.startswith("data:"):
             continue
         raw = text[5:].strip()
         if raw == "[DONE]":
+            saw_done = True
             break
         try:
             data = json.loads(raw)
@@ -549,6 +568,9 @@ def _consume_upstream_sse(
             piece = delta.get("content") if isinstance(delta, dict) else None
             if isinstance(piece, str) and piece:
                 yield sse_frame({"type": "delta", "lane": req.lane, "text": piece})
+    if not saw_done:
+        yield _lane_error(root, req.lane, "上游流意外中断（未收到完成标记）")
+        return
     latency_ms = round((time.monotonic() - started) * 1000.0, 1)
     yield sse_frame({"type": "lane_done", "lane": req.lane, "mode": mode, "latency_ms": latency_ms})
 
@@ -649,12 +671,15 @@ def _pick_test_sample(test_path: Path) -> dict[str, Any] | None:
     chosen: dict[str, Any] | None = None
     seen = 0
     bytes_read = 0
-    with test_path.open("r", encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            bytes_read += len(line.encode("utf-8"))
+    with test_path.open("rb") as handle:
+        while bytes_read < MAX_TEST_SAMPLE_BYTES:
+            raw_line = handle.readline(MAX_TEST_SAMPLE_BYTES - bytes_read + 1)
+            if not raw_line:
+                break
+            bytes_read += len(raw_line)
             if bytes_read > MAX_TEST_SAMPLE_BYTES:
                 break
-            stripped = line.strip()
+            stripped = raw_line.decode("utf-8", errors="replace").strip()
             if not stripped:
                 continue
             try:
@@ -813,9 +838,9 @@ def _stream_compare_events(
     yield sse_frame({"type": "done"})
 
 
-def _handle_compare_stream(
+def _prepare_compare(
     root: Path, name: str, payload: PlaygroundCompareRequest, request: Request
-) -> Any:
+) -> tuple[_ComparePlan, str] | JSONResponse:
     project_dir(root, name)
     try:
         plan = _resolve_compare_plan(payload)
@@ -827,18 +852,31 @@ def _handle_compare_stream(
         return problem_response(
             request, 409, "试聊服务尚未启动，请先调用 /playground/start 启动试聊"
         )
-    base_url = f"http://{runner.SERVE_HOST}:{port}"
+    return plan, f"http://{runner.SERVE_HOST}:{port}"
+
+
+def _handle_compare_stream(
+    root: Path, name: str, payload: PlaygroundCompareRequest, request: Request
+) -> Any:
+    prepared = _prepare_compare(root, name, payload, request)
+    if isinstance(prepared, JSONResponse):
+        return prepared
+    plan, base_url = prepared
     health = _probe_stream_health(base_url)
     if health is None:
         return problem_response(request, 503, "试聊服务尚未就绪，请稍后重试")
     has_adapter = bool(health.get("adapter"))
+    lanes = _build_compare_lanes(base_url, plan, payload, has_adapter)
+    if not lanes:
+        return problem_response(
+            request, 422, "当前服务未加载 adapter，无法仅对比 finetuned_messages"
+        )
     meta = {
         "type": "meta",
         "prompt": plan.prompt,
         "has_adapter": has_adapter,
         "device": health.get("device"),
     }
-    lanes = _build_compare_lanes(base_url, plan, payload, has_adapter)
     return StreamingResponse(
         _stream_compare_events(root, meta, lanes),
         media_type="text/event-stream",
@@ -849,27 +887,25 @@ def _handle_compare_stream(
 def _handle_compare(
     root: Path, name: str, payload: PlaygroundCompareRequest, request: Request
 ) -> JSONResponse:
-    project_dir(root, name)
+    prepared = _prepare_compare(root, name, payload, request)
+    if isinstance(prepared, JSONResponse):
+        return prepared
+    plan, base_url = prepared
     try:
-        plan = _resolve_compare_plan(payload)
-    except FtwError as exc:
-        return ftw_problem_response(root, request, exc)
-    active = _active_serve_job(root, name)
-    port = _job_port(active) if active is not None else None
-    if active is None or port is None:
-        return problem_response(
-            request, 409, "试聊服务尚未启动，请先调用 /playground/start 启动试聊"
-        )
-    base_url = f"http://{runner.SERVE_HOST}:{port}"
-    try:
-        with httpx.Client(timeout=COMPARE_TIMEOUT_S) as client:
+        with httpx.Client(
+            timeout=COMPARE_TIMEOUT_S, follow_redirects=False, trust_env=False
+        ) as client:
             health_resp = client.get(f"{base_url}/health", timeout=HEALTH_TIMEOUT_S)
-            if health_resp.status_code != 200:
+            health_data = _parse_health_response(health_resp)
+            if health_data is None:
                 return problem_response(request, 503, "试聊服务尚未就绪，请稍后重试")
-            health_data = health_resp.json()
-            has_adapter = bool(isinstance(health_data, dict) and health_data.get("adapter"))
-            device = health_data.get("device") if isinstance(health_data, dict) else None
+            has_adapter = bool(health_data.get("adapter"))
+            device = health_data.get("device")
             lanes = _build_compare_lanes(base_url, plan, payload, has_adapter)
+            if not lanes:
+                return problem_response(
+                    request, 422, "当前服务未加载 adapter，无法仅对比 finetuned_messages"
+                )
             results: dict[str, dict[str, Any] | None] = {"base": None, "finetuned": None}
             for lane_req in lanes:
                 ans = _call_completion(client, lane_req)

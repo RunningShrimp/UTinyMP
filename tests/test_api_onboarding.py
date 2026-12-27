@@ -486,7 +486,7 @@ def test_req_ux_002_playground_lifecycle_compare_and_r6_mutex(
     monkeypatch.setattr(
         routes_playground.httpx,
         "get",
-        lambda url, timeout=2.0: httpx.Response(
+        lambda url, timeout=2.0, **kwargs: httpx.Response(
             200,
             json={
                 "status": "ok",
@@ -510,7 +510,7 @@ def test_req_ux_002_playground_lifecycle_compare_and_r6_mutex(
     monkeypatch.setattr(
         routes_playground.httpx,
         "Client",
-        lambda timeout=60.0: _FakeServeClient(has_adapter=True, calls=calls),
+        lambda timeout=60.0, **kwargs: _FakeServeClient(has_adapter=True, calls=calls),
     )
     compared = client.post(
         "/api/projects/demo/playground/compare",
@@ -531,7 +531,7 @@ def test_req_ux_002_playground_lifecycle_compare_and_r6_mutex(
     monkeypatch.setattr(
         routes_playground.httpx,
         "Client",
-        lambda timeout=60.0: _FakeServeClient(has_adapter=False, calls=base_only_calls),
+        lambda timeout=60.0, **kwargs: _FakeServeClient(has_adapter=False, calls=base_only_calls),
     )
     base_only = client.post(
         "/api/projects/demo/playground/compare",
