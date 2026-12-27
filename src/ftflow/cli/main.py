@@ -2116,7 +2116,7 @@ def _cmd_remote(args: argparse.Namespace) -> int:
         return EXIT_OK
     if args.action == "test":
         remote.ensure_host_key(root, args.alias, accept_new=bool(args.accept_new_host_key))
-        result = remote.probe(root, args.alias)
+        result = remote.probe(root, args.alias, with_hardware=True)
         lines = [f"{result['alias']}  {result['host']}  {result['system']}",
                  f"python：{result['python']}",
                  f"GPU 工具：{result['gpu'] or '无'}；"

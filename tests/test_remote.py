@@ -334,7 +334,7 @@ def test_deploy_installs_handshakes_and_starts(
     # 回归：agent 端口不能覆盖 SSH 端口，否则下一次 ssh 会连到 HTTP 端口上。
     assert record["port"] == 22 and record["agent_port"] == 41234
     joined = "\n".join(" ".join(call) for call in fake.calls)
-    assert "scp" in joined and "~/.ftflow/agent/src/" in joined
+    assert "scp" in joined and "~/.ftflow/agent/src.new/" in joined
     assert "nohup" in joined and "--serve" in joined
 
 
@@ -1396,3 +1396,791 @@ def test_ssh_options_include_control_master_and_token_auth_scripts(
         assert "agent.token" in cmd
         assert "Authorization" in cmd
         assert "Bearer" in cmd
+
+
+# ---------------------------------------------------------------------------
+# M3-A Task 2：SSH 解析与注入防护、指纹抓包修复、PTY 公钥引导、探针与原子升级
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            "ssh -p 2222 root@connect.westb.seetacloud.com",
+            {"host": "connect.westb.seetacloud.com", "user": "root", "port": 2222, "key": None},
+        ),
+        (
+            "ssh -p 22022 -i ~/.ssh/id_ed25519 ubuntu@2001:db8::1",
+            {
+                "host": "2001:db8::1",
+                "user": "ubuntu",
+                "port": 22022,
+                "key": str(Path("~/.ssh/id_ed25519").expanduser()),
+            },
+        ),
+        (
+            "root@10.0.0.5",
+            {"host": "10.0.0.5", "user": "root", "port": 22, "key": None},
+        ),
+        (
+            "-i /keys/gpu_key -p 65535 _ops-1.a@my-node.example",
+            {"host": "my-node.example", "user": "_ops-1.a", "port": 65535, "key": "/keys/gpu_key"},
+        ),
+    ],
+)
+def test_parse_ssh_command_accepts_valid_forms(raw: str, expected: dict[str, object]) -> None:
+    assert remote.parse_ssh_command(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "ssh",
+        "ssh -p 22",
+        "ssh root@",
+        "ssh @10.0.0.5",
+        "ssh 10.0.0.5",
+        "ssh -p 22 -p 2222 root@10.0.0.5",
+        "ssh -i /a -i /b root@10.0.0.5",
+        "ssh root@[::1]",
+        "ssh -p 22 -o ProxyCommand=id root@10.0.0.5",
+        "ssh -L 8080:localhost:80 root@10.0.0.5",
+        "ssh -R 8080:localhost:80 root@10.0.0.5",
+        "ssh -D 1080 root@10.0.0.5",
+        "ssh -J hop root@10.0.0.5",
+        "ssh -F /tmp/cfg root@10.0.0.5",
+        "ssh -- root@10.0.0.5",
+        "ssh -p2222 root@10.0.0.5",
+        "ssh -p 0 root@10.0.0.5",
+        "ssh -p 65536 root@10.0.0.5",
+        "ssh -p abc root@10.0.0.5",
+        "ssh -p -1 root@10.0.0.5",
+        "ssh -user@10.0.0.5",
+        "ssh root@-host",
+        "ssh root@10.0.0.5; id",
+        "ssh root@10.0.0.5 | cat",
+        "ssh root@10.0.0.5 && ls",
+        "ssh $(id)@10.0.0.5",
+        "ssh `id`@10.0.0.5",
+        "ssh root@10.0.0.5 > /tmp/x",
+        "ssh root@10.0.0.5 < /tmp/x",
+        "ssh 'root@10.0.0.5'",
+        'ssh "root@10.0.0.5"',
+        "ssh root\\@10.0.0.5",
+        "ssh root@{a,b}",
+        "ssh root@10.0.0.5 (x)",
+        "ssh root@10.0.0.5\nrm -rf /",
+        "ssh root@10.0.0.5\r",
+        "ssh root@10.0.0.5\x00",
+        "ssh -i ../secret root@10.0.0.5",
+        "ssh -i ~/../secret root@10.0.0.5",
+        "ssh -i -foo root@10.0.0.5",
+        "ssh -i /a\x00b root@10.0.0.5",
+        "ssh root@10.0.0.5 uname",
+        "ssh root@a@b",
+        "ssh " + "a" * 33 + "@10.0.0.5",
+        "ssh root@" + "a" * 254,
+    ],
+)
+def test_parse_ssh_command_rejects_injection_and_bad_forms(raw: str) -> None:
+    with pytest.raises(FtwError) as caught:
+        remote.parse_ssh_command(raw)
+    assert caught.value.code == remote.EXIT_CONFIG
+
+
+@pytest.mark.parametrize(
+    ("host", "user", "key"),
+    [
+        ("-bad", "root", None),
+        ("[::1]", "root", None),
+        ("10.0.0.5;id", "root", None),
+        ("10.0.0.5\n", "root", None),
+        ("10.0.0.5 bad", "root", None),
+        ("a" * 254, "root", None),
+        ("10.0.0.5", "-bad", None),
+        ("10.0.0.5", "a;b", None),
+        ("10.0.0.5", "a\nb", None),
+        ("10.0.0.5", "", None),
+        ("10.0.0.5", "a" * 33, None),
+        ("10.0.0.5", "root", "-bad"),
+        ("10.0.0.5", "root", "../id_ed25519"),
+        ("10.0.0.5", "root", "~/../id_ed25519"),
+        ("10.0.0.5", "root", "/a\x00b"),
+        ("10.0.0.5", "root", "/a\nb"),
+    ],
+)
+def test_add_remote_enforces_validation_parity(
+    workspace: Path, host: str, user: str, key: str | None
+) -> None:
+    with pytest.raises(FtwError) as caught:
+        remote.add_remote(workspace, "bad", host, user=user, key=key)
+    assert caught.value.code == remote.EXIT_CONFIG
+
+
+def test_add_remote_accepts_unbracketed_ipv6(workspace: Path) -> None:
+    record = remote.add_remote(workspace, "v6", "2001:db8::1", user="ubuntu", port=22022)
+    assert record["host"] == "2001:db8::1"
+
+
+def test_ssh_options_sets_hash_known_hosts_no(tmp_path: Path) -> None:
+    assert "HashKnownHosts=no" in remote._ssh_options(accept_new=True)
+    assert "HashKnownHosts=no" in remote._ssh_options(known_hosts=tmp_path / "kh")
+
+
+def test_capture_host_key_returns_fingerprint_on_auth_exit_255(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote.add_remote(workspace, "pw", "10.0.0.5", "root", 22022)
+    known = tmp_path / "known_hosts"
+    monkeypatch.setattr(remote, "_known_hosts_path", lambda: known)
+    line = f"[10.0.0.5]:22022 {KEY_LINE.split(' ', 1)[1]}"
+
+    def fake_run(argv, timeout=None):
+        opts = _options(argv)
+        assert "HashKnownHosts=no" in opts
+        kh_opt = next(opt for opt in opts if opt.startswith("UserKnownHostsFile="))
+        Path(kh_opt.split("=", 1)[1]).write_text(line + "\n", encoding="utf-8")
+        return SimpleNamespace(
+            returncode=255, stdout="", stderr="root@10.0.0.5: Permission denied (password).\n"
+        )
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    fp, captured = remote._capture_host_key_entry(remote.get_remote(workspace, "pw"))
+    assert fp == remote.fingerprint_of(line)
+    assert captured == line
+    with pytest.raises(FtwError) as caught:
+        remote.ensure_host_key(workspace, "pw", accept_new=False)
+    assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+    assert remote.HOST_KEY_CONFIRM_PREFIX in caught.value.message
+    assert fp in caught.value.message
+
+
+def test_capture_host_key_without_key_keeps_exit_13(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(remote, "_known_hosts_path", lambda: tmp_path / "known_hosts")
+
+    def fake_run(argv, timeout=None):
+        return SimpleNamespace(returncode=255, stdout="", stderr="ssh: connect refused\n")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    with pytest.raises(FtwError) as caught:
+        remote._capture_host_key_entry({"host": "10.0.0.5", "user": "root", "port": 22})
+    assert caught.value.code == remote.EXIT_REMOTE_UNREACHABLE
+
+
+def _make_fake_pty_popen(
+    prompts: list[bytes],
+    *,
+    final_rc: int = 0,
+    echo_back: bytes = b"",
+    recorder: dict[str, object],
+):
+    """基于真实 os.pipe/pty slave 的轻量假 Popen：验证单次密码状态机与硬化选项。"""
+    import os
+    import threading
+
+    class FakePopen:
+        def __init__(self, argv, **kwargs):
+            self.argv = argv
+            self.kwargs = kwargs
+            self.pid = 999999
+            self.returncode: int | None = None
+            recorder["argv"] = list(argv)
+            recorder["kwargs"] = dict(kwargs)
+            self._slave_fd = os.dup(kwargs["stdin"])
+            self._received = bytearray()
+            recorder["received"] = self._received
+            self._thread = threading.Thread(target=self._drive, daemon=True)
+            self._thread.start()
+
+        def _drive(self) -> None:
+            for idx, prompt in enumerate(prompts):
+                try:
+                    os.write(self._slave_fd, prompt)
+                except OSError:
+                    break
+                if idx < len(prompts):
+                    try:
+                        chunk = os.read(self._slave_fd, 4096)
+                        self._received.extend(chunk)
+                    except OSError:
+                        break
+            if echo_back:
+                try:
+                    os.write(self._slave_fd, echo_back)
+                except OSError:
+                    pass
+            self.returncode = final_rc
+            os.close(self._slave_fd)
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._thread.join(timeout=1.0)
+            if self.returncode is None:
+                self.returncode = -15
+            return self.returncode
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    return FakePopen
+
+
+def _setup_bootstrap_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    known = fake_home / ".ftflow" / "known_hosts"
+    monkeypatch.setattr(remote, "_known_hosts_path", lambda: known)
+    return fake_home
+
+
+def test_bootstrap_public_key_openpty_state_machine_verify_first_and_scrub(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import pty
+    import subprocess
+
+    fake_home = _setup_bootstrap_home(tmp_path, monkeypatch)
+    remote.add_remote(workspace, "cloud", "10.0.0.5", "root", 22)
+    secret = "S3cr3t!Pw-DoNotLeak"
+    pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyMaterialForUnitTest ftflow"
+
+    # 1. 未确认指纹前直接拒绝，绝不生成密钥或打开 PTY。
+    def fail_if_called(*args, **kwargs):  # pragma: no cover - 不应被调用
+        raise AssertionError("指纹未确认前不应调用 keygen 或 openpty")
+
+    monkeypatch.setattr(pty, "openpty", fail_if_called)
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: _write_kh_and_exit(argv, KEY_LINE, rc=255),
+    )
+    with pytest.raises(FtwError) as unconfirmed:
+        remote.bootstrap_public_key(workspace, "cloud", secret, accept_new_host_key=False)
+    assert unconfirmed.value.code == remote.EXIT_REMOTE_VERIFY
+    assert secret not in unconfirmed.value.message
+
+    # 2. 坏密码直接拒且不回显。
+    for bad_pw in ("", "a\nb", "a\rb", "a\x00b"):
+        with pytest.raises(FtwError) as bad:
+            remote.bootstrap_public_key(workspace, "cloud", bad_pw)
+        assert bad.value.code == remote.EXIT_CONFIG
+        if bad_pw:
+            assert bad_pw not in bad.value.message
+
+    # 3. 正常引导：生成密钥（0700/0600/0644）、硬化选项、单次发送、先验免密再落盘 key。
+    real_openpty = os.openpty
+    openpty_calls = 0
+
+    def spy_openpty():
+        nonlocal openpty_calls
+        openpty_calls += 1
+        return real_openpty()
+
+    monkeypatch.setattr(pty, "openpty", spy_openpty)
+    monkeypatch.setattr(
+        pty, "fork", lambda: (_ for _ in ()).throw(AssertionError("禁止调用 pty.fork"))
+    )
+    keygen_calls: list[list[str]] = []
+    real_sub_run = subprocess.run
+
+    def fake_sub_run(argv, **kwargs):
+        if argv[0] == "ssh-keygen":
+            keygen_calls.append(list(argv))
+            out_path = Path(argv[argv.index("-f") + 1])
+            out_path.write_text("PRIVATE-KEY-PLACEHOLDER\n", encoding="utf-8")
+            out_path.with_suffix(".pub").write_text(pubkey + "\n", encoding="utf-8")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return real_sub_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_sub_run)
+    recorder: dict[str, object] = {}
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _make_fake_pty_popen([b"root@10.0.0.5's password: "], final_rc=0, recorder=recorder),
+    )
+    verify_calls: list[list[str]] = []
+
+    def fake_ssh_run(argv, timeout=None):
+        opts = _options(argv)
+        if "StrictHostKeyChecking=accept-new" in opts:
+            return _write_kh_and_exit(argv, KEY_LINE, rc=255)
+        verify_calls.append(list(argv))
+        assert "BatchMode=yes" in opts
+        assert "-i" in argv
+        assert argv[argv.index("-i") + 1] == str(fake_home / ".ftflow" / "id_ed25519")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_ssh_run)
+    result = remote.bootstrap_public_key(workspace, "cloud", secret, accept_new_host_key=True)
+    assert result["alias"] == "cloud" and result["bootstrapped"] is True
+    assert result["fingerprint"] == remote.fingerprint_of(KEY_LINE)
+    assert openpty_calls == 1
+    assert len(keygen_calls) == 1
+    assert (fake_home / ".ftflow").stat().st_mode & 0o777 == 0o700
+    assert (fake_home / ".ftflow" / "id_ed25519").stat().st_mode & 0o777 == 0o600
+    assert (fake_home / ".ftflow" / "id_ed25519.pub").stat().st_mode & 0o777 == 0o644
+    argv = recorder["argv"]
+    assert isinstance(argv, list)
+    assert secret not in " ".join(argv)
+    opts = _options(argv)
+    for required in (
+        "BatchMode=no",
+        "NumberOfPasswordPrompts=1",
+        "GSSAPIAuthentication=no",
+        "HostbasedAuthentication=no",
+        "KbdInteractiveAuthentication=yes",
+        "PubkeyAuthentication=no",
+        "PreferredAuthentications=password,keyboard-interactive",
+        "ForwardAgent=no",
+        "ClearAllForwardings=yes",
+        "IdentitiesOnly=yes",
+        "ControlMaster=no",
+        "StrictHostKeyChecking=yes",
+    ):
+        assert required in opts
+    remote_cmd = argv[-1]
+    assert f"PUB={shlex.quote(pubkey)};" in remote_cmd
+    assert 'grep -qxF -- "$PUB" "$HOME/.ssh/authorized_keys"' in remote_cmd
+    assert "tail -c1" in remote_cmd
+    assert bytes(recorder["received"]) == f"{secret}\n".encode()
+    assert len(verify_calls) == 1
+    stored = remote.list_remotes(workspace)["cloud"]
+    assert stored["key"] == str(fake_home / ".ftflow" / "id_ed25519")
+    assert (workspace / "state" / "remotes.json").stat().st_mode & 0o777 == 0o600
+
+
+def _write_kh_and_exit(argv: list[str], line: str, *, rc: int) -> SimpleNamespace:
+    opts = _options(argv)
+    kh_opt = next(opt for opt in opts if opt.startswith("UserKnownHostsFile="))
+    kh_path = Path(kh_opt.split("=", 1)[1])
+    kh_path.parent.mkdir(parents=True, exist_ok=True)
+    kh_path.write_text(line + "\n", encoding="utf-8")
+    return SimpleNamespace(returncode=rc, stdout="", stderr="Permission denied (password).\n")
+
+
+def test_bootstrap_public_key_abort_prompts_symlink_verify_fail_and_scrub(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import subprocess
+
+    fake_home = _setup_bootstrap_home(tmp_path, monkeypatch)
+    remote.add_remote(workspace, "cloud", "10.0.0.5", "root", 22)
+    _pin_remote(workspace, fake_home, monkeypatch, "cloud")
+    ftflow_dir = fake_home / ".ftflow"
+    ftflow_dir.mkdir(exist_ok=True)
+    monkeypatch.setattr(os, "openpty", os.openpty)
+
+    # 1. symlink 拒绝（~/.ftflow、私钥、公钥）。
+    sym_home = tmp_path / "sym_home"
+    real_dir = tmp_path / "real_dir"
+    sym_home.mkdir()
+    real_dir.mkdir()
+    (sym_home / ".ftflow").symlink_to(real_dir)
+    monkeypatch.setenv("HOME", str(sym_home))
+    with pytest.raises(FtwError) as sym_err:
+        remote._ensure_platform_keypair()
+    assert sym_err.value.code == remote.EXIT_CONFIG
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    priv = ftflow_dir / "id_ed25519"
+    pub = ftflow_dir / "id_ed25519.pub"
+    target_file = tmp_path / "dummy"
+    target_file.write_text("x", encoding="utf-8")
+    priv.symlink_to(target_file)
+    with pytest.raises(FtwError):
+        remote._ensure_platform_keypair()
+    priv.unlink()
+    pub.symlink_to(target_file)
+    with pytest.raises(FtwError):
+        remote._ensure_platform_keypair()
+    pub.unlink()
+
+    # 2. 私钥存在但缺 .pub 时调用 ssh-keygen -y -f 导出并设 0644。
+    pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestDerivedPubKey ftflow"
+    priv.write_text("PRIVATE\n", encoding="utf-8")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **kwargs: (
+            SimpleNamespace(returncode=0, stdout=pubkey + "\n", stderr="")
+            if "-y" in argv
+            else (_ for _ in ()).throw(AssertionError(f"unexpected {argv}"))
+        ),
+    )
+    got_priv, got_pub = remote._ensure_platform_keypair()
+    assert got_priv == priv and got_pub == pub
+    assert pub.read_text(encoding="utf-8").strip() == pubkey
+    assert pub.stat().st_mode & 0o777 == 0o644
+
+    # 3. 公钥正则拒绝换行、\r、\x00 和未知类型。
+    target = remote.get_remote(workspace, "cloud")
+    for bad_pub in (
+        pubkey + "\ninjected",
+        pubkey + "\rinjected",
+        pubkey + "\x00injected",
+        "ssh-dss AAAAB3NzaC1kc3M= old",
+    ):
+        with pytest.raises(FtwError) as pub_err:
+            remote._inject_pubkey_via_pty(target, bad_pub, "pw")
+        assert pub_err.value.code == remote.EXIT_CONFIG
+
+    # 4. 单次状态机中止：(yes/no)、OTP/2FA、二次密码提示。
+    secret = "UltraSecret99"
+    for prompts, expected_sends in (
+        ([b"Are you sure you want to continue connecting (yes/no/[fingerprint])? "], 0),
+        ([b"One-time password: "], 0),
+        ([b"Verification code: "], 0),
+        (
+            [b"root@10.0.0.5's password: ", b"\r\nPermission denied\r\nroot@10.0.0.5's password: "],
+            1,
+        ),
+    ):
+        rec: dict[str, object] = {}
+        monkeypatch.setattr(
+            subprocess,
+            "Popen",
+            _make_fake_pty_popen(prompts, final_rc=255, recorder=rec),
+        )
+        with pytest.raises(FtwError) as aborted:
+            remote._inject_pubkey_via_pty(target, pubkey, secret)
+        assert secret not in aborted.value.message
+        assert bytes(rec["received"]).count(secret.encode()) == expected_sends
+
+    # 5. PTY 失败输出含密码时脱敏；免密验证失败时不写入 remotes.json。
+    rec_scrub: dict[str, object] = {}
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _make_fake_pty_popen(
+            [b"root@10.0.0.5's password: "],
+            final_rc=255,
+            echo_back=f"bad auth {secret}\r\n".encode(),
+            recorder=rec_scrub,
+        ),
+    )
+    with pytest.raises(FtwError) as scrubbed:
+        remote._inject_pubkey_via_pty(target, pubkey, secret)
+    assert secret not in scrubbed.value.message
+    assert "***" in scrubbed.value.message
+
+    rec_ok: dict[str, object] = {}
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _make_fake_pty_popen([b"root@10.0.0.5's password: "], final_rc=0, recorder=rec_ok),
+    )
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=255, stdout="", stderr=f"Permission denied {secret}\n"
+        ),
+    )
+    with pytest.raises(FtwError) as verify_fail:
+        remote.bootstrap_public_key(workspace, "cloud", secret)
+    assert verify_fail.value.code == remote.EXIT_REMOTE_UNREACHABLE
+    assert secret not in verify_fail.value.message
+    assert remote.list_remotes(workspace)["cloud"]["key"] is None
+
+
+def test_probe_legacy_4field_and_with_hardware_opt_in(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.core import hardware as hw
+
+    remote.add_remote(workspace, "lab", "10.0.0.5")
+    saved: list[hw.HardwareProfile] = []
+    monkeypatch.setattr(hw, "save_cache", lambda profile: saved.append(profile) or tmp_path / "x")
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=0,
+            stdout="Linux|Python 3.12.3|/usr/bin/nvidia-smi|yes\n",
+            stderr="",
+        ),
+    )
+    collect_calls = 0
+
+    def fail_collect(alias: str, root: Path):
+        nonlocal collect_calls
+        collect_calls += 1
+        raise AssertionError("with_hardware=False 不应调用 collect_remote")
+
+    monkeypatch.setattr(hw, "collect_remote", fail_collect)
+    legacy = remote.probe(workspace, "lab")
+    assert legacy["containers"] == {"podman": False, "docker": False}
+    assert legacy["disk_free_gb"] is None
+    assert collect_calls == 0
+
+    # 扩展 7 字段输出解析。
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=0,
+            stdout="Linux|Python 3.12.3|/usr/bin/nvidia-smi|yes|yes|no|104857600\n",
+            stderr="",
+        ),
+    )
+    good_profile = hw.HardwareProfile(
+        target="lab",
+        accelerator="cuda",
+        gpu_name="RTX 4090",
+        vram_total_mib=24564,
+        arch="x86_64",
+        stale=False,
+    )
+    monkeypatch.setattr(hw, "collect_remote", lambda alias, root: good_profile)
+    extended = remote.probe(workspace, "lab", with_hardware=True)
+    assert extended["containers"] == {"podman": True, "docker": False}
+    assert extended["disk_free_gb"] == 100
+    assert extended["hardware"]["gpu_name"] == "RTX 4090"
+    assert saved == [good_profile]
+
+    # collect_remote 抛 FtwError 时跳过 save_cache 并置 hardware=None。
+    saved.clear()
+    monkeypatch.setattr(
+        hw, "collect_remote", lambda alias, root: (_ for _ in ()).throw(FtwError("boom", code=13))
+    )
+    res_err = remote.probe(workspace, "lab", with_hardware=True)
+    assert res_err["hardware"] is None
+    assert saved == []
+
+    # collect_remote 返回 stale/unknown 兜底画像时跳过 save_cache 并置 hardware=None。
+    for bad_profile in (
+        hw.HardwareProfile(target="lab", accelerator="cpu", arch="unknown", stale=True),
+        hw.HardwareProfile(target="lab", accelerator="cpu", arch="unknown", stale=False),
+    ):
+        monkeypatch.setattr(hw, "collect_remote", lambda alias, root, p=bad_profile: p)
+        res_stale = remote.probe(workspace, "lab", with_hardware=True)
+        assert res_stale["hardware"] is None
+        assert saved == []
+
+    # CLI target test 透传 with_hardware=True。
+    _pin_remote(workspace, tmp_path, monkeypatch, "lab")
+    seen_kw: dict[str, object] = {}
+
+    def spy_probe(root: Path, alias: str, *, with_hardware: bool = False) -> dict[str, object]:
+        seen_kw["with_hardware"] = with_hardware
+        return {
+            "alias": alias,
+            "host": "10.0.0.5",
+            "system": "Linux",
+            "python": "Python 3.12.3",
+            "gpu": None,
+            "agent_dir_exists": False,
+        }
+
+    monkeypatch.setattr(remote, "probe", spy_probe)
+    assert main(["target", "test", "lab"]) == 0
+    assert seen_kw["with_hardware"] is True
+
+
+def test_agent_call_allows_telemetry_query_and_blocks_unknown_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def fake_run(argv, timeout=None):
+        calls.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "agent_port": 41000}
+    remote.job_telemetry(target, "job-1", log_offset=10, vram_offset=20, max_bytes=4096)
+    assert "'/jobs/job-1/telemetry?log_offset=10&vram_offset=20&max_bytes=4096'" in calls[0]
+    remote.agent_call(target, "GET", "/jobs/job-1/log?offset=5&max_bytes=128")
+    assert "'/jobs/job-1/log?offset=5&max_bytes=128'" in calls[1]
+
+    for bad_path in (
+        "/jobs/job-1/log?",
+        "/jobs/job-1/log?tail=1&tail=2",
+        "/jobs/job-1/log?foo=1",
+        "/jobs/job-1/log?offset=-1",
+        "/jobs/job-1/log?offset=abc",
+        "/jobs/job-1/log?offset=1234567890",
+        "/jobs/job-1/log?tail=1&",
+    ):
+        with pytest.raises(FtwError) as caught:
+            remote.agent_call(target, "GET", bad_path)
+        assert caught.value.code == remote.EXIT_CONFIG
+
+    with pytest.raises(FtwError):
+        remote.job_telemetry(target, "job-1;rm", log_offset=0)
+    with pytest.raises(FtwError):
+        remote.job_telemetry(target, "job-1", log_offset=-1)
+
+
+def test_deploy_running_jobs_gate_fail_closed_and_atomic_rollback(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
+
+    # 1. DeployOptions 互斥与未知参数拒绝。
+    with pytest.raises(FtwError) as unk:
+        remote.deploy(workspace, "gpu", bogus=True)
+    assert unk.value.code == remote.EXIT_CONFIG
+    with pytest.raises(FtwError) as both:
+        remote.deploy(workspace, "gpu", remote.DeployOptions(), unit="nohup")
+    assert both.value.code == remote.EXIT_CONFIG
+
+    # 2. status() 抛 13/18 时 fail-closed，不发 scp、不停旧进程。
+    orig_status = remote.status
+    for code in (remote.EXIT_REMOTE_UNREACHABLE, remote.EXIT_REMOTE_VERIFY):
+        fake = FakeRemote()
+        monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+        monkeypatch.setattr(
+            remote,
+            "status",
+            lambda r, a, c=code: (_ for _ in ()).throw(FtwError("status fail", code=c)),
+        )
+        with pytest.raises(FtwError) as failed:
+            remote.deploy(workspace, "gpu")
+        assert failed.value.code == code
+        assert not any(call[0] == "scp" for call in fake.calls)
+
+    # 3. running_jobs > 0 且需升级时未确认抛 RunningJobsError（code=6）；unchanged 快路径不拦。
+    fake = FakeRemote()
+    fake.running = True
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake)
+
+    def status_with_jobs(root: Path, alias: str, *, build_override: str | None = None):
+        payload = orig_status(root, alias)
+        payload["running_jobs"] = 2
+        if build_override is not None:
+            payload["build"] = build_override
+        return payload
+
+    monkeypatch.setattr(remote, "status", lambda r, a: status_with_jobs(r, a))
+    unchanged = remote.deploy(workspace, "gpu", remote.DeployOptions())
+    assert unchanged["action"] == "unchanged"
+
+    monkeypatch.setattr(remote, "status", lambda r, a: status_with_jobs(r, a, build_override="old"))
+    with pytest.raises(remote.RunningJobsError) as blocked:
+        remote.deploy(workspace, "gpu")
+    assert blocked.value.code == 6
+    assert blocked.value.running_jobs == 2
+    assert not any(call[0] == "scp" for call in fake.calls)
+
+    upgraded = remote.deploy(
+        workspace, "gpu", remote.DeployOptions(confirm_with_running_jobs=True)
+    )
+    assert upgraded["action"] == "started"
+
+    # 4. src.new 版本校验失败：停止旧进程前中止并清理 src.new。
+    mismatch = FakeRemote(version="9.9.9")
+    mismatch.running = True
+    mismatch.build = "old"
+    monkeypatch.setattr("ftflow.deploy.remote._run", mismatch)
+    monkeypatch.setattr(remote, "status", orig_status)
+    with pytest.raises(FtwError) as ver_err:
+        remote.deploy(workspace, "gpu")
+    assert ver_err.value.code == remote.EXIT_REMOTE_VERIFY
+    joined_mismatch = [call[-1] for call in mismatch.calls]
+    assert not any(
+        cmd.startswith("systemctl --user stop") or cmd.startswith("kill ")
+        for cmd in joined_mismatch
+    )
+    assert any("rm -rf" in cmd and "src.new" in cmd for cmd in joined_mismatch)
+
+    # 5. _wait_ready 失败时回滚 src.failed / src.old / src、launcher.old 与 systemd unit.old。
+    rb_fake = FakeRemote()
+    rb_fake.running = True
+    rb_fake.build = "old"
+    monkeypatch.setattr("ftflow.deploy.remote._run", rb_fake)
+    monkeypatch.setattr(
+        remote,
+        "_wait_ready",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            FtwError("agent 没有就绪", code=remote.EXIT_REMOTE_UNREACHABLE)
+        ),
+    )
+    with pytest.raises(FtwError) as rb_err:
+        remote.deploy(workspace, "gpu", unit="systemd")
+    assert "回滚" in rb_err.value.message
+    cmds = [call[-1] for call in rb_fake.calls]
+    assert any("ftflow-agent.old" in c and "[ ! -f" in c for c in cmds)
+    assert any("ftflow-agent.service.old" in c and "[ ! -f" in c for c in cmds)
+    assert any("src.old" in c and "src.new" in c and "[ ! -d" in c for c in cmds)
+    assert any("src.failed" in c and "src.old" in c for c in cmds)
+
+
+def test_status_exposes_fields_on_all_three_return_paths(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
+    expected_build = remote.local_build()
+
+    # 路径 1：systemd 登记但 inactive。
+    data = remote._read(workspace)
+    data["gpu"]["unit"] = "systemd"
+    remote._write(workspace, data)
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(returncode=3, stdout="inactive\n", stderr=""),
+    )
+    p1 = remote.status(workspace, "gpu")
+    assert p1["running"] is False
+    assert p1["local_build"] == expected_build
+    assert p1["drift"] is False
+    assert p1["running_jobs"] == 0
+
+    # 路径 2：未安装（exit 127）。
+    data["gpu"]["unit"] = "nohup"
+    remote._write(workspace, data)
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(returncode=127, stdout="", stderr="not found"),
+    )
+    p2 = remote.status(workspace, "gpu")
+    assert p2["installed"] is False
+    assert p2["local_build"] == expected_build
+    assert p2["drift"] is False
+    assert p2["running_jobs"] == 0
+
+    # 路径 3：正常运行（匹配 build vs 漂移 build）。
+    def run_active(build_val: str):
+        def _fake(argv, timeout=None):
+            cmd = argv[-1]
+            if "is-active" in cmd:
+                return SimpleNamespace(returncode=0, stdout="active\n", stderr="")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "running": True,
+                        "pid": 123,
+                        "port": 41234,
+                        "version": ftflow.__version__,
+                        "build": build_val,
+                        "running_jobs": 2,
+                    }
+                ),
+                stderr="",
+            )
+
+        return _fake
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_active(expected_build))
+    p3_ok = remote.status(workspace, "gpu")
+    assert p3_ok["local_build"] == expected_build
+    assert p3_ok["drift"] is False
+    assert p3_ok["running_jobs"] == 2
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_active("stale-build"))
+    p3_drift = remote.status(workspace, "gpu")
+    assert p3_drift["drift"] is True
+    assert p3_drift["running_jobs"] == 2

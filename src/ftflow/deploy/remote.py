@@ -12,22 +12,28 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import json
 import os
+import pty
 import re
+import select
 import shlex
+import signal
 import subprocess
 import tempfile
+import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 import ftflow
 from ftflow.adapters import container
-from ftflow.agent.service import build_hash
+from ftflow.agent.service import LOG_TAIL_LIMIT, build_hash
 from ftflow.core import doctor, hardware, runner
-from ftflow.core.errors import EXIT_CONFIG, EXIT_FINGERPRINT, FtwError
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_FINGERPRINT, FtwError
 
 STATE_DIR = "state"
 REMOTES_FILE = "remotes.json"
@@ -35,6 +41,13 @@ CONNECT_TIMEOUT = 8
 DEFAULT_PORT = 22
 DEFAULT_USER = "root"
 PROBE_TIMEOUT = 20
+MIN_PORT = 1
+MAX_PORT = 65535
+PTY_READ_BYTES = 4096
+PTY_POLL_INTERVAL_S = 0.2
+PTY_OUTPUT_CAP_BYTES = 65536
+PTY_TERM_WAIT_S = 2.0
+_UMASK_LOCK = threading.Lock()
 
 # 远端 agent 目录：ssh 的远端命令走 shell，用 $HOME；scp 走 SFTP，不展开 $HOME，用 ~。
 AGENT_DIR = "$HOME/.ftflow/agent"
@@ -49,6 +62,27 @@ SSH_CONTROL_PATH = "~/.ftflow/ssh-%C"
 SSH_CONTROL_PERSIST = "60"
 AGENT_TOKEN_PATH = "~/.ftflow/agent/agent.token"
 IMAGE_TAG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$")
+_HOST_START_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
+_PUBKEY_RE = re.compile(
+    r"^(?:ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(?:256|384|521)"
+    r"|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)"
+    r" [A-Za-z0-9+/=]+(?: [^\r\n]*)?$"
+)
+_SSH_METACHARS = frozenset(";|&$`<>'\"\\(){}[]")
+_ALLOWED_AGENT_QUERY_KEYS = frozenset(
+    {"tail", "offset", "log_offset", "vram_offset", "max_bytes"}
+)
+_QUERY_INT_RE = re.compile(r"^[0-9]{1,9}$")
+_HOST_KEY_PROMPT_RE = re.compile(
+    r"\(yes/no(?:/\[fingerprint\])?\)|continue connecting|host key fingerprint",
+    re.IGNORECASE,
+)
+_OTP_PROMPT_RE = re.compile(
+    r"verification code|one[- ]time password|\botp\b|\b2fa\b|authenticator|passcode|duo passcode",
+    re.IGNORECASE,
+)
+_PASSWORD_PROMPT_RE = re.compile(r"(?:password|passphrase)[^\r\n]*:[ \t]*$", re.IGNORECASE)
 
 # PRD §10.4 的退出码。
 EXIT_ENV_PRECHECK = 10
@@ -69,8 +103,13 @@ HOST_KEY_MISMATCH_PREFIX = "主机指纹变了"
 HOST_KEY_VERIFY_FAIL_PREFIX = "主机指纹校验失败"
 
 PROBE_SCRIPT = (
-    'printf "%s|%s|%s|%s" "$(uname -s)" "$(python3 -V 2>&1)" '
-    '"$(command -v nvidia-smi || echo none)" "$(test -d ' + AGENT_DIR + ' && echo yes || echo no)"'
+    'printf "%s|%s|%s|%s|%s|%s|%s" '
+    '"$(uname -s)" "$(python3 -V 2>&1)" '
+    '"$(command -v nvidia-smi || echo none)" '
+    '"$(test -d ' + AGENT_DIR + ' && echo yes || echo no)" '
+    '"$(command -v podman >/dev/null 2>&1 && echo yes || echo no)" '
+    '"$(command -v docker >/dev/null 2>&1 && echo yes || echo no)" '
+    '"$(df -Pk "$HOME" 2>/dev/null | awk \'NR==2{print $4}\' || echo none)"'
 )
 
 
@@ -163,10 +202,16 @@ def _capture_host_key_entry(target: dict[str, Any]) -> tuple[str, str]:
     """在临时 UserKnownHostsFile 抓一次主机公钥，返回 (fingerprint, host_key_line)。
 
     这一步只确认「这台机器的公钥是什么」，绝不把未确认公钥提前写进 ~/.ftflow/known_hosts。
+    仅密码登录的主机在 BatchMode=yes 下会于认证阶段退 255，但握手已完成并写入 tmp_known，
+    因此必须先读 tmp_known，再决定是否按连接失败抛错。
     """
     with tempfile.TemporaryDirectory(prefix="ftflow-kh-") as tmp_dir:
         tmp_known = Path(tmp_dir) / "known_hosts"
         completed = _run(ssh_argv(target, "true", accept_new=True, known_hosts=tmp_known))
+        line = _host_key_line(str(target["host"]), int(target["port"]), tmp_known)
+        fingerprint = fingerprint_of(line) if line else ""
+        if fingerprint and line:
+            return (fingerprint, line)
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout or "").strip().splitlines()
             message = detail[-1] if detail else f"exit={completed.returncode}"
@@ -174,8 +219,7 @@ def _capture_host_key_entry(target: dict[str, Any]) -> tuple[str, str]:
             raise FtwError(
                 f"连不上 {target['host']}：{message}", code=code, hint=_failure_hint(code)
             )
-        line = _host_key_line(str(target["host"]), int(target["port"]), tmp_known)
-        return (fingerprint_of(line) if line else "", line)
+        return ("", line)
 
 
 def capture_host_key(target: dict[str, Any]) -> str:
@@ -305,6 +349,107 @@ def _write(root: Path, data: dict[str, dict[str, Any]]) -> None:
     os.chmod(path, 0o600)
 
 
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _validate_remote_fields(host: str, user: str, key: str | None) -> None:
+    """parse_ssh_command / add_remote 共用同口径校验，防选项注入与路径穿越。"""
+    if not user or _has_control_chars(user) or not _USER_RE.fullmatch(user):
+        raise FtwError(
+            f"user 非法：{user!r}",
+            code=EXIT_CONFIG,
+            hint="user 仅允许字母数字/下划线开头，后接字母数字._-，长度 1–32",
+        )
+    if not host or _has_control_chars(host) or not _HOST_START_RE.fullmatch(host):
+        raise FtwError(
+            f"host 非法：{host!r}",
+            code=EXIT_CONFIG,
+            hint="host 须以字母或数字开头（仅接受无方括号 IPv6），不含空白或控制字符",
+        )
+    if key is not None:
+        if (
+            not key
+            or not key.strip()
+            or key.startswith("-")
+            or _has_control_chars(key)
+            or ".." in Path(key).parts
+        ):
+            raise FtwError(
+                f"key 路径非法：{key!r}",
+                code=EXIT_CONFIG,
+                hint="key 不能以 - 开头，不能含控制字符或 .. 路径段",
+            )
+
+
+def _parse_ssh_port(port_text: str) -> int:
+    if not (port_text.isascii() and port_text.isdigit()):
+        raise FtwError(f"SSH 端口非法：{port_text!r}", code=EXIT_CONFIG, hint="端口范围 1–65535")
+    port = int(port_text)
+    if not MIN_PORT <= port <= MAX_PORT:
+        raise FtwError(f"端口非法：{port}", code=EXIT_CONFIG, hint="端口范围 1–65535")
+    return port
+
+
+def _parse_ssh_tokens(tokens: list[str]) -> tuple[str, int, str | None]:
+    user_host: str | None = None
+    port: int | None = None
+    key: str | None = None
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "-p":
+            if port is not None or index + 1 >= len(tokens):
+                raise FtwError("SSH 命令 -p 选项缺失或重复", code=EXIT_CONFIG)
+            port = _parse_ssh_port(tokens[index + 1])
+            index += 2
+        elif token == "-i":
+            if key is not None or index + 1 >= len(tokens):
+                raise FtwError("SSH 命令 -i 选项缺失或重复", code=EXIT_CONFIG)
+            key = tokens[index + 1]
+            index += 2
+        elif token.startswith("-"):
+            raise FtwError(
+                f"不支持的 SSH 选项：{token}",
+                code=EXIT_CONFIG,
+                hint="仅允许 -p <port>、-i <key_path> 与 <user>@<host>",
+            )
+        else:
+            if user_host is not None:
+                raise FtwError("SSH 命令包含多余参数", code=EXIT_CONFIG)
+            user_host = token
+            index += 1
+    if user_host is None or user_host.count("@") != 1:
+        raise FtwError(
+            "SSH 命令缺少合法的 <user>@<host>",
+            code=EXIT_CONFIG,
+            hint="示例：ssh -p 2222 root@connect.example.com",
+        )
+    return user_host, DEFAULT_PORT if port is None else port, key
+
+
+def parse_ssh_command(raw: str) -> dict[str, Any]:
+    """严格解析标准 SSH 连接命令，拒绝 shell 元字符、控制字符与危险选项。"""
+    if not isinstance(raw, str) or _has_control_chars(raw):
+        raise FtwError("SSH 命令非法：包含控制字符", code=EXIT_CONFIG)
+    if any(ch in _SSH_METACHARS for ch in raw):
+        raise FtwError("SSH 命令非法：包含不支持的元字符或引号", code=EXIT_CONFIG)
+    tokens = raw.strip().split()
+    if tokens and tokens[0] == "ssh":
+        tokens = tokens[1:]
+    if not tokens:
+        raise FtwError("SSH 命令不能为空", code=EXIT_CONFIG)
+    user_host, port, key = _parse_ssh_tokens(tokens)
+    user, host = user_host.split("@", 1)
+    _validate_remote_fields(host, user, key)
+    return {
+        "host": host,
+        "user": user,
+        "port": port,
+        "key": str(Path(key).expanduser()) if key is not None else None,
+    }
+
+
 def add_remote(
     root: Path,
     alias: str,
@@ -315,8 +460,9 @@ def add_remote(
 ) -> dict[str, Any]:
     if not host:
         raise FtwError("host 不能为空", hint="ftflow target add <alias> --host <host>")
-    if not 1 <= port <= 65535:
+    if not MIN_PORT <= port <= MAX_PORT:
         raise FtwError(f"端口非法：{port}", hint="端口范围 1–65535")
+    _validate_remote_fields(host, user, key or None)
     data = _read(root)
     if alias in data:
         raise FtwError(f"远程目标已存在：{alias}", hint="先 ftflow target remove，或换个别名")
@@ -353,7 +499,8 @@ def _ssh_options(
     """ssh/scp 共用的选项，顺序固定，便于逐条断言。
 
     主机公钥钉在平台自己的 known_hosts 上：正常连接只认已确认的指纹并开启 ControlMaster
-    连接复用；accept_new / 临时 known_hosts 只用于抓一次未知公钥，禁止复用连接。
+    连接复用；accept_new / 临时 known_hosts 只用于抓一次未知公钥，禁止复用连接并关闭
+    HashKnownHosts，避免 Debian/Ubuntu 默认哈希化主机名导致读不到捕获的公钥行。
     """
     argv: list[str] = []
     for option in SSH_OPTIONS:
@@ -363,7 +510,7 @@ def _ssh_options(
     argv += ["-o", f"StrictHostKeyChecking={strict}"]
     argv += ["-o", f"UserKnownHostsFile={kh_path}"]
     if accept_new or known_hosts is not None:
-        argv += ["-o", "ControlMaster=no"]
+        argv += ["-o", "HashKnownHosts=no", "-o", "ControlMaster=no"]
     else:
         argv += [
             "-o", "ControlMaster=auto",
@@ -457,8 +604,376 @@ def _failure_hint(code: int) -> str:
     return "确认远端 sshd 已开、公钥已进 authorized_keys；本机 macOS 可开「远程登录」"
 
 
-def probe(root: Path, alias: str) -> dict[str, Any]:
-    """一次 ssh 往返拿到内核、Python、GPU 工具与远端 agent 目录是否存在。
+def _scrub_secret(text: str, secret: str) -> str:
+    """将输出或异常文本里的非空密码替换为占位符，防止凭据外泄。"""
+    if not secret:
+        return text
+    return text.replace(secret, "***")
+
+
+def _validate_pubkey(pubkey: str) -> None:
+    if not pubkey or "\r" in pubkey or "\n" in pubkey or "\x00" in pubkey:
+        raise FtwError("公钥格式非法：必须为单行 OpenSSH 公钥", code=EXIT_CONFIG)
+    if not _PUBKEY_RE.fullmatch(pubkey):
+        raise FtwError("公钥格式非法：不支持的 OpenSSH 公钥类型或结构", code=EXIT_CONFIG)
+
+
+def _write_pubkey_atomic(pub_path: Path, pubkey: str) -> None:
+    if pub_path.is_symlink():
+        raise FtwError("平台公钥路径不能是符号链接", code=EXIT_CONFIG)
+    descriptor, tmp_name = tempfile.mkstemp(
+        dir=pub_path.parent, prefix=".id_ed25519_pub-", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(pubkey + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_name, 0o644)
+        os.replace(tmp_name, pub_path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
+def _derive_pubkey_file(priv_path: Path, pub_path: Path) -> None:
+    try:
+        completed = subprocess.run(
+            ["ssh-keygen", "-y", "-f", str(priv_path)],
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise FtwError(
+            "本机没有 ssh-keygen 命令", code=EXIT_ENV_PRECHECK, hint="安装 OpenSSH 客户端"
+        ) from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise FtwError(f"导出平台公钥失败：{detail[:120]}", code=EXIT_CONFIG)
+    derived = completed.stdout[:-1] if completed.stdout.endswith("\n") else completed.stdout
+    _validate_pubkey(derived)
+    _write_pubkey_atomic(pub_path, derived)
+
+
+def _generate_keypair_files(priv_path: Path, pub_path: Path) -> None:
+    if pub_path.exists():
+        raise FtwError("发现孤立公钥文件 ~/.ftflow/id_ed25519.pub（缺少私钥）", code=EXIT_CONFIG)
+    try:
+        with _UMASK_LOCK:
+            old_umask = os.umask(0o077)
+            try:
+                completed = subprocess.run(
+                    ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "ftflow", "-f", str(priv_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=PROBE_TIMEOUT,
+                    check=False,
+                )
+            finally:
+                os.umask(old_umask)
+    except FileNotFoundError as exc:
+        raise FtwError(
+            "本机没有 ssh-keygen 命令", code=EXIT_ENV_PRECHECK, hint="安装 OpenSSH 客户端"
+        ) from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise FtwError(f"生成平台密钥对失败：{detail[:120]}", code=EXIT_CONFIG)
+
+
+def _ensure_platform_keypair() -> tuple[Path, Path]:
+    """确保 ~/.ftflow/id_ed25519(.pub) 存在且权限合规，拒绝符号链接。"""
+    ftflow_dir = Path(os.path.expanduser("~/.ftflow"))
+    if ftflow_dir.is_symlink():
+        raise FtwError("~/.ftflow 不能是符号链接", code=EXIT_CONFIG)
+    ftflow_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if ftflow_dir.is_symlink() or not ftflow_dir.is_dir():
+        raise FtwError("~/.ftflow 必须是普通目录", code=EXIT_CONFIG)
+    os.chmod(ftflow_dir, 0o700)
+    priv_path = ftflow_dir / "id_ed25519"
+    pub_path = ftflow_dir / "id_ed25519.pub"
+    if priv_path.is_symlink() or pub_path.is_symlink():
+        raise FtwError("平台密钥文件不能是符号链接", code=EXIT_CONFIG)
+    if priv_path.exists() and not pub_path.exists():
+        _derive_pubkey_file(priv_path, pub_path)
+    elif not priv_path.exists():
+        _generate_keypair_files(priv_path, pub_path)
+    if priv_path.is_symlink() or pub_path.is_symlink():
+        raise FtwError("平台密钥文件不能是符号链接", code=EXIT_CONFIG)
+    os.chmod(priv_path, 0o600)
+    os.chmod(pub_path, 0o644)
+    return priv_path, pub_path
+
+
+def _bootstrap_ssh_argv(target: dict[str, Any], remote_cmd: str) -> list[str]:
+    return [
+        "ssh",
+        "-o", "BatchMode=no",
+        "-o", "NumberOfPasswordPrompts=1",
+        "-o", "GSSAPIAuthentication=no",
+        "-o", "HostbasedAuthentication=no",
+        "-o", "KbdInteractiveAuthentication=yes",
+        "-o", "PubkeyAuthentication=no",
+        "-o", "PreferredAuthentications=password,keyboard-interactive",
+        "-o", "ForwardAgent=no",
+        "-o", "ClearAllForwardings=yes",
+        "-o", "IdentitiesOnly=yes",
+        "-o", f"ConnectTimeout={CONNECT_TIMEOUT}",
+        "-o", "ControlMaster=no",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", f"UserKnownHostsFile={_known_hosts_path()}",
+        "-p", str(target["port"]),
+        f"{target['user']}@{target['host']}",
+        remote_cmd,
+    ]
+
+
+def _pubkey_install_script(pubkey: str) -> str:
+    return (
+        f"PUB={shlex.quote(pubkey)}; "
+        'umask 077 && mkdir -p "$HOME/.ssh" && chmod 700 "$HOME/.ssh" && '
+        'touch "$HOME/.ssh/authorized_keys" && chmod 600 "$HOME/.ssh/authorized_keys" && '
+        '{ grep -qxF -- "$PUB" "$HOME/.ssh/authorized_keys" || '
+        '{ [ -s "$HOME/.ssh/authorized_keys" ] && '
+        '[ -n "$(tail -c1 "$HOME/.ssh/authorized_keys")" ] && '
+        'printf \'\\n\' >> "$HOME/.ssh/authorized_keys"; '
+        'printf \'%s\\n\' "$PUB" >> "$HOME/.ssh/authorized_keys"; }; }'
+    )
+
+
+def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        proc.terminate()
+    try:
+        proc.wait(timeout=PTY_TERM_WAIT_S)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            proc.kill()
+        proc.wait(timeout=PTY_TERM_WAIT_S)
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    written = 0
+    while written < len(view):
+        written += os.write(fd, view[written:])
+
+
+def _handle_pty_prompts(
+    master_fd: int, pending: str, password: str, sent: bool
+) -> tuple[bool, str]:
+    if _HOST_KEY_PROMPT_RE.search(pending):
+        raise FtwError(
+            "引导中止：SSH 提示确认主机指纹（需先完成指纹钉死）",
+            code=EXIT_REMOTE_VERIFY,
+            hint="先确认主机指纹再执行公钥引导",
+        )
+    if _OTP_PROMPT_RE.search(pending):
+        raise FtwError(
+            "引导中止：目标主机要求 OTP/2FA 二次验证，不支持一次性密码自动引导",
+            code=EXIT_REMOTE_VERIFY,
+            hint="改用本地私钥路径或手动将 ~/.ftflow/id_ed25519.pub 加入 authorized_keys",
+        )
+    if _PASSWORD_PROMPT_RE.search(pending):
+        if sent:
+            raise FtwError(
+                "引导中止：密码认证被拒（出现第二次密码提示）",
+                code=EXIT_REMOTE_VERIFY,
+                hint="确认密码正确且远端允许密码登录",
+            )
+        _write_all(master_fd, (password + "\n").encode("utf-8"))
+        return True, ""
+    return sent, pending[-2048:]
+
+
+def _drain_pty_session(
+    master_fd: int, proc: subprocess.Popen[bytes], password: str, timeout: int
+) -> tuple[int, bytes]:
+    deadline = time.monotonic() + timeout
+    raw_buf = bytearray()
+    pending = ""
+    sent = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise FtwError("公钥引导超时", code=EXIT_REMOTE_UNREACHABLE, hint="检查网络与 sshd")
+        readable, _, _ = select.select([master_fd], [], [], min(PTY_POLL_INTERVAL_S, remaining))
+        if not readable:
+            if proc.poll() is not None:
+                break
+            continue
+        try:
+            chunk = os.read(master_fd, PTY_READ_BYTES)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        raw_buf.extend(chunk)
+        if len(raw_buf) > PTY_OUTPUT_CAP_BYTES:
+            del raw_buf[:-PTY_OUTPUT_CAP_BYTES]
+        pending += chunk.decode("utf-8", errors="replace")
+        sent, pending = _handle_pty_prompts(master_fd, pending, password, sent)
+    wait_budget = max(0.5, deadline - time.monotonic())
+    rc = proc.wait(timeout=wait_budget)
+    return rc, bytes(raw_buf)
+
+
+def _spawn_pty_ssh(argv: list[str], slave_fd: int) -> subprocess.Popen[bytes]:
+    try:
+        return subprocess.Popen(
+            argv,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except FileNotFoundError as exc:
+        raise FtwError(
+            "本机没有 ssh 命令", code=EXIT_ENV_PRECHECK, hint="安装 OpenSSH 客户端"
+        ) from exc
+
+
+def _inject_pubkey_via_pty(
+    target: dict[str, Any], pubkey: str, password: str, *, timeout: int = PROBE_TIMEOUT
+) -> None:
+    """用 pty.openpty() + Popen 单次状态机注入公钥；绝不使用 pty.fork()（防多线程死锁）。
+
+    注：非 PTY 环境或后续 Windows（M4）端口可走临时 SSH_ASKPASS 助手脚本回退路径。
+    """
+    _validate_pubkey(pubkey)
+    argv = _bootstrap_ssh_argv(target, _pubkey_install_script(pubkey))
+    master_fd, slave_fd = pty.openpty()
+    proc: subprocess.Popen[bytes] | None = None
+    slave_open = True
+    try:
+        proc = _spawn_pty_ssh(argv, slave_fd)
+        os.close(slave_fd)
+        slave_open = False
+        rc, output = _drain_pty_session(master_fd, proc, password, timeout)
+        if rc != 0:
+            lines = output.decode("utf-8", errors="replace").strip().splitlines()
+            detail = _scrub_secret(lines[-1] if lines else f"exit={rc}", password)
+            code = _failure_code(detail)
+            raise FtwError(f"注入公钥失败：{detail}", code=code, hint=_failure_hint(code))
+    except FtwError as exc:
+        if proc is not None:
+            _terminate_process_group(proc)
+        hint = _scrub_secret(exc.hint, password) if exc.hint else None
+        raise FtwError(_scrub_secret(exc.message, password), code=exc.code, hint=hint) from None
+    except OSError as exc:
+        if proc is not None:
+            _terminate_process_group(proc)
+        msg = _scrub_secret(str(exc), password)
+        raise FtwError(f"公钥引导失败：{msg}", code=EXIT_REMOTE_UNREACHABLE) from None
+    finally:
+        if slave_open:
+            os.close(slave_fd)
+        os.close(master_fd)
+        if proc is not None and proc.poll() is None:
+            _terminate_process_group(proc)
+        # Python str 不可变，无法原地清零内存；仅主动丢弃局部引用。
+        del password
+
+
+def _verify_pubkey_login(target: dict[str, Any], priv_path: Path, password: str) -> None:
+    candidate = {**target, "key": str(priv_path)}
+    try:
+        completed = _run(ssh_argv(candidate, "true"))
+    except FtwError as exc:
+        raise FtwError(
+            _scrub_secret(exc.message, password),
+            code=exc.code,
+            hint=_scrub_secret(exc.hint, password) if exc.hint else None,
+        ) from None
+    if completed.returncode != 0:
+        lines = (completed.stderr or completed.stdout or "").strip().splitlines()
+        detail = _scrub_secret(lines[-1] if lines else f"exit={completed.returncode}", password)
+        raise FtwError(
+            f"公钥注入后免密验证失败：{detail}",
+            code=EXIT_REMOTE_UNREACHABLE,
+            hint="确认远端 sshd 允许 PubkeyAuthentication 且家目录权限安全",
+        )
+
+
+def bootstrap_public_key(
+    root: Path, alias: str, password: str, *, accept_new_host_key: bool = False
+) -> dict[str, Any]:
+    """一次性密码引导：先钉指纹、生成平台密钥、PTY 注入、验证免密通过后再落盘 key。"""
+    try:
+        if not password or "\r" in password or "\n" in password or "\x00" in password:
+            raise FtwError("密码不能为空且不能包含换行或空字符", code=EXIT_CONFIG)
+        fingerprint = ensure_host_key(root, alias, accept_new=accept_new_host_key)
+        priv_path, pub_path = _ensure_platform_keypair()
+        raw_pub = pub_path.read_text(encoding="utf-8")
+        pubkey = raw_pub[:-1] if raw_pub.endswith("\n") else raw_pub
+        _validate_pubkey(pubkey)
+        target = get_remote(root, alias)
+        _inject_pubkey_via_pty(target, pubkey, password)
+        _verify_pubkey_login(target, priv_path, password)
+        data = _read(root)
+        record = dict(data[alias])
+        record["key"] = str(priv_path)
+        data[alias] = record
+        _write(root, data)
+        return {"alias": alias, "bootstrapped": True, "fingerprint": fingerprint}
+    finally:
+        # Python str 不可变，无法原地覆写内存；退出作用域前主动解除引用。
+        del password
+
+
+def _parse_probe_output(output: str) -> dict[str, Any]:
+    parts = output.strip().split("|")
+    if len(parts) == 4:
+        system, python, gpu, agent = parts
+        containers = {"podman": False, "docker": False}
+        disk_free_gb: int | None = None
+    elif len(parts) == 7:
+        system, python, gpu, agent, podman, docker_bin, disk_raw = parts
+        containers = {"podman": podman == "yes", "docker": docker_bin == "yes"}
+        disk_free_gb = int(disk_raw) // (1024**2) if disk_raw.isdigit() else None
+    else:
+        raise FtwError(
+            f"探测输出异常：{output.strip()[:80]}",
+            hint="远端 shell 不是 POSIX",
+        )
+    return {
+        "system": system,
+        "python": python,
+        "gpu": gpu if gpu != "none" else None,
+        "agent_dir_exists": agent == "yes",
+        "containers": containers,
+        "disk_free_gb": disk_free_gb,
+    }
+
+
+def _probe_hardware(root: Path, alias: str) -> dict[str, Any] | None:
+    try:
+        profile = hardware.collect_remote(alias, root)
+    except FtwError:
+        return None
+    # core/hardware.py:281-290 内部捕获 FtwError 返回 stale=True / arch="unknown" 兜底画像。
+    if profile.stale or profile.arch == "unknown":
+        return None
+    hardware.save_cache(profile)
+    return profile.model_dump()
+
+
+def probe(root: Path, alias: str, *, with_hardware: bool = False) -> dict[str, Any]:
+    """一次 ssh 往返拿到内核、Python、GPU 工具、容器引擎、磁盘与 agent 目录是否存在。
 
     只报「目录存在」，不报「agent 已装」：本模块没有版本握手，
     目录存在可能是手工留下的，装没装、版本对不对都还不能确认。
@@ -474,20 +989,13 @@ def probe(root: Path, alias: str) -> dict[str, Any]:
             code=code,
             hint=_failure_hint(code),
         )
-    parts = completed.stdout.strip().split("|")
-    if len(parts) != 4:
-        raise FtwError(
-            f"探测输出异常：{completed.stdout.strip()[:80]}",
-            hint="远端 shell 不是 POSIX",
-        )
-    system, python, gpu, agent = parts
+    parsed = _parse_probe_output(completed.stdout)
+    hw_summary = _probe_hardware(root, alias) if with_hardware else None
     return {
         "alias": alias,
         "host": target["host"],
-        "system": system,
-        "python": python,
-        "gpu": gpu if gpu != "none" else None,
-        "agent_dir_exists": agent == "yes",
+        **parsed,
+        "hardware": hw_summary,
         "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
 
@@ -686,11 +1194,58 @@ def _resolve_python(target: dict[str, Any], requested: str | None) -> str:
     return line.split("|", 1)[0]
 
 
-def deploy(root: Path, alias: str, python: str | None = None, port: int = 0,
-           force: bool = False, unit: str = "auto") -> dict[str, Any]:
-    """装 agent 并自启；重复部署等价于升级，版本一致且健康时不动它。"""
-    ensure_host_key(root, alias, accept_new=False)
-    target = get_remote(root, alias)
+_LEGACY_DEPLOY_KEYS = frozenset(
+    {"python", "port", "force", "unit", "confirm_with_running_jobs"}
+)
+
+
+@dataclass(frozen=True)
+class DeployOptions:
+    """deploy() 配置选项（避免参数超过 5 个，AGENTS.md §4 #2）。"""
+
+    python: str | None = None
+    port: int = 0
+    force: bool = False
+    unit: str = "auto"
+    confirm_with_running_jobs: bool = False
+
+
+class RunningJobsError(FtwError):
+    """远端仍有运行中任务时拦截未经确认的 agent 升级/重启（EXIT_APPROVAL）。"""
+
+    def __init__(self, alias: str, running_jobs: int) -> None:
+        self.running_jobs = int(running_jobs)
+        super().__init__(
+            f"远端 {alias} 仍有 {self.running_jobs} 个运行中任务，升级会重启 agent",
+            code=EXIT_APPROVAL,
+            hint="确认允许重启后传 confirm_with_running_jobs=True（持锁训练子进程不受影响）",
+        )
+
+
+def _resolve_deploy_options(
+    options: DeployOptions | None, legacy_kwargs: dict[str, Any]
+) -> DeployOptions:
+    unknown = sorted(set(legacy_kwargs) - _LEGACY_DEPLOY_KEYS)
+    if unknown:
+        raise FtwError(
+            f"未知 deploy 参数：{', '.join(unknown)}",
+            code=EXIT_CONFIG,
+            hint="仅允许 python/port/force/unit/confirm_with_running_jobs",
+        )
+    if options is not None and legacy_kwargs:
+        raise FtwError("不能同时传 DeployOptions 与旧关键字参数", code=EXIT_CONFIG)
+    if options is not None:
+        return options
+    return DeployOptions(
+        python=legacy_kwargs.get("python"),
+        port=int(legacy_kwargs.get("port", 0)),
+        force=bool(legacy_kwargs.get("force", False)),
+        unit=str(legacy_kwargs.get("unit", "auto")),
+        confirm_with_running_jobs=bool(legacy_kwargs.get("confirm_with_running_jobs", False)),
+    )
+
+
+def _check_preflight_disk(target: dict[str, Any]) -> dict[str, Any]:
     preflight = _parse_preflight(_remote_call(target, PREFLIGHT_SCRIPT).stdout)
     if preflight["disk_kb"] < MIN_DISK_KB:
         raise FtwError(
@@ -699,75 +1254,199 @@ def deploy(root: Path, alias: str, python: str | None = None, port: int = 0,
             code=EXIT_ENV_PRECHECK,
             hint="清理 $HOME 或换一台机器",
         )
-    python_path = _resolve_python(target, python)
+    return preflight
 
-    _remote_call(target, f"mkdir -p {AGENT_ROOT}/src {AGENT_ROOT}/bin", timeout=START_TIMEOUT)
+
+def _cleanup_staging(target: dict[str, Any]) -> None:
+    _run(ssh_argv(target, f'rm -rf "{AGENT_ROOT}/src.new" "{AGENT_LAUNCHER}.new"'))
+
+
+def _stage_and_verify_agent(target: dict[str, Any], python_path: str) -> None:
+    _remote_call(
+        target,
+        f'rm -rf "{AGENT_ROOT}/src.new" && mkdir -p "{AGENT_ROOT}/src.new" "{AGENT_ROOT}/bin"',
+        timeout=START_TIMEOUT,
+    )
     package = _package_dir(Path.cwd())
-    completed = _run(scp_argv(target, package, f"{AGENT_DIR_SFTP}/src/"), timeout=INSTALL_TIMEOUT)
+    completed = _run(
+        scp_argv(target, package, f"{AGENT_DIR_SFTP}/src.new/"), timeout=INSTALL_TIMEOUT
+    )
     if completed.returncode != 0:
+        _cleanup_staging(target)
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
         code = _failure_code(detail[-1] if detail else "scp 失败")
-        raise FtwError(f"拷贝 agent 失败：{detail[-1] if detail else 'scp 失败'}", code=code,
-                       hint=_failure_hint(code))
+        raise FtwError(
+            f"拷贝 agent 失败：{detail[-1] if detail else 'scp 失败'}",
+            code=code,
+            hint=_failure_hint(code),
+        )
     script = launcher_script(python_path)
     _remote_call(
         target,
-        f"printf '%s' {shlex.quote(script)} > {AGENT_LAUNCHER} && chmod 700 {AGENT_LAUNCHER}",
+        f"printf '%s' {shlex.quote(script)} > \"{AGENT_LAUNCHER}.new\" "
+        f'&& chmod 700 "{AGENT_LAUNCHER}.new"',
         timeout=START_TIMEOUT,
     )
-
-    handshake = _parse_json(_remote_call(target, f"{AGENT_LAUNCHER} --version").stdout, "版本握手")
+    version_cmd = (
+        f'PYTHONPATH="{AGENT_ROOT}/src.new" {shlex.quote(python_path)} '
+        f'-m ftflow.agent.service --state "{AGENT_ROOT}" --version'
+    )
+    try:
+        handshake = _parse_json(_remote_call(target, version_cmd).stdout, "版本握手")
+    except FtwError:
+        _cleanup_staging(target)
+        raise
     if handshake.get("version") != ftflow.__version__:
+        _cleanup_staging(target)
         raise FtwError(
             f"agent 版本不匹配：远端 {handshake.get('version')}，控制面 {ftflow.__version__}",
             code=EXIT_REMOTE_VERIFY,
             hint="用同版本的 ftflow 重新 deploy；不要跨版本混用协议",
         )
 
-    current = status(root, alias)
-    mode = _unit_mode(target, unit, current)
-    if mode == "systemd" and port == 0:
-        port = _free_port(target, python_path)
 
-    current_unit = current.get("unit") or "nohup"
-    # 代码指纹也要对上：版本号在开发周期里一直不变，只比版本号发现不了
-    # 「远端跑着旧 agent」，那样协议会错配还不报错。
-    if (current["running"] and current["version"] == ftflow.__version__ and not force
-            and current_unit == mode and current.get("build") == local_build()):
-        _save_deploy(root, alias, target, python_path, current["port"], "ready", unit=current_unit)
-        return {"alias": alias, "status": "ready", "action": "unchanged", "unit": current_unit,
-                "python": python_path, "port": current["port"], "preflight": preflight}
+def _stop_agent(target: dict[str, Any], current: dict[str, Any]) -> None:
+    if not current.get("running"):
+        return
+    if current.get("unit") == "systemd":
+        _remote_call(
+            target, f"systemctl --user stop {UNIT_NAME} 2>/dev/null || true", timeout=START_TIMEOUT
+        )
+    else:
+        _remote_call(target, f"kill {current['pid']} 2>/dev/null || true", timeout=START_TIMEOUT)
+    _wait_stopped(target)
 
-    if current["running"]:
-        if current.get("unit") == "systemd":
-            _remote_call(target, f"systemctl --user stop {UNIT_NAME} 2>/dev/null || true",
-                         timeout=START_TIMEOUT)
-        else:
-            _remote_call(target, f"kill {current['pid']} 2>/dev/null || true",
-                         timeout=START_TIMEOUT)
-        _wait_stopped(target)
 
+def _backup_and_swap_agent(target: dict[str, Any], mode: str) -> None:
+    stale_rm = f'rm -f "{AGENT_LAUNCHER}.old"'
+    backup_parts = [
+        f'{{ [ ! -f "{AGENT_LAUNCHER}" ] || mv "{AGENT_LAUNCHER}" "{AGENT_LAUNCHER}.old"; }}'
+    ]
+    if mode == "systemd":
+        stale_rm += f' "{UNIT_PATH}.old"'
+        backup_parts.append(f'{{ [ ! -f "{UNIT_PATH}" ] || mv "{UNIT_PATH}" "{UNIT_PATH}.old"; }}')
+    _remote_call(target, " && ".join([stale_rm, *backup_parts]), timeout=START_TIMEOUT)
+    swap_cmd = (
+        f'rm -rf "{AGENT_ROOT}/src.old" && '
+        f'{{ [ ! -d "{AGENT_ROOT}/src" ] || mv "{AGENT_ROOT}/src" "{AGENT_ROOT}/src.old"; }} && '
+        f'mv "{AGENT_ROOT}/src.new" "{AGENT_ROOT}/src" && '
+        f'mv "{AGENT_LAUNCHER}.new" "{AGENT_LAUNCHER}" && chmod 700 "{AGENT_LAUNCHER}"'
+    )
+    _remote_call(target, swap_cmd, timeout=START_TIMEOUT)
+
+
+def _start_agent(target: dict[str, Any], python_path: str, mode: str, port: int) -> str:
     if mode == "systemd":
         _install_unit(target, python_path, port)
         main_pid = _remote_call(
-            target, f"systemctl --user show -p MainPID --value {UNIT_NAME}", timeout=START_TIMEOUT,
+            target, f"systemctl --user show -p MainPID --value {UNIT_NAME}", timeout=START_TIMEOUT
         ).stdout.strip()
-        pid = main_pid if main_pid.isdigit() and int(main_pid) > 0 else ""
-    else:
-        started = _remote_call(
-            target,
-            f"nohup {AGENT_LAUNCHER} --serve --port {port} "
-            f">> {AGENT_ROOT}/agent.log 2>&1 & echo $!",
-            timeout=START_TIMEOUT,
-        ).stdout.strip().splitlines()
-        pid = started[-1] if started else ""
-    if not pid.isdigit():
-        raise FtwError("agent 启动失败：没有拿到 pid", code=EXIT_REMOTE_UNREACHABLE,
-                       hint=f"看远端 {AGENT_ROOT}/agent.log 或 systemctl --user status {UNIT_NAME}")
-    ready = _wait_ready(target, python_path)
+        return main_pid if main_pid.isdigit() and int(main_pid) > 0 else ""
+    started = _remote_call(
+        target,
+        f"nohup {AGENT_LAUNCHER} --serve --port {port} >> {AGENT_ROOT}/agent.log 2>&1 & echo $!",
+        timeout=START_TIMEOUT,
+    ).stdout.strip().splitlines()
+    return started[-1] if started else ""
+
+
+def _rollback_deploy(
+    target: dict[str, Any], mode: str, previous: dict[str, Any], swapped: bool
+) -> bool:
+    parts: list[str] = []
+    if swapped:
+        parts.append(
+            f'rm -rf "{AGENT_ROOT}/src.failed" && '
+            f'{{ [ ! -d "{AGENT_ROOT}/src" ] || '
+            f'mv "{AGENT_ROOT}/src" "{AGENT_ROOT}/src.failed"; }} && '
+            f'{{ [ ! -d "{AGENT_ROOT}/src.old" ] || '
+            f'mv "{AGENT_ROOT}/src.old" "{AGENT_ROOT}/src"; }}'
+        )
+    parts.append(
+        f'{{ [ ! -f "{AGENT_LAUNCHER}.old" ] || mv "{AGENT_LAUNCHER}.old" "{AGENT_LAUNCHER}"; }}'
+    )
+    if mode == "systemd":
+        parts.append(f'{{ [ ! -f "{UNIT_PATH}.old" ] || mv "{UNIT_PATH}.old" "{UNIT_PATH}"; }}')
+    parts.append(f'rm -f "{AGENT_LAUNCHER}.new"')
+    completed = _run(ssh_argv(target, " && ".join(parts)), timeout=START_TIMEOUT)
+    if previous.get("running"):
+        if previous.get("unit") == "systemd":
+            restart_cmd = f"systemctl --user daemon-reload && systemctl --user start {UNIT_NAME}"
+            _run(ssh_argv(target, restart_cmd), timeout=START_TIMEOUT)
+        else:
+            prev_port = int(previous.get("port") or 0)
+            _run(
+                ssh_argv(
+                    target,
+                    f"nohup {AGENT_LAUNCHER} --serve --port {prev_port} "
+                    f">> {AGENT_ROOT}/agent.log 2>&1 &",
+                ),
+                timeout=START_TIMEOUT,
+            )
+    return completed.returncode == 0
+
+
+def _is_unchanged_deploy(current: dict[str, Any], mode: str, opts: DeployOptions) -> bool:
+    # 代码指纹也要对上：版本号在开发周期里一直不变，只比版本号发现不了漂移。
+    return bool(
+        current["running"]
+        and current["version"] == ftflow.__version__
+        and not opts.force
+        and (current.get("unit") or "nohup") == mode
+        and current.get("build") == local_build()
+    )
+
+
+def deploy(
+    root: Path,
+    alias: str,
+    options: DeployOptions | None = None,
+    **legacy_kwargs: Any,
+) -> dict[str, Any]:
+    """装 agent 并自启；先暂存校验再原子切换，启动失败自动回滚。"""
+    opts = _resolve_deploy_options(options, legacy_kwargs)
+    ensure_host_key(root, alias, accept_new=False)
+    target = get_remote(root, alias)
+    preflight = _check_preflight_disk(target)
+    python_path = _resolve_python(target, opts.python)
+    # fail-closed：status() 抛 13/18 时绝不盲目覆盖部署。
+    current = status(root, alias)
+    mode = _unit_mode(target, opts.unit, current)
+    current_unit = current.get("unit") or "nohup"
+    if _is_unchanged_deploy(current, mode, opts):
+        _save_deploy(root, alias, target, python_path, current["port"], "ready", unit=current_unit)
+        return {
+            "alias": alias, "status": "ready", "action": "unchanged",
+            "unit": current_unit, "python": python_path,
+            "port": current["port"], "preflight": preflight,
+        }
+    running_jobs = int(current.get("running_jobs") or 0)
+    if running_jobs > 0 and not opts.confirm_with_running_jobs:
+        raise RunningJobsError(alias, running_jobs)
+    port = _free_port(target, python_path) if mode == "systemd" and opts.port == 0 else opts.port
+    _stage_and_verify_agent(target, python_path)
+    _stop_agent(target, current)
+    swapped = False
+    try:
+        _backup_and_swap_agent(target, mode)
+        swapped = True
+        pid = _start_agent(target, python_path, mode, port)
+        if not pid.isdigit():
+            raise FtwError(
+                "agent 启动失败：没有拿到 pid",
+                code=EXIT_REMOTE_UNREACHABLE,
+                hint=f"看远端 {AGENT_ROOT}/agent.log 或 systemctl --user status {UNIT_NAME}",
+            )
+        ready = _wait_ready(target, python_path)
+    except FtwError as exc:
+        rolled_back = _rollback_deploy(target, mode, current, swapped=swapped)
+        suffix = "（已回滚至旧版本）" if rolled_back else "（回滚命令部分失败，请检查远端）"
+        raise FtwError(f"{exc.message}{suffix}", code=exc.code, hint=exc.hint) from exc
     _save_deploy(root, alias, target, python_path, int(ready["port"]), "ready", unit=mode)
-    return {"alias": alias, "status": "ready", "action": "started", "pid": int(pid), "unit": mode,
-            "python": python_path, "port": int(ready["port"]), "preflight": preflight}
+    return {
+        "alias": alias, "status": "ready", "action": "started", "pid": int(pid),
+        "unit": mode, "python": python_path, "port": int(ready["port"]), "preflight": preflight,
+    }
 
 
 def _save_deploy(root: Path, alias: str, target: dict[str, Any], python_path: str,
@@ -859,6 +1538,16 @@ def _health_ok(target: dict[str, Any], python_path: str, port: int) -> bool:
         return False
 
 
+def _attach_status_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """在 status() 三条返回路径统一补齐 local_build / drift / running_jobs。"""
+    current_build = local_build()
+    running = bool(payload.get("running"))
+    payload["local_build"] = current_build
+    payload["drift"] = bool(running and payload.get("build") != current_build)
+    payload["running_jobs"] = int(payload.get("running_jobs") or 0) if running else 0
+    return payload
+
+
 def status(root: Path, alias: str) -> dict[str, Any]:
     """远端 agent 的运行状态；连不上时按 PRD 退 13，不假装「没在跑」。"""
     ensure_host_key(root, alias, accept_new=False)
@@ -869,23 +1558,31 @@ def status(root: Path, alias: str) -> dict[str, Any]:
     state = (active.stdout or "").strip() or (active.stderr or "").strip()
     systemd_managed = state == "active"
     if target.get("unit") == "systemd" and not systemd_managed:
-        return {"alias": alias, "running": False, "installed": True, "pid": 0,
+        return _attach_status_fields(
+            {
+                "alias": alias, "running": False, "installed": True, "pid": 0,
                 "port": target.get("agent_port", 0), "version": target.get("version"),
-                "unit": "systemd", "state": state}
+                "unit": "systemd", "state": state,
+            }
+        )
     completed = _run(ssh_argv(target, f"{AGENT_LAUNCHER} --status"))
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
         message = detail[-1] if detail else f"exit={completed.returncode}"
         if completed.returncode == 127 or "No such file" in message or "not found" in message:
-            return {"alias": alias, "running": False, "installed": False, "pid": 0, "port": 0,
-                    "version": None}
+            return _attach_status_fields(
+                {
+                    "alias": alias, "running": False, "installed": False, "pid": 0,
+                    "port": 0, "version": None,
+                }
+            )
         code = _failure_code(message)
         raise FtwError(f"查询 agent 状态失败：{message}", code=code, hint=_failure_hint(code))
     payload = _parse_json(completed.stdout, "状态查询")
     payload["alias"] = alias
     payload["unit"] = "systemd" if systemd_managed else "nohup"
     payload["state"] = state
-    return payload
+    return _attach_status_fields(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -923,6 +1620,24 @@ def scp_from_argv(target: dict[str, Any], remote_source: str, local_destination:
     return argv
 
 
+def _validate_agent_query(query: str) -> None:
+    """严格校验 agent HTTP 查询串：仅允许白名单非负整数参数且不可重复。"""
+    hint = "仅允许 tail/offset/log_offset/vram_offset/max_bytes=<数字>"
+    if not query:
+        raise FtwError("agent 调用查询串非法：不能为空", code=EXIT_CONFIG, hint=hint)
+    seen: set[str] = set()
+    for part in query.split("&"):
+        key, sep, value = part.partition("=")
+        if (
+            not sep
+            or key not in _ALLOWED_AGENT_QUERY_KEYS
+            or key in seen
+            or not _QUERY_INT_RE.fullmatch(value)
+        ):
+            raise FtwError(f"agent 调用查询串非法：{query}", code=EXIT_CONFIG, hint=hint)
+        seen.add(key)
+
+
 def agent_call(
     target: dict[str, Any],
     method: str,
@@ -944,20 +1659,18 @@ def agent_call(
         )
     # 端口与路径在拼进远端命令前收紧：端口必须 1-65535，路径只允许安全字符集
     #（agent 只绑 127.0.0.1，SSRF 面收敛为「打自己」，但仍防畸形输入进命令行）。
-    if not 1 <= port <= 65535:
+    if not MIN_PORT <= port <= MAX_PORT:
         raise FtwError(
             f"agent 端口非法：{port}", code=EXIT_CONFIG, hint="ftflow target add 重新登记"
         )
-    # 路径与 query 分开校验：日志接口要带 ?tail=N，query 只放行这一种形态。
+    # 路径与 query 分开校验：query 仅放行白名单非负整数键。
     path_only, separator, query = path.partition("?")
     if not re.fullmatch(r"/[A-Za-z0-9/._-]*", path_only):
         raise FtwError(
             f"agent 调用路径非法：{path}", code=EXIT_CONFIG, hint="仅允许 / 与字母数字._-"
         )
-    if separator and not re.fullmatch(r"tail=[0-9]{1,9}", query):
-        raise FtwError(
-            f"agent 调用查询串非法：{query}", code=EXIT_CONFIG, hint="仅允许 tail=<数字>"
-        )
+    if separator:
+        _validate_agent_query(query)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
     # 内嵌脚本用 http.client + 字面量回环主机名（端口/路径已在上文校验）；
     # 认证令牌由远端脚本直接从 $HOME/.ftflow/agent/agent.token 读取，绝不经命令行传密钥。
@@ -1013,6 +1726,40 @@ def job_status(target: dict[str, Any], job_id: str) -> dict[str, Any]:
 
 def job_log(target: dict[str, Any], job_id: str, tail: int = 200_000) -> str:
     return str(agent_call(target, "GET", f"/jobs/{job_id}/log?tail={tail}").get("log") or "")
+
+
+def job_telemetry(
+    target: dict[str, Any],
+    job_id: str,
+    *,
+    log_offset: int = 0,
+    vram_offset: int = 0,
+    max_bytes: int = LOG_TAIL_LIMIT,
+) -> dict[str, Any]:
+    """按字节偏移增量拉取远端任务状态、日志与显存采样。"""
+    if not JOB_ID_RE.match(job_id):
+        raise FtwError(
+            f"任务 id 非法：{job_id}",
+            code=EXIT_CONFIG,
+            hint="任务 id 由平台生成，不接受外部拼接",
+        )
+    if (
+        isinstance(log_offset, bool)
+        or isinstance(vram_offset, bool)
+        or log_offset < 0
+        or vram_offset < 0
+    ):
+        raise FtwError(
+            "遥测偏移量必须为非负整数",
+            code=EXIT_CONFIG,
+            hint="log_offset 与 vram_offset 必须 >= 0",
+        )
+    clamped_max = max(1, min(int(max_bytes), LOG_TAIL_LIMIT))
+    path = (
+        f"/jobs/{job_id}/telemetry"
+        f"?log_offset={int(log_offset)}&vram_offset={int(vram_offset)}&max_bytes={clamped_max}"
+    )
+    return agent_call(target, "GET", path)
 
 
 def job_manifest(target: dict[str, Any], job_id: str) -> list[dict[str, Any]]:
