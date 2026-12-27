@@ -32,7 +32,7 @@ REQ: REQ-CLOUD-001, REQ-CLOUD-003
    - 既有测试核对：`tests/test_api_targets.py` 中仅 `:126` 与 `:250` 的 deploy 用例带 `Idempotency-Key`，其余 `POST /api/targets`、`DELETE /api/targets/{alias}`、`POST /api/targets/{alias}/test`（含 `tests/test_error_codes_contract.py:183, 192`）均省略 `Idempotency-Key`。既有目标写路由须锁定为「可选且命中时生效（optional-honored）」。
 6. **前端远端卡片分散 3 处且缺独立一级入口**：
    - `web/src/components/TopBar.tsx:19, 39-46` 的 `ActiveView` 与 `NAV_ITEMS` 仅含 6 项（无 `"targets"` / `"算力与云卡"`）；`web/src/components/Icons.tsx`（共 324 行，末项 `ShuffleIcon` `:311-321`）无 `ServerIcon`。
-   - `web/src/App.tsx:1313-1436` 的 `renderRemoteTargetsCard()` 在 `:1936`、`:1979`、`:2249` 重复挂载 3 次，无 SSH 粘贴解析、无公钥引导、无 GPU/容器卡片、无漂移升级横幅，删除按钮（`:1418-1424`）无内联二次确认。
+   - `web/src/App.tsx:1316-1436` 的 `renderRemoteTargetsCard()` 在 `:1936`、`:1979`、`:2249` 重复挂载 3 次，无 SSH 粘贴解析、无公钥引导、无 GPU/容器卡片、无漂移升级横幅，删除按钮（`:1418-1424`）无内联二次确认。
 
 ## 决策
 
@@ -141,7 +141,7 @@ flowchart LR
   - **注记 `key_path` 安全**：`remotes.json`（`0o600`）仅存路径，API 响应经 `_public_target`（`routes_targets.py:59-63`）剥离 `"key"`。
 - **向后兼容扩展 `probe(root, alias, *, with_hardware: bool = False)`（`:460-492`）**：
   - 保留全部既有键 `{alias, host, system, python, gpu, agent_dir_exists, checked_at}`；同时兼容解析旧 4 字段输出（`Linux|Python 3.12.3|/usr/bin/nvidia-smi|yes`）与带 `containers`/`disk_free_gb` 的扩展输出（保持 `tests/test_remote.py:107-121` 通过）。
-  - 仅当 `with_hardware=True`（由 `routes_targets.py:targets_test` 与 CLI `target test` 传入）时才调用 `hardware.collect_remote(alias, root)`，避免污染 `lab.json` 及在 `src/ftflow/deploy/orchestrate.py:199` / `src/ftflow/deploy/remote.py:1430` 引入额外 SSH 往返；因 `src/ftflow/core/hardware.py:281-290` 内部捕获 `FtwError` 并返回兜底 `HardwareProfile(accelerator="cpu", arch="unknown", stale=True)`，仅当未抛 `FtwError` 且 `not (profile.stale or profile.arch == "unknown")` 时才调用 `hardware.save_cache(profile)`，在 `except FtwError:` 或 `profile.stale or profile.arch == "unknown"` 时跳过写缓存并置 `"hardware": None`（不阻断连通测试）。
+  - 仅当 `with_hardware=True`（由 `routes_targets.py:targets_test` 与 CLI `target test` 传入）时才调用 `hardware.collect_remote(alias, root)`，避免污染 `lab.json` 及在 `src/ftflow/deploy/orchestrate.py:199` / `src/ftflow/deploy/remote.py:1431` 引入额外 SSH 往返；因 `src/ftflow/core/hardware.py:281-290` 内部捕获 `FtwError` 并返回兜底 `HardwareProfile(accelerator="cpu", arch="unknown", stale=True)`，仅当未抛 `FtwError` 且 `not (profile.stale or profile.arch == "unknown")` 时才调用 `hardware.save_cache(profile)`，在 `except FtwError:` 或 `profile.stale or profile.arch == "unknown"` 时跳过写缓存并置 `"hardware": None`（不阻断连通测试）。
 - **`agent_call` 查询白名单与 `job_telemetry`（`:957, 1010-1024`）**：
   - 将 `:957` 的 query 校验由 `r"tail=[0-9]{1,9}"` 改为参数级严格白名单解析：拆解 `&` 分段后仅允许 `{tail, offset, log_offset, vram_offset, max_bytes}` 且每个键至多出现一次、值严格匹配 `^[0-9]{1,9}$`。既有违规用例 `"/jobs/job-1/log?tail=10&x=1"`（`tests/test_remote.py:838-851`）仍抛 `EXIT_CONFIG`。
   - 新增 `job_telemetry(target: dict[str, Any], job_id: str, *, log_offset: int = 0, vram_offset: int = 0, max_bytes: int = 200_000) -> dict[str, Any]`，调用 `GET /jobs/{job_id}/telemetry?log_offset={...}&vram_offset={...}&max_bytes={...}`。
@@ -151,7 +151,7 @@ flowchart LR
   - 若已运行、版本/代码指纹/unit 全一致且 `not opts.force`，走 `unchanged` 快路径，**不写入远端目录**。
   - 真正安装/升级时（避免 POSIX `mv src src.old` 嵌套 bug 并兼顾首次安装）：
     1. 暂存前：`rm -rf "$AGENT_ROOT/src.new" && mkdir -p "$AGENT_ROOT/src.new" "$AGENT_ROOT/bin"`，将平台包 `scp` 至 `$AGENT_ROOT/src.new/`，以 `PYTHONPATH="$AGENT_ROOT/src.new"` 校验 `--version`；失败则删除 `src.new` 中止，**在跑旧进程不受影响**。
-    2. 停旧进程并等待退出；覆盖启动器前按存在性备份既有 `$AGENT_LAUNCHER` 与 systemd unit（`$UNIT_PATH`，定义于 `remote.py:532, 569`）：`{ [ ! -f "$AGENT_LAUNCHER" ] || mv "$AGENT_LAUNCHER" "$AGENT_LAUNCHER.old"; }`（当 `mode == "systemd"` 时同时执行 `{ [ ! -f "$UNIT_PATH" ] || mv "$UNIT_PATH" "$UNIT_PATH.old"; }`，兼顾首次安装无旧文件）。
+    2. 停旧进程并等待退出；覆盖启动器前按存在性备份既有 `$AGENT_LAUNCHER`（`remote.py:532`）与 systemd unit（`$UNIT_PATH`，`remote.py:569`）：`{ [ ! -f "$AGENT_LAUNCHER" ] || mv "$AGENT_LAUNCHER" "$AGENT_LAUNCHER.old"; }`（当 `mode == "systemd"` 时同时执行 `{ [ ! -f "$UNIT_PATH" ] || mv "$UNIT_PATH" "$UNIT_PATH.old"; }`，兼顾首次安装无旧文件）。
     3. 原子切换：`rm -rf "$AGENT_ROOT/src.old" && { [ ! -d "$AGENT_ROOT/src" ] || mv "$AGENT_ROOT/src" "$AGENT_ROOT/src.old"; } && mv "$AGENT_ROOT/src.new" "$AGENT_ROOT/src"`。
     4. 写入启动器（与 unit）并拉起新 agent 轮询 `_wait_ready`；若失败，执行回滚：`rm -rf "$AGENT_ROOT/src.failed" && { [ ! -d "$AGENT_ROOT/src" ] || mv "$AGENT_ROOT/src" "$AGENT_ROOT/src.failed"; } && { [ ! -d "$AGENT_ROOT/src.old" ] || mv "$AGENT_ROOT/src.old" "$AGENT_ROOT/src"; }`，并按存在性恢复 `{ [ ! -f "$AGENT_LAUNCHER.old" ] || mv "$AGENT_LAUNCHER.old" "$AGENT_LAUNCHER"; }`（`mode == "systemd"` 时同步执行 `{ [ ! -f "$UNIT_PATH.old" ] || mv "$UNIT_PATH.old" "$UNIT_PATH"; }`）后尽力重启旧 agent（在错误提示中标注已回滚）。
   - `status(root, alias)`（`:862-888`）在**全部三条返回路径**（`:872` systemd 未活动、`:880` 未安装、`:888` 正常运行）均附带 `"local_build": local_build()`、`"drift"`（未运行时为 `False`，运行时为 `payload.get("build") != local_build()`）及 `"running_jobs"`（未运行时为 `0`）。
@@ -219,14 +219,14 @@ flowchart LR
 - **API 客户端 `web/src/lib/api.ts`**：
   - 仅使用 `import type` 引入类型，保持运行时无多余循环依赖。
   - 新增类型：`ParsedSshCommand`、`TargetContainers`、`TargetHardwareSummary`、`TargetBootstrapResult`、`TargetDeployOptions`；扩展 `Target`（可选 `hardware?`、`drift?`、`local_build?`）、`TargetProbe`（可选 `containers?`、`disk_free_gb?`、`hardware?`）、`TargetStatus`（可选 `local_build?`、`drift?`、`running_jobs?`）。
-  - 新增函数：`parseTargetSshCommand(token, command)`、`bootstrapTargetKey(token, alias, payload)`；扩展 `deployTarget` 的 `TargetDeployOptions` 参数保持可选且向后兼容（`confirmWithRunningJobs?: boolean` 映射为 `confirm_with_running_jobs`），确保 Task 5 期间尚未移除 `renderRemoteTargetsCard()`（`web/src/App.tsx:1283`）时编译通过。
+  - 新增函数：`parseTargetSshCommand(token, command)`、`bootstrapTargetKey(token, alias, payload)`；扩展 `deployTarget` 的 `TargetDeployOptions` 参数保持可选且向后兼容（`confirmWithRunningJobs?: boolean` 映射为 `confirm_with_running_jobs`），确保 Task 5 期间尚未移除 `renderRemoteTargetsCard()`（`web/src/App.tsx:1284`）时编译通过。
 - **组件 `web/src/components/TargetsPanel.tsx`（全部函数 `<= 50` 行、参数 `<= 5`）**：
   - 覆盖完整向导流：粘贴 SSH 命令自动解析填表 → 登记 → 测试与可视化指纹确认卡（待确认 vs 指纹变更绝不自动重试）→ 认证方式二选一（一次性密码注入公钥并立即清空输入框 state / 本地密钥文件路径）→ 硬件卡片（GPU 型号、显存、CUDA、可用磁盘、`podman`/`docker` 双引擎就绪徽章）→ agent 状态与代码漂移横幅（检测到 `drift` 或 `running_jobs > 0` 时展示内联确认再升级）→ 目标列表行内二次确认删除。
   - 严守静态卫生：零 `window.confirm`/`alert`/`prompt`、零 `#hex`/`rgb()`/`rgba()`/`hsl()`（含注释）、零 TS `any`、零 `dangerouslySetInnerHTML`、零 `<a href>`、零 `new EventSource`、零裸 `✓`/`✗`。
 - **`web/src/App.tsx` 与 `web/src/styles.css`**：
-  - `App.tsx` 在 `renderActiveView()`（`:2438-2504`）新增 `case "targets":` 挂载 `<TargetsPanel />`；移除 `renderRemoteTargetsCard()`（`:1313-1436`）及仅服务它的冗杂表单状态，将 `:1936`、`:1979`、`:2249` 三处重复挂载替换为单个导航按钮（`"去算力与云卡配置"` `<button type="button" onClick={() => setView("targets")}>`），保留 `<details className="card dev-tools">`（`:1930-1938`）、全部 `#step-1..5` 锚点、`useEffect([selected])` -> `useEffect([view])` -> `pendingDeepLink` 顺序及全部既有 JSX 自闭合计数。
+  - `App.tsx` 在 `renderActiveView()`（`:2438-2504`）新增 `case "targets":` 挂载 `<TargetsPanel />`；移除 `renderRemoteTargetsCard()`（`:1316-1436`）及仅服务它的冗杂表单状态，将 `:1936`、`:1979`、`:2249` 三处重复挂载替换为单个导航按钮（`"去算力与云卡配置"` `<button type="button" onClick={() => setView("targets")}>`），保留 `<details className="card dev-tools">`（`:1930-1938`）、全部 `#step-1..5` 锚点、`useEffect([selected])` -> `useEffect([view])` -> `pendingDeepLink` 顺序及全部既有 JSX 自闭合计数。
   - `web/src/styles.css`（当前共 `6202` 行）仅在文件末尾（`:6202` 之后）追加仅使用 CSS 主题变量的 `.cloud-m3a-*` 样式类，零裸色值。
-  - 新增第 12 项自检脚本 `web/scripts/check_m3a_cloud.mjs`（运行时测试 `m3a_helpers.ts` 纯函数；扫描 `TargetsPanel.tsx`/`TopBar.tsx`/`Icons.tsx` 的零 `<a href>` 与卫生红线，**不扫描 `App.tsx` 既有 `:2004` `<a href={`#step-${item.number}`}>`**；校验 `App.tsx` 挂载、零 `renderRemoteTargetsCard`、`styles.css` 类覆盖与 `api.ts` 契约）。
+  - 新增第 12 项自检脚本 `web/scripts/check_m3a_cloud.mjs`（运行时测试 `m3a_helpers.ts` 纯函数；扫描 `TargetsPanel.tsx`/`TopBar.tsx`/`Icons.tsx` 的零 `<a href>` 与卫生红线，**不扫描 `App.tsx` 既有 `:2006` `<a href={`#step-${item.number}`}>`**；校验 `App.tsx` 挂载、零 `renderRemoteTargetsCard`、`styles.css` 类覆盖与 `api.ts` 契约）。
 
 ### D6：测试策略与诚实边界
 
