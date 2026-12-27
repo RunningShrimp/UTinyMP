@@ -154,9 +154,12 @@ def _run_idempotent_json(
 
 def _check_package_symlinks(root: Path, proj_dir: Path, name: str) -> None:
     for rel in (
+        "project.yaml",
         "datasets",
         distill_workbench.PROCESSED_REL_DIR,
         "distill",
+        "distill/prompts",
+        "distill/prompts/default.yaml",
         "distill/teacher.yaml",
         "distill/traces",
         "reports",
@@ -186,7 +189,7 @@ def _execute_package(
                     code=EXIT_PARSE,
                     hint="格式须为 v001 或 1（匹配 ^(?:v)?[0-9]{1,6}$）",
                 )
-            target_version = distill._normalize_version(raw_version)
+            target_version = distill.normalize_version(raw_version)
         else:
             target_version = distill_workbench.next_processed_version(root, proj_dir)
         out_dir = proj_dir / distill_workbench.PROCESSED_REL_DIR / target_version

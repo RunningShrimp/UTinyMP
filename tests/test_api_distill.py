@@ -58,6 +58,7 @@ def test_distill_status_and_plan(workspace: Path) -> None:
     assert body["samples"] == 4
     assert body["tokens_out_per_sample"] == 800
     assert body["total_cost"] == 0.0
+    assert body["has_budget"] is True
     assert "ftflow distill plan demo" in body["cli"]
 
 

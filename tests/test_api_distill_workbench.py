@@ -419,6 +419,55 @@ def test_package_audit_and_symlink_rejections(
     assert not (ws / "projects" / "demo" / "datasets" / "processed" / "v002").exists()
 
 
+@pytest.mark.parametrize(
+    "rel_target",
+    ["project.yaml", "distill/prompts", "distill/prompts/default.yaml"],
+)
+def test_package_rejects_project_yaml_and_prompts_symlinks(
+    ws: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    rel_target: str,
+) -> None:
+    import shutil
+
+    _write_trace(
+        ws,
+        [{"id": "s1", "input": "问1", "content": "答1", "status": "ok", "verdict": "pass"}],
+    )
+    outside = tmp_path_factory.mktemp("outside-pkg")
+    target = ws / "projects" / "demo" / rel_target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.is_dir():
+        shutil.rmtree(target)
+        ext = outside / "prompts"
+        ext.mkdir()
+        target.symlink_to(ext)
+    else:
+        if target.exists():
+            target.unlink()
+        ext = outside / target.name
+        ext.write_text("dummy: 1\n", encoding="utf-8")
+        target.symlink_to(ext)
+
+    called = False
+
+    def _spy_pkg(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return {}
+
+    monkeypatch.setattr(distill, "package_dataset", _spy_pkg)
+    client = TestClient(create_app(ws))
+    res = client.post(
+        "/api/projects/demo/distill/package",
+        json={"confirm": True},
+        headers={"Idempotency-Key": f"pkg-sym-{rel_target.replace('/', '-')}"},
+    )
+    assert res.status_code == 422
+    assert called is False
+
+
 def test_sample_404_null_project_and_bind_failure_release(
     ws: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

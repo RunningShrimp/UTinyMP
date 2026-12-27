@@ -617,3 +617,44 @@ def test_sample_audit_ref_not_found_and_max_bytes(
         dwb.MAX_TRACES_FILE_BYTES,
         dwb.MAX_TRACES_FILE_BYTES,
     ]
+
+
+@pytest.mark.parametrize("bad_id", ["a/b", "a\\b", ".", "..", "has space", "x" * 129])
+def test_save_seeds_rejects_invalid_seed_ids(ws: Path, bad_id: str) -> None:
+    with pytest.raises(FtwError) as exc:
+        dwb.save_seeds(ws, "demo", [{"id": bad_id, "input": "合法问题"}])
+    assert exc.value.code == EXIT_PARSE
+
+
+def test_generate_seeds_sanitizes_invalid_llm_ids_without_collisions(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dwb.save_seeds(ws, "demo", [{"id": "seed-001", "input": "已有种子"}])
+    _write_teacher_slot(ws)
+    llm_rows = [
+        {"id": "a/b", "input": "非法斜杠"},
+        {"id": "seed-002", "input": "合法保留"},
+        {"id": "..", "input": "非法点点"},
+        {"id": "has space", "input": "非法空格"},
+    ]
+    payload = {"choices": [{"message": {"content": json.dumps(llm_rows, ensure_ascii=False)}}]}
+    monkeypatch.setattr(
+        dwb,
+        "HTTP_TRANSPORT",
+        httpx.MockTransport(lambda _req: httpx.Response(200, json=payload)),
+    )
+    res = dwb.generate_seeds(
+        ws, "demo", dwb.SeedGenOptions(goal="测试", count=4, append=True, confirm=True)
+    )
+    added_ids = [row["id"] for row in res["added_seeds"]]
+    assert added_ids[1] == "seed-002"
+    assert len(set(res_ids := [row["id"] for row in res["seeds"]])) == len(res_ids)
+    for sid in res_ids:
+        assert dwb.validate_sample_id(sid) == sid
+
+
+def test_plan_seed_generation_treats_whitespace_api_key_as_missing(ws: Path) -> None:
+    _write_teacher_slot(ws, provider="openai", api_key="   ")
+    plan = dwb.plan_seed_generation(ws, "demo", dwb.SeedGenOptions(goal="客服", count=3))
+    assert plan["has_api_key"] is False
+    assert any("API Key" in w for w in plan["warnings"])

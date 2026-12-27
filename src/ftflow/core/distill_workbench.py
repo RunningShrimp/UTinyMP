@@ -322,6 +322,16 @@ def _reserve_explicit_seed_ids(seeds: list[Any]) -> set[str]:
     return used_ids
 
 
+def _valid_seed_id(item: dict[str, Any]) -> str | None:
+    explicit_id = _explicit_seed_id(item)
+    if explicit_id is None:
+        return None
+    try:
+        return validate_sample_id(explicit_id)
+    except FtwError:
+        return None
+
+
 def _clean_seed_row(item: dict[str, Any], idx: int, used_ids: set[str]) -> dict[str, Any]:
     raw_input = item.get("input")
     if not isinstance(raw_input, str) or not raw_input.strip() or "\x00" in raw_input:
@@ -330,7 +340,7 @@ def _clean_seed_row(item: dict[str, Any], idx: int, used_ids: set[str]) -> dict[
     row["input"] = raw_input.strip()
     explicit_id = _explicit_seed_id(row)
     if explicit_id is not None:
-        row["id"] = explicit_id
+        row["id"] = validate_sample_id(explicit_id)
     else:
         assigned = _next_seed_id(used_ids, idx)
         row["id"] = assigned
@@ -341,17 +351,17 @@ def _clean_seed_row(item: dict[str, Any], idx: int, used_ids: set[str]) -> dict[
 def _dedupe_generated_ids(
     existing: list[dict[str, Any]], generated: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """为生成的种子去重：冲突 ID 重分配新 ID，其余合法唯一 ID 原样保留。"""
+    """为生成的种子去重：非法或冲突 ID 重分配新 ID，其余合法唯一 ID 原样保留。"""
     existing_ids = {eid for row in existing if (eid := _explicit_seed_id(row)) is not None}
     reserved_ids = set(existing_ids)
     for row in generated:
-        if (eid := _explicit_seed_id(row)) is not None:
+        if (eid := _valid_seed_id(row)) is not None:
             reserved_ids.add(eid)
     seen_ids = set(existing_ids)
     result: list[dict[str, Any]] = []
     for idx, row in enumerate(generated, len(existing) + 1):
         item = dict(row)
-        current_id = _explicit_seed_id(item)
+        current_id = _valid_seed_id(item)
         if current_id is None or current_id in seen_ids:
             new_id = _next_seed_id(reserved_ids, idx)
             item["id"] = new_id
@@ -498,6 +508,7 @@ def plan_seed_generation(root: Path, name: str, opts: SeedGenOptions) -> dict[st
     goal = _validate_seed_gen_opts(opts)
     _project_path(root, name)
     slot_cfg, api_key = settings.resolve_slot(root, "distill_teacher")
+    clean_key = api_key.strip()
     provider = slot_cfg.provider.strip()
     base_url = settings.validate_url(slot_cfg.base_url, "distill_teacher.base_url")
     model = slot_cfg.model.strip()
@@ -505,7 +516,7 @@ def plan_seed_generation(root: Path, name: str, opts: SeedGenOptions) -> dict[st
     warnings: list[str] = []
     if not configured:
         warnings.append("尚未配置 distill_teacher 槽位（provider / base_url / model）")
-    elif provider.lower() not in LOCAL_PROVIDERS and not api_key:
+    elif provider.lower() not in LOCAL_PROVIDERS and not clean_key:
         warnings.append("未配置教师 API Key，调用云端接口可能失败")
     if opts.count > SEED_GEN_WARN_COUNT:
         warnings.append("单次生成条数较多，耗时与费用可能增加")
@@ -515,7 +526,7 @@ def plan_seed_generation(root: Path, name: str, opts: SeedGenOptions) -> dict[st
         "provider": provider,
         "base_url": base_url,
         "model": model,
-        "has_api_key": bool(api_key),
+        "has_api_key": bool(clean_key),
         "count": opts.count,
         "timeout_s": opts.timeout_s,
         "append": opts.append,

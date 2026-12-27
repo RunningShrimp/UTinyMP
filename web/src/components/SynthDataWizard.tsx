@@ -386,6 +386,20 @@ function NoticeBanner({ notice }: { notice: BannerNotice }) {
   );
 }
 
+function isLocalProvider(provider: string | null | undefined): boolean {
+  return ["ollama", "vllm"].includes((provider ?? "").trim().toLowerCase());
+}
+
+function formatSampleCost(
+  cost: number | null,
+  currency: string | null,
+  unpriced: boolean,
+): string {
+  if (unpriced) return "未核价（仅按 token）";
+  if (!currency) return "—";
+  return formatDistillCost(cost, currency);
+}
+
 function SeedGenPlanCard(props: {
   plan: SeedGeneratePlanResponse;
   generating: boolean;
@@ -393,7 +407,8 @@ function SeedGenPlanCard(props: {
   onCancel: () => void;
 }) {
   const { plan, generating, onConfirm, onCancel } = props;
-  const blocked = !plan.configured || !plan.hasApiKey;
+  const localNoKey = isLocalProvider(plan.provider) && !plan.hasApiKey;
+  const blocked = !plan.configured || (!plan.hasApiKey && !isLocalProvider(plan.provider));
   return (
     <div className="synth-confirm-card" role="region" aria-label="种子生成预估确认">
       <div className="synth-section-head">
@@ -402,8 +417,16 @@ function SeedGenPlanCard(props: {
           <span className={plan.configured ? "synth-status-badge is-ok" : "synth-status-badge is-bad"}>
             {plan.configured ? "已配置" : "未配置"}
           </span>
-          <span className={plan.hasApiKey ? "synth-status-badge is-ok" : "synth-status-badge is-warn"}>
-            {plan.hasApiKey ? "已检测到密钥" : "缺少 API Key"}
+          <span
+            className={
+              plan.hasApiKey
+                ? "synth-status-badge is-ok"
+                : localNoKey
+                  ? "synth-status-badge is-muted"
+                  : "synth-status-badge is-warn"
+            }
+          >
+            {plan.hasApiKey ? "已检测到密钥" : localNoKey ? "本地免密钥" : "缺少 API Key"}
           </span>
         </div>
       </div>
@@ -1115,8 +1138,16 @@ type SampleCardProps = {
 };
 
 function SampleCardDetails({ sample }: { sample: DistillSample }) {
-  const sampleCost = formatDistillCost(sample.cost, sample.currency ?? "");
-  const judgeCost = formatDistillCost(sample.judgeCost, sample.judgeCurrency ?? "");
+  const teacherUnpriced =
+    sample.status === "ok" && (sample.currency === null || sample.cost === null);
+  const judgeUnpriced =
+    sample.judge !== null &&
+    (sample.judge["price_unverified"] === true || sample.judgeCurrency === null);
+  const sampleCost = formatSampleCost(sample.cost, sample.currency, teacherUnpriced);
+  const judgeCost =
+    sample.judge === null
+      ? "—"
+      : formatSampleCost(sample.judgeCost, sample.judgeCurrency, judgeUnpriced);
   return (
     <>
       <div className="synth-field">
@@ -1883,7 +1914,7 @@ function SynthDataWizardInner(props: SynthDataWizardProps) {
 
   async function handleConfirmGenerateSeeds(): Promise<void> {
     if (generatingSeeds || !seedGenPlan || !seedGenSnapshot) return;
-    if (!seedGenPlan.configured || !seedGenPlan.hasApiKey) {
+    if (!seedGenPlan.configured || (!seedGenPlan.hasApiKey && !isLocalProvider(seedGenPlan.provider))) {
       setErrorMsg("当前尚未完成模型或 API 密钥配置，无法生成种子。");
       return;
     }

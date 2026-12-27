@@ -280,6 +280,7 @@ class DistillPlan:
     judge_price_unverified: bool = False
     unpriced_currencies: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    has_budget: bool = True
 
 
 @dataclass(frozen=True)
@@ -1070,7 +1071,14 @@ def _parse_price_number(data: dict[str, Any], field_name: str, label: str) -> fl
             code=EXIT_CONFIG,
             hint="填写 >= 0 的有限数值，例如 0.5",
         )
-    value = float(raw)
+    try:
+        value = float(raw)
+    except OverflowError as exc:
+        raise FtwError(
+            f"{label} 的 {field_name} 超出浮点数范围",
+            code=EXIT_CONFIG,
+            hint="填写 >= 0 且非 NaN/Inf 的有限数值",
+        ) from exc
     if not math.isfinite(value) or value < 0:
         raise FtwError(
             f"{label} 的 {field_name} 必须是有限非负数（当前为 {value}）",
@@ -1521,6 +1529,8 @@ def _build_plan(
         for cur, amount in bucket.items():
             total_costs[cur] = round(total_costs.get(cur, 0.0) + amount, 6)
     currency, total_cost, warnings = _plan_currency_summary(cfg, total_costs)
+    cap, _ = _effective_budget_cap(cfg.budget)
+    has_budget = cfg.provider in LOCAL_PROVIDERS or cap is not None or cfg.budget.tokens is not None
     return DistillPlan(
         samples=samples,
         tokens_in_per_sample=tokens_in,
@@ -1541,6 +1551,7 @@ def _build_plan(
         judge_price_unverified=cfg.verify.judge_enabled and cfg.verify.judge_price_unverified,
         unpriced_currencies=tuple(sorted(set(unpriced))),
         warnings=tuple(warnings),
+        has_budget=has_budget,
     )
 
 
@@ -2306,7 +2317,9 @@ def _judge_result(
     tokens_out: int,
 ) -> dict[str, Any]:
     verify = ctx.cfg.verify
-    provider = verify.judge_provider or (None if verify.judge_base_url else ctx.cfg.provider)
+    provider = verify.judge_provider or (
+        None if verify.judge_base_url or ctx.cfg.unpriced else ctx.cfg.provider
+    )
     return {
         **base_result,
         "provider": provider,
@@ -2354,7 +2367,7 @@ def _judge_anthropic(
     )
     payload = _anthropic_payload(judge_ctx, user_prompt)
     headers = {"anthropic-version": ANTHROPIC_VERSION}
-    judge_key = _judge_api_key(verify)
+    judge_key = _judge_api_key(verify).strip()
     if judge_key:
         headers["x-api-key"] = judge_key
     client, owned = _judge_http_client(ctx, ANTHROPIC_PROVIDER, base)
@@ -2396,7 +2409,7 @@ def _judge_trace(ctx: RunContext, record: dict[str, Any]) -> dict[str, Any]:
             {"role": "user", "content": user_prompt},
         ],
     }
-    judge_key = _judge_api_key(verify)
+    judge_key = _judge_api_key(verify).strip()
     headers_extra = {"Authorization": f"Bearer {judge_key}"} if judge_key else None
     url = f"{effective_base.rstrip('/')}/chat/completions" if effective_base else None
     client, owned = _judge_http_client(ctx, verify.judge_provider, effective_base)
@@ -2840,6 +2853,11 @@ def _read_trace(path: Path) -> list[dict[str, Any]]:
         if isinstance(row, dict):
             rows.append(row)
     return rows
+
+
+def normalize_version(raw: str) -> str:
+    """公开的数据集版本号归一化入口（供控制面复用）。"""
+    return _normalize_version(raw)
 
 
 def _normalize_version(dataset_version: str) -> str:

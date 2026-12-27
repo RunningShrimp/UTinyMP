@@ -453,9 +453,32 @@ assert.ok(
     distillCardBody.includes("distillPlan.costsByCurrency"),
   "renderDistillCard 须用 formatDistillCost 格式化 distillPlan.totalCost",
 );
+const seedGenCardBody = sliceFunctionBody(wizardSrc, "function SeedGenPlanCard(");
 assert.ok(
-  distillCardBody.includes("detectUnpricedWarning(distillPlan)"),
-  "renderDistillCard 须展示 detectUnpricedWarning(distillPlan) 提示",
+  seedGenCardBody.includes("!isLocalProvider(plan.provider)") &&
+    seedGenCardBody.includes("本地免密钥"),
+  "SeedGenPlanCard 须放行本地免密钥提供方并展示「本地免密钥」标识",
+);
+const confirmSeedsBody = sliceFunctionBody(wizardSrc, "async function handleConfirmGenerateSeeds(");
+assert.ok(
+  confirmSeedsBody.includes("!isLocalProvider(seedGenPlan.provider)"),
+  "handleConfirmGenerateSeeds 须放行本地免密钥提供方",
+);
+const sampleDetailsBody = sliceFunctionBody(wizardSrc, "function SampleCardDetails(");
+assert.ok(
+  wizardStripped.includes("function formatSampleCost(") &&
+    sampleDetailsBody.includes("formatSampleCost(sample.cost, sample.currency") &&
+    sampleDetailsBody.includes("formatSampleCost(sample.judgeCost, sample.judgeCurrency") &&
+    sampleDetailsBody.includes("未核价") === false &&
+    sampleDetailsBody.includes('sample.currency ?? ""') === false &&
+    sampleDetailsBody.includes('sample.judgeCurrency ?? ""') === false,
+  "SampleCardDetails 须复用 formatSampleCost 展示教师与评委费用，避免未核价回退为 0.00",
+);
+assert.ok(
+  distillCardBody.includes("detectUnpricedWarning(distillPlan)") &&
+    distillCardBody.includes("distill.hasUnpriced") &&
+    distillCardBody.includes("distill.judgePriceUnverified"),
+  "renderDistillCard 须展示 distillPlan 与 distill 状态回退的未核价提示",
 );
 
 assert.equal(findJsxSelfClosingTags(appSrc, "ExportDeployPanel").length, 1, "ExportDeployPanel 数量须为 1");

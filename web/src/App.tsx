@@ -1346,7 +1346,16 @@ export default function App() {
   }
 
   function renderDistillCard(projectName: string) {
-    const planWarning = distillPlan ? detectUnpricedWarning(distillPlan) : null;
+    const planWarning = distillPlan
+      ? detectUnpricedWarning(distillPlan)
+      : distill
+        ? detectUnpricedWarning({
+            unpriced: distill.hasUnpriced,
+            judgePriceUnverified: distill.judgePriceUnverified,
+            unpricedCurrencies: distill.unpricedCurrencies,
+            warnings: distill.warnings,
+          })
+        : null;
     return (
       <section className="card">
         <h3>蒸馏</h3>

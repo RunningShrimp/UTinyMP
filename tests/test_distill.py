@@ -2244,3 +2244,91 @@ def test_price_omitted_currency_defaults_usd_and_empty_verified_on_display(
     report_md = distill.render_report(project)
     assert "核对于 未标注" in report_md
 
+
+@pytest.mark.parametrize(
+    ("provider", "budget", "expected"),
+    [
+        ("deepseek", None, (False, False)),
+        ("deepseek", {"usd": 5.0}, (True, False)),
+        ("deepseek", {"limit": 5.0, "currency": "USD"}, (True, False)),
+        ("deepseek", {"tokens": 10_000}, (True, False)),
+        ("vllm", None, (True, False)),
+        ("ollama", None, (True, False)),
+        ("anthropic", {"token_only": True, "tokens": 50_000}, (True, True)),
+    ],
+)
+def test_distill_plan_has_budget_modes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    budget: dict[str, Any] | None,
+    expected: tuple[bool, bool],
+) -> None:
+    want_budget, want_unpriced = expected
+    distill_section: dict[str, Any] = {"enabled": True}
+    if budget is not None:
+        distill_section["budget"] = budget
+    teacher = _teacher(provider=provider)
+    if provider in distill.LOCAL_PROVIDERS:
+        teacher["base_url"] = "http://127.0.0.1:11434/v1"
+        teacher["api_key_env"] = ""
+    else:
+        monkeypatch.setenv(KEY_ENV, "sk-has-budget")
+    project = _project(
+        tmp_path,
+        teacher=teacher,
+        distill_section=distill_section,
+        seeds=_seeds(1),
+        default_budget=False,
+    )
+    plan = distill.estimate(project, 100)
+    assert plan.has_budget is want_budget
+    assert plan.unpriced is want_unpriced
+
+
+def test_unpriced_teacher_judge_fallback_uses_judge_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """token_only 教师下未配置评委 provider/base_url 时，三处统一标 judge:default。"""
+    monkeypatch.setenv(KEY_ENV, "sk-unpriced-judge")
+    project = _project(
+        tmp_path,
+        teacher=_teacher(provider="anthropic", base_url="https://api.example.com"),
+        distill_section={
+            "enabled": True,
+            "budget": {"token_only": True, "tokens": 50_000},
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+        default_budget=False,
+    )
+    plan = distill.estimate(project, 100)
+    assert plan.has_budget is True
+    assert plan.unpriced is True
+    assert "judge:default" in plan.unpriced_currencies
+
+    def _handler(request: httpx.Request, _n: int) -> httpx.Response:
+        if request.url.path.endswith("/v1/messages"):
+            return httpx.Response(
+                200,
+                json={
+                    "content": [{"type": "text", "text": "答"}],
+                    "usage": {"input_tokens": 5, "output_tokens": 5},
+                },
+            )
+        return httpx.Response(200, json=_judge_payload(0.9, "ok"))
+
+    _install(monkeypatch, _handler)
+    summary = distill.run(project, limit=1, approve=True)
+    assert "judge:default" in summary["unpriced_currencies"]
+    row = _rows(project)[0]
+    assert row["judge"]["provider"] is None
+    assert row["judge"]["price_unverified"] is True
+
+
+def test_parse_price_number_rejects_overflow_int() -> None:
+    with pytest.raises(FtwError) as exc:
+        distill._parse_price_number(
+            {"input_per_million": 10**400}, "input_per_million", "test"
+        )
+    assert exc.value.code == distill.EXIT_CONFIG

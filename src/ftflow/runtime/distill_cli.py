@@ -18,8 +18,24 @@ from ftflow.core.errors import EXIT_RUNTIME, FtwError
 from ftflow.runtime import distill
 
 
-def _emit_progress(event: dict[str, Any]) -> None:
-    print(f"[distill-progress] {json.dumps(event, ensure_ascii=False)}", flush=True)
+def _scrub_progress_value(project_dir: Path, value: Any) -> Any:
+    if isinstance(value, str):
+        return _scrub_cli_error(project_dir, value)
+    if isinstance(value, list):
+        return [_scrub_progress_value(project_dir, item) for item in value]
+    if isinstance(value, dict):
+        return {k: _scrub_progress_value(project_dir, v) for k, v in value.items()}
+    return value
+
+
+def _emit_progress(event: dict[str, Any], project_dir: Path | None = None) -> None:
+    if project_dir is None:
+        payload = {
+            k: ws_settings.scrub_secrets(v) if isinstance(v, str) else v for k, v in event.items()
+        }
+    else:
+        payload = _scrub_progress_value(project_dir, event)
+    print(f"[distill-progress] {json.dumps(payload, ensure_ascii=False)}", flush=True)
 
 
 def _scrub_cli_error(project_dir: Path, text: str) -> str:
@@ -43,7 +59,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         limit=args.limit,
         concurrency=args.concurrency,
         approve=bool(args.approve),
-        on_progress=_emit_progress,
+        on_progress=lambda event: _emit_progress(event, project_dir),
     )
     try:
         summary = distill.run_with_progress(project_dir, opts)
