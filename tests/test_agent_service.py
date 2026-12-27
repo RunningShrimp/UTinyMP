@@ -686,7 +686,7 @@ def test_start_job_gpu_lock_conflict_preserves_log_and_survives_restart(tmp_path
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             os.close(fd)
-        assert service._JOB_LOCK_FDS == {}
+        assert json.loads(owner_file.read_text(encoding="utf-8"))["pid"] == child_pid
     finally:
         if agent.poll() is None:
             agent.terminate()
@@ -734,7 +734,8 @@ def test_start_job_persists_validated_run_dir_and_rejects_segment_symlink(tmp_pa
         assert job["run_dir"] == ""
         assert service.read_job(tmp_path, f"job-rd-bad-{idx}")["run_dir"] == ""
 
-    # 运行后将 run_dir 中间段替换为 symlink：遥测不得泄漏外部文件。
+    # 运行后将 run_dir 中间段替换为 symlink：先等 job-rd-ok 退出，遥测不得泄漏外部文件。
+    assert _wait_for(lambda: service.job_status(tmp_path, "job-rd-ok").get("status") == "succeeded")
     exp_dir = workdir / "experiments"
     exp_dir.mkdir(parents=True, exist_ok=True)
     # 先确保之前没有残留内容，替换为 symlink。
@@ -811,6 +812,26 @@ def test_log_offset_utf8_trim_min_clamp_and_truncation_reset(
     assert reset["text"] == "ok"
     assert reset["next_offset"] == 2
     assert reset["size"] == 2
+
+    # 非 ASCII 数字（ISO-8859-1 \xb2 = '²'）不得触发 ValueError / 500。
+    import socket
+
+    assert service._query_int("offset=\xb2&max_bytes=4", "offset", 7) == 7
+    raw_req = (
+        b"GET /jobs/job-utf8/log?offset=\xb2&max_bytes=2 HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\n"
+        + f"Authorization: Bearer {token}\r\nConnection: close\r\n\r\n".encode("ascii")
+    )
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(raw_req)
+        chunks: list[bytes] = []
+        while part := sock.recv(4096):
+            chunks.append(part)
+    head, _, raw_body = b"".join(chunks).partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.0 200 ") or head.startswith(b"HTTP/1.1 200 ")
+    bad_digit = json.loads(raw_body.decode("utf-8"))
+    assert bad_digit["text"] == "ok"
+    assert bad_digit["next_offset"] == 2
 
 
 def test_telemetry_jsonl_line_trim_oversized_line_and_bad_vram_json(
@@ -901,3 +922,192 @@ def test_telemetry_jsonl_line_trim_oversized_line_and_bad_vram_json(
     assert tel_eof_partial["vram_samples"]["text"] == ""
     assert tel_eof_partial["vram_samples"]["next_offset"] == 0
     assert tel_eof_partial["vram_samples"].get("line_too_long") is not True
+
+
+def test_cleanup_gpu_owner_requires_unlocked_gpu_lock(tmp_path: Path) -> None:
+    """_cleanup_gpu_owner 仅在成功非阻塞拿到 gpu.lock 且 job_id/pid 匹配时清理 gpu.owner。"""
+    import fcntl
+
+    locks_dir = tmp_path / "locks"
+    locks_dir.mkdir(parents=True)
+    lock_file = locks_dir / "gpu.lock"
+    owner_file = locks_dir / "gpu.owner"
+    owner_body = json.dumps({"job_id": "job-a", "pid": 1234})
+    owner_file.write_text(owner_body, encoding="utf-8")
+
+    # gpu.lock 缺失时不得触碰 gpu.owner。
+    service._cleanup_gpu_owner(tmp_path, "job-a", 1234)
+    assert owner_file.is_file()
+
+    # gpu.lock 为软链时不得触碰 gpu.owner。
+    real_lock = tmp_path / "real.lock"
+    real_lock.write_text("", encoding="utf-8")
+    lock_file.symlink_to(real_lock)
+    service._cleanup_gpu_owner(tmp_path, "job-a", 1234)
+    assert owner_file.is_file()
+    lock_file.unlink()
+
+    # 另一任务持有 gpu.lock 时不得删除 gpu.owner。
+    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        service._cleanup_gpu_owner(tmp_path, "job-a", 1234)
+        assert owner_file.read_text(encoding="utf-8") == owner_body
+    finally:
+        os.close(fd)
+
+    # 锁空闲但 job_id / pid 不匹配时仍保留 gpu.owner。
+    service._cleanup_gpu_owner(tmp_path, "job-other", 1234)
+    service._cleanup_gpu_owner(tmp_path, "job-a", 9999)
+    assert owner_file.is_file()
+
+    # 锁空闲且 job_id / pid 匹配时清理 gpu.owner，并释放 gpu.lock。
+    service._cleanup_gpu_owner(tmp_path, "job-a", 1234)
+    assert not owner_file.exists()
+    check_fd = os.open(lock_file, os.O_RDWR)
+    try:
+        fcntl.flock(check_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(check_fd)
+
+
+def test_gpu_owner_symlink_rejected_before_spawn_and_write_error_reaps_orphan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gpu.owner 软链在 spawn 前拒绝；spawn 后写 owner 失败会终止并回收子进程释放锁。"""
+    import fcntl
+
+    locks_dir = tmp_path / "locks"
+    locks_dir.mkdir(parents=True)
+    outside = tmp_path / "outside.json"
+    outside.write_text("KEEP", encoding="utf-8")
+    owner_file = locks_dir / "gpu.owner"
+    owner_file.symlink_to(outside)
+    log_file = tmp_path / "jobs" / "job-sym-owner.log"
+    log_file.parent.mkdir(parents=True)
+    log_file.write_bytes(b"KEEP_LOG")
+    monkeypatch.setattr(service, "_PROCS", {})
+    monkeypatch.setattr(service, "_JOB_LOCK_FDS", {})
+
+    popen_called = False
+    real_popen = subprocess.Popen
+
+    def forbid_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+        nonlocal popen_called
+        popen_called = True
+        raise AssertionError("不得在 gpu.owner 软链校验失败后调用 Popen")
+
+    with monkeypatch.context() as ctx:
+        ctx.setattr(service.subprocess, "Popen", forbid_popen)
+        with pytest.raises(ValueError, match="gpu.owner"):
+            service.start_job(tmp_path, {
+                "id": "job-sym-owner",
+                "command": [sys.executable, "-c", "pass"],
+                "workdir": str(tmp_path),
+            })
+    assert not popen_called
+    assert log_file.read_bytes() == b"KEEP_LOG"
+    assert outside.read_text(encoding="utf-8") == "KEEP"
+    assert service._JOB_LOCK_FDS == {}
+
+    # spawn 后 _write_gpu_owner_atomic 抛 OSError：终止并回收子进程，立即释放 gpu.lock。
+    owner_file.unlink()
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_spawn = service._spawn_job_process
+
+    def record_spawn(
+        sdir: Path, jid: str, spec: dict[str, object], lock_fd: int | None
+    ) -> subprocess.Popen[bytes]:
+        proc = real_spawn(sdir, jid, spec, lock_fd)
+        spawned.append(proc)
+        return proc
+
+    def fail_write(_sdir: Path, _jid: str, _pid: int) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(service.subprocess, "Popen", real_popen)
+    monkeypatch.setattr(service, "_spawn_job_process", record_spawn)
+    monkeypatch.setattr(service, "_write_gpu_owner_atomic", fail_write)
+    with pytest.raises(OSError, match="disk full"):
+        service.start_job(tmp_path, {
+            "id": "job-disk-full",
+            "command": [sys.executable, "-c", "import time; time.sleep(60)"],
+            "workdir": str(tmp_path),
+        })
+    assert len(spawned) == 1
+    assert spawned[0].returncode is not None
+    assert not service._pid_alive(spawned[0].pid)
+    assert service._JOB_LOCK_FDS == {}
+    assert "job-disk-full" not in service._PROCS
+    check_fd = os.open(locks_dir / "gpu.lock", os.O_RDWR)
+    try:
+        fcntl.flock(check_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(check_fd)
+
+
+def test_exclusive_gpu_none_still_locks_and_closes_parent_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """exclusive_gpu: None 仍保持 fail-safe 加锁，且父进程在 start_job 返回后立即关闭暂存 fd。"""
+    import fcntl
+
+    monkeypatch.setattr(service, "_PROCS", {})
+    monkeypatch.setattr(service, "_JOB_LOCK_FDS", {})
+    job = service.start_job(tmp_path, {
+        "id": "job-null-gpu",
+        "command": [sys.executable, "-c", "import time; time.sleep(30)"],
+        "workdir": str(tmp_path),
+        "exclusive_gpu": None,
+    })
+    try:
+        assert "job-null-gpu" not in service._JOB_LOCK_FDS
+        assert job["status"] == "running"
+        owner = json.loads((tmp_path / "locks" / "gpu.owner").read_text(encoding="utf-8"))
+        assert owner["job_id"] == "job-null-gpu"
+        with pytest.raises(service.GpuBusyError) as exc_info:
+            service.start_job(tmp_path, {
+                "id": "job-blocked",
+                "command": [sys.executable, "-c", "pass"],
+                "workdir": str(tmp_path),
+            })
+        assert exc_info.value.blocking_job_id == "job-null-gpu"
+    finally:
+        service.stop_job(tmp_path, "job-null-gpu")
+    assert not (tmp_path / "locks" / "gpu.owner").exists()
+    check_fd = os.open(tmp_path / "locks" / "gpu.lock", os.O_RDWR)
+    try:
+        fcntl.flock(check_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(check_fd)
+
+
+def test_running_jobs_count_tracks_detached_and_skips_exited_procs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_running_jobs_count 统计脱离 _PROCS 的存活任务，并跳过已退出的 _PROCS 条目。"""
+    detached = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        service._write_job(tmp_path, "job-detached", {
+            "id": "job-detached",
+            "status": "running",
+            "pid": detached.pid,
+        })
+        service._write_job(tmp_path, "job-exited-reused", {
+            "id": "job-exited-reused",
+            "status": "running",
+            "pid": os.getpid(),
+        })
+        monkeypatch.setattr(
+            service,
+            "_PROCS",
+            {"job-exited-reused": SimpleNamespace(poll=lambda: 0)},
+        )
+        assert service._running_jobs_count(tmp_path) == 1
+    finally:
+        detached.terminate()
+        detached.wait(timeout=5)

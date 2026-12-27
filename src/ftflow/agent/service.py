@@ -29,7 +29,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import ftflow
 
@@ -49,6 +49,8 @@ LOG_TAIL_LIMIT = 200_000
 MAX_BODY_BYTES = 1024 * 1024
 # 停任务时先 SIGTERM 整个进程组，宽限到了再 SIGKILL。
 STOP_GRACE_S = 10
+# spawn 后登记 gpu.owner 失败时终止未纳管子进程组的宽限秒数。
+ORPHAN_STOP_GRACE_S = 2.0
 # 任务 id 白名单：防止路径穿越进 state/jobs/ 之外（SEC-04）。
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
@@ -186,18 +188,21 @@ def _read_job_is_running(path: Path) -> bool:
 def _running_jobs_count(state_dir: Path) -> int:
     """只读统计在跑任务数：严禁调用 list_jobs()，避免 /health 触发 waitpid 或写盘。"""
     live_ids: set[str] = set()
+    exited_ids: set[str] = set()
     with _STATE_LOCK:
         procs_snapshot = list(_PROCS.items())
     for job_id, process in procs_snapshot:
         try:
             if process.poll() is None:
                 live_ids.add(job_id)
+            else:
+                exited_ids.add(job_id)
         except Exception:
             continue
     directory = state_dir / JOBS_DIR
     if directory.is_dir():
         for path in directory.glob("*.json"):
-            if path.stem in live_ids or not _is_safe_job_id(path.stem):
+            if path.stem in live_ids or path.stem in exited_ids or not _is_safe_job_id(path.stem):
                 continue
             if _read_job_is_running(path):
                 live_ids.add(path.stem)
@@ -376,12 +381,26 @@ def _gpu_owner_path(state_dir: Path) -> Path:
     return _locks_dir(state_dir) / GPU_OWNER_FILE
 
 
+def _open_nofollow(path: Path, flags: int, mode: int = 0o644) -> int:
+    return os.open(path, flags | getattr(os, "O_NOFOLLOW", 0), mode)
+
+
+def _open_read_nofollow(path: Path) -> BinaryIO:
+    fd = _open_nofollow(path, os.O_RDONLY)
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _read_gpu_owner(state_dir: Path) -> dict[str, Any]:
     path = _gpu_owner_path(state_dir)
     if not _assert_no_symlink_segments(path, state_dir) or not path.is_file():
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        with _open_read_nofollow(path) as handle:
+            payload = json.loads(handle.read().decode("utf-8"))
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
@@ -394,7 +413,7 @@ def _write_gpu_owner_atomic(state_dir: Path, job_id: str, pid: int) -> None:
         raise ValueError("锁目录包含符号链接")
     locks_dir.mkdir(parents=True, exist_ok=True)
     path = _gpu_owner_path(state_dir)
-    if path.is_symlink():
+    if not _assert_no_symlink_segments(path, state_dir):
         raise ValueError("gpu.owner 包含符号链接")
     body = json.dumps({"job_id": job_id, "pid": pid}, ensure_ascii=False)
     fd, tmp_name = tempfile.mkstemp(dir=locks_dir, prefix=f".{GPU_OWNER_FILE}.", suffix=".tmp")
@@ -411,22 +430,39 @@ def _write_gpu_owner_atomic(state_dir: Path, job_id: str, pid: int) -> None:
 
 
 def _cleanup_gpu_owner(state_dir: Path, job_id: str, pid: int) -> None:
-    """仅当观测到对应子进程已退出且 gpu.owner 指向同一 job_id/pid 时清理。"""
-    owner = _read_gpu_owner(state_dir)
-    if owner.get("job_id") != job_id:
+    """在持有 gpu.lock（非阻塞）时校验并清理 gpu.owner，避免与并发新任务或存活孙进程竞态。"""
+    lock_file = _gpu_lock_path(state_dir)
+    if not _assert_no_symlink_segments(lock_file, state_dir) or not lock_file.is_file():
         return
     try:
-        owner_pid = int(owner.get("pid") or 0)
-    except (ValueError, TypeError):
+        lock_fd = _open_nofollow(lock_file, os.O_RDWR)
+    except OSError:
         return
-    if owner_pid != pid:
-        return
-    path = _gpu_owner_path(state_dir)
-    if _assert_no_symlink_segments(path, state_dir):
+    try:
         try:
-            path.unlink(missing_ok=True)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return
+        owner = _read_gpu_owner(state_dir)
+        if owner.get("job_id") != job_id:
+            return
+        try:
+            owner_pid = int(owner.get("pid") or 0)
+        except (ValueError, TypeError):
+            return
+        if owner_pid != pid:
+            return
+        owner_path = _gpu_owner_path(state_dir)
+        if _assert_no_symlink_segments(owner_path, state_dir):
+            try:
+                owner_path.unlink(missing_ok=True)
+            except OSError:
+                return
+    finally:
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
 
 
 def _acquire_gpu_lock(state_dir: Path, job_id: str) -> int:
@@ -437,10 +473,9 @@ def _acquire_gpu_lock(state_dir: Path, job_id: str) -> int:
         raise ValueError("锁目录包含符号链接")
     locks_dir.mkdir(parents=True, exist_ok=True)
     lock_file = _gpu_lock_path(state_dir)
-    if lock_file.is_symlink():
+    if not _assert_no_symlink_segments(lock_file, state_dir):
         raise ValueError("GPU 锁文件包含符号链接")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(lock_file, flags, 0o644)
+    fd = _open_nofollow(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
@@ -475,6 +510,21 @@ def _close_all_job_lock_fds() -> None:
             continue
 
 
+def _terminate_orphan_process(process: subprocess.Popen[bytes]) -> None:
+    """终止并回收刚启动但登记失败的子进程组，立即释放其继承的 gpu.lock fd。"""
+    if process.poll() is not None:
+        return
+    _signal_group(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=ORPHAN_STOP_GRACE_S)
+    except subprocess.TimeoutExpired:
+        _signal_group(process.pid, signal.SIGKILL)
+        try:
+            process.wait(timeout=ORPHAN_STOP_GRACE_S)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def _spawn_job_process(
     state_dir: Path, job_id: str, spec: dict[str, Any], lock_fd: int | None
 ) -> subprocess.Popen[bytes]:
@@ -490,7 +540,12 @@ def _spawn_job_process(
     if not _assert_no_symlink_segments(log_path, state_dir):
         raise ValueError("日志路径包含符号链接")
     pass_fds: tuple[int, ...] = (lock_fd,) if lock_fd is not None else ()
-    handle = log_path.open("wb")
+    log_fd = _open_nofollow(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    try:
+        handle = os.fdopen(log_fd, "wb")
+    except BaseException:
+        os.close(log_fd)
+        raise
     try:
         return subprocess.Popen(
             _wrapped_argv(job_id, state_dir, command),
@@ -507,6 +562,31 @@ def _spawn_job_process(
         handle.close()
 
 
+def _spawn_with_gpu_lock(
+    state_dir: Path, job_id: str, spec: dict[str, Any], exclusive_gpu: bool
+) -> subprocess.Popen[bytes]:
+    """按需抢占 gpu.lock、前置校验 gpu.owner 非软链、拉起子进程并登记 owner。"""
+    # 必须在以 "wb" 打开 log_path 之前抢占 gpu.lock，确保被拒 409 不截断既有日志。
+    lock_fd = _acquire_gpu_lock(state_dir, job_id) if exclusive_gpu else None
+    try:
+        if lock_fd is not None:
+            with _STATE_LOCK:
+                _JOB_LOCK_FDS[job_id] = lock_fd
+            if not _assert_no_symlink_segments(_gpu_owner_path(state_dir), state_dir):
+                raise ValueError("gpu.owner 包含符号链接")
+        process = _spawn_job_process(state_dir, job_id, spec, lock_fd)
+        if lock_fd is not None:
+            try:
+                _write_gpu_owner_atomic(state_dir, job_id, process.pid)
+            except BaseException:
+                _terminate_orphan_process(process)
+                raise
+        return process
+    finally:
+        if lock_fd is not None:
+            _close_job_lock_fd(job_id)
+
+
 def start_job(state_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
     """起一个任务：独立进程组，日志落盘，状态记在 jobs/<id>.json。"""
     job_id = str(spec.get("id") or "").strip()
@@ -516,19 +596,9 @@ def start_job(state_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
     _validate_job_id(job_id)
     workdir = Path(str(spec.get("workdir") or ".")).expanduser()
     workdir.mkdir(parents=True, exist_ok=True)
-    exclusive_gpu = bool(spec.get("exclusive_gpu", True))
-    # 必须在以 "wb" 打开 log_path 之前抢占 gpu.lock，确保被拒 409 不截断既有日志。
-    lock_fd = _acquire_gpu_lock(state_dir, job_id) if exclusive_gpu else None
-    try:
-        if lock_fd is not None:
-            with _STATE_LOCK:
-                _JOB_LOCK_FDS[job_id] = lock_fd
-        process = _spawn_job_process(state_dir, job_id, spec, lock_fd)
-        if lock_fd is not None:
-            _write_gpu_owner_atomic(state_dir, job_id, process.pid)
-    finally:
-        if lock_fd is not None:
-            _close_job_lock_fd(job_id)
+    # 仅显式 False 关闭 GPU 独占锁，缺失或 null 均保持 fail-safe 加锁。
+    exclusive_gpu = spec.get("exclusive_gpu") is not False
+    process = _spawn_with_gpu_lock(state_dir, job_id, spec, exclusive_gpu)
     with _STATE_LOCK:
         _PROCS[job_id] = process
     # GPU 任务的显存采样：spec 带 run_dir（相对 workdir）才起线程；
@@ -798,7 +868,7 @@ def read_file_chunk(
     if not _assert_no_symlink_segments(path, workdir) or not path.is_file():
         return _empty_chunk()
     try:
-        with path.open("rb") as handle:
+        with _open_read_nofollow(path) as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             truncated = size < start
@@ -850,9 +920,7 @@ def _read_vram_json(workdir: Path, safe_run_dir: Path | None) -> dict[str, Any] 
     if not _assert_no_symlink_segments(path, workdir) or not path.is_file():
         return None
     try:
-        if path.stat().st_size > VRAM_JSON_MAX_BYTES:
-            return None
-        with path.open("rb") as handle:
+        with _open_read_nofollow(path) as handle:
             raw = handle.read(VRAM_JSON_MAX_BYTES + 1)
         if len(raw) > VRAM_JSON_MAX_BYTES:
             return None
@@ -904,7 +972,7 @@ def read_log(state_dir: Path, job_id: str, tail: int = LOG_TAIL_LIMIT) -> str:
     if not _assert_no_symlink_segments(path, state_dir) or not path.is_file():
         return ""
     try:
-        with path.open("rb") as handle:
+        with _open_read_nofollow(path) as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             handle.seek(max(0, size - max(0, tail)))
@@ -1156,7 +1224,7 @@ def _has_query_param(query: str, key: str) -> bool:
 def _query_int(query: str, key: str, default: int) -> int:
     for item in query.split("&"):
         name, _, value = item.partition("=")
-        if name == key and value.isdigit():
+        if name == key and value.isascii() and value.isdigit():
             return int(value)
     return default
 
