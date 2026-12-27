@@ -92,11 +92,11 @@ flowchart TD
         RD["routes_data.py (hub adapters / preview / import)"]
     end
     subgraph Agent["数据 Agent (src/ftflow/agent/)"]
-        HUB["dataset_hub.py (DatasetHubAdapter 注册表)"]
+        HUB["dataset_hub.py (DatasetHubAdapter 注册表 / 许可判定)"]
         MSAD["ModelScopeDatasetAdapter (REST检索/20行/下载)"]
         HFAD["HuggingFaceDatasetAdapter (datasets-server/原始流/Parquet分页)"]
         SLOT["planned slots: opendatalab / kaggle (available=False)"]
-        SRCH["search.py (normalize_license + LICENSE_DENY)"]
+        SRCH["search.py (重导出 normalize_license + LICENSE_DENY)"]
         COL["collect.py (hf源 + LICENSE_DENY拦截 + cache防穿越)"]
     end
     subgraph Core["领域核心 (src/ftflow/core/)"]
@@ -108,14 +108,14 @@ flowchart TD
     PDP --> API --> RD
     RD --> HUB & SRCH
     HUB --> MSAD & HFAD & SLOT
-    SRCH --> HUB
+    SRCH --> HUB & COL
     COL --> HUB
-    RD -. "1. 双锁 + _ensure_idle" .-> IMP
+    RD -. "1. 双锁 + _ensure_project_idle" .-> IMP
     IMP --> PRO
     RD -. "2. 解锁后 Phase 2" .-> DWB
 ```
 
-*图 2：可扩展 `DatasetHubAdapter` 检索、前 20 行预览与一键导入时序/分层（触发：`REQ-ECO-003` / `ADR-0030`；严禁在双锁内调用 `build_data.py` 以避免同进程 flock 死锁，导入与画像完成后先释放 `(project-{name}, edit:{name})` 再执行 Phase 2 重建与 R2 泄漏审计）*
+*图 2：可扩展 `DatasetHubAdapter` 检索、前 20 行预览与一键导入时序/分层（触发：`REQ-ECO-003` / `ADR-0030`；`agent/` 严格无环 DAG：`dataset_hub.py` 不 import `search.py` 或 `collect.py`；下载前先预检 `_ensure_project_idle`，严禁在双锁内调用 `build_data.py` 以避免同进程 flock 死锁，导入与画像完成后先释放 `(project-{name}, edit:{name})` 再执行 Phase 2 重建与 R2 泄漏审计）*
 
 ### D1：统一双源缓存布局与独立模板解析（Zero New Deps）
 
@@ -124,25 +124,28 @@ flowchart TD
   - ModelScope：`<cache_root>/models/<Org>--<Name>/snapshots/<rev>`（与现有 `models.py:88-100` 一致）。
   - HuggingFace：`<cache_root>/hf/hub/models--<Org>--<Name>/snapshots/<rev>`（精确对齐 `src/ftflow/adapters/container.py:248` 的 `HF_HOME={CACHE_DIR}/hf`，无需改容器挂载）。
 - **`src/ftflow/core/models.py` 扩展**：
+  - 保持既有 `is_safe_hub_id`（`:114-122`）向后兼容，完整保护 `tests/test_models_cache.py:21-116`。
+  - 新增严格校验器 `validate_strict_hub_id(hub_id: str) -> str`（1–2 段，每段匹配 `^[A-Za-z0-9][A-Za-z0-9._-]*$`，显式拒绝 `.`/`..`/`?`/`#`/`%`/`@`/`:`/空段/多余斜杠）与 `validate_revision(revision: str) -> str`（匹配 `^[A-Za-z0-9._-]{1,128}$` 且排除 `.`/`..`），供 `model_pull.py`、`dataset_hub.py`、`collect.py`、`routes_models.py` 与 `routes_data.py` 共用；拼接 URL 时逐段执行 `urllib.parse.quote(seg, safe="")`。
   - `resolve_snapshot(model_id, source, pull_cache=None)`（`:76-103`）：对 `source == "hf"` 同样执行两趟 `for require_config in (True, False)`，搜索顺序为 `[pull_cache / "hf" / "hub", _hf_cache()]`（当 `pull_cache` 非空时优先工作区缓存）。
   - `is_model_cached(root, model_id, *, hf_id=None)`（`:128-151`）：在探测 HF 缓存时同时检查 `pull_cache / "hf" / "hub"` 与 `_hf_cache()`，继续保持 `(FtwError, OSError)` 只读兜底返回 `False`、要求存在 `config.json` 与 `is_safe_hub_id` 校验（锁住 `tests/test_models_cache.py:21-116`）。
   - 新增只读 `model_cache_info(root, model_id, *, source="modelscope", hf_id=None) -> dict[str, Any]`：返回 `cached`、`source`、`path`、`revision`、`files`、`bytes`、`has_config`（吞 `OSError`/`FtwError`，绝不抛崩只读目录接口）。
 - **`templates/project/eval.py.tpl:88-126` 与 `templates/project/serve/app.py.tpl:399-437` 同步更新**：
   - 纯标准库实现（零 `import ftflow`，严守 G1）。
-  - 当 `ROOT.parent.name == "projects"` 时，除 `<ws>/cache` 外尝试只读 `<ws>/state/settings.json` 中的 `cache_root` 字段（拒绝 `is_symlink()` 与相对 `..` 穿越，吞 `(OSError, json.JSONDecodeError, ValueError)`；若为空则仅用 `<ws>/cache`）。
-  - 同时探测 ModelScope（`<r>/models/<slug>/snapshots` + `MODELSCOPE_CACHE` + `Path.home() / ".cache" / "modelscope"`）与 HF（`<r>/hf/hub/models--<slug>/snapshots` + `HF_HUB_CACHE` + `<HF_HOME>/hub` + `Path.home() / ".cache" / "huggingface" / "hub"`），保持两趟 `require_config in (True, False)` 优先级与全部 4 个直放子目录 `(("hub", "models"), ("hub",), ("models",), ())`（锁住 `tests/test_eval.py:677-682`）。
+  - 当 `ROOT.parent.name == "projects"` 时，调用 `_read_workspace_cache_root(ws_dir)` 只读 `<ws>/state/settings.json` 中的 `cache_root` 字段：拒绝 `ws_dir`、`ws_dir / "state"` 与 `ws_dir / "state" / "settings.json"` 任一为 `is_symlink()`；无条件检查 `".." in Path(configured).parts`（包含 `~` 开头路径）；相对 `cache_root` 必须经 `resolve()` 约束在 `ws_dir.resolve()` 之内；吞 `(OSError, json.JSONDecodeError, ValueError)`。
+  - 精确搜索优先级（去重）：`[configured_cache, ws_dir / "cache", ...env caches]`，其中 ModelScope 探测 `<r>/models/<slug>/snapshots` + `MODELSCOPE_CACHE` + `Path.home() / ".cache" / "modelscope"`，HF 探测 `<r>/hf/hub/models--<slug>/snapshots` + `HF_HUB_CACHE` + `<HF_HOME>/hub` + `Path.home() / ".cache" / "huggingface" / "hub"`，保持两趟 `require_config in (True, False)` 优先级与全部 4 个直放子目录 `(("hub", "models"), ("hub",), ("models",), ())`（锁住 `tests/test_eval.py:677-682`）。
   - **G3 静态红线（`core/verify.py:82-88,301`、`tests/test_eval.py:627-635`）**：严禁在模板代码或注释中出现带前导斜杠的类似路径字面量（如 `/hf/hub/`、`/models/`），统一用 `Path(...) / "hf" / "hub"` 构造。
 
 ### D2：零依赖 `src/ftflow/core/model_pull.py` 流式拉取与安全防护
 
 - **模块边界**：新建 `src/ftflow/core/model_pull.py`（叶级领域模块，不反向 import `api/supervisor/runtime/agent/deploy/cli`，严守 `scripts/fitness_check.sh`）；所有公开函数满足 `AGENTS.md §4 #2`（参数 ≤ 5、函数 ≤ 50 行，选项收口至 frozen dataclass `PullRequest` / `PullProgress`）。
 - **REST API 与测试注入**：
-  - 使用 `httpx` 访问 HuggingFace Hub API（`/api/models/{id}` + `/resolve/{rev}/{path}`）与 ModelScope Hub API（`/api/v1/models/{id}/repo/files` + `/repo`）；暴露模块级可替换 `HTTP_TRANSPORT: httpx.BaseTransport | None = None` 供单测 `MockTransport` 离线拦截（零外网依赖）。
-  - 复用 `models.is_safe_hub_id`（`models.py:114-122`）拒绝非法 ID；读取 `settings.merged_hub_env(root)` 与 `settings.validate_url`（`settings.py:199-214,389-399`）获取 `hub.hf_mirror` / `hub.modelscope_domain`、`hf_token` / `modelscope_token`（`Authorization: Bearer <token>`）；所有错误与日志先经 `settings.scrub_secrets` 脱敏再截断。
+  - 使用 `httpx` 访问 HuggingFace Hub API（`/api/models/{quoted_id}`、`/api/models/{quoted_id}/revision/{rev}` + `/resolve/{rev}/{path}`）与 ModelScope Hub API（`/api/v1/models/{quoted_id}/repo/files` + `/repo`）；暴露模块级可替换 `HTTP_TRANSPORT: httpx.BaseTransport | None = None` 供单测 `MockTransport` 离线拦截（零外网依赖）。
+  - 调用 `models.validate_strict_hub_id` 拒绝非法 ID、按段执行 `urllib.parse.quote(seg, safe="")`，并在拼入 `/revision/{rev}` 或 `snapshots/{rev}` **之前**对用户输入与上游 API 返回的 `revision` 均执行 `models.validate_revision`（`^[A-Za-z0-9._-]{1,128}$`，排除 `.`/`..`）。
+  - 读取 `settings.merged_hub_env(root)`（`settings.py:389-399`）获取 `hub.hf_mirror` / `hub.modelscope_domain`、`hf_token` / `modelscope_token`（`Authorization: Bearer <token>`）；因 `settings._validate_domain_or_url`（`settings.py:216-230,501-502`）允许裸域名，传入 `settings.validate_url`（`settings.py:199-214`）前若 `hub.modelscope_domain` 不含 `"://"` 则先补 `"https://"`；所有错误与日志先经 `settings.scrub_secrets` 脱敏再截断。
 - **重定向、SSRF 与路径安全**：
-  - 强制 `follow_redirects=False`，手动实现最多 `MAX_REDIRECT_HOPS = 5` 的跳转循环。
-  - **跨源跳转剥离鉴权**：比较当前 origin 与目标 origin（`(scheme, netloc)` 小写归一化）；不同源立即剥离 `Authorization` 头，防止 Token 泄露给对象存储或第三方 CDN。
-  - **跳转目标 SSRF 拒绝**：拒绝非 `http/https`、userinfo、回环/私网/链路本地/保留/组播/未指定 IP（含 IPv4-mapped IPv6 与 DNS 解析结果），**仅对用户显式配置的 mirror origin 豁免私网校验**（便于内网镜像测试与企业私有仓）。
+  - 强制 `follow_redirects=False`，手动实现最多 `MAX_REDIRECT_HOPS = 5` 的跳转循环（提取为可被 `agent/dataset_hub.py` 复用的公共 helper）。
+  - **归一化 origin 元组**：统一按 `(scheme.lower(), hostname.lower(), effective_port)`（默认 `http→80`、`https→443`）比较 origin，同时用于**跨源跳转剥离 `Authorization`** 与 **mirror SSRF 豁免**（确保 `http://127.0.0.1:8080` 绝不豁免 `http://127.0.0.1:9999`）。
+  - **跳转目标 SSRF 拒绝**：拒绝非 `http/https`、userinfo、回环/私网/链路本地/保留/组播/未指定 IP（含 IPv4-mapped IPv6 与 DNS 解析结果）；**仅豁免用户显式写入 `settings.json` 的 mirror origin（`hub.hf_mirror`、`hub.modelscope_domain`）**，绝不豁免仅来自环境变量的 `HF_ENDPOINT` / `MODELSCOPE_ENDPOINT`。
   - **相对文件路径严校**：逐个文件拒绝绝对路径、`..` 段、反斜杠 `\`、`\x00` 控制字符及写入前目标/父目录存在符号链接（调用 `paths.assert_no_symlink_chain`）。
 - **流式落盘、完整性校验与原子替换**：
   - 下载前调用 `shutil.disk_usage` 检查可用空间（已知总大小时要求剩余空间 ≥ `total_bytes + 最小安全余量`），不足即 fail-closed 退 `EXIT_SOURCE`。
@@ -156,30 +159,32 @@ flowchart TD
 
 - **`src/ftflow/core/runner.py` 扩展**：
   - 新增常量 `KIND_MODEL_PULL = "model.pull"`（不以 `train.`/`eval.`/`export.`/`model.export` 开头也不以 `.container` 结尾，故 `is_gpu_kind` 返回 `False`，`lock_resources` 仅持 `project_lock(project)`，不占 GPU 锁，符合 R6）。
-  - `TIMEOUT_BY_KIND` 增补 `KIND_MODEL_PULL: models.DOWNLOAD_TIMEOUT_S`（3600s）。
+  - `TIMEOUT_BY_KIND` 增补 `KIND_MODEL_PULL: models.DOWNLOAD_TIMEOUT_S`（3600s；注意 `worker.py` 当前不对 `TIMEOUT_BY_KIND` 强制墙钟超时，实际 I/O 超时由 `model_pull.py` 的 `httpx` 单次请求超时控制）。
   - 新增 `describe_model_pull(root, project_dir, req)`（参数收口 ≤ 5）生成 `[sys.executable, "-m", "ftflow.runtime.model_pull_cli", str(root), project_dir.name, "--model-id", ..., "--source", ...]`（可带 `--revision`）。
-  - `describe_for_kind()`（`:412-431`）注册 `KIND_MODEL_PULL` 支路（若缺少 `project.yaml` 所需 model_id/source 则从 Spec 读取当前默认模型重新构建）。
+  - `describe_for_kind(project_dir, kind)`（`:412-431`）注册 `KIND_MODEL_PULL` 支路：当 `project_dir.parent.name == "projects"` 时推导 `root = project_dir.parent.parent`（否则抛 `FtwError`），再从 Spec 读取当前默认模型重新构建。
 - **`src/ftflow/core/jobs.py:562-594` 幂等作用域**：
   - `_EXACT_PROJECT_SCOPE_PREFIXES` 增补 `"model_pull:"` 与 `"data:hub_import:"`，确保工程删除/清理时精准回收对应幂等键。
 - **`src/ftflow/supervisor/service.py:224-241` 与 `worker.py:617`**：
   - `service.start_detached()` 将 `if kind in (runner.KIND_MODEL_EXPORT, runner.KIND_DISTILL, runner.KIND_MODEL_PULL):` 统一置 `run_dir=None`（不浪费 `experiments/exp-NNN`），并仿照 `model_export_cli`（`:225-230`）在含 `"ftflow.runtime.model_pull_cli"` 且缺 `"--job-id"` 时自动追加 `["--job-id", job_id]`。
   - `worker.py:617` 将 `runner.KIND_MODEL_PULL` 加入 `NO_AUTO_RESTART_KINDS`（防止 Token 失效、404、磁盘不足或断网触发静默重启循环）。
-- **`src/ftflow/supervisor/monitor/evaluator.py` 与 `model_pull_cli.py`（严守依赖方向与既有锁）**：
-  - **关键既有测试锁发现**：`tests/test_recovery.py:1503` 断言 `len(monitor.ALL_SIGNAL_EVENTS) == 9`，`tests/test_monitor.py:411` 断言 `seen_events == set(monitor.ALL_SIGNAL_EVENTS)`。因此将 `EVENT_MODEL_PULL_PROGRESS: Final = "model.pull.progress"` 与 `ModelPullProgressSignal(_DedupOptionalSignal)` 定义于 `evaluator.py` 并注册进独立的 `AUX_SIGNAL_MODELS`（`ALL_JOB_SIGNAL_MODELS = {**SIGNAL_MODELS, **AUX_SIGNAL_MODELS}` 供 `validate_signal` / `append_signal` 使用），**保持 `SIGNAL_MODELS` 与 `ALL_SIGNAL_EVENTS` 严格冻结为 ADR-0021 的 9 个核心训练/终态事件**（并在 `monitor/__init__.py` 导出 `EVENT_MODEL_PULL_PROGRESS`、`ModelPullProgressSignal`、`ALL_JOB_SIGNAL_MODELS`）。`routes_ops.py:93-100` 的 `_collect_job_signals` 原样投影 `state/signals/{job_id}.jsonl` 中所有事件，无需修改 `routes_ops.py`。
-  - `src/ftflow/runtime/model_pull_cli.py`（新建）：复用 M2-A `distill_cli.py:31-38` 单写无跨平面直连模式——调用 `core/model_pull.py`，按 `>= 250ms` 或 `>= 1%` 或文件切换边界 + 最终 `100%` 节流向 `sys.stdout` 输出脱敏单行 `[model-pull-progress] <json>`（意外异常与 `EXIT_RUNTIME=9` 收敛为非重试 `EXIT_SOURCE=4`）。
-  - `worker.py:185-193`：在 `_run_child` 读取子进程 `stdout` 行时，若匹配 `[model-pull-progress] ` 前缀则经 `try/except (ValueError, Exception)` 解析并调用 `monitor.append_signal(root, job.id, monitor.EVENT_MODEL_PULL_PROGRESS, payload, project=job.project)`（避免把高频进度 JSON 刷爆 `job.log_path`，仅在 `files_done` 变化或 `percent == 100` 时落摘要行到日志，错误行与最终行照常脱敏写日志）。
+- **`src/ftflow/supervisor/monitor/evaluator.py` 与 `model_pull_cli.py`（严守依赖方向、信封防伪造与既有锁）**：
+  - **关键既有测试锁发现**：`tests/test_recovery.py:1503` 断言 `len(monitor.ALL_SIGNAL_EVENTS) == 9`，`tests/test_monitor.py:411` 断言 `seen_events == set(monitor.ALL_SIGNAL_EVENTS)`。因此将 `EVENT_MODEL_PULL_PROGRESS: Final = "model.pull.progress"` 与 `ModelPullProgressSignal(_DedupOptionalSignal)` 定义于 `evaluator.py`（`bytes_total` 与 `eta_s` 加 `ge=0`，允许 `None`；`current_file` 约束 `max_length=256`）并注册进独立的 `AUX_SIGNAL_MODELS`（`ALL_JOB_SIGNAL_MODELS = {**SIGNAL_MODELS, **AUX_SIGNAL_MODELS}`），**同时更新 `evaluator.py:175-177`（`validate_signal`）与 `:332`（`append_signal`）校验 `ALL_JOB_SIGNAL_MODELS`**，而**保持 `SIGNAL_MODELS` 与 `ALL_SIGNAL_EVENTS` 严格冻结为 ADR-0021 的 9 个核心训练/终态事件**（并在 `monitor/__init__.py` 导出 `EVENT_MODEL_PULL_PROGRESS`、`ModelPullProgressSignal`、`ALL_JOB_SIGNAL_MODELS`）。`routes_ops.py:93-100` 的 `_collect_job_signals` 原样投影 `state/signals/{job_id}.jsonl` 中所有事件，无需修改 `routes_ops.py`。
+  - `src/ftflow/runtime/model_pull_cli.py`（新建）：复用 M2-A `distill_cli.py:31-38` 单写无跨平面直连模式——调用 `core/model_pull.py`，按 `>= 0.5s`（对齐 `routes_ops.py:94,128` 与 `api/common.py:80` `LOG_POLL_SECONDS = 0.5` 轮询节拍）、`>= 1%`、文件切换边界或最终 `100%` 节流（跳过 `(bytes_done, files_done, current_file)` 未变化的 tick），对 `speed_bps`/`eta_s`/`percent` 执行 `math.isfinite` 校验并使用 `json.dumps(..., allow_nan=False)` 向 `sys.stdout` 输出脱敏单行 `[model-pull-progress] <json>`（意外异常与 `EXIT_RUNTIME=9` 收敛为非重试 `EXIT_SOURCE=4`）。
+  - `worker.py:165-193,658,691`：由 `_run_with_restart`（`:658,691`）向 `_run_child` 传入 `signal_ctx=(root, job)`（保持参数可选以兼容旧测试）；`_run_child` 匹配 `[model-pull-progress] ` 前缀时：(a) **先**调用 `ws_settings.scrub_secrets` 脱敏**再** `json.loads`；(b) **白名单提取**仅限 `ModelPullProgressSignal` 载荷字段（显式丢弃 `seq`/`event`/`at`/`job_id`/`project`/`dedup_key`，严防子进程 stdout 覆盖 `evaluator.py:310` 信封字段）；(c) 截断/约束 `current_file` 长度 `<= 256`；(d) 以 `except (ValueError, OSError, FtwError)` 包裹 `monitor.append_signal`（信号写入失败绝不终止有效下载）；仅在 `files_done` 变化或 `percent == 100` 时落摘要行到 `job.log_path`，错误行与最终行照常脱敏写日志。
 - **新建 `src/ftflow/api/routes_models.py` 并挂载 `src/ftflow/api/app.py:400-414`**：
-  - `GET /api/projects/{name}/models/cache`：只读查询指定 `model_id` / `source`（缺省取工程 Spec 当前模型）及可选目录的缓存状态（调 `models.model_cache_info`），输出脱敏 JSON。
-  - `POST /api/projects/{name}/models/pull`：支持 `Idempotency-Key`（作用域 `f"model_pull:{name}"`，失败在 `except FtwError` / `except BaseException` 均显式调 `jobs.idempotency_release`）；对 `source == "local"` 返回 HTTP `422`（本地路径无需拉取）；对非法 `model_id` 返回 `422`；正常返回 HTTP `202` + `{job_id, status, kind, sse_url}`，由 `service.start_detached(root, name, runner.KIND_MODEL_PULL, command, argv=argv)` 启动。
+  - `GET /api/projects/{name}/models/cache`：只读查询指定 `model_id` / `source`（缺省取工程 Spec 当前模型）及可选目录的缓存状态（调 `models.model_cache_info`；对 hub 来源校验安全 ID），输出脱敏 JSON。
+  - `POST /api/projects/{name}/models/pull`：支持 `Idempotency-Key`（作用域 `f"model_pull:{name}"`，失败在 `except FtwError` / `except BaseException` 均显式调 `jobs.idempotency_release`）；对**生效的 `source`**（请求覆盖值 OR `project.yaml` `model.source`）执行严格白名单 `{"modelscope", "hf"}` 校验，**同时拒绝 `"local"` 与 `"http"` 并返回 HTTP `422`**；调用 `models.validate_strict_hub_id` 校验 `model_id`、调用 `models.validate_revision` 校验可选 `revision`（非法均返回 `422`）；正常返回 HTTP `202` + `{job_id, status, kind, sse_url}`，由 `service.start_detached(root, name, runner.KIND_MODEL_PULL, command, argv=argv)` 启动。
 
 ### D4：可扩展 `DatasetHubAdapter` Protocol 与 `OQ-03` 拍板归档
 
 - **`OQ-03` 裁决（2026-12-27 用户拍板 A1）**：首批实现并启用 `modelscope` 与 `hf` 两个公开数据集平台；抽象统一 `DatasetHubAdapter` Protocol 与注册表，为 `opendatalab` 与 `kaggle` 预留元数据槽位（`available=False`），**零虚构接口、零虚构样本、零隐式外呼**。同期归档 `docs/spec/prd-v1.0.md` §13 `OQ-03`。
-- **新建 `src/ftflow/agent/dataset_hub.py`**：
+- **新建 `src/ftflow/agent/dataset_hub.py`（严格无环 DAG 叶子）**：
+  - **禁止 `dataset_hub.py` import `search.py` 或 `collect.py`**；由 `dataset_hub.py` 统一定义并拥有 `LICENSE_DENY`、`LICENSE_ALLOW`、`LICENSE_UNKNOWN`、`normalize_license` 与 `is_denied_license`，再由 `search.py` 重导出、`collect.py` 直接 import（依赖方向：`dataset_hub.py` → `core/*`；`collect.py` → `dataset_hub.py`；`search.py` → `collect.py`、`dataset_hub.py`）。
   - 定义 `DatasetHubAdapter(Protocol)`（统一 `id`、`display_name`、`available`、`requires_token`、`note` 属性与 `search(query, options)`、`preview(dataset_id, options)`、`download(dataset_id, dest_dir, options)` 方法；选项用 frozen dataclass 保持 ≤ 5 参数）。
+  - 所有远程请求统一调用 `models.validate_strict_hub_id` + `urllib.parse.quote(seg, safe="")` + 用户/上游 `models.validate_revision`，并复用 `core/model_pull.py` 的 `follow_redirects=False`、5 跳上限、裸 `hub.modelscope_domain` 补 `"https://"`、`(scheme.lower(), hostname.lower(), effective_port)` 跨源剥离 `Authorization` 与仅豁免 `settings.json` mirror origin（非 env-only `HF_ENDPOINT`/`MODELSCOPE_ENDPOINT`） helper。
   - 注册表包含 4 项：
-    1. `ModelScopeDatasetAdapter`（`id="modelscope"`, `available=True`）：走 ModelScope REST API（注入 `HTTP_TRANSPORT`、`merged_hub_env`、`follow_redirects=False`、SSRF/跨源剥离 `Authorization`）完成检索、最多 20 行有界流式预览与安全下载。
-    2. `HuggingFaceDatasetAdapter`（`id="hf"`, `available=True`）：检索走 `/api/datasets`；前 20 行预览优先走 datasets-server `/splits` + `/first-rows`（遇不支持或超时回退原始文件有界流式读取）；下载支持 JSONL / JSONL.GZ / JSON / CSV / XLSX，若仓库仅含 Parquet 则通过 datasets-server `/rows` 分页拉取 JSON 批次落盘（严守零 `pyarrow` / `datasets` 依赖！）。
+    1. `ModelScopeDatasetAdapter`（`id="modelscope"`, `available=True`）：走 ModelScope REST API（注入 `HTTP_TRANSPORT`、`merged_hub_env`）完成检索、最多 20 行有界流式预览与安全下载。
+    2. `HuggingFaceDatasetAdapter`（`id="hf"`, `available=True`）：检索走 `/api/datasets`；前 20 行预览优先走 datasets-server `/splits` + `/first-rows`（遇不支持或超时回退原始文件有界流式读取）；下载支持 JSONL / JSONL.GZ / JSON / CSV / XLSX，若仓库仅含 Parquet 则通过 datasets-server `/rows` 分页拉取 JSON 批次落盘（`length=100`、受 `MAX_PARQUET_ROWS = 50_000` 与 `options.max_bytes` 双上限约束，干净处理 HTTP `429`、上游 `truncated=True` 与空 splits；严守零 `pyarrow` / `datasets` 依赖！）。
     3. `PlannedSlotAdapter("opendatalab", available=False, ...)`：返回 `available=False` 与显式未接入说明；调用 `search` / `preview` / `download` 时抛 `FtwError(..., code=EXIT_CONFIG)`。
     4. `PlannedSlotAdapter("kaggle", available=False, ...)`：同上。
   - `list_adapters()` 输出供 `GET /api/datasets/hub/adapters` 与前端源切换器渲染；未知 adapter 返回明确 `EXIT_CONFIG`（HTTP `422`）。
@@ -187,43 +192,45 @@ flowchart TD
 ### D5：归一化 `LICENSE_DENY`、兼容锁、`collect.py` 加固与一键导入 API
 
 - **归一化许可证护栏**：
-  - 在 `search.py`（或 `dataset_hub.py` 共用导出）定义 `normalize_license(raw: Any) -> list[str]` 与 `is_denied_license(raw: Any) -> tuple[bool, list[str]]`：支持字符串、list/tuple SPDX 表达（如 `["cc-by-nc-4.0"]` 或 `"CC BY-NC 4.0"` / `"gplv3"` / `"AGPLv3"` / `"CC_BY_NC_SA_4.0"` / `"proprietary"` / `"non commercial"`），去除标点空白与版本分隔符差异后匹配归一化 deny 集；命中任一子项即判拒。
-  - `search.search()`（`:394-402`）改用 `is_denied_license()` 排除并记入 `excluded_deny`；`collect.plan_collect()`（`:417-446`）与 `collect.collect_sources()`（`:780-837`）对任一命中 `LICENSE_DENY` 的条目 **fail-closed 抛 `FtwError(..., code=EXIT_CONFIG)`**（先拦截再拉取一字节）。
+  - 在 `agent/dataset_hub.py` 定义（并由 `agent/search.py` 重导出）`LICENSE_DENY`、`LICENSE_ALLOW`、`LICENSE_UNKNOWN`、`normalize_license(raw: Any) -> list[str]` 与 `is_denied_license(raw: Any) -> tuple[bool, list[str]]`：支持字符串与 list/tuple SPDX 表达（如 `["mit", "cc-by-nc-4.0"]`、`CC BY-NC 4.0`、`gplv3`、`AGPLv3`、`CC_BY_NC_SA_4.0`、`proprietary`、`non commercial`）；内部按 `AND`、`OR`、`,`、`;` 与括号拆分复合 SPDX 字符串，保证经 `collect.yaml` 字符串往返仍 fail-closed。
+  - `search.py:174,398` 向 `_score_license` 与 `is_denied_license` 直接传入原始 `candidate.get("license")`（**不得先 `str(...)` 强制强转**）；`search.search()` 排除命中项并记入 `excluded_deny`；`_collect_entry`（`search.py:482`）将 list/tuple 型许可证干净格式化为 `", ".join(...)`（避免写入 Python list repr）。
+  - `collect.plan_collect()`（`:417-446`）与 `collect.collect_sources()`（`:780-837`）对任一命中 `LICENSE_DENY` 的条目 **fail-closed 抛 `FtwError(..., code=EXIT_CONFIG)`**（先拦截再拉取一字节）。
 - **必须严守的既有兼容性锁**：
   1. **`source="huggingface"` 仍返 `422`**：`agent/tools.py:279` 与 `agent/search.py:52` 仅新增 `"hf"`（严禁加 `"huggingface"`），完整保护 `tests/test_api_data.py:253-258`。
   2. **`HF_NOTE` 含 `"HuggingFace"`**：`agent/search.py:59-62,420` 在 `source == "modelscope"` 时仍保留含 `"HuggingFace"` 子串的 `notes` 提示，完整保护 `tests/test_agent_search.py:230-239`。
-  3. **`tests/test_agent_collect.py` 全部 monkeypatch 钩子保留**：完整保留 `collect._open_url`、`:SIZE_LIMIT_BYTES`、`:socket.getaddrinfo`、`:shutil.which`、`:_collect_http`、`:_local_source` 及 `test_collect_modelscope_without_cli_exits_4`（`:323-335`）。
+  3. **`tests/test_agent_collect.py` 全部 monkeypatch 钩子保留**：完整保留 `collect._open_url`、`:SIZE_LIMIT_BYTES`、`:socket.getaddrinfo`、`:shutil.which`、`:_collect_http`、`:_local_source` 及 `test_collect_modelscope_without_cli_exits_4`（`:323-335`，其 `"owner/name"` 通过 `validate_strict_hub_id`）。
 - **`src/ftflow/agent/collect.py` 加固**：
-  - `SOURCE_TYPES`（`:56`）扩展为 `("local", "http", "modelscope", "hf")`；`_spec_from_entry()` 与 `_cache_dir()` 补齐 `"hf"` 分支。
-  - `_read_cache()`（`:581-603`）：读取 `cache.json` 后对每个 `relative` 逐项校验非绝对、无 `..`、`\`、`\x00`、且 `paths.assert_no_symlink_chain(cache_dir / relative, cache_dir)` 通过（防恶意缓存清单穿越或软链逃逸）。
-  - `_collect_modelscope()`（`:517-540`）：补充 `timeout`、`settings.merged_hub_env(workspace_root)`、`settings.scrub_secrets` 错误脱敏，以及 `shutil` 落盘后体积上限校验（超限清理并退 `EXIT_APPROVAL`）。
+  - `SOURCE_TYPES`（`:56`）扩展为 `("local", "http", "modelscope", "hf")`；`_spec_from_entry()`（`:138-154`）补齐 `"hf"` 分支并对 `"hf"` 与 `"modelscope"` 的 `dataset_id` 调用 `models.validate_strict_hub_id`；`_cache_dir()` 补齐 `"hf"` 分支；`_collect_one()`（`:653`）将隐式 `else:` 改为显式 `elif spec.type == "hf":` / `elif spec.type == "modelscope":`。
+  - `_read_cache()`（`:581-603`）：读取 `cache.json` 前先调用 `paths.assert_no_symlink_chain(index_path, cache_dir)`；在拼接 `cache_dir / relative` **之前**逐项拒绝空串、绝对路径、前导 `/`、`..`、`\`、`\x00`（防止 `cache_dir / "/etc/passwd"` 逃逸！），并对拼接结果校验 `paths.assert_no_symlink_chain(cache_dir / relative, cache_dir)`。
+  - `_collect_modelscope()`（`:517-540`）：更新为向后兼容签名 `def _collect_modelscope(spec: SourceSpec, target: Path, *, limit: int = SIZE_LIMIT_BYTES, root: Path | None = None) -> None`，补充 `timeout=MODELSCOPE_TIMEOUT_S`（捕获 `subprocess.TimeoutExpired` 转为 `FtwError(..., code=EXIT_SOURCE)`）、`settings.merged_hub_env(root)`、`settings.scrub_secrets` 错误脱敏，以及落盘后目录总字节数校验（超过 `limit` 则清理 `target` 并退 `EXIT_APPROVAL`）。
 - **`src/ftflow/api/routes_data.py` 增量路由**：
   - `GET /api/datasets/hub/adapters`：返回 `dataset_hub.list_adapters()`（4 项：`modelscope`/`hf` 可用、`opendatalab`/`kaggle` 为 `available=False` 占位）。
-  - `GET /api/projects/{name}/datasets/hub/preview`（参数 `source`、`dataset_id`、`limit: int = Query(default=20, ge=1, le=20)`、`config`/`split` 可选）：校验 `is_safe_hub_id`、`source` 仅限已启用适配器、返回的许可证若命中 `LICENSE_DENY` 仍如实标记 `license_denied=True` 与禁用一键导入；所有文本字段经 `scrub_obj` 脱敏。
+  - `GET /api/projects/{name}/datasets/hub/preview`（参数 `source`、`dataset_id`、`limit: int = Query(default=20, ge=1, le=20)`、`config`/`split` 可选）：调用 `models.validate_strict_hub_id`（以及若含 `revision` 则 `models.validate_revision`）、`source` 仅限已启用适配器、返回的许可证若命中 `LICENSE_DENY` 仍如实标记 `license_denied=True` 与禁用一键导入；所有文本字段经 `scrub_obj` 脱敏。
   - `POST /api/projects/{name}/datasets/hub/import`：
     - `Idempotency-Key` 作用域 `f"data:hub_import:{name}"`（失败必调 `jobs.idempotency_release`）。
     - R4 显式确认门：`confirm=true` 必传，否则 HTTP `409`（`EXIT_APPROVAL`）。
     - `LICENSE_DENY` 硬拦截：服务端二次拉取元数据校验，命中 deny 直接 HTTP `422`（绝不依赖前端禁用按钮！）。
+    - **下载前忙碌快失败**：在下载到暂存临时目录**之前**先调用 `routes_data.py:282` 的 `_ensure_project_idle(root, name)`（区别于 `data_workbench.py:115` 的 `_ensure_idle`），避免忙碌工程先下载最多 2 GB 后才报 `409`。
     - **防死锁两阶段执行（对齐 `core/data_workbench.py:645-661`）**：
       - 先在工程外临时目录完成 adapter 下载与格式探测，确认大小与文件合法。
-      - **阶段 1（持双锁 `(runner.project_lock(name), f"edit:{name}")`）**：调 `_ensure_project_idle(root, name)` → `importer.run_import(proj_dir, staged_file, fmt=..., options=ImportOptions(origin=...))`（自动保留旧版快照并登记来源）→ 软性 `profile.generate_profile(proj_dir)`（异常仅记告警不阻断）。
-      - **阶段 2（释放双锁后！）**：调用 `data_workbench._run_phase2_rebuild`（或复用其等价公开 helper，绝不在持锁内调 `build_data.py` 导致同进程 `flock` 死锁！）重跑清洗切分与 R2 `audit.audit_overlaps`，清理临时目录并返回 `rows`、`snapshot`、`readiness`、`rebuilt`、`rebuild_error`、`leakage`、`audit_ref`。
+      - **阶段 1（持双锁 `(runner.project_lock(name), f"edit:{name}")`）**：再次调 `_ensure_project_idle(root, name)` → `importer.run_import(proj_dir, staged_file, fmt=..., options=ImportOptions(origin=...))`（自动保留旧版快照并登记来源）→ 软性 `profile.generate_profile(proj_dir)`（异常仅记告警不阻断）。
+      - **阶段 2（释放双锁后！）**：调用 `data_workbench._run_phase2_rebuild`（绝不在持锁内调 `build_data.py` 导致同进程 `flock` 死锁！）重跑清洗切分与 R2 `audit.audit_overlaps`，清理临时目录并返回 `rows`、`snapshot`、`readiness`、`rebuilt`、`rebuild_error`、`leakage`、`audit_ref`。
 
 ### D6：前端组件、安全卫生与全部既有锚点保全
 
 - 新建零 `import`、Node 22 原生可擦除 TS 语法的 `web/src/lib/m2b_helpers.ts`（进度百分比/速率/ETA 格式化、来源校验、许可证标签与 `LICENSE_DENY` 判断、适配器展示辅助函数）。
 - `web/src/lib/api.ts` 增量导出：`fetchModelCache`、`startModelPull`、`fetchDatasetHubAdapters`、`previewDatasetHub`、`importDatasetHub`（复用既有 `streamJobEvents`，`api.ts:5161`；**绝不使用 `new EventSource`**）。
-- 新建 `web/src/components/ModelPullCard.tsx`：接入 `ModelConfigPanel`（及按需在 `ModelCatalogModal` 显示缓存大小/修订与触发回调），展示双源（`modelscope` / `hf`）状态、拉取按钮、进度条/百分比/速率/ETA、`model.pull.progress` SSE 实时更新与结束后自动刷新「已缓存」；对 `source="local"` 显式说明「本地路径无需拉取」。
+- 新建 `web/src/components/ModelPullCard.tsx`：接入 `ModelConfigPanel`（给 `ModelConfigPanelProps`（`web/src/components/ModelConfigPanel.tsx:39-48`）新增可选 `onOpenLog?: (jobId: string) => void` 并透传给 `<ModelPullCard />`，同时在 `web/src/App.tsx:1886,2051` 两处挂载点接线 `onOpenLog={handleOpenLog}`；按需在 `ModelCatalogModal` 显示缓存大小/修订与触发回调），展示双源（`modelscope` / `hf`）状态、拉取按钮、进度条/百分比/速率/ETA、`model.pull.progress` SSE 实时更新与结束后自动刷新「已缓存」；对 `source="local"` 显式说明「本地路径无需拉取」。
 - 新建 `web/src/components/PublicDatasetPanel.tsx`：挂载于 `web/src/App.tsx` `#step-1` 内 `<SynthDataWizard />` 之后、`<div id="step-2">` 之前；含平台切换（`modelscope`、`hf` 可选；`opendatalab`、`kaggle` 标「规划中/未接入」禁用）、关键词检索、许可证过滤、`excluded_deny` 数量展示、前 20 行样本预览表、`LICENSE_DENY` 禁用导入按钮、R4 显式确认弹层（非 `window.confirm`）与一键导入回调 `onDataChanged`。
 - **绝对卫生红线（`check_m1c` / `check_m1d` / `check_m1e` / `check_m2a`）**：
-  - 全站 `web/src/**/*.tsx` 零 `#hex`、零 `rgb()/rgba()`、零 `hsl()/hsla()`、零 TS `any`、零 `dangerouslySetInnerHTML`、零 `window.confirm/alert/prompt`、零裸 `✓`/`✗`。
+  - 全站 `web/src/**/*.tsx` 零 `#hex`、零 `rgb()/rgba()`、零 `hsl()/hsla()`（**注意：`check_m1e_eval_export.mjs:405-406` 直接扫描原文 `content` 而非去注释后的 `stripped`，连 `.tsx` 注释内也不得出现形如 `#...` 的十六进制字面量或 `rgb()`/`rgba()`**）、零 TS `any`、零 `dangerouslySetInnerHTML`、零 `window.confirm/alert/prompt`、零裸 `✓`/`✗`。
   - **全站 `web/src/**/*.tsx` 零外链 `<a href="https://...">`**（`check_m1e_eval_export.mjs:411-419` 仅允许 `href={`#step-`}`）——数据集或模型源地址一律渲染为可复制 `<code>` + 复制按钮！
   - 全站 `new EventSource` 严格仅 `web/src/lib/chat.ts:287` 保留 1 处（`check_m1d_monitoring.mjs:411-420`）。
   - `web/src/styles.css` 仅在末尾追加使用 CSS 主题令牌的新类名（`pull-*`、`hub-*`），非主题块零裸色值。
   - **逐字保留既有锚点**：
     - `ModelConfigPanel.tsx` 全部 16 项锚点（`check_m1c_data_selector.mjs:390-410`）：`parseDriftConflict`、`force_overwrite: true`、`newIdempotencyKey`、`PRESET_NOTE`、`disabled={isMps}`、`validateConfigDraft`、`saveProjectConfig`、`ModelCatalogModal`、`DriftConflictModal`、`mountedRef`、`onErrorRef`、`draft.method !== savedMeta.method`、`savedSpecOverride`、`effectiveSpec`、`specAtSaveRef`、`正在加载当前工程配置`。
     - `ModelCatalogModal.tsx` 全部 11 项锚点（`check_m1c_data_selector.mjs:360-375`）：`fetchModelCatalog`、`CATALOG_SERIES`、`filterCatalogModels`、`catalogTierLabel`、`validateConfigDraft`、`已缓存`、`maxLength={128}`、`mountedRef`、`onErrorRef`、`role="dialog"`、`aria-modal="true"`。
-    - `App.tsx` `#step-1` 顺序：`<DataLabPanel`（`:1846`）< `<SynthDataWizard`（`:1870`）< `<PublicDatasetPanel` < `id="step-2"`（`:1884`）；`devSlice`（`:2050-2070`）内零 `<details>`；JSX 自闭合计数精确保持 `<ExportDeployPanel />` = 1、`<DevExportCard />` = 2、`<PlaygroundPanel />` = 3、`<DataReports />` = 3、`<SynthDataWizard />` = 1。
+    - `App.tsx` `#step-1` 顺序：`<DataLabPanel`（`:1846`）< `<SynthDataWizard`（`:1870`）< `<PublicDatasetPanel` < `id="step-2"`（`:1884`）；`devSlice`（`:2050-2070`）内零 `<details>`；两处 `<ModelConfigPanel />`（`:1886,2051`）接线 `onOpenLog={handleOpenLog}` 不破 `check_m1c` 断言；JSX 自闭合计数精确保持 `<ExportDeployPanel />` = 1、`<DevExportCard />` = 2、`<PlaygroundPanel />` = 3、`<DataReports />` = 3、`<SynthDataWizard />` = 1。
 - 新建 `web/scripts/check_m2b_hub.mjs` 并在前端门禁中跑通全部 10 项 `check_*.mjs`。
 
 ## 被否方案
@@ -235,11 +242,11 @@ flowchart TD
 - **把搜索/导入参数中的 `"hf"` 放宽到 `"huggingface"`**：直接破坏 `tests/test_api_data.py:253-258` 的 `422` 契约锁；全链路统一规范值为 `"hf"`。
 - **在 `POST /datasets/hub/import` 双锁内同步调用 `build_data.py`**：同进程重入 `project_lock` 必死锁；改为先持双锁做 `run_import` + soft `profile`，释放后再跑 Phase 2 重建与 R2 审计。
 - **在 `PublicDatasetPanel.tsx` / `ModelPullCard.tsx` 放 `<a href="https://...">` 外链**：违反 `check_m1e_eval_export.mjs:411-419`；改为可复制 `<code>` + 复制按钮。
-- **HTTP 客户端开启 `follow_redirects=True`**：可能在 302 跳转时向第三方 CDN 泄漏 `Authorization: Bearer` 或触发 SSRF 内网探测；改为手动最多 5 跳 + 跨源剥离鉴权 + 私网 IP 校验。
+- **HTTP 客户端开启 `follow_redirects=True`**：可能在 302 跳转时向第三方 CDN 泄漏 `Authorization: Bearer` 或触发 SSRF 内网探测；改为手动最多 5 跳 + `(scheme.lower(), hostname.lower(), effective_port)` 跨源剥离鉴权 + 仅豁免显式 `settings.json` mirror origin 的私网 IP 校验。
 
 ## 后果与回滚
 
-- **正面后果**：补齐 `REQ-ECO-002` 与 `REQ-ECO-003` 端到端闭环（双源缓存对齐容器 `HF_HOME`、零依赖断点安全原子拉取、250ms/1% 节流实时进度 SSE、可扩展 `DatasetHubAdapter`、归一化 `LICENSE_DENY` 全链路拦截、前 20 行预览与防死锁一键导入、`collect.py` 加固）；同步归档 `OQ-03`；保持 `uv.lock` 35 包与全部既有兼容锁零破损。
+- **正面后果**：补齐 `REQ-ECO-002` 与 `REQ-ECO-003` 端到端闭环（双源缓存对齐容器 `HF_HOME`、零依赖断点安全原子拉取、0.5s/1% 节流实时进度 SSE、可扩展 `DatasetHubAdapter`、归一化 `LICENSE_DENY` 全链路拦截、前 20 行预览与防死锁一键导入、`collect.py` 加固）；同步归档 `OQ-03`；保持 `uv.lock` 35 包与全部既有兼容锁零破损。
 - **兼容性影响**：
   - `tests/test_pull.py:96-104`（无 CLI 退 4）与 `:118-130`（仅支持 modelscope）因正式接入 `core/model_pull.py` 双源流式通道而在 Task 1 中**有意更新**为离线 `MockTransport` 用例；其余 `test_pull.py` 用例全部原样保留通过。
   - `ALL_SIGNAL_EVENTS` 保持 9 项，零破坏 `tests/test_recovery.py:1503` 与 `tests/test_monitor.py:411`。
@@ -250,9 +257,9 @@ flowchart TD
 
 ## 验收判据（GWT）
 
-1. **`REQ-ECO-002`（统一双源缓存与模板 G1/G3）**：Given `<ws>/cache/models/<Org>--<Name>/snapshots/<rev>`、`<ws>/cache/hf/hub/models--<Org>--<Name>/snapshots/<rev>` 或 `<ws>/state/settings.json` 自定义 `cache_root`，When 调用 `models.resolve_snapshot`、`models.is_model_cached`、`models.model_cache_info` 以及生成物 `eval.py` / `serve/app.py` 的 `_resolve_model_path`，Then 两趟 `require_config` 均正确命中工作区缓存优先于工具缓存、4 个直放子目录全部保留、`tests/test_eval.py:627-682` 零 `verify.ABSOLUTE_PATH` 命中且无 `import ftflow`。
-2. **`REQ-ECO-002`（零依赖流式拉取与安全防护）**：Given 离线 `MockTransport` 模拟 HF / ModelScope API，When 触发 `core/model_pull.py`（分别测试正常拉取、跨源 302 跳转、重定向至 `127.0.0.1`/私网 IP、`../` 路径穿越、符号链接、SHA-256 不匹配、缺 `config.json`、磁盘空间不足、含 Token 错误文本），Then 正常拉取原子落盘且触发进度回调；跨源跳转剥离 `Authorization`；私网重定向（非显式 mirror）、路径穿越、软链、校验失败、缺 `config.json` 与空间不足均 fail-closed 且不留半成品或泄露密钥；`test_pull.py` CLI 兼容路径与更新后的 `:96-104`/`:118-130` 均离线全绿。
-3. **`REQ-ECO-002`（后台任务、SSE 信号与 API）**：Given 项目工程，When 调 `POST /api/projects/{name}/models/pull`（带 `Idempotency-Key`），Then `source="local"` 返 `422`；合法 `modelscope`/`hf` 返 `202`（`run_dir=None`、`NO_AUTO_RESTART_KINDS` 保护、不占 GPU 锁）；`model_pull_cli.py` 按 `>= 250ms` / `>= 1%` / 文件边界 + `100%` 输出 `[model-pull-progress] <json>` 由 `worker.py` 写入 `state/signals/{job_id}.jsonl` 并通过 `GET /api/projects/{name}/jobs/{id}/events` 实时推送；`GET /api/projects/{name}/models/cache` 返回更新后的缓存态；`tests/test_recovery.py:1503` 与 `tests/test_monitor.py:411` 保持全绿。
-4. **`REQ-ECO-003`（`DatasetHubAdapter`、`LICENSE_DENY` 归一化与 `collect.py` 加固）**：Given 注册表含 `modelscope`/`hf` 可用与 `opendatalab`/`kaggle`（`available=False`）占位，When 执行搜索/预检/收集，Then `opendatalab`/`kaggle` 显式报错不造假数据；`CC BY-NC 4.0`、`gplv3`、list 型 SPDX 等均被 `is_denied_license` 在 `search` 排除并在 `plan_collect`/`collect_sources` fail-closed 退 `EXIT_CONFIG=2`；`source="huggingface"` 仍返 `422`、`HF_NOTE` 仍含 `"HuggingFace"`、`collect._read_cache` 拒绝穿越与软链、`_collect_modelscope` 具备 timeout/hub env/脱敏/体积上限且 `tests/test_agent_collect.py` 全部 monkeypatch 测试全绿。
-5. **`REQ-ECO-003`（20 行预览、防死锁一键导入 API）**：Given 离线 mock 的 HF（含 Parquet-only `/rows` 分页）与 ModelScope 响应，When 调 `GET /api/datasets/hub/adapters`、`GET /api/projects/{name}/datasets/hub/preview?limit=20` 与 `POST /api/projects/{name}/datasets/hub/import`（缺 `confirm` 返 `409`、命中 `LICENSE_DENY` 返 `422`、合法 `confirm=true` + `Idempotency-Key`），Then 预览上限为 20 行且脱敏；一键导入持双锁完成 `run_import` 快照与 soft `profile`，释放双锁后再跑 Phase 2 重建与 R2 审计（无死锁、无密钥泄露、异常调 `idempotency_release`）。
-6. **`REQ-ECO-002/003`（前端组件与全量门禁）**：Given 打开项目 `#step-1` 与 `#step-2`，When 使用 `ModelPullCard` 拉取模型并看到实时进度/速率/ETA 与自动「已缓存」，并使用 `PublicDatasetPanel` 搜索/过滤/预览前 20 行/R4 确认一键导入，Then 零外链 `<a href>`、零 `new EventSource`（`chat.ts:287` 除外）、零裸色值/TS `any`/`window.confirm`/裸 `✓`/`✗`，全部锚点完好，`pnpm -C web build`、全部 **10 项** `web/scripts/check_*.mjs`、`uv run ruff check .`、`uv run mypy`、`bash scripts/fitness_check.sh` 与 `uv run pytest`（除已知 VM 基线外）全部通过。
+1. **`REQ-ECO-002`（统一双源缓存与模板 G1/G3）**：Given `<ws>/cache/models/<Org>--<Name>/snapshots/<rev>`、`<ws>/cache/hf/hub/models--<Org>--<Name>/snapshots/<rev>` 或 `<ws>/state/settings.json` 自定义 `cache_root`，When 调用 `models.resolve_snapshot`、`models.is_model_cached`、`models.model_cache_info` 以及生成物 `eval.py` / `serve/app.py` 的 `_resolve_model_path`，Then 按 `[configured_cache, ws_dir / "cache", ...env caches]` 去重顺序两趟 `require_config` 均正确命中、`_read_workspace_cache_root` 拒绝 `..`（含 `~` 开头）、拒绝相对路径逃逸 `ws_dir.resolve()` 且拒绝 `ws_dir`/`state`/`settings.json` 软链、4 个直放子目录全部保留、`tests/test_eval.py:627-682` 零 `verify.ABSOLUTE_PATH` 命中且无 `import ftflow`。
+2. **`REQ-ECO-002`（零依赖流式拉取与安全防护）**：Given 离线 `MockTransport` 模拟 HF / ModelScope API，When 触发 `core/model_pull.py`（分别测试正常拉取、严格 hub ID 非法字符 `?`/`#`/`%`/`@`/`:`/`.`/`..`/多余斜杠、用户与上游返回非法 `revision`、裸 `hub.modelscope_domain` 补 `"https://"`、跨源 302 跳转、端口不一致 `http://127.0.0.1:8080` vs `:9999`、仅 env `HF_ENDPOINT`/`MODELSCOPE_ENDPOINT` 指向回环、`../` 路径穿越、符号链接、SHA-256 不匹配、缺 `config.json`、磁盘空间不足、含 Token 错误文本），Then 正常拉取原子落盘且触发进度回调；跨源跳转按 `(scheme, host, port)` 剥离 `Authorization`；非法 hub ID/`revision`、env-only 回环镜像、端口不匹配私网重定向、路径穿越、软链、校验失败、缺 `config.json` 与空间不足均 fail-closed 且不留半成品或泄露密钥；`test_pull.py` CLI 兼容路径与更新后的 `:96-104`/`:118-130` 均离线全绿。
+3. **`REQ-ECO-002`（后台任务、SSE 信号与 API）**：Given 项目工程，When 调 `POST /api/projects/{name}/models/pull`（带 `Idempotency-Key`），Then 生效 `source` 为 `"local"` 或 `"http"`（请求覆盖或 `project.yaml`）均返 `422`；非法 `model_id`/`revision` 返 `422`；合法 `modelscope`/`hf` 返 `202`（`run_dir=None`、`NO_AUTO_RESTART_KINDS` 保护、不占 GPU 锁、`describe_for_kind` 按 `projects` 父级推导 `root`）；`model_pull_cli.py` 按 `>= 0.5s` / `>= 1%` / 文件边界 + `100%`（跳过未变化 tick）且经 `math.isfinite` 与 `allow_nan=False` 输出 `[model-pull-progress] <json>`；`worker.py` 从 `_run_with_restart` 传 `signal_ctx`、先脱敏再 `json.loads`、白名单过滤丢弃伪造 `seq`/`event`/`at`/`job_id`/`project`/`dedup_key`、截断 `current_file <= 256` 并捕获 `(ValueError, OSError, FtwError)` 后写入 `state/signals/{job_id}.jsonl`（`bytes_total`/`eta_s` 强制 `ge=0`），经 `GET /api/projects/{name}/jobs/{id}/events` 实时推送；`GET /api/projects/{name}/models/cache` 返回更新后的缓存态；`evaluator.py:175,332` 均校验 `ALL_JOB_SIGNAL_MODELS` 且 `tests/test_recovery.py:1503` 与 `tests/test_monitor.py:411` 保持全绿。
+4. **`REQ-ECO-003`（`DatasetHubAdapter`、无环 DAG、`LICENSE_DENY` 归一化与 `collect.py` 加固）**：Given `dataset_hub.py` 不 import `search.py`/`collect.py` 且注册表含 `modelscope`/`hf` 可用与 `opendatalab`/`kaggle`（`available=False`）占位，When 执行搜索/预检/收集，Then `opendatalab`/`kaggle` 显式报错不造假数据；`CC BY-NC 4.0`、`gplv3`、list 型 SPDX 与复合 SPDX 字符串（`AND`/`OR`/`,`/`;`/括号，`collect.yaml` 往返）均被 `is_denied_license` 在 `search` 排除（`_collect_entry` 干净格式化 list 许可证）并在 `plan_collect`/`collect_sources` fail-closed 退 `EXIT_CONFIG=2`；`source="huggingface"` 仍返 `422`、`HF_NOTE` 仍含 `"HuggingFace"`；`collect._spec_from_entry` 严格校验 `"hf"`/`"modelscope"` hub ID、`_collect_one` 使用显式 `elif`、`_read_cache` 先校验 `index_path` 软链并在拼接前拒绝绝对/前导 `/`、`..`、`\` 与软链、`_collect_modelscope` 支持 `(spec, target, *, limit, root)` 并将 `TimeoutExpired` 转 `EXIT_SOURCE` 且超限清理 `target` 退 `EXIT_APPROVAL`，`tests/test_agent_collect.py` 全部 monkeypatch 测试全绿。
+5. **`REQ-ECO-003`（20 行预览、Parquet-only 有界分页与防死锁一键导入 API）**：Given 离线 mock 的 HF（含 Parquet-only `/rows` 分页 `length=100`、`MAX_PARQUET_ROWS = 50_000`/`max_bytes` 上限、`429`/`truncated=True`/空 splits 处理）与 ModelScope 响应，When 调 `GET /api/datasets/hub/adapters`、`GET /api/projects/{name}/datasets/hub/preview?limit=20` 与 `POST /api/projects/{name}/datasets/hub/import`（缺 `confirm` 返 `409`、忙碌工程**下载前**即返 `409`、命中 `LICENSE_DENY` 返 `422`、合法 `confirm=true` + `Idempotency-Key`），Then 预览上限为 20 行且脱敏；一键导入先 `_ensure_project_idle` 快失败，再持双锁重检并完成 `run_import` 快照与 soft `profile`，释放双锁后再跑 Phase 2 重建与 R2 审计（无死锁、无密钥泄露、异常调 `idempotency_release`）。
+6. **`REQ-ECO-002/003`（前端组件与全量门禁）**：Given 打开项目 `#step-1` 与 `#step-2`，When 使用 `ModelPullCard`（含 `ModelConfigPanelProps.onOpenLog` 经 `App.tsx:1886,2051` 透传 `handleOpenLog`）拉取模型并看到实时进度/速率/ETA 与自动「已缓存」，并使用 `PublicDatasetPanel` 搜索/过滤/预览前 20 行/R4 确认一键导入，Then 零外链 `<a href>`、零 `new EventSource`（`chat.ts:287` 除外）、零裸色值（含 `.tsx` 注释内零 hex-like `#...`）/TS `any`/`window.confirm`/裸 `✓`/`✗`，全部锚点完好，`pnpm -C web build`、全部 **10 项** `web/scripts/check_*.mjs`、`uv run ruff check .`、`uv run mypy`、`bash scripts/fitness_check.sh` 与 `uv run pytest`（除已知 VM 基线外）全部通过。
