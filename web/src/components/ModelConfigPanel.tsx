@@ -4,9 +4,11 @@ import {
   getRecommend,
   newIdempotencyKey,
   parseDriftConflict,
+  readString,
   saveProjectConfig,
   type ConfigDriftConflict,
   type HardwareProfile,
+  type JsonObject,
   type ProjectConfigPatch,
   type ProjectDetail,
   type RecommendChoice,
@@ -15,6 +17,7 @@ import {
   type RecommendResult,
   type SaveProjectConfigResult,
   type SchedulerKind,
+  type TrainingStep,
 } from "../lib/api";
 import {
   ALLOWED_METHODS,
@@ -104,9 +107,9 @@ function parseStrictNumber(raw: string): number {
   return Number.isFinite(parsed) ? parsed : Number.NaN;
 }
 
-function asPlainRecord(value: unknown): Record<string, unknown> | null {
+function asPlainRecord(value: unknown): JsonObject | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
+    ? (value as JsonObject)
     : null;
 }
 
@@ -117,14 +120,60 @@ function extractSavedMeta(spec: ProjectDetail["spec"] | undefined): SavedMeta {
   };
 }
 
-function extractSavedOverride(specObj: Record<string, unknown>): SavedMeta {
-  const modelObj = asPlainRecord(specObj.model);
-  const trainingObj = asPlainRecord(specObj.training);
-  const steps = trainingObj && Array.isArray(trainingObj.steps) ? trainingObj.steps : [];
-  const step0 = steps.length > 0 ? asPlainRecord(steps[0]) : null;
+function parseStepSnapshot(raw: unknown): TrainingStep | null {
+  const obj = asPlainRecord(raw);
+  const task = obj ? readString(obj, "task") : null;
+  const method = obj ? readString(obj, "method") : null;
+  const backend = obj ? readString(obj, "backend") : null;
+  if (!obj || task === null || method === null || backend === null) return null;
+  const loraObj = asPlainRecord(obj.lora);
+  const rank = loraObj ? readFiniteNum(loraObj.rank) : null;
+  const alpha = loraObj ? readFiniteNum(loraObj.alpha) : null;
+  const targetModules = loraObj ? readString(loraObj, "target_modules") : null;
+  const lora = rank !== null && alpha !== null && targetModules !== null ? { rank, alpha, target_modules: targetModules } : null;
+  return { task, method, backend, precision: readString(obj, "precision"), lora };
+}
+
+function parseEffSnapshot(raw: unknown): Record<string, boolean | null> | null {
+  const obj = asPlainRecord(raw);
+  if (!obj) return null;
+  const result: Record<string, boolean | null> = {};
+  for (const [key, entry] of Object.entries(obj)) {
+    if (typeof entry === "boolean" || entry === null) result[key] = entry;
+  }
+  return result;
+}
+
+function parseSpecSnapshot(raw: JsonObject): ProjectDetail["spec"] {
+  const metadata = asPlainRecord(raw.metadata);
+  const model = asPlainRecord(raw.model);
+  const training = asPlainRecord(raw.training);
+  const data = asPlainRecord(raw.data);
+  if (!metadata || !model || !training || !data) return null;
+  const steps = Array.isArray(training.steps)
+    ? training.steps.map(parseStepSnapshot).filter((item): item is TrainingStep => item !== null)
+    : [];
+  const source = readString(model, "source");
   return {
-    method: asMethod(typeof step0?.method === "string" ? step0.method : null),
-    modelSource: asModelSource(typeof modelObj?.source === "string" ? modelObj.source : null),
+    apiVersion: readString(raw, "apiVersion") ?? "",
+    metadata: {
+      name: readString(metadata, "name") ?? "",
+      display_name: readString(metadata, "display_name"),
+      version: readString(metadata, "version") ?? "",
+      goal: readString(metadata, "goal"),
+    },
+    model: { id: readString(model, "id") ?? "", ...(source ? { source } : {}) },
+    training: {
+      steps,
+      hyperparameters: asPlainRecord(training.hyperparameters),
+      backend_options: asPlainRecord(training.backend_options),
+      efficiency: parseEffSnapshot(training.efficiency),
+      target: readString(training, "target"),
+    },
+    data: { pipeline: [] },
+    evaluation: null,
+    task: { brief: null },
+    runtime: null,
   };
 }
 
@@ -376,7 +425,10 @@ function useSaveExecutors(params: { name: string; token: string; target?: string
   }, [pendingConflict, name, token, target, refs, finishOk]);
 
   const resetKeys = useCallback(() => { saveKeyRef.current = null; setValidationError(null); setSaveError(null); }, []);
-  return { saving, saveError, validationError, saveResult, pendingConflict, setValidationError, setPendingConflict, resetKeys, submit, confirmOverwrite };
+  return useMemo(
+    () => ({ saving, saveError, validationError, saveResult, pendingConflict, setValidationError, setPendingConflict, resetKeys, submit, confirmOverwrite }),
+    [saving, saveError, validationError, saveResult, pendingConflict, resetKeys, submit, confirmOverwrite],
+  );
 }
 
 function RecommendChoiceBlock(props: {
@@ -424,11 +476,11 @@ function AlternativesList(props: {
   return (
     <div className="config-alt-list">
       <span className="small muted">可选备选方案（点击切换草稿）：</span>
-      {clickable.map((note) => (
+      {clickable.map((note, idx) => (
         <button
-          key={`${note.model}:${note.method}:${note.message}`}
+          key={`${note.model}:${note.method}:${idx}`}
           type="button"
-          disabled={props.isMps && note.method === "qlora"}
+          disabled={props.isMps && (note.method === "qlora" || note.method === "full")}
           className={`config-alt-item ${props.draftModelId === note.model ? "active" : ""}`}
           onClick={() => props.onPick(note)}
         >
@@ -483,8 +535,8 @@ function RecommendSummaryCard(props: {
       <AlternativesList alternatives={recommend.alternatives} draftModelId={draftModelId} isMps={isMps} cachedSet={cachedSet} onPick={props.onPickAlternative} />
       {recommend.warnings.length > 0 ? (
         <div className="config-warning-list">
-          {recommend.warnings.map((note) => (
-            <div key={note.message} className="notice"><AlertTriangleIcon size={14} /> {note.message}</div>
+          {recommend.warnings.map((note, idx) => (
+            <div key={`${note.rule_id}:${idx}`} className="notice"><AlertTriangleIcon size={14} /> {note.message}</div>
           ))}
         </div>
       ) : null}
@@ -681,7 +733,7 @@ function SaveResultBanner(props: { result: SaveProjectConfigResult; simpleMode: 
         <span>变更字段：{result.changes.length} 项</span>
         {result.overwritten.length > 0 ? <span>已覆盖文件：{result.overwritten.join("、")}</span> : null}
       </div>
-      {hasWarn ? <ul className="warn-list">{result.warnings.map((warn) => <li key={warn}>{warn}</li>)}</ul> : null}
+      {hasWarn ? <ul className="warn-list">{result.warnings.map((warn, idx) => <li key={`${idx}:${warn}`}>{warn}</li>)}</ul> : null}
       {result.changes.length > 0 ? (
         <details className="datalab-details">
           <summary>查看变更明细（{result.changes.length} 项）</summary>
@@ -696,36 +748,69 @@ function SaveResultBanner(props: { result: SaveProjectConfigResult; simpleMode: 
   );
 }
 
+function ConfigActionsBar(props: {
+  dirty: boolean;
+  saving: boolean;
+  specReady: boolean;
+  onRestore: () => void;
+  onSave: () => void;
+}) {
+  const { dirty, saving, specReady, onRestore, onSave } = props;
+  return (
+    <div className="config-actions-bar">
+      {!specReady ? <span className="small muted" role="status">正在加载当前工程配置…</span> : null}
+      <button type="button" disabled={!dirty || saving || !specReady} onClick={onRestore}>恢复为当前已保存配置</button>
+      <button type="button" className="primary-btn" disabled={saving || !specReady} onClick={onSave}>
+        {saving ? "正在保存配置…" : "保存配置"}
+      </button>
+    </div>
+  );
+}
+
 function useConfigDraftState(props: ModelConfigPanelProps, loader: ReturnType<typeof useRecommendLoader>, refs: MountedRefs) {
   const { name, token, projectSpec, target, onConfigSaved } = props;
-  const [savedOverride, setSavedOverride] = useState<SavedMeta | null>(null);
-  const [draft, setDraft] = useState<ConfigDraft>(() => buildInitialDraft(projectSpec, null));
+  const [savedSpecOverride, setSavedSpecOverride] = useState<ProjectDetail["spec"]>(null);
+  const specAtSaveRef = useRef<ProjectDetail["spec"]>(null);
+  const projectSpecRef = useRef<ProjectDetail["spec"]>(projectSpec ?? null);
+  const effectiveSpec = savedSpecOverride ?? projectSpec ?? null;
+  const [draft, setDraft] = useState<ConfigDraft>(() => buildInitialDraft(effectiveSpec, null));
   const [dirty, setDirty] = useState(false);
   const dirtyRef = useRef(false);
   const [activePreset, setActivePreset] = useState<string | null>(null);
-  const savedMeta = useMemo(() => savedOverride ?? extractSavedMeta(projectSpec), [projectSpec, savedOverride]);
+  const savedMeta = useMemo(() => extractSavedMeta(effectiveSpec), [effectiveSpec]);
 
-  useEffect(() => { setSavedOverride(null); }, [projectSpec]);
+  useEffect(() => { projectSpecRef.current = projectSpec ?? null; }, [projectSpec]);
+  useEffect(() => {
+    if (savedSpecOverride !== null && projectSpec !== null && projectSpec !== undefined && projectSpec !== specAtSaveRef.current) {
+      setSavedSpecOverride(null);
+      specAtSaveRef.current = null;
+    }
+  }, [projectSpec, savedSpecOverride]);
   useEffect(() => {
     if (dirtyRef.current) return;
-    setDraft(buildInitialDraft(projectSpec, loader.recommend?.choices[0] ?? null));
+    setDraft(buildInitialDraft(effectiveSpec, loader.recommend?.choices[0] ?? null));
     setActivePreset(null);
-  }, [projectSpec, loader.recommend]);
+  }, [effectiveSpec, loader.recommend]);
 
   const handleSavedOk = useCallback((res: SaveProjectConfigResult) => {
     dirtyRef.current = false; setDirty(false); setActivePreset(null);
-    setSavedOverride(extractSavedOverride(res.spec));
+    const snapshot = parseSpecSnapshot(res.spec);
+    if (snapshot) {
+      specAtSaveRef.current = projectSpecRef.current;
+      setSavedSpecOverride(snapshot);
+    }
     onConfigSaved?.();
   }, [onConfigSaved]);
 
   const saveFlow = useSaveExecutors({ name, token, target, refs, onSavedOk: handleSavedOk });
-  const markDirty = useCallback(() => { dirtyRef.current = true; setDirty(true); saveFlow.resetKeys(); }, [saveFlow]);
+  const { resetKeys } = saveFlow;
+  const markDirty = useCallback(() => { dirtyRef.current = true; setDirty(true); resetKeys(); }, [resetKeys]);
   const restoreSaved = useCallback(() => {
-    dirtyRef.current = false; setDirty(false); setActivePreset(null); saveFlow.resetKeys();
-    setDraft(buildInitialDraft(projectSpec, loader.recommend?.choices[0] ?? null));
-  }, [projectSpec, loader.recommend, saveFlow]);
+    dirtyRef.current = false; setDirty(false); setActivePreset(null); resetKeys();
+    setDraft(buildInitialDraft(effectiveSpec, loader.recommend?.choices[0] ?? null));
+  }, [effectiveSpec, loader.recommend, resetKeys]);
 
-  return { draft, setDraft, dirty, activePreset, setActivePreset, savedMeta, saveFlow, markDirty, restoreSaved };
+  return { draft, setDraft, dirty, activePreset, setActivePreset, savedMeta, effectiveSpec, saveFlow, markDirty, restoreSaved };
 }
 
 function ModelConfigPanelInner(props: ModelConfigPanelProps) {
@@ -735,12 +820,22 @@ function ModelConfigPanelInner(props: ModelConfigPanelProps) {
   const state = useConfigDraftState(props, loader, refs);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const isMps = loader.recommend?.hardware?.accelerator === "mps";
+  const { setPendingConflict, confirmOverwrite } = state.saveFlow;
 
+  const handleCloseCatalog = useCallback(() => setCatalogOpen(false), []);
+  const handleCancelConflict = useCallback(() => setPendingConflict(null), [setPendingConflict]);
+  const handleConfirmOverwrite = useCallback(() => { void confirmOverwrite(); }, [confirmOverwrite]);
   const updateDraft = (patch: Partial<ConfigDraft>) => { state.markDirty(); state.setActivePreset(null); state.setDraft((p) => ({ ...p, ...patch })); };
   const handleSelectCatalog = (sel: ModelCatalogSelection) => {
     state.markDirty(); state.setDraft((p) => ({ ...p, model_id: sel.model_id, model_source: sel.model_source })); setCatalogOpen(false);
   };
+  const handlePickAlternative = (n: RecommendNote) => {
+    if (!n.model) return;
+    state.markDirty(); state.setActivePreset(null);
+    state.setDraft((p) => ({ ...p, model_id: n.model ?? p.model_id, model_source: "modelscope", method: safeMethodOnAccel(n.method, isMps, p.method) }));
+  };
   const handleSave = () => {
+    if (state.effectiveSpec === null) return;
     const payload = buildConfigPatch(state.draft, state.savedMeta);
     const check = validateConfigDraft({ ...payload, model_id: state.draft.model_id, model_source: state.draft.model_source, method: state.draft.method });
     if (check !== null) { state.saveFlow.setValidationError(check); return; }
@@ -754,15 +849,7 @@ function ModelConfigPanelInner(props: ModelConfigPanelProps) {
         <button type="button" disabled={loader.loading || state.saveFlow.saving} onClick={() => void loader.reload()}><RefreshIcon size={14} /> 刷新推荐</button>
       </div>
       {loader.loadError ? <FriendlyErrorBanner error={loader.loadError} /> : null}
-      <RecommendSummaryCard
-        recommend={loader.recommend} loading={loader.loading} draftModelId={state.draft.model_id} isMps={isMps} simpleMode={simpleMode}
-        onApplyChoice={(c) => { state.markDirty(); state.setActivePreset(null); state.setDraft((p) => applyChoiceToDraft(p, c, isMps)); }}
-        onPickAlternative={(n) => {
-          if (!n.model) return;
-          state.markDirty(); state.setActivePreset(null);
-          state.setDraft((p) => ({ ...p, model_id: n.model ?? p.model_id, model_source: "modelscope", method: safeMethodOnAccel(n.method, isMps, p.method) }));
-        }}
-      />
+      <RecommendSummaryCard recommend={loader.recommend} loading={loader.loading} draftModelId={state.draft.model_id} isMps={isMps} simpleMode={simpleMode} onApplyChoice={(c) => { state.markDirty(); state.setActivePreset(null); state.setDraft((p) => applyChoiceToDraft(p, c, isMps)); }} onPickAlternative={handlePickAlternative} />
       <PresetPillsRow presets={loader.recommend?.presets ?? []} activePreset={state.activePreset} disabled={state.saveFlow.saving} onApply={(pr) => { state.markDirty(); state.setActivePreset(pr.id); state.setDraft((p) => applyPresetToDraft(p, pr)); }} />
       <ModelIdentityFields draft={state.draft} disabled={state.saveFlow.saving} onUpdate={updateDraft} onOpenCatalog={() => setCatalogOpen(true)} />
       <TrainingParamsGrid draft={state.draft} isMps={isMps} savedMethod={state.savedMeta.method} disabled={state.saveFlow.saving} onUpdate={updateDraft} />
@@ -770,12 +857,9 @@ function ModelConfigPanelInner(props: ModelConfigPanelProps) {
       {state.saveFlow.validationError ? <div className="banner" role="alert">{state.saveFlow.validationError}</div> : null}
       {state.saveFlow.saveError ? <FriendlyErrorBanner error={state.saveFlow.saveError} /> : null}
       {state.saveFlow.saveResult ? <SaveResultBanner result={state.saveFlow.saveResult} simpleMode={simpleMode} /> : null}
-      <div className="config-actions-bar">
-        <button type="button" disabled={!state.dirty || state.saveFlow.saving} onClick={state.restoreSaved}>恢复为当前已保存配置</button>
-        <button type="button" className="primary-btn" disabled={state.saveFlow.saving} onClick={handleSave}>{state.saveFlow.saving ? "正在保存配置…" : "保存配置"}</button>
-      </div>
-      <ModelCatalogModal open={catalogOpen} token={token} target={target} currentModelId={state.draft.model_id} currentSource={state.draft.model_source} onSelectModel={handleSelectCatalog} onClose={() => setCatalogOpen(false)} onError={onError} />
-      {state.saveFlow.pendingConflict ? <DriftConflictModal conflict={state.saveFlow.pendingConflict.conflict} busy={state.saveFlow.saving} onConfirmOverwrite={() => void state.saveFlow.confirmOverwrite()} onCancel={() => state.saveFlow.setPendingConflict(null)} /> : null}
+      <ConfigActionsBar dirty={state.dirty} saving={state.saveFlow.saving} specReady={state.effectiveSpec !== null} onRestore={state.restoreSaved} onSave={handleSave} />
+      <ModelCatalogModal open={catalogOpen} token={token} target={target} currentModelId={state.draft.model_id} currentSource={state.draft.model_source} onSelectModel={handleSelectCatalog} onClose={handleCloseCatalog} onError={onError} />
+      {state.saveFlow.pendingConflict ? <DriftConflictModal conflict={state.saveFlow.pendingConflict.conflict} busy={state.saveFlow.saving} onConfirmOverwrite={handleConfirmOverwrite} onCancel={handleCancelConflict} /> : null}
     </section>
   );
 }

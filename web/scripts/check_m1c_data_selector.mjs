@@ -220,6 +220,8 @@ async function testDownloadTemplateAndConflict() {
     assert.equal(removed, true);
     assert.deepEqual(revoked, ["blob:mock-1"]);
 
+    clicked = false;
+    removed = false;
     globalThis.fetch = async () =>
       new Response(new Blob(["ok"]), {
         status: 200,
@@ -227,6 +229,9 @@ async function testDownloadTemplateAndConflict() {
       });
     const fallbackName = await downloadDataTemplate("xlsx", "tok-123");
     assert.equal(fallbackName, "ftflow-template.xlsx");
+    assert.equal(appended[1].download, "ftflow-template.xlsx");
+    assert.equal(clicked, true);
+    assert.equal(removed, true);
     assert.deepEqual(revoked, ["blob:mock-1", "blob:mock-2"]);
   } finally {
     globalThis.fetch = origFetch;
@@ -253,10 +258,10 @@ async function testDownloadTemplateAndConflict() {
 
 await testDownloadTemplateAndConflict();
 
-// 3. 递归静态扫描：全 .tsx 零 hex / rgb(a) / any 注解 / window 对话框；全 web/src 零裸模板 <a href>
+// 3. 递归静态扫描：全 .tsx 零 hex / rgb(a) / any 注解；全 web/src 零裸模板 <a href>；styles.css 非主题块零裸色值
 const allSrcFiles = walkFiles(path.join(WEB_DIR, "src"));
 const anyAnnotationRe =
-  /:\s*any\b|\bas\s+any\b|<\s*any\s*>|\bArray\s*<\s*any\s*>|\bRecord\s*<[^,>]+,\s*any\s*>/;
+  /:\s*any\b|\bas\s+any\b|<\s*any\s*>|\bany\s*\[\s*\]|\bArray\s*<\s*any\s*>|\bPromise\s*<\s*any\s*>|\bSet\s*<\s*any\s*>|\b(?:Map|Record)\s*<[^,>]+,\s*any\s*>/;
 for (const file of allSrcFiles) {
   const rel = path.relative(WEB_DIR, file);
   const content = readFileSync(file, "utf8");
@@ -272,6 +277,37 @@ for (const file of allSrcFiles) {
   }
 }
 
+const cssClean = readWeb("src/styles.css").replace(/\/\*[\s\S]*?\*\//g, "");
+const isThemeBlock = (sel) => {
+  const parts = sel.trim().split(",").map((part) => part.trim()).filter(Boolean);
+  return (
+    parts.length > 0 &&
+    parts.every((part) => part === ":root" || part === '[data-theme="light"]' || part === '[data-theme="dark"]')
+  );
+};
+for (let pos = 0; pos < cssClean.length; ) {
+  const open = cssClean.indexOf("{", pos);
+  if (open === -1) break;
+  const selector = cssClean.slice(pos, open);
+  let depth = 1;
+  let end = open + 1;
+  while (end < cssClean.length && depth > 0) {
+    if (cssClean[end] === "{") depth += 1;
+    else if (cssClean[end] === "}") depth -= 1;
+    end += 1;
+  }
+  const body = cssClean.slice(open + 1, end - 1);
+  if (!isThemeBlock(selector)) {
+    const colorHit = body.match(/#[0-9a-fA-F]{3,8}\b|rgba?\(/);
+    assert.equal(
+      colorHit,
+      null,
+      `styles.css 非主题块 (${selector.trim().replace(/\s+/g, " ")}) 不得包含裸色值：${colorHit?.[0]}`,
+    );
+  }
+  pos = end;
+}
+
 for (const relPath of [
   "src/components/NewProjectModal.tsx",
   "src/components/DataLabPanel.tsx",
@@ -282,9 +318,9 @@ for (const relPath of [
 ]) {
   const content = readWeb(relPath);
   assert.equal(
-    /\bwindow\.(confirm|alert|prompt)\s*\(/.test(content),
+    /\b(confirm|alert|prompt)\s*\(/.test(content),
     false,
-    `${relPath} 不得调用原生 window.confirm/alert/prompt`,
+    `${relPath} 不得调用原生 confirm/alert/prompt（含 window.*）`,
   );
 }
 
@@ -365,6 +401,10 @@ for (const anchor of [
   "mountedRef",
   "onErrorRef",
   "draft.method !== savedMeta.method",
+  "savedSpecOverride",
+  "effectiveSpec",
+  "specAtSaveRef",
+  "正在加载当前工程配置",
 ]) {
   assert.ok(configSrc.includes(anchor), `ModelConfigPanel.tsx 缺少关键锚点：${anchor}`);
 }
@@ -376,6 +416,18 @@ assert.ok(homeSrc.includes(".xlsx") && homeSrc.includes("Excel"), "HomeView.tsx 
 const appSrc = readWeb("src/App.tsx");
 assert.ok(appSrc.includes(".xlsx"), "App.tsx #step-1 文案应提及 .xlsx");
 assert.equal(/[✓✗]/.test(appSrc), false, "App.tsx 不得包含裸 ✓/✗");
+assert.ok(
+  appSrc.includes("const spec = detail?.name === selected ? (detail.spec ?? null) : null;"),
+  "App.tsx 须用 detail?.name === selected 守卫 spec，防跨工程串读",
+);
+assert.ok(
+  appSrc.includes("const actions: ProjectAction[] = detail?.name === selected ? (detail.actions ?? []) : [];"),
+  "App.tsx 须用 detail?.name === selected 守卫 actions，防跨工程串读",
+);
+assert.ok(
+  appSrc.includes("const [recommendDetailsOpen, setRecommendDetailsOpen] = useState(false);"),
+  "App.tsx 须声明 recommendDetailsOpen 默认折叠状态",
+);
 const changeCbStart = appSrc.indexOf("const handleDataOrConfigChanged =");
 const changeCbEnd = appSrc.indexOf("function updateUiMode", changeCbStart);
 assert.ok(changeCbStart !== -1 && changeCbEnd > changeCbStart, "应能定位 handleDataOrConfigChanged");
@@ -411,8 +463,10 @@ assert.ok(
     step2Slice.includes("simpleMode={true}") &&
     step2Slice.includes("onConfigSaved={handleDataOrConfigChanged}") &&
     step2Slice.includes("onError={handleChildAuthError}") &&
+    step2Slice.includes("open={recommendDetailsOpen}") &&
+    /\{recommendDetailsOpen\s*\?\s*\([\s\S]*?<RecommendCard/.test(step2Slice) &&
     /<details[\s\S]*?<RecommendCard/.test(step2Slice),
-  "App.tsx 简洁模式 #step-2 须挂载 ModelConfigPanel 并将 RecommendCard 收入折叠 <details>",
+  "App.tsx 简洁模式 #step-2 须挂载 ModelConfigPanel 并仅在 recommendDetailsOpen 为真时懒挂载 RecommendCard",
 );
 assert.ok(
   devSlice.includes("<ModelConfigPanel") &&

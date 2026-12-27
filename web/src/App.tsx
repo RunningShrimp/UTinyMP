@@ -340,6 +340,7 @@ export default function App() {
   );
   const [uiMode, setUiMode] = useState<UiMode>(readInitialMode);
   const [devToolsOpen, setDevToolsOpen] = useState(false);
+  const [recommendDetailsOpen, setRecommendDetailsOpen] = useState(false);
   // 视图切换不引路由库：主视图互斥渲染，默认首页提供双起点与一键示例体验。
   const [view, setView] = useState<ActiveView>("home");
   const [health, setHealth] = useState<Health | null>(null);
@@ -507,6 +508,7 @@ export default function App() {
     setSeriesTarget(null);
     setDeployResult(null);
     setDistillPlan(null);
+    setRecommendDetailsOpen(false);
     prevActiveRef.current = { project: selected, active: false };
   }, [selected]);
 
@@ -607,10 +609,10 @@ export default function App() {
   });
 
   const summary = projects.find((entry) => entry.name === selected) ?? null;
-  const spec = detail?.spec ?? null;
+  const spec = detail?.name === selected ? (detail.spec ?? null) : null;
   const step = spec?.training.steps[0] ?? null;
   const pipeline = spec?.data.pipeline ?? [];
-  const actions: ProjectAction[] = detail?.actions ?? [];
+  const actions: ProjectAction[] = detail?.name === selected ? (detail.actions ?? []) : [];
   const dataAction = actions.find((action) => action.id === "data.build") ?? null;
   const trainAction = actions.find((action) => action.id === "train") ?? null;
 
@@ -2054,15 +2056,21 @@ export default function App() {
                 onConfigSaved={handleDataOrConfigChanged}
                 onError={handleChildAuthError}
               />
-              <details className="card">
+              <details
+                className="card"
+                open={recommendDetailsOpen}
+                onToggle={(event) => setRecommendDetailsOpen(event.currentTarget.open)}
+              >
                 <summary>高级：硬件原始推荐明细</summary>
-                <RecommendCard
-                  key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
-                  token={token}
-                  name={summary.name}
-                  target={recommendTarget}
-                  onApplied={handleDataOrConfigChanged}
-                />
+                {recommendDetailsOpen ? (
+                  <RecommendCard
+                    key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
+                    token={token}
+                    name={summary.name}
+                    target={recommendTarget}
+                    onApplied={handleDataOrConfigChanged}
+                  />
+                ) : null}
               </details>
             </div>
 
