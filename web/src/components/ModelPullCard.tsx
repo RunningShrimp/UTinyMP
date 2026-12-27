@@ -3,6 +3,7 @@ import {
   ApiError,
   fetchModelCache,
   newIdempotencyKey,
+  readNumber,
   readString,
   startModelPull,
   stopJob,
@@ -50,6 +51,10 @@ type PullCardRefs = {
   onCachedChangedRef: RefObject<(() => void) | undefined>;
   cacheEpochRef: RefObject<number>;
   pullEpochRef: RefObject<number>;
+  busyEpochRef: RefObject<number>;
+  busyRef: RefObject<boolean>;
+  stoppingRef: RefObject<boolean>;
+  phaseRef: RefObject<PullPhase>;
   streamRef: RefObject<PullStreamHandle | null>;
   keyRef: RefObject<string | null>;
 };
@@ -61,6 +66,31 @@ const TERMINAL_JOB_STATUSES: ReadonlySet<string> = new Set([
   "lost",
 ]);
 const FATAL_STREAM_STATUSES: ReadonlySet<number> = new Set([401, 403, 404]);
+
+function isPullActivePhase(phase: PullPhase): boolean {
+  return phase === "starting" || phase === "running";
+}
+
+function shouldResetIdempotencyKey(caught: unknown): boolean {
+  return (
+    caught instanceof ApiError &&
+    caught.status >= 400 &&
+    caught.status < 500 &&
+    caught.status !== 408 &&
+    caught.status !== 409
+  );
+}
+
+function formatJobFailedMessage(data: JobSignalEvent["data"]): string {
+  const exitCode = readNumber(data, "exit_code");
+  const errorRef = readString(data, "error_ref")?.trim() ?? "";
+  const parts: string[] = [];
+  if (exitCode !== null && Number.isFinite(exitCode)) parts.push(`退出码 ${exitCode}`);
+  if (errorRef) parts.push(`错误号 ${errorRef}`);
+  return parts.length > 0
+    ? `模型拉取失败（${parts.join("，")}），请查看日志排查。`
+    : "模型拉取失败，请查看日志排查。";
+}
 
 function forwardPullError(
   caught: unknown,
@@ -84,6 +114,10 @@ function usePullCardRefs(props: ModelPullCardProps): PullCardRefs {
   const onCachedChangedRef = useRef(props.onCachedChanged);
   const cacheEpochRef = useRef(0);
   const pullEpochRef = useRef(0);
+  const busyEpochRef = useRef(0);
+  const busyRef = useRef(false);
+  const stoppingRef = useRef(false);
+  const phaseRef = useRef<PullPhase>("idle");
   const streamRef = useRef<PullStreamHandle | null>(null);
   const keyRef = useRef<string | null>(null);
 
@@ -93,6 +127,8 @@ function usePullCardRefs(props: ModelPullCardProps): PullCardRefs {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      busyRef.current = false;
+      stoppingRef.current = false;
       closeActiveStream(streamRef);
     };
   }, []);
@@ -100,13 +136,8 @@ function usePullCardRefs(props: ModelPullCardProps): PullCardRefs {
   const bundleRef = useRef<PullCardRefs | null>(null);
   if (!bundleRef.current) {
     bundleRef.current = {
-      mountedRef,
-      onErrorRef,
-      onCachedChangedRef,
-      cacheEpochRef,
-      pullEpochRef,
-      streamRef,
-      keyRef,
+      mountedRef, onErrorRef, onCachedChangedRef, cacheEpochRef, pullEpochRef,
+      busyEpochRef, busyRef, stoppingRef, phaseRef, streamRef, keyRef,
     };
   }
   return bundleRef.current;
@@ -126,6 +157,7 @@ function handleTerminalSignal(
   setters: PullStateSetters,
   refreshCache: () => Promise<void>,
 ): void {
+  refs.pullEpochRef.current += 1;
   closeActiveStream(refs.streamRef);
   refs.keyRef.current = null;
   if (ev.event === "job.finished") {
@@ -137,13 +169,9 @@ function handleTerminalSignal(
     return;
   }
   if (ev.event === "job.failed") {
-    const detail =
-      readString(ev.data, "error") ??
-      readString(ev.data, "message") ??
-      readString(ev.data, "reason");
     setters.setPhase("failed");
     setters.setStatusNote(null);
-    setters.setPullError(detail ? `模型拉取失败：${detail}` : "模型拉取失败，请查看日志排查。");
+    setters.setPullError(formatJobFailedMessage(ev.data));
     return;
   }
   const reason = readString(ev.data, "reason");
@@ -172,10 +200,10 @@ function attachPullStream(
     onError: (message, error) => {
       const isFatal = error instanceof ApiError && FATAL_STREAM_STATUSES.has(error.status);
       if (isFatal) sawFatalError = true;
-      if (error instanceof ApiError && error.status === 401) {
-        refs.onErrorRef.current?.(error);
-      }
+      if (error instanceof ApiError && error.status === 401) refs.onErrorRef.current?.(error);
       if (!refs.mountedRef.current || refs.pullEpochRef.current !== target.epoch) return;
+      // SSE 返回 404 说明任务已不存在，清理幂等键避免下次点击继续重放失效 job_id。
+      if (error instanceof ApiError && error.status === 404) refs.keyRef.current = null;
       if (isFatal) {
         closeActiveStream(refs.streamRef);
         setters.setPhase("failed");
@@ -204,7 +232,7 @@ function useCacheLoader(params: {
 }) {
   const { name, token, modelId, modelSource, pullable, refs } = params;
   const [cache, setCache] = useState<ModelCacheInfo | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(() => pullable && Boolean(modelId));
   const [cacheError, setCacheError] = useState<unknown>(null);
 
   const reload = useCallback(async () => {
@@ -287,7 +315,7 @@ function PullProgressBlock(props: { progress: ModelPullProgress | null; phase: P
   );
 }
 
-function usePullActions(params: {
+type PullActionParams = {
   name: string;
   token: string;
   modelId: string;
@@ -295,16 +323,45 @@ function usePullActions(params: {
   refs: PullCardRefs;
   setters: PullStateSetters;
   refreshCache: () => Promise<void>;
-}) {
-  const { name, token, modelId, modelSource, refs, setters, refreshCache } = params;
-  const [stopping, setStopping] = useState(false);
+};
 
-  const startPull = useCallback(async () => {
+function applyStartPullResult(
+  res: { job_id: string; status: string },
+  target: { name: string; token: string; epoch: number },
+  refs: PullCardRefs,
+  setters: PullStateSetters,
+  refreshCache: () => Promise<void>,
+): void {
+  setters.setActiveJobId(res.job_id);
+  if (TERMINAL_JOB_STATUSES.has(res.status)) {
+    refs.keyRef.current = null;
+    if (res.status === "succeeded") {
+      setters.setPhase("finished");
+      setters.setStatusNote("命中已完成拉取记录，正在刷新缓存状态。");
+      void refreshCache();
+      refs.onCachedChangedRef.current?.();
+      return;
+    }
+    setters.setPhase(res.status === "lost" ? "lost" : "failed");
+    setters.setPullError(`最近一次拉取任务状态为 ${res.status}，请查看日志或重新发起。`);
+    return;
+  }
+  setters.setPhase("running");
+  attachPullStream({ ...target, jobId: res.job_id }, refs, setters, refreshCache);
+}
+
+function useStartPullAction(params: PullActionParams) {
+  const { name, token, modelId, modelSource, refs, setters, refreshCache } = params;
+  return useCallback(async () => {
+    if (refs.busyRef.current || isPullActivePhase(refs.phaseRef.current)) return;
+    refs.busyRef.current = true;
     const epoch = (refs.pullEpochRef.current += 1);
+    refs.busyEpochRef.current = epoch;
     const idempotencyKey = refs.keyRef.current ?? newIdempotencyKey();
     refs.keyRef.current = idempotencyKey;
     closeActiveStream(refs.streamRef);
     setters.setPhase("starting");
+    setters.setActiveJobId(null);
     setters.setPullError(null);
     setters.setStatusNote(null);
     setters.setProgress(null);
@@ -315,24 +372,12 @@ function usePullActions(params: {
         idempotencyKey,
       });
       if (!refs.mountedRef.current || refs.pullEpochRef.current !== epoch) return;
-      setters.setActiveJobId(res.job_id);
-      if (TERMINAL_JOB_STATUSES.has(res.status)) {
-        refs.keyRef.current = null;
-        if (res.status === "succeeded") {
-          setters.setPhase("finished");
-          setters.setStatusNote("命中已完成拉取记录，正在刷新缓存状态。");
-          void refreshCache();
-          refs.onCachedChangedRef.current?.();
-          return;
-        }
-        setters.setPhase(res.status === "lost" ? "lost" : "failed");
-        setters.setPullError(`最近一次拉取任务状态为 ${res.status}，请查看日志或重新发起。`);
-        return;
-      }
-      setters.setPhase("running");
-      attachPullStream({ name, jobId: res.job_id, token, epoch }, refs, setters, refreshCache);
+      applyStartPullResult(res, { name, token, epoch }, refs, setters, refreshCache);
     } catch (caught) {
-      if (caught instanceof ApiError) refs.keyRef.current = null;
+      // 网络异常、408、409 与 5xx 可能已在服务端启动任务，保留幂等键避免重复派发。
+      if (refs.pullEpochRef.current === epoch && shouldResetIdempotencyKey(caught)) {
+        refs.keyRef.current = null;
+      }
       if (refs.mountedRef.current && refs.pullEpochRef.current === epoch) {
         setters.setPhase("failed");
         setters.setPullError(caught);
@@ -340,23 +385,55 @@ function usePullActions(params: {
       if (refs.pullEpochRef.current === epoch) {
         forwardPullError(caught, refs.mountedRef.current, refs.onErrorRef.current);
       }
+    } finally {
+      if (refs.busyEpochRef.current === epoch) refs.busyRef.current = false;
     }
   }, [name, token, modelId, modelSource, refs, setters, refreshCache]);
+}
+
+function useStopPullAction(params: {
+  name: string;
+  token: string;
+  refs: PullCardRefs;
+  setters: PullStateSetters;
+}) {
+  const { name, token, refs, setters } = params;
+  const [stopping, setStopping] = useState(false);
 
   const requestStop = useCallback(async (jobId: string) => {
+    if (refs.stoppingRef.current || refs.phaseRef.current !== "running") return;
+    refs.stoppingRef.current = true;
+    const epoch = refs.pullEpochRef.current;
     setStopping(true);
     setters.setPullError(null);
     try {
       await stopJob(name, jobId, token);
-      if (refs.mountedRef.current) setters.setStatusNote("已发送停止请求，正在等待任务退出。");
+      if (!refs.mountedRef.current || refs.pullEpochRef.current !== epoch) return;
+      // 后端取消任务不会发送终态 SSE 信号，立即抬升 epoch 并关闭流，同时轮换幂等键。
+      refs.pullEpochRef.current += 1;
+      closeActiveStream(refs.streamRef);
+      refs.keyRef.current = null;
+      setters.setPhase("idle");
+      setters.setStatusNote("已停止拉取任务。");
     } catch (caught) {
-      if (refs.mountedRef.current) setters.setPullError(caught);
-      forwardPullError(caught, refs.mountedRef.current, refs.onErrorRef.current);
+      if (refs.mountedRef.current && refs.pullEpochRef.current === epoch) {
+        setters.setPullError(caught);
+      }
+      if (refs.pullEpochRef.current === epoch) {
+        forwardPullError(caught, refs.mountedRef.current, refs.onErrorRef.current);
+      }
     } finally {
+      refs.stoppingRef.current = false;
       if (refs.mountedRef.current) setStopping(false);
     }
   }, [name, token, refs, setters]);
 
+  return { stopping, requestStop };
+}
+
+function usePullActions(params: PullActionParams) {
+  const startPull = useStartPullAction(params);
+  const { stopping, requestStop } = useStopPullAction(params);
   return { stopping, startPull, requestStop };
 }
 
@@ -401,6 +478,7 @@ function NonPullableCard(props: { modelSource: string; modelId: string }) {
 function PullCardActions(props: {
   cached: boolean;
   busy: boolean;
+  running: boolean;
   loadingCache: boolean;
   stopping: boolean;
   activeJobId: string | null;
@@ -409,7 +487,7 @@ function PullCardActions(props: {
   onStop: (jobId: string) => void;
   onOpenLog?: (jobId: string) => void;
 }) {
-  const { cached, busy, loadingCache, stopping, activeJobId } = props;
+  const { cached, busy, running, loadingCache, stopping, activeJobId } = props;
   const pullLabel = busy ? "正在拉取…" : cached ? "重新校验并拉取" : "拉取到本地缓存";
   return (
     <div className="pull-actions">
@@ -419,7 +497,7 @@ function PullCardActions(props: {
       <button type="button" className="primary-btn" disabled={busy} onClick={props.onPull}>
         <DownloadIcon size={14} /> {pullLabel}
       </button>
-      {busy && activeJobId ? (
+      {running && activeJobId ? (
         <button type="button" disabled={stopping} onClick={() => props.onStop(activeJobId)}>
           {stopping ? "停止中…" : "停止拉取"}
         </button>
@@ -433,62 +511,105 @@ function PullCardActions(props: {
   );
 }
 
-function ModelPullCardInner(props: ModelPullCardProps & { trimmedId: string; pullSource: "modelscope" | "hf" }) {
-  const { name, token, trimmedId, pullSource, onOpenLog } = props;
-  const refs = usePullCardRefs(props);
-  const loader = useCacheLoader({
-    name,
-    token,
-    modelId: trimmedId,
-    modelSource: pullSource,
-    pullable: true,
-    refs,
-  });
-  const [phase, setPhase] = useState<PullPhase>("idle");
+function PullCardHeader(props: {
+  pullSource: "modelscope" | "hf";
+  cached: boolean;
+  checkingCache: boolean;
+  busy: boolean;
+  running: boolean;
+  loadingCache: boolean;
+  stopping: boolean;
+  activeJobId: string | null;
+  onRefresh: () => void;
+  onPull: () => void;
+  onStop: (jobId: string) => void;
+  onOpenLog?: (jobId: string) => void;
+}) {
+  const badgeLabel = props.checkingCache ? "正在查询缓存状态…" : props.cached ? "已缓存" : "未缓存";
+  return (
+    <div className="pull-card-head">
+      <div className="pull-title">
+        <HardDriveIcon size={14} />
+        <span>模型缓存与拉取</span>
+        <span className="chip">{hubSourceLabel(props.pullSource)}</span>
+        <span className={`badge ${props.cached ? "ok-soft" : ""}`}>{badgeLabel}</span>
+      </div>
+      <PullCardActions
+        cached={props.cached}
+        busy={props.busy}
+        running={props.running}
+        loadingCache={props.loadingCache}
+        stopping={props.stopping}
+        activeJobId={props.activeJobId}
+        onRefresh={props.onRefresh}
+        onPull={props.onPull}
+        onStop={props.onStop}
+        onOpenLog={props.onOpenLog}
+      />
+    </div>
+  );
+}
+
+function usePullState(refs: PullCardRefs) {
+  const [phase, setPhaseRaw] = useState<PullPhase>("idle");
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [progress, setProgress] = useState<ModelPullProgress | null>(null);
   const [pullError, setPullError] = useState<unknown>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
-  const setters: PullStateSetters = { setPhase, setActiveJobId, setProgress, setPullError, setStatusNote };
-  const actions = usePullActions({
-    name,
-    token,
-    modelId: trimmedId,
-    modelSource: pullSource,
-    refs,
-    setters,
-    refreshCache: loader.reload,
+  const setPhase = useCallback((next: PullPhase) => {
+    refs.phaseRef.current = next;
+    setPhaseRaw(next);
+  }, [refs]);
+  const settersRef = useRef<PullStateSetters | null>(null);
+  if (!settersRef.current) {
+    settersRef.current = {
+      setPhase,
+      setActiveJobId,
+      setProgress,
+      setPullError,
+      setStatusNote,
+    };
+  }
+  return { phase, activeJobId, progress, pullError, statusNote, setters: settersRef.current };
+}
+
+function ModelPullCardInner(props: ModelPullCardProps & { trimmedId: string; pullSource: "modelscope" | "hf" }) {
+  const { name, token, trimmedId, pullSource, onOpenLog } = props;
+  const refs = usePullCardRefs(props);
+  const loader = useCacheLoader({
+    name, token, modelId: trimmedId, modelSource: pullSource, pullable: true, refs,
   });
-  const busy = phase === "starting" || phase === "running";
+  const pull = usePullState(refs);
+  const actions = usePullActions({
+    name, token, modelId: trimmedId, modelSource: pullSource,
+    refs, setters: pull.setters, refreshCache: loader.reload,
+  });
+  const busy = isPullActivePhase(pull.phase);
   const cached = loader.cache?.cached === true;
-  const showProgress = busy || phase === "finished" || progress !== null;
+  const checkingCache = loader.loading && !loader.cache;
+  const showProgress = busy || pull.phase === "finished" || pull.progress !== null;
 
   return (
     <div className="pull-card" aria-label="模型缓存与拉取">
-      <div className="pull-card-head">
-        <div className="pull-title">
-          <HardDriveIcon size={14} />
-          <span>模型缓存与拉取</span>
-          <span className="chip">{hubSourceLabel(pullSource)}</span>
-          <span className={`badge ${cached ? "ok-soft" : ""}`}>{cached ? "已缓存" : "未缓存"}</span>
-        </div>
-        <PullCardActions
-          cached={cached}
-          busy={busy}
-          loadingCache={loader.loading}
-          stopping={actions.stopping}
-          activeJobId={activeJobId}
-          onRefresh={() => void loader.reload()}
-          onPull={() => void actions.startPull()}
-          onStop={(jobId) => void actions.requestStop(jobId)}
-          onOpenLog={onOpenLog}
-        />
-      </div>
+      <PullCardHeader
+        pullSource={pullSource}
+        cached={cached}
+        checkingCache={checkingCache}
+        busy={busy}
+        running={pull.phase === "running"}
+        loadingCache={loader.loading}
+        stopping={actions.stopping}
+        activeJobId={pull.activeJobId}
+        onRefresh={() => void loader.reload()}
+        onPull={() => void actions.startPull()}
+        onStop={(jobId) => void actions.requestStop(jobId)}
+        onOpenLog={onOpenLog}
+      />
       <CacheMetaSummary cache={loader.cache} loading={loader.loading} />
       {loader.cacheError ? <FriendlyErrorBanner error={loader.cacheError} /> : null}
-      {showProgress ? <PullProgressBlock progress={progress} phase={phase} /> : null}
-      <PullStatusNotice phase={phase} note={statusNote} />
-      {pullError ? <FriendlyErrorBanner error={pullError} /> : null}
+      {showProgress ? <PullProgressBlock progress={pull.progress} phase={pull.phase} /> : null}
+      <PullStatusNotice phase={pull.phase} note={pull.statusNote} />
+      {pull.pullError ? <FriendlyErrorBanner error={pull.pullError} /> : null}
     </div>
   );
 }

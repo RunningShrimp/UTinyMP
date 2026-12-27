@@ -6721,6 +6721,11 @@ function setNonEmptyParam(params: URLSearchParams, key: string, value: string | 
   if (trimmed) params.set(key, trimmed);
 }
 
+function setNonEmptyField(target: JsonObject, key: string, value: string | undefined): void {
+  const trimmed = value?.trim();
+  if (trimmed) target[key] = trimmed;
+}
+
 function parseDatasetHubAdapter(value: unknown): DatasetHubAdapterInfo | null {
   const obj = asObject(value);
   const id = obj ? readString(obj, "id") : null;
@@ -6864,9 +6869,10 @@ export async function previewDatasetHub(
   token: string,
   opts: DatasetHubPreviewOptions,
 ): Promise<DatasetHubPreviewResult> {
+  const datasetId = opts.dataset_id.trim();
   const params = new URLSearchParams();
   params.set("source", opts.source);
-  params.set("dataset_id", opts.dataset_id);
+  params.set("dataset_id", datasetId);
   if (opts.limit !== undefined) params.set("limit", String(opts.limit));
   setNonEmptyParam(params, "config", opts.config);
   setNonEmptyParam(params, "split", opts.split);
@@ -6883,7 +6889,7 @@ export async function previewDatasetHub(
     directReasons.length > 0 ? directReasons : stringRows(obj, "license_denied_matches");
   return {
     source: readString(obj, "source") ?? opts.source,
-    dataset_id: readString(obj, "dataset_id") ?? opts.dataset_id,
+    dataset_id: readString(obj, "dataset_id") ?? datasetId,
     revision: readString(obj, "revision"),
     config: readString(obj, "config"),
     split: readString(obj, "split"),
@@ -6908,9 +6914,9 @@ export async function importDatasetHub(
     dataset_id: opts.dataset_id,
     confirm: opts.confirm,
   };
-  if (opts.config !== undefined) payload.config = opts.config;
-  if (opts.split !== undefined) payload.split = opts.split;
-  if (opts.revision !== undefined) payload.revision = opts.revision;
+  setNonEmptyField(payload, "config", opts.config);
+  setNonEmptyField(payload, "split", opts.split);
+  setNonEmptyField(payload, "revision", opts.revision);
   if (opts.mapping !== undefined) payload.mapping = opts.mapping;
   const body = await postJson(
     `/projects/${encodeURIComponent(name)}/datasets/hub/import`,
