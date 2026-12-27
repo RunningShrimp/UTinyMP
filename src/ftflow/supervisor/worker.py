@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -196,24 +197,42 @@ def _extract_pull_payload(raw: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _clean_pull_text(value: Any) -> str:
+    """去除控制字符（含 CR/LF 与 DEL）并截断长度，防止日志注入。"""
+    if not isinstance(value, str):
+        return ""
+    return "".join(ch for ch in value if ch >= " " and ch != "\x7f")[:MAX_CURRENT_FILE_CHARS]
+
+
+def _reject_non_finite(token: str) -> Any:
+    """拒绝非标准 JSON 的 NaN/Infinity/-Infinity 常量。"""
+    raise ValueError(f"非有限 JSON 常量：{token}")
+
+
 def _log_pull_summary(payload: dict[str, Any], log: Any, state: _PullLogState) -> None:
     files_done = payload.get("files_done")
     files_total = payload.get("files_total")
     pct = payload.get("percent")
     valid_fd = isinstance(files_done, int) and not isinstance(files_done, bool)
-    is_done = not isinstance(pct, bool) and isinstance(pct, (int, float)) and float(pct) == 100.0
+    pct_val = (
+        float(pct)
+        if not isinstance(pct, bool) and isinstance(pct, (int, float)) and math.isfinite(float(pct))
+        else None
+    )
+    is_done = pct_val == 100.0
     file_advanced = valid_fd and state.files_done is not None and files_done != state.files_done
     if file_advanced or (is_done and not state.logged_done):
         if is_done:
             state.logged_done = True
-        pct_text = (
-            f"{float(pct):.1f}%"
-            if not isinstance(pct, bool) and isinstance(pct, (int, float))
-            else "-"
-        )
+        pct_text = f"{pct_val:.1f}%" if pct_val is not None else "-"
+        model_id = _clean_pull_text(payload.get("model_id"))
+        source = _clean_pull_text(payload.get("source"))
+        current_file = _clean_pull_text(payload.get("current_file"))
+        src_part = f" source={source}" if source else ""
+        file_part = f" file={current_file}" if current_file else ""
         log.write(
-            f"[model-pull] {payload.get('model_id') or ''} "
-            f"files={files_done}/{files_total} progress={pct_text}\n"
+            f"[model-pull] {model_id}{src_part} "
+            f"files={files_done}/{files_total} progress={pct_text}{file_part}\n"
         )
         log.flush()
     if valid_fd:
@@ -229,7 +248,7 @@ def _handle_pull_progress_line(
     safe_line = ws_settings.scrub_secrets(line, state.secret_values)
     raw_body = safe_line[len(MODEL_PULL_PROGRESS_PREFIX) :].strip()
     try:
-        parsed = json.loads(raw_body)
+        parsed = json.loads(raw_body, parse_constant=_reject_non_finite)
     except ValueError:
         log.write(f"[model-pull-progress] 忽略非法进度行：{raw_body[:200]}\n")
         log.flush()
@@ -253,6 +272,8 @@ def _handle_pull_progress_line(
                 safe_err = ws_settings.scrub_secrets(str(exc), state.secret_values)[:200]
                 log.write(f"[model-pull] 写入进度信号失败：{safe_err}\n")
                 log.flush()
+            if isinstance(exc, ValueError):
+                return
     _log_pull_summary(payload, log, state)
 
 
@@ -267,6 +288,7 @@ def _run_child(
     """跑一次子进程：合并工作区 hub env，逐行脱敏后写日志，并透传锁 fd。"""
     merged_env, secret_values = _child_env_and_secrets(project_dir, root)
     pull_state = _PullLogState(secret_values)
+    is_model_pull = signal_ctx is not None and signal_ctx[1].kind == runner.KIND_MODEL_PULL
     try:
         proc = subprocess.Popen(
             argv,
@@ -286,7 +308,7 @@ def _run_child(
         assert proc.stdout is not None
         with proc.stdout:
             for line in proc.stdout:
-                if line.startswith(MODEL_PULL_PROGRESS_PREFIX):
+                if is_model_pull and line.startswith(MODEL_PULL_PROGRESS_PREFIX):
                     _handle_pull_progress_line(line, log, signal_ctx, pull_state)
                     continue
                 log.write(ws_settings.scrub_secrets(line, secret_values))

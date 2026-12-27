@@ -162,9 +162,9 @@ class ModelPullProgressSignal(_DedupOptionalSignal):
     source: str
     bytes_done: int = Field(ge=0)
     bytes_total: int | None = Field(default=None, ge=0)
-    percent: float | None = Field(default=None, ge=0, le=100)
-    speed_bps: float = Field(default=0.0, ge=0)
-    eta_s: float | None = Field(default=None, ge=0)
+    percent: float | None = Field(default=None, ge=0, le=100, allow_inf_nan=False)
+    speed_bps: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    eta_s: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     files_done: int = Field(default=0, ge=0)
     files_total: int = Field(default=0, ge=0)
     current_file: str = Field(default="", max_length=256)

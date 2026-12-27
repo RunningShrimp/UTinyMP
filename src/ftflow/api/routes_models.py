@@ -62,24 +62,26 @@ def _resolve_target_model(
     name: str,
     model_id: str | None,
     source: str | None,
+    *,
+    proj_dir: Path,
 ) -> tuple[Path, str, str]:
     if model_id is None or source is None:
         proj_dir, project = valid_project(root, name)
         eff_model_id = model_id if model_id is not None else project.model.id
         eff_source = source if source is not None else project.model.source
         return proj_dir, eff_model_id, eff_source
-    return _safe_proj_dir(root, name), model_id, source
+    return proj_dir, model_id, source
 
 
 def _handle_model_cache(
     root: Path, name: str, query: ModelCacheQuery, request: Request
 ) -> JSONResponse:
     try:
-        _safe_proj_dir(root, name)
+        proj_dir = _safe_proj_dir(root, name)
         _proj_dir, eff_model_id, eff_source = _resolve_target_model(
-            root, name, query.model_id, query.source
+            root, name, query.model_id, query.source, proj_dir=proj_dir
         )
-        if query.model_id is not None and eff_source in ALLOWED_PULL_SOURCES:
+        if query.model_id is not None:
             models.validate_strict_hub_id(query.model_id)
         if query.hf_id is not None:
             models.validate_strict_hub_id(query.hf_id)
@@ -93,11 +95,10 @@ def _handle_model_cache(
 
 
 def _validate_pull_inputs(
-    root: Path, name: str, payload: ModelPullRequest
+    root: Path, name: str, payload: ModelPullRequest, proj_dir: Path
 ) -> tuple[Path, str, str]:
-    _safe_proj_dir(root, name)
     proj_dir, eff_model_id, eff_source = _resolve_target_model(
-        root, name, payload.model_id, payload.source
+        root, name, payload.model_id, payload.source, proj_dir=proj_dir
     )
     if eff_source not in ALLOWED_PULL_SOURCES:
         raise FtwError(
@@ -132,16 +133,18 @@ def _dispatch_model_pull(
     root: Path, name: str, payload: ModelPullRequest, request: Request
 ) -> JSONResponse:
     try:
-        _safe_proj_dir(root, name)
+        proj_dir = _safe_proj_dir(root, name)
     except FtwError as exc:
         return ftw_problem_response(root, request, exc)
     key = idempotency_key(request)
     try:
-        proj_dir, eff_model_id, eff_source = _validate_pull_inputs(root, name, payload)
+        proj_dir, eff_model_id, eff_source = _validate_pull_inputs(root, name, payload, proj_dir)
     except FtwError as exc:
         return ftw_problem_response(root, request, exc)
     scope = f"model_pull:{name}"
-    fp = jobs.request_fingerprint(payload.model_dump(mode="json"))
+    fp = jobs.request_fingerprint(
+        {"model_id": eff_model_id, "source": eff_source, "revision": payload.revision}
+    )
     found, bound_job_id = idempotent_lookup(root, scope, key, fingerprint=fp)
     if found and bound_job_id is not None:
         return _replay_pull_response(root, name, bound_job_id, (eff_model_id, eff_source))
@@ -161,6 +164,7 @@ def _dispatch_model_pull(
     except BaseException:
         jobs.idempotency_release(root, scope, key)
         raise
+    # Fail-safe：start_detached 已拉起 worker，bind 失败也绝不释放幂等键以防重复派发。
     jobs.idempotency_bind(root, scope, key, job.id)
     body = {
         "job_id": job.id,

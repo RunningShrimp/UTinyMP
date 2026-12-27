@@ -474,6 +474,7 @@ def test_runner_and_service_model_pull_contract(
     )
     assert started.run_dir is None
     assert started.argv is not None
+    assert started.argv.count("--job-id") == 1
     assert "--job-id" in started.argv and started.id in started.argv
     assert not list((project / "experiments").glob("exp-*"))
 
@@ -632,3 +633,212 @@ def test_api_models_cache_and_idempotency_cleanup(
         False,
         None,
     )
+
+
+def test_model_pull_progress_signal_rejects_non_finite() -> None:
+    """ModelPullProgressSignal 拒绝 percent/speed_bps/eta_s 上的 NaN/Inf/-Inf。"""
+    base: dict[str, Any] = {
+        "seq": 1,
+        "at": "2026-12-27T00:00:00+00:00",
+        "job_id": "j1",
+        "model_id": "org/m",
+        "source": "hf",
+        "bytes_done": 1,
+    }
+    for field in ("percent", "speed_bps", "eta_s"):
+        for bad in (float("inf"), float("-inf"), float("nan")):
+            with pytest.raises(ValidationError):
+                monitor.ModelPullProgressSignal(**{**base, field: bad})
+
+
+def test_model_pull_cli_main_success(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """model_pull_cli.main 成功返回 0 并输出脱敏汇总行。"""
+    from ftflow.runtime import model_pull_cli
+
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    monkeypatch.setattr(
+        model_pull,
+        "pull_model",
+        lambda _req: {
+            "id": "Qwen/Qwen2.5-0.5B",
+            "source": "hf",
+            "revision": "main",
+            "files": 3,
+            "bytes": 4096,
+        },
+    )
+    argv = [
+        str(root),
+        "demo",
+        "--job-id",
+        "job-ok",
+        "--model-id",
+        "Qwen/Qwen2.5-0.5B",
+        "--source",
+        "hf",
+    ]
+    assert model_pull_cli.main(argv) == 0
+    out = capsys.readouterr().out
+    assert "model=Qwen/Qwen2.5-0.5B source=hf revision=main files=3 bytes=4096" in out
+
+
+def test_worker_ignores_pull_progress_on_non_pull_job(tmp_path: Path) -> None:
+    """非 KIND_MODEL_PULL 任务不得拦截 [model-pull-progress] 行或伪造信号。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    project = new_project(root, "demo", "gate test", None)
+    log_rel = "state/logs/job-train-spoof.log"
+    job = jobs.create_job(
+        root, "job-train-spoof", "demo", runner.KIND_TRAIN, "train", log_rel, argv=["true"]
+    )
+    jobs.mark_running(root, job.id)
+    spoof = (
+        '[model-pull-progress] {"model_id":"o/m","source":"hf",'
+        '"bytes_done":100,"percent":100.0,"files_done":1,"files_total":1}'
+    )
+    log_path = root / log_rel
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("w", encoding="utf-8") as handle:
+        rc = worker._run_child(
+            [sys.executable, "-c", f"print({spoof!r})"],
+            project,
+            handle,
+            root=root,
+            signal_ctx=(root, job),
+        )
+    assert rc == 0
+    assert spoof in log_path.read_text(encoding="utf-8")
+    assert monitor.read_signals(root, job.id) == []
+
+
+def test_worker_rejects_nonfinite_and_skips_summary_on_value_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """拒绝 Infinity/NaN（不置 warned_signal、不打 inf%），append_signal 抛 ValueError 跳过汇总。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    job = jobs.create_job(
+        root, "job-nf", "demo", runner.KIND_MODEL_PULL, "pull", "state/logs/job-nf.log"
+    )
+    state = worker._PullLogState(())
+    buf = io.StringIO()
+    for bad in ("Infinity", "-Infinity", "NaN"):
+        line = (
+            f'[model-pull-progress] {{"model_id":"o/m","source":"hf",'
+            f'"bytes_done":10,"percent":{bad},"files_done":1,"files_total":1}}\n'
+        )
+        worker._handle_pull_progress_line(line, buf, (root, job), state)
+    assert state.warned_signal is False
+    assert "inf%" not in buf.getvalue().lower()
+    assert "忽略非法进度行" in buf.getvalue()
+    assert monitor.read_signals(root, job.id) == []
+
+    err_buf = io.StringIO()
+    err_state = worker._PullLogState(())
+    monkeypatch.setattr(
+        monitor, "append_signal", lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("bad"))
+    )
+    valid_line = (
+        '[model-pull-progress] {"model_id":"o/m","source":"hf",'
+        '"bytes_done":10,"percent":100.0,"files_done":1,"files_total":1}\n'
+    )
+    worker._handle_pull_progress_line(valid_line, err_buf, (root, job), err_state)
+    assert err_state.warned_signal is True
+    assert "[model-pull] o/m" not in err_buf.getvalue()
+
+
+def test_worker_log_pull_summary_sanitizes_controls() -> None:
+    """_log_pull_summary 剥离 CR/LF 与控制字符并截断 model_id/source/current_file 至 256 字符。"""
+    sum_buf = io.StringIO()
+    sum_state = worker._PullLogState(())
+    long_id = "org\r\n\x07\x7f/" + ("m" * 300)
+    worker._log_pull_summary(
+        {
+            "model_id": long_id,
+            "source": "hf\r\n",
+            "current_file": "a\nb\rc\x7f",
+            "files_done": 1,
+            "files_total": 1,
+            "percent": 100.0,
+        },
+        sum_buf,
+        sum_state,
+    )
+    out = sum_buf.getvalue()
+    assert out.count("\n") == 1
+    assert "\r" not in out and "\x07" not in out and "\x7f" not in out
+    assert "source=hf " in out and "file=abc" in out
+    assert len(out.split(" source=")[0].removeprefix("[model-pull] ")) == 256
+
+
+def test_api_models_cache_explicit_id_and_local_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """显式 query.model_id/hf_id 无条件校验返回 422；local 项目省略 model_id 仍返回 200。"""
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty-hf"))
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "empty-ms"))
+    _root, project, client = _make_app(tmp_path)
+    for params in (
+        {"model_id": "../evil", "source": "local"},
+        {"model_id": "../evil", "source": "http"},
+        {"hf_id": "../evil"},
+    ):
+        assert client.get("/api/projects/demo/models/cache", params=params).status_code == 422
+
+    _set_project_model(project, str(tmp_path / "missing-local"), "local")
+    resp = client.get("/api/projects/demo/models/cache")
+    assert resp.status_code == 200
+    assert resp.json()["cached"] is False
+
+
+def test_api_models_pull_unknown_and_resolved_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未知工程 404；解析后指纹使 {} 与显式参数互认重放，改 project.yaml 后重放 {} 返回 409。"""
+    _root, project, client = _make_app(tmp_path)
+    _set_project_model(project, "Qwen/Qwen2.5-0.5B-Instruct", "hf")
+    assert (
+        client.post(
+            "/api/projects/missing/models/pull",
+            json={},
+            headers={"Idempotency-Key": "k-missing"},
+        ).status_code
+        == 404
+    )
+
+    calls: list[str] = []
+
+    def _fake_start(
+        ws_root: Path, name: str, kind: str, command: str, *, argv: list[str] | None = None
+    ) -> jobs.Job:
+        calls.append(name)
+        job = jobs.create_job(
+            ws_root, "job-fp-1", name, kind, command, "state/logs/job-fp-1.log", argv=argv
+        )
+        jobs.mark_running(ws_root, job.id)
+        return jobs.get_job(ws_root, job.id)
+
+    monkeypatch.setattr(service, "start_detached", _fake_start)
+    r1 = client.post(
+        "/api/projects/demo/models/pull", json={}, headers={"Idempotency-Key": "fp-k1"}
+    )
+    assert r1.status_code == 202
+    r2 = client.post(
+        "/api/projects/demo/models/pull",
+        json={"model_id": "Qwen/Qwen2.5-0.5B-Instruct", "source": "hf"},
+        headers={"Idempotency-Key": "fp-k1"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["replayed"] is True
+
+    _set_project_model(project, "Qwen/Qwen2.5-1.5B-Instruct", "hf")
+    r3 = client.post(
+        "/api/projects/demo/models/pull", json={}, headers={"Idempotency-Key": "fp-k1"}
+    )
+    assert r3.status_code == 409
+    assert len(calls) == 1
