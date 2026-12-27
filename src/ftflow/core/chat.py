@@ -51,7 +51,8 @@ from ftflow.core.spec import Strict
 CID_PATTERN = r"^conv-\d{8}-\d{6}-[0-9a-f]{4}$"
 JOB_ID_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"
 _REPORT_REF_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
-_TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_TARGET_ALIAS_RE = TARGET_ALIAS_RE
 CARD_PAYLOAD_MAX_KEYS = 32
 CARD_PAYLOAD_MAX_DEPTH = 4
 CARD_PAYLOAD_MAX_BYTES = 16_384
@@ -1508,7 +1509,7 @@ def _job_stage_reported(connection: sqlite3.Connection, cid: str, job_id: str, s
     return row is not None
 
 
-def _deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
+def deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
     """deploy 卡片的预检六项（09 §3；M1 口径：METHOD/ENGINE/GPU 真查，其余标 n/a）。
 
     n/a 项 ok=None：既不是过也不是不过，发布门禁仍由 ftflow audit/verify 把关
@@ -1540,7 +1541,10 @@ def _deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
     return entries
 
 
-def _read_project_target(root: Path, project: str) -> str:
+_deploy_preflight_payload = deploy_preflight_payload
+
+
+def read_project_target(root: Path, project: str) -> str:
     """安全读取 projects/<project>/project.yaml 的 training.target；异常/非法一律回退 local。"""
     if not PROJECT_NAME_PATTERN.fullmatch(project):
         return "local"
@@ -1565,10 +1569,13 @@ def _read_project_target(root: Path, project: str) -> str:
         not target
         or target in {".", ".."}
         or ".." in target
-        or not _TARGET_ALIAS_RE.fullmatch(target)
+        or not TARGET_ALIAS_RE.fullmatch(target)
     ):
         return "local"
     return target
+
+
+_read_project_target = read_project_target
 
 
 def _remote_deploy_preflight_payload(
@@ -1604,7 +1611,7 @@ def _create_deploy_card(root: Path, cid: str, project: str) -> ApprovalRecord:
     幂等：同一工程与目标已有 pending/approved 的 deploy 卡时直接复用。终态回填若在
     「stage 消息已提交、卡片未建」之间崩溃，重试会走这里补建而不是再建一张。
     """
-    target = _read_project_target(root, project)
+    target = read_project_target(root, project)
     scope_key = f"deploy:{project}:{target}"
     for existing in list_approvals(root, cid, kind=ApprovalKind.DEPLOY.value):
         if (
@@ -1616,7 +1623,7 @@ def _create_deploy_card(root: Path, cid: str, project: str) -> ApprovalRecord:
         datetime.now(UTC) + timedelta(minutes=DEPLOY_EXPIRES_MINUTES)
     ).isoformat(timespec="seconds")
     preflight = (
-        _deploy_preflight_payload(root, project)
+        deploy_preflight_payload(root, project)
         if target == "local"
         else _remote_deploy_preflight_payload(root, project, target)
     )
@@ -1786,3 +1793,36 @@ def latest_event_seq(root: Path, cid: str) -> int:
     finally:
         connection.close()
     return int(row["latest"]) if row is not None else 0
+
+
+def conversation_snapshot(
+    root: Path, cid: str, since_seq: int = 0
+) -> tuple[Conversation, list[dict[str, Any]], list[ApprovalRecord], int]:
+    """单事务只读快照：原子读取会话行、增量消息、审批列表与最新事件游标。"""
+    connection = _connect(root)
+    try:
+        connection.execute("BEGIN")
+        conv_row = _conversation_row(connection, cid)
+        msg_rows = connection.execute(
+            "SELECT * FROM messages WHERE conversation_id = ? AND seq > ? ORDER BY seq ASC",
+            (cid, since_seq),
+        ).fetchall()
+        apr_rows = connection.execute(
+            "SELECT * FROM approvals WHERE conversation_id = ? ORDER BY created_at ASC, rowid ASC",
+            (cid,),
+        ).fetchall()
+        seq_row = connection.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS latest FROM chat_events WHERE conversation_id = ?",
+            (cid,),
+        ).fetchone()
+    finally:
+        if connection.in_transaction:
+            with suppress(sqlite3.Error):
+                connection.execute("ROLLBACK")
+        connection.close()
+    conversation = _to_conversation(conv_row)
+    views = [MessageView.model_validate(_message_protocol(row)) for row in msg_rows]
+    messages = [view.model_dump(mode="json") for view in views]
+    approvals = [_to_approval(row) for row in apr_rows]
+    latest_seq = int(seq_row["latest"]) if seq_row is not None else 0
+    return conversation, messages, approvals, latest_seq

@@ -233,3 +233,18 @@ def test_reopened_conversation_replays_done_event_without_closing(
     assert replayed[-1][0] == "chat.state.changed"
     assert replayed[-1][2]["to_state"] == "clarifying"
     assert chunks[1] == ": ping\n\n"
+
+
+def test_sse_message_appended_scrubs_secrets(workspace: Path) -> None:
+    from ftflow.api import routes_chat
+
+    secret = "sk-aabbccddeeff00112233445566"
+    conv, _ = chat.create(workspace, "SSE脱敏", "测试")
+    cid = conv.id
+    chat.append_message(workspace, cid, "assistant", "text", {"text": f"泄露测试 {secret}"})
+    text, _, _ = routes_chat._collect_chat_events(workspace, cid, 0)
+    assert secret not in text
+    appended = [
+        data for name, _, data in _frames(text) if name == "chat.message.appended"
+    ]
+    assert appended and "sk-" in appended[-1]["content"]["text"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import shutil
 import time
@@ -47,7 +48,7 @@ from ftflow.api.routes_data import (
     UPLOAD_TTL_SECONDS,
     _effective_max_upload_bytes,
 )
-from ftflow.core import chat, importer, jobs, paths
+from ftflow.core import chat, importer, jobs, paths, settings
 from ftflow.core.chat import (
     EVENT_APPROVAL_REQUESTED,
     EVENT_MESSAGE_APPENDED,
@@ -61,10 +62,12 @@ from ftflow.core.errors import (
     FtwError,
 )
 
+logger = logging.getLogger("ftflow.api.chat")
+
 # 会话列表扫描上限：core.chat.list_conversations 走 SQL LIMIT，此处给分页足够窗口。
 MAX_CONVERSATIONS_SCAN = 1000
-_CID_RE = re.compile(chat.CID_PATTERN)
-_TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MAX_UPLOAD_FILENAME_CHARS = 255
+_CID_RE = re.compile(chat.CID_PATTERN, re.ASCII)
 _LOCAL_TARGET: dict[str, Any] = {"alias": "local", "label": "本机", "kind": "local"}
 _TRAIN_DEPLOY_ACTIONS = (None, "", "train")
 
@@ -90,6 +93,21 @@ class ApprovalDecisionRequest(BaseModel):
     target: str | None = Field(default=None, max_length=64)
 
 
+def _scrub_secrets_with_values(value: Any, extra: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return settings.scrub_secrets(value, extra)
+    if isinstance(value, dict):
+        return {key: _scrub_secrets_with_values(item, extra) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_secrets_with_values(item, extra) for item in value]
+    return value
+
+
+def _scrub_secrets_obj(root: Path, value: Any) -> Any:
+    """递归擦除已知机密，保留工作区路径以便消息与证据展示。"""
+    return _scrub_secrets_with_values(value, settings.secret_values_for_scrub(root))
+
+
 def _public_target_entry(record: Mapping[str, Any], alias: str | None = None) -> dict[str, Any]:
     row = dict(record)
     row.pop("key", None)
@@ -111,7 +129,8 @@ def _list_public_targets(root: Path, executors_map: Mapping[str, Any]) -> list[d
         return rows
     try:
         raw_targets = list_fn(root)
-    except Exception:
+    except Exception as exc:
+        logger.warning("枚举执行目标失败：%s", scrub(root, str(exc)))
         return rows
     if isinstance(raw_targets, Mapping):
         for alias, record in sorted(raw_targets.items()):
@@ -140,7 +159,7 @@ def _validate_override_target(
         or "/" in target
         or "\\" in target
         or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in target)
-        or not _TARGET_ALIAS_RE.fullmatch(target)
+        or not chat.TARGET_ALIAS_RE.fullmatch(target)
     ):
         return None
     allowed = {
@@ -156,7 +175,7 @@ def _run_deploy_override_preflight(
 ) -> tuple[list[dict[str, Any]] | None, JSONResponse | None]:
     """在批准落库前执行本机/远端预检；失败返回 Problem 响应且不写库。"""
     if target == "local":
-        checks = chat._deploy_preflight_payload(ctx.root, project)
+        checks = chat.deploy_preflight_payload(ctx.root, project)
     else:
         preflight_fn = ctx.executors_map.get(EXEC_PREFLIGHT_REMOTE)
         if preflight_fn is None:
@@ -261,6 +280,10 @@ def _validate_chat_upload_filename(request: Request) -> tuple[str, str]:
     safe_name = Path(decoded_full.strip()).name
     if not safe_name or safe_name in {".", ".."}:
         raise HTTPException(status_code=400, detail="X-Filename 不合法")
+    if len(safe_name) > MAX_UPLOAD_FILENAME_CHARS:
+        raise HTTPException(
+            status_code=400, detail="X-Filename 文件名过长（最多 255 个字符）"
+        )
     ext = Path(safe_name).suffix.lower()
     if ext not in ALLOWED_UPLOAD_EXTENSIONS:
         raise HTTPException(
@@ -360,13 +383,24 @@ def _chat_frame(event_name: str, seq: int, data: Mapping[str, Any]) -> str:
     )
 
 
-def _event_frame_text(row: Mapping[str, Any], stage: str) -> str:
+def _event_frame_text(
+    root: Path,
+    row: Mapping[str, Any],
+    stage: str,
+    *,
+    secret_values: tuple[str, ...] | None = None,
+) -> str:
     """chat_events 行 → 一帧文本（09 §6 data 形状表）。"""
     name = str(row["event"])
     seq = int(row["seq"])
     detail = row.get("detail")
     if name in (EVENT_MESSAGE_APPENDED, EVENT_APPROVAL_REQUESTED) and isinstance(detail, dict):
-        return _chat_frame(name, seq, detail)
+        scrubbed_detail = (
+            _scrub_secrets_obj(root, detail)
+            if secret_values is None
+            else _scrub_secrets_with_values(detail, secret_values)
+        )
+        return _chat_frame(name, seq, scrubbed_detail)
     base: dict[str, Any] = {
         "conversation_id": str(row["conversation_id"]),
         "seq": seq,
@@ -390,7 +424,11 @@ def _collect_chat_events(root: Path, cid: str, last_id: int) -> tuple[str, bool,
     if not rows:
         return "", False, last_id
     conversation = chat.get_conversation(root, cid)
-    text = "".join(_event_frame_text(row, conversation.stage) for row in rows)
+    secret_values = settings.secret_values_for_scrub(root)
+    text = "".join(
+        _event_frame_text(root, row, conversation.stage, secret_values=secret_values)
+        for row in rows
+    )
     terminal = conversation.state in CHAT_TERMINAL_STATES
     return text, terminal, int(rows[-1]["seq"])
 
@@ -518,9 +556,10 @@ def build_router(ctx: AppContext) -> APIRouter:
         """会话详情（T-M1-14）：会话行 + 消息 + 审批状态/详情 + 公开目标 + 最新事件游标。"""
         conversation = chat.get_conversation(root, cid)
         backfill_job_terminal(root, conversation)
-        conversation = chat.get_conversation(root, cid)
-        messages = cap_bytes(chat.messages_after(root, cid, since_seq))
-        approval_records = chat.list_approvals(root, cid)
+        conversation, raw_messages, approval_records, latest_seq = chat.conversation_snapshot(
+            root, cid, since_seq
+        )
+        messages = cap_bytes(_scrub_secrets_obj(root, raw_messages))
         approvals = {record.approval_id: record.status for record in approval_records}
         approval_details = {
             record.approval_id: scrub_obj(root, record.model_dump(mode="json"))
@@ -532,7 +571,7 @@ def build_router(ctx: AppContext) -> APIRouter:
             "approvals": approvals,
             "approval_details": approval_details,
             "targets": _list_public_targets(root, ctx.executors_map),
-            "last_event_seq": chat.latest_event_seq(root, cid),
+            "last_event_seq": latest_seq,
         }
 
     @router.post(f"{API_PREFIX}/conversations/{{cid}}/messages", status_code=202)
@@ -638,7 +677,11 @@ def build_router(ctx: AppContext) -> APIRouter:
             return ftw_problem_response(root, request, exc)
         max_bytes = _effective_max_upload_bytes(request)
         content_length = request.headers.get("content-length", "").strip()
-        if content_length.isdigit() and int(content_length) > max_bytes:
+        if (
+            content_length.isascii()
+            and content_length.isdigit()
+            and int(content_length) > max_bytes
+        ):
             return problem_response(request, 413, f"上传文件超过上限（{max_bytes} 字节）")
         upload_id = f"upl-{uuid.uuid4().hex[:12]}"
         staging_dir = upload_root / upload_id

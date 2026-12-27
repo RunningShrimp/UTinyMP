@@ -234,7 +234,7 @@
     - Exempt from `Idempotency-Key` deduplication (each upload creates a unique `upl-<hex12>` staging dir; optional header accepted without collision).
     - Validate `cid` against `chat.CID_PATTERN` before constructing `agent/chat/<cid>/uploads/...`.
     - Run stale-upload TTL cleanup (`UPLOAD_TTL_SECONDS = 24 * 3600`, matching `routes_data.py:73, 247` `_cleanup_stale_uploads`).
-    - Accept `UploadFile` (`multipart/form-data`). Reject `cancelled` conversation with HTTP `409` (`EXIT_INVALID_STATE = 31`).
+    - Accept raw `application/octet-stream` body with `X-Filename` header (zero extra dependency, matching `routes_data.py`). Reject `cancelled` conversation with HTTP `409` (`EXIT_INVALID_STATE = 31`).
     - Validate BOTH raw and `unquote()`d filename against `..`, `/`, `\`, and control chars (`ord(ch) < 0x20 or ord(ch) == 0x7f`, matching `routes_data.py:271-274`); enforce extension allowlist `{".jsonl", ".json", ".csv", ".xlsx"}`.
     - Enforce streaming `MAX_UPLOAD_BYTES = 100 * 1024 * 1024` (`FTFLOW_MAX_UPLOAD_BYTES`, matching `routes_data.py:71-72`), reading `65536`-byte chunks; on overflow immediately clean up `<upload_id>` dir and return **`problem_response(request, 413, ...)`** (NOT `FtwError(code=EXIT_SOURCE)`, which `api/common.py:119` maps to HTTP `502`!).
     - Stage to `agent/chat/<cid>/uploads/<upload_id>/source<ext>` with `paths.assert_no_symlink_chain` on every parent/file.

@@ -1281,3 +1281,92 @@ def test_eval_run_bounds_adapter_hardening_target_dedup_and_empty_job_id(
         )
     assert "正在处理" in exp_busy.value.message
     assert export_calls == 1
+
+
+def test_approval_view_rejects_non_mapping_non_none_payload() -> None:
+    from ftflow.agent.tools import _approval_view
+
+    assert _approval_view({"status": "approved", "kind": "deploy", "payload": None}) == (
+        "approved",
+        "deploy",
+        {},
+    )
+    for bad_payload in ("corrupt", 123, ["x"]):
+        with pytest.raises(FtwError) as caught:
+            _approval_view({"status": "approved", "kind": "deploy", "payload": bad_payload})
+        assert caught.value.code == EXIT_APPROVAL
+
+
+def test_job_logs_scrubs_secrets_and_root_preserving_byte_offset(
+    workspace: Path, demo: Path
+) -> None:
+    secret = "sk-1234567890abcdefghijklmnop"
+    log_rel = "runs/demo/secret.log"
+    log_file = workspace / log_rel
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    line1 = f"path={workspace}/projects/demo key={secret}\n"
+    line2 = "next line ok\n"
+    log_file.write_text(line1, encoding="utf-8")
+    jobs.create_job(workspace, JOB_ID, "demo", "train", "echo ok", log_rel)
+
+    first = run_tool(
+        TOOL_JOB_LOGS,
+        {"job_id": JOB_ID, "since_bytes": 0},
+        executors={"root": workspace},
+    )
+    assert secret not in first["text"]
+    assert str(workspace) not in first["text"]
+    assert first["position"] == len(line1.encode("utf-8"))
+
+    with log_file.open("a", encoding="utf-8") as handle:
+        handle.write(line2)
+    second = run_tool(
+        TOOL_JOB_LOGS,
+        {"job_id": JOB_ID, "since_bytes": first["position"]},
+        executors={"root": workspace},
+    )
+    assert second["text"] == line2
+    assert second["position"] == len((line1 + line2).encode("utf-8"))
+
+
+def test_target_list_strips_nested_hardware_key_in_mapping_and_list(workspace: Path) -> None:
+    mapping_raw = {
+        "gpu1": {
+            "host": "10.0.0.1",
+            "key": "/secret/top",
+            "hardware": {"gpu": "L40", "key": "/secret/nested"},
+        }
+    }
+    res_map = run_tool(
+        TOOL_TARGET_LIST,
+        {"include_local": True},
+        executors={"root": workspace, EXEC_LIST_TARGETS: lambda _r: mapping_raw},
+    )
+    assert "key" not in res_map["targets"][1]
+    assert "key" not in res_map["targets"][1]["hardware"]
+    assert res_map["targets"][1]["hardware"]["gpu"] == "L40"
+
+    list_raw = [
+        {
+            "alias": "gpu2",
+            "host": "10.0.0.2",
+            "key": "/secret/top2",
+            "hardware": {"gpu": "A100", "key": "/secret/nested2"},
+        }
+    ]
+    res_list = run_tool(
+        TOOL_TARGET_LIST,
+        {"include_local": True},
+        executors={"root": workspace, EXEC_LIST_TARGETS: lambda _r: list_raw},
+    )
+    assert "key" not in res_list["targets"][1]
+    assert "key" not in res_list["targets"][1]["hardware"]
+    assert res_list["targets"][1]["hardware"]["gpu"] == "A100"
+
+
+def test_eval_run_params_max_new_tokens_strict_int() -> None:
+    with pytest.raises(ToolParamError):
+        run_tool(
+            TOOL_EVAL_RUN,
+            {"project": "demo", "max_new_tokens": "256", "idempotency_key": "k-str"},
+        )

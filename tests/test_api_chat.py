@@ -866,3 +866,72 @@ def test_post_message_allows_done_conversation(workspace: Path) -> None:
     )
     assert resp.status_code == 202
     assert resp.json()["accepted"] is True
+
+
+def test_conversation_detail_scrubs_message_secrets(workspace: Path) -> None:
+    secret = "sk-11223344556677889900aabbcc"
+    conversation, _ = chat.create(workspace, "脱敏测试", f"我的密钥是 {secret}")
+    cid = conversation.id
+    chat.append_message(workspace, cid, "assistant", "text", {"text": f"回显 {secret}"})
+    client = TestClient(create_app(workspace))
+    resp = client.get(f"/api/conversations/{cid}")
+    assert resp.status_code == 200
+    body = resp.json()
+    serialized = json.dumps(body["messages"], ensure_ascii=False)
+    assert secret not in serialized
+
+
+def test_chat_upload_rejects_overlong_filename_and_handles_non_ascii_content_length(
+    workspace: Path,
+) -> None:
+    conversation, _ = chat.create(workspace, "上传边界", "测试")
+    cid = conversation.id
+    client = TestClient(create_app(workspace))
+    long_name = ("a" * 252) + ".jsonl"
+    resp_long = client.post(
+        f"/api/conversations/{cid}/uploads",
+        content=b'{"a":1}\n',
+        headers={"Content-Type": "application/octet-stream", "X-Filename": long_name},
+    )
+    assert resp_long.status_code == 400
+
+    # Verify full ASGI app handles non-ASCII digits like "²" (latin-1 decoded) safely.
+    import asyncio
+
+    app = create_app(workspace)
+    payload = b'{"instruction":"hi","output":"ok"}\n'
+    sent = False
+    emitted: list[dict[str, Any]] = []
+
+    async def receive() -> dict[str, Any]:
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": payload, "more_body": False}
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        emitted.append(message)
+
+    path = f"/api/conversations/{cid}/uploads"
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"content-type", b"application/octet-stream"),
+            (b"x-filename", b"ok.jsonl"),
+            (b"content-length", "²".encode("latin-1")),
+        ],
+        "client": ("127.0.0.1", 12345),
+        "server": ("testserver", 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    start = next(msg for msg in emitted if msg["type"] == "http.response.start")
+    assert start["status"] == 201

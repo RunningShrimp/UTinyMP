@@ -89,6 +89,7 @@ from ftflow.core import (
     importer,
     jobs,
     locks,
+    paths,
     profile,
     runner,
     selector,
@@ -243,6 +244,11 @@ _PATH_TOKEN = re.compile(
     r"|/?[A-Za-z0-9.\-_]+(?:/[A-Za-z0-9.\-_]+)+"
     r"|/?[A-Za-z0-9.\-_]+\.(?:jsonl|json|csv|xlsx)"
 )
+_EXPLICIT_STAGING_RE = re.compile(r"暂存路径为\s*[：:]\s*([^\s，,。；;！!？?]+)")
+_TARGET_ACTION_RE = re.compile(
+    r"(?<!非)目标(?:机|主机|列表|环境|机器)|(?:查看|列出|切换|选择|绑定|有哪些|可用)\s*目标"
+)
+CARD_SUMMARY_MAX = 300
 # 模型名：覆盖主流开源系（chatglm 排 glm 前避免截断）；保留组织前缀以防 HF 401。
 _MODEL_TOKEN = re.compile(
     r"(?i)(?<![A-Za-z0-9_])(?:[A-Za-z0-9.\-_]+/)?"
@@ -250,7 +256,6 @@ _MODEL_TOKEN = re.compile(
     r"[A-Za-z0-9.\-_]*\d[A-Za-z0-9.\-_]*"
 )
 _AUTO_MODEL_WORDS = re.compile(r"(?i)(?<![A-Za-z0-9_\-])auto(?![A-Za-z0-9_\-])|自动选型|自动推荐")
-_TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 # 验收：指标词 + 数字阈值；全角比较符一并归一。
 _ACCEPTANCE_TOKEN = re.compile(
     r"(?i)(loss|accuracy|exact[\-_ ]?match|acc|em|f1|bleu|rouge)"
@@ -386,13 +391,26 @@ class ChatBackend(Protocol):
 # --- 槽位抽取（08 §2 规则表 provide_info 行） ---------------------------------
 
 
+def _is_valid_path_token(token: str) -> bool:
+    return "~" in token or any(ch.isascii() and ch.isalpha() for ch in token)
+
+
 def _first_path(user_input: str) -> str | None:
-    """取第一个像路径的片段：须含字母或 ~，滤掉「1/2」这类纯数字片段。"""
-    for match in _PATH_TOKEN.finditer(user_input):
-        token = match.group(0)
-        if "~" in token or any(ch.isascii() and ch.isalpha() for ch in token):
+    """优先取显式暂存路径，其次优先 agent/chat/ 路径，最后取首个合法路径片段。"""
+    explicit = _EXPLICIT_STAGING_RE.search(user_input)
+    if explicit:
+        candidate = explicit.group(1).rstrip(".,;:!?，。；：！？)")
+        if _PATH_TOKEN.fullmatch(candidate) and _is_valid_path_token(candidate):
+            return candidate
+    matches = [
+        match.group(0)
+        for match in _PATH_TOKEN.finditer(user_input)
+        if _is_valid_path_token(match.group(0))
+    ]
+    for token in matches:
+        if token.startswith("agent/chat/"):
             return token
-    return None
+    return matches[0] if matches else None
 
 
 def _normalize_op(op: str) -> str:
@@ -460,7 +478,7 @@ def _valid_target_alias(raw: Any) -> str | None:
         or "/" in alias
         or "\\" in alias
         or any(ord(ch) < 32 or ord(ch) == 127 for ch in alias)
-        or not _TARGET_ALIAS_RE.fullmatch(alias)
+        or not chat.TARGET_ALIAS_RE.fullmatch(alias)
     ):
         return None
     return alias
@@ -729,7 +747,7 @@ def _detect_actions(user_input: str) -> tuple[str, ...]:
     actions: list[str] = []
     for word, action in _ACTION_WORDS:
         if word == "目标":
-            matched = bool(re.search(r"(?<!非)目标", user_input))
+            matched = bool(_TARGET_ACTION_RE.search(user_input))
         else:
             matched = word in lower
         if matched and action not in actions:
@@ -1521,6 +1539,7 @@ def _load_planner_state(root: Path, cid: str) -> dict[str, Any]:
             "approval_id": None,
             "code_applied": [],
             "deploy_failed": [],
+            "retired_approvals": [],
             "stop_approval_id": None,
             "scaffold_project": None,
             SLOT_DATA_STRATEGY: None,
@@ -1542,6 +1561,7 @@ def _load_planner_state(root: Path, cid: str) -> dict[str, Any]:
         # 已消费的 kind=code 审批 id 列表（11c）：防止旧卡在后续每条消息重复触发落盘。
         "code_applied": payload.get("code_applied") or [],
         "deploy_failed": payload.get("deploy_failed") or [],
+        "retired_approvals": list(payload.get("retired_approvals") or []),
         "stop_approval_id": payload.get("stop_approval_id"),
         "scaffold_project": payload.get("scaffold_project"),
         SLOT_DATA_STRATEGY: payload.get(SLOT_DATA_STRATEGY),
@@ -2152,16 +2172,17 @@ def _run_standard_staging(
     _append_assistant(ctx.root, ctx.cid, INTENT_ACTION, summary, refs, state)
 
 
-def _reusable_scaffold_project(
-    root: Path, state: Mapping[str, Any], data_strategy: str
-) -> str | None:
-    """仅复用 synth/search 脚手架记录且 project.yaml 已存在的工程，保留失败重试递增命名。"""
-    if data_strategy not in (DATA_STRATEGY_SYNTH, DATA_STRATEGY_SEARCH):
-        return None
+def _reusable_scaffold_project(root: Path, state: Mapping[str, Any]) -> str | None:
+    """复用脚手架记录且 project.yaml 存在且无软链越界的工程，保留失败重试递增命名。"""
     candidate = str(state.get("scaffold_project") or "").strip()
     if not candidate or not workspace.PROJECT_NAME_PATTERN.fullmatch(candidate):
         return None
-    if not (root / "projects" / candidate / "project.yaml").is_file():
+    manifest = root / "projects" / candidate / "project.yaml"
+    try:
+        paths.assert_no_symlink_chain(manifest, root)
+    except FtwError:
+        return None
+    if not manifest.is_file():
         return None
     return candidate
 
@@ -2202,7 +2223,7 @@ def _run_staging_chain(
     if not no_data_branch and exec_map.get(EXEC_START_DETACHED) is None:
         return
     brief = conversation.brief or _load_brief_yaml(root, cid) or {}
-    reused_name = _reusable_scaffold_project(root, state, data_strategy)
+    reused_name = _reusable_scaffold_project(root, state)
     name = reused_name or next_project_name(root, conversation.title)
     brief_cards = chat.list_approvals(root, cid, kind=ApprovalKind.BRIEF.value, status="approved")
     brief_card = brief_cards[-1] if brief_cards else None
@@ -2275,50 +2296,83 @@ def _reply_job_status(
     _append_assistant(root, cid, INTENT_ACTION, reply, tool_refs, state)
 
 
-def _approved_card(root: Path, cid: str, *, action: str | None) -> chat.ApprovalRecord | None:
-    """最新一张 approved 的 kind=deploy 卡，严格按 payload.action 匹配。"""
+def _retire_approval_id(state: dict[str, Any], approval_id: str) -> None:
+    """将已消费或跨轮次隔离的审批 ID 记入 retired_approvals（去重，重开不清）。"""
+    retired = list(state.get("retired_approvals") or [])
+    if approval_id and approval_id not in retired:
+        retired.append(approval_id)
+    state["retired_approvals"] = retired
+
+
+def _approved_card(
+    root: Path,
+    cid: str,
+    *,
+    action: str | None,
+    project: str | None = None,
+    job_id: str | None = None,
+    exclude_ids: set[str] | frozenset[str] | None = None,
+) -> chat.ApprovalRecord | None:
+    """最新一张 approved 的 kind=deploy 卡，严格按 payload.action、绑定与排除集匹配。"""
+    skipped = exclude_ids or frozenset()
     for record in reversed(
         chat.list_approvals(root, cid, kind=ApprovalKind.DEPLOY.value, status="approved")
     ):
+        if record.approval_id in skipped:
+            continue
         payload_action = record.payload.get("action")
         if action is None:
-            if payload_action in (None, "", "train"):
-                return record
-        elif payload_action == action:
+            if payload_action not in (None, "", "train"):
+                continue
+            if project is not None and record.payload.get("project") != project:
+                continue
+            return record
+        if payload_action == action:
+            if (
+                action == ACTION_STOP
+                and job_id is not None
+                and record.payload.get("job_id") != job_id
+            ):
+                continue
             return record
     return None
 
 
 def _run_deploy(
-    root: Path, cid: str, state: dict[str, Any], executors: Mapping[str, Any] | None
+    root: Path,
+    cid: str,
+    state: dict[str, Any],
+    executors: Mapping[str, Any] | None,
+    *,
+    card: chat.ApprovalRecord | None = None,
 ) -> None:
     """部署审批通过后起训（09 §8 #8）：train.deploy 工具对 → staging→running。
 
     失败（预检 10 / 并发 17）：error 消息，停留 staging——卡片仍 approved，
     修好后任意一条消息会再次触发。
     """
-    card = _approved_card(root, cid, action=None)
-    if card is None:
+    active_card = card if card is not None else _approved_card(root, cid, action=None)
+    if active_card is None:
         return
-    payload = card.payload
+    payload = active_card.payload
     params = {
         "project": str(payload.get("project") or ""),
         "target": str(payload.get("target") or "local"),
         "container": True,
-        "idempotency_key": f"deploy-{card.approval_id}",
+        "idempotency_key": f"deploy-{active_card.approval_id}",
     }
     exec_map: dict[str, Any] = {**dict(executors or {}), "root": root}
     try:
         result = _tool_pair(
             root, cid, TOOL_TRAIN_DEPLOY, params,
-            lambda: run_tool(TOOL_TRAIN_DEPLOY, params, approval=card, executors=exec_map),
+            lambda: run_tool(TOOL_TRAIN_DEPLOY, params, approval=active_card, executors=exec_map),
         )
     except FtwError as exc:
         # 这张卡已尝试且失败：记下来，下一轮不再自动重试（否则用户说「先别部署」
         # 也会被无视）。要再部署就重新确认、生成新卡。
         failed = list(state.get("deploy_failed") or [])
-        if card.approval_id not in failed:
-            failed.append(card.approval_id)
+        if active_card.approval_id not in failed:
+            failed.append(active_card.approval_id)
         state["deploy_failed"] = failed
         _save_planner_state(root, cid, state)
         _append_error(root, cid, exc, retryable=True)
@@ -2329,6 +2383,7 @@ def _run_deploy(
         reason="部署审批通过，起训（09 §8 #8）", job_id=job_id or None,
         stage=ConversationStage.OPS.value,
     )
+    _retire_approval_id(state, active_card.approval_id)
     _append_assistant(
         root, cid, INTENT_ACTION,
         f"已起训 {job_id}，日志见 GUI 日志流（job.status / job.logs 可随时查）。", [], state,
@@ -2368,28 +2423,34 @@ def _request_stop(
 
 
 def _run_stop(
-    root: Path, cid: str, state: dict[str, Any], executors: Mapping[str, Any] | None
+    root: Path,
+    cid: str,
+    state: dict[str, Any],
+    executors: Mapping[str, Any] | None,
+    *,
+    card: chat.ApprovalRecord | None = None,
 ) -> None:
     """停止卡已批准（09 §8 #11）：train.stop 工具对 → running→cancelled。"""
-    card = _approved_card(root, cid, action=ACTION_STOP)
-    if card is None:
+    active_card = card if card is not None else _approved_card(root, cid, action=ACTION_STOP)
+    if active_card is None:
         return
     params = {
-        "job_id": str(card.payload.get("job_id") or ""),
+        "job_id": str(active_card.payload.get("job_id") or ""),
         "grace_s": 5,
-        "idempotency_key": f"stop-{card.approval_id}",
+        "idempotency_key": f"stop-{active_card.approval_id}",
     }
     exec_map: dict[str, Any] = {**dict(executors or {}), "root": root}
     try:
         result = _tool_pair(
             root, cid, TOOL_TRAIN_STOP, params,
-            lambda: run_tool(TOOL_TRAIN_STOP, params, approval=card, executors=exec_map),
+            lambda: run_tool(TOOL_TRAIN_STOP, params, approval=active_card, executors=exec_map),
         )
     except FtwError as exc:
         _append_error(root, cid, exc, retryable=True)
         return
     # 真实链路里 supervisor 钩子可能已抢先迁移（cancelled），容忍 31
     _transition_tolerant(root, cid, ChatState.CANCELLED.value, reason="人工停止（09 §8 #11）")
+    _retire_approval_id(state, active_card.approval_id)
     _append_assistant(
         root, cid, INTENT_ACTION,
         f"已停止 {result.get('job_id')}（状态 {result.get('status')}）。", [], state,
@@ -2730,9 +2791,15 @@ def on_job_terminal(root: Path, cid: str, job_id: str, status: str) -> None:
     if conversation.job_id != job_id:
         return
     if status == "succeeded" and conversation.state == ChatState.STAGING.value:
+        target = (
+            chat.read_project_target(root, conversation.project)
+            if conversation.project
+            else "local"
+        )
+        where = "本机" if target == "local" else f"远端 {target} "
         _append_assistant(
             root, cid, INTENT_ACTION,
-            f"构建 Job {job_id} 成功，起训卡片已就绪：批准后在本机起训。",
+            f"构建 Job {job_id} 成功，起训卡片已就绪：批准后在{where}起训。",
             [], _load_planner_state(root, cid),
         )
         return
@@ -2950,6 +3017,14 @@ def _sanitize_target_row(row: Mapping[str, Any]) -> dict[str, Any]:
     return clean
 
 
+def _scrub_workspace_text(root: Path, text: str) -> str:
+    """抹除工作区绝对路径与已知机密，避免卡片落库泄露敏感信息。"""
+    for candidate in (str(root.resolve()), str(root)):
+        if len(candidate) > 1:
+            text = text.replace(candidate, "")
+    return settings.scrub_secrets(text, settings.secret_values_for_scrub(root))
+
+
 def _action_reopen(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
     if ctx.current != ChatState.DONE:
         raise FtwError(
@@ -2961,6 +3036,14 @@ def _action_reopen(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
         ctx.root, ctx.cid, ChatState.CLARIFYING.value,
         actor="planner", reason="用户重开新回合（ADR-0031 #14）",
     )
+    for existing in list(state.get("retired_approvals") or []):
+        _retire_approval_id(state, str(existing))
+    for failed_id in list(state.get("deploy_failed") or []):
+        _retire_approval_id(state, str(failed_id))
+    for record in chat.list_approvals(
+        ctx.root, ctx.cid, kind=ApprovalKind.DEPLOY.value, status="approved"
+    ):
+        _retire_approval_id(state, record.approval_id)
     state["slots"] = {}
     state[SLOT_DATA_STRATEGY] = None
     state["approval_id"] = None
@@ -3004,7 +3087,7 @@ def _action_logs(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
             ctx.root, ctx.cid, INTENT_ACTION, f"读取日志失败：{exc}", ctx.tool_refs, state
         )
         return
-    excerpt = str(result.get("text") or "")[-2000:]
+    excerpt = _scrub_workspace_text(ctx.root, str(result.get("text") or ""))[-2000:]
     link = DeepLink(
         view="workspace", project=ctx.conversation.project, step="step-3",
         subview="logs", job_id=job_id, label="打开完整日志",
@@ -3099,12 +3182,12 @@ def _action_targets(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
     selected = str(state.get(SLOT_TARGET) or "local")
     buttons = [
         CardAction(
-            id=f"pick-{str(row['alias'])[:40]}",
+            id=f"pick-{idx}-{str(row['alias'])[:36]}",
             label=f"选 {str(row.get('label') or row['alias'])}"[:24],
             kind="send_message",
             text=f"切换目标 {row['alias']}",
         )
-        for row in targets[:8]
+        for idx, row in enumerate(targets[:8])
         if row.get("alias")
     ]
     card = ChatCard(
@@ -3208,7 +3291,9 @@ def _action_export(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
     card = ChatCard(
         kind="export_summary",
         title=f"导出预览：{project}（{fmt}/{quant}）",
-        summary=f"输出目录：{preview.get('output_dir') or '待生成'}；批准后后台执行 model.export。",
+        summary=(
+            f"输出目录：{preview.get('output_dir') or '待生成'}；批准后后台执行 model.export。"
+        )[:CARD_SUMMARY_MAX],
         payload={
             "project": project, "fmt": fmt, "quant": quant, "dry_run": True,
             "export_id": str(preview.get("export_id") or ""),
@@ -3313,22 +3398,26 @@ def _dispatch_chat_action(
 def _run_approved_prechecks(
     root: Path,
     cid: str,
-    current: ChatState,
+    conversation: chat.Conversation,
     state: dict[str, Any],
     exec_map: Mapping[str, Any] | None,
 ) -> bool:
-    failed_deploys = set(state.get("deploy_failed") or [])
-    deploy_card = _approved_card(root, cid, action=None)
-    if (
-        current == ChatState.STAGING
-        and deploy_card is not None
-        and deploy_card.approval_id not in failed_deploys
-    ):
-        _run_deploy(root, cid, state, exec_map)
-        return True
-    if current == ChatState.RUNNING and _approved_card(root, cid, action=ACTION_STOP) is not None:
-        _run_stop(root, cid, state, exec_map)
-        return True
+    current = ChatState(conversation.state)
+    skip_ids = set(state.get("deploy_failed") or []) | set(state.get("retired_approvals") or [])
+    if current == ChatState.STAGING:
+        deploy_card = _approved_card(
+            root, cid, action=None, project=conversation.project, exclude_ids=skip_ids
+        )
+        if deploy_card is not None:
+            _run_deploy(root, cid, state, exec_map, card=deploy_card)
+            return True
+    if current == ChatState.RUNNING:
+        stop_card = _approved_card(
+            root, cid, action=ACTION_STOP, job_id=conversation.job_id, exclude_ids=skip_ids
+        )
+        if stop_card is not None:
+            _run_stop(root, cid, state, exec_map, card=stop_card)
+            return True
     consumed_cards = set(state.get("code_applied") or [])
     code_card = _approved_code_card(root, cid)
     if code_card is not None and code_card.approval_id not in consumed_cards:
@@ -3360,8 +3449,12 @@ def _finalize_turn_reply(ctx: _TurnExecCtx, turn: Turn, state: dict[str, Any]) -
     )
     if detected_strategy:
         state[SLOT_DATA_STRATEGY] = detected_strategy
-        card, link = _data_strategy_card_and_link(detected_strategy, ctx.conversation.project)
-        cards, links = [card], [link]
+        skip_upload_card = (
+            detected_strategy == DATA_STRATEGY_UPLOAD and SLOT_DATA_PATH in turn.slot_updates
+        )
+        if not skip_upload_card:
+            card, link = _data_strategy_card_and_link(detected_strategy, ctx.conversation.project)
+            cards, links = [card], [link]
     _save_assistant(
         ctx.root, ctx.cid,
         _AssistantReply(
@@ -3388,7 +3481,7 @@ def handle_user_message(
         messages = chat.messages_after(root, cid, 0)
     history = _build_history(messages, state["assistant_intents"])
     current = ChatState(conversation.state)
-    if _run_approved_prechecks(root, cid, current, state, exec_map):
+    if _run_approved_prechecks(root, cid, conversation, state, exec_map):
         return
     slots_for_turn = dict(state["slots"])
     if state.get(SLOT_DATA_STRATEGY):
@@ -3696,13 +3789,44 @@ def _handle_deploy_decision(
 ) -> None:
     payload_action = approval.payload.get("action")
     if payload_action == ACTION_STOP:
-        _run_stop(root, cid, state, exec_map)
+        fresh = _load_approved_deploy_card(root, cid, approval, ACTION_STOP)
+        if fresh is not None:
+            _run_stop(root, cid, state, exec_map, card=fresh)
     elif payload_action == ACTION_EVAL:
         _run_approved_eval(root, cid, approval, state, exec_map)
     elif payload_action == ACTION_EXPORT:
         _run_approved_export(root, cid, approval, state, exec_map)
+    elif payload_action in (None, "", "train"):
+        fresh = chat.get_approval(root, cid, approval.approval_id)
+        if (
+            fresh is None
+            or fresh.kind != ApprovalKind.DEPLOY
+            or fresh.status != "approved"
+            or fresh.payload.get("action") not in (None, "", "train")
+        ):
+            _append_error(
+                root,
+                cid,
+                FtwError(
+                    f"审批卡 {approval.approval_id} 未处于已批准的 deploy/train 状态，拒绝执行",
+                    code=EXIT_APPROVAL,
+                    hint="请先批准起训审批卡片后重试",
+                ),
+                retryable=False,
+            )
+            return
+        _run_deploy(root, cid, state, exec_map, card=fresh)
     else:
-        _run_deploy(root, cid, state, exec_map)
+        _append_error(
+            root,
+            cid,
+            FtwError(
+                f"不支持的部署审批动作：{payload_action!r}",
+                code=EXIT_APPROVAL,
+                hint="仅支持 train/eval/export/stop",
+            ),
+            retryable=False,
+        )
 
 
 def run_decision_consequences(

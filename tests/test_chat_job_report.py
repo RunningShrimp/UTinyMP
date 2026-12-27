@@ -867,3 +867,186 @@ def test_targets_reject_invalid_alias_and_strip_nested_hardware_key(tmp_path: Pa
         if card["kind"] == "target_picker"
     ]
     assert target_cards[-1]["payload"]["selected"] == "local"
+
+
+def test_first_path_prefers_explicit_staging_and_agent_chat_path() -> None:
+    from ftflow.agent.planner import _first_path
+
+    staging = "agent/chat/conv-20261227-120000-abcd/uploads/upl-1234567890ab/source.jsonl"
+    text = f"我上传了 train.jsonl，暂存路径为：{staging}，请继续"
+    assert _first_path(text) == staging
+
+    no_label = f"刚才上传了 train.jsonl，文件在 {staging} 里。"
+    assert _first_path(no_label) == staging
+
+
+def test_reopen_isolates_round1_approved_deploy_and_stop_cards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.agent import planner
+    from ftflow.agent.planner import RuleChatBackend, handle_user_message
+
+    init_workspace(tmp_path, "ws")
+    _fake_project(tmp_path)
+    conv, _ = chat.create(tmp_path, "reopen-iso", "两轮隔离")
+    cid = conv.id
+    _walk_done(tmp_path, cid, job_id=JID)
+    deploy_r1 = chat.create_approval(
+        tmp_path,
+        cid,
+        "deploy",
+        {"project": "demo", "target": "local", "scope_key": "deploy:demo:local"},
+        summary="round1 deploy",
+        expires_at="2099-01-01T00:00:00+00:00",
+    )
+    chat.decide_approval(tmp_path, cid, deploy_r1.approval_id, "approve")
+    stop_r1 = chat.create_approval(
+        tmp_path,
+        cid,
+        "deploy",
+        {"action": "stop", "job_id": JID},
+        summary="round1 stop",
+        expires_at="2099-01-01T00:00:00+00:00",
+    )
+    chat.decide_approval(tmp_path, cid, stop_r1.approval_id, "approve")
+
+    deploy_calls: list[str] = []
+    stop_calls: list[str] = []
+    monkeypatch.setattr(
+        planner, "_run_deploy", lambda _r, _c, _s, _e, card=None: deploy_calls.append(str(card))
+    )
+    monkeypatch.setattr(
+        planner, "_run_stop", lambda _r, _c, _s, _e, card=None: stop_calls.append(str(card))
+    )
+    handle_user_message(
+        tmp_path, cid, "开始新回合", backend=RuleChatBackend(), executors={"root": tmp_path}
+    )
+    assert chat.get_conversation(tmp_path, cid).state == "clarifying"
+    state_file = tmp_path / "agent" / "chat" / cid / "planner-state.json"
+    retired = set(json.loads(state_file.read_text(encoding="utf-8"))["retired_approvals"])
+    assert deploy_r1.approval_id in retired
+    assert stop_r1.approval_id in retired
+
+    # Round 2 enters staging then running: Round-1 approved deploy/stop MUST NOT replay.
+    chat.transition(tmp_path, cid, "briefing", actor="planner")
+    chat.transition(tmp_path, cid, "approved", actor="human")
+    chat.transition(tmp_path, cid, "staging", actor="planner", project="demo")
+    handle_user_message(
+        tmp_path, cid, "看看状态", backend=RuleChatBackend(), executors={"root": tmp_path}
+    )
+    assert deploy_calls == []
+    chat.transition(tmp_path, cid, "running", actor="planner", job_id="job-round2-0001")
+    handle_user_message(
+        tmp_path, cid, "看看状态", backend=RuleChatBackend(), executors={"root": tmp_path}
+    )
+    assert stop_calls == []
+
+
+def test_handle_deploy_decision_rejects_unknown_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.agent import planner
+    from ftflow.agent.planner import _handle_deploy_decision, _load_planner_state
+    from ftflow.core.errors import EXIT_APPROVAL
+
+    init_workspace(tmp_path, "ws")
+    conv, _ = chat.create(tmp_path, "bad-action", "未知动作")
+    cid = conv.id
+    card = chat.create_approval(
+        tmp_path,
+        cid,
+        "deploy",
+        {"action": "bogus", "project": "demo"},
+        summary="bad",
+        expires_at="2099-01-01T00:00:00+00:00",
+    )
+    chat.decide_approval(tmp_path, cid, card.approval_id, "approve")
+    called = False
+
+    def _forbid_deploy(*_a: Any, **_kw: Any) -> None:
+        nonlocal called
+        called = True
+
+    monkeypatch.setattr(planner, "_run_deploy", _forbid_deploy)
+    _handle_deploy_decision(tmp_path, cid, card, _load_planner_state(tmp_path, cid), {})
+    assert called is False
+    errors = [m for m in _messages(tmp_path, cid) if m["type"] == "error"]
+    assert errors and errors[-1]["content"]["code"] == EXIT_APPROVAL
+
+
+def test_action_logs_scrubs_secrets_and_paths_in_persisted_card(tmp_path: Path) -> None:
+    from ftflow.agent.planner import RuleChatBackend, handle_user_message
+
+    init_workspace(tmp_path, "ws")
+    _fake_project(tmp_path)
+    secret = "sk-9876543210abcdefghijklmnop"
+    log_path = tmp_path / LOG_REL
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(f"dir={tmp_path}/projects/demo token={secret}\n", encoding="utf-8")
+    jobs.create_job(tmp_path, JID, "demo", "train", "echo hi", LOG_REL)
+    conv, _ = chat.create(tmp_path, "logs-scrub", "日志脱敏")
+    cid = conv.id
+    _walk(tmp_path, cid, "running", job_id=JID)
+    handle_user_message(
+        tmp_path, cid, "查看日志", backend=RuleChatBackend(), executors={"root": tmp_path}
+    )
+    cards = [
+        card
+        for msg in _messages(tmp_path, cid)
+        if msg["role"] == "assistant" and msg["type"] == "text"
+        for card in (msg["content"].get("cards") or [])
+        if card["kind"] == "logs_excerpt"
+    ]
+    assert cards
+    excerpt = cards[-1]["payload"]["text"]
+    assert secret not in excerpt
+    assert str(tmp_path) not in excerpt
+
+
+def test_detect_actions_avoids_goal_false_positive() -> None:
+    from ftflow.agent.planner import ACTION_TARGETS, _detect_actions
+
+    assert ACTION_TARGETS not in _detect_actions("我的目标是做一个客服助手")
+    assert ACTION_TARGETS in _detect_actions("查看目标 gpu198")
+    assert ACTION_TARGETS in _detect_actions("切换目标 ../bad")
+
+
+def test_reusable_scaffold_project_allows_upload_and_rejects_symlink(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    from ftflow.agent.planner import _reusable_scaffold_project
+
+    init_workspace(tmp_path, "ws")
+    _fake_project(tmp_path)
+    state = {"scaffold_project": "demo", "data_strategy": "upload"}
+    assert _reusable_scaffold_project(tmp_path, state) == "demo"
+
+    outside = tmp_path_factory.mktemp("outside")
+    external_yaml = outside / "project.yaml"
+    external_yaml.write_text("metadata:\n  name: demo\n", encoding="utf-8")
+    manifest = tmp_path / "projects" / "demo" / "project.yaml"
+    manifest.unlink()
+    manifest.symlink_to(external_yaml)
+    assert _reusable_scaffold_project(tmp_path, state) is None
+
+
+def test_on_job_terminal_reports_remote_target_label(tmp_path: Path) -> None:
+    import yaml
+
+    init_workspace(tmp_path, "ws")
+    _fake_project(tmp_path)
+    manifest = tmp_path / "projects" / "demo" / "project.yaml"
+    spec = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    spec.setdefault("training", {})["target"] = "gpu198"
+    manifest.write_text(yaml.safe_dump(spec, allow_unicode=True), encoding="utf-8")
+
+    conv, _ = chat.create(tmp_path, "remote-term", "远端起训文案")
+    cid = conv.id
+    _walk(tmp_path, cid, "staging", job_id=BUILD_JID)
+    planner_on_job_terminal(tmp_path, cid, BUILD_JID, "succeeded")
+    replies = [
+        m["content"]["text"]
+        for m in _messages(tmp_path, cid)
+        if m["role"] == "assistant" and m["type"] == "text"
+    ]
+    assert replies and "远端 gpu198 " in replies[-1]

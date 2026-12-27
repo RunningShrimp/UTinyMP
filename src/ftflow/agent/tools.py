@@ -27,7 +27,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import tempfile
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -37,7 +36,7 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, StrictBool, StringConstraints, ValidationError
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StringConstraints, ValidationError
 
 from ftflow.agent import apply as apply_module
 from ftflow.agent import code_proposals as code_proposals_module
@@ -46,6 +45,7 @@ from ftflow.agent import proposals as proposals_module
 from ftflow.agent import search as search_module
 from ftflow.core import (
     audit,
+    chat,
     edits,
     generator,
     hardware,
@@ -58,6 +58,7 @@ from ftflow.core import (
     profile,
     runner,
     selector,
+    settings,
     spec,
     workspace,
 )
@@ -126,7 +127,6 @@ PROJECT_NAME = workspace.PROJECT_NAME_PATTERN.pattern
 KEY = Annotated[str, StringConstraints(min_length=1, max_length=64)]
 USER_INPUT_MAX = 8000  # 与 09 §2 text 上限同源
 JOB_ID = Annotated[str, StringConstraints(min_length=1, max_length=64)]
-_TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 # 诊断只读约定：supervisor/recovery.RECOVERY_FILE 的落盘文件名（不 import supervisor，
 # 只按落盘路径读）；§3.5 #5 自动重试 ≤2 次，用尽即需要审批介入。
@@ -405,7 +405,7 @@ class EvalRunParams(BaseModel):
 
     project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
     adapter: str = ""
-    max_new_tokens: int = Field(
+    max_new_tokens: StrictInt = Field(
         default=256,
         ge=runner.MIN_EVAL_NEW_TOKENS,
         le=runner.MAX_EVAL_NEW_TOKENS,
@@ -492,8 +492,17 @@ def _approval_view(approval: ApprovalLike) -> tuple[str | None, str | None, Mapp
         status = getattr(approval, "status", None)
         kind = getattr(approval, "kind", None)
         raw_payload = getattr(approval, "payload", None)
+    if raw_payload is None:
+        payload: Mapping[str, Any] = {}
+    elif isinstance(raw_payload, Mapping):
+        payload = raw_payload
+    else:
+        raise FtwError(
+            "审批载荷格式不合法：必须为对象",
+            code=EXIT_APPROVAL,
+            hint="审批 payload 必须是 JSON 对象或空",
+        )
     kind_text = str(getattr(kind, "value", kind)) if kind is not None else None
-    payload: Mapping[str, Any] = raw_payload if isinstance(raw_payload, Mapping) else {}
     return (str(status) if status is not None else None), kind_text, payload
 
 
@@ -507,7 +516,7 @@ def _validate_target_alias(raw: str) -> str:
         or "/" in raw
         or "\\" in raw
         or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
-        or not _TARGET_ALIAS_RE.fullmatch(raw)
+        or not chat.TARGET_ALIAS_RE.fullmatch(raw)
     ):
         raise ToolParamError(
             f"目标别名不合法：{raw!r}",
@@ -765,6 +774,14 @@ def _job_status(
     return result
 
 
+def _scrub_workspace_text(root: Path, text: str) -> str:
+    """抹除工作区绝对路径与已知机密，避免日志回执泄露本机目录或密钥。"""
+    for candidate in (str(root.resolve()), str(root)):
+        if len(candidate) > 1:
+            text = text.replace(candidate, "")
+    return settings.scrub_secrets(text, settings.secret_values_for_scrub(root))
+
+
 def _job_logs(
     root: Path | None, params: JobLogsParams, executors: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -783,7 +800,11 @@ def _job_logs(
         lines = text.splitlines()
         if len(lines) > params.tail_lines:
             text = "\n".join(lines[-params.tail_lines :]) + "\n"
-    return {"text": text, "position": position, "status": job.status}
+    return {
+        "text": _scrub_workspace_text(workspace_root, text),
+        "position": position,
+        "status": job.status,
+    }
 
 
 # --- L1：train.diagnose（M1 只读部分，08 §0 R3） --------------------------------
@@ -1936,10 +1957,17 @@ def _selector_recommend(
     return base
 
 
-def _public_target_row(alias: str, record: Mapping[str, Any]) -> dict[str, Any]:
+def _public_target_row(record: Mapping[str, Any], alias: str | None = None) -> dict[str, Any]:
     row_copy = dict(record)
     row_copy.pop("key", None)
-    return {"alias": alias, **row_copy}
+    hardware_info = row_copy.get("hardware")
+    if isinstance(hardware_info, Mapping):
+        hw_copy = dict(hardware_info)
+        hw_copy.pop("key", None)
+        row_copy["hardware"] = hw_copy
+    if alias is not None:
+        return {"alias": alias, **row_copy}
+    return row_copy
 
 
 def _target_list(
@@ -1960,16 +1988,14 @@ def _target_list(
                 alias_str = str(alias)
                 if params.include_local and alias_str == "local":
                     continue
-                rows.append(_public_target_row(alias_str, record))
+                rows.append(_public_target_row(record, alias=alias_str))
         elif isinstance(raw_targets, list):
             for record in raw_targets:
                 if not isinstance(record, Mapping):
                     continue
                 if params.include_local and record.get("alias") == "local":
                     continue
-                row_copy = dict(record)
-                row_copy.pop("key", None)
-                rows.append(row_copy)
+                rows.append(_public_target_row(record))
     return {"targets": rows, "count": len(rows)}
 
 

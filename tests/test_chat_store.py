@@ -655,3 +655,27 @@ def test_decide_approval_preserves_none_note_and_rejects_non_string_keys(
     assert reloaded is not None
     assert "decision_note" in reloaded.payload
     assert reloaded.payload["decision_note"] is None
+
+
+def test_conversation_snapshot_consistent_and_missing_cid(workspace: Path) -> None:
+    root = workspace
+    with pytest.raises(FtwError) as missing_exc:
+        chat.conversation_snapshot(root, "conv-20261112-100001-0a3f")
+    assert missing_exc.value.code == EXIT_CONVERSATION_NOT_FOUND
+
+    conv, _ = chat.create(root, "快照", "首条消息")
+    chat.append_message(root, conv.id, "assistant", "text", {"text": "第二条消息"})
+    card = chat.create_approval(
+        root,
+        conv.id,
+        ApprovalKind.DEPLOY.value,
+        {"project": "demo", "target": "local"},
+        summary="部署卡",
+        expires_at=_future_iso(30),
+    )
+    snap_conv, messages, approvals, latest_seq = chat.conversation_snapshot(root, conv.id, 1)
+    assert snap_conv.id == conv.id
+    assert [m["seq"] for m in messages] == [2, 3]
+    assert [a.approval_id for a in approvals] == [card.approval_id]
+    assert latest_seq == chat.latest_event_seq(root, conv.id)
+    assert latest_seq >= 3
