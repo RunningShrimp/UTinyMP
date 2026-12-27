@@ -5277,7 +5277,10 @@ function parsePlaygroundStreamFrame(frame: string): PlaygroundStreamEvent | null
   for (const line of frame.split("\n")) {
     if (line.startsWith(":") || line === "") continue;
     if (line.startsWith("event:")) eventName = line.slice(6).trim();
-    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    else if (line.startsWith("data:")) {
+      const raw = line.slice(5);
+      dataLines.push(raw.startsWith(" ") ? raw.slice(1) : raw);
+    }
   }
   if (dataLines.length === 0) return null;
   let obj: JsonObject | null = null;
@@ -5324,6 +5327,7 @@ async function drainPlaygroundStream(
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let finished = false;
   const flushFrames = (): void => {
     let boundary = buffer.indexOf("\n\n");
     while (boundary >= 0) {
@@ -5340,6 +5344,7 @@ async function drainPlaygroundStream(
       const chunk = await reader.read();
       if (signal?.aborted) break;
       if (chunk.done) {
+        finished = true;
         buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
         flushFrames();
         const tail = buffer.trim();
@@ -5353,7 +5358,24 @@ async function drainPlaygroundStream(
       flushFrames();
     }
   } finally {
-    if (signal?.aborted) void reader.cancel().catch(() => {});
+    if (!finished) {
+      void reader
+        .cancel()
+        .catch(() => {})
+        .finally(() => {
+          try {
+            reader.releaseLock();
+          } catch {
+            /* ignore */
+          }
+        });
+    } else {
+      try {
+        reader.releaseLock();
+      } catch {
+        /* ignore */
+      }
+    }
   }
 }
 
@@ -5701,6 +5723,9 @@ function encodeSafeExportRelPath(filename: string): { encoded: string; fallback:
     throw new ApiError(400, "非法的文件路径");
   }
   const last = segments[segments.length - 1];
+  if (last.toLowerCase() === "cmd.json") {
+    throw new ApiError(400, "禁止下载 cmd.json");
+  }
   const fallback = isSafeDownloadFilename(last) ? last : "download.bin";
   return { encoded: segments.map(encodeURIComponent).join("/"), fallback };
 }

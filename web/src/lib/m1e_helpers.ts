@@ -198,10 +198,19 @@ function fnv1aHash(input: string): number {
   return hash >>> 0;
 }
 
+function mix32(value: number): number {
+  let h = value >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b) >>> 0;
+  h ^= h >>> 13;
+  h = Math.imul(h, 0xc2b2ae35) >>> 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
 /** 按 seedKey + turnIndex 确定性决定盲测 A/B 顺序，避免界面重绘时答案左右跳动。 */
 export function shuffleBlindOrder(seedKey: string, turnIndex: number): BlindOrder {
   const safeTurn = Number.isFinite(turnIndex) ? Math.trunc(turnIndex) : 0;
-  const swapped = (fnv1aHash(`${seedKey}:${safeTurn}`) & 1) === 1;
+  const swapped = (mix32(fnv1aHash(`${seedKey}:${safeTurn}`)) & 1) === 1;
   return {
     order: swapped ? ["finetuned", "base"] : ["base", "finetuned"],
     swapped,
@@ -327,11 +336,11 @@ export function isArchiveAllowedHint(relPath: string): ArchiveHint {
   }
   const joined = parts.join("/");
   const base = parts[parts.length - 1].toLowerCase();
-  if (parts.some((part) => ARCHIVE_EXCLUDED_DIRS.has(part))) {
-    return { allowed: false, reason: "属于数据、权重、产物或运行状态目录，不会打包进骨架 ZIP。" };
-  }
   if (ARCHIVE_EXCLUDED_PREFIXES.some((prefix) => joined === prefix || joined.startsWith(`${prefix}/`))) {
     return { allowed: false, reason: "属于蒸馏缓存、轨迹或报告目录，不会打包进骨架 ZIP。" };
+  }
+  if (parts.slice(0, -1).some((part) => ARCHIVE_EXCLUDED_DIRS.has(part))) {
+    return { allowed: false, reason: "属于数据、权重、产物或运行状态目录，不会打包进骨架 ZIP。" };
   }
   if (
     ARCHIVE_SECRET_NAMES.has(base) ||
