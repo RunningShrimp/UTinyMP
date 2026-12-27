@@ -10,6 +10,7 @@ import type {
   DeepLinkSubview,
   DeepLinkView,
 } from "./m2c_helpers";
+import type { TargetHardwareLike } from "./m3a_helpers";
 
 export type { ChatCardSpec, DeepLinkSpec };
 
@@ -2099,7 +2100,37 @@ export async function packageDistillDataset(
   };
 }
 
-// ---------------------------------------------------------------- 远程目标（M7 远程页）
+// ---------------------------------------------------------------- 远程目标（M7 远程页 / M3-A 云卡向导）
+
+export type ParsedSshCommand = {
+  host: string;
+  user: string;
+  port: number;
+  key: string | null;
+};
+
+export type TargetContainers = {
+  podman: boolean;
+  docker: boolean;
+};
+
+export type TargetHardwareSummary = TargetHardwareLike & {
+  [key: string]: unknown;
+};
+
+export type TargetBootstrapResult = {
+  alias: string;
+  bootstrapped: boolean;
+  fingerprint: string | null;
+  cli: string | null;
+};
+
+export type TargetDeployOptions = {
+  python: string | null;
+  unit: string;
+  force: boolean;
+  confirmWithRunningJobs?: boolean;
+};
 
 export type Target = {
   alias: string;
@@ -2111,6 +2142,17 @@ export type Target = {
   version: string | null;
   unit: string | null;
   agentPort: number | null;
+  hasKey?: boolean;
+  hardware?: TargetHardwareSummary | null;
+  drift?: boolean;
+  localBuild?: string | null;
+  build?: string | null;
+};
+
+export type TargetsOverview = {
+  targets: Target[];
+  count: number;
+  localBuild: string | null;
 };
 
 export type TargetProbe = {
@@ -2121,6 +2163,9 @@ export type TargetProbe = {
   gpu: string | null;
   agentDirExists: boolean;
   checkedAt: string;
+  containers?: TargetContainers;
+  diskFreeGb?: number | null;
+  hardware?: TargetHardwareSummary | null;
 };
 
 export type TargetStatus = {
@@ -2132,9 +2177,38 @@ export type TargetStatus = {
   version: string | null;
   unit: string | null;
   state: string | null;
+  localBuild?: string | null;
+  drift?: boolean;
+  runningJobs?: number;
 };
 
-function parseTarget(value: unknown): Target | null {
+function parseTargetContainers(value: unknown): TargetContainers | undefined {
+  const obj = asObject(value);
+  if (!obj) return undefined;
+  return {
+    podman: obj.podman === true,
+    docker: obj.docker === true,
+  };
+}
+
+function parseTargetHardware(value: unknown): TargetHardwareSummary | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const ramTotalGb = readNumber(obj, "ram_total_gb") ?? readNumber(obj, "memory_gb");
+  return {
+    ...obj,
+    accelerator: readString(obj, "accelerator"),
+    gpu_name: readString(obj, "gpu_name"),
+    vram_total_mib: readNumber(obj, "vram_total_mib"),
+    cuda_version: readString(obj, "cuda_version"),
+    arch: readString(obj, "arch"),
+    stale: typeof obj.stale === "boolean" ? obj.stale : null,
+    cpu_count: readNumber(obj, "cpu_count"),
+    ram_total_gb: ramTotalGb,
+  };
+}
+
+function parseTarget(value: unknown, overviewLocalBuild: string | null = null): Target | null {
   const obj = asObject(value);
   if (!obj) return null;
   const alias = readString(obj, "alias");
@@ -2150,27 +2224,82 @@ function parseTarget(value: unknown): Target | null {
     version: readString(obj, "version"),
     unit: readString(obj, "unit"),
     agentPort: readNumber(obj, "agent_port"),
+    hasKey: obj.has_key === true || Boolean(readString(obj, "key")),
+    hardware: parseTargetHardware(obj.hardware),
+    drift: obj.drift === true,
+    localBuild: readString(obj, "local_build") ?? overviewLocalBuild,
+    build: readString(obj, "build"),
+  };
+}
+
+export async function fetchTargetsOverview(token: string): Promise<TargetsOverview> {
+  const body = await getJson("/targets", token);
+  const obj = asObject(body);
+  if (!obj) return { targets: [], count: 0, localBuild: null };
+  const localBuild = readString(obj, "local_build");
+  const targets = readArray(obj, "targets").flatMap((item) => {
+    const target = parseTarget(item, localBuild);
+    return target ? [target] : [];
+  });
+  return {
+    targets,
+    count: readNumber(obj, "count") ?? targets.length,
+    localBuild,
   };
 }
 
 export async function fetchTargets(token: string): Promise<Target[]> {
-  const body = await getJson("/targets", token);
-  const obj = asObject(body);
-  if (!obj) return [];
-  return readArray(obj, "targets").flatMap((item) => {
-    const target = parseTarget(item);
-    return target ? [target] : [];
-  });
+  const overview = await fetchTargetsOverview(token);
+  return overview.targets;
 }
 
 export async function addTarget(
   token: string,
-  payload: { alias: string; host: string; user: string; port: number },
+  payload: { alias: string; host: string; user: string; port: number; key?: string | null },
 ): Promise<Target> {
   const body = await postJson("/targets", token, payload);
   const target = parseTarget(body);
   if (!target) throw new Error("登记响应不合法");
   return target;
+}
+
+export async function parseTargetSshCommand(
+  token: string,
+  command: string,
+): Promise<ParsedSshCommand> {
+  const body = await postJson("/targets/parse", token, { command });
+  const obj = asObject(body);
+  const host = obj ? readString(obj, "host") : null;
+  if (!obj || !host) throw new Error("SSH 解析响应不合法");
+  return {
+    host,
+    user: readString(obj, "user") ?? "",
+    port: readNumber(obj, "port") ?? 22,
+    key: readString(obj, "key"),
+  };
+}
+
+export async function bootstrapTargetKey(
+  token: string,
+  alias: string,
+  payload: { password: string; accept_new_host_key?: boolean },
+): Promise<TargetBootstrapResult> {
+  const body = await postJson(
+    `/targets/${encodeURIComponent(alias)}/bootstrap-key`,
+    token,
+    {
+      password: payload.password,
+      accept_new_host_key: payload.accept_new_host_key === true,
+    },
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("公钥引导响应不合法");
+  return {
+    alias: readString(obj, "alias") ?? alias,
+    bootstrapped: obj.bootstrapped === true,
+    fingerprint: readString(obj, "fingerprint"),
+    cli: readString(obj, "cli"),
+  };
 }
 
 export async function removeTarget(token: string, alias: string): Promise<void> {
@@ -2195,6 +2324,9 @@ export async function testTarget(
     gpu: readString(obj, "gpu"),
     agentDirExists: obj.agent_dir_exists === true,
     checkedAt: readString(obj, "checked_at") ?? "",
+    containers: parseTargetContainers(obj.containers),
+    diskFreeGb: readNumber(obj, "disk_free_gb"),
+    hardware: parseTargetHardware(obj.hardware),
   };
 }
 
@@ -2211,6 +2343,9 @@ export async function fetchTargetStatus(token: string, alias: string): Promise<T
     version: readString(obj, "version"),
     unit: readString(obj, "unit"),
     state: readString(obj, "state"),
+    localBuild: readString(obj, "local_build"),
+    drift: obj.drift === true,
+    runningJobs: readNumber(obj, "running_jobs") ?? 0,
   };
 }
 
@@ -2226,13 +2361,17 @@ export type DeployResult = {
 export async function deployTarget(
   token: string,
   alias: string,
-  options: { python: string | null; unit: string; force: boolean },
+  options: TargetDeployOptions,
 ): Promise<DeployResult> {
-  const body = await postJson(`/targets/${encodeURIComponent(alias)}/deploy`, token, {
+  const payload: JsonObject = {
     python: options.python,
     unit: options.unit,
     force: options.force,
-  });
+  };
+  if (options.confirmWithRunningJobs === true) {
+    payload.confirm_with_running_jobs = true;
+  }
+  const body = await postJson(`/targets/${encodeURIComponent(alias)}/deploy`, token, payload);
   const obj = asObject(body);
   if (!obj) throw new Error("部署响应不合法");
   return {
