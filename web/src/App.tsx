@@ -76,6 +76,11 @@ import {
 } from "./lib/m1b_helpers";
 import { jobStatusLabel } from "./lib/m1d_helpers";
 import { detectUnpricedWarning, formatDistillCost } from "./lib/m2a_helpers";
+import {
+  resolveDeepLinkAnchorId,
+  validateDeepLink,
+  type DeepLinkSpec,
+} from "./lib/m2c_helpers";
 
 type JobFilter = "all" | "running" | "succeeded" | "failed" | "other";
 
@@ -141,6 +146,76 @@ function scrollToElement(id: string): void {
   window.requestAnimationFrame(() => {
     document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
   });
+}
+
+function scrollToElementAfterPaint(id: string): void {
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  window.requestAnimationFrame(() => {
+    window.requestAnimationFrame(() => {
+      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+}
+
+type DeepLinkActionDeps = {
+  isSimple: boolean;
+  targetProject: string | null;
+  setSynthWizardOpen: (open: boolean) => void;
+  setPublicHubOpen: (open: boolean) => void;
+  setRecommendDetailsOpen: (open: boolean) => void;
+  setLogTarget: (target: ScopedJobTarget | null) => void;
+  setLogEpoch: (updater: (epoch: number) => number) => void;
+  setSeriesTarget: (target: ScopedJobTarget | null) => void;
+};
+
+function applyDeepLinkSideEffects(link: DeepLinkSpec, deps: DeepLinkActionDeps): void {
+  const { subview, job_id: jobId } = link;
+  if (subview === "synth") deps.setSynthWizardOpen(true);
+  else if (subview === "public_hub") deps.setPublicHubOpen(true);
+  else if (subview === "recommend") deps.setRecommendDetailsOpen(true);
+  else if (subview === "logs" && jobId && deps.targetProject) {
+    deps.setLogTarget({ project: deps.targetProject, jobId });
+    deps.setLogEpoch((epoch) => epoch + 1);
+  } else if (subview === "series" && jobId && deps.targetProject) {
+    deps.setSeriesTarget({ project: deps.targetProject, jobId });
+  }
+  const anchor = resolveDeepLinkAnchorId(link, deps.isSimple);
+  if (anchor) scrollToElementAfterPaint(anchor);
+}
+
+type DeepLinkRefreshState = {
+  link: DeepLinkSpec | null;
+  attempted: boolean;
+  settled: boolean;
+};
+
+function refreshMissingProjectForDeepLink(opts: {
+  link: DeepLinkSpec;
+  targetProject: string;
+  token: string;
+  ref: { current: DeepLinkRefreshState };
+  onProjects: (nextProjects: ProjectSummary[]) => void;
+  onError: (caught: unknown) => void;
+  onClear: () => void;
+}): void {
+  if (opts.ref.current.link === opts.link) return;
+  opts.ref.current = { link: opts.link, attempted: true, settled: false };
+  void fetchProjects(opts.token)
+    .then((nextProjects) => {
+      if (opts.ref.current.link !== opts.link) return;
+      opts.ref.current.settled = true;
+      opts.onProjects(nextProjects);
+      if (!nextProjects.some((entry) => entry.name === opts.targetProject)) {
+        opts.onError(`找不到目标工程：${opts.targetProject}`);
+        opts.onClear();
+      }
+    })
+    .catch((caught: unknown) => {
+      if (opts.ref.current.link !== opts.link) return;
+      opts.ref.current.settled = true;
+      opts.onError(caught);
+      opts.onClear();
+    });
 }
 
 function findTargetJobId(rows: Job[]): string | null {
@@ -343,12 +418,18 @@ export default function App() {
   const [recommendRefreshKey, setRecommendRefreshKey] = useState(0);
   const [trainConflict, setTrainConflict] = useState<TrainConflictState | null>(null);
   const [stoppingPlayground, setStoppingPlayground] = useState(false);
+  const [pendingDeepLink, setPendingDeepLink] = useState<DeepLinkSpec | null>(null);
 
   const prevActiveRef = useRef<{ project: string | null; active: boolean }>({
     project: null,
     active: false,
   });
   const selectedRef = useRef<string | null>(selected);
+  const deepLinkRefreshRef = useRef<{
+    link: DeepLinkSpec | null;
+    attempted: boolean;
+    settled: boolean;
+  }>({ link: null, attempted: false, settled: false });
 
   const isSimple = uiMode === "simple";
   const showDevPanels = !isSimple || devToolsOpen;
@@ -379,6 +460,27 @@ export default function App() {
     setDetailTick((tick) => tick + 1);
     setRecommendRefreshKey((key) => key + 1);
   }, []);
+
+  const handleNavigateDeepLink = useCallback((rawLink: DeepLinkSpec) => {
+    const valid = validateDeepLink(rawLink);
+    if (valid) setPendingDeepLink(valid);
+  }, []);
+
+  const handleChatProjectsChanged = useCallback(
+    (projectName?: string | null) => {
+      void fetchProjects(token)
+        .then((nextProjects) => {
+          setProjects(nextProjects);
+        })
+        .catch((caught: unknown) => {
+          handleChildAuthError(caught);
+        });
+      if (projectName && projectName === selectedRef.current) {
+        setDetailTick((tick) => tick + 1);
+      }
+    },
+    [token, handleChildAuthError],
+  );
 
   function updateUiMode(next: UiMode): void {
     setUiMode(next);
@@ -486,6 +588,54 @@ export default function App() {
   useEffect(() => {
     if (view !== "workspace") setLogTarget(null);
   }, [view]);
+
+  // 延迟深链路由：必须排在 useEffect([selected]) 与 useEffect([view]) 之后执行，
+  // 确保工程/视图切换引起的清理 effect 完成后再设置目标日志/曲线/折叠态并滚动。
+  useEffect(() => {
+    if (!pendingDeepLink) return;
+    const targetProject = pendingDeepLink.project ?? null;
+    if (targetProject && !projects.some((entry) => entry.name === targetProject)) {
+      refreshMissingProjectForDeepLink({
+        link: pendingDeepLink,
+        targetProject,
+        token,
+        ref: deepLinkRefreshRef,
+        onProjects: setProjects,
+        onError: recordError,
+        onClear: () => setPendingDeepLink(null),
+      });
+      return;
+    }
+    if ((pendingDeepLink.subview === "synth" || pendingDeepLink.subview === "public_hub") && !isSimple) {
+      setUiMode("simple");
+      safeStorageSet(UI_MODE_KEY, "simple");
+      return;
+    }
+    if (pendingDeepLink.subview === "code" && isSimple) {
+      setUiMode("developer");
+      safeStorageSet(UI_MODE_KEY, "developer");
+      return;
+    }
+    if (targetProject && selected !== targetProject) {
+      setSelected(targetProject);
+      return;
+    }
+    if (view !== pendingDeepLink.view) {
+      setView(pendingDeepLink.view);
+      return;
+    }
+    applyDeepLinkSideEffects(pendingDeepLink, {
+      isSimple,
+      targetProject: targetProject ?? selected,
+      setSynthWizardOpen,
+      setPublicHubOpen,
+      setRecommendDetailsOpen,
+      setLogTarget,
+      setLogEpoch,
+      setSeriesTarget,
+    });
+    setPendingDeepLink(null);
+  }, [pendingDeepLink, projects, selected, view, isSimple, token, recordError]);
 
   // 工程详情（Spec/actions）：只在工程变化或 detailTick 递增时拉取，不随任务轮询重拉。
   useEffect(() => {
@@ -2076,17 +2226,19 @@ export default function App() {
             {renderAutoPipelineSection(summary.name)}
 
             {/* 选型推荐（11a + UX-05）：随目标切换同步按目标硬件计算。 */}
-            <ModelConfigPanel
-              name={summary.name}
-              token={token}
-              refreshKey={recommendRefreshKey}
-              projectSpec={spec}
-              target={recommendTarget}
-              simpleMode={false}
-              onConfigSaved={handleDataOrConfigChanged}
-              onOpenLog={handleOpenLog}
-              onError={handleChildAuthError}
-            />
+            <div id="dev-model-config">
+              <ModelConfigPanel
+                name={summary.name}
+                token={token}
+                refreshKey={recommendRefreshKey}
+                projectSpec={spec}
+                target={recommendTarget}
+                simpleMode={false}
+                onConfigSaved={handleDataOrConfigChanged}
+                onOpenLog={handleOpenLog}
+                onError={handleChildAuthError}
+              />
+            </div>
             <RecommendCard
               key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
               token={token}
@@ -2096,11 +2248,13 @@ export default function App() {
             />
 
             {/* 工程代码（11c）：文件树/受控编辑/漂移/再生成裁决；Spec 变了刷新详情。 */}
-            <ProjectCodePage
-              token={token}
-              name={summary.name}
-              onSpecChanged={() => setDetailTick((tick) => tick + 1)}
-            />
+            <div id="dev-code-section">
+              <ProjectCodePage
+                token={token}
+                name={summary.name}
+                onSpecChanged={() => setDetailTick((tick) => tick + 1)}
+              />
+            </div>
 
             <section className="card">
               <h3>操作</h3>
@@ -2181,7 +2335,9 @@ export default function App() {
               onOpenLog={handleOpenLog}
               onAuthError={handleChildAuthError}
             />
-            {renderExportStepCard(summary.name, false)}
+            <div id="dev-export-section">
+              {renderExportStepCard(summary.name, false)}
+            </div>
             <DevExportCard
               name={summary.name}
               token={token}
@@ -2253,7 +2409,15 @@ export default function App() {
       case "playground":
         return renderPlaygroundView();
       case "chat":
-        return <ChatView token={token} simpleMode={isSimple} />;
+        return (
+          <ChatView
+            token={token}
+            simpleMode={isSimple}
+            onNavigateDeepLink={handleNavigateDeepLink}
+            onProjectsChanged={handleChatProjectsChanged}
+            onAuthError={handleChildAuthError}
+          />
+        );
       case "doctor":
         return (
           <DoctorPanel

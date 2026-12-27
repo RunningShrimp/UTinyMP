@@ -1,4 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import {
   ApiError,
   createConversation,
@@ -8,10 +16,12 @@ import {
   listConversations,
   newIdempotencyKey,
   sendMessage,
+  type ApprovalDetail,
   type ChatApprovalContent,
   type ChatDecision,
   type ChatFinding,
   type ChatMessage,
+  type ChatTarget,
   type ChatTrainReportContent,
   type Conversation,
   type ConversationBrief,
@@ -20,6 +30,13 @@ import {
 } from "../lib/api";
 import { CHAT_TERMINAL_STATES, openConversationEvents } from "../lib/chat";
 import { shouldReloadCreatedConversation } from "../lib/m1a_fixes";
+import { shouldReopenStream, type DeepLinkSpec } from "../lib/m2c_helpers";
+import {
+  ChatContextBar,
+  ChatEmbeddedCards,
+  DeployTargetApprovalCard,
+} from "./ChatActionCards";
+import { ChatDataUploadCard } from "./ChatDataUploadCard";
 
 /** 卡片决策的本地视图：服务端在会话详情里给审批当前状态表（approvals），
  *  打开会话时 seed 进来；本次会话内的新决策与 409 approval-decided 兜底
@@ -29,16 +46,70 @@ type CardDecision = "approved" | "rejected" | "expired" | "decided";
 /** 上次打开的会话：刷新/切视图后自动恢复，避免审批中的会话丢失入口。 */
 const LAST_CID_KEY = "ftflow:last-conversation";
 
+export type ChatViewProps = {
+  token: string;
+  simpleMode?: boolean;
+  onNavigateDeepLink?: (link: DeepLinkSpec) => void;
+  onProjectsChanged?: (projectName?: string | null) => void;
+  onAuthError?: (error: unknown) => void;
+};
+
 type CardContext = {
   brief: ConversationBrief | null;
+  approvalDetails: Readonly<Record<string, ApprovalDetail>>;
+  targets: readonly ChatTarget[];
   decisionOf: (approvalId: string) => CardDecision | null;
   decisionBusy: string | null;
   sending: boolean;
   simpleMode: boolean;
-  onDecide: (approvalId: string, decision: ChatDecision) => void;
+  onDecide: (approvalId: string, decision: ChatDecision, target?: string) => void;
   onRevise: (text: string) => void;
   onQuickReply: (text: string) => void;
+  onNavigateDeepLink?: (link: DeepLinkSpec) => void;
+  onOpenUpload: () => void;
+  onReopen: () => void;
 };
+
+function safeReadLastCid(): string | null {
+  try {
+    return localStorage.getItem(LAST_CID_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function safeWriteLastCid(id: string): void {
+  try {
+    localStorage.setItem(LAST_CID_KEY, id);
+  } catch {
+    // 受限环境（隐私模式/配额耗尽）下忽略本地缓存写入异常
+  }
+}
+
+function safeClearLastCid(): void {
+  try {
+    localStorage.removeItem(LAST_CID_KEY);
+  } catch {
+    // 受限环境下忽略本地缓存清理异常
+  }
+}
+
+function isUnauthorizedError(cause: unknown): boolean {
+  return cause instanceof ApiError && cause.status === 401;
+}
+
+function reportAuthError(cause: unknown, onAuthError?: (error: unknown) => void): void {
+  if (isUnauthorizedError(cause)) onAuthError?.(cause);
+}
+
+function readApprovalDetail(
+  details: Readonly<Record<string, ApprovalDetail>>,
+  approvalId: string,
+): ApprovalDetail | undefined {
+  return Object.prototype.hasOwnProperty.call(details, approvalId)
+    ? details[approvalId]
+    : undefined;
+}
 
 function sortMessages(messages: ChatMessage[]): ChatMessage[] {
   return [...messages].sort((a, b) => a.seq - b.seq);
@@ -90,6 +161,53 @@ function DecisionBadge({ decision }: { decision: CardDecision | null }) {
   }
 }
 
+function BriefCardActions({
+  approvalId,
+  context,
+}: {
+  approvalId: string;
+  context: CardContext;
+}) {
+  const [reviseText, setReviseText] = useState("");
+  return (
+    <>
+      <div className="chat-revise">
+        <input
+          placeholder="修改诉求：说要改哪里，提交后重新生成简报"
+          value={reviseText}
+          onChange={(event) => setReviseText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && reviseText.trim()) context.onRevise(reviseText);
+          }}
+        />
+        <button
+          type="button"
+          onClick={() => context.onRevise(reviseText)}
+          disabled={context.decisionBusy !== null || !reviseText.trim()}
+        >
+          提交修改
+        </button>
+      </div>
+      <div className="chat-card-actions">
+        <button
+          type="button"
+          onClick={() => context.onDecide(approvalId, "approve")}
+          disabled={context.decisionBusy !== null}
+        >
+          {context.decisionBusy === approvalId ? "提交中…" : "批准"}
+        </button>
+        <button
+          type="button"
+          onClick={() => context.onDecide(approvalId, "reject")}
+          disabled={context.decisionBusy !== null}
+        >
+          驳回
+        </button>
+      </div>
+    </>
+  );
+}
+
 /** 简报卡（approval kind=brief）：字段只读展示 + 修改诉求走 revise 流。 */
 function BriefCard({
   approval,
@@ -98,7 +216,6 @@ function BriefCard({
   approval: ChatApprovalContent;
   context: CardContext;
 }) {
-  const [reviseText, setReviseText] = useState("");
   const pending = context.decisionOf(approval.approval_id) === null;
   const brief = context.brief;
   const acceptance = brief?.acceptance ?? [];
@@ -132,40 +249,7 @@ function BriefCard({
           )}
         </dd>
       </dl>
-      {pending ? (
-        <>
-          <div className="chat-revise">
-            <input
-              placeholder="修改诉求：说要改哪里，提交后重新生成简报"
-              value={reviseText}
-              onChange={(event) => setReviseText(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && reviseText.trim()) context.onRevise(reviseText);
-              }}
-            />
-            <button
-              onClick={() => context.onRevise(reviseText)}
-              disabled={context.decisionBusy !== null || !reviseText.trim()}
-            >
-              提交修改
-            </button>
-          </div>
-          <div className="chat-card-actions">
-            <button
-              onClick={() => context.onDecide(approval.approval_id, "approve")}
-              disabled={context.decisionBusy !== null}
-            >
-              {context.decisionBusy === approval.approval_id ? "提交中…" : "批准"}
-            </button>
-            <button
-              onClick={() => context.onDecide(approval.approval_id, "reject")}
-              disabled={context.decisionBusy !== null}
-            >
-              驳回
-            </button>
-          </div>
-        </>
-      ) : null}
+      {pending ? <BriefCardActions approvalId={approval.approval_id} context={context} /> : null}
     </div>
   );
 }
@@ -195,12 +279,14 @@ function GenericApprovalCard({
       {pending ? (
         <div className="chat-card-actions">
           <button
+            type="button"
             onClick={() => context.onDecide(approval.approval_id, "approve")}
             disabled={context.decisionBusy !== null}
           >
             {context.decisionBusy === approval.approval_id ? "提交中…" : "批准"}
           </button>
           <button
+            type="button"
             onClick={() => context.onDecide(approval.approval_id, "reject")}
             disabled={context.decisionBusy !== null}
           >
@@ -238,6 +324,29 @@ function FindingItem({ finding }: { finding: ChatFinding }) {
   );
 }
 
+function TrainReportMetrics({ content }: { content: ChatTrainReportContent }) {
+  return (
+    <dl className="kv">
+      <dt>耗时</dt>
+      <dd className="mono">{content.elapsed_s !== null ? `${content.elapsed_s}s` : "—"}</dd>
+      <dt>epoch</dt>
+      <dd className="mono">{content.epochs ?? "—"}</dd>
+      <dt>final loss</dt>
+      <dd className="mono">{content.final_loss ?? "—"}</dd>
+      <dt>eval loss</dt>
+      <dd className="mono">{content.eval_loss ?? "—"}</dd>
+      <dt>显存峰值</dt>
+      <dd className="mono">
+        {content.vram_peak_mib !== null ? `${content.vram_peak_mib} MiB` : "—"}
+      </dd>
+      <dt>吞吐</dt>
+      <dd className="mono">
+        {content.tokens_per_s !== null ? `${content.tokens_per_s} tok/s` : "—"}
+      </dd>
+    </dl>
+  );
+}
+
 /** 训练报告卡：关键数字 + findings 诊断结论 + evidence 路径 + 快捷回复按钮（EXT-11）。 */
 function TrainReportCard({
   content,
@@ -257,24 +366,7 @@ function TrainReportCard({
           <span className="muted">诊断结论 {content.findings.length} 条</span>
         ) : null}
       </div>
-      <dl className="kv">
-        <dt>耗时</dt>
-        <dd className="mono">{content.elapsed_s !== null ? `${content.elapsed_s}s` : "—"}</dd>
-        <dt>epoch</dt>
-        <dd className="mono">{content.epochs ?? "—"}</dd>
-        <dt>final loss</dt>
-        <dd className="mono">{content.final_loss ?? "—"}</dd>
-        <dt>eval loss</dt>
-        <dd className="mono">{content.eval_loss ?? "—"}</dd>
-        <dt>显存峰值</dt>
-        <dd className="mono">
-          {content.vram_peak_mib !== null ? `${content.vram_peak_mib} MiB` : "—"}
-        </dd>
-        <dt>吞吐</dt>
-        <dd className="mono">
-          {content.tokens_per_s !== null ? `${content.tokens_per_s} tok/s` : "—"}
-        </dd>
-      </dl>
+      <TrainReportMetrics content={content} />
       {content.findings.length > 0 ? (
         <div className="chat-findings">
           <p className="muted chat-evidence-title">诊断结论：</p>
@@ -311,7 +403,103 @@ function TrainReportCard({
           ))}
         </div>
       ) : null}
+      <ChatEmbeddedCards
+        links={content.links}
+        disabled={context.sending}
+        onNavigateDeepLink={context.onNavigateDeepLink}
+      />
     </div>
+  );
+}
+
+function ApprovalRow({
+  approval,
+  context,
+}: {
+  approval: ChatApprovalContent;
+  context: CardContext;
+}) {
+  if (approval.kind === "brief") return <BriefCard approval={approval} context={context} />;
+  if (approval.kind === "deploy") {
+    const status = context.decisionOf(approval.approval_id) ?? "pending";
+    const busy = context.decisionBusy === approval.approval_id;
+    const disabled = context.decisionBusy !== null && !busy;
+    return (
+      <DeployTargetApprovalCard
+        approvalId={approval.approval_id}
+        kind={approval.kind}
+        summary={approval.summary}
+        status={status}
+        detail={readApprovalDetail(context.approvalDetails, approval.approval_id)}
+        targets={context.targets}
+        busy={busy}
+        disabled={disabled}
+        onDecide={context.onDecide}
+        onNavigateDeepLink={context.onNavigateDeepLink}
+      />
+    );
+  }
+  return <GenericApprovalCard approval={approval} context={context} />;
+}
+
+function TextMessageRow({
+  message,
+  context,
+}: {
+  message: Extract<ChatMessage, { type: "text" }>;
+  context: CardContext;
+}) {
+  const rowClass = `chat-row ${message.role === "user" ? "user" : "assistant"}`;
+  const hasEmbedded =
+    (message.content.cards?.length ?? 0) > 0 || (message.content.links?.length ?? 0) > 0;
+  if (!hasEmbedded) {
+    return (
+      <div className={rowClass}>
+        <div className="chat-bubble">{message.content.text}</div>
+      </div>
+    );
+  }
+  return (
+    <div className="chat-m2c-message-stack">
+      <div className={rowClass}>
+        <div className="chat-bubble">{message.content.text}</div>
+      </div>
+      <ChatEmbeddedCards
+        cards={message.content.cards}
+        links={message.content.links}
+        disabled={context.sending}
+        onSendMessage={context.onQuickReply}
+        onNavigateDeepLink={context.onNavigateDeepLink}
+        onOpenUpload={context.onOpenUpload}
+        onReopen={context.onReopen}
+      />
+    </div>
+  );
+}
+
+function ToolResultRow({
+  message,
+  simpleMode,
+}: {
+  message: Extract<ChatMessage, { type: "tool_result" }>;
+  simpleMode: boolean;
+}) {
+  const detailPayload: Record<string, unknown> = {
+    call_id: message.content.call_id,
+    ok: message.content.ok,
+    summary: message.content.summary,
+    ...(message.content.job_id ? { job_id: message.content.job_id } : {}),
+    ...(message.content.exit_code !== null ? { exit_code: message.content.exit_code } : {}),
+    ...(message.refs.length > 0 ? { refs: message.refs } : {}),
+  };
+  return (
+    <details className="chat-tool-details">
+      <summary className="chat-tool-summary">
+        {simpleMode ? "步骤结果" : "tool_result"} ·{" "}
+        {message.content.ok ? "成功" : "失败"} · {message.content.summary}
+      </summary>
+      <pre className="chat-tool-json">{JSON.stringify(detailPayload, null, 2)}</pre>
+    </details>
   );
 }
 
@@ -325,11 +513,7 @@ const MessageRow = memo(function MessageRow({
 }) {
   switch (message.type) {
     case "approval":
-      return message.content.kind === "brief" ? (
-        <BriefCard approval={message.content} context={context} />
-      ) : (
-        <GenericApprovalCard approval={message.content} context={context} />
-      );
+      return <ApprovalRow approval={message.content} context={context} />;
     case "stage":
       return (
         <div className="chat-stage">
@@ -357,31 +541,10 @@ const MessageRow = memo(function MessageRow({
           <pre className="chat-tool-json">{JSON.stringify(message.content.params, null, 2)}</pre>
         </details>
       );
-    case "tool_result": {
-      const detailPayload: Record<string, unknown> = {
-        call_id: message.content.call_id,
-        ok: message.content.ok,
-        summary: message.content.summary,
-        ...(message.content.job_id ? { job_id: message.content.job_id } : {}),
-        ...(message.content.exit_code !== null ? { exit_code: message.content.exit_code } : {}),
-        ...(message.refs.length > 0 ? { refs: message.refs } : {}),
-      };
-      return (
-        <details className="chat-tool-details">
-          <summary className="chat-tool-summary">
-            {context.simpleMode ? "步骤结果" : "tool_result"} ·{" "}
-            {message.content.ok ? "成功" : "失败"} · {message.content.summary}
-          </summary>
-          <pre className="chat-tool-json">{JSON.stringify(detailPayload, null, 2)}</pre>
-        </details>
-      );
-    }
+    case "tool_result":
+      return <ToolResultRow message={message} simpleMode={context.simpleMode} />;
     case "text":
-      return (
-        <div className={`chat-row ${message.role === "user" ? "user" : "assistant"}`}>
-          <div className="chat-bubble">{message.content.text}</div>
-        </div>
-      );
+      return <TextMessageRow message={message} context={context} />;
     default: {
       const exhaustive: never = message;
       return exhaustive;
@@ -392,9 +555,11 @@ const MessageRow = memo(function MessageRow({
 /** 底部输入栏（PERF-12）：独立持有 input 状态，避免每次击键重渲染整棵历史消息树。 */
 function ChatInputBar({
   sending,
+  inputRef,
   onSend,
 }: {
   sending: boolean;
+  inputRef?: RefObject<HTMLInputElement | null>;
   onSend: (text: string) => Promise<boolean>;
 }) {
   const [input, setInput] = useState("");
@@ -409,6 +574,7 @@ function ChatInputBar({
   return (
     <div className="chat-input">
       <input
+        ref={inputRef}
         placeholder="输入消息，Enter 发送"
         value={input}
         disabled={sending}
@@ -417,7 +583,7 @@ function ChatInputBar({
           if (event.key === "Enter" && !event.nativeEvent.isComposing) void submit();
         }}
       />
-      <button onClick={() => void submit()} disabled={sending || !input.trim()}>
+      <button type="button" onClick={() => void submit()} disabled={sending || !input.trim()}>
         {sending ? "发送中…" : "发送"}
       </button>
     </div>
@@ -448,7 +614,7 @@ function NewConversationBar({
   return (
     <div className="target-form">
       <input
-        placeholder="你的诉求，如：把客服工单分类用 Qwen2.5-0.5B 微调到 exact-match 0.6 以上"
+        placeholder="输入你的微调目标即可开始，如：我想做一个客服工单分类助手（数据与参数可后续补充）"
         value={input}
         onChange={(event) => setInput(event.target.value)}
         onKeyDown={(event) => {
@@ -460,9 +626,86 @@ function NewConversationBar({
         value={title}
         onChange={(event) => setTitle(event.target.value)}
       />
-      <button onClick={() => void submit()} disabled={creating || !input.trim()}>
+      <button type="button" onClick={() => void submit()} disabled={creating || !input.trim()}>
         {creating ? "创建中…" : "新建会话"}
       </button>
+    </div>
+  );
+}
+
+function ChatEmptyState({
+  recent,
+  restoring,
+  error,
+  creating,
+  onOpen,
+  onCreate,
+}: {
+  recent: ConversationSummary[];
+  restoring: boolean;
+  error: string | null;
+  creating: boolean;
+  onOpen: (id: string) => void;
+  onCreate: (input: string, title: string | null) => Promise<boolean>;
+}) {
+  return (
+    <section className="card">
+      <h3>对话工作流</h3>
+      <p className="muted">
+        只需一句话说明你的微调目标（如“我想做一个客服工单分类助手”）。还没有数据或指标也可以先开始，
+        助手会引导你上传数据、选择公开数据集或生成合成数据，并在关键步骤给出确认卡片。
+      </p>
+      {recent.length > 0 ? (
+        <div className="recent-conversations">
+          <p className="muted small">最近会话（含等待审批的）</p>
+          {recent.map((item) => (
+            <button key={item.id} type="button" onClick={() => onOpen(item.id)}>
+              {item.title || item.id} · {item.state} · {item.stage}
+            </button>
+          ))}
+        </div>
+      ) : restoring ? (
+        <p className="muted small">读取会话列表…</p>
+      ) : null}
+      {error ? (
+        <p className="banner" style={{ color: "var(--bad)" }}>
+          {error}
+        </p>
+      ) : null}
+      <NewConversationBar creating={creating} onCreate={onCreate} />
+    </section>
+  );
+}
+
+function ChatHeader({
+  conversation,
+  pendingCount,
+  streamLost,
+  onLeave,
+  onReconnect,
+}: {
+  conversation: Conversation;
+  pendingCount: number;
+  streamLost: boolean;
+  onLeave: () => void;
+  onReconnect: () => void;
+}) {
+  return (
+    <div className="chat-head">
+      <h1>{conversation.title || conversation.id}</h1>
+      <span className={stateBadgeClass(conversation.state)}>{conversation.state}</span>
+      <span className="badge">{conversation.stage}</span>
+      <span className="badge">待审批 {pendingCount}</span>
+      {streamLost ? <span className="badge bad">事件流已断开</span> : null}
+      <span className="spacer" />
+      <button type="button" onClick={onLeave}>
+        会话列表
+      </button>
+      {streamLost ? (
+        <button type="button" onClick={onReconnect}>
+          重新连接
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -470,10 +713,10 @@ function NewConversationBar({
 export default function ChatView({
   token,
   simpleMode = true,
-}: {
-  token: string;
-  simpleMode?: boolean;
-}) {
+  onNavigateDeepLink,
+  onProjectsChanged,
+  onAuthError,
+}: ChatViewProps) {
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [sending, setSending] = useState(false);
@@ -481,6 +724,10 @@ export default function ChatView({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [decided, setDecided] = useState<Record<string, CardDecision>>({});
+  const [approvalDetails, setApprovalDetails] = useState<Record<string, ApprovalDetail>>({});
+  const [targets, setTargets] = useState<ChatTarget[]>([]);
+  const [lastEventSeq, setLastEventSeq] = useState(0);
+  const [showUploadCard, setShowUploadCard] = useState(false);
   const [decisionBusy, setDecisionBusy] = useState<string | null>(null);
   const [streamLost, setStreamLost] = useState(false);
   const [streamEpoch, setStreamEpoch] = useState(0);
@@ -488,10 +735,47 @@ export default function ChatView({
   const [restoring, setRestoring] = useState(true);
   const decisionBusyRef = useRef(false);
   const approvalKeys = useRef(new Map<string, string>());
+  const lastEventSeqRef = useRef(0);
+  const prevProjectRef = useRef<string | null>(null);
+  const onProjectsChangedRef = useRef(onProjectsChanged);
+  const onAuthErrorRef = useRef(onAuthError);
+  const chatInputRef = useRef<HTMLInputElement | null>(null);
   const cid = conversation?.id ?? null;
+  const cidRef = useRef<string | null>(cid);
+  cidRef.current = cid;
+  onProjectsChangedRef.current = onProjectsChanged;
+  onAuthErrorRef.current = onAuthError;
   // 最新会话状态给流 effect 判断「已终态不再订阅」用，避免把 state 放进依赖造成反复重连。
   const stateRef = useRef<string | null>(null);
   stateRef.current = conversation?.state ?? null;
+
+  const notifyProjectIfChanged = useCallback((nextProject: string | null): void => {
+    if (!nextProject) {
+      prevProjectRef.current = null;
+      return;
+    }
+    if (prevProjectRef.current !== nextProject) {
+      prevProjectRef.current = nextProject;
+      onProjectsChangedRef.current?.(nextProject);
+    }
+  }, []);
+
+  const applyDetail = useCallback(
+    (detail: ConversationDetail): void => {
+      const nextSeq = detail.last_event_seq ?? 0;
+      lastEventSeqRef.current = nextSeq;
+      stateRef.current = detail.conversation.state;
+      cidRef.current = detail.conversation.id;
+      setConversation(detail.conversation);
+      setMessages(sortMessages(detail.messages));
+      setDecided(decisionsFromDetail(detail));
+      setApprovalDetails(detail.approval_details ?? {});
+      setTargets(detail.targets ?? []);
+      setLastEventSeq(nextSeq);
+      notifyProjectIfChanged(detail.conversation.project);
+    },
+    [notifyProjectIfChanged],
+  );
 
   const refreshRecent = useCallback(async (): Promise<void> => {
     try {
@@ -507,34 +791,31 @@ export default function ChatView({
       setNotice(null);
       try {
         const detail = await getConversation(token, id, 0);
-        setConversation(detail.conversation);
-        setMessages(sortMessages(detail.messages));
-        setDecided(decisionsFromDetail(detail));
+        applyDetail(detail);
+        setShowUploadCard(false);
         setStreamLost(false);
-        localStorage.setItem(LAST_CID_KEY, id);
+        safeWriteLastCid(id);
       } catch (cause) {
-        localStorage.removeItem(LAST_CID_KEY);
+        reportAuthError(cause, onAuthErrorRef.current);
+        if (!isUnauthorizedError(cause)) safeClearLastCid();
         setError(errorText(cause));
       }
     },
-    [token],
+    [token, applyDetail],
   );
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       await refreshRecent();
-      const saved = localStorage.getItem(LAST_CID_KEY);
+      const saved = safeReadLastCid();
       if (saved) {
         try {
           const detail = await getConversation(token, saved, 0);
-          if (!cancelled) {
-            setConversation(detail.conversation);
-            setMessages(sortMessages(detail.messages));
-            setDecided(decisionsFromDetail(detail));
-          }
-        } catch {
-          localStorage.removeItem(LAST_CID_KEY);
+          if (!cancelled) applyDetail(detail);
+        } catch (cause) {
+          reportAuthError(cause, onAuthErrorRef.current);
+          if (!isUnauthorizedError(cause)) safeClearLastCid();
         }
       }
       if (!cancelled) setRestoring(false);
@@ -542,13 +823,21 @@ export default function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [refreshRecent, token]);
+  }, [refreshRecent, token, applyDetail]);
 
   function leaveConversation(): void {
-    localStorage.removeItem(LAST_CID_KEY);
+    safeClearLastCid();
+    lastEventSeqRef.current = 0;
+    prevProjectRef.current = null;
+    cidRef.current = null;
+    stateRef.current = null;
     setConversation(null);
     setMessages([]);
     setDecided({});
+    setApprovalDetails({});
+    setTargets([]);
+    setLastEventSeq(0);
+    setShowUploadCard(false);
     setStreamLost(false);
     setError(null);
     setNotice(null);
@@ -557,15 +846,16 @@ export default function ChatView({
 
   const reload = useCallback(async (): Promise<void> => {
     if (!cid) return;
+    const requestedCid = cid;
     try {
-      const detail = await getConversation(token, cid, 0);
-      setConversation(detail.conversation);
-      setMessages(sortMessages(detail.messages));
-      setDecided(decisionsFromDetail(detail));
+      const detail = await getConversation(token, requestedCid, 0);
+      if (cidRef.current !== requestedCid) return;
+      applyDetail(detail);
     } catch (cause) {
+      reportAuthError(cause, onAuthErrorRef.current);
       setError(errorText(cause));
     }
-  }, [cid, token]);
+  }, [cid, token, applyDetail]);
 
   useEffect(() => {
     if (!cid) return;
@@ -598,7 +888,12 @@ export default function ChatView({
         },
         onGiveup: () => setStreamLost(true),
       },
-      { token },
+      {
+        token,
+        initialCursor: lastEventSeqRef.current,
+        currentState: stateRef.current,
+        onAuthError: (cause) => onAuthErrorRef.current?.(cause),
+      },
     );
     return () => stream.close();
   }, [cid, token, reload, streamEpoch]);
@@ -611,42 +906,45 @@ export default function ChatView({
       setNotice(null);
       try {
         const result = await createConversation(token, text, title, newIdempotencyKey());
-        let nextConversation = result.conversation;
-        let nextMessages: ChatMessage[] = [result.message];
-        let nextDecided: Record<string, CardDecision> = {};
+        let nextDetail: ConversationDetail = {
+          conversation: result.conversation,
+          messages: [result.message],
+          approvals: {},
+          approval_details: {},
+          targets: [],
+          last_event_seq: 0,
+        };
         let detailError: string | null = null;
         if (shouldReloadCreatedConversation(result.conversation.state, CHAT_TERMINAL_STATES)) {
           try {
-            const detail = await getConversation(token, result.conversation.id, 0);
-            nextConversation = detail.conversation;
-            nextMessages = sortMessages(detail.messages);
-            nextDecided = decisionsFromDetail(detail);
+            nextDetail = await getConversation(token, result.conversation.id, 0);
           } catch (detailCause) {
+            reportAuthError(detailCause, onAuthErrorRef.current);
             detailError = errorText(detailCause);
           }
         }
-        setConversation(nextConversation);
-        setMessages(nextMessages);
-        setDecided(nextDecided);
+        applyDetail(nextDetail);
+        setShowUploadCard(false);
         setStreamLost(false);
-        localStorage.setItem(LAST_CID_KEY, result.conversation.id);
+        safeWriteLastCid(result.conversation.id);
         if (detailError !== null) {
           setError(detailError);
         } else if (
-          nextConversation.state === "failed" &&
-          !nextMessages.some((m) => m.type === "error")
+          nextDetail.conversation.state === "failed" &&
+          !nextDetail.messages.some((m) => m.type === "error")
         ) {
           setError("会话首轮执行失败，请检查后端日志或补充输入重试。");
         }
         return true;
       } catch (cause) {
+        reportAuthError(cause, onAuthErrorRef.current);
         setError(errorText(cause));
         return false;
       } finally {
         setCreating(false);
       }
     },
-    [token, creating],
+    [token, creating, applyDetail],
   );
 
   const sendText = useCallback(
@@ -656,15 +954,16 @@ export default function ChatView({
       setSending(true);
       setError(null);
       try {
-        const wasFailed = stateRef.current === "failed";
+        const wasClosed = shouldReopenStream(stateRef.current);
         await sendMessage(token, cid, trimmed, newIdempotencyKey());
         await reload(); // SSE 可能还没推到：拉一次全量兜底并同步审批状态
-        if (wasFailed) {
+        if (wasClosed) {
           setStreamLost(false);
           setStreamEpoch((value) => value + 1);
         }
         return true;
       } catch (cause) {
+        reportAuthError(cause, onAuthErrorRef.current);
         setError(errorText(cause));
         return false;
       } finally {
@@ -675,7 +974,7 @@ export default function ChatView({
   );
 
   const handleDecide = useCallback(
-    async (approvalId: string, decision: ChatDecision): Promise<void> => {
+    async (approvalId: string, decision: ChatDecision, target?: string): Promise<void> => {
       // ref 同步锁：双击时第二下在重渲染前就返回，不会发第二个不同幂等键的请求。
       if (!cid || decisionBusyRef.current) return;
       decisionBusyRef.current = true;
@@ -684,8 +983,17 @@ export default function ChatView({
       const stored = approvalKeys.current.get(approvalId);
       const key = stored ?? newIdempotencyKey();
       approvalKeys.current.set(approvalId, key);
+      const trimmedTarget = target?.trim() ?? "";
       try {
-        const result = await decideApproval(token, cid, approvalId, decision, null, key);
+        const result = await decideApproval(
+          token,
+          cid,
+          approvalId,
+          decision,
+          null,
+          key,
+          trimmedTarget ? { target: trimmedTarget } : undefined,
+        );
         approvalKeys.current.delete(approvalId);
         setDecided((prev) => ({ ...prev, [approvalId]: normalizeDecision(result.status) }));
         setNotice(`审批 ${approvalId}：${decision === "approve" ? "已批准" : "已驳回"}`);
@@ -697,6 +1005,7 @@ export default function ChatView({
           setNotice("该审批已决策或已过期，未重复提交");
           void reload();
         } else {
+          reportAuthError(cause, onAuthErrorRef.current);
           setError(errorText(cause));
         }
       } finally {
@@ -705,6 +1014,25 @@ export default function ChatView({
       }
     },
     [cid, token, reload],
+  );
+
+  const handleOpenUpload = useCallback(() => setShowUploadCard((prev) => !prev), []);
+  const handleReopen = useCallback(() => {
+    setNotice("请在下方输入补充需求，发送即可继续本会话。");
+    void reload();
+    chatInputRef.current?.focus();
+  }, [reload]);
+  const handleNavigate = useCallback(
+    (link: DeepLinkSpec) => onNavigateDeepLink?.(link),
+    [onNavigateDeepLink],
+  );
+  const handleUseStagedPath = useCallback(
+    (stagingPath: string, filename: string) => {
+      void sendText(`我已上传数据文件 ${filename}，暂存路径为：${stagingPath}`).then((ok) => {
+        if (ok) setShowUploadCard(false);
+      });
+    },
+    [sendText],
   );
 
   const decisionOf = useCallback(
@@ -718,69 +1046,83 @@ export default function ChatView({
   const cardContext = useMemo<CardContext>(
     () => ({
       brief,
+      approvalDetails,
+      targets,
       decisionOf,
       decisionBusy,
       sending,
       simpleMode,
-      onDecide: (approvalId, decision) => void handleDecide(approvalId, decision),
+      onDecide: (approvalId, decision, target) => void handleDecide(approvalId, decision, target),
       onRevise: (text) => void sendText(text),
       onQuickReply: (text) => void sendText(text),
+      onNavigateDeepLink: onNavigateDeepLink ? handleNavigate : undefined,
+      onOpenUpload: handleOpenUpload,
+      onReopen: handleReopen,
     }),
-    [brief, decisionOf, decisionBusy, sending, simpleMode, handleDecide, sendText],
+    [
+      brief,
+      approvalDetails,
+      targets,
+      decisionOf,
+      decisionBusy,
+      sending,
+      simpleMode,
+      handleDecide,
+      sendText,
+      onNavigateDeepLink,
+      handleNavigate,
+      handleOpenUpload,
+      handleReopen,
+    ],
   );
 
   if (!conversation) {
     return (
-      <section className="card">
-        <h3>对话工作流</h3>
-        <p className="muted">
-          用一段话描述训练诉求：数据在哪、什么形态，基座模型与验收判据。
-          系统会先澄清缺口，五项齐了给简报卡片确认，确认后生成工程并部署训练。
-        </p>
-        {recent.length > 0 ? (
-          <div className="recent-conversations">
-            <p className="muted small">最近会话（含等待审批的）</p>
-            {recent.map((item) => (
-              <button key={item.id} onClick={() => void openConversation(item.id)}>
-                {item.title || item.id} · {item.state} · {item.stage}
-              </button>
-            ))}
-          </div>
-        ) : restoring ? (
-          <p className="muted small">读取会话列表…</p>
-        ) : null}
-        {error ? (
-          <p className="banner" style={{ color: "var(--bad)" }}>
-            {error}
-          </p>
-        ) : null}
-        <NewConversationBar creating={creating} onCreate={handleCreate} />
-      </section>
+      <ChatEmptyState
+        recent={recent}
+        restoring={restoring}
+        error={error}
+        creating={creating}
+        onOpen={(id) => void openConversation(id)}
+        onCreate={handleCreate}
+      />
     );
   }
 
   return (
-    <div className="chat-shell">
-      <div className="chat-head">
-        <h1>{conversation.title || conversation.id}</h1>
-        <span className={stateBadgeClass(conversation.state)}>{conversation.state}</span>
-        <span className="badge">{conversation.stage}</span>
-        <span className="badge">待审批 {pendingCount}</span>
-        {streamLost ? <span className="badge bad">事件流已断开</span> : null}
-        <span className="spacer" />
-        <button onClick={leaveConversation}>会话列表</button>
-        {streamLost ? (
-          <button
-            onClick={() => {
-              setStreamLost(false);
-              setStreamEpoch((epoch) => epoch + 1);
-              void reload();
-            }}
-          >
-            重新连接
-          </button>
-        ) : null}
-      </div>
+    <div className="chat-shell" data-last-event-seq={lastEventSeq}>
+      <ChatHeader
+        conversation={conversation}
+        pendingCount={pendingCount}
+        streamLost={streamLost}
+        onLeave={leaveConversation}
+        onReconnect={() => {
+          setStreamLost(false);
+          setStreamEpoch((epoch) => epoch + 1);
+          void reload();
+        }}
+      />
+      <ChatContextBar
+        project={conversation.project}
+        jobId={conversation.job_id}
+        state={conversation.state}
+        stage={conversation.stage}
+        onNavigateDeepLink={handleNavigate}
+        onOpenUpload={handleOpenUpload}
+      />
+      {showUploadCard ? (
+        <ChatDataUploadCard
+          key={conversation.id}
+          conversationId={conversation.id}
+          token={token}
+          project={conversation.project}
+          disabled={sending}
+          onUseStagedPath={handleUseStagedPath}
+          onNavigateDeepLink={onNavigateDeepLink ? handleNavigate : undefined}
+          onAuthError={onAuthError}
+          onClose={() => setShowUploadCard(false)}
+        />
+      ) : null}
       {error ? (
         <p className="banner" style={{ color: "var(--bad)" }}>
           {error}
@@ -797,7 +1139,7 @@ export default function ChatView({
           <MessageRow key={message.seq} message={message} context={cardContext} />
         ))}
       </div>
-      <ChatInputBar sending={sending} onSend={sendText} />
+      <ChatInputBar sending={sending} inputRef={chatInputRef} onSend={sendText} />
       <p className="banner">
         决策与状态迁移由服务端裁决；简报卡「提交修改」会把诉求发回重新出简报。
       </p>
