@@ -253,7 +253,7 @@ export function DevExportCard({ name, token, onAuthError }: DevExportCardProps) 
   const cliCommands = [
     `ftflow verify ${safeName}`,
     `ftflow verify ${safeName} --standalone`,
-    `ftflow export ${safeName} --format gguf --quant q4_k_m`,
+    `ftflow model export ${safeName} --format gguf --quant q4_k_m`,
     `ftflow sweep ${safeName}`,
   ].join("\n");
 

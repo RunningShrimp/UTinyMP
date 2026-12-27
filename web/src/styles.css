@@ -4716,6 +4716,18 @@ button.danger:disabled:hover {
   font-size: var(--text-sm);
 }
 
+.llama-modal-status-wide {
+  grid-column: 1 / -1;
+}
+
+.llama-modal-status-grid > div > .muted {
+  white-space: nowrap;
+}
+
+.llama-modal-status-grid .mono {
+  overflow-wrap: anywhere;
+}
+
 .llama-modal-hint {
   margin: 0;
   padding: var(--space-2) var(--space-3);

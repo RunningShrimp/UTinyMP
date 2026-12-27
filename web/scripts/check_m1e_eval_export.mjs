@@ -341,11 +341,25 @@ assert.ok(
     evalCompareSrc.includes("!plan.has_api_key ?"),
   "EvalComparePanel.tsx 不得以 plan.has_api_key 阻塞无密钥本地裁判服务",
 );
+const preflightIdx = evalCompareSrc.indexOf("if (cause.code === EXIT_CODE_PREFLIGHT)");
+const status422Idx = evalCompareSrc.indexOf("if (cause.status === 422)");
+assert.ok(
+  preflightIdx !== -1 &&
+    status422Idx > preflightIdx &&
+    evalCompareSrc.includes("可留空 API Key") &&
+    !evalCompareSrc.includes("及有效 API Key"),
+  "EvalComparePanel.tsx 须拆分 EXIT_CODE_PREFLIGHT 与通用 422 并提示可留空 API Key",
+);
 
 const devExportSrc = readWeb("src/components/DevExportCard.tsx");
 assert.ok(
   devExportSrc.includes("downloadProjectArchive(") && devExportSrc.includes("verifyProject("),
   "DevExportCard.tsx 须使用 downloadProjectArchive 与 verifyProject",
+);
+assert.ok(
+  devExportSrc.includes("ftflow model export ") &&
+    !devExportSrc.includes("ftflow export ${safeName} --format"),
+  "DevExportCard.tsx 须展示 ftflow model export 子命令",
 );
 
 // 4. 全量 web/src/**/*.tsx 静态卫生扫描

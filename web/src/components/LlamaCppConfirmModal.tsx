@@ -134,7 +134,7 @@ export function LlamaCppConfirmModal({
               {status.installed ? "已就绪" : "未安装"}
             </span>
           </div>
-          <div>
+          <div className="llama-modal-status-wide">
             <span className="muted">缓存目录：</span>
             <span className="mono">{status.cache_dir || "—"}</span>
           </div>

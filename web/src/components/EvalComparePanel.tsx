@@ -99,8 +99,11 @@ function formatEvalStartError(cause: unknown): string {
 function formatJudgeError(cause: unknown): string {
   if (cause instanceof ApiError) {
     const hintPart = cause.hint ? `\n提示：${cause.hint}` : "";
-    if (cause.status === 422 || cause.code === EXIT_CODE_PREFLIGHT) {
-      return `裁判模型配置未就绪（422 / 预检码 10）：${cause.detail}${hintPart}\n请先在「设置中心」配置 eval_judge 模型槽位及有效 API Key。`;
+    if (cause.code === EXIT_CODE_PREFLIGHT) {
+      return `裁判模型配置未就绪（422 / 预检码 10）：${cause.detail}${hintPart}\n请先在「设置中心」配置 eval_judge 模型地址与模型名（本地无密钥服务如 Ollama/vLLM 可留空 API Key）。`;
+    }
+    if (cause.status === 422) {
+      return `评测数据或参数校验未通过（422）：${cause.detail}${hintPart}`;
     }
     if (cause.status === 502) {
       return `付费裁判本次全部样本调用失败（502）：${cause.detail}${hintPart}\n请检查模型网关连通性、额度或稍后重试。`;
