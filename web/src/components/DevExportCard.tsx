@@ -148,6 +148,8 @@ export function DevExportCard({ name, token, onAuthError }: DevExportCardProps) 
 
   const epochRef = useRef(0);
   const sweepDetailEpochRef = useRef(0);
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
 
   const loadSweeps = useCallback(
     async (epoch: number) => {
@@ -158,13 +160,13 @@ export function DevExportCard({ name, token, onAuthError }: DevExportCardProps) 
         setSweeps(res.sweeps);
       } catch (cause) {
         if (epochRef.current !== epoch) return;
-        forwardAuthError(cause, onAuthError);
+        forwardAuthError(cause, onAuthErrorRef.current);
         setError(`读取 Sweep 列表失败：${errorText(cause)}`);
       } finally {
         if (epochRef.current === epoch) setSweepsLoading(false);
       }
     },
-    [name, token, onAuthError],
+    [name, token],
   );
 
   useEffect(() => {
@@ -199,7 +201,7 @@ export function DevExportCard({ name, token, onAuthError }: DevExportCardProps) 
       setVerifyResult(result);
     } catch (cause) {
       if (epochRef.current !== epoch) return;
-      forwardAuthError(cause, onAuthError);
+      forwardAuthError(cause, onAuthErrorRef.current);
       setError(`工程验收失败：${errorText(cause)}`);
     } finally {
       if (epochRef.current === epoch) setVerifyingMode(null);
@@ -218,7 +220,7 @@ export function DevExportCard({ name, token, onAuthError }: DevExportCardProps) 
       setNotice(`已开始下载工程代码骨架包：${filename}`);
     } catch (cause) {
       if (epochRef.current !== epoch) return;
-      forwardAuthError(cause, onAuthError);
+      forwardAuthError(cause, onAuthErrorRef.current);
       setError(`下载骨架 ZIP 失败：${errorText(cause)}`);
     } finally {
       if (epochRef.current === epoch) setArchiving(false);
@@ -238,7 +240,7 @@ export function DevExportCard({ name, token, onAuthError }: DevExportCardProps) 
       setSweepDetail(detail);
     } catch (cause) {
       if (epochRef.current !== epoch || sweepDetailEpochRef.current !== detailEpoch) return;
-      forwardAuthError(cause, onAuthError);
+      forwardAuthError(cause, onAuthErrorRef.current);
       setError(`读取 Sweep 详情失败：${errorText(cause)}`);
     } finally {
       if (epochRef.current === epoch && sweepDetailEpochRef.current === detailEpoch) {

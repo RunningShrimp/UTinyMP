@@ -63,6 +63,12 @@ function clampJudgeSamples(raw: number): number {
   return Math.max(MIN_JUDGE_SAMPLES, Math.min(MAX_JUDGE_SAMPLES, Math.trunc(raw)));
 }
 
+function parseJudgeSamplesInput(raw: string): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return DEFAULT_JUDGE_MAX_SAMPLES;
+  return clampJudgeSamples(Number(trimmed));
+}
+
 function fmtMetricValue(value: number | null): string {
   if (value === null || !Number.isFinite(value)) return "—";
   return Math.abs(value) >= 10 ? value.toFixed(2) : value.toFixed(4);
@@ -338,7 +344,9 @@ export function EvalComparePanel({
   const [evaluating, setEvaluating] = useState(false);
   const [evalFeedback, setEvalFeedback] = useState<FeedbackState | null>(null);
 
-  const [judgeMaxSamples, setJudgeMaxSamples] = useState<number>(DEFAULT_JUDGE_MAX_SAMPLES);
+  const [judgeMaxSamplesInput, setJudgeMaxSamplesInput] = useState<string>(
+    String(DEFAULT_JUDGE_MAX_SAMPLES),
+  );
   const [judgeBlind, setJudgeBlind] = useState(true);
   const [judgePlan, setJudgePlan] = useState<EvalJudgePlan | null>(null);
   const [judgePlanning, setJudgePlanning] = useState(false);
@@ -349,6 +357,8 @@ export function EvalComparePanel({
 
   const epochRef = useRef(0);
   const judgeBusyRef = useRef(false);
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
 
   const loadAdapters = useCallback(
     async (epoch: number) => {
@@ -367,13 +377,13 @@ export function EvalComparePanel({
         });
       } catch (cause) {
         if (epochRef.current !== epoch) return;
-        forwardAuthError(cause, onAuthError);
+        forwardAuthError(cause, onAuthErrorRef.current);
         setAdaptersError(errorText(cause));
       } finally {
         if (epochRef.current === epoch) setAdaptersLoading(false);
       }
     },
-    [name, token, onAuthError],
+    [name, token],
   );
 
   useEffect(() => {
@@ -423,7 +433,7 @@ export function EvalComparePanel({
       onEvalStarted?.(result.job);
     } catch (cause) {
       if (epochRef.current !== epoch) return;
-      forwardAuthError(cause, onAuthError);
+      forwardAuthError(cause, onAuthErrorRef.current);
       setEvalFeedback({ kind: "error", text: formatEvalStartError(cause) });
     } finally {
       if (epochRef.current === epoch) setEvaluating(false);
@@ -433,8 +443,8 @@ export function EvalComparePanel({
   async function handlePlanJudge(): Promise<void> {
     if (judgeBusyRef.current) return;
     const epoch = epochRef.current;
-    const clamped = clampJudgeSamples(judgeMaxSamples);
-    setJudgeMaxSamples(clamped);
+    const clamped = parseJudgeSamplesInput(judgeMaxSamplesInput);
+    setJudgeMaxSamplesInput(String(clamped));
     judgeBusyRef.current = true;
     setJudgePlanning(true);
     setJudgeError(null);
@@ -448,7 +458,7 @@ export function EvalComparePanel({
       setJudgePlan(plan);
     } catch (cause) {
       if (epochRef.current !== epoch) return;
-      forwardAuthError(cause, onAuthError);
+      forwardAuthError(cause, onAuthErrorRef.current);
       setJudgePlan(null);
       setJudgeError(formatJudgeError(cause));
     } finally {
@@ -462,7 +472,8 @@ export function EvalComparePanel({
   async function handleConfirmJudge(): Promise<void> {
     if (judgeBusyRef.current || !judgePlan) return;
     const epoch = epochRef.current;
-    const clamped = clampJudgeSamples(judgeMaxSamples);
+    const clamped = parseJudgeSamplesInput(judgeMaxSamplesInput);
+    setJudgeMaxSamplesInput(String(clamped));
     judgeBusyRef.current = true;
     setJudgeRunning(true);
     setJudgeError(null);
@@ -484,7 +495,7 @@ export function EvalComparePanel({
       );
     } catch (cause) {
       if (epochRef.current !== epoch) return;
-      forwardAuthError(cause, onAuthError);
+      forwardAuthError(cause, onAuthErrorRef.current);
       setJudgeError(formatJudgeError(cause));
     } finally {
       if (epochRef.current === epoch) {
@@ -615,11 +626,14 @@ export function EvalComparePanel({
                 type="number"
                 min={MIN_JUDGE_SAMPLES}
                 max={MAX_JUDGE_SAMPLES}
-                value={judgeMaxSamples}
+                value={judgeMaxSamplesInput}
                 disabled={judgePlanning || judgeRunning}
                 onChange={(event) => {
-                  setJudgeMaxSamples(clampJudgeSamples(Number(event.target.value)));
+                  setJudgeMaxSamplesInput(event.target.value);
                   setJudgePlan(null);
+                }}
+                onBlur={() => {
+                  setJudgeMaxSamplesInput(String(parseJudgeSamplesInput(judgeMaxSamplesInput)));
                 }}
               />
             </label>

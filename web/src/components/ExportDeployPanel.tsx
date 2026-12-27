@@ -94,12 +94,14 @@ function copyToClipboard(text: string, label: string, onDone: (message: string) 
 }
 
 function buildClientGuides(item: ModelExportItem): { ollama: string; lmStudio: string; cherry: string } {
-  const safePath = sanitizeLocalCliArg(item.local_path || "./artifacts/exports");
+  const rawDir = (item.local_path || "").trim();
+  const displayDir = rawDir || "./artifacts/exports";
+  const modelfilePath = `${displayDir.replace(/[/\\]+$/, "") || "./artifacts/exports"}/Modelfile`;
   const modelName = item.export_id || "my-model";
   const ollama =
     item.ollama_command ||
-    `ollama create ${sanitizeLocalCliArg(modelName)} -f ${sanitizeLocalCliArg(`${item.local_path}/Modelfile`)}\nollama run ${sanitizeLocalCliArg(modelName)}`;
-  const lmStudio = `在 LM Studio 中选择「Local Models」并导入目录：${safePath}（选择 .gguf 文件加载后开启 Local Server 127.0.0.1:1234/v1）`;
+    `ollama create ${sanitizeLocalCliArg(modelName)} -f ${sanitizeLocalCliArg(modelfilePath)}\nollama run ${sanitizeLocalCliArg(modelName)}`;
+  const lmStudio = `在 LM Studio 中选择「Local Models」并导入目录：${displayDir}（选择 .gguf 文件加载后开启 Local Server 127.0.0.1:1234/v1）`;
   const cherry = `在 Cherry Studio「模型服务」中选择 Ollama 或 OpenAI 兼容端点，填入本地地址（如 http://127.0.0.1:11434/v1 或 LM Studio 端口）与模型名 ${modelName}`;
   return { ollama, lmStudio, cherry };
 }
@@ -325,6 +327,9 @@ export function ExportDeployPanel({
   const [jobNotice, setJobNotice] = useState<JobNotice | null>(null);
 
   const epochRef = useRef(0);
+  const previewEpochRef = useRef(0);
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
 
   const refreshAll = useCallback(
     async (epoch: number) => {
@@ -349,17 +354,18 @@ export function ExportDeployPanel({
         setExportsList(exportItems);
       } catch (cause) {
         if (epochRef.current !== epoch) return;
-        forwardAuthError(cause, onAuthError);
+        forwardAuthError(cause, onAuthErrorRef.current);
         setError(`读取导出状态失败：${errorText(cause)}`);
       } finally {
         if (epochRef.current === epoch) setLoading(false);
       }
     },
-    [name, token, onAuthError],
+    [name, token],
   );
 
   useEffect(() => {
     epochRef.current += 1;
+    previewEpochRef.current += 1;
     const epoch = epochRef.current;
     setAdapters([]);
     setSelectedAdapter("");
@@ -378,16 +384,20 @@ export function ExportDeployPanel({
     void refreshAll(epoch);
     return () => {
       epochRef.current += 1;
+      previewEpochRef.current += 1;
     };
   }, [name, token, refreshAll]);
 
   function clearPreview(): void {
+    previewEpochRef.current += 1;
     setPreview(null);
+    setPreviewing(false);
   }
 
   async function handlePreview(): Promise<void> {
     if (previewing || starting) return;
     const epoch = epochRef.current;
+    const previewEpoch = (previewEpochRef.current += 1);
     setPreviewing(true);
     setError(null);
     setNotice(null);
@@ -400,15 +410,17 @@ export function ExportDeployPanel({
         registerOllama,
       });
       const result = await previewModelExport(name, token, req);
-      if (epochRef.current !== epoch) return;
+      if (epochRef.current !== epoch || previewEpochRef.current !== previewEpoch) return;
       setPreview(result);
     } catch (cause) {
-      if (epochRef.current !== epoch) return;
-      forwardAuthError(cause, onAuthError);
+      if (epochRef.current !== epoch || previewEpochRef.current !== previewEpoch) return;
+      forwardAuthError(cause, onAuthErrorRef.current);
       setPreview(null);
       setError(`导出预检失败：${errorText(cause)}`);
     } finally {
-      if (epochRef.current === epoch) setPreviewing(false);
+      if (epochRef.current === epoch && previewEpochRef.current === previewEpoch) {
+        setPreviewing(false);
+      }
     }
   }
 
@@ -435,13 +447,18 @@ export function ExportDeployPanel({
         text: `${result.replayed ? "已复用后台导出任务" : "已启动后台导出任务"} ${result.job.id}（${result.job.status}）`,
       });
       onExportJobStarted?.(result.job);
-      const refreshed = await fetchModelExports(name, token).catch(() => null);
+      const refreshed = await fetchModelExports(name, token).catch((refreshCause: unknown) => {
+        if (epochRef.current === epoch) {
+          forwardAuthError(refreshCause, onAuthErrorRef.current);
+        }
+        return null;
+      });
       if (epochRef.current === epoch && refreshed) {
         setExportsList(refreshed);
       }
     } catch (cause) {
       if (epochRef.current !== epoch) return;
-      forwardAuthError(cause, onAuthError);
+      forwardAuthError(cause, onAuthErrorRef.current);
       setError(`启动后台导出失败：${errorText(cause)}`);
     } finally {
       if (epochRef.current === epoch) setStarting(false);
@@ -461,7 +478,7 @@ export function ExportDeployPanel({
       setNotice(`已开始下载导出文件：${filename}`);
     } catch (cause) {
       if (epochRef.current !== epoch) return;
-      forwardAuthError(cause, onAuthError);
+      forwardAuthError(cause, onAuthErrorRef.current);
       setError(`下载导出文件失败：${errorText(cause)}`);
     } finally {
       if (epochRef.current === epoch) setDownloadingKey(null);
@@ -513,7 +530,7 @@ export function ExportDeployPanel({
           <select
             id="ftflow-export-adapter"
             value={selectedAdapter}
-            disabled={loading || starting}
+            disabled={loading || previewing || starting}
             onChange={(event) => {
               setSelectedAdapter(event.target.value);
               clearPreview();
@@ -533,7 +550,7 @@ export function ExportDeployPanel({
           <select
             id="ftflow-export-format"
             value={format}
-            disabled={starting}
+            disabled={previewing || starting}
             onChange={(event) => {
               const value = event.target.value;
               if (value === "merged" || value === "gguf" || value === "ollama") {
@@ -556,7 +573,7 @@ export function ExportDeployPanel({
             <select
               id="ftflow-export-quant"
               value={quant}
-              disabled={starting}
+              disabled={previewing || starting}
               onChange={(event) => {
                 const value = event.target.value;
                 if (value === "q4_k_m" || value === "q8_0" || value === "f16") {
@@ -583,7 +600,7 @@ export function ExportDeployPanel({
               type="text"
               placeholder="例如：my-assistant"
               value={ollamaName}
-              disabled={starting}
+              disabled={previewing || starting}
               onChange={(event) => {
                 setOllamaName(event.target.value);
                 clearPreview();
@@ -593,7 +610,7 @@ export function ExportDeployPanel({
               <input
                 type="checkbox"
                 checked={registerOllama}
-                disabled={starting}
+                disabled={previewing || starting}
                 onChange={(event) => {
                   setRegisterOllama(event.target.checked);
                   clearPreview();

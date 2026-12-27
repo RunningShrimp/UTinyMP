@@ -86,12 +86,14 @@ function formatCountdown(seconds: number): string {
 
 function formatPlaygroundError(caught: unknown, action: "start" | "compare" | "stop" | "status"): string {
   if (caught instanceof ApiError) {
-    if (
-      action === "start" &&
-      (caught.code === EXIT_CODE_CONCURRENT || caught.status === 409)
-    ) {
+    if (action === "start" && caught.code === EXIT_CODE_CONCURRENT) {
       const hintPart = caught.hint ? `\n提示：${caught.hint}` : "";
       return `当前有训练或评测任务正在占用 GPU/工程锁（码 17），无法同时启动在线试聊：${caught.detail}${hintPart}\n请等待任务完成后再试聊，避免显存冲突。`;
+    }
+    if (action === "start" && caught.status === 409) {
+      const hintPart = caught.hint ? `\n提示：${caught.hint}` : "";
+      const codeLabel = typeof caught.code === "number" ? `（码 ${caught.code}）` : "";
+      return `当前存在冲突${codeLabel}，无法启动在线试聊：${caught.detail}${hintPart}`;
     }
     const hintPart = caught.hint ? `\n提示：${caught.hint}` : "";
     return `${caught.status} ${caught.detail}${hintPart}`;
@@ -290,8 +292,11 @@ export function PlaygroundPanel({
     setTurns([]);
     setBaseMessages([]);
     setFinetunedMessages([]);
+    setPrompt("");
+    setSystemPrompt("");
     setSampleGold(null);
     setSampling(false);
+    setBusyAction(null);
     setMismatchConflict(null);
     setBlockingJob(null);
     setAdapters([]);
@@ -372,7 +377,11 @@ export function PlaygroundPanel({
               onStatusChangeRef.current?.(false);
             }
           })
-          .catch(() => {
+          .catch((caught: unknown) => {
+            if (epochRef.current !== epoch) return;
+            if (caught instanceof ApiError && caught.status === 401) {
+              onAuthErrorRef.current?.(caught);
+            }
             // 静默忽略后台检查偶发抖动
           });
       }
@@ -458,20 +467,39 @@ export function PlaygroundPanel({
     epochRef.current += 1;
     const epoch = epochRef.current;
     setBusyAction("start");
+    setComparing(false);
     setError(null);
     setNotice(null);
     setMismatchConflict(null);
     setBlockingJob(null);
+    let stoppedOk = false;
     try {
       await stopPlayground(name, token);
       if (epochRef.current !== epoch) return;
+      stoppedOk = true;
+      phaseRef.current = "stopped";
+      setPhase("stopped");
+      setStatus((prev) =>
+        prev
+          ? { ...prev, running: false, job_id: null, port: null }
+          : null,
+      );
+      setLastActivityAt(null);
       setTurns([]);
       setBaseMessages([]);
       setFinetunedMessages([]);
       setSessionSeed(makeSessionSeed(name));
+      onStatusChangeRef.current?.(false);
       await runStartRequest(target, epoch);
     } catch (caught) {
       if (epochRef.current !== epoch) return;
+      if (!stoppedOk) {
+        if (caught instanceof ApiError && caught.status === 401) {
+          onAuthErrorRef.current?.(caught);
+        }
+        setError(formatPlaygroundError(caught, "stop"));
+        return;
+      }
       applyStartError(caught);
     } finally {
       if (epochRef.current === epoch) setBusyAction(null);
@@ -666,8 +694,6 @@ export function PlaygroundPanel({
         },
       });
       if (epochRef.current !== epoch) return;
-      setLastActivityAt(Date.now());
-      setNowMs(Date.now());
       setTurns((prev) =>
         prev.map((item) =>
           item.id === turnId
@@ -675,21 +701,26 @@ export function PlaygroundPanel({
             : item,
         ),
       );
-      if (!controller.signal.aborted) {
-        if (baseCompleted && !baseErrored) {
-          setBaseMessages((prev) => [
-            ...prev,
-            userMsg,
-            { role: "assistant", content: baseTextAcc },
-          ]);
-        }
-        if (streamHasAdapter && ftCompleted && !ftErrored) {
-          setFinetunedMessages((prev) => [
-            ...prev,
-            userMsg,
-            { role: "assistant", content: ftTextAcc },
-          ]);
-        }
+      if (controller.signal.aborted) {
+        setNotice("已停止本次流式生成。");
+        return;
+      }
+      const completedAt = Date.now();
+      setLastActivityAt(completedAt);
+      setNowMs(completedAt);
+      if (baseCompleted && !baseErrored) {
+        setBaseMessages((prev) => [
+          ...prev,
+          userMsg,
+          { role: "assistant", content: baseTextAcc },
+        ]);
+      }
+      if (streamHasAdapter && ftCompleted && !ftErrored) {
+        setFinetunedMessages((prev) => [
+          ...prev,
+          userMsg,
+          { role: "assistant", content: ftTextAcc },
+        ]);
       }
     } catch (caught) {
       if (epochRef.current !== epoch) return;

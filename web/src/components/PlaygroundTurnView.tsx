@@ -70,10 +70,12 @@ function LaneCard(props: {
   const laneError = isFinetuned ? turn.finetunedError : turn.baseError;
   const missingAdapter = isFinetuned && !turn.hasAdapter;
 
+  const maskStreaming = blindHidden && turn.streaming;
+
   const classes = [
     "playground-turn-lane",
     !blindHidden && isFinetuned ? "is-finetuned" : "",
-    laneError ? "is-error" : "",
+    !maskStreaming && laneError ? "is-error" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -84,6 +86,8 @@ function LaneCard(props: {
         <span>{resolveLaneHeader(side, slotLabel, blindHidden, blindMode)}</span>
         {missingAdapter ? (
           <span className="badge">未微调</span>
+        ) : maskStreaming ? (
+          <span className="badge">生成中…</span>
         ) : laneError ? (
           <span className="badge bad">
             <AlertTriangleIcon size={12} /> 失败
@@ -100,8 +104,15 @@ function LaneCard(props: {
         <p className="muted small">
           当前工程还没有可用的微调权重（adapter），仅展示原始基座回答。
         </p>
+      ) : maskStreaming ? (
+        <div className="playground-turn-body muted">
+          生成中…
+          <span className="playground-turn-cursor" aria-hidden="true" />
+        </div>
       ) : laneError ? (
-        <p className="small playground-turn-body">{laneError}</p>
+        <p className="small playground-turn-body">
+          {blindHidden ? "该回答生成失败，揭晓后可查看详情。" : laneError}
+        </p>
       ) : (
         <div className="playground-turn-body">
           {text || (turn.streaming && !done ? "" : "（空回答）")}

@@ -183,6 +183,8 @@ export function DataReports({
   const [note, setNote] = useState<string | null>(null);
   const [evalFeedback, setEvalFeedback] = useState<EvalFeedback | null>(null);
   const loadEpochRef = useRef(0);
+  const onAuthErrorRef = useRef(onAuthError);
+  onAuthErrorRef.current = onAuthError;
 
   const showData = view === "all" || view === "data";
   const showEval = view === "all" || view === "eval";
@@ -231,14 +233,14 @@ export function DataReports({
     void reload().catch((cause: unknown) => {
       if (!alive) return;
       if (cause instanceof ApiError && cause.status === 401) {
-        onAuthError?.(cause);
+        onAuthErrorRef.current?.(cause);
       }
       setNote("数据与报告读取失败，稍后重试");
     });
     return () => {
       alive = false;
     };
-  }, [reload, tick, onAuthError]);
+  }, [reload, tick]);
 
   const runAudit = useCallback(async () => {
     const epoch = loadEpochRef.current;
@@ -252,7 +254,7 @@ export function DataReports({
     } catch (cause) {
       if (loadEpochRef.current !== epoch) return;
       if (cause instanceof ApiError && cause.status === 401) {
-        onAuthError?.(cause);
+        onAuthErrorRef.current?.(cause);
       }
       await reload().catch(() => {
         // 忽略二次拉取失败，优先保留主错误
@@ -266,7 +268,7 @@ export function DataReports({
     } finally {
       if (loadEpochRef.current === epoch) setAuditing(false);
     }
-  }, [name, token, reload, onAuthError]);
+  }, [name, token, reload]);
 
   const handleRunEval = useCallback(async () => {
     const epoch = loadEpochRef.current;
@@ -282,9 +284,9 @@ export function DataReports({
       });
       onEvalStarted?.(result.job);
     } catch (cause) {
-      if (loadEpochRef.current !== epoch) return;
+      if (epoch !== loadEpochRef.current) return;
       if (cause instanceof ApiError && cause.status === 401) {
-        onAuthError?.(cause);
+        onAuthErrorRef.current?.(cause);
       }
       setEvalFeedback({
         kind: "error",
@@ -293,7 +295,7 @@ export function DataReports({
     } finally {
       if (loadEpochRef.current === epoch) setEvaluating(false);
     }
-  }, [name, token, simpleMode, onEvalStarted, onAuthError]);
+  }, [name, token, simpleMode, onEvalStarted]);
 
   const title =
     view === "data" ? "数据版本与防泄漏体检" : view === "eval" ? "评测对比与结论" : "数据与报告";
