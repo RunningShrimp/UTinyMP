@@ -4131,6 +4131,85 @@ button.danger:disabled:hover {
   margin-left: auto;
 }
 
+.heal-option-head input[type="radio"] {
+  width: auto;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.heal-option-desc {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.heal-note-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 12px;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.heal-note-input {
+  padding: 6px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: var(--text-sm);
+}
+
+.heal-result-banner {
+  margin-top: 10px;
+}
+
+.monitor-head-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.monitor-select {
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: var(--text-sm);
+  max-width: 100%;
+}
+
+.monitor-error-report {
+  margin-top: 4px;
+}
+
+.auto-step-badge.cancelled {
+  color: var(--muted);
+}
+
+.auto-pipeline-confirm-text {
+  margin: 0;
+  flex: 1 1 100%;
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
+.auto-deploy-checks {
+  list-style: none;
+  padding-left: 0;
+}
+
+.auto-deploy-checks li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
 /* ---- 响应式（375/768 两档断点）---- */
 
 @media (max-width: 768px) {
