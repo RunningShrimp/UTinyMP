@@ -97,10 +97,24 @@ class DistillTasks(Strict):
     limit: int = Field(default=1000, ge=1)
 
 
+class BudgetPricing(Strict):
+    """自定义单价覆盖：每百万 token 单价、币种、来源与核验日期。"""
+
+    input_per_million: float = Field(ge=0, allow_inf_nan=False)
+    output_per_million: float = Field(ge=0, allow_inf_nan=False)
+    currency: Literal["USD", "CNY"] = "USD"
+    source: str = Field(min_length=1, max_length=300)
+    verified_on: str = Field(default="", max_length=64)
+
+
 class Budget(Strict):
-    usd: float | None = Field(default=None, ge=0)
+    usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     tokens: int | None = Field(default=None, ge=0)
     on_exceed: Literal["stop", "ask"] = "stop"
+    limit: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    currency: Literal["USD", "CNY"] | None = None
+    token_only: bool = False
+    pricing: BudgetPricing | None = None
 
 
 class DistillExecutable(Strict):
@@ -373,6 +387,34 @@ def _display_name_errors(project: Project) -> list[SpecError]:
     return []
 
 
+def _budget_errors(project: Project) -> list[SpecError]:
+    """distill.budget 的语义校验：阻断 usd/currency/limit 冲突与无上限 token_only。"""
+    budget = project.distill.budget
+    errors: list[SpecError] = []
+    if budget.usd is not None and budget.currency == "CNY":
+        errors.append(
+            SpecError(
+                loc="/distill/budget/currency",
+                message="usd 与 currency=CNY 冲突：请改用 limit + currency=CNY",
+            )
+        )
+    if budget.usd is not None and budget.limit is not None:
+        errors.append(
+            SpecError(
+                loc="/distill/budget/limit",
+                message="usd 与 limit 不能同时设置：请只保留其一",
+            )
+        )
+    if budget.token_only and budget.tokens is None:
+        errors.append(
+            SpecError(
+                loc="/distill/budget/tokens",
+                message="token_only=true 时必须填写 tokens 上限",
+            )
+        )
+    return errors
+
+
 def _semantic_errors(project: Project) -> list[SpecError]:
     errors: list[SpecError] = []
     seen: set[str] = set()
@@ -400,6 +442,7 @@ def _semantic_errors(project: Project) -> list[SpecError]:
     errors += _data_step_errors(project)
     errors += _training_errors(project)
     errors += _brief_errors(project)
+    errors += _budget_errors(project)
     return errors
 
 

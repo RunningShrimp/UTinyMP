@@ -77,9 +77,98 @@
           ],
           "title": "On Exceed",
           "type": "string"
+        },
+        "limit": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Limit"
+        },
+        "currency": {
+          "anyOf": [
+            {
+              "enum": [
+                "USD",
+                "CNY"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Currency"
+        },
+        "token_only": {
+          "default": false,
+          "title": "Token Only",
+          "type": "boolean"
+        },
+        "pricing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BudgetPricing"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "title": "Budget",
+      "type": "object"
+    },
+    "BudgetPricing": {
+      "additionalProperties": false,
+      "description": "自定义单价覆盖：每百万 token 单价、币种、来源与核验日期。",
+      "properties": {
+        "input_per_million": {
+          "minimum": 0,
+          "title": "Input Per Million",
+          "type": "number"
+        },
+        "output_per_million": {
+          "minimum": 0,
+          "title": "Output Per Million",
+          "type": "number"
+        },
+        "currency": {
+          "default": "USD",
+          "enum": [
+            "USD",
+            "CNY"
+          ],
+          "title": "Currency",
+          "type": "string"
+        },
+        "source": {
+          "maxLength": 300,
+          "minLength": 1,
+          "title": "Source",
+          "type": "string"
+        },
+        "verified_on": {
+          "default": "",
+          "maxLength": 64,
+          "title": "Verified On",
+          "type": "string"
+        }
+      },
+      "required": [
+        "input_per_million",
+        "output_per_million",
+        "source"
+      ],
+      "title": "BudgetPricing",
       "type": "object"
     },
     "DataSpec": {

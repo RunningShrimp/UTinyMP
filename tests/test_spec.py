@@ -227,3 +227,56 @@ def test_unsupported_backend_is_rejected() -> None:
     errors = validate_mapping(raw)
     assert [e.loc for e in errors] == ["/training/steps/0/backend"]
     assert "unsloth" in errors[0].message and "M8" in errors[0].message
+
+
+def test_budget_legacy_usd_and_new_currency_variants() -> None:
+    """Budget 兼容旧 usd，支持多币种 limit/currency、token_only 与 custom pricing。"""
+    valid_pricing = {
+        "input_per_million": 1.0,
+        "output_per_million": 2.0,
+        "currency": "USD",
+        "source": "custom",
+        "verified_on": "2026-12-27",
+    }
+    valid_budgets = (
+        {"usd": 20, "tokens": 5000000, "on_exceed": "stop"},
+        {"limit": 50, "currency": "CNY"},
+        {"token_only": True, "tokens": 10000},
+        {"limit": 10, "currency": "USD", "pricing": valid_pricing},
+    )
+    for budget in valid_budgets:
+        assert validate_mapping(minimal(distill={"budget": budget})) == [], budget
+
+    invalid_cases: list[tuple[dict[str, Any], str]] = [
+        ({"usd": 10, "currency": "CNY"}, "/distill/budget/currency"),
+        ({"usd": 10, "limit": 20}, "/distill/budget/limit"),
+        ({"token_only": True}, "/distill/budget/tokens"),
+        ({"currency": "EUR"}, "/distill/budget/currency"),
+        ({"usd": float("nan")}, "/distill/budget/usd"),
+        ({"usd": float("inf")}, "/distill/budget/usd"),
+        ({"limit": float("nan")}, "/distill/budget/limit"),
+        ({"limit": float("inf")}, "/distill/budget/limit"),
+        (
+            {"pricing": {**valid_pricing, "input_per_million": float("nan")}},
+            "/distill/budget/pricing/input_per_million",
+        ),
+        (
+            {"pricing": {**valid_pricing, "input_per_million": float("inf")}},
+            "/distill/budget/pricing/input_per_million",
+        ),
+        (
+            {"pricing": {**valid_pricing, "output_per_million": float("nan")}},
+            "/distill/budget/pricing/output_per_million",
+        ),
+        (
+            {"pricing": {**valid_pricing, "output_per_million": float("inf")}},
+            "/distill/budget/pricing/output_per_million",
+        ),
+        (
+            {"pricing": {**valid_pricing, "verified_on": "2" * 65}},
+            "/distill/budget/pricing/verified_on",
+        ),
+    ]
+    for budget, expected_loc in invalid_cases:
+        errors = validate_mapping(minimal(distill={"budget": budget}))
+        assert [e.loc for e in errors] == [expected_loc], (budget, errors)

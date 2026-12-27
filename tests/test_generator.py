@@ -692,3 +692,22 @@ def test_resolve_regeneration_keep_mine_writes_baseline_inside_lock(
     assert acquire_calls == [("edit:demo",)]
     assert events[0][0] == "enter" and events[-1][0] == "exit"
     assert state["held"] is False
+
+
+def test_default_teacher_model_and_anthropic_base_url(tmp_path: Path) -> None:
+    """默认教师模型切到 deepseek-v4-flash；anthropic 缺省时填入官方地址与密钥环境变量名。"""
+    from ftflow.core import generator
+
+    assert generator.DEFAULT_TEACHER_MODEL == "deepseek-v4-flash"
+    spec_project = _spec_variant(
+        tmp_path,
+        distill={
+            "enabled": True,
+            "teacher": {"provider": "anthropic", "model": "claude-sonnet-4-5"},
+        },
+    )
+    rendered = render_files(spec_project)["distill/teacher.yaml"]
+    teacher_cfg = yaml.safe_load(rendered)
+    assert teacher_cfg["provider"] == "anthropic"
+    assert teacher_cfg["base_url"] == "https://api.anthropic.com"
+    assert teacher_cfg["api_key_env"] == "ANTHROPIC_API_KEY"

@@ -103,12 +103,13 @@ PLAIN_SCALAR = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-/]*$")
 # 蒸馏教师兜底值：Spec 里没写 distill.teacher 时，生成一份可编辑但未启用的默认配置。
 # 镜像 runtime/distill.py 的同名默认值（core 不能反向 import runtime，AGENTS §3.1）。
 DEFAULT_TEACHER_PROVIDER = "deepseek"
-DEFAULT_TEACHER_MODEL = "deepseek-reasoner"
+DEFAULT_TEACHER_MODEL = "deepseek-v4-flash"
 DEFAULT_TEACHER_TIMEOUT_S = 60
 DEFAULT_TEACHER_BASE_URLS = {
     "deepseek": "https://api.deepseek.com",
     "qwen": "https://dashscope.aliyuncs.com/compatible-mode/v1",
     "openai": "https://api.openai.com/v1",
+    "anthropic": "https://api.anthropic.com",
     "vllm": "http://127.0.0.1:8000/v1",
     "ollama": "http://127.0.0.1:11434/v1",
 }
@@ -116,6 +117,7 @@ DEFAULT_TEACHER_KEY_ENVS = {
     "deepseek": "DEEPSEEK_API_KEY",
     "qwen": "DASHSCOPE_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
 }
 DEFAULT_TEACHER_PARAMS = {"temperature": 0.7, "top_p": 0.95, "max_tokens": 8192}
 
@@ -259,7 +261,8 @@ def _distill_values(project: Project) -> dict[str, str]:
     model = teacher.model if teacher else DEFAULT_TEACHER_MODEL
     base_url = (teacher.base_url if teacher and teacher.base_url
                 else DEFAULT_TEACHER_BASE_URLS.get(provider, ""))
-    api_key_env = teacher.api_key_env if teacher else DEFAULT_TEACHER_KEY_ENVS.get(provider)
+    api_key_env = (teacher.api_key_env if teacher and teacher.api_key_env
+                   else DEFAULT_TEACHER_KEY_ENVS.get(provider))
     params = dict(teacher.params) if teacher and teacher.params else DEFAULT_TEACHER_PARAMS
     return {
         "TEACHER_PROVIDER": _scalar(provider),
