@@ -52,6 +52,7 @@ SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 STAGING_PREFIX = ".staging-"
 BACKUP_PREFIX = ".backup-"
+MAX_ERROR_BYTES = 1024
 MAX_ERROR_DETAIL = 200
 MAX_LABEL_CHARS = 80
 
@@ -573,10 +574,20 @@ def _check_disk_space(cache_root: Path, files: list[RemoteFile]) -> None:
 
 
 def _read_error_detail(resp: httpx.Response, secret_values: tuple[str, ...]) -> str:
+    chunks: list[bytes] = []
+    total = 0
     try:
-        return _scrub(resp.read().decode("utf-8", errors="replace"), secret_values)
+        for chunk in resp.iter_bytes(chunk_size=MAX_ERROR_BYTES):
+            if not chunk:
+                continue
+            remaining = MAX_ERROR_BYTES - total
+            chunks.append(chunk[:remaining])
+            total += min(len(chunk), remaining)
+            if total >= MAX_ERROR_BYTES:
+                break
     except httpx.HTTPError as exc:
         return _scrub(str(exc), secret_values)
+    return _scrub(b"".join(chunks).decode("utf-8", errors="replace"), secret_values)
 
 
 def _download_one_file(

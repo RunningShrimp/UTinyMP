@@ -66,6 +66,8 @@ XLSX_WIDE_ENCODING_RE = re.compile(
 XLSX_XML_EXTENSIONS = frozenset({".xml", ".rels"})
 XLSX_EXTERNAL_REL_TYPES = frozenset({"hyperlink", "externallinkpath"})
 XLSX_EXTERNAL_SCHEMES: tuple[str, ...] = ("http://", "https://", "mailto:")
+ASCII_CTRL_LIMIT = 0x20
+ASCII_DEL = 0x7F
 XLSX_IMAGE_EXTENSIONS = frozenset({
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff",
 })
@@ -1048,8 +1050,14 @@ def _validate_rels_xml(rels_path: str, data: bytes) -> None:
         rel_type = (elem.attrib.get("Type") or "").strip().rstrip("/").rsplit("/", 1)[-1].casefold()
         raw_target = (elem.attrib.get("Target") or "").strip()
         if mode == "external":
-            if rel_type not in XLSX_EXTERNAL_REL_TYPES or not raw_target.casefold().startswith(
-                XLSX_EXTERNAL_SCHEMES
+            has_unsafe_char = any(
+                ord(ch) < ASCII_CTRL_LIMIT or ord(ch) == ASCII_DEL or ch.isspace()
+                for ch in raw_target
+            )
+            if (
+                has_unsafe_char
+                or rel_type not in XLSX_EXTERNAL_REL_TYPES
+                or not raw_target.lower().startswith(XLSX_EXTERNAL_SCHEMES)
             ):
                 raise FtwError(
                     f"xlsx 关系文件 {rels_path} 含非法外部关系：{rel_type!r} -> {raw_target!r}",

@@ -6909,9 +6909,10 @@ export async function importDatasetHub(
   token: string,
   opts: DatasetHubImportOptions,
 ): Promise<DatasetHubImportResult> {
+  const datasetId = opts.dataset_id.trim();
   const payload: JsonObject = {
     source: opts.source,
-    dataset_id: opts.dataset_id,
+    dataset_id: datasetId,
     confirm: opts.confirm,
   };
   setNonEmptyField(payload, "config", opts.config);
@@ -6929,7 +6930,7 @@ export async function importDatasetHub(
   return {
     ok: obj.ok === true,
     source: readString(obj, "source") ?? opts.source,
-    dataset_id: readString(obj, "dataset_id") ?? opts.dataset_id,
+    dataset_id: readString(obj, "dataset_id") ?? datasetId,
     revision: readString(obj, "revision"),
     license: normalizeLicenseText(obj.license),
     imported_file: readString(obj, "imported_file"),

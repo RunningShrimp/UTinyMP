@@ -1363,3 +1363,48 @@ def test_eval_and_serve_direct_subdir_traversal_rejected(
         assert mod._resolve_model_path("hub/../escape") == "hub/../escape"
         assert mod._resolve_model_path("Org/SymEscape") == "Org/SymEscape"
         assert mod._resolve_model_path("Org/Valid") == str(valid)
+
+
+def test_eval_and_serve_handle_cyclic_symlinks_without_runtime_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """循环符号链接在 cache_root、settings 与候选路径上均安全回退，不抛 RuntimeError。"""
+    project, _ = _prepare_eval_project(tmp_path)
+    _assert_eval_serve_static_checks(project)
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_loop", monkeypatch)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_loop", monkeypatch
+    )
+    loop_a, loop_b = tmp_path / "loop-a", tmp_path / "loop-b"
+    loop_a.symlink_to(loop_b)
+    loop_b.symlink_to(loop_a)
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "settings.json").write_text(json.dumps({"cache_root": "loop-a"}), encoding="utf-8")
+    ms_cache = tmp_path / "ms-cache"
+    org_dir = ms_cache / "models" / "Org"
+    org_dir.mkdir(parents=True)
+    cand_a, cand_b = org_dir / "LoopA", org_dir / "LoopB"
+    cand_a.symlink_to(cand_b)
+    cand_b.symlink_to(cand_a)
+
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(loop_a))
+    for mod in (eval_mod, serve_mod):
+        assert mod._read_workspace_cache_root(tmp_path) is None
+        items: list[tuple[Path, str]] = []
+        mod._append_unique(items, set(), loop_a, "ms")
+        assert items == [(loop_a, "ms")]
+        assert mod._find_model_in_root(loop_a, "Org/Name", "Org--Name", require_config=True) is None
+        assert mod._resolve_model_path("Org/Name") == "Org/Name"
+        assert (
+            mod._safe_direct_candidate(ms_cache, ms_cache.resolve(), ("models",), "Org/LoopA")
+            is None
+        )
+        assert (
+            mod._find_model_in_root(ms_cache, "Org/LoopA", "Org--LoopA", require_config=True)
+            is None
+        )
+
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(ms_cache))
+    for mod in (eval_mod, serve_mod):
+        assert mod._resolve_model_path("Org/LoopA") == "Org/LoopA"

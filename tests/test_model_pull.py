@@ -739,3 +739,31 @@ def test_on_progress_exception_scrubs_secrets(
     assert (Path(result["path"]) / "config.json").is_file()
     assert "observer failed" in caplog.text
     assert HF_SECRET not in caplog.text
+
+
+def test_download_http_500_bounds_error_detail_read(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path)
+    settings.update_settings(
+        ws, settings.SettingsPatch(hub=settings.HubPatch(hf_token=HF_SECRET))
+    )
+    assert model_pull.MAX_ERROR_BYTES == 1024
+    first_chunk = f"server error {HF_SECRET} ".encode().ljust(512, b"a")
+    huge_stream = _CountingStream([first_chunk, *(b"b" * 512 for _ in range(9))])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/models/"):
+            return httpx.Response(
+                200,
+                json={"sha": "main", "siblings": [{"rfilename": "config.json", "size": 2}]},
+            )
+        return httpx.Response(500, stream=huge_stream)
+
+    model_pull.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    with pytest.raises(FtwError) as caught:
+        model_pull.pull_model(model_pull.PullRequest(HF_MODEL, "hf", ws / "cache", root=ws))
+    assert caught.value.code == EXIT_SOURCE
+    assert huge_stream.yielded == 2
+    hint = caught.value.hint or ""
+    assert "server error" in hint
+    assert len(hint) <= model_pull.MAX_ERROR_DETAIL
+    assert HF_SECRET not in hint

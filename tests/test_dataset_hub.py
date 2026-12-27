@@ -1418,3 +1418,41 @@ def test_xlsx_benign_external_hyperlink_previews_cleanly() -> None:
     assert parsed.columns == ["q", "a"]
     assert parsed.rows == [{"q": "1", "a": "2"}]
     assert parsed.truncated is False
+
+
+@pytest.mark.parametrize(
+    "bad_target",
+    [
+        "http\u017f://example.com/x",
+        "https://evil.com/\tx",
+        "https://evil.com/\nx",
+        "https://evil.com/&#9;x",
+        "https://evil.com/&#10;x",
+        "https://evil.com/&#127;x",
+    ],
+)
+def test_xlsx_external_target_rejects_long_s_and_control_whitespace(bad_target: str) -> None:
+    base = _xlsx_bytes([["q", "a"], ["1", "2"]])
+    bad_rels = (
+        f'<Relationships xmlns="{_SHEET_RELS_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_REL_TYPE}/hyperlink" '
+        f'TargetMode="External" Target="{bad_target}"/></Relationships>'
+    ).encode()
+    payload = _patch_xlsx_entries(base, {"xl/worksheets/_rels/sheet1.xml.rels": bad_rels})
+    with pytest.raises(FtwError) as err:
+        dataset_hub._parse_xlsx_preview(payload, limit=20)
+    assert err.value.code == EXIT_SOURCE
+
+
+def test_xlsx_external_target_allows_normal_https_doc() -> None:
+    base = _xlsx_bytes([["q", "a"], ["1", "2"]])
+    ok_rels = (
+        f'<Relationships xmlns="{_SHEET_RELS_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_REL_TYPE}/hyperlink" '
+        'TargetMode="External" Target="https://example.com/doc"/></Relationships>'
+    ).encode()
+    payload = _patch_xlsx_entries(base, {"xl/worksheets/_rels/sheet1.xml.rels": ok_rels})
+    parsed = dataset_hub._parse_xlsx_preview(payload, limit=20)
+    assert parsed.columns == ["q", "a"]
+    assert parsed.rows == [{"q": "1", "a": "2"}]
+    assert parsed.truncated is False

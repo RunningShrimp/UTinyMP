@@ -1027,17 +1027,38 @@ function SearchResultsSection(props: SearchResultsProps) {
   );
 }
 
+function useActiveSource() {
+  const [activeSource, setActiveSource] = useState<DatasetSearchSource | null>(null);
+  const activeSourceRef = useRef<DatasetSearchSource | null>(null);
+  const resetRef = useRef<() => void>(() => {});
+  useEffect(() => { activeSourceRef.current = activeSource; }, [activeSource]);
+  const bindReset = useCallback((fn: () => void) => { resetRef.current = fn; }, []);
+  const handleDefaultSource = useCallback(
+    (next: DatasetSearchSource | null, list: DatasetHubAdapterInfo[]) => {
+      const prev = activeSourceRef.current;
+      const resolved = resolveActiveSource(prev, list, next);
+      activeSourceRef.current = resolved;
+      setActiveSource(resolved);
+      if (resolved !== prev) resetRef.current();
+    },
+    [],
+  );
+  const selectSource = useCallback((next: DatasetSearchSource) => {
+    activeSourceRef.current = next;
+    setActiveSource(next);
+    resetRef.current();
+  }, []);
+  return { activeSource, handleDefaultSource, selectSource, bindReset };
+}
+
 function useHubController(props: PublicDatasetPanelProps) {
   const refs = usePanelRefs(props);
-  const [activeSource, setActiveSource] = useState<DatasetSearchSource | null>(null);
+  const { activeSource, handleDefaultSource, selectSource, bindReset } = useActiveSource();
   const [query, setQuery] = useState("");
   const [selectedLicenses, setSelectedLicenses] = useState<string[]>([]);
   const [modalTarget, setModalTarget] = useState<ImportModalTarget | null>(null);
   const [importOptions, setImportOptions] = useState<ImportOptionsDraft>(EMPTY_IMPORT_OPTIONS);
   const clipboard = useClipboardFeedback(refs.mountedRef);
-  const handleDefaultSource = useCallback((next: DatasetSearchSource | null, list: DatasetHubAdapterInfo[]) => {
-    setActiveSource((prev) => resolveActiveSource(prev, list, next));
-  }, []);
   const adapterState = useAdapterLoader(props.token, refs, handleDefaultSource);
   const searchState = useSearchAction({
     name: props.name, token: props.token, activeSource, query, selectedLicenses, refs,
@@ -1045,11 +1066,12 @@ function useHubController(props: PublicDatasetPanelProps) {
   const previewState = usePreviewAction(props.name, props.token, refs);
   const importState = useImportAction(props.name, props.token, refs);
 
-  const selectSource = useCallback((next: DatasetSearchSource) => {
-    setActiveSource(next);
-    searchState.resetSearch();
-    previewState.resetPreview();
-  }, [searchState.resetSearch, previewState.resetPreview]);
+  useEffect(() => {
+    bindReset(() => {
+      searchState.resetSearch();
+      previewState.resetPreview();
+    });
+  }, [bindReset, searchState.resetSearch, previewState.resetPreview]);
 
   const toggleLicense = useCallback((lic: string) => {
     setSelectedLicenses((prev) =>

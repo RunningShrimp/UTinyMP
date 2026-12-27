@@ -110,14 +110,14 @@ def _read_workspace_cache_root(ws_dir: Path) -> Path | None:
         ws_resolved = ws_dir.resolve()
         resolved = (ws_dir / candidate).resolve()
         return resolved if resolved.is_relative_to(ws_resolved) else None
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
 
 
 def _append_unique(items: list[tuple[Path, str]], seen: set[str], path: Path, kind: str) -> None:
     try:
         key = f"{kind}:{path.resolve()}"
-    except OSError:
+    except (OSError, ValueError, RuntimeError):
         key = f"{kind}:{path}"
     if key in seen:
         return
@@ -154,7 +154,7 @@ def _safe_direct_candidate(
     candidate = cache_root.joinpath(*sub, model_id)
     try:
         candidate.resolve().relative_to(root_resolved)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         return None
     return candidate if (candidate / "config.json").is_file() else None
 
@@ -185,7 +185,10 @@ def _find_model_in_root(
     parts = Path(model_id).parts
     if not parts or ".." in parts:
         return None
-    root_resolved = cache_root.resolve()
+    try:
+        root_resolved = cache_root.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
     for sub in (("hub", "models"), ("hub",), ("models",), ()):
         candidate = _safe_direct_candidate(cache_root, root_resolved, sub, model_id)
         if candidate is not None:
