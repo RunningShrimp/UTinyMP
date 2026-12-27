@@ -347,6 +347,57 @@ function TrainReportMetrics({ content }: { content: ChatTrainReportContent }) {
   );
 }
 
+function TrainReportFindings({ findings }: { findings: ChatFinding[] }) {
+  if (findings.length === 0) return null;
+  return (
+    <div className="chat-findings">
+      <p className="muted chat-evidence-title">诊断结论：</p>
+      <ul className="chat-findings-list">
+        {findings.map((finding, index) => (
+          <FindingItem key={finding.id || `${finding.signal}:${index}`} finding={finding} />
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function TrainReportEvidence({ evidence }: { evidence: string[] }) {
+  if (evidence.length === 0) return null;
+  return (
+    <>
+      <p className="muted chat-evidence-title">证据：</p>
+      <ul className="chat-evidence">
+        {evidence.map((path) => (
+          <li key={path}>
+            <span className="mono">{path}</span>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function TrainReportQuickReplies({
+  buttons,
+  disabled,
+  onQuickReply,
+}: {
+  buttons: string[];
+  disabled: boolean;
+  onQuickReply: (text: string) => void;
+}) {
+  if (buttons.length === 0) return null;
+  return (
+    <div className="chat-card-actions chat-quick-replies">
+      {buttons.map((label) => (
+        <button key={label} type="button" disabled={disabled} onClick={() => onQuickReply(label)}>
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /** 训练报告卡：关键数字 + findings 诊断结论 + evidence 路径 + 快捷回复按钮（EXT-11）。 */
 function TrainReportCard({
   content,
@@ -367,42 +418,13 @@ function TrainReportCard({
         ) : null}
       </div>
       <TrainReportMetrics content={content} />
-      {content.findings.length > 0 ? (
-        <div className="chat-findings">
-          <p className="muted chat-evidence-title">诊断结论：</p>
-          <ul className="chat-findings-list">
-            {content.findings.map((finding, index) => (
-              <FindingItem key={finding.id || `${finding.signal}:${index}`} finding={finding} />
-            ))}
-          </ul>
-        </div>
-      ) : null}
-      {content.evidence.length > 0 ? (
-        <>
-          <p className="muted chat-evidence-title">证据：</p>
-          <ul className="chat-evidence">
-            {content.evidence.map((path) => (
-              <li key={path}>
-                <span className="mono">{path}</span>
-              </li>
-            ))}
-          </ul>
-        </>
-      ) : null}
-      {content.buttons.length > 0 ? (
-        <div className="chat-card-actions chat-quick-replies">
-          {content.buttons.map((label) => (
-            <button
-              key={label}
-              type="button"
-              disabled={context.sending}
-              onClick={() => context.onQuickReply(label)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      ) : null}
+      <TrainReportFindings findings={content.findings} />
+      <TrainReportEvidence evidence={content.evidence} />
+      <TrainReportQuickReplies
+        buttons={content.buttons}
+        disabled={context.sending}
+        onQuickReply={context.onQuickReply}
+      />
       <ChatEmbeddedCards
         links={content.links}
         disabled={context.sending}
@@ -659,7 +681,12 @@ function ChatEmptyState({
         <div className="recent-conversations">
           <p className="muted small">最近会话（含等待审批的）</p>
           {recent.map((item) => (
-            <button key={item.id} type="button" onClick={() => onOpen(item.id)}>
+            <button
+              key={item.id}
+              type="button"
+              disabled={creating}
+              onClick={() => onOpen(item.id)}
+            >
               {item.title || item.id} · {item.state} · {item.stage}
             </button>
           ))}
@@ -710,6 +737,42 @@ function ChatHeader({
   );
 }
 
+async function loadCreatedConversationDetail(
+  token: string,
+  result: { conversation: Conversation; message: ChatMessage },
+  onAuthError?: (error: unknown) => void,
+): Promise<{ detail: ConversationDetail; detailError: string | null }> {
+  let detail: ConversationDetail = {
+    conversation: result.conversation,
+    messages: [result.message],
+    approvals: {},
+    approval_details: {},
+    targets: [],
+    last_event_seq: 0,
+  };
+  let detailError: string | null = null;
+  if (shouldReloadCreatedConversation(result.conversation.state, CHAT_TERMINAL_STATES)) {
+    try {
+      detail = await getConversation(token, result.conversation.id, 0);
+    } catch (detailCause) {
+      reportAuthError(detailCause, onAuthError);
+      detailError = errorText(detailCause);
+    }
+  }
+  return { detail, detailError };
+}
+
+function resolveCreateFailureMessage(
+  detail: ConversationDetail,
+  detailError: string | null,
+): string | null {
+  if (detailError !== null) return detailError;
+  if (detail.conversation.state === "failed" && !detail.messages.some((m) => m.type === "error")) {
+    return "会话首轮执行失败，请检查后端日志或补充输入重试。";
+  }
+  return null;
+}
+
 export default function ChatView({
   token,
   simpleMode = true,
@@ -733,6 +796,9 @@ export default function ChatView({
   const [streamEpoch, setStreamEpoch] = useState(0);
   const [recent, setRecent] = useState<ConversationSummary[]>([]);
   const [restoring, setRestoring] = useState(true);
+  const mountedRef = useRef(true);
+  const switchSeqRef = useRef(0);
+  const sendingRef = useRef(false);
   const decisionBusyRef = useRef(false);
   const approvalKeys = useRef(new Map<string, string>());
   const lastEventSeqRef = useRef(0);
@@ -748,6 +814,15 @@ export default function ChatView({
   // 最新会话状态给流 effect 判断「已终态不再订阅」用，避免把 state 放进依赖造成反复重连。
   const stateRef = useRef<string | null>(null);
   stateRef.current = conversation?.state ?? null;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sendingRef.current = false;
+      decisionBusyRef.current = false;
+    };
+  }, []);
 
   const notifyProjectIfChanged = useCallback((nextProject: string | null): void => {
     if (!nextProject) {
@@ -779,24 +854,35 @@ export default function ChatView({
 
   const refreshRecent = useCallback(async (): Promise<void> => {
     try {
-      setRecent(await listConversations(token, 20));
-    } catch {
+      const rows = await listConversations(token, 20);
+      if (mountedRef.current) setRecent(rows);
+    } catch (cause) {
+      reportAuthError(cause, onAuthErrorRef.current);
       // 列表不可用不挡新建会话
     }
   }, [token]);
 
   const openConversation = useCallback(
     async (id: string): Promise<void> => {
+      const seq = (switchSeqRef.current += 1);
+      sendingRef.current = false;
+      decisionBusyRef.current = false;
+      setSending(false);
+      setDecisionBusy(null);
+      setRestoring(false);
       setError(null);
       setNotice(null);
       try {
         const detail = await getConversation(token, id, 0);
+        if (!mountedRef.current || switchSeqRef.current !== seq) return;
+        approvalKeys.current.clear();
         applyDetail(detail);
         setShowUploadCard(false);
         setStreamLost(false);
         safeWriteLastCid(id);
       } catch (cause) {
         reportAuthError(cause, onAuthErrorRef.current);
+        if (!mountedRef.current || switchSeqRef.current !== seq) return;
         if (!isUnauthorizedError(cause)) safeClearLastCid();
         setError(errorText(cause));
       }
@@ -806,19 +892,23 @@ export default function ChatView({
 
   useEffect(() => {
     let cancelled = false;
+    const startSeq = switchSeqRef.current;
+    const isCurrent = (): boolean =>
+      !cancelled && mountedRef.current && switchSeqRef.current === startSeq;
     void (async () => {
       await refreshRecent();
+      if (!isCurrent()) return;
       const saved = safeReadLastCid();
       if (saved) {
         try {
           const detail = await getConversation(token, saved, 0);
-          if (!cancelled) applyDetail(detail);
+          if (isCurrent()) applyDetail(detail);
         } catch (cause) {
           reportAuthError(cause, onAuthErrorRef.current);
-          if (!isUnauthorizedError(cause)) safeClearLastCid();
+          if (isCurrent() && !isUnauthorizedError(cause)) safeClearLastCid();
         }
       }
-      if (!cancelled) setRestoring(false);
+      if (isCurrent()) setRestoring(false);
     })();
     return () => {
       cancelled = true;
@@ -826,6 +916,13 @@ export default function ChatView({
   }, [refreshRecent, token, applyDetail]);
 
   function leaveConversation(): void {
+    switchSeqRef.current += 1;
+    approvalKeys.current.clear();
+    sendingRef.current = false;
+    decisionBusyRef.current = false;
+    setSending(false);
+    setDecisionBusy(null);
+    setRestoring(false);
     safeClearLastCid();
     lastEventSeqRef.current = 0;
     prevProjectRef.current = null;
@@ -844,16 +941,31 @@ export default function ChatView({
     void refreshRecent();
   }
 
-  const reload = useCallback(async (): Promise<void> => {
-    if (!cid) return;
+  const reload = useCallback(async (): Promise<boolean> => {
+    if (!cid) return false;
     const requestedCid = cid;
+    const reqSeq = switchSeqRef.current;
     try {
       const detail = await getConversation(token, requestedCid, 0);
-      if (cidRef.current !== requestedCid) return;
+      if (
+        !mountedRef.current ||
+        cidRef.current !== requestedCid ||
+        switchSeqRef.current !== reqSeq
+      ) {
+        return false;
+      }
       applyDetail(detail);
+      return true;
     } catch (cause) {
       reportAuthError(cause, onAuthErrorRef.current);
-      setError(errorText(cause));
+      if (
+        mountedRef.current &&
+        cidRef.current === requestedCid &&
+        switchSeqRef.current === reqSeq
+      ) {
+        setError(errorText(cause));
+      }
+      return false;
     }
   }, [cid, token, applyDetail]);
 
@@ -901,47 +1013,39 @@ export default function ChatView({
   const handleCreate = useCallback(
     async (text: string, title: string | null): Promise<boolean> => {
       if (!text || creating) return false;
+      const seq = (switchSeqRef.current += 1);
+      const isCurrent = (): boolean => mountedRef.current && switchSeqRef.current === seq;
+      sendingRef.current = false;
+      decisionBusyRef.current = false;
+      setSending(false);
+      setDecisionBusy(null);
       setCreating(true);
       setError(null);
       setNotice(null);
       try {
         const result = await createConversation(token, text, title, newIdempotencyKey());
-        let nextDetail: ConversationDetail = {
-          conversation: result.conversation,
-          messages: [result.message],
-          approvals: {},
-          approval_details: {},
-          targets: [],
-          last_event_seq: 0,
-        };
-        let detailError: string | null = null;
-        if (shouldReloadCreatedConversation(result.conversation.state, CHAT_TERMINAL_STATES)) {
-          try {
-            nextDetail = await getConversation(token, result.conversation.id, 0);
-          } catch (detailCause) {
-            reportAuthError(detailCause, onAuthErrorRef.current);
-            detailError = errorText(detailCause);
-          }
-        }
+        if (!isCurrent()) return false;
+        const { detail: nextDetail, detailError } = await loadCreatedConversationDetail(
+          token,
+          result,
+          onAuthErrorRef.current,
+        );
+        if (!isCurrent()) return false;
+        approvalKeys.current.clear();
         applyDetail(nextDetail);
         setShowUploadCard(false);
         setStreamLost(false);
+        setRestoring(false);
         safeWriteLastCid(result.conversation.id);
-        if (detailError !== null) {
-          setError(detailError);
-        } else if (
-          nextDetail.conversation.state === "failed" &&
-          !nextDetail.messages.some((m) => m.type === "error")
-        ) {
-          setError("会话首轮执行失败，请检查后端日志或补充输入重试。");
-        }
+        const failure = resolveCreateFailureMessage(nextDetail, detailError);
+        if (failure !== null) setError(failure);
         return true;
       } catch (cause) {
         reportAuthError(cause, onAuthErrorRef.current);
-        setError(errorText(cause));
+        if (isCurrent()) setError(errorText(cause));
         return false;
       } finally {
-        setCreating(false);
+        if (mountedRef.current) setCreating(false);
       }
     },
     [token, creating, applyDetail],
@@ -950,50 +1054,68 @@ export default function ChatView({
   const sendText = useCallback(
     async (text: string): Promise<boolean> => {
       const trimmed = text.trim();
-      if (!cid || !trimmed || sending) return false;
+      if (!cid || !trimmed || sendingRef.current) return false;
+      const requestedCid = cid;
+      const reqSeq = switchSeqRef.current;
+      const isSameSession = (): boolean =>
+        mountedRef.current && cidRef.current === requestedCid && switchSeqRef.current === reqSeq;
+      sendingRef.current = true;
       setSending(true);
       setError(null);
       try {
         const wasClosed = shouldReopenStream(stateRef.current);
-        await sendMessage(token, cid, trimmed, newIdempotencyKey());
-        await reload(); // SSE 可能还没推到：拉一次全量兜底并同步审批状态
+        await sendMessage(token, requestedCid, trimmed, newIdempotencyKey());
+        if (!isSameSession()) return false;
+        const ok = await reload(); // SSE 可能还没推到：拉一次全量兜底并同步审批状态
+        if (!isSameSession()) return false;
         if (wasClosed) {
-          setStreamLost(false);
-          setStreamEpoch((value) => value + 1);
+          if (ok) {
+            setStreamLost(false);
+            setStreamEpoch((value) => value + 1);
+          } else {
+            setStreamLost(true);
+          }
         }
         return true;
       } catch (cause) {
         reportAuthError(cause, onAuthErrorRef.current);
-        setError(errorText(cause));
+        if (isSameSession()) setError(errorText(cause));
         return false;
       } finally {
-        setSending(false);
+        if (switchSeqRef.current === reqSeq) {
+          sendingRef.current = false;
+          if (mountedRef.current) setSending(false);
+        }
       }
     },
-    [cid, token, sending, reload],
+    [cid, token, reload],
   );
 
   const handleDecide = useCallback(
     async (approvalId: string, decision: ChatDecision, target?: string): Promise<void> => {
       // ref 同步锁：双击时第二下在重渲染前就返回，不会发第二个不同幂等键的请求。
       if (!cid || decisionBusyRef.current) return;
+      const requestedCid = cid;
+      const reqSeq = switchSeqRef.current;
+      const isSameSession = (): boolean =>
+        mountedRef.current && cidRef.current === requestedCid && switchSeqRef.current === reqSeq;
       decisionBusyRef.current = true;
       setDecisionBusy(approvalId);
       setError(null);
-      const stored = approvalKeys.current.get(approvalId);
-      const key = stored ?? newIdempotencyKey();
+      const key = approvalKeys.current.get(approvalId) ?? newIdempotencyKey();
       approvalKeys.current.set(approvalId, key);
       const trimmedTarget = target?.trim() ?? "";
       try {
         const result = await decideApproval(
           token,
-          cid,
+          requestedCid,
           approvalId,
           decision,
           null,
           key,
           trimmedTarget ? { target: trimmedTarget } : undefined,
         );
+        if (!isSameSession()) return;
         approvalKeys.current.delete(approvalId);
         setDecided((prev) => ({ ...prev, [approvalId]: normalizeDecision(result.status) }));
         setNotice(`审批 ${approvalId}：${decision === "approve" ? "已批准" : "已驳回"}`);
@@ -1001,16 +1123,20 @@ export default function ChatView({
       } catch (cause) {
         // 已决卡再点：409 码 32。同步回读详情拿到真实状态（如 expired/approved/rejected）。
         if (cause instanceof ApiError && cause.type === "urn:ftflow:error:approval-decided") {
+          if (!isSameSession()) return;
+          approvalKeys.current.delete(approvalId);
           setDecided((prev) => ({ ...prev, [approvalId]: "decided" }));
           setNotice("该审批已决策或已过期，未重复提交");
           void reload();
         } else {
           reportAuthError(cause, onAuthErrorRef.current);
-          setError(errorText(cause));
+          if (isSameSession()) setError(errorText(cause));
         }
       } finally {
-        decisionBusyRef.current = false;
-        setDecisionBusy(null);
+        if (switchSeqRef.current === reqSeq) {
+          decisionBusyRef.current = false;
+          if (mountedRef.current) setDecisionBusy(null);
+        }
       }
     },
     [cid, token, reload],
@@ -1018,9 +1144,30 @@ export default function ChatView({
 
   const handleOpenUpload = useCallback(() => setShowUploadCard((prev) => !prev), []);
   const handleReopen = useCallback(() => {
+    if (stateRef.current === "done") {
+      void sendText("开始新回合");
+      return;
+    }
     setNotice("请在下方输入补充需求，发送即可继续本会话。");
     void reload();
     chatInputRef.current?.focus();
+  }, [reload, sendText]);
+  const handleReconnect = useCallback(() => {
+    const requestedCid = cidRef.current;
+    const reqSeq = switchSeqRef.current;
+    if (!requestedCid) return;
+    void reload().then((ok) => {
+      if (
+        !ok ||
+        !mountedRef.current ||
+        cidRef.current !== requestedCid ||
+        switchSeqRef.current !== reqSeq
+      ) {
+        return;
+      }
+      setStreamLost(false);
+      setStreamEpoch((epoch) => epoch + 1);
+    });
   }, [reload]);
   const handleNavigate = useCallback(
     (link: DeepLinkSpec) => onNavigateDeepLink?.(link),
@@ -1028,11 +1175,20 @@ export default function ChatView({
   );
   const handleUseStagedPath = useCallback(
     (stagingPath: string, filename: string) => {
+      const requestedCid = cid;
+      const reqSeq = switchSeqRef.current;
       void sendText(`我已上传数据文件 ${filename}，暂存路径为：${stagingPath}`).then((ok) => {
-        if (ok) setShowUploadCard(false);
+        if (
+          ok &&
+          mountedRef.current &&
+          cidRef.current === requestedCid &&
+          switchSeqRef.current === reqSeq
+        ) {
+          setShowUploadCard(false);
+        }
       });
     },
-    [sendText],
+    [cid, sendText],
   );
 
   const decisionOf = useCallback(
@@ -1096,11 +1252,7 @@ export default function ChatView({
         pendingCount={pendingCount}
         streamLost={streamLost}
         onLeave={leaveConversation}
-        onReconnect={() => {
-          setStreamLost(false);
-          setStreamEpoch((epoch) => epoch + 1);
-          void reload();
-        }}
+        onReconnect={handleReconnect}
       />
       <ChatContextBar
         project={conversation.project}

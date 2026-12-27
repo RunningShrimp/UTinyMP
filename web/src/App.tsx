@@ -148,13 +148,22 @@ function scrollToElement(id: string): void {
   });
 }
 
-function scrollToElementAfterPaint(id: string): void {
-  if (typeof window === "undefined" || typeof document === "undefined") return;
-  window.requestAnimationFrame(() => {
-    window.requestAnimationFrame(() => {
+function scrollToElementAfterPaint(id: string): () => void {
+  if (typeof window === "undefined" || typeof document === "undefined") return () => {};
+  let innerId: number | null = null;
+  let cancelled = false;
+  const outerId = window.requestAnimationFrame(() => {
+    if (cancelled) return;
+    innerId = window.requestAnimationFrame(() => {
+      if (cancelled) return;
       document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   });
+  return () => {
+    cancelled = true;
+    window.cancelAnimationFrame(outerId);
+    if (innerId !== null) window.cancelAnimationFrame(innerId);
+  };
 }
 
 type DeepLinkActionDeps = {
@@ -168,7 +177,10 @@ type DeepLinkActionDeps = {
   setSeriesTarget: (target: ScopedJobTarget | null) => void;
 };
 
-function applyDeepLinkSideEffects(link: DeepLinkSpec, deps: DeepLinkActionDeps): void {
+function applyDeepLinkSideEffects(
+  link: DeepLinkSpec,
+  deps: DeepLinkActionDeps,
+): (() => void) | undefined {
   const { subview, job_id: jobId } = link;
   if (subview === "synth") deps.setSynthWizardOpen(true);
   else if (subview === "public_hub") deps.setPublicHubOpen(true);
@@ -180,7 +192,7 @@ function applyDeepLinkSideEffects(link: DeepLinkSpec, deps: DeepLinkActionDeps):
     deps.setSeriesTarget({ project: deps.targetProject, jobId });
   }
   const anchor = resolveDeepLinkAnchorId(link, deps.isSimple);
-  if (anchor) scrollToElementAfterPaint(anchor);
+  return anchor ? scrollToElementAfterPaint(anchor) : undefined;
 }
 
 type DeepLinkRefreshState = {
@@ -199,11 +211,12 @@ function refreshMissingProjectForDeepLink(opts: {
   onClear: () => void;
 }): void {
   if (opts.ref.current.link === opts.link) return;
-  opts.ref.current = { link: opts.link, attempted: true, settled: false };
+  const attempt: DeepLinkRefreshState = { link: opts.link, attempted: true, settled: false };
+  opts.ref.current = attempt;
   void fetchProjects(opts.token)
     .then((nextProjects) => {
-      if (opts.ref.current.link !== opts.link) return;
-      opts.ref.current.settled = true;
+      if (opts.ref.current !== attempt || opts.ref.current.link !== opts.link) return;
+      attempt.settled = true;
       opts.onProjects(nextProjects);
       if (!nextProjects.some((entry) => entry.name === opts.targetProject)) {
         opts.onError(`找不到目标工程：${opts.targetProject}`);
@@ -211,8 +224,8 @@ function refreshMissingProjectForDeepLink(opts: {
       }
     })
     .catch((caught: unknown) => {
-      if (opts.ref.current.link !== opts.link) return;
-      opts.ref.current.settled = true;
+      if (opts.ref.current !== attempt || opts.ref.current.link !== opts.link) return;
+      attempt.settled = true;
       opts.onError(caught);
       opts.onClear();
     });
@@ -425,11 +438,25 @@ export default function App() {
     active: false,
   });
   const selectedRef = useRef<string | null>(selected);
+  const mountedRef = useRef(true);
+  const tokenRef = useRef(token);
+  tokenRef.current = token;
+  const pendingScrollCancelRef = useRef<(() => void) | null>(null);
   const deepLinkRefreshRef = useRef<{
     link: DeepLinkSpec | null;
     attempted: boolean;
     settled: boolean;
   }>({ link: null, attempted: false, settled: false });
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pendingScrollCancelRef.current?.();
+      pendingScrollCancelRef.current = null;
+      deepLinkRefreshRef.current = { link: null, attempted: false, settled: false };
+    };
+  }, []);
 
   const isSimple = uiMode === "simple";
   const showDevPanels = !isSimple || devToolsOpen;
@@ -468,11 +495,14 @@ export default function App() {
 
   const handleChatProjectsChanged = useCallback(
     (projectName?: string | null) => {
-      void fetchProjects(token)
+      const requestToken = token;
+      void fetchProjects(requestToken)
         .then((nextProjects) => {
+          if (!mountedRef.current || tokenRef.current !== requestToken) return;
           setProjects(nextProjects);
         })
         .catch((caught: unknown) => {
+          if (!mountedRef.current || tokenRef.current !== requestToken) return;
           handleChildAuthError(caught);
         });
       if (projectName && projectName === selectedRef.current) {
@@ -589,6 +619,17 @@ export default function App() {
     if (view !== "workspace") setLogTarget(null);
   }, [view]);
 
+  // 切换 token 或清空待处理深链时重置刷新状态，避免旧请求串扰后续跳转。
+  useEffect(() => {
+    deepLinkRefreshRef.current = { link: null, attempted: false, settled: false };
+  }, [token]);
+
+  useEffect(() => {
+    if (!pendingDeepLink) {
+      deepLinkRefreshRef.current = { link: null, attempted: false, settled: false };
+    }
+  }, [pendingDeepLink]);
+
   // 延迟深链路由：必须排在 useEffect([selected]) 与 useEffect([view]) 之后执行，
   // 确保工程/视图切换引起的清理 effect 完成后再设置目标日志/曲线/折叠态并滚动。
   useEffect(() => {
@@ -606,6 +647,7 @@ export default function App() {
       });
       return;
     }
+    deepLinkRefreshRef.current = { link: null, attempted: false, settled: false };
     if ((pendingDeepLink.subview === "synth" || pendingDeepLink.subview === "public_hub") && !isSimple) {
       setUiMode("simple");
       safeStorageSet(UI_MODE_KEY, "simple");
@@ -624,18 +666,29 @@ export default function App() {
       setView(pendingDeepLink.view);
       return;
     }
-    applyDeepLinkSideEffects(pendingDeepLink, {
-      isSimple,
-      targetProject: targetProject ?? selected,
-      setSynthWizardOpen,
-      setPublicHubOpen,
-      setRecommendDetailsOpen,
-      setLogTarget,
-      setLogEpoch,
-      setSeriesTarget,
-    });
+    pendingScrollCancelRef.current?.();
+    pendingScrollCancelRef.current =
+      applyDeepLinkSideEffects(pendingDeepLink, {
+        isSimple,
+        targetProject: targetProject ?? selected,
+        setSynthWizardOpen,
+        setPublicHubOpen,
+        setRecommendDetailsOpen,
+        setLogTarget,
+        setLogEpoch,
+        setSeriesTarget,
+      }) ?? null;
     setPendingDeepLink(null);
   }, [pendingDeepLink, projects, selected, view, isSimple, token, recordError]);
+
+  // 视图/工程/模式切换或卸载时取消尚未触发的深链滚动帧（不随 setPendingDeepLink(null) 误取消）。
+  useEffect(
+    () => () => {
+      pendingScrollCancelRef.current?.();
+      pendingScrollCancelRef.current = null;
+    },
+    [view, selected, isSimple],
+  );
 
   // 工程详情（Spec/actions）：只在工程变化或 detailTick 递增时拉取，不随任务轮询重拉。
   useEffect(() => {
@@ -2410,13 +2463,16 @@ export default function App() {
         return renderPlaygroundView();
       case "chat":
         return (
-          <ChatView
-            token={token}
-            simpleMode={isSimple}
-            onNavigateDeepLink={handleNavigateDeepLink}
-            onProjectsChanged={handleChatProjectsChanged}
-            onAuthError={handleChildAuthError}
-          />
+          <>
+            {renderTopFeedback()}
+            <ChatView
+              token={token}
+              simpleMode={isSimple}
+              onNavigateDeepLink={handleNavigateDeepLink}
+              onProjectsChanged={handleChatProjectsChanged}
+              onAuthError={handleChildAuthError}
+            />
+          </>
         );
       case "doctor":
         return (
