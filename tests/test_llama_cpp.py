@@ -425,3 +425,132 @@ def test_install_valid_fixture_archive_env_fallback_and_find_spec(
             ),
         )
     assert caught_sym.value.code == EXIT_CONFIG
+
+
+def test_validate_https_url_rejects_bad_port_empty_userinfo_fragment_and_controls() -> None:
+    """URL 校验应拒绝非数字端口、非 443 端口、空 userinfo/fragment 与控制/空白字符并退 10。"""
+    bad_urls = [
+        "https://github.com:abc/tool.zip",
+        "https://github.com:8443/tool.zip",
+        "https://@github.com/tool.zip",
+        "https://github.com/tool.zip#",
+        "https://github.com/tool.zip\t",
+        "https://github.com/tool zip",
+        "https://github.com/tool\x7f.zip",
+        "https://github.com/tool\x01.zip",
+    ]
+    for url in bad_urls:
+        with pytest.raises(FtwError) as caught:
+            llama_cpp._validate_https_url(url)
+        assert caught.value.code == EXIT_PREFLIGHT, url
+    assert llama_cpp._validate_https_url("https://github.com:443/tool.zip").endswith("tool.zip")
+
+
+def test_safe_extract_rejects_duplicate_and_case_colliding_zip_and_tar_entries(
+    tmp_path: Path,
+) -> None:
+    """ZIP 与 Tar 中的重名、大小写碰撞或文件/目录冲突路径均须退 10。"""
+    zip_cases = [
+        [
+            ("a.txt", b"1", stat.S_IFREG | 0o644),
+            ("a.txt", b"2", stat.S_IFREG | 0o644),
+        ],
+        [
+            ("llama-quantize", b"1", stat.S_IFREG | 0o755),
+            ("LLAMA-QUANTIZE", b"2", stat.S_IFREG | 0o755),
+        ],
+        [
+            ("dir/", b"", stat.S_IFDIR | 0o755),
+            ("DIR", b"file", stat.S_IFREG | 0o644),
+        ],
+        [
+            ("item", b"file", stat.S_IFREG | 0o644),
+            ("ITEM/sub.txt", b"sub", stat.S_IFREG | 0o644),
+        ],
+    ]
+    for idx, entries in enumerate(zip_cases):
+        arc = tmp_path / f"dup-{idx}.zip"
+        arc.write_bytes(_build_zip_bytes(entries))
+        with pytest.raises(FtwError) as caught:
+            llama_cpp.safe_extract_archive(arc, tmp_path / f"dup-zip-out-{idx}")
+        assert caught.value.code == EXIT_PREFLIGHT
+
+    tar_cases = [
+        [
+            ("foo.txt", b"1", tarfile.REGTYPE, ""),
+            ("foo.txt", b"2", tarfile.REGTYPE, ""),
+        ],
+        [
+            ("foo.txt", b"1", tarfile.REGTYPE, ""),
+            ("FOO.TXT", b"2", tarfile.REGTYPE, ""),
+        ],
+        [
+            ("foo", b"file", tarfile.REGTYPE, ""),
+            ("FOO/", b"", tarfile.DIRTYPE, ""),
+        ],
+    ]
+    for idx, entries in enumerate(tar_cases):
+        arc = tmp_path / f"dup-{idx}.tar.gz"
+        arc.write_bytes(_build_tar_gz_bytes(entries))
+        with pytest.raises(FtwError) as caught:
+            llama_cpp.safe_extract_archive(arc, tmp_path / f"dup-tar-out-{idx}")
+        assert caught.value.code == EXIT_PREFLIGHT
+
+
+def test_extract_tar_iterates_lazily_and_stops_at_member_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tar 解压不得调用 getmembers()，并在成员超过上限时立即中止遍历。"""
+    cap = 5
+    monkeypatch.setattr(llama_cpp, "MAX_ARCHIVE_MEMBERS", cap)
+    entries = [(f"f{i}.txt", b"x", tarfile.REGTYPE, "") for i in range(cap + 20)]
+    arc = tmp_path / "many.tar.gz"
+    arc.write_bytes(_build_tar_gz_bytes(entries))
+
+    def _forbid_getmembers(self: tarfile.TarFile) -> list[tarfile.TarInfo]:
+        raise AssertionError("getmembers() must not be called")
+
+    seen_names: list[str] = []
+    real_extract = llama_cpp._extract_tar_member
+
+    def _spy_extract(
+        tf: tarfile.TarFile, member: tarfile.TarInfo, dest_dir: Path, state: llama_cpp._ExtractState
+    ) -> Path | None:
+        seen_names.append(member.name)
+        return real_extract(tf, member, dest_dir, state)
+
+    monkeypatch.setattr(tarfile.TarFile, "getmembers", _forbid_getmembers)
+    monkeypatch.setattr(llama_cpp, "_extract_tar_member", _spy_extract)
+
+    with pytest.raises(FtwError) as caught:
+        llama_cpp.safe_extract_archive(arc, tmp_path / "many-out")
+    assert caught.value.code == EXIT_PREFLIGHT
+    assert len(seen_names) == cap + 1
+
+
+def test_swap_directory_cleans_up_regular_file_and_symlink_backups(tmp_path: Path) -> None:
+    """_swap_directory 替换普通文件或软链旧目标后不得残留 .backup-* 文件。"""
+    parent = tmp_path / "swap"
+    parent.mkdir()
+    target_file = parent / "target"
+    target_file.write_bytes(b"old-file")
+    staging_a = parent / "staging-a"
+    staging_a.mkdir()
+    (staging_a / "ok.txt").write_bytes(b"new-a")
+    llama_cpp._swap_directory(staging_a, target_file)
+    assert (target_file / "ok.txt").read_bytes() == b"new-a"
+    assert not list(parent.glob(".backup-*"))
+
+    outside = tmp_path / "outside-dir"
+    outside.mkdir()
+    target_link = parent / "link-target"
+    target_link.symlink_to(outside)
+    staging_b = parent / "staging-b"
+    staging_b.mkdir()
+    (staging_b / "ok.txt").write_bytes(b"new-b")
+    llama_cpp._swap_directory(staging_b, target_link)
+    assert not target_link.is_symlink()
+    assert (target_link / "ok.txt").read_bytes() == b"new-b"
+    assert outside.is_dir()
+    assert not list(parent.glob(".backup-*"))
+

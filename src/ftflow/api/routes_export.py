@@ -131,10 +131,7 @@ def _read_manifest_json(export_dir: Path, proj_dir: Path) -> dict[str, Any] | No
 
 
 def _is_cmd_json(rel_posix: str) -> bool:
-    return (
-        rel_posix == model_export.CMD_NAME
-        or PurePosixPath(rel_posix).name == model_export.CMD_NAME
-    )
+    return PurePosixPath(rel_posix).name.lower() == model_export.CMD_NAME.lower()
 
 
 def _safe_manifest_files(raw_files: Any) -> list[dict[str, Any]]:
@@ -228,7 +225,7 @@ def _resolve_export_download(
     allowed.add(model_export.MANIFEST_NAME)
     if (export_dir / model_export.MODELFILE_NAME).is_file():
         allowed.add(model_export.MODELFILE_NAME)
-    allowed.discard(model_export.CMD_NAME)
+    allowed = {entry for entry in allowed if not _is_cmd_json(entry)}
     if normalized not in allowed:
         raise HTTPException(status_code=404, detail=f"文件不在导出清单内：{normalized}")
     candidate = export_dir / normalized
@@ -404,16 +401,19 @@ def _dispatch_model_export(
     jobs.idempotency_bind(root, scope, key, job.id)
     return JSONResponse(
         status_code=202,
-        content={
-            "job": job.to_dict(),
-            "replayed": False,
-            "command": command,
-            "export_id": preview["export_id"],
-            "output_dir": preview["output_dir"],
-            "template": preview["template"],
-            "template_warning": preview.get("template_warning"),
-            "cli": command,
-        },
+        content=scrub_obj(
+            root,
+            {
+                "job": job.to_dict(),
+                "replayed": False,
+                "command": command,
+                "export_id": preview["export_id"],
+                "output_dir": preview["output_dir"],
+                "template": preview["template"],
+                "template_warning": preview.get("template_warning"),
+                "cli": command,
+            },
+        ),
     )
 
 
@@ -435,7 +435,7 @@ def _handle_model_export_post(
             )
         except FtwError as exc:
             return ftw_problem_response(root, request, exc)
-        return JSONResponse(status_code=200, content={**preview, "cli": command})
+        return JSONResponse(status_code=200, content=scrub_obj(root, {**preview, "cli": command}))
     return _dispatch_model_export(root, name, payload, opts, request)
 
 
@@ -455,7 +455,10 @@ def _register_model_export_routes(router: APIRouter, ctx: AppContext) -> None:
     def create_model_export(
         name: str, payload: ModelExportRequest, request: Request
     ) -> JSONResponse:
-        project_dir(ctx.root, name)
+        try:
+            _safe_proj_dir(ctx.root, name)
+        except FtwError as exc:
+            return ftw_problem_response(ctx.root, request, exc)
         return _handle_model_export_post(ctx.root, name, payload, request)
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/model/exports")

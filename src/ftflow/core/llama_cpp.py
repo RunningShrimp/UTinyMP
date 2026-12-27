@@ -25,7 +25,7 @@ import tarfile
 import tempfile
 import zipfile
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -100,6 +100,8 @@ class InstallOptions:
 class _ExtractState:
     total_bytes: int = 0
     members: int = 0
+    seen: set[str] = field(default_factory=set)
+    seen_dirs: set[str] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
@@ -146,17 +148,26 @@ def _validate_segment(value: str, label: str) -> str:
 
 
 def _validate_https_url(url: str) -> str:
-    if not url or any(ch in url for ch in ("\r", "\n", "\x00")):
+    if not url or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
         raise FtwError("下载地址为空或含非法控制字符", code=EXIT_PREFLIGHT, hint=OFFLINE_HINT)
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        raise FtwError(f"非法的下载地址：{url}", code=EXIT_PREFLIGHT, hint=OFFLINE_HINT) from exc
     host = (parsed.hostname or "").lower()
     if parsed.scheme.lower() != "https":
         raise FtwError(f"仅允许 HTTPS 下载地址：{url}", code=EXIT_PREFLIGHT, hint=OFFLINE_HINT)
-    if parsed.username or parsed.password or parsed.fragment:
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+        or "#" in url
+    ):
         raise FtwError(
             "下载地址禁止包含 userinfo 或 fragment", code=EXIT_PREFLIGHT, hint=OFFLINE_HINT
         )
-    if parsed.port not in (None, 443):
+    if port not in (None, 443):
         raise FtwError("下载地址仅允许默认 HTTPS 端口 443", code=EXIT_PREFLIGHT, hint=OFFLINE_HINT)
     if host not in ALLOWED_HOSTS:
         raise FtwError(
@@ -244,6 +255,28 @@ def _stream_to_file(src: Any, dest: Path, state: _ExtractState, mode: int) -> No
         raise
 
 
+def _register_entry(rel: Path, *, is_dir: bool, state: _ExtractState) -> None:
+    key = rel.as_posix().casefold()
+    if key in state.seen or (not is_dir and key in state.seen_dirs):
+        raise FtwError(
+            f"压缩包包含重复或大小写冲突路径：{rel.as_posix()}",
+            code=EXIT_PREFLIGHT,
+            hint=OFFLINE_HINT,
+        )
+    for parent in rel.parents:
+        if parent == Path("."):
+            continue
+        parent_key = parent.as_posix().casefold()
+        if parent_key in state.seen:
+            raise FtwError(
+                f"压缩包包含文件/目录冲突路径：{rel.as_posix()}",
+                code=EXIT_PREFLIGHT,
+                hint=OFFLINE_HINT,
+            )
+        state.seen_dirs.add(parent_key)
+    (state.seen_dirs if is_dir else state.seen).add(key)
+
+
 def _extract_zip_member(
     zf: zipfile.ZipFile, info: zipfile.ZipInfo, dest_dir: Path, state: _ExtractState
 ) -> Path | None:
@@ -262,7 +295,9 @@ def _extract_zip_member(
     if rel is None:
         return None
     target = paths.assert_no_symlink_chain(dest_dir / rel, dest_dir)
-    if info.is_dir() or stat.S_ISDIR(mode):
+    is_dir = info.is_dir() or stat.S_ISDIR(mode)
+    _register_entry(rel, is_dir=is_dir, state=state)
+    if is_dir:
         target.mkdir(parents=True, exist_ok=True)
         return None
     if info.file_size > MAX_ENTRY_BYTES:
@@ -300,7 +335,9 @@ def _extract_tar_member(
     if rel is None:
         return None
     target = paths.assert_no_symlink_chain(dest_dir / rel, dest_dir)
-    if member.isdir():
+    is_dir = member.isdir()
+    _register_entry(rel, is_dir=is_dir, state=state)
+    if is_dir:
         target.mkdir(parents=True, exist_ok=True)
         return None
     if member.size > MAX_ENTRY_BYTES:
@@ -331,7 +368,7 @@ def _extract_zip(archive_path: Path, dest_dir: Path, state: _ExtractState) -> li
 def _extract_tar(archive_path: Path, dest_dir: Path, state: _ExtractState) -> list[Path]:
     extracted: list[Path] = []
     with tarfile.open(archive_path, "r:*") as tf:
-        for member in tf.getmembers():
+        for member in tf:
             written = _extract_tar_member(tf, member, dest_dir, state)
             if written is not None:
                 extracted.append(written)
@@ -444,17 +481,24 @@ def _download_verified_file(url: str, dest_path: Path, spec: _DownloadSpec) -> N
 
 def _swap_directory(staging_final: Path, target_dir: Path) -> None:
     backup: Path | None = None
-    if target_dir.exists():
+    if target_dir.exists() or target_dir.is_symlink():
         backup = target_dir.parent / f".backup-{os.getpid()}-{os.urandom(4).hex()}"
         os.replace(target_dir, backup)
     try:
         os.replace(staging_final, target_dir)
     except BaseException:
-        if backup is not None and backup.exists() and not target_dir.exists():
+        if (
+            backup is not None
+            and (backup.exists() or backup.is_symlink())
+            and not (target_dir.exists() or target_dir.is_symlink())
+        ):
             os.replace(backup, target_dir)
         raise
     if backup is not None:
-        shutil.rmtree(backup, ignore_errors=True)
+        if backup.is_symlink() or not backup.is_dir():
+            backup.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 def _append_install_audit(root: Path, asset: ReleaseAsset) -> None:

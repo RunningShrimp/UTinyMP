@@ -361,3 +361,198 @@ def test_sweeps_routes_reject_traversal_and_symlinks(tmp_path: Path) -> None:
     assert client.get("/api/projects/demo/sweeps/deadbeef").status_code == 422
     assert client.get("/api/projects/demo/sweeps/not-hex!").status_code == 422
     assert client.get("/api/projects/demo/sweeps/..%2F..").status_code in (404, 422)
+
+
+def test_all_nine_export_routes_require_auth(tmp_path: Path) -> None:
+    """全部 9 条导出/验收/Sweep 路由在未携带有效 Bearer token 时必须返回 401。"""
+    root, _project, _client = _make_app(tmp_path)
+    anon = TestClient(create_app(root, token="secret-tok"))
+    cases = [
+        ("GET", "/api/llama-cpp/status"),
+        ("POST", "/api/llama-cpp/install"),
+        ("POST", "/api/projects/demo/model/exports"),
+        ("GET", "/api/projects/demo/model/exports"),
+        ("GET", "/api/projects/demo/model/exports/exp-001/files/model.gguf"),
+        ("POST", "/api/projects/demo/verify"),
+        ("GET", "/api/projects/demo/export/archive"),
+        ("GET", "/api/projects/demo/sweeps"),
+        ("GET", "/api/projects/demo/sweeps/0123abcd"),
+    ]
+    assert len(cases) == 9
+    for method, url in cases:
+        resp = anon.request(method, url, json={} if method == "POST" else None)
+        assert resp.status_code == 401, f"{method} {url} -> {resp.status_code}"
+
+
+def test_model_export_idempotency_replay_release_on_concurrent_and_scrub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POST /model/exports 支持幂等重放、并发退 17 释放键、软链工程拒写与响应脱敏。"""
+    from ftflow.core.errors import EXIT_CONCURRENT, FtwError
+
+    root, _project, client = _make_app(tmp_path)
+
+    # 1) dry_run 响应须脱敏工作区绝对路径
+    dry = client.post(
+        "/api/projects/demo/model/exports",
+        json={"format": "merged", "dry_run": True},
+    )
+    assert dry.status_code == 200
+    assert str(root.resolve()) not in dry.text
+    assert str(root) not in dry.text
+
+    def _fake_describe(
+        _root: Path, _name: str, *, options: model_export.ExportOptions
+    ) -> tuple[str, str, list[str], dict[str, Any]]:
+        return (
+            model_export.KIND_MODEL_EXPORT,
+            f"ftflow model export demo --format {options.fmt} --root {root}",
+            ["python", "-m", "ftflow.runtime.model_export_cli"],
+            {
+                "export_id": "exp-001-merged",
+                "output_dir": "artifacts/exports/exp-001-merged",
+                "template": "qwen",
+                "template_warning": None,
+                "commands": ["export"],
+            },
+        )
+
+    calls = 0
+
+    def _concurrent_then_ok(
+        ws_root: Path,
+        name: str,
+        kind: str,
+        command: str,
+        *,
+        argv: list[str] | None = None,
+        **_kw: Any,
+    ) -> jobs.Job:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise FtwError("busy", code=EXIT_CONCURRENT)
+        jid = jobs.next_id()
+        return jobs.create_job(
+            ws_root, jid, name, kind, command, f"state/logs/{jid}.log", argv=argv
+        )
+
+    monkeypatch.setattr(model_export, "describe_model_export", _fake_describe)
+    monkeypatch.setattr("ftflow.supervisor.service.start_detached", _concurrent_then_ok)
+
+    # 2) 首次遇 EXIT_CONCURRENT=17 返回 409 并释放幂等键，同键重试可成功（202），再次重放返回 200
+    first = client.post(
+        "/api/projects/demo/model/exports",
+        json={"format": "merged"},
+        headers={"Idempotency-Key": "exp-idem-1"},
+    )
+    assert first.status_code == 409
+    assert first.json()["code"] == EXIT_CONCURRENT
+
+    second = client.post(
+        "/api/projects/demo/model/exports",
+        json={"format": "merged"},
+        headers={"Idempotency-Key": "exp-idem-1"},
+    )
+    assert second.status_code == 202
+    assert second.json()["replayed"] is False
+    assert str(root) not in second.text
+    assert str(root.resolve()) not in second.text
+    job_id = second.json()["job"]["id"]
+
+    replay = client.post(
+        "/api/projects/demo/model/exports",
+        json={"format": "merged"},
+        headers={"Idempotency-Key": "exp-idem-1"},
+    )
+    assert replay.status_code == 200
+    assert replay.json()["replayed"] is True
+    assert replay.json()["job"]["id"] == job_id
+    assert calls == 2
+
+    # 3) 软链工程目录（指向外部 404 或内部兄弟工程 422）在认领幂等键之前即被拒绝
+    outside = tmp_path / "ext_proj"
+    outside.mkdir()
+    (outside / "project.yaml").write_text("name: symproj\n", encoding="utf-8")
+    (root / "projects" / "symproj").symlink_to(outside)
+    sym_resp = client.post(
+        "/api/projects/symproj/model/exports",
+        json={"format": "merged"},
+        headers={"Idempotency-Key": "sym-k"},
+    )
+    assert sym_resp.status_code == 404
+    found_sym, _ = jobs.idempotency_lookup(root, "model_export:symproj", "sym-k", fingerprint="any")
+    assert found_sym is False
+
+    (root / "projects" / "sym-in").symlink_to(root / "projects" / "demo")
+    sym_in_resp = client.post(
+        "/api/projects/sym-in/model/exports",
+        json={"format": "merged"},
+        headers={"Idempotency-Key": "sym-in-k"},
+    )
+    assert sym_in_resp.status_code == 422
+    found_in, _ = jobs.idempotency_lookup(
+        root, "model_export:sym-in", "sym-in-k", fingerprint="any"
+    )
+    assert found_in is False
+
+
+def test_case_insensitive_cmd_json_blocked_in_list_and_download(tmp_path: Path) -> None:
+    """CMD.JSON 与 sub/CMD.JSON 在列表过滤与文件下载中均须拦截（APFS 大小写安全）。"""
+    _root, project, client = _make_app(tmp_path)
+    exp_dir = project / "artifacts" / "exports" / "exp-001-merged"
+    (exp_dir / "sub").mkdir(parents=True)
+    (exp_dir / "weights.bin").write_bytes(b"ok")
+    (exp_dir / "CMD.JSON").write_text('{"secret": 1}', encoding="utf-8")
+    (exp_dir / "sub" / "CMD.JSON").write_text('{"secret": 2}', encoding="utf-8")
+    manifest = {
+        "base_model": "Qwen/Qwen2.5-0.5B-Instruct",
+        "adapter": "artifacts/adapters/exp-001",
+        "format": "merged",
+        "created_at": "2026-12-26T10:00:00+00:00",
+        "files": [
+            {"path": "weights.bin", "size": 2, "sha256": "abc"},
+            {"path": "CMD.JSON", "size": 13, "sha256": "def"},
+            {"path": "sub/CMD.JSON", "size": 13, "sha256": "ghi"},
+        ],
+    }
+    (exp_dir / "export_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    listed = client.get("/api/projects/demo/model/exports")
+    assert listed.status_code == 200
+    paths_listed = [f["path"] for f in listed.json()["exports"][0]["files"]]
+    assert paths_listed == ["weights.bin"]
+
+    for target in ("CMD.JSON", "sub/CMD.JSON", "cmd.json", "sub/cmd.json"):
+        resp = client.get(f"/api/projects/demo/model/exports/exp-001-merged/files/{target}")
+        assert resp.status_code in (403, 404, 422), target
+
+
+def test_sweep_routes_return_422_for_corrupt_nondict_or_oversized_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """损坏、非对象、超限 sweep.json 与超限 report.md 返回 422 而非 500；列表跳过坏记录。"""
+    _root, project, client = _make_app(tmp_path)
+    monkeypatch.setattr(sweep, "MAX_SUMMARY_BYTES", 64)
+    monkeypatch.setattr(sweep, "MAX_REPORT_BYTES", 32)
+
+    cases = {
+        "11111111": ("{broken json", "ok"),
+        "22222222": ("[1, 2, 3]", "ok"),
+        "33333333": ('{"k": "' + "a" * 80 + '"}', "ok"),
+        "44444444": ('{"key": "44444444"}', "r" * 40),
+    }
+    for key, (summary_text, report_text) in cases.items():
+        sw_dir = project / sweep.SWEEPS_DIR / key
+        sw_dir.mkdir(parents=True)
+        (sw_dir / "sweep.json").write_text(summary_text, encoding="utf-8")
+        (sw_dir / "report.md").write_text(report_text, encoding="utf-8")
+
+    listed = client.get("/api/projects/demo/sweeps")
+    assert listed.status_code == 200
+    assert [s["key"] for s in listed.json()["sweeps"]] == ["44444444"]
+
+    for key in cases:
+        resp = client.get(f"/api/projects/demo/sweeps/{key}")
+        assert resp.status_code == 422, f"{key} -> {resp.status_code}: {resp.text}"
+

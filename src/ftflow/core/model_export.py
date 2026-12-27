@@ -788,7 +788,12 @@ def _cleanup_intermediate_f16(plan: _ExportPlan) -> list[str]:
         return []
     final_gguf = plan.destination / f"model-{plan.quant}.gguf"
     f16_path = plan.destination / INTERMEDIATE_F16_NAME
-    if final_gguf.is_file() and final_gguf.stat().st_size > 0 and f16_path.is_file():
+    if (
+        final_gguf.is_file()
+        and final_gguf.stat().st_size > 0
+        and f16_path.is_file()
+        and not f16_path.is_symlink()
+    ):
         f16_path.unlink()
         return [INTERMEDIATE_F16_NAME]
     return []
@@ -899,7 +904,7 @@ def describe_model_export(
         options.quant,
     ]
     if options.adapter:
-        argv.extend(["--adapter", options.adapter])
+        argv.append(f"--adapter={options.adapter}")
     if options.ollama_name:
         argv.extend(["--ollama-name", options.ollama_name])
     if options.register:
@@ -908,7 +913,7 @@ def describe_model_export(
     if options.fmt in ("gguf", "ollama"):
         command += f" --quant {options.quant}"
     if options.adapter:
-        command += f" --adapter {options.adapter}"
+        command += f" --adapter={shlex.quote(options.adapter)}"
     if options.fmt == "ollama" and options.ollama_name:
         command += f" --ollama-name {options.ollama_name}"
     if options.fmt == "ollama" and options.register:

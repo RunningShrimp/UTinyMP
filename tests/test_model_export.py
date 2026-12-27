@@ -613,3 +613,52 @@ def test_darwin_mps_export_lock_omits_gpu_lock_without_changing_train(
     monkeypatch.setattr(runner.platform, "system", lambda: "Linux")
     assert runner.lock_resources("model.export", "demo", "all") == ("project-demo", "gpu-all")
 
+
+def test_gguf_quantize_failure_preserves_intermediate_f16_and_skips_symlink_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """量化失败时须保留 model-f16.gguf 以便排障，且清理逻辑拒绝删除符号链接。"""
+    root, _project = _make_project(tmp_path)
+    tools_dir = _write_fake_llama_cpp(tmp_path)
+    (tools_dir / "quantize_impl.py").write_text(
+        "import sys\nprint('quantize boom', file=sys.stderr)\nsys.exit(5)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(_write_fake_engine(tmp_path)))
+    monkeypatch.setenv("FTFLOW_LLAMA_CPP_DIR", str(tools_dir))
+    monkeypatch.setattr(llamafactory, "has_gpu", lambda: False)
+
+    with pytest.raises(FtwError) as caught:
+        model_export.export_model(root, "demo", fmt="gguf", quant="q4_k_m")
+    assert caught.value.code == EXIT_EXPORT
+    out_dir = _project / "artifacts" / "exports" / "exp-001-gguf-q4_k_m"
+    assert (out_dir / "model-f16.gguf").is_file()
+    assert not (out_dir / "model-q4_k_m.gguf").exists()
+
+    # 若 model-f16.gguf 被替换成符号链接，_cleanup_intermediate_f16 必须跳过 unlink
+    outside = tmp_path / "external-f16.gguf"
+    outside.write_bytes(b"keep-me")
+    sym_dir = tmp_path / "sym-export"
+    sym_dir.mkdir()
+    (sym_dir / "model-q4_k_m.gguf").write_bytes(b"quantized")
+    sym_f16 = sym_dir / "model-f16.gguf"
+    sym_f16.symlink_to(outside)
+    plan = model_export._build_plan(
+        root, "demo", model_export.ExportOptions(fmt="gguf", quant="q4_k_m", out_dir=tmp_path / "p")
+    )
+    sym_plan = model_export.replace(plan, destination=sym_dir)
+    assert model_export._cleanup_intermediate_f16(sym_plan) == []
+    assert sym_f16.is_symlink()
+    assert outside.read_bytes() == b"keep-me"
+
+
+def test_describe_model_export_uses_equals_form_for_adapter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """describe_model_export 在 argv 与 CLI 字符串中使用 --adapter=<val> 防止前导 '-' 误解析。"""
+    root, _project = _make_project(tmp_path)
+    monkeypatch.delenv("FTFLOW_LLAMAFACTORY", raising=False)
+    opts = model_export.ExportOptions(fmt="merged", adapter="exp-001", dry_run=True)
+    _kind, command, argv, _preview = model_export.describe_model_export(root, "demo", options=opts)
+    assert "--adapter=exp-001" in argv
+    assert "--adapter=exp-001" in command

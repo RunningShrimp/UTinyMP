@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 import time
@@ -40,6 +41,8 @@ RESULT_FILE = "result.json"
 REPORT_FILE = "report.md"
 COMMANDS_FILE = "cmd.json"
 SWEEP_KEY_RE = re.compile(r"^[0-9a-f]{8}$")
+MAX_SUMMARY_BYTES = 1 * 1024 * 1024
+MAX_REPORT_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -442,12 +445,41 @@ def _sweep_dir(project_dir: Path, key: str) -> Path:
     return target
 
 
+def _read_bounded_text(path: Path, max_bytes: int, *, errors: str = "strict") -> str:
+    try:
+        with path.open("rb") as handle:
+            if os.fstat(handle.fileno()).st_size > max_bytes:
+                raise FtwError(
+                    f"文件体积超过上限 {max_bytes} 字节：{path.name}",
+                    code=EXIT_CONFIG,
+                )
+            raw = handle.read(max_bytes + 1)
+    except OSError as exc:
+        raise FtwError(f"读取文件失败：{path.name}", code=EXIT_CONFIG) from exc
+    if len(raw) > max_bytes:
+        raise FtwError(
+            f"文件体积超过上限 {max_bytes} 字节：{path.name}",
+            code=EXIT_CONFIG,
+        )
+    try:
+        return raw.decode("utf-8", errors=errors)
+    except UnicodeDecodeError as exc:
+        raise FtwError(f"文件不是有效 UTF-8：{path.name}", code=EXIT_CONFIG) from exc
+
+
 def load_summary(project_dir: Path, key: str) -> dict[str, Any]:
     path = _sweep_dir(project_dir, key) / "sweep.json"
     paths.assert_no_symlink_chain(path, project_dir)
     if not path.is_file():
         raise FtwError(f"sweep 不存在：{key}", hint="先跑 ftflow sweep <name>")
-    return json.loads(path.read_text(encoding="utf-8"))
+    raw = _read_bounded_text(path, MAX_SUMMARY_BYTES)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise FtwError(f"sweep 摘要 JSON 损坏：{key}", code=EXIT_CONFIG) from exc
+    if not isinstance(data, dict):
+        raise FtwError(f"sweep 摘要格式非法：{key}", code=EXIT_CONFIG)
+    return data
 
 
 def load_report(project_dir: Path, key: str) -> str:
@@ -455,7 +487,7 @@ def load_report(project_dir: Path, key: str) -> str:
     paths.assert_no_symlink_chain(path, project_dir)
     if not path.is_file():
         return ""
-    return path.read_text(encoding="utf-8", errors="replace")
+    return _read_bounded_text(path, MAX_REPORT_BYTES, errors="replace")
 
 
 def list_sweeps(project_dir: Path) -> list[dict[str, Any]]:
