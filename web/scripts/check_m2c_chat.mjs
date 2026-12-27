@@ -10,6 +10,7 @@ import {
   MAX_CARD_LINKS,
   MAX_CHAT_CARDS,
   MAX_CHAT_LINKS,
+  MAX_CHAT_UPLOAD_FILENAME_CHARS,
   chatStateLabel,
   formatTargetOption,
   isTrainDeployApproval,
@@ -20,6 +21,7 @@ import {
   validateDeepLink,
   validateUploadCandidate,
 } from "../src/lib/m2c_helpers.ts";
+import { parseChatTarget } from "../src/lib/api.ts";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.resolve(SCRIPT_DIR, "..");
@@ -177,6 +179,7 @@ assert.equal(exportFromRe.test(helpersStripped), false, "m2c_helpers.ts 不得�
 // 2.1 constants
 assert.deepEqual([...ALLOWED_CHAT_UPLOAD_EXTENSIONS], [".jsonl", ".json", ".csv", ".xlsx"]);
 assert.equal(DEFAULT_MAX_CHAT_UPLOAD_BYTES, 100 * 1024 * 1024);
+assert.equal(MAX_CHAT_UPLOAD_FILENAME_CHARS, 255);
 assert.equal(MAX_CHAT_LINKS, 12);
 assert.equal(MAX_CHAT_CARDS, 8);
 assert.equal(MAX_CARD_ACTIONS, 8);
@@ -308,6 +311,11 @@ assert.equal(validateUploadCandidate("train.jsonl", 0).ok, false);
 assert.equal(validateUploadCandidate("train.jsonl", -5).ok, false);
 assert.equal(validateUploadCandidate("train.jsonl", Number.NaN).ok, false);
 assert.equal(validateUploadCandidate("train.jsonl", DEFAULT_MAX_CHAT_UPLOAD_BYTES + 1).ok, false);
+assert.deepEqual(validateUploadCandidate("a".repeat(249) + ".jsonl", 10), {
+  ok: true,
+  ext: ".jsonl",
+});
+assert.equal(validateUploadCandidate("a".repeat(250) + ".jsonl", 10).ok, false);
 
 // 2.6 shouldReopenStream
 assert.equal(shouldReopenStream("done"), true);
@@ -328,13 +336,32 @@ for (const protoKey of ["__proto__", "toString", "constructor", "hasOwnProperty"
 }
 
 // 2.8 isTrainDeployApproval
-assert.equal(isTrainDeployApproval("deploy", undefined), true);
+assert.equal(isTrainDeployApproval("deploy", undefined), false);
 assert.equal(isTrainDeployApproval("deploy", {}), true);
 assert.equal(isTrainDeployApproval("deploy", { action: "train" }), true);
 assert.equal(isTrainDeployApproval("deploy", { action: "eval" }), false);
 assert.equal(isTrainDeployApproval("deploy", { action: "export" }), false);
 assert.equal(isTrainDeployApproval("deploy", { action: "stop" }), false);
 assert.equal(isTrainDeployApproval("brief", { action: "train" }), false);
+
+// 2.8b parseChatTarget VRAM MiB -> GiB 映射与显式字段优先
+assert.equal(
+  parseChatTarget({ alias: "gpu1", hardware: { gpu_name: "RTX 4090", vram_total_mib: 24576 } })
+    ?.vram_gb,
+  24,
+);
+assert.equal(
+  parseChatTarget({ alias: "gpu1", vram_gb: 16, hardware: { vram_total_mib: 24576 } })?.vram_gb,
+  16,
+);
+assert.equal(
+  parseChatTarget({ alias: "gpu1", hardware: { vram_gb: 12, vram_total_mib: 24576 } })?.vram_gb,
+  12,
+);
+assert.equal(
+  parseChatTarget({ alias: "gpu1", hardware: { vram_total_mib: 0 } })?.vram_gb,
+  null,
+);
 
 // 2.9 formatTargetOption
 assert.equal(formatTargetOption({ alias: "local" }), "本机 (local)");
@@ -438,6 +465,32 @@ for (const anchor of [
 ]) {
   assert.ok(chatViewStripped.includes(anchor), `ChatView.tsx 缺少关键锚点：${anchor}`);
 }
+const onApprovalStart = chatViewStripped.indexOf("onApproval:");
+const onApprovalEnd = chatViewStripped.indexOf("onState:", onApprovalStart);
+assert.ok(onApprovalStart !== -1 && onApprovalEnd > onApprovalStart, "ChatView.tsx 应包含 onApproval 与 onState 回调");
+assert.ok(
+  chatViewStripped.slice(onApprovalStart, onApprovalEnd).includes("reload()"),
+  "ChatView.tsx onApproval 须调用 reload() 拉取审批详情与目标列表",
+);
+const useStagedStart = chatViewStripped.indexOf("const handleUseStagedPath =");
+const useStagedEnd = chatViewStripped.indexOf("const decisionOf =", useStagedStart);
+assert.ok(useStagedStart !== -1 && useStagedEnd > useStagedStart, "ChatView.tsx 应定义 handleUseStagedPath");
+const useStagedSlice = chatViewStripped.slice(useStagedStart, useStagedEnd);
+assert.ok(
+  useStagedSlice.includes("我已上传数据文件，暂存路径为：${stagingPath}"),
+  "ChatView.tsx handleUseStagedPath 须发送不含原始 filename 的暂存路径文案",
+);
+assert.equal(
+  useStagedSlice.includes("${filename}"),
+  false,
+  "ChatView.tsx handleUseStagedPath 不得插值原始 ${filename}",
+);
+const actionCardsStripped = scanJs(readWeb("src/components/ChatActionCards.tsx"));
+assert.ok(actionCardsStripped.includes("detailLoading"), "ChatActionCards.tsx 须包含 detailLoading 加载态守卫");
+assert.ok(
+  actionCardsStripped.includes("selectedTarget={payloadTarget}"),
+  "ChatActionCards.tsx DeployApprovalFooter 须透传 payloadTarget 而非伪造目标",
+);
 
 // 5. chat.ts 严格 1 处 EventSource 与守卫锚点
 const chatLibStripped = scanJs(readWeb("src/lib/chat.ts"));
@@ -460,11 +513,25 @@ for (const [fnName, needles] of [
 ]) {
   const start = apiSrc.indexOf(`function ${fnName}`);
   assert.ok(start !== -1, `api.ts 应定义 ${fnName}`);
-  const slice = apiSrc.slice(start, start + 1400);
+  const end = apiSrc.indexOf("\n}", start);
+  const slice = apiSrc.slice(start, end === -1 ? start + 2000 : end + 2);
   for (const needle of needles) {
     assert.ok(slice.includes(needle), `api.ts ${fnName} 缺少：${needle}`);
   }
 }
+const unsafeKeysDef = apiSrc.match(/const\s+UNSAFE_RECORD_KEYS\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/);
+assert.ok(unsafeKeysDef, "api.ts 须定义 UNSAFE_RECORD_KEYS");
+for (const badKey of ["__proto__", "constructor", "prototype"]) {
+  assert.ok(unsafeKeysDef[1].includes(`"${badKey}"`), `UNSAFE_RECORD_KEYS 须包含 ${badKey}`);
+}
+const getConvStart = apiSrc.indexOf("function getConversation");
+const getConvEnd = apiSrc.indexOf("\n}", getConvStart);
+const getConvSlice = apiSrc.slice(getConvStart, getConvEnd === -1 ? getConvStart + 2000 : getConvEnd + 2);
+assert.equal(
+  (getConvSlice.match(/UNSAFE_RECORD_KEYS\.has\(approvalId\)/g) ?? []).length,
+  2,
+  "api.ts getConversation 须在 approvals 与 approval_details 两个循环中跳过不安全键",
+);
 
 // 7. styles.css 非主题块零裸色值 & chat-m2c-* 100% 覆盖
 const cssClean = readWeb("src/styles.css").replace(/\/\*[\s\S]*?\*\//g, "");

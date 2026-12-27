@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { ApprovalDetail, ChatDecision, ChatTarget } from "../lib/api";
 import {
   chatStateLabel,
@@ -328,22 +328,23 @@ function DeployApprovalFooter(props: {
 export function DeployTargetApprovalCard(props: DeployTargetApprovalCardProps) {
   const { approvalId, kind, summary, status, detail, targets, busy = false, disabled = false, onDecide, onNavigateDeepLink } = props;
   const payload = detail?.payload;
+  const detailLoading = status === "pending" && detail === undefined;
   const isTrain = isTrainDeployApproval(kind, payload);
   const options = buildOrderedTargets(targets);
   const payloadTarget = readNonEmptyString(payload, "target");
   const defaultTarget = options.some((item) => item.alias === payloadTarget) ? payloadTarget : "local";
-  const [selectedTarget, setSelectedTarget] = useState(defaultTarget);
+  const [picked, setPicked] = useState<{ aid: string; alias: string } | null>(null);
+  const pickedValid = picked !== null && picked.aid === approvalId && options.some((item) => item.alias === picked.alias);
+  const selectedTarget = pickedValid ? picked.alias : defaultTarget;
   const project = readNonEmptyString(payload, "project");
-  const controlsDisabled = busy || disabled;
-
-  useEffect(() => { setSelectedTarget(defaultTarget); }, [approvalId, defaultTarget]);
-
+  const controlsDisabled = busy || disabled || detailLoading;
+  const approveLabel = detailLoading ? "加载审批详情…" : resolveApproveLabel(payload);
   return (
     <section className="chat-m2c-approval-card" aria-label="部署审批卡片">
       <div className="chat-m2c-card-head">
         <div className="chat-m2c-card-title-row">
           <ShieldCheckIcon size={15} />
-          <h4 className="chat-m2c-card-title">{resolveApproveLabel(payload)}</h4>
+          <h4 className="chat-m2c-card-title">{approveLabel}</h4>
         </div>
         <span className="chat-m2c-chip">{resolveApprovalStatusLabel(status)}</span>
       </div>
@@ -354,14 +355,14 @@ export function DeployTargetApprovalCard(props: DeployTargetApprovalCardProps) {
           options={options}
           value={selectedTarget}
           disabled={controlsDisabled}
-          onChange={setSelectedTarget}
+          onChange={(alias) => setPicked({ aid: approvalId, alias })}
         />
       ) : null}
       <PreflightCheckList items={parsePreflightItems(payload)} />
       <DeployApprovalFooter
         status={status}
-        approveLabel={resolveApproveLabel(payload)}
-        selectedTarget={payloadTarget || (isTrain ? selectedTarget : "")}
+        approveLabel={approveLabel}
+        selectedTarget={payloadTarget}
         disabled={controlsDisabled}
         onApprove={() => onDecide(approvalId, "approve", isTrain ? selectedTarget : undefined)}
         onReject={() => onDecide(approvalId, "reject")}

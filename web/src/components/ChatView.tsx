@@ -799,16 +799,19 @@ export default function ChatView({
   const mountedRef = useRef(true);
   const switchSeqRef = useRef(0);
   const sendingRef = useRef(false);
+  const creatingRef = useRef(false);
   const decisionBusyRef = useRef(false);
   const approvalKeys = useRef(new Map<string, string>());
   const lastEventSeqRef = useRef(0);
   const prevProjectRef = useRef<string | null>(null);
   const onProjectsChangedRef = useRef(onProjectsChanged);
   const onAuthErrorRef = useRef(onAuthError);
+  const tokenRef = useRef(token);
   const chatInputRef = useRef<HTMLInputElement | null>(null);
   const cid = conversation?.id ?? null;
   const cidRef = useRef<string | null>(cid);
   cidRef.current = cid;
+  tokenRef.current = token;
   onProjectsChangedRef.current = onProjectsChanged;
   onAuthErrorRef.current = onAuthError;
   // 最新会话状态给流 effect 判断「已终态不再订阅」用，避免把 state 放进依赖造成反复重连。
@@ -820,6 +823,7 @@ export default function ChatView({
     return () => {
       mountedRef.current = false;
       sendingRef.current = false;
+      creatingRef.current = false;
       decisionBusyRef.current = false;
     };
   }, []);
@@ -853,9 +857,10 @@ export default function ChatView({
   );
 
   const refreshRecent = useCallback(async (): Promise<void> => {
+    const reqToken = token;
     try {
-      const rows = await listConversations(token, 20);
-      if (mountedRef.current) setRecent(rows);
+      const rows = await listConversations(reqToken, 20);
+      if (mountedRef.current && tokenRef.current === reqToken) setRecent(rows);
     } catch (cause) {
       reportAuthError(cause, onAuthErrorRef.current);
       // 列表不可用不挡新建会话
@@ -866,8 +871,10 @@ export default function ChatView({
     async (id: string): Promise<void> => {
       const seq = (switchSeqRef.current += 1);
       sendingRef.current = false;
+      creatingRef.current = false;
       decisionBusyRef.current = false;
       setSending(false);
+      setCreating(false);
       setDecisionBusy(null);
       setRestoring(false);
       setError(null);
@@ -919,8 +926,10 @@ export default function ChatView({
     switchSeqRef.current += 1;
     approvalKeys.current.clear();
     sendingRef.current = false;
+    creatingRef.current = false;
     decisionBusyRef.current = false;
     setSending(false);
+    setCreating(false);
     setDecisionBusy(null);
     setRestoring(false);
     safeClearLastCid();
@@ -979,10 +988,12 @@ export default function ChatView({
           setMessages((prev) =>
             sortMessages([...prev.filter((m) => m.seq !== message.seq), message]),
           ),
-        onApproval: (message) =>
+        onApproval: (message) => {
           setMessages((prev) =>
             sortMessages([...prev.filter((m) => m.seq !== message.seq), message]),
-          ),
+          );
+          void reload();
+        },
         onState: (event) =>
           setConversation((prev) =>
             prev && prev.id === event.conversationId
@@ -1012,14 +1023,16 @@ export default function ChatView({
 
   const handleCreate = useCallback(
     async (text: string, title: string | null): Promise<boolean> => {
-      if (!text || creating) return false;
+      if (!text || creatingRef.current) return false;
       const seq = (switchSeqRef.current += 1);
       const isCurrent = (): boolean => mountedRef.current && switchSeqRef.current === seq;
+      creatingRef.current = true;
       sendingRef.current = false;
       decisionBusyRef.current = false;
       setSending(false);
       setDecisionBusy(null);
       setCreating(true);
+      setRestoring(false);
       setError(null);
       setNotice(null);
       try {
@@ -1045,10 +1058,13 @@ export default function ChatView({
         if (isCurrent()) setError(errorText(cause));
         return false;
       } finally {
-        if (mountedRef.current) setCreating(false);
+        if (switchSeqRef.current === seq) {
+          creatingRef.current = false;
+          if (mountedRef.current) setCreating(false);
+        }
       }
     },
-    [token, creating, applyDetail],
+    [token, applyDetail],
   );
 
   const sendText = useCallback(
@@ -1102,21 +1118,17 @@ export default function ChatView({
       decisionBusyRef.current = true;
       setDecisionBusy(approvalId);
       setError(null);
-      const key = approvalKeys.current.get(approvalId) ?? newIdempotencyKey();
-      approvalKeys.current.set(approvalId, key);
       const trimmedTarget = target?.trim() ?? "";
+      const decisionKey = `${approvalId}:${decision}:${trimmedTarget}`;
+      const key = approvalKeys.current.get(decisionKey) ?? newIdempotencyKey();
+      approvalKeys.current.set(decisionKey, key);
       try {
         const result = await decideApproval(
-          token,
-          requestedCid,
-          approvalId,
-          decision,
-          null,
-          key,
+          token, requestedCid, approvalId, decision, null, key,
           trimmedTarget ? { target: trimmedTarget } : undefined,
         );
         if (!isSameSession()) return;
-        approvalKeys.current.delete(approvalId);
+        approvalKeys.current.delete(decisionKey);
         setDecided((prev) => ({ ...prev, [approvalId]: normalizeDecision(result.status) }));
         setNotice(`审批 ${approvalId}：${decision === "approve" ? "已批准" : "已驳回"}`);
         void reload();
@@ -1124,7 +1136,7 @@ export default function ChatView({
         // 已决卡再点：409 码 32。同步回读详情拿到真实状态（如 expired/approved/rejected）。
         if (cause instanceof ApiError && cause.type === "urn:ftflow:error:approval-decided") {
           if (!isSameSession()) return;
-          approvalKeys.current.delete(approvalId);
+          approvalKeys.current.delete(decisionKey);
           setDecided((prev) => ({ ...prev, [approvalId]: "decided" }));
           setNotice("该审批已决策或已过期，未重复提交");
           void reload();
@@ -1174,10 +1186,10 @@ export default function ChatView({
     [onNavigateDeepLink],
   );
   const handleUseStagedPath = useCallback(
-    (stagingPath: string, filename: string) => {
+    (stagingPath: string) => {
       const requestedCid = cid;
       const reqSeq = switchSeqRef.current;
-      void sendText(`我已上传数据文件 ${filename}，暂存路径为：${stagingPath}`).then((ok) => {
+      void sendText(`我已上传数据文件，暂存路径为：${stagingPath}`).then((ok) => {
         if (
           ok &&
           mountedRef.current &&

@@ -2756,7 +2756,14 @@ export function parseChatTarget(raw: unknown): ChatTarget | null {
   const hw = readObject(obj, "hardware");
   const gpu =
     readString(obj, "gpu") ?? (hw ? readString(hw, "gpu_name") ?? readString(hw, "name") : null);
-  const rawVram = readNumber(obj, "vram_gb") ?? (hw ? readNumber(hw, "vram_gb") : null);
+  const rawVramGb = readNumber(obj, "vram_gb") ?? (hw ? readNumber(hw, "vram_gb") : null);
+  const rawVramMib = hw ? readNumber(hw, "vram_total_mib") : null;
+  const vramGb =
+    rawVramGb !== null && Number.isFinite(rawVramGb)
+      ? rawVramGb
+      : rawVramMib !== null && Number.isFinite(rawVramMib) && rawVramMib > 0
+        ? Math.round((rawVramMib / 1024) * 10) / 10
+        : null;
   const rawPort = readNumber(obj, "port");
   return {
     alias,
@@ -2766,7 +2773,7 @@ export function parseChatTarget(raw: unknown): ChatTarget | null {
     user: readString(obj, "user"),
     port: rawPort !== null && Number.isFinite(rawPort) ? rawPort : null,
     gpu,
-    vram_gb: rawVram !== null && Number.isFinite(rawVram) ? rawVram : null,
+    vram_gb: vramGb,
   };
 }
 
@@ -2823,6 +2830,8 @@ export async function createConversation(
   return { conversation, message };
 }
 
+const UNSAFE_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 /** 会话详情：conversation 行 + since_seq 之后的消息（M1 前端全量拉，sinceSeq 留增量口）。 */
 export async function getConversation(
   token: string,
@@ -2840,11 +2849,13 @@ export async function getConversation(
   const approvals: Record<string, string> = {};
   const rawApprovals = asObject(obj.approvals) ?? {};
   for (const [approvalId, status] of Object.entries(rawApprovals)) {
+    if (UNSAFE_RECORD_KEYS.has(approvalId)) continue;
     if (typeof status === "string") approvals[approvalId] = status;
   }
   const approvalDetails: Record<string, ApprovalDetail> = {};
   const rawDetails = asObject(obj.approval_details) ?? {};
   for (const [approvalId, rawDetail] of Object.entries(rawDetails)) {
+    if (UNSAFE_RECORD_KEYS.has(approvalId)) continue;
     const parsed = parseApprovalDetail(rawDetail);
     if (parsed !== null) approvalDetails[approvalId] = parsed;
   }

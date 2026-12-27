@@ -182,9 +182,9 @@ function applyDeepLinkSideEffects(
   deps: DeepLinkActionDeps,
 ): (() => void) | undefined {
   const { subview, job_id: jobId } = link;
-  if (subview === "synth") deps.setSynthWizardOpen(true);
-  else if (subview === "public_hub") deps.setPublicHubOpen(true);
-  else if (subview === "recommend") deps.setRecommendDetailsOpen(true);
+  if (subview === "synth" && deps.targetProject) deps.setSynthWizardOpen(true);
+  else if (subview === "public_hub" && deps.targetProject) deps.setPublicHubOpen(true);
+  else if (subview === "recommend" && deps.targetProject) deps.setRecommendDetailsOpen(true);
   else if (subview === "logs" && jobId && deps.targetProject) {
     deps.setLogTarget({ project: deps.targetProject, jobId });
     deps.setLogEpoch((epoch) => epoch + 1);
@@ -602,6 +602,7 @@ export default function App() {
     setDistillBusy(false);
     setRecommendDetailsOpen(false);
     setSynthWizardOpen(false);
+    setPublicHubOpen(false);
     prevActiveRef.current = { project: selected, active: false };
   }, [selected]);
 

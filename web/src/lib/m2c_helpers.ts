@@ -77,6 +77,7 @@ export type TargetOptionInput = {
 
 export const ALLOWED_CHAT_UPLOAD_EXTENSIONS = [".jsonl", ".json", ".csv", ".xlsx"] as const;
 export const DEFAULT_MAX_CHAT_UPLOAD_BYTES = 100 * 1024 * 1024;
+export const MAX_CHAT_UPLOAD_FILENAME_CHARS = 255;
 export const MAX_CHAT_LINKS = 12;
 export const MAX_CHAT_CARDS = 8;
 export const MAX_CARD_ACTIONS = 8;
@@ -338,6 +339,9 @@ export function validateUploadCandidate(
   if (!trimmed || trimmed === "." || trimmed === "..") {
     return { ok: false, reason: "文件名不能为空" };
   }
+  if (trimmed.length > MAX_CHAT_UPLOAD_FILENAME_CHARS) {
+    return { ok: false, reason: "文件名过长（最多 255 个字符）" };
+  }
   if (
     fileName.includes("..") ||
     fileName.includes("/") ||
@@ -382,7 +386,7 @@ export function isTrainDeployApproval(
   payload: Readonly<Record<string, unknown>> | undefined,
 ): boolean {
   if (kind !== "deploy") return false;
-  if (!payload) return true;
+  if (!payload) return false;
   const action = payload.action;
   return action === undefined || action === null || action === "" || action === "train";
 }
