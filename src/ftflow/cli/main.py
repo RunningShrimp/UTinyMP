@@ -24,7 +24,7 @@ import yaml
 from ftflow import __version__
 from ftflow.adapters import container
 from ftflow.agent import apply as apply_module
-from ftflow.agent import planner
+from ftflow.agent import planner, tools
 from ftflow.agent.collect import INPUT_MANIFEST, SOURCE_DIR, collect_sources
 from ftflow.agent.proposals import (
     CLEANING_DIFF,
@@ -2673,6 +2673,47 @@ def _terminal_refs_for_planner(_root: Path, job: jobs.Job) -> list[str]:
     return service.terminal_refs(job, job.status)
 
 
+def _hardware_summary(alias: str) -> dict[str, Any] | None:
+    try:
+        cached = hardware.load_cached(alias)
+    except Exception:
+        return None
+    if cached is None:
+        return None
+    return {
+        "accelerator": cached.accelerator,
+        "gpu_name": cached.gpu_name,
+        "gpu_count": cached.gpu_count,
+        "vram_total_mib": cached.vram_total_mib,
+        "memory_gb": cached.memory_gb,
+        "stale": cached.stale,
+    }
+
+
+def _list_targets_for_tools(ws_root: Path) -> list[dict[str, Any]]:
+    """枚举远端目标（剥离私钥路径 key，并附带缓存硬件摘要）。"""
+    rows: list[dict[str, Any]] = []
+    for alias, record in sorted(remote.list_remotes(ws_root).items()):
+        public = dict(record)
+        public.pop("key", None)
+        entry: dict[str, Any] = {"alias": alias, "kind": "remote", **public}
+        hw = _hardware_summary(alias)
+        if hw is not None:
+            entry["hardware"] = hw
+        rows.append(entry)
+    return rows
+
+
+def _remote_preflight_adapter(
+    ws_root: Path, project: str, target: str
+) -> list[dict[str, Any]]:
+    """远端部署预检适配器：把 Check 对象序列化为字典列表。"""
+    return [
+        {"code": check.code, "ok": check.ok, "message": check.message, "hint": check.hint}
+        for check in orchestrate.preflight_deploy(ws_root, project, target)
+    ]
+
+
 def _chat_runtime(root: Path) -> tuple[planner.ChatBackend, dict[str, Any]]:
     """chat 域组合根：真 Executors + 按环境构建 backend + 终态监听器 once-guard。"""
     orchestrate.register_local_executor(service.start_detached)
@@ -2683,8 +2724,12 @@ def _chat_runtime(root: Path) -> tuple[planner.ChatBackend, dict[str, Any]]:
         dispatch_train=dispatch.dispatch_train,
         dispatch_stop=dispatch.stop_remote,
     )
+    executors_map = dict(executors.as_mapping())
+    executors_map.setdefault(tools.EXEC_LIST_TARGETS, _list_targets_for_tools)
+    executors_map.setdefault(tools.EXEC_PREFLIGHT_REMOTE, _remote_preflight_adapter)
+    chat.register_remote_deploy_preflight(_remote_preflight_adapter)
     _register_chat_job_listener()
-    return planner.build_backend_for_workspace(root), executors.as_mapping()
+    return planner.build_backend_for_workspace(root), executors_map
 
 
 def _conversation_summary(conversation: chat.Conversation) -> dict[str, Any]:

@@ -25,6 +25,9 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import re
+import tempfile
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -33,16 +36,31 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, Field, StrictBool, StringConstraints, ValidationError
 
 from ftflow.agent import apply as apply_module
 from ftflow.agent import code_proposals as code_proposals_module
 from ftflow.agent import collect as collect_module
 from ftflow.agent import proposals as proposals_module
 from ftflow.agent import search as search_module
-from ftflow.core import audit, jobs, logs, profile, runner, spec, workspace
+from ftflow.core import (
+    audit,
+    generator,
+    hardware,
+    jobs,
+    lifecycle,
+    locks,
+    logs,
+    model_export,
+    paths,
+    profile,
+    runner,
+    selector,
+    spec,
+    workspace,
+)
 from ftflow.core.chat import Finding, FindingEvidence
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_PARSE, FtwError
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_LEAK, EXIT_PARSE, FtwError
 from ftflow.core.runner import MetricSource, job_metrics
 
 # --- 工具名（注册表键的唯一定义处，planner 按此处常量调用） -------------------
@@ -67,20 +85,30 @@ TOOL_DATA_PROFILE = "data.profile"
 TOOL_DATA_SPLIT_PROPOSE = "data.split.propose"
 TOOL_DATA_APPLY = "data.apply"
 TOOL_AUDIT_RUN = "audit.run"
+# M2-C 对话助手与卡片扩展（ADR-0031 D4）
+TOOL_SELECTOR_RECOMMEND = "selector.recommend"
+TOOL_TARGET_LIST = "target.list"
+TOOL_EVAL_RUN = "eval.run"
+TOOL_MODEL_EXPORT = "model.export"
+TOOL_PLAYGROUND_STATUS = "playground.status"
 
 # --- 注入执行器的映射键（Executors dataclass 的 as_mapping 产物，T-M1-12） ------
-# agent 层不 import supervisor/deploy（分层 grep 门禁）：四个执行体由 api/cli
+# agent 层不 import supervisor/deploy（分层 grep 门禁）：执行体由 api/cli
 # 组合根构造并注入，planner/tools 只见键名与被注入的值。
 EXEC_START_DETACHED = "start_detached"      # supervisor.service.start_detached
 EXEC_STOP_JOB = "stop_job"                  # supervisor.service.stop_job
 EXEC_DISPATCH_TRAIN = "dispatch_train"      # deploy.dispatch.dispatch_train
 EXEC_DISPATCH_STOP = "dispatch_stop"        # deploy.dispatch.stop_remote
+EXEC_LIST_TARGETS = "list_targets"          # deploy.remote.list_remotes（剥离 key）
+EXEC_PREFLIGHT_REMOTE = "preflight_remote"  # deploy.orchestrate.preflight_deploy
 EXEC_APPROVAL = "_approval"                 # run_tool 透传给条件审批工具（如 data.collect）的上下文
 EXECUTOR_KEYS: tuple[str, ...] = (
     EXEC_START_DETACHED,
     EXEC_STOP_JOB,
     EXEC_DISPATCH_TRAIN,
     EXEC_DISPATCH_STOP,
+    EXEC_LIST_TARGETS,
+    EXEC_PREFLIGHT_REMOTE,
 )
 
 # 09 §4 参数约束：CID=会话 id、NAME=工程名（复用 workspace 同一常量）、KEY=幂等键。
@@ -89,6 +117,7 @@ PROJECT_NAME = workspace.PROJECT_NAME_PATTERN.pattern
 KEY = Annotated[str, StringConstraints(min_length=1, max_length=64)]
 USER_INPUT_MAX = 8000  # 与 09 §2 text 上限同源
 JOB_ID = Annotated[str, StringConstraints(min_length=1, max_length=64)]
+_TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 # 诊断只读约定：supervisor/recovery.RECOVERY_FILE 的落盘文件名（不 import supervisor，
 # 只按落盘路径读）；§3.5 #5 自动重试 ≤2 次，用尽即需要审批介入。
@@ -347,6 +376,47 @@ class AuditRunParams(BaseModel):
     threshold: float = Field(default=0.8, ge=0.0, le=1.0)
 
 
+class SelectorRecommendParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    target: str = "local"
+    apply: bool = False
+    allow_model_override: bool = False
+
+
+class TargetListParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    include_local: bool = True
+
+
+class EvalRunParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    adapter: str = ""
+    max_new_tokens: int = Field(default=256, ge=1, le=4096)
+    idempotency_key: KEY
+
+
+class ModelExportParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+    fmt: Literal["merged", "gguf", "ollama"] = "merged"
+    quant: Literal["q4_k_m", "q8_0", "f16"] = "q4_k_m"
+    adapter: str = ""
+    dry_run: StrictBool = False
+    idempotency_key: str = Field(default="", max_length=64)
+
+
+class PlaygroundStatusParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+
+
 ToolHandler = Callable[..., dict[str, Any]]  # 参数型 handler 各自收窄，注册表层放宽到 ...
 ApprovalLike = Mapping[str, Any] | object | None
 
@@ -414,9 +484,60 @@ def _approval_view(approval: ApprovalLike) -> tuple[str | None, str | None, Mapp
     return (str(status) if status is not None else None), kind_text, payload
 
 
-def _require_approval(registry_spec: ToolSpec, approval: ApprovalLike) -> None:
+def _validate_target_alias(raw: str) -> str:
+    """校验目标别名：禁路径穿越、分隔符与控制字符。"""
+    if (
+        not raw
+        or raw != raw.strip()
+        or raw in {".", ".."}
+        or ".." in raw
+        or "/" in raw
+        or "\\" in raw
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+        or not _TARGET_ALIAS_RE.fullmatch(raw)
+    ):
+        raise ToolParamError(
+            f"目标别名不合法：{raw!r}",
+            errors=[
+                {
+                    "loc": "/target",
+                    "message": "只允许字母、数字、点、下划线、连字符，禁止 ..、分隔符或控制字符",
+                }
+            ],
+            hint="传 'local' 或已登记的远端别名",
+        )
+    return raw
+
+
+def _check_deploy_action(tool_name: str, payload: Mapping[str, Any]) -> None:
+    """校验 kind=deploy 卡片的 payload.action 与工具语义严格匹配。"""
+    action = payload.get("action")
+    if tool_name == TOOL_TRAIN_DEPLOY and action not in (None, "", "train"):
+        raise FtwError(
+            f"审批载荷不符：action={action!r} 的卡片不能用于 train.deploy 起训",
+            code=EXIT_APPROVAL,
+            hint="请使用起训审批卡片执行 train.deploy",
+        )
+    required = {
+        TOOL_TRAIN_STOP: "stop",
+        TOOL_EVAL_RUN: "eval",
+        TOOL_MODEL_EXPORT: "export",
+    }.get(tool_name)
+    if required is not None and action != required:
+        raise FtwError(
+            f"审批载荷不符：{tool_name} 必须持已批准的 kind=deploy 且 action={required} 卡片",
+            code=EXIT_APPROVAL,
+            hint=f"请先发起对应请求并批准 action={required} 的卡片",
+        )
+
+
+def _require_approval(
+    registry_spec: ToolSpec, approval: ApprovalLike, params: Any = None
+) -> None:
     """档位门禁：L3 必须 approved（R4）；声明了 approval_kind 的还要 kind 与动作语义匹配。"""
     if registry_spec.tier != "L3":
+        return
+    if registry_spec.name == TOOL_MODEL_EXPORT and getattr(params, "dry_run", False) is True:
         return
     status, kind, payload = _approval_view(approval)
     if status != "approved":
@@ -425,27 +546,14 @@ def _require_approval(registry_spec: ToolSpec, approval: ApprovalLike) -> None:
             code=EXIT_APPROVAL,
             hint="先在会话审批卡片批准（09 §3），再由 planner 持卡调用",
         )
-    if registry_spec.approval_kind is not None:
-        if kind != registry_spec.approval_kind:
-            raise FtwError(
-                f"审批种类不符：{registry_spec.name} 需要 kind={registry_spec.approval_kind}，"
-                f"得到 {kind}",
-                code=EXIT_APPROVAL,
-                hint="审批 kind 枚举见 09 §1 approvals.kind CHECK",
-            )
-    if registry_spec.name == TOOL_TRAIN_STOP:
-        if kind != "deploy" or payload.get("action") != "stop":
-            raise FtwError(
-                "审批载荷不符：train.stop 必须持已批准的 kind=deploy 且 action=stop 停止卡片",
-                code=EXIT_APPROVAL,
-                hint="请先发起停止请求并批准停止卡片（不能用简报/普通部署卡误停训练）",
-            )
-    elif registry_spec.name == TOOL_TRAIN_DEPLOY and payload.get("action") == "stop":
+    if registry_spec.approval_kind is not None and kind != registry_spec.approval_kind:
         raise FtwError(
-            "审批载荷不符：停止卡片（action=stop）不能用于 train.deploy 起训",
+            f"审批种类不符：{registry_spec.name} 需要 kind={registry_spec.approval_kind}，"
+            f"得到 {kind}",
             code=EXIT_APPROVAL,
-            hint="请使用起训审批卡片执行 train.deploy",
+            hint="审批 kind 枚举见 09 §1 approvals.kind CHECK",
         )
+    _check_deploy_action(registry_spec.name, payload)
 
 
 def _planner_module() -> Any:
@@ -483,7 +591,7 @@ def run_tool(
             f"未注册的工具：{name}", hint="工具清单见 agent/tools.py 的 TOOL_REGISTRY（09 §4）"
         )
     params = validate_tool_params(registry_spec, params_dict)
-    _require_approval(registry_spec, approval)
+    _require_approval(registry_spec, approval, params)
     if registry_spec.handler is None:
         raise FtwError(
             f"工具 {name} 本里程碑未实现（注册表占位，档位校验已通过）",
@@ -774,18 +882,58 @@ def _generated_files(project_dir: Path) -> list[str]:
     )
 
 
+def _extract_codegen_options(raw_spec: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """从 Spec 映射提取可选 method 与已校验 target。"""
+    method: str | None = None
+    target: str | None = None
+    training = raw_spec.get("training")
+    if isinstance(training, Mapping):
+        steps = training.get("steps")
+        if isinstance(steps, list) and steps and isinstance(steps[0], Mapping):
+            raw_method = steps[0].get("method")
+            if isinstance(raw_method, str) and raw_method.strip():
+                method = raw_method.strip()
+        raw_target = training.get("target")
+        if raw_target is not None:
+            if not isinstance(raw_target, str):
+                raise ToolParamError(
+                    "spec.training.target 必须是字符串",
+                    errors=[{"loc": "/spec/training/target", "message": "必须是字符串"}],
+                )
+            target = _validate_target_alias(raw_target) if raw_target != "" else None
+    return method, target
+
+
+def _create_project_from_spec(
+    workspace_root: Path, params: CodeGenerateParams, method: str | None, target: str | None
+) -> None:
+    metadata = params.spec.get("metadata")
+    model = params.spec.get("model")
+    task = params.spec.get("task")
+    goal = str(metadata.get("goal") or "") or None if isinstance(metadata, Mapping) else None
+    model_id = str(model.get("id") or "") or None if isinstance(model, Mapping) else None
+    brief = task.get("brief") if isinstance(task, Mapping) else None
+    workspace.new_project(
+        workspace_root,
+        params.project,
+        goal,
+        model_id,
+        options=workspace.NewProjectOptions(
+            brief=dict(brief) if isinstance(brief, Mapping) and brief else None,
+            method=method,
+            auto_method=(method is None),
+            target=target,
+        ),
+    )
+
+
 def _code_generate(
     root: Path | None, params: CodeGenerateParams, executors: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """工程生成（staging 链第①步的独立调用形态；M1 由 kind=brief 审批覆盖，09 §4）。
-
-    - 工程不存在 → workspace.new_project（模板 + git init，G 契约）；幂等键占位，
-      同键重放返回同一结果，不重新生成；
-    - 工程已存在 → created=False，不动任何文件（08 §4：重生成 plan_regeneration
-      M1 不接）；changed 恒为空表。
-    """
+    """工程生成（staging 链第①步；M1 由 kind=brief 审批覆盖，09 §4）。"""
     del executors  # 纯 core 调用，不需要注入执行体
     workspace_root = _require_root(root, TOOL_CODE_GENERATE)
+    method, target = _extract_codegen_options(params.spec)
     project_dir = workspace_root / "projects" / params.project
     diff_ref = f"projects/{params.project}/project.yaml"
     scope = f"codegen:{params.project}"
@@ -794,7 +942,6 @@ def _code_generate(
         workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
     )
     if claimed and not project_dir.is_dir():
-        # 键在而工程没了（被手工清理）：释放键允许重跑，不留在「永远重放」状态
         jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
         claimed = False
     if claimed or project_dir.is_dir():
@@ -805,23 +952,7 @@ def _code_generate(
             "unchanged": _generated_files(project_dir),
             "diff_ref": diff_ref,
         }
-    metadata = params.spec.get("metadata")
-    model = params.spec.get("model")
-    task = params.spec.get("task")
-    goal = str(metadata.get("goal") or "") or None if isinstance(metadata, Mapping) else None
-    model_id = str(model.get("id") or "") or None if isinstance(model, Mapping) else None
-    brief = task.get("brief") if isinstance(task, Mapping) else None
-    # 简报写进工程 Spec（/task/brief，ADR-0015 + T-M1-19 验收）；形状由
-    # load_project 的 TaskBrief 校验兜底，非法映射会在生成时报错。
-    workspace.new_project(
-        workspace_root,
-        params.project,
-        goal,
-        model_id,
-        options=workspace.NewProjectOptions(
-            brief=dict(brief) if isinstance(brief, Mapping) and brief else None
-        ),
-    )
+    _create_project_from_spec(workspace_root, params, method, target)
     jobs.idempotency_claim(
         workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
     )
@@ -1484,6 +1615,423 @@ def _audit_run(
     }
 
 
+# --- M2-C 扩展工具（ADR-0031 D4）：选型 / 目标 / 评测 / 导出 / 试聊 ------------
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """同目录临时文件 + fsync + os.replace 原子落盘，失败时清理临时文件。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", text=True
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _change_entry(loc: str, old: Any, new: Any) -> dict[str, Any]:
+    return {"loc": loc, "old": old, "new": new, "changed": old != new}
+
+
+def _apply_step_updates(
+    training_raw: dict[str, Any], project: spec.Project, choice: selector.Choice
+) -> list[dict[str, Any]]:
+    step = project.training.steps[0]
+    hyper = choice.hyperparams
+    steps_raw = training_raw.setdefault("steps", [{}])
+    step_raw = dict(steps_raw[0]) if isinstance(steps_raw[0], Mapping) else {}
+    changes = [
+        _change_entry("/training/steps/0/precision", step.precision, choice.precision),
+        _change_entry("/training/steps/0/method", step.method, choice.method),
+    ]
+    step_raw.update({"method": choice.method, "precision": choice.precision})
+    if hyper.rank is not None:
+        step_raw["lora"] = {
+            "rank": hyper.rank,
+            "alpha": hyper.alpha,
+            "target_modules": "all_linear",
+        }
+        changes.extend(
+            [
+                _change_entry("/training/steps/0/lora/rank", step.lora.rank, hyper.rank),
+                _change_entry("/training/steps/0/lora/alpha", step.lora.alpha, hyper.alpha),
+                _change_entry(
+                    "/training/steps/0/lora/target_modules",
+                    step.lora.target_modules,
+                    "all_linear",
+                ),
+            ]
+        )
+    steps_raw[0] = step_raw
+    return changes
+
+
+def _apply_hyper_updates(
+    training_raw: dict[str, Any], project: spec.Project, choice: selector.Choice
+) -> list[dict[str, Any]]:
+    hyper = choice.hyperparams
+    efficiency = {
+        "liger": hyper.efficiency.liger,
+        "flash_attn": hyper.efficiency.flash_attn,
+        "packing": hyper.efficiency.packing,
+        "offload_optimizer": hyper.efficiency.offload_optimizer,
+    }
+    training_raw["efficiency"] = efficiency
+    changes = [
+        _change_entry(
+            f"/training/efficiency/{key}", getattr(project.training.efficiency, key), val
+        )
+        for key, val in efficiency.items()
+    ]
+    rec_hyper = {
+        "lr": hyper.lr,
+        "epochs": hyper.epochs,
+        "batch_size": hyper.bs,
+        "grad_accum": hyper.grad_accum,
+        "scheduler": hyper.scheduler,
+        "warmup_ratio": hyper.warmup_ratio,
+    }
+    hyper_raw = dict(training_raw.get("hyperparameters") or {})
+    hyper_raw.update(rec_hyper)
+    training_raw["hyperparameters"] = hyper_raw
+    changes.extend(
+        _change_entry(
+            f"/training/hyperparameters/{key}", project.training.hyperparameters.get(key), val
+        )
+        for key, val in rec_hyper.items()
+    )
+    opts_raw = dict(training_raw.get("backend_options") or {})
+    changes.append(
+        _change_entry(
+            "/training/backend_options/cutoff_len", opts_raw.get("cutoff_len"), hyper.cutoff_len
+        )
+    )
+    opts_raw["cutoff_len"] = hyper.cutoff_len
+    training_raw["backend_options"] = opts_raw
+    return changes
+
+
+def _build_recommended_spec(
+    project: spec.Project,
+    raw: dict[str, Any],
+    choice: selector.Choice,
+    params: SelectorRecommendParams,
+) -> tuple[selector.Choice, dict[str, Any], list[dict[str, Any]]]:
+    keep_model = not params.allow_model_override and bool(project.model.id)
+    effective = choice.model_copy(update={"model": project.model.id}) if keep_model else choice
+    updated_raw = deepcopy(raw)
+    changes = [_change_entry("/model/id", project.model.id, effective.model)]
+    model_raw = dict(updated_raw.get("model") or {})
+    model_raw["id"] = effective.model
+    updated_raw["model"] = model_raw
+    training_raw = updated_raw.setdefault("training", {})
+    changes.extend(_apply_step_updates(training_raw, project, effective))
+    changes.extend(_apply_hyper_updates(training_raw, project, effective))
+    changes.append(_change_entry("/training/target", project.training.target, params.target))
+    training_raw["target"] = params.target
+    return effective, updated_raw, [item for item in changes if item["changed"]]
+
+
+def _apply_selector_choice(
+    workspace_root: Path,
+    project_dir: Path,
+    choice: selector.Choice,
+    params: SelectorRecommendParams,
+) -> dict[str, Any]:
+    project_yaml = project_dir / "project.yaml"
+    paths.assert_no_symlink_chain(project_yaml, workspace_root)
+    with locks.acquire(workspace_root, (f"edit:{params.project}",)):
+        paths.assert_no_symlink_chain(project_yaml, workspace_root)
+        raw = _load_project_mapping(workspace_root, params.project)
+        project, errors = spec.load_project(project_yaml)
+        if errors:
+            raise FtwError(f"工程 Spec 校验不过：{errors[0]}", code=EXIT_CONFIG)
+        effective, updated_raw, changes = _build_recommended_spec(project, raw, choice, params)
+        spec_errors = spec.validate_mapping(updated_raw)
+        if spec_errors:
+            raise FtwError(
+                f"改动落不进 Spec：{spec_errors[0].message}",
+                code=EXIT_CONFIG,
+                hint=f"位置 {spec_errors[0].loc}",
+            )
+        _atomic_write_text(
+            project_yaml, yaml.safe_dump(updated_raw, allow_unicode=True, sort_keys=False)
+        )
+    audit_ref = lifecycle.append_project_audit(
+        workspace_root,
+        params.project,
+        {
+            "action": "selector.recommend.apply",
+            "actor": "agent",
+            "target": params.target,
+            "model_id": effective.model,
+            "model_overridden": effective.model != project.model.id,
+            "method": effective.method,
+            "precision": effective.precision,
+            "changes": changes,
+        },
+    )
+    return {
+        "choice": effective.model_dump(mode="json"),
+        "spec_diff": {"path": "project.yaml", "changes": changes},
+        "audit_ref": audit_ref,
+    }
+
+
+def _selector_recommend(
+    root: Path | None, params: SelectorRecommendParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """selector.recommend（L2）：仅 local 采硬件画像并按需原子改写 Spec。"""
+    del executors  # 不调用 EXEC_PREFLIGHT_REMOTE（其返回 Check 列表而非 HardwareProfile）
+    target = _validate_target_alias(params.target)
+    workspace_root = _require_root(root, TOOL_SELECTOR_RECOMMEND)
+    project_dir = _require_project_dir(root, params.project, TOOL_SELECTOR_RECOMMEND)
+    base: dict[str, Any] = {
+        "project": params.project,
+        "target": target,
+        "feasible": None,
+        "applied": False,
+        "choices": [],
+        "warnings": [],
+        "warning": None,
+    }
+    if target != "local":
+        base["warning"] = "远端目标暂未注入硬件画像执行器，已跳过自动改写 project.yaml"
+        return base
+    hw_profile = hardware.profile("local", workspace_root)
+    recommendation = generator.project_recommendation(project_dir, hw_profile)
+    warnings = [item.model_dump(mode="json") for item in recommendation.warnings]
+    base["warnings"] = warnings
+    if not recommendation.choices:
+        base["feasible"] = False
+        base["warning"] = (
+            warnings[0]["message"] if warnings else "当前硬件无可推荐方案，已跳过改写 project.yaml"
+        )
+        return base
+    base["feasible"] = True
+    base["warning"] = warnings[0]["message"] if warnings else None
+    if not params.apply:
+        base["choices"] = [item.model_dump(mode="json") for item in recommendation.choices]
+        return base
+    applied = _apply_selector_choice(
+        workspace_root, project_dir, recommendation.choices[0], params
+    )
+    base.update(
+        {
+            "applied": True,
+            "choices": [applied["choice"]],
+            "spec_diff": applied["spec_diff"],
+            "audit_ref": applied["audit_ref"],
+        }
+    )
+    return base
+
+
+def _public_target_row(alias: str, record: Mapping[str, Any]) -> dict[str, Any]:
+    row_copy = dict(record)
+    row_copy.pop("key", None)
+    return {"alias": alias, **row_copy}
+
+
+def _target_list(
+    root: Path | None, params: TargetListParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """target.list（L1）：枚举可用执行目标并无条件剥离 SSH 私钥路径。"""
+    workspace_root = _require_root(root, TOOL_TARGET_LIST)
+    rows: list[dict[str, Any]] = []
+    if params.include_local:
+        rows.append({"alias": "local", "label": "本机", "kind": "local"})
+    list_fn = executors.get(EXEC_LIST_TARGETS)
+    if list_fn is not None:
+        raw_targets = list_fn(workspace_root)
+        if isinstance(raw_targets, Mapping):
+            for alias, record in sorted(raw_targets.items()):
+                if isinstance(record, Mapping):
+                    rows.append(_public_target_row(str(alias), record))
+        elif isinstance(raw_targets, list):
+            for record in raw_targets:
+                if isinstance(record, Mapping):
+                    row_copy = dict(record)
+                    row_copy.pop("key", None)
+                    rows.append(row_copy)
+    return {"targets": rows, "count": len(rows)}
+
+
+def _validate_eval_adapter(project_dir: Path, adapter_arg: str) -> None:
+    if not adapter_arg:
+        return
+    if "\x00" in adapter_arg:
+        raise FtwError("adapter 路径包含非法空字节", code=EXIT_CONFIG)
+    adapter_rel = Path(adapter_arg)
+    if adapter_rel.is_absolute() or ".." in adapter_rel.parts:
+        raise FtwError(f"adapter 路径越出工程目录：{adapter_arg}", code=EXIT_CONFIG)
+    target = project_dir / adapter_rel
+    resolved = paths.assert_no_symlink_chain(target, project_dir)
+    cfg = target / "adapter_config.json"
+    paths.assert_no_symlink_chain(cfg, project_dir)
+    if not resolved.is_dir() or not cfg.is_file():
+        raise FtwError(
+            f"adapter 目录缺少有效 adapter_config.json：{adapter_arg}",
+            code=EXIT_CONFIG,
+        )
+
+
+def _run_eval_audit(workspace_root: Path, project_dir: Path) -> None:
+    result = audit.audit_overlaps(project_dir, require_splits=True)
+    report_path = project_dir / "reports" / "leakage.json"
+    paths.assert_no_symlink_chain(report_path.parent, workspace_root)
+    paths.assert_no_symlink_chain(report_path, workspace_root)
+    _atomic_write_text(report_path, json.dumps(result, ensure_ascii=False, indent=2))
+    if not result.get("ok"):
+        overlaps = result.get("overlaps") or []
+        samples = "；".join(str(item.get("prompt", ""))[:60] for item in overlaps[:3])
+        raise FtwError(
+            str(result.get("message") or "泄漏审计未过"),
+            code=int(result.get("exit_code") or EXIT_LEAK),
+            hint=f"修数据后重跑（样例：{samples}）" if samples else "按 reasons 补齐后重跑",
+        )
+
+
+def _eval_run(
+    root: Path | None, params: EvalRunParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """eval.run（L3，kind=deploy, action=eval）：先跑 R2 审计，再后台起评测。"""
+    workspace_root = _require_root(root, TOOL_EVAL_RUN)
+    project_dir = _require_project_dir(root, params.project, TOOL_EVAL_RUN)
+    if not params.idempotency_key.strip():
+        raise ToolParamError(
+            "eval.run 必须提供非空 idempotency_key",
+            errors=[{"loc": "/idempotency_key", "message": "不能为空白"}],
+        )
+    scope = f"eval:{params.project}"
+    fingerprint = _tool_fingerprint(params)
+    claimed, bound = jobs.idempotency_lookup(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    )
+    if claimed and bound:
+        job = jobs.get_job(workspace_root, bound)
+        return {
+            "job_id": job.id,
+            "command": job.command,
+            "argv": list(job.argv or []),
+            "replayed": True,
+        }
+    if claimed or not jobs.idempotency_claim(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    ):
+        raise FtwError("同一幂等键的评测正在处理", hint="稍后重试，或换一个 Idempotency-Key")
+    try:
+        _run_eval_audit(workspace_root, project_dir)
+        adapter_arg = params.adapter.strip()
+        _validate_eval_adapter(project_dir, adapter_arg)
+        kind, command, argv = runner.describe_eval(
+            project_dir, adapter=adapter_arg, max_new_tokens=params.max_new_tokens
+        )
+        start = _require_executor(executors, EXEC_START_DETACHED, TOOL_EVAL_RUN)
+        started = start(workspace_root, params.project, kind, command, argv=argv)
+    except BaseException:
+        jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
+        raise
+    job_id = str(getattr(started, "id", ""))
+    jobs.idempotency_bind(workspace_root, scope, params.idempotency_key, job_id)
+    return {
+        "job_id": job_id,
+        "command": command,
+        "argv": list(argv),
+        "replayed": False,
+        "report_ref": "reports/leakage.json",
+    }
+
+
+def _dispatch_model_export(
+    workspace_root: Path,
+    params: ModelExportParams,
+    opts: model_export.ExportOptions,
+    executors: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not params.idempotency_key.strip():
+        raise ToolParamError(
+            "model.export 在 dry_run=False 时必须提供非空 idempotency_key",
+            errors=[{"loc": "/idempotency_key", "message": "非 dry_run 导出需要幂等键"}],
+        )
+    scope = f"model_export:{params.project}"
+    fingerprint = _tool_fingerprint(params)
+    claimed, bound = jobs.idempotency_lookup(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    )
+    if claimed and bound:
+        job = jobs.get_job(workspace_root, bound)
+        return {
+            "job_id": job.id,
+            "command": job.command,
+            "argv": list(job.argv or []),
+            "replayed": True,
+            "dry_run": False,
+        }
+    if claimed or not jobs.idempotency_claim(
+        workspace_root, scope, params.idempotency_key, fingerprint=fingerprint
+    ):
+        raise FtwError("同一幂等键的导出正在处理", hint="稍后重试，或换一个 Idempotency-Key")
+    try:
+        kind, command, argv, preview = model_export.describe_model_export(
+            workspace_root, params.project, options=opts
+        )
+        start = _require_executor(executors, EXEC_START_DETACHED, TOOL_MODEL_EXPORT)
+        started = start(workspace_root, params.project, kind, command, argv=argv)
+    except BaseException:
+        jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
+        raise
+    job_id = str(getattr(started, "id", ""))
+    jobs.idempotency_bind(workspace_root, scope, params.idempotency_key, job_id)
+    return {
+        "job_id": job_id,
+        "command": command,
+        "argv": list(argv),
+        "replayed": False,
+        "dry_run": False,
+        "export_id": preview["export_id"],
+        "output_dir": preview["output_dir"],
+    }
+
+
+def _model_export(
+    root: Path | None, params: ModelExportParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """model.export（L3，kind=deploy, action=export）：dry_run 仅预览，永不自动装 llama.cpp。"""
+    workspace_root = _require_root(root, TOOL_MODEL_EXPORT)
+    _require_project_dir(root, params.project, TOOL_MODEL_EXPORT)
+    opts = model_export.ExportOptions(
+        fmt=params.fmt,
+        adapter=params.adapter,
+        quant=params.quant,
+        dry_run=params.dry_run,
+    )
+    if params.dry_run is True:
+        _kind, command, argv, preview = model_export.describe_model_export(
+            workspace_root, params.project, options=opts
+        )
+        return {**preview, "command": command, "argv": argv, "job_id": None, "replayed": False}
+    return _dispatch_model_export(workspace_root, params, opts, executors)
+
+
+def _playground_status(
+    root: Path | None, params: PlaygroundStatusParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """playground.status（L1）：只读枚举有效 exp-NNN adapter。"""
+    del executors
+    _require_root(root, TOOL_PLAYGROUND_STATUS)
+    project_dir = _require_project_dir(root, params.project, TOOL_PLAYGROUND_STATUS)
+    adapters = runner.list_adapters(project_dir)
+    return {"project": params.project, "ready": bool(adapters), "adapters": adapters}
+
+
 TOOL_REGISTRY: dict[str, ToolSpec] = {
     TOOL_TASK_ANALYZE: ToolSpec(
         name=TOOL_TASK_ANALYZE, tier="L1", params_model=TaskAnalyzeParams, handler=_task_analyze
@@ -1577,5 +2125,38 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
     ),
     TOOL_AUDIT_RUN: ToolSpec(
         name=TOOL_AUDIT_RUN, tier="L1", params_model=AuditRunParams, handler=_audit_run
+    ),
+    # --- M2-C 对话助手与卡片扩展（ADR-0031 D4） -------------------------------
+    TOOL_SELECTOR_RECOMMEND: ToolSpec(
+        name=TOOL_SELECTOR_RECOMMEND,
+        tier="L2",
+        params_model=SelectorRecommendParams,
+        handler=_selector_recommend,
+    ),
+    TOOL_TARGET_LIST: ToolSpec(
+        name=TOOL_TARGET_LIST,
+        tier="L1",
+        params_model=TargetListParams,
+        handler=_target_list,
+    ),
+    TOOL_EVAL_RUN: ToolSpec(
+        name=TOOL_EVAL_RUN,
+        tier="L3",
+        params_model=EvalRunParams,
+        handler=_eval_run,
+        approval_kind="deploy",
+    ),
+    TOOL_MODEL_EXPORT: ToolSpec(
+        name=TOOL_MODEL_EXPORT,
+        tier="L3",
+        params_model=ModelExportParams,
+        handler=_model_export,
+        approval_kind="deploy",
+    ),
+    TOOL_PLAYGROUND_STATUS: ToolSpec(
+        name=TOOL_PLAYGROUND_STATUS,
+        tier="L1",
+        params_model=PlaygroundStatusParams,
+        handler=_playground_status,
     ),
 }

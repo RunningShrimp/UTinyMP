@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ftflow import __version__
-from ftflow.agent import planner
+from ftflow.agent import planner, tools
 from ftflow.api import (
     routes_chat,
     routes_code,
@@ -115,7 +115,7 @@ from ftflow.api.routes_targets import (
     TargetDeployRequest,
     TargetTestRequest,
 )
-from ftflow.core import chat, importer, jobs, logs, pipelines, runner
+from ftflow.core import chat, hardware, importer, jobs, logs, pipelines, runner
 from ftflow.core.errors import EXIT_INTERNAL, EXIT_QUALITY_GATE, FtwError
 from ftflow.deploy import dispatch, orchestrate, remote
 from ftflow.supervisor import daemon, service
@@ -197,6 +197,47 @@ def _register_chat_job_listener() -> None:
         return
     chat.register_job_listener(planner.on_job_terminal)
     _CHAT_JOB_LISTENER_REGISTERED = True
+
+
+def _hardware_summary(alias: str) -> dict[str, Any] | None:
+    try:
+        cached = hardware.load_cached(alias)
+    except Exception:
+        return None
+    if cached is None:
+        return None
+    return {
+        "accelerator": cached.accelerator,
+        "gpu_name": cached.gpu_name,
+        "gpu_count": cached.gpu_count,
+        "vram_total_mib": cached.vram_total_mib,
+        "memory_gb": cached.memory_gb,
+        "stale": cached.stale,
+    }
+
+
+def _list_targets_for_tools(ws_root: Path) -> list[dict[str, Any]]:
+    """枚举远端目标（剥离私钥路径 key，并附带缓存硬件摘要）。"""
+    rows: list[dict[str, Any]] = []
+    for alias, record in sorted(remote.list_remotes(ws_root).items()):
+        public = dict(record)
+        public.pop("key", None)
+        entry: dict[str, Any] = {"alias": alias, "kind": "remote", **public}
+        hw = _hardware_summary(alias)
+        if hw is not None:
+            entry["hardware"] = hw
+        rows.append(entry)
+    return rows
+
+
+def _remote_preflight_adapter(
+    ws_root: Path, project: str, target: str
+) -> list[dict[str, Any]]:
+    """远端部署预检适配器：把 Check 对象序列化为字典列表。"""
+    return [
+        {"code": check.code, "ok": check.ok, "message": check.message, "hint": check.hint}
+        for check in orchestrate.preflight_deploy(ws_root, project, target)
+    ]
 
 
 def _resolve_correlation_id(request: Request) -> str:
@@ -382,12 +423,16 @@ def create_app(
 
     _register_exception_handlers(app, root)
     orchestrate.register_local_executor(service.start_detached)
+    executors_map = dict(executors.as_mapping())
+    executors_map.setdefault(tools.EXEC_LIST_TARGETS, _list_targets_for_tools)
+    executors_map.setdefault(tools.EXEC_PREFLIGHT_REMOTE, _remote_preflight_adapter)
+    chat.register_remote_deploy_preflight(_remote_preflight_adapter)
     explicit_backend = chat_backend is not None
     ctx = AppContext(
         root=root,
         guarded=guarded,
         executors=executors,
-        executors_map=executors.as_mapping(),
+        executors_map=executors_map,
         chat_backend=(
             chat_backend
             if chat_backend is not None

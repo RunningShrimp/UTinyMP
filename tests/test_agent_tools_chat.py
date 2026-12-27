@@ -6,18 +6,28 @@
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import yaml
 
 from ftflow.agent.tools import (
+    EXEC_LIST_TARGETS,
+    EXEC_PREFLIGHT_REMOTE,
+    EXEC_START_DETACHED,
     TOOL_CODE_GENERATE,
+    TOOL_EVAL_RUN,
     TOOL_JOB_LOGS,
     TOOL_JOB_STATUS,
+    TOOL_MODEL_EXPORT,
+    TOOL_PLAYGROUND_STATUS,
+    TOOL_SELECTOR_RECOMMEND,
     TOOL_SPEC_VALIDATE,
+    TOOL_TARGET_LIST,
     TOOL_TASK_ANALYZE,
     TOOL_TRAIN_DEPLOY,
     TOOL_TRAIN_DIAGNOSE,
@@ -25,8 +35,17 @@ from ftflow.agent.tools import (
     ToolParamError,
     run_tool,
 )
-from ftflow.core import jobs
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_PARSE, FtwError
+from ftflow.core import (
+    audit,
+    chat,
+    hardware,
+    jobs,
+    llama_cpp,
+    model_export,
+    runner,
+)
+from ftflow.core import workspace as ws_module
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_LEAK, EXIT_PARSE, FtwError
 from ftflow.core.spec import load_project
 
 CID = "conv-20261113-100000-abcd"
@@ -422,3 +441,519 @@ def test_code_generate_same_key_different_body_raises_instead_of_replaying(
         TOOL_CODE_GENERATE, params, approval=approval, executors={"root": workspace}
     )
     assert replay["created"] is False
+
+
+# --- Task 2：选型 / 目标 / 评测 / 导出 / 试聊 / 组合根接线 ---------------------
+
+
+def _imported_roots(tree: ast.AST) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            found.add(node.module)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "import_module":
+                if node.args and isinstance(node.args[0], ast.Constant):
+                    if isinstance(node.args[0].value, str):
+                        found.add(node.args[0].value)
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "import_module":
+                if node.args and isinstance(node.args[0], ast.Constant):
+                    if isinstance(node.args[0].value, str):
+                        found.add(node.args[0].value)
+    return found
+
+
+def test_task2_layer_guard_tools_and_cli_imports() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    tools_path = repo_root / "src" / "ftflow" / "agent" / "tools.py"
+    tools_imports = _imported_roots(ast.parse(tools_path.read_text(encoding="utf-8")))
+    forbidden_prefixes = ("ftflow.api", "ftflow.supervisor", "ftflow.deploy", "ftflow.runtime")
+    for mod in tools_imports:
+        assert not any(
+            mod == prefix or mod.startswith(f"{prefix}.") for prefix in forbidden_prefixes
+        ), f"agent/tools.py 不得导入 {mod}"
+
+    cli_dir = repo_root / "src" / "ftflow" / "cli"
+    for py_file in sorted(cli_dir.rglob("*.py")):
+        cli_imports = _imported_roots(ast.parse(py_file.read_text(encoding="utf-8")))
+        for mod in cli_imports:
+            assert mod != "fastapi" and not mod.startswith("fastapi."), (
+                f"{py_file} 不得导入 {mod}"
+            )
+
+
+def test_selector_recommend_local_cpu_only_skips_write(
+    workspace: Path, demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_path = demo / "project.yaml"
+    before = spec_path.read_text(encoding="utf-8")
+    monkeypatch.setattr(
+        hardware,
+        "profile",
+        lambda target="local", root=None, refresh=False: hardware.HardwareProfile(
+            target=target, accelerator="cpu", gpu_count=0, memory_gb=16
+        ),
+    )
+    result = run_tool(
+        TOOL_SELECTOR_RECOMMEND,
+        {"project": "demo", "target": "local", "apply": True},
+        executors={"root": workspace},
+    )
+    assert result["feasible"] is False
+    assert result["applied"] is False
+    assert result["choices"] == []
+    assert result["warning"]
+    assert spec_path.read_text(encoding="utf-8") == before
+
+
+def test_selector_recommend_remote_skips_preflight_and_write(
+    workspace: Path, demo: Path
+) -> None:
+    spec_path = demo / "project.yaml"
+    before = spec_path.read_text(encoding="utf-8")
+
+    def _must_not_run(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("selector.recommend 不得把 EXEC_PREFLIGHT_REMOTE 当作硬件画像器调用")
+
+    result = run_tool(
+        TOOL_SELECTOR_RECOMMEND,
+        {"project": "demo", "target": "gpu198", "apply": True},
+        executors={"root": workspace, EXEC_PREFLIGHT_REMOTE: _must_not_run},
+    )
+    assert result["feasible"] is None
+    assert result["applied"] is False
+    assert result["choices"] == []
+    assert result["warnings"] == []
+    assert "硬件画像" in result["warning"]
+    assert spec_path.read_text(encoding="utf-8") == before
+
+
+def test_selector_recommend_preserve_override_and_audit(
+    workspace: Path, demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_path = demo / "project.yaml"
+    raw = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    raw["model"]["id"] = "Qwen/Qwen2.5-0.5B-Instruct"
+    spec_path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    monkeypatch.setattr(
+        hardware,
+        "profile",
+        lambda target="local", root=None, refresh=False: hardware.HardwareProfile(
+            target=target,
+            accelerator="cuda",
+            gpu_name="RTX 4090",
+            vram_total_mib=24576,
+            compute_capability=8.9,
+            bf16_supported=True,
+            memory_gb=64,
+        ),
+    )
+    preview = run_tool(
+        TOOL_SELECTOR_RECOMMEND,
+        {"project": "demo", "target": "local", "apply": False},
+        executors={"root": workspace},
+    )
+    assert preview["feasible"] is True
+    assert preview["applied"] is False
+    assert preview["choices"]
+    recommended_model = preview["choices"][0]["model"]
+    assert recommended_model != "Qwen/Qwen2.5-0.5B-Instruct"
+
+    preserved = run_tool(
+        TOOL_SELECTOR_RECOMMEND,
+        {"project": "demo", "target": "local", "apply": True, "allow_model_override": False},
+        executors={"root": workspace},
+    )
+    assert preserved["applied"] is True
+    after_preserve = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    assert after_preserve["model"]["id"] == "Qwen/Qwen2.5-0.5B-Instruct"
+    assert after_preserve["training"]["steps"][0]["precision"] == preserved["choices"][0][
+        "precision"
+    ]
+
+    audit_path = workspace / "agent" / "audit" / "demo.jsonl"
+    assert audit_path.is_file()
+    entries = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert entries[-1]["action"] == "selector.recommend.apply"
+    assert entries[-1]["model_overridden"] is False
+
+    overridden = run_tool(
+        TOOL_SELECTOR_RECOMMEND,
+        {"project": "demo", "target": "local", "apply": True, "allow_model_override": True},
+        executors={"root": workspace},
+    )
+    assert overridden["applied"] is True
+    after_override = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    assert after_override["model"]["id"] == recommended_model
+    entries = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert entries[-1]["model_overridden"] is True
+
+
+def test_selector_recommend_rejects_symlink_project_yaml(
+    workspace: Path, demo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_path = demo / "project.yaml"
+    outside = tmp_path / "outside.yaml"
+    outside.write_text(spec_path.read_text(encoding="utf-8"), encoding="utf-8")
+    spec_path.unlink()
+    spec_path.symlink_to(outside)
+    monkeypatch.setattr(
+        hardware,
+        "profile",
+        lambda target="local", root=None, refresh=False: hardware.HardwareProfile(
+            target=target,
+            accelerator="cuda",
+            gpu_name="RTX 4090",
+            vram_total_mib=24576,
+            compute_capability=8.9,
+            bf16_supported=True,
+            memory_gb=64,
+        ),
+    )
+    with pytest.raises(FtwError) as caught:
+        run_tool(
+            TOOL_SELECTOR_RECOMMEND,
+            {"project": "demo", "target": "local", "apply": True},
+            executors={"root": workspace},
+        )
+    assert caught.value.code == EXIT_CONFIG
+
+
+def test_bad_target_alias_rejected_in_selector_and_codegen(workspace: Path, demo: Path) -> None:
+    for bad_target in ("../evil", "gpu\n198", "a/b", "foo..bar", "a\\b"):
+        with pytest.raises(ToolParamError):
+            run_tool(
+                TOOL_SELECTOR_RECOMMEND,
+                {"project": "demo", "target": bad_target},
+                executors={"root": workspace},
+            )
+        spec_map = _mapping()
+        spec_map["training"]["target"] = bad_target
+        with pytest.raises(ToolParamError):
+            run_tool(
+                TOOL_CODE_GENERATE,
+                {"project": "bad-tgt", "spec": spec_map, "idempotency_key": "bt-1"},
+                approval={"status": "approved", "kind": "brief"},
+                executors={"root": workspace},
+            )
+
+
+def test_code_generate_forwards_method_and_target(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_explicit = _mapping()
+    spec_explicit["training"]["steps"][0]["method"] = "lora"
+    spec_explicit["training"]["target"] = "gpu198"
+    run_tool(
+        TOOL_CODE_GENERATE,
+        {"project": "fwd-explicit", "spec": spec_explicit, "idempotency_key": "fwd-1"},
+        approval={"status": "approved", "kind": "brief"},
+        executors={"root": workspace},
+    )
+    body = yaml.safe_load(
+        (workspace / "projects" / "fwd-explicit" / "project.yaml").read_text(encoding="utf-8")
+    )
+    assert body["training"]["steps"][0]["method"] == "lora"
+    assert body["training"]["target"] == "gpu198"
+
+    captured: dict[str, Any] = {}
+    orig_new_project = ws_module.new_project
+
+    def _spy(
+        root: Path,
+        name: str,
+        goal: str | None,
+        model: str | None,
+        *,
+        options: ws_module.NewProjectOptions | None = None,
+    ) -> Path:
+        captured["options"] = options
+        return orig_new_project(root, name, goal, model, options=options)
+
+    monkeypatch.setattr(ws_module, "new_project", _spy)
+    spec_auto = _mapping()
+    del spec_auto["training"]["steps"][0]["method"]
+    run_tool(
+        TOOL_CODE_GENERATE,
+        {"project": "fwd-auto", "spec": spec_auto, "idempotency_key": "fwd-2"},
+        approval={"status": "approved", "kind": "brief"},
+        executors={"root": workspace},
+    )
+    opts = captured["options"]
+    assert opts is not None
+    assert opts.method is None
+    assert opts.auto_method is True
+
+
+def test_target_list_prepends_local_and_strips_ssh_key(workspace: Path) -> None:
+    raw = {"gpu198": {"host": "10.0.0.1", "user": "ubuntu", "port": 22, "key": "/secret/id_rsa"}}
+    listed = run_tool(
+        TOOL_TARGET_LIST,
+        {"include_local": True},
+        executors={"root": workspace, EXEC_LIST_TARGETS: lambda _r: raw},
+    )
+    assert listed["targets"][0] == {"alias": "local", "label": "本机", "kind": "local"}
+    assert listed["targets"][1]["alias"] == "gpu198"
+    assert "key" not in listed["targets"][1]
+    assert raw["gpu198"]["key"] == "/secret/id_rsa"
+
+    remote_only = run_tool(
+        TOOL_TARGET_LIST,
+        {"include_local": False},
+        executors={"root": workspace, EXEC_LIST_TARGETS: lambda _r: raw},
+    )
+    assert [row["alias"] for row in remote_only["targets"]] == ["gpu198"]
+
+    fallback = run_tool(
+        TOOL_TARGET_LIST,
+        {"include_local": True},
+        executors={"root": workspace},
+    )
+    assert fallback["targets"] == [{"alias": "local", "label": "本机", "kind": "local"}]
+
+
+def test_train_deploy_rejects_eval_and_export_cards() -> None:
+    for bad_action in ("eval", "export", "stop"):
+        card = {"status": "approved", "kind": "deploy", "payload": {"action": bad_action}}
+        with pytest.raises(FtwError) as caught:
+            run_tool(TOOL_TRAIN_DEPLOY, dict(DEPLOY_PARAMS), approval=card)
+        assert caught.value.code == EXIT_APPROVAL
+
+
+def test_eval_run_action_guards_r2_fail_closed_and_idempotency(
+    workspace: Path, demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    params = {"project": "demo", "max_new_tokens": 128, "idempotency_key": "eval-1"}
+    for bad_card in (
+        None,
+        {"status": "approved", "kind": "deploy"},
+        {"status": "approved", "kind": "deploy", "payload": {"action": "stop"}},
+        {"status": "approved", "kind": "deploy", "payload": {"action": "train"}},
+        {"status": "approved", "kind": "deploy", "payload": {"action": "export"}},
+    ):
+        with pytest.raises(FtwError) as denied:
+            run_tool(TOOL_EVAL_RUN, params, approval=bad_card, executors={"root": workspace})
+        assert denied.value.code == EXIT_APPROVAL
+
+    valid_card = {"status": "approved", "kind": "deploy", "payload": {"action": "eval"}}
+    calls: list[tuple[Any, ...]] = []
+
+    def _start(root: Path, project: str, kind: str, command: str, *, argv: list[str]) -> Any:
+        calls.append((project, kind, command, argv))
+        jobs.create_job(root, JOB_ID, project, kind, command, f"runs/{project}/eval.log", argv=argv)
+        return jobs.get_job(root, JOB_ID)
+
+    # 缺分片时 R2 fail-closed 退 11 且释放幂等键
+    with pytest.raises(FtwError) as leaked:
+        run_tool(
+            TOOL_EVAL_RUN,
+            params,
+            approval=valid_card,
+            executors={"root": workspace, EXEC_START_DETACHED: _start},
+        )
+    assert leaked.value.code == EXIT_LEAK
+    assert (demo / "reports" / "leakage.json").is_file()
+    assert calls == []
+
+    # 审计失败且 exit_code 缺失/为 0 时兜底 EXIT_LEAK
+    monkeypatch.setattr(
+        audit,
+        "audit_overlaps",
+        lambda *_a, **_kw: {"ok": False, "exit_code": 0, "overlaps": [], "message": "boom"},
+    )
+    with pytest.raises(FtwError) as fallback_leak:
+        run_tool(
+            TOOL_EVAL_RUN,
+            params,
+            approval=valid_card,
+            executors={"root": workspace, EXEC_START_DETACHED: _start},
+        )
+    assert fallback_leak.value.code == EXIT_LEAK
+
+    # 审计通过后同键可重试起跑，再次调用幂等回放
+    monkeypatch.setattr(
+        audit,
+        "audit_overlaps",
+        lambda *_a, **_kw: {"ok": True, "exit_code": 0, "overlaps": [], "checked": {"train": 1}},
+    )
+    first = run_tool(
+        TOOL_EVAL_RUN,
+        params,
+        approval=valid_card,
+        executors={"root": workspace, EXEC_START_DETACHED: _start},
+    )
+    assert first["job_id"] == JOB_ID
+    assert first["replayed"] is False
+    assert len(calls) == 1
+
+    replay = run_tool(
+        TOOL_EVAL_RUN,
+        params,
+        approval=valid_card,
+        executors={"root": workspace, EXEC_START_DETACHED: _start},
+    )
+    assert replay["job_id"] == JOB_ID
+    assert replay["replayed"] is True
+    assert len(calls) == 1
+
+
+def test_model_export_strict_bool_dry_run_and_approval(
+    workspace: Path, demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _forbid_install(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("model.export 不得调用 llama_cpp.install_llama_cpp")
+
+    monkeypatch.setattr(llama_cpp, "install_llama_cpp", _forbid_install)
+    monkeypatch.setattr(
+        model_export,
+        "describe_model_export",
+        lambda root, name, *, options: (
+            "model.export",
+            f"ftflow model export {name} --format {options.fmt}",
+            ["python", "-m", "ftflow.runtime.model_export_cli"],
+            {
+                "ok": True,
+                "dry_run": options.dry_run,
+                "project": name,
+                "export_id": "exp-001",
+                "output_dir": "artifacts/exports/exp-001",
+                "format": options.fmt,
+                "quant": options.quant if options.fmt in ("gguf", "ollama") else None,
+            },
+        ),
+    )
+
+    for bad_bool in ("true", 1, 0):
+        with pytest.raises(ToolParamError):
+            run_tool(
+                TOOL_MODEL_EXPORT,
+                {"project": "demo", "dry_run": bad_bool},
+                executors={"root": workspace},
+            )
+    with pytest.raises(ToolParamError):
+        run_tool(
+            TOOL_MODEL_EXPORT,
+            {"project": "demo", "fmt": "gguf", "quant": "q2_k", "dry_run": True},
+            executors={"root": workspace},
+        )
+
+    dry = run_tool(
+        TOOL_MODEL_EXPORT,
+        {"project": "demo", "fmt": "gguf", "quant": "q4_k_m", "dry_run": True},
+        approval=None,
+        executors={"root": workspace},
+    )
+    assert dry["dry_run"] is True
+    assert dry["job_id"] is None
+
+    for bad_card in (
+        None,
+        {"status": "approved", "kind": "deploy"},
+        {"status": "approved", "kind": "deploy", "payload": {"action": "stop"}},
+        {"status": "approved", "kind": "deploy", "payload": {"action": "eval"}},
+    ):
+        with pytest.raises(FtwError) as denied:
+            run_tool(
+                TOOL_MODEL_EXPORT,
+                {"project": "demo", "dry_run": False, "idempotency_key": "exp-1"},
+                approval=bad_card,
+                executors={"root": workspace},
+            )
+        assert denied.value.code == EXIT_APPROVAL
+
+    valid_card = {"status": "approved", "kind": "deploy", "payload": {"action": "export"}}
+    with pytest.raises(ToolParamError):
+        run_tool(
+            TOOL_MODEL_EXPORT,
+            {"project": "demo", "dry_run": False, "idempotency_key": "   "},
+            approval=valid_card,
+            executors={"root": workspace},
+        )
+
+    started_calls: list[str] = []
+
+    def _start(root: Path, project: str, kind: str, command: str, *, argv: list[str]) -> Any:
+        started_calls.append(kind)
+        jobs.create_job(root, JOB_ID, project, kind, command, f"runs/{project}/exp.log", argv=argv)
+        return jobs.get_job(root, JOB_ID)
+
+    real = run_tool(
+        TOOL_MODEL_EXPORT,
+        {"project": "demo", "fmt": "merged", "dry_run": False, "idempotency_key": "exp-1"},
+        approval=valid_card,
+        executors={"root": workspace, EXEC_START_DETACHED: _start},
+    )
+    assert real["job_id"] == JOB_ID
+    assert real["replayed"] is False
+    assert started_calls == ["model.export"]
+
+    replay = run_tool(
+        TOOL_MODEL_EXPORT,
+        {"project": "demo", "fmt": "merged", "dry_run": False, "idempotency_key": "exp-1"},
+        approval=valid_card,
+        executors={"root": workspace, EXEC_START_DETACHED: _start},
+    )
+    assert replay["replayed"] is True
+    assert len(started_calls) == 1
+
+
+def test_playground_status_read_only_adapters(workspace: Path, demo: Path) -> None:
+    empty = run_tool(TOOL_PLAYGROUND_STATUS, {"project": "demo"}, executors={"root": workspace})
+    assert empty == {"project": "demo", "ready": False, "adapters": []}
+
+    for exp_name in ("exp-001", "exp-002"):
+        cfg = demo / "artifacts" / "adapters" / exp_name / "adapter_config.json"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text("{}", encoding="utf-8")
+
+    ready = run_tool(TOOL_PLAYGROUND_STATUS, {"project": "demo"}, executors={"root": workspace})
+    assert ready["ready"] is True
+    assert [row["exp_id"] for row in ready["adapters"]] == ["exp-002", "exp-001"]
+
+
+def test_composition_roots_enrich_executors_and_preflight_hook(
+    workspace: Path, demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.agent.planner import Executors
+    from ftflow.api.app import create_app
+    from ftflow.cli import main as cli_main
+    from ftflow.deploy import orchestrate, remote
+
+    remote.add_remote(workspace, "gpu198", "10.0.0.2", "ubuntu", 22, "/home/u/.ssh/id_rsa")
+    monkeypatch.setattr(
+        orchestrate,
+        "preflight_deploy",
+        lambda _root, _proj, target: [
+            runner.Check("REMOTE", True, f"ok:{target}", "no hint")
+        ],
+    )
+    try:
+        app = create_app(
+            workspace,
+            executors=Executors(
+                root=workspace, start_detached=lambda *_a, **_kw: SimpleNamespace()
+            ),
+        )
+        exec_map = app.state.ctx.executors_map
+        assert EXEC_LIST_TARGETS in exec_map
+        assert EXEC_PREFLIGHT_REMOTE in exec_map
+        targets = exec_map[EXEC_LIST_TARGETS](workspace)
+        assert targets[0]["alias"] == "gpu198"
+        assert "key" not in targets[0]
+        checks = exec_map[EXEC_PREFLIGHT_REMOTE](workspace, "demo", "gpu198")
+        assert checks == [{"code": "REMOTE", "ok": True, "message": "ok:gpu198", "hint": "no hint"}]
+        assert chat._REMOTE_DEPLOY_PREFLIGHT is not None
+        assert chat._REMOTE_DEPLOY_PREFLIGHT(workspace, "demo", "gpu198") == checks
+
+        chat.register_remote_deploy_preflight(None)
+        _backend, cli_map = cli_main._chat_runtime(workspace)
+        assert EXEC_LIST_TARGETS in cli_map
+        assert EXEC_PREFLIGHT_REMOTE in cli_map
+        assert "key" not in cli_map[EXEC_LIST_TARGETS](workspace)[0]
+        assert chat._REMOTE_DEPLOY_PREFLIGHT is not None
+        assert chat._REMOTE_DEPLOY_PREFLIGHT(workspace, "demo", "gpu198") == checks
+    finally:
+        chat.register_remote_deploy_preflight(None)
