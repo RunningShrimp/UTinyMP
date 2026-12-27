@@ -27,12 +27,25 @@ export type HealApprovalCardProps = {
 
 type IdemEntry = { sig: string; key: string };
 
-const NEW_RUN_FIELDS = new Set(["method", "precision", "lora.rank", "model.id", "model.source"]);
+type HealAction = "apply" | "rerun" | "reject";
+
+const WHITELIST_FIELDS = new Set(["batch_size", "grad_accum", "cutoff_len"]);
+const MIN_WHITELIST_CUTOFF_LEN = 256;
 const NEW_RUN_WARNING = "按 R8/R9 不可续训旧 checkpoint，须新建 exp-NNN+1 运行";
+
+function fixesRequireNewRun(fixes: RecoveryFix[]): boolean {
+  return fixes.some(
+    (fix) =>
+      !WHITELIST_FIELDS.has(fix.field) ||
+      (fix.field === "cutoff_len" &&
+        typeof fix.after === "number" &&
+        fix.after < MIN_WHITELIST_CUTOFF_LEN),
+  );
+}
 
 function optionRequiresNewRun(option: RecoveryOption): boolean {
   if (option.requires_new_run) return true;
-  return option.fixes.some((fix) => NEW_RUN_FIELDS.has(fix.field));
+  return fixesRequireNewRun(option.fixes);
 }
 
 function shouldShowDownloadBadge(option: RecoveryOption): boolean {
@@ -210,9 +223,15 @@ type DecisionRefs = {
 
 type DecisionSetters = {
   setBusy: (value: boolean) => void;
+  setBusyAction: (value: HealAction | null) => void;
   setLocalError: (error: unknown) => void;
   setLocalResult: (result: HealDecisionResult | null) => void;
 };
+
+function resolveHealAction(payload: HealDecisionPayload): HealAction {
+  if (!payload.approved) return "reject";
+  return payload.rerun ? "rerun" : "apply";
+}
 
 async function submitHealRequest(
   target: { projectName: string; jobId: string; token: string },
@@ -232,6 +251,7 @@ async function submitHealRequest(
   const reqEpoch = refs.epochRef.current;
   refs.busyRef.current = true;
   setters.setBusy(true);
+  setters.setBusyAction(resolveHealAction(safePayload));
   setters.setLocalError(null);
   try {
     const result = await decideHeal(target.projectName, target.jobId, safePayload, target.token, key);
@@ -251,6 +271,7 @@ async function submitHealRequest(
     if (refs.mountedRef.current && reqEpoch === refs.epochRef.current) {
       refs.busyRef.current = false;
       setters.setBusy(false);
+      setters.setBusyAction(null);
     }
   }
 }
@@ -258,6 +279,7 @@ async function submitHealRequest(
 function useHealDecision(config: DecisionHookConfig) {
   const { projectName, jobId, token, onDecided, onError } = config;
   const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<HealAction | null>(null);
   const [localError, setLocalError] = useState<unknown>(null);
   const [localResult, setLocalResult] = useState<HealDecisionResult | null>(null);
   const mountedRef = useRef(true);
@@ -277,6 +299,8 @@ function useHealDecision(config: DecisionHookConfig) {
       epochRef.current += 1;
       idemRef.current = null;
       busyRef.current = false;
+      setBusy(false);
+      setBusyAction(null);
     };
   }, [projectName, jobId, token]);
 
@@ -286,30 +310,43 @@ function useHealDecision(config: DecisionHookConfig) {
         { projectName, jobId, token },
         payload,
         { mountedRef, busyRef, epochRef, idemRef, onDecidedRef, onErrorRef },
-        { setBusy, setLocalError, setLocalResult },
+        { setBusy, setBusyAction, setLocalError, setLocalResult },
       ),
     [projectName, jobId, token],
   );
   const clearError = useCallback(() => setLocalError(null), []);
   const clearResult = useCallback(() => setLocalResult(null), []);
-  return { busy, localError, localResult, submit, clearError, clearResult };
+  return { busy, busyAction, localError, localResult, submit, clearError, clearResult };
 }
 
 type HealActionRowProps = {
   busy: boolean;
+  busyAction: HealAction | null;
+  canApply: boolean;
   onApplyOnly: () => void;
   onApplyAndRerun: () => void;
   onReject: () => void;
 };
 
-function HealActionRow({ busy, onApplyOnly, onApplyAndRerun, onReject }: HealActionRowProps) {
+function HealActionRow({
+  busy,
+  busyAction,
+  canApply,
+  onApplyOnly,
+  onApplyAndRerun,
+  onReject,
+}: HealActionRowProps) {
   return (
     <div className="heal-actions">
-      <button type="button" disabled={busy} onClick={onApplyOnly}>仅应用配置</button>
-      <button type="button" className="primary-btn" disabled={busy} onClick={onApplyAndRerun}>
-        {busy ? "提交中..." : "应用并立即重跑"}
+      <button type="button" disabled={busy || !canApply} onClick={onApplyOnly}>
+        {busyAction === "apply" ? "提交中…" : "仅应用配置"}
       </button>
-      <button type="button" className="danger" disabled={busy} onClick={onReject}>驳回方案</button>
+      <button type="button" className="primary-btn" disabled={busy || !canApply} onClick={onApplyAndRerun}>
+        {busyAction === "rerun" ? "提交中…" : "应用并立即重跑"}
+      </button>
+      <button type="button" className="danger" disabled={busy} onClick={onReject}>
+        {busyAction === "reject" ? "提交中…" : "驳回方案"}
+      </button>
     </div>
   );
 }
@@ -340,10 +377,16 @@ function HealOptionsBody({ pending, activeOptionId, radioName, busy, onSelect }:
     );
   }
   if (pending.plan.length === 0) return null;
+  const planNeedsNewRun = fixesRequireNewRun(pending.plan);
   return (
     <div className="heal-options">
       <p className="small muted">默认建议改动：</p>
       <FixSummaryList fixes={pending.plan} />
+      {planNeedsNewRun ? (
+        <p className="heal-new-run-note">
+          <AlertTriangleIcon size={14} /> {NEW_RUN_WARNING}
+        </p>
+      ) : null}
     </div>
   );
 }
@@ -387,50 +430,36 @@ function HealRerunWarning({ downloadText, needsNewRun }: { downloadText: string 
   );
 }
 
-function HealApprovalCardInner({
-  projectName,
-  jobId,
-  token,
-  recovery,
-  pending,
-  onDecided,
-  onError,
-  onOpenLogs,
-}: HealApprovalCardProps & { pending: RecoveryPending }) {
+function HealApprovalCardInner(props: HealApprovalCardProps & { pending: RecoveryPending }) {
+  const { projectName, jobId, token, recovery, pending, onDecided, onError, onOpenLogs } = props;
   const options = pending.options;
   const [selectedOptionId, setSelectedOptionId] = useState<string>(options[0]?.id ?? "");
   const [note, setNote] = useState("");
   const activeOption = options.find((opt) => opt.id === selectedOptionId) ?? options[0] ?? null;
   const decision = useHealDecision({ projectName, jobId, token, onDecided, onError });
-  const selectedNeedsNewRun = activeOption ? optionRequiresNewRun(activeOption) : false;
+  const selectedNeedsNewRun = activeOption
+    ? optionRequiresNewRun(activeOption)
+    : fixesRequireNewRun(pending.plan);
+  const canApply = pending.options.length > 0 || pending.plan.length > 0;
   const selectedDownloadText =
     activeOption && shouldShowDownloadBadge(activeOption)
       ? formatDownloadSize(activeOption.download_gb ?? null, activeOption.cached)
       : null;
+  const submitDecision = (approved: boolean, rerun: boolean) =>
+    void decision.submit(buildPayload(approved, rerun, approved ? activeOption?.id : undefined, note));
 
   return (
     <section className="card heal-card" aria-label="自愈审批卡片">
       <HealCardHeader recovery={recovery} onOpenLogs={onOpenLogs} />
       <p className="small">{pending.reason || "自动白名单自愈已达上限或需要越界调整参数，请选择处理方案。"}</p>
       <EvidenceList evidence={pending.evidence} />
-      <HealOptionsBody
-        pending={pending}
-        activeOptionId={activeOption?.id ?? ""}
-        radioName={`heal-opt-${projectName}-${jobId}`}
-        busy={decision.busy}
-        onSelect={setSelectedOptionId}
-      />
+      <HealOptionsBody pending={pending} activeOptionId={activeOption?.id ?? ""} radioName={`heal-opt-${projectName}-${jobId}-${recovery.recovery_ref}`} busy={decision.busy} onSelect={setSelectedOptionId} />
       <label className="heal-note-field">
         <span>审批备注（可选）</span>
         <input type="text" className="heal-note-input" value={note} disabled={decision.busy} maxLength={240} placeholder="记录批准或驳回原因" onChange={(event) => setNote(event.target.value)} />
       </label>
       <HealRerunWarning downloadText={selectedDownloadText} needsNewRun={selectedNeedsNewRun} />
-      <HealActionRow
-        busy={decision.busy}
-        onApplyOnly={() => void decision.submit(buildPayload(true, false, activeOption?.id, note))}
-        onApplyAndRerun={() => void decision.submit(buildPayload(true, true, activeOption?.id, note))}
-        onReject={() => void decision.submit(buildPayload(false, false, undefined, note))}
-      />
+      <HealActionRow busy={decision.busy} busyAction={decision.busyAction} canApply={canApply} onApplyOnly={() => submitDecision(true, false)} onApplyAndRerun={() => submitDecision(true, true)} onReject={() => submitDecision(false, false)} />
       {decision.localError !== null ? <FriendlyErrorBanner error={decision.localError} onDismiss={decision.clearError} /> : null}
       {decision.localResult !== null ? <HealResultBanner result={decision.localResult} onDismiss={decision.clearResult} /> : null}
     </section>

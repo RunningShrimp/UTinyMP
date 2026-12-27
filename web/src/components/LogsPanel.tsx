@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { downloadJobLog, errorText, streamJobLogs } from "../lib/api";
+import { ApiError, downloadJobLog, errorText, streamJobLogs } from "../lib/api";
 import { filterLogLines, isErrorLogLine } from "../lib/m1d_helpers";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import { DownloadIcon, XIcon } from "./Icons";
@@ -16,6 +16,7 @@ export type LogsPanelProps = {
   streamEpoch: number;
   onDone: (jobId: string, status: string) => void;
   onError: (message: string) => void;
+  onErrorObject?: (error: unknown) => void;
   onNote: (message: string) => void;
   onClose: () => void;
 };
@@ -70,11 +71,48 @@ function useJobLogStream(
   return { logText, streaming };
 }
 
+type DownloadRefs = {
+  mountedRef: { current: boolean };
+  downloadReqRef: { current: number };
+  downloadingRef: { current: boolean };
+  onErrorRef: { current: (message: string) => void };
+  onErrorObjectRef: { current: ((error: unknown) => void) | undefined };
+};
+
+async function runLogDownload(
+  target: { projectName: string; jobId: string; token: string },
+  refs: DownloadRefs,
+  setters: { setDownloading: (v: boolean) => void; setDownloadError: (e: unknown) => void },
+): Promise<void> {
+  if (refs.downloadingRef.current) return;
+  const reqId = refs.downloadReqRef.current + 1;
+  refs.downloadReqRef.current = reqId;
+  refs.downloadingRef.current = true;
+  setters.setDownloading(true);
+  setters.setDownloadError(null);
+  try {
+    await downloadJobLog(target.projectName, target.jobId, target.token);
+  } catch (caught) {
+    const isUnauthorized = caught instanceof ApiError && caught.status === 401;
+    if (isUnauthorized) refs.onErrorObjectRef.current?.(caught);
+    if (!refs.mountedRef.current || reqId !== refs.downloadReqRef.current) return;
+    setters.setDownloadError(caught);
+    refs.onErrorRef.current(errorText(caught));
+    if (!isUnauthorized) refs.onErrorObjectRef.current?.(caught);
+  } finally {
+    if (refs.mountedRef.current && reqId === refs.downloadReqRef.current) {
+      refs.downloadingRef.current = false;
+      setters.setDownloading(false);
+    }
+  }
+}
+
 function useLogDownload(
   projectName: string,
   jobId: string,
   token: string,
   onError: (message: string) => void,
+  onErrorObject?: (error: unknown) => void,
 ) {
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<unknown>(null);
@@ -82,7 +120,9 @@ function useLogDownload(
   const downloadReqRef = useRef(0);
   const downloadingRef = useRef(false);
   const onErrorRef = useRef(onError);
+  const onErrorObjectRef = useRef(onErrorObject);
   onErrorRef.current = onError;
+  onErrorObjectRef.current = onErrorObject;
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -95,26 +135,15 @@ function useLogDownload(
     return () => { downloadReqRef.current += 1; };
   }, [projectName, jobId, token]);
   const clearError = useCallback(() => setDownloadError(null), []);
-  async function download(): Promise<void> {
-    if (downloadingRef.current) return;
-    const reqId = downloadReqRef.current + 1;
-    downloadReqRef.current = reqId;
-    downloadingRef.current = true;
-    setDownloading(true);
-    setDownloadError(null);
-    try {
-      await downloadJobLog(projectName, jobId, token);
-    } catch (caught) {
-      if (!mountedRef.current || reqId !== downloadReqRef.current) return;
-      setDownloadError(caught);
-      onErrorRef.current(errorText(caught));
-    } finally {
-      if (mountedRef.current && reqId === downloadReqRef.current) {
-        downloadingRef.current = false;
-        setDownloading(false);
-      }
-    }
-  }
+  const download = useCallback(
+    () =>
+      runLogDownload(
+        { projectName, jobId, token },
+        { mountedRef, downloadReqRef, downloadingRef, onErrorRef, onErrorObjectRef },
+        { setDownloading, setDownloadError },
+      ),
+    [projectName, jobId, token],
+  );
   return { downloading, downloadError, clearError, download };
 }
 
@@ -223,9 +252,9 @@ function useAutoScroll(resetKey: string, textLength: number, linesLength: number
  * 隔离 0.5s SSE 文本刷新；支持自动滚动开关（上滚自动暂停、回底自动恢复）、关键字过滤、报错高亮与鉴权脱敏下载。
  */
 export function LogsPanel(props: LogsPanelProps) {
-  const { projectName, jobId, token, streamEpoch, onDone, onError, onNote, onClose } = props;
+  const { projectName, jobId, token, streamEpoch, onDone, onError, onErrorObject, onNote, onClose } = props;
   const { logText, streaming } = useJobLogStream(projectName, jobId, token, streamEpoch, { onDone, onError, onNote });
-  const dl = useLogDownload(projectName, jobId, token, onError);
+  const dl = useLogDownload(projectName, jobId, token, onError, onErrorObject);
   const { clearError } = dl;
   const [keyword, setKeyword] = useState("");
   useEffect(() => {

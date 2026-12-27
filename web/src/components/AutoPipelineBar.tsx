@@ -172,6 +172,8 @@ type PipelineRefs = {
   mountedRef: { current: boolean };
   epochRef: { current: number };
   pollEpochRef: { current: number | null };
+  pollSeqRef: { current: number | null };
+  listSeqRef: { current: number };
   busyRef: { current: boolean };
   lastActiveRef: { current: boolean | null };
   seenRef: { current: SeenSnapshot | null };
@@ -252,23 +254,35 @@ async function runExclusiveAction(refs: PipelineRefs, setters: PipelineSetters, 
 
 async function loadLatestPipeline(
   target: { projectName: string; token: string },
-  emitDiff: boolean,
+  opts: { emitDiff: boolean; force?: boolean },
   refs: PipelineRefs,
   setters: PipelineSetters,
 ): Promise<void> {
   const reqEpoch = refs.epochRef.current;
-  if (refs.pollEpochRef.current === reqEpoch) return;
+  if (!opts.force && refs.pollEpochRef.current === reqEpoch) return;
   refs.pollEpochRef.current = reqEpoch;
+  const seq = refs.listSeqRef.current + 1;
+  refs.listSeqRef.current = seq;
+  refs.pollSeqRef.current = seq;
   try {
     const list = await fetchPipelines(target.projectName, target.token);
     if (!refs.mountedRef.current || reqEpoch !== refs.epochRef.current) return;
+    if (seq !== refs.listSeqRef.current) return;
     const currentId = refs.seenRef.current?.id;
-    const picked = (currentId ? list.find((item) => item.id === currentId) : null) ?? list[0] ?? null;
-    applyPipelineRecord(picked, emitDiff, refs, setters.setPipeline);
+    const currentMatch = currentId ? list.find((item) => item.id === currentId) ?? null : null;
+    const picked = currentMatch && isPipelineActive(currentMatch) ? currentMatch : (list[0] ?? currentMatch);
+    applyPipelineRecord(picked, opts.emitDiff, refs, setters.setPipeline);
   } catch (caught) {
-    handleCaughtError(caught, reqEpoch, refs, setters.setLocalError);
+    if (caught instanceof ApiError && caught.status === 401) {
+      handleCaughtError(caught, reqEpoch, refs, setters.setLocalError);
+      return;
+    }
+    if (seq === refs.listSeqRef.current) handleCaughtError(caught, reqEpoch, refs, setters.setLocalError);
   } finally {
-    if (refs.pollEpochRef.current === reqEpoch) refs.pollEpochRef.current = null;
+    if (refs.pollSeqRef.current === seq) {
+      refs.pollSeqRef.current = null;
+      if (refs.pollEpochRef.current === reqEpoch) refs.pollEpochRef.current = null;
+    }
   }
 }
 
@@ -278,6 +292,8 @@ function usePipelineRefs(props: AutoPipelineBarProps): PipelineRefs {
   const mountedRef = useRef(true);
   const epochRef = useRef(0);
   const pollEpochRef = useRef<number | null>(null);
+  const pollSeqRef = useRef<number | null>(null);
+  const listSeqRef = useRef(0);
   const busyRef = useRef(false);
   const lastActiveRef = useRef<boolean | null>(null);
   const seenRef = useRef<SeenSnapshot | null>(null);
@@ -285,9 +301,29 @@ function usePipelineRefs(props: AutoPipelineBarProps): PipelineRefs {
   const cancelIdemRef = useRef<IdemEntry | null>(null);
   const bundleRef = useRef<PipelineRefs | null>(null);
   if (!bundleRef.current) {
-    bundleRef.current = { cbRef, mountedRef, epochRef, pollEpochRef, busyRef, lastActiveRef, seenRef, startIdemRef, cancelIdemRef };
+    bundleRef.current = { cbRef, mountedRef, epochRef, pollEpochRef, pollSeqRef, listSeqRef, busyRef, lastActiveRef, seenRef, startIdemRef, cancelIdemRef };
   }
   return bundleRef.current;
+}
+
+async function runStartPipeline(
+  target: { projectName: string; token: string; deployPick: string },
+  mode: "build" | "recommend",
+  refs: PipelineRefs,
+  setters: PipelineSetters,
+): Promise<void> {
+  await runExclusiveAction(refs, setters, async (reqEpoch) => {
+    const sig = JSON.stringify([target.projectName, mode, target.deployPick]);
+    const key = nextIdemKey(refs.startIdemRef, sig);
+    const created = await startPipeline(target.projectName, { mode, target: target.deployPick }, target.token, key);
+    clearIdemKey(refs.startIdemRef, sig);
+    if (!refs.mountedRef.current || reqEpoch !== refs.epochRef.current) return;
+    refs.listSeqRef.current += 1;
+    setters.setConfirmOpen(false);
+    applyPipelineRecord(created, false, refs, setters.setPipeline);
+    if (created.build_job_id) refs.cbRef.current.onJobCreated(created.build_job_id);
+    if (created.train_job_id) refs.cbRef.current.onJobCreated(created.train_job_id);
+  });
 }
 
 function usePipelineActions(
@@ -296,20 +332,10 @@ function usePipelineActions(
   refs: PipelineRefs,
   setters: PipelineSetters,
 ) {
+  const { projectName, token, deployPick } = target;
   const start = useCallback(
-    (mode: "build" | "recommend") =>
-      runExclusiveAction(refs, setters, async (reqEpoch) => {
-        const sig = JSON.stringify([target.projectName, mode, target.deployPick]);
-        const key = nextIdemKey(refs.startIdemRef, sig);
-        const created = await startPipeline(target.projectName, { mode, target: target.deployPick }, target.token, key);
-        clearIdemKey(refs.startIdemRef, sig);
-        if (!refs.mountedRef.current || reqEpoch !== refs.epochRef.current) return;
-        setters.setConfirmOpen(false);
-        applyPipelineRecord(created, false, refs, setters.setPipeline);
-        if (created.build_job_id) refs.cbRef.current.onJobCreated(created.build_job_id);
-        if (created.train_job_id) refs.cbRef.current.onJobCreated(created.train_job_id);
-      }),
-    [target.projectName, target.token, target.deployPick, refs, setters],
+    (mode: "build" | "recommend") => runStartPipeline({ projectName, token, deployPick }, mode, refs, setters),
+    [projectName, token, deployPick, refs, setters],
   );
   const cancel = useCallback(
     () => {
@@ -320,6 +346,7 @@ function usePipelineActions(
         const updated = await cancelPipeline(target.projectName, pipeline.id, target.token, key);
         clearIdemKey(refs.cancelIdemRef, sig);
         if (!refs.mountedRef.current || reqEpoch !== refs.epochRef.current) return;
+        refs.listSeqRef.current += 1;
         applyPipelineRecord(updated, true, refs, setters.setPipeline);
       });
     },
@@ -330,7 +357,9 @@ function usePipelineActions(
       runExclusiveAction(refs, setters, async (reqEpoch) => {
         await refs.cbRef.current.onStopPlaygroundAndRetry(target.projectName);
         if (refs.mountedRef.current && reqEpoch === refs.epochRef.current) {
-          void loadLatestPipeline({ projectName: target.projectName, token: target.token }, false, refs, setters);
+          refs.listSeqRef.current += 1;
+          refs.seenRef.current = null;
+          void loadLatestPipeline({ projectName: target.projectName, token: target.token }, { emitDiff: false, force: true }, refs, setters);
         }
       }),
     [target.projectName, target.token, refs, setters],
@@ -352,14 +381,18 @@ function usePipelineController(props: AutoPipelineBarProps) {
     refs.mountedRef.current = true;
     refs.epochRef.current += 1;
     refs.pollEpochRef.current = null;
-    void loadLatestPipeline({ projectName, token }, false, refs, setters);
+    refs.pollSeqRef.current = null;
+    void loadLatestPipeline({ projectName, token }, { emitDiff: false }, refs, setters);
     return () => {
       refs.mountedRef.current = false;
       refs.epochRef.current += 1;
+      refs.listSeqRef.current += 1;
       refs.pollEpochRef.current = null;
+      refs.pollSeqRef.current = null;
       refs.busyRef.current = false;
       refs.startIdemRef.current = null;
       refs.cancelIdemRef.current = null;
+      setters.setBusy(false);
       if (refs.lastActiveRef.current === true) {
         refs.lastActiveRef.current = false;
         refs.cbRef.current.onPipelineActiveChange(false);
@@ -369,9 +402,12 @@ function usePipelineController(props: AutoPipelineBarProps) {
 
   const active = isPipelineActive(pipeline);
   useEffect(() => {
+    if (active) setConfirmOpen(false);
+  }, [active]);
+  useEffect(() => {
     if (!active) return;
     const id = setInterval(() => {
-      void loadLatestPipeline({ projectName, token }, true, refs, setters);
+      void loadLatestPipeline({ projectName, token }, { emitDiff: true }, refs, setters);
     }, PIPELINE_POLL_INTERVAL_MS);
     return () => clearInterval(id);
   }, [active, projectName, token, refs, setters]);
@@ -465,7 +501,7 @@ function AutoPipelineBarInner(props: AutoPipelineBarProps) {
         <p className={`banner${pipeline.status === "succeeded" ? " ok-banner" : ""}`}>{pipeline.status_message}</p>
       ) : null}
       {!showErrorCard && pipeline && (pipeline.build_job_id || pipeline.train_job_id) ? (
-        <div className="auto-pipeline-actions" style={{ marginTop: 8 }}>
+        <div className="auto-pipeline-actions auto-pipeline-log-actions">
           <PipelineJobLogButtons pipeline={pipeline} onOpenLogs={onOpenLogs} />
         </div>
       ) : null}

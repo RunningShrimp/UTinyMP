@@ -80,10 +80,13 @@ function formatEventTime(iso: string): string {
 function summarizeSignalData(event: JobSignalEvent): string {
   const data = event.data;
   if (typeof data.message === "string" && data.message) return data.message;
-  if (typeof data.reason === "string" && data.reason) return data.reason;
+  const reason = typeof data.reason === "string" && data.reason ? data.reason : null;
+  const delay = typeof data.delay_s === "number" ? `退避 ${data.delay_s}s 后重试` : null;
+  if (reason && delay) return `${reason}（${delay}）`;
+  if (reason) return reason;
   if (typeof data.pct === "number") return `已完成 ${data.pct}%`;
   if (typeof data.epoch_float === "number") return `第 ${data.epoch_float.toFixed(1)} 轮完成`;
-  if (typeof data.delay_s === "number") return `退避 ${data.delay_s}s 后重试`;
+  if (delay) return delay;
   if (typeof data.exit_code === "number") return `退出码 ${data.exit_code}`;
   return "";
 }
@@ -255,7 +258,7 @@ function MonitorMetaGrid({ detail, fallbackJob, simpleMode }: { detail: JobDetai
         <div className="monitor-stat-value">{formatDuration(metrics?.eta_s)}</div>
       </div>
       <div className="monitor-stat">
-        <div className="monitor-stat-label">显存占用</div>
+        <div className="monitor-stat-label">峰值显存</div>
         <div className="monitor-stat-value">{vramText}</div>
       </div>
       {!simpleMode ? (
@@ -264,6 +267,8 @@ function MonitorMetaGrid({ detail, fallbackJob, simpleMode }: { detail: JobDetai
     </div>
   );
 }
+
+const FATAL_STREAM_STATUSES = new Set([401, 403, 404]);
 
 type MonitorHookConfig = { projectName: string; jobId: string; token: string; onError: (error: unknown) => void };
 type MonitorRefs = {
@@ -279,6 +284,29 @@ type MonitorSetters = {
   setLocalError: (error: unknown) => void;
   setRefreshing: (value: boolean) => void;
 };
+
+function applyRefreshResults(
+  detailRes: PromiseSettledResult<JobDetail>,
+  recoveryRes: PromiseSettledResult<RecoveryState>,
+  refs: MonitorRefs,
+  setters: MonitorSetters,
+): void {
+  if (detailRes.status === "fulfilled") {
+    setters.setDetail(detailRes.value);
+    setters.setLocalError(null);
+  } else {
+    setters.setLocalError(detailRes.reason);
+    refs.onErrorRef.current(detailRes.reason);
+  }
+  if (recoveryRes.status === "fulfilled") {
+    setters.setRecovery(recoveryRes.value);
+  } else if (recoveryRes.reason instanceof ApiError && recoveryRes.reason.status === 404) {
+    setters.setRecovery(null);
+  } else {
+    if (detailRes.status === "fulfilled") setters.setLocalError(recoveryRes.reason);
+    refs.onErrorRef.current(recoveryRes.reason);
+  }
+}
 
 async function runMonitorRefresh(
   target: { projectName: string; jobId: string; token: string },
@@ -301,19 +329,12 @@ async function runMonitorRefresh(
       (res) => res.status === "rejected" && res.reason instanceof ApiError && res.reason.status === 401,
     );
     if (authFail && authFail.status === "rejected") {
+      refs.queuedRef.current = false;
       refs.onErrorRef.current(authFail.reason);
       return;
     }
     if (!refs.mountedRef.current || reqEpoch !== refs.epochRef.current) return;
-    if (detailRes.status === "fulfilled") {
-      setters.setDetail(detailRes.value);
-      setters.setLocalError(null);
-    } else {
-      setters.setLocalError(detailRes.reason);
-      refs.onErrorRef.current(detailRes.reason);
-    }
-    if (recoveryRes.status === "fulfilled") setters.setRecovery(recoveryRes.value);
-    else if (recoveryRes.reason instanceof ApiError && recoveryRes.reason.status === 404) setters.setRecovery(null);
+    applyRefreshResults(detailRes, recoveryRes, refs, setters);
   } finally {
     if (refs.inFlightEpochRef.current === reqEpoch) refs.inFlightEpochRef.current = null;
     if (refs.mountedRef.current && reqEpoch === refs.epochRef.current) {
@@ -333,6 +354,7 @@ function subscribeMonitorStream(
   callbacks: { onEvent: (ev: JobSignalEvent) => void; onNotice: (msg: string | null) => void; refresh: () => void },
 ): () => void {
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let sawFatalError = false;
   const schedule = (): void => {
     if (timer !== null) return;
     timer = setTimeout(() => {
@@ -343,11 +365,15 @@ function subscribeMonitorStream(
   const handle = streamJobEvents(target.projectName, target.jobId, target.token, {
     onEvent: (event) => {
       if (!refs.mountedRef.current || myEpoch !== refs.epochRef.current) return;
+      sawFatalError = false;
       callbacks.onNotice(null);
       callbacks.onEvent(event);
       schedule();
     },
     onError: (message, error) => {
+      if (error instanceof ApiError && FATAL_STREAM_STATUSES.has(error.status)) {
+        sawFatalError = true;
+      }
       if (error instanceof ApiError && error.status === 401) {
         refs.onErrorRef.current(error);
         return;
@@ -357,6 +383,7 @@ function subscribeMonitorStream(
       if (error instanceof ApiError) refs.onErrorRef.current(error);
     },
     onGiveup: () => {
+      if (sawFatalError) return;
       if (refs.mountedRef.current && myEpoch === refs.epochRef.current) {
         callbacks.onNotice("事件流重连已达上限，将继续定时刷新详情。");
       }
@@ -560,13 +587,22 @@ export function JobMonitorSection(props: JobMonitorSectionProps) {
   const { onSelectJob, onOpenLog, onCloseLog, onLogDone, onLogError, onLogNote, onRerunStarted, onError, simpleMode } = props;
   const mountedRef = useRef(true);
   const onLogErrorRef = useRef(onLogError);
+  const onErrorRef = useRef(onError);
   onLogErrorRef.current = onLogError;
+  onErrorRef.current = onError;
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
   }, []);
   const handleLogError = useCallback((message: string) => {
     if (mountedRef.current) onLogErrorRef.current(message);
+  }, []);
+  const handleLogErrorObject = useCallback((error: unknown) => {
+    if (error instanceof ApiError && error.status === 401) {
+      onErrorRef.current?.(error);
+      return;
+    }
+    if (mountedRef.current) onErrorRef.current?.(error);
   }, []);
   return (
     <section className="card" aria-label="任务实时监控">
@@ -576,7 +612,7 @@ export function JobMonitorSection(props: JobMonitorSectionProps) {
         <MonitorEmptyState jobs={jobs} onSelectJob={onSelectJob} />
       )}
       {logTargetJobId ? (
-        <LogsPanel key={`${projectName}:${logTargetJobId}`} projectName={projectName} jobId={logTargetJobId} token={token} streamEpoch={logEpoch} onDone={onLogDone} onError={handleLogError} onNote={onLogNote} onClose={onCloseLog} />
+        <LogsPanel key={`${projectName}:${logTargetJobId}`} projectName={projectName} jobId={logTargetJobId} token={token} streamEpoch={logEpoch} onDone={onLogDone} onError={handleLogError} onErrorObject={handleLogErrorObject} onNote={onLogNote} onClose={onCloseLog} />
       ) : null}
     </section>
   );

@@ -4102,8 +4102,17 @@ button.danger:disabled:hover {
 
 .auto-deploy-checks {
   margin: 8px 0 0;
-  padding-left: 18px;
+  padding-left: 0;
+  list-style: none;
   font-size: var(--text-sm);
+}
+
+.auto-deploy-checks li {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 /* 内联停止确认条（替代 window.confirm） */
@@ -4197,17 +4206,28 @@ button.danger:disabled:hover {
   color: var(--text);
 }
 
-.auto-deploy-checks {
-  list-style: none;
-  padding-left: 0;
+.monitor-health {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
 }
 
-.auto-deploy-checks li {
+.monitor-signals {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
+  flex-direction: column;
   gap: 6px;
-  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.auto-pipeline-log-actions {
+  margin-top: 8px;
 }
 
 /* ---- 响应式（375/768 两档断点）---- */
