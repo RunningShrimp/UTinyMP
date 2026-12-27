@@ -276,7 +276,7 @@ class DataSearchParams(BaseModel):
     model_config = {"extra": "forbid"}
 
     query: Annotated[str, StringConstraints(min_length=1, max_length=200)]
-    source: Literal["local", "workspace", "modelscope"] = "modelscope"
+    source: Literal["local", "workspace", "modelscope", "hf"] = "modelscope"
     limit: int = Field(default=20, ge=1, le=50)
     license_allow: list[str] | None = None
 

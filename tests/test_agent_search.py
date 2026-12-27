@@ -314,3 +314,117 @@ def test_select_rejects_unknown_candidate(workspace: Path) -> None:
         search.select_candidates(workspace, project, found["search_id"], ["not-in-list"])
     assert caught.value.code == 2
     assert "不在清单" in caught.value.message
+
+
+# --- M2-B Task 3：hf 检索、归一化 LICENSE_DENY 与 list SPDX 往返 -----------------
+
+
+def test_search_hf_uses_adapter_and_excludes_normalized_and_list_deny(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
+    import httpx
+
+    from ftflow.agent import dataset_hub
+    from ftflow.core import model_pull
+
+    addr = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+    monkeypatch.setattr(model_pull.socket, "getaddrinfo", lambda *_a, **_kw: addr)
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"id": "org/list-deny", "cardData": {"license": ["mit", "cc-by-nc-4.0"]}},
+                {"id": "org/norm-deny", "cardData": {"license": "CC BY-NC 4.0"}},
+                {"id": "org/gpl-deny", "cardData": {"license": "gplv3"}},
+                {"id": "org/comp-deny", "cardData": {"license": "(Apache-2.0 OR GPL-3.0)"}},
+                {"id": "org/ok", "cardData": {"license": "MIT"}},
+            ],
+        )
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    try:
+        result = search.search(workspace, query="org", source="hf", limit=10)
+    finally:
+        dataset_hub.HTTP_TRANSPORT = None
+    assert "hf" in search.SEARCH_SOURCES
+    assert "huggingface" not in search.SEARCH_SOURCES
+    ids = [card["id"] for card in result["candidates"]]
+    assert ids == ["hf-org_ok"]
+    assert set(result["excluded_deny"]) == {
+        "hf-org_list_deny",
+        "hf-org_norm_deny",
+        "hf-org_gpl_deny",
+        "hf-org_comp_deny",
+    }
+    assert result["notes"] == []
+
+    with pytest.raises(FtwError) as err:
+        search.search(workspace, query="x", source="huggingface")
+    assert err.value.code == 2
+
+
+def test_score_candidate_handles_raw_list_license_without_str_coercion() -> None:
+    tokens = search._query_tokens("qa")
+    card_ok, _, confirm_ok = search.score_candidate(
+        tokens, {"id": "a", "name": "qa", "license": ["MIT", "Apache-2.0"]}
+    )
+    assert card_ok["scores"]["license"] == 1.0
+    assert confirm_ok is False
+
+    card_deny, _, _ = search.score_candidate(
+        tokens, {"id": "b", "name": "qa", "license": ["mit", "cc-by-nc-4.0"]}
+    )
+    assert card_deny["scores"]["license"] == 0.0
+
+    card_partial, _, _ = search.score_candidate(
+        tokens,
+        {"id": "c", "name": "qa", "license": ["mit", "apache-2.0"]},
+        license_allow=["mit"],
+    )
+    assert card_partial["scores"]["license"] == 0.3
+
+
+def test_collect_entry_formats_list_license_and_preserves_deny_roundtrip() -> None:
+    entry = search._collect_entry(
+        {
+            "id": "ms-x",
+            "collect_id": "x",
+            "collect_type": "modelscope",
+            "dataset_id": "org/x",
+            "license": ["mit", "cc-by-nc-4.0"],
+        }
+    )
+    assert entry["license"] == "mit, cc-by-nc-4.0"
+    assert "[" not in entry["license"]
+    denied, matches = search.is_denied_license(entry["license"])
+    assert denied is True
+    assert "cc-by-nc-4.0" in matches
+
+    empty_entry = search._collect_entry(
+        {"id": "ms-e", "collect_id": "e", "collect_type": "modelscope", "license": []}
+    )
+    assert empty_entry["license"] == search.LICENSE_UNKNOWN
+
+
+def test_data_search_params_accepts_hf_and_rejects_huggingface() -> None:
+    from pydantic import ValidationError
+
+    from ftflow.agent.tools import DataSearchParams
+
+    parsed = DataSearchParams(query="qa", source="hf")
+    assert parsed.source == "hf"
+    with pytest.raises(ValidationError):
+        DataSearchParams(query="qa", source="huggingface")  # type: ignore[arg-type]
+
+
+def test_search_reexports_dataset_hub_license_symbols() -> None:
+    from ftflow.agent import dataset_hub
+
+    assert search.LICENSE_UNKNOWN == dataset_hub.LICENSE_UNKNOWN
+    assert search.LICENSE_ALLOW is dataset_hub.LICENSE_ALLOW
+    assert search.LICENSE_DENY is dataset_hub.LICENSE_DENY
+    assert search.normalize_license is dataset_hub.normalize_license
+    assert search.is_denied_license is dataset_hub.is_denied_license

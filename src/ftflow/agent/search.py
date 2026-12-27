@@ -26,8 +26,6 @@ import hashlib
 import json
 import math
 import re
-import shutil
-import subprocess
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -35,6 +33,7 @@ from typing import Any
 
 import yaml
 
+from ftflow.agent import dataset_hub
 from ftflow.agent.collect import (
     INPUT_MANIFEST,
     SIZE_LIMIT_BYTES,
@@ -42,36 +41,40 @@ from ftflow.agent.collect import (
     SourceSpec,
     estimate_size,
 )
-from ftflow.core.errors import EXIT_CONFIG, EXIT_SOURCE, FtwError
+from ftflow.agent.dataset_hub import (
+    LICENSE_ALLOW as LICENSE_ALLOW,
+)
+from ftflow.agent.dataset_hub import (
+    LICENSE_DENY as LICENSE_DENY,
+)
+from ftflow.agent.dataset_hub import (
+    LICENSE_UNKNOWN as LICENSE_UNKNOWN,
+)
+from ftflow.agent.dataset_hub import (
+    format_license,
+)
+from ftflow.agent.dataset_hub import (
+    is_denied_license as is_denied_license,
+)
+from ftflow.agent.dataset_hub import (
+    normalize_license as normalize_license,
+)
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.profile import PROFILE_PATH
 from ftflow.core.workspace import agent_audit_path, workspace_root
 
 SEARCH_DIR = "search"
 SEARCH_API_VERSION = "ftflow.dev/v1"
 SEARCH_KIND = "CandidateList"
-SEARCH_SOURCES = ("local", "workspace", "modelscope")
+SEARCH_SOURCES = ("local", "workspace", "modelscope", "hf")
 DEFAULT_SOURCE = "modelscope"
 DEFAULT_LIMIT = 20
-MODELSCOPE_BINARY = "modelscope"
-MODELSCOPE_TIMEOUT_S = 60
 SEARCH_ID_PATTERN = re.compile(r"^candidates-\d{8}-\d{6}-[0-9a-f]{4}$")
-# HuggingFace 通路现状（02-data §3）：只留接口位，未验证，不发起请求。
+# ModelScope 检索附带的 HuggingFace 提示（保持既有兼容性契约锁）。
 HF_NOTE = (
     "HuggingFace 检索未接入（目标机连不上 huggingface.co，通路未验证）；"
     "下载以 ModelScope 镜像优先"
 )
-
-# 许可证清单：unknown 强确认不过滤（#6）；deny 直接排除并计数。
-LICENSE_UNKNOWN = "unknown"
-LICENSE_ALLOW = frozenset({
-    "mit", "apache-2.0", "bsd-2-clause", "bsd-3-clause", "cc-by-4.0",
-    "cc-by-sa-4.0", "cdla-permissive-1.0", "cc0-1.0", "wtfpl", "opl-1.0",
-})
-LICENSE_DENY = frozenset({
-    "cc-by-nc-1.0", "cc-by-nc-2.0", "cc-by-nc-3.0", "cc-by-nc-4.0",
-    "cc-by-nc-sa-4.0", "cc-by-nc-nd-4.0", "research-only", "non-commercial",
-    "gpl-3.0", "agpl-3.0", "lgpl-3.0", "proprietary",
-})
 
 # 四维权重（02-data §3）：任务匹配 > 许可证 > 规模 > 质量信号。
 WEIGHT_TASK = 0.4
@@ -125,16 +128,24 @@ def _score_task(query_tokens: set[str], candidate: dict[str, Any]) -> float:
     return round(hits / len(query_tokens), 3)
 
 
-def _score_license(license_name: str, license_allow: list[str] | None) -> tuple[float, bool]:
+def _score_license(license_name: Any, license_allow: list[str] | None) -> tuple[float, bool]:
     """许可证分与确认标记：unknown 0.5 + 强确认；deny 0；显式 allow 外低分保留。"""
-    name = (license_name or LICENSE_UNKNOWN).strip().lower()
-    if not name or name == LICENSE_UNKNOWN:
+    tokens = normalize_license(license_name)
+    if not tokens:
         return 0.5, True  # 开放问题 #6：unknown 强确认，不过滤（ADR-0018）
-    if name in LICENSE_DENY:
+    denied, _matched = is_denied_license(license_name)
+    if denied:
         return 0.0, False
-    if license_allow and name not in {item.strip().lower() for item in license_allow}:
-        return 0.3, False
-    if name in LICENSE_ALLOW:
+    known = [token for token in tokens if token != LICENSE_UNKNOWN]
+    if not known:
+        return 0.5, True
+    if license_allow:
+        allowed: set[str] = set()
+        for item in license_allow:
+            allowed.update(normalize_license(item))
+        if not all(token in allowed for token in known):
+            return 0.3, False
+    if all(token in LICENSE_ALLOW for token in known):
         return 1.0, False
     return 0.6, False
 
@@ -171,7 +182,7 @@ def score_candidate(
 ) -> tuple[dict[str, Any], float, bool]:
     """给一张候选卡打分：返回 (带分的卡, 总分, requires_confirm)。"""
     license_score, requires_confirm = _score_license(
-        str(candidate.get("license") or ""), license_allow
+        candidate.get("license"), license_allow
     )
     scores = {
         "task": _score_task(query_tokens, candidate),
@@ -292,68 +303,41 @@ def search_workspace(root: Path) -> list[dict[str, Any]]:
     return candidates
 
 
-# --- 来源层 ③：ModelScope 检索（CLI 通路，与 collect._collect_modelscope 同款） --
+# --- 来源层 ③/④：ModelScope / HuggingFace（统一走 DatasetHubAdapter） ----------
 
 
-def _modelscope_cli_search(query: str, limit: int) -> list[dict[str, Any]]:
-    """ModelScope CLI 检索：没装 CLI 或检索失败显式报错，解析不出结果按空表。
+def _fetch_remote_candidates(
+    root: Path,
+    source: str,
+    query: str,
+    limit: int,
+    modelscope_resolver: Any,
+) -> list[dict[str, Any]]:
+    if source == "modelscope" and modelscope_resolver is not None:
+        return list(modelscope_resolver(query, limit))
+    adapter = dataset_hub.get_adapter(source)
+    return adapter.search(query, dataset_hub.HubSearchOptions(limit=limit, root=root))
 
-    注意：`modelscope search` 的输出格式**未在目标机验证**（collect 只验证过
-    `modelscope download`）；本函数按「每行首个 token 是数据集 id」解析，解析
-    不到就给空表，绝不编造候选。
-    """
-    binary = shutil.which(MODELSCOPE_BINARY)
-    if binary is None:
-        raise FtwError(
-            "本机没有 modelscope 命令，检索不了 ModelScope 数据集",
-            code=EXIT_SOURCE,
-            hint="pip install modelscope 后重试，或改用 local/workspace 来源",
+
+def _score_and_filter(
+    raw: list[dict[str, Any]],
+    query_tokens: set[str],
+    limit: int,
+    license_allow: list[str] | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    scored: list[dict[str, Any]] = []
+    excluded_deny: list[str] = []
+    for candidate in raw:
+        card, _total, _confirm = score_candidate(
+            query_tokens, candidate, license_allow=license_allow
         )
-    try:
-        result = subprocess.run(
-            [binary, "search", "--dataset", query],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=MODELSCOPE_TIMEOUT_S,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise FtwError(
-            "ModelScope 检索超时", code=EXIT_SOURCE, hint="网络不通或 CLI 卡住，稍后重试"
-        ) from exc
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()[-200:]
-        raise FtwError(
-            "ModelScope 检索失败", code=EXIT_SOURCE, hint=detail or "看 modelscope search 输出"
-        )
-    token_pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*(/[A-Za-z0-9][A-Za-z0-9_.\-]*)?$")
-    ids: list[str] = []
-    for line in result.stdout.splitlines():
-        token = line.strip().split()[0] if line.strip() else ""
-        if token and token_pattern.match(token) and token not in ids:
-            ids.append(token)
-        if len(ids) >= limit:
-            break
-    return [_modelscope_candidate(dataset_id) for dataset_id in ids]
-
-
-def _modelscope_candidate(dataset_id: str) -> dict[str, Any]:
-    """ModelScope 候选卡：元数据拿不到就标 unknown + 强确认（开放问题 #6）。"""
-    slug = _sanitize_collect_id(dataset_id.replace("/", "_"), "ds")
-    return {
-        "id": f"ms-{slug}",
-        "name": dataset_id,
-        "source": "modelscope",
-        "collect_type": "modelscope",
-        "collect_id": slug,
-        "dataset_id": dataset_id,
-        "license": LICENSE_UNKNOWN,
-        "est_bytes": None,
-        "rows": None,
-        "downloads": None,
-        "evidence": f"{MODELSCOPE_BINARY} search --dataset {dataset_id}（输出格式未验证）",
-        "description": "ModelScope 候选：license/行数元数据未知，勾选即视为已确认（#6 强确认）",
-    }
+        denied, _matched = is_denied_license(candidate.get("license"))
+        if denied:
+            excluded_deny.append(str(card["id"]))  # deny 清单：直接排除并计数
+            continue
+        scored.append(card)
+    scored.sort(key=lambda card: (-card["score"], str(card["id"])))
+    return scored[:limit], excluded_deny
 
 
 # --- 汇总入口与清单落盘 ---------------------------------------------------------
@@ -371,7 +355,7 @@ def search(
     """按来源层搜候选、打分排序并落 `agent/search/<search_id>.yaml`。
 
     只读元数据：除清单文件（agent/search/）外不写任何文件，`datasets/` 一个
-    字节都不动。modelscope_resolver 是测试注入点（替代 CLI 子进程）。
+    字节都不动。modelscope_resolver 是测试注入点（替代适配器 REST 调用）。
     """
     if source not in SEARCH_SOURCES:
         raise FtwError(
@@ -379,29 +363,13 @@ def search(
             code=EXIT_CONFIG,
             hint=f"支持：{'、'.join(SEARCH_SOURCES)}",
         )
-    raw: list[dict[str, Any]]
     if source == "local":
         raw = search_local(root, query)
     elif source == "workspace":
         raw = search_workspace(root)
-    elif modelscope_resolver is not None:
-        raw = list(modelscope_resolver(query, limit))
     else:
-        raw = _modelscope_cli_search(query, limit)
-    query_tokens = _query_tokens(query)
-    scored: list[dict[str, Any]] = []
-    excluded_deny: list[str] = []
-    for candidate in raw:
-        card, _total, _confirm = score_candidate(
-            query_tokens, candidate, license_allow=license_allow
-        )
-        name = (str(candidate.get("license") or "")).strip().lower()
-        if name and name != LICENSE_UNKNOWN and name in LICENSE_DENY:
-            excluded_deny.append(str(card["id"]))  # deny 清单：直接排除并计数
-            continue
-        scored.append(card)
-    scored.sort(key=lambda card: (-card["score"], str(card["id"])))
-    scored = scored[:limit]
+        raw = _fetch_remote_candidates(root, source, query, limit, modelscope_resolver)
+    scored, excluded_deny = _score_and_filter(raw, _query_tokens(query), limit, license_allow)
     search_id = _search_id()
     payload = {
         "apiVersion": SEARCH_API_VERSION,
@@ -412,10 +380,8 @@ def search(
         "source": source,
         "license_allow": list(license_allow or []),
         "weights": {
-            "task": WEIGHT_TASK,
-            "license": WEIGHT_LICENSE,
-            "scale": WEIGHT_SCALE,
-            "quality": WEIGHT_QUALITY,
+            "task": WEIGHT_TASK, "license": WEIGHT_LICENSE,
+            "scale": WEIGHT_SCALE, "quality": WEIGHT_QUALITY,
         },
         "notes": [HF_NOTE] if source == "modelscope" else [],
         "excluded_deny": excluded_deny,
@@ -479,7 +445,7 @@ def _collect_entry(card: dict[str, Any]) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "id": str(card.get("collect_id") or card["id"]),
         "type": str(card.get("collect_type") or "local"),
-        "license": str(card.get("license") or LICENSE_UNKNOWN),
+        "license": format_license(card.get("license")),
         "paid": bool(card.get("paid", False)),
     }
     if entry["type"] == "local":
