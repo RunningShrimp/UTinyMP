@@ -228,23 +228,30 @@ assert.ok(
 );
 
 const devExportTags = findJsxSelfClosingTags(appSrc, "DevExportCard");
-assert.ok(devExportTags.length >= 2, "App.tsx 须在简洁 dev-tools 与开发者模式至少挂载 2 处 <DevExportCard />");
+assert.equal(devExportTags.length, 2, "App.tsx 须在简洁 dev-tools 与开发者模式恰好挂载 2 处 <DevExportCard />");
 for (const tag of devExportTags) {
   assert.ok(
     tag.includes("onAuthError={handleChildAuthError}"),
     "每个 DevExportCard 实例须接线 onAuthError={handleChildAuthError}",
   );
 }
-const devToolsStart = appSrc.indexOf('className="card dev-tools"');
+const step5Idx = appSrc.indexOf('id="step-5"');
+assert.ok(step5Idx >= 0, 'App.tsx 须包含 id="step-5" 区块');
+// App.tsx 中 <details> 为多行 JSX，标签名与 className 之间包含换行与缩进。
+const devToolsMatch = /<details\s+className="card dev-tools"/.exec(appSrc.slice(step5Idx));
+assert.ok(devToolsMatch !== null, 'App.tsx step-5 后须包含 <details className="card dev-tools"> 折叠区');
+const devToolsStart = step5Idx + devToolsMatch.index;
+const devToolsEnd = appSrc.indexOf("</details>", devToolsStart);
+assert.ok(devToolsEnd > devToolsStart, "App.tsx step-5 后 dev-tools <details> 须闭合");
+const devToolsSlice = appSrc.slice(devToolsStart, devToolsEnd);
 const devModeStart = appSrc.indexOf("showInlineSlug ?");
-const devExportAfterDevTools = appSrc.indexOf("<DevExportCard", devToolsStart);
 const devExportInDevMode = appSrc.indexOf("<DevExportCard", devModeStart);
 assert.ok(
-  devToolsStart !== -1 && devExportAfterDevTools > devToolsStart && devExportAfterDevTools < devModeStart,
-  "简洁模式 dev-tools 内须挂载 DevExportCard",
+  devToolsSlice.includes("<DevExportCard"),
+  "简洁模式 dev-tools <details> 内须挂载 DevExportCard",
 );
 assert.ok(
-  devModeStart !== -1 && devExportInDevMode > devModeStart,
+  devModeStart !== -1 && devToolsEnd < devModeStart && devExportInDevMode > devModeStart,
   "开发者模式内须挂载 DevExportCard",
 );
 
