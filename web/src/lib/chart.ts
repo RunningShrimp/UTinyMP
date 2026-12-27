@@ -46,11 +46,12 @@ export function toPolyline(points: Point[], width: number, height: number, pad =
     .join(" ");
 }
 
-/** 计算多条序列的联合取值范围；全部为空时返回 null。 */
+/** 计算多条序列的联合取值范围；忽略非有限坐标，全部为空或无效时返回 null。 */
 export function combinedBounds(seriesList: Point[][]): Bounds | null {
   let box: Bounds | null = null;
   for (const points of seriesList) {
     for (const point of points) {
+      if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue;
       if (box === null) {
         box = { minX: point.x, maxX: point.x, minY: point.y, maxY: point.y };
         continue;

@@ -41,6 +41,8 @@ const PIPELINE_STEP_LABELS: Record<string, string> = {
 };
 
 const ERROR_TEXT_RE = /(?:error|traceback|exception|out of memory|failed)|\boom\b/i;
+const BENIGN_ZERO_ERROR_RE =
+  /(?:\bno\s+(?:errors?|exceptions?|failures?)\b|\b0+(?:\.0+)?\s+(?:errors?|exceptions?|failed)\b|\b(?:num_)?(?:errors?|exceptions?|failed)(?:[_\s-]+(?:rate|count))?\s*(?:[=:]\s*|\s+)0+(?:\.0+)?%?(?![.\da-zA-Z_]))/gi;
 const EXIT_CODE_PATTERN = /\bexit(?:[_\s-]+code)?\s*(?:[=:]\s*|\s+)(-?\d+)/gi;
 
 /** 任务状态 → 中文标签；未知状态原样透出便于排障。 */
@@ -101,10 +103,11 @@ export function filterLogLines(text: string, keyword: string): string[] {
   return lines.filter((line) => line.toLowerCase().includes(needle));
 }
 
-/** 识别错误/异常/OOM/非零退出码日志行，用于高亮提示。 */
+/** 识别错误/异常/OOM/非零退出码日志行，用于高亮提示；排除 0 errors / error=0 等零计数。 */
 export function isErrorLogLine(line: string): boolean {
   if (!line) return false;
-  if (ERROR_TEXT_RE.test(line)) return true;
+  const cleaned = line.replace(BENIGN_ZERO_ERROR_RE, " ");
+  if (ERROR_TEXT_RE.test(cleaned)) return true;
   const exitRe = new RegExp(EXIT_CODE_PATTERN.source, EXIT_CODE_PATTERN.flags);
   for (;;) {
     const match = exitRe.exec(line);

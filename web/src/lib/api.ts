@@ -4142,7 +4142,7 @@ export type JobSignalEvent = {
 
 export type JobEventHandlers = {
   onEvent: (event: JobSignalEvent) => void;
-  onError?: (message: string) => void;
+  onError?: (message: string, error?: unknown) => void;
   onGiveup?: () => void;
 };
 
@@ -4360,14 +4360,26 @@ function parseJobSignalFrame(frame: string): ParsedSignalFrame {
   };
 }
 
-async function readEventErrorText(response: Response): Promise<string> {
+async function readEventError(response: Response): Promise<{ message: string; apiError: ApiError }> {
+  const fallback = response.statusText || "请求失败";
   try {
-    const problem = parseProblem((await response.json()) as unknown);
-    if (problem?.detail) return `${response.status} ${problem.detail}`;
+    const raw = (await response.json()) as unknown;
+    const problem = parseProblem(raw);
+    const detail = problem?.detail || fallback;
+    const apiError = new ApiError(
+      response.status,
+      detail,
+      problem?.type ?? null,
+      problem?.hint ?? null,
+      problem?.code ?? null,
+      asObject(raw),
+    );
+    return { message: errorText(apiError), apiError };
   } catch {
     // 忽略非 JSON 错误体，回退状态码文本。
+    const apiError = new ApiError(response.status, fallback);
+    return { message: `${response.status} ${fallback}`, apiError };
   }
-  return `${response.status} ${response.statusText || "请求失败"}`;
 }
 
 type JobStreamState = {
@@ -4384,22 +4396,44 @@ async function drainJobEventStream(
   onFrame: (frame: string) => boolean,
 ): Promise<boolean> {
   if (!response.body) return false;
-  const reader = response.body.getReader();
+  let reader: ReadableStreamDefaultReader<Uint8Array>;
+  try {
+    reader = response.body.getReader();
+  } catch {
+    return false;
+  }
   const decoder = new TextDecoder();
   let buffer = "";
   let sawData = false;
+  const drainBuffered = (): boolean => {
+    let boundary = buffer.indexOf("\n\n");
+    while (boundary >= 0) {
+      if (onFrame(buffer.slice(0, boundary))) sawData = true;
+      if (state.closed) return false;
+      buffer = buffer.slice(boundary + 2);
+      boundary = buffer.indexOf("\n\n");
+    }
+    return true;
+  };
   try {
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done || state.closed) break;
-      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
-      let boundary = buffer.indexOf("\n\n");
-      while (boundary >= 0) {
-        if (onFrame(buffer.slice(0, boundary))) sawData = true;
-        if (state.closed) return sawData;
-        buffer = buffer.slice(boundary + 2);
-        boundary = buffer.indexOf("\n\n");
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch {
+        // 读取异常由外层按有界退避重连，避免吞掉业务回调同步抛错。
+        return sawData;
       }
+      if (state.closed) return sawData;
+      if (chunk.done) {
+        buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+        if (!drainBuffered()) return sawData;
+        const tail = buffer.trim();
+        if (tail.length > 0 && onFrame(tail)) sawData = true;
+        break;
+      }
+      buffer = (buffer + decoder.decode(chunk.value, { stream: true })).replace(/\r\n/g, "\n");
+      if (!drainBuffered()) return sawData;
     }
   } finally {
     if (state.closed) void reader.cancel().catch(() => {});
@@ -4437,7 +4471,7 @@ function handleJobEventFrame(ctx: JobEventContext, rawFrame: string): boolean {
   if (parsed.id !== null && parsed.id > ctx.state.cursor) ctx.state.cursor = parsed.id;
   if (parsed.kind === "error") {
     ctx.handlers.onError?.(parsed.message);
-    return true;
+    return false;
   }
   ctx.handlers.onEvent(parsed.event);
   if (JOB_TERMINAL_EVENTS.has(parsed.event.event)) ctx.close();
@@ -4452,13 +4486,24 @@ async function connectJobEventStream(ctx: JobEventContext): Promise<void> {
   const controller = new AbortController();
   state.controller = controller;
   try {
-    const response = await fetch(ctx.url(state.cursor), { headers, signal: controller.signal });
+    let response: Response;
+    try {
+      response = await fetch(ctx.url(state.cursor), { headers, signal: controller.signal });
+    } catch {
+      // 网络断开或异常走有界指数退避；主动 close() 后不会再重连。
+      scheduleJobEventReconnect(ctx);
+      return;
+    }
     if (state.closed) return;
     if (!response.ok) {
       if (NON_RETRYABLE_SSE_STATUSES.has(response.status)) {
-        handlers.onError?.(await readEventErrorText(response));
-        close();
-        handlers.onGiveup?.();
+        const { message, apiError } = await readEventError(response);
+        if (state.closed) return;
+        handlers.onError?.(message, apiError);
+        if (!state.closed) {
+          close();
+          handlers.onGiveup?.();
+        }
         return;
       }
       scheduleJobEventReconnect(ctx);
@@ -4469,12 +4514,10 @@ async function connectJobEventStream(ctx: JobEventContext): Promise<void> {
     );
     if (state.closed) return;
     if (sawData) state.failures = 0;
-  } catch {
-    // 网络断开或异常走有界指数退避；主动 close() 后不会再重连。
+    scheduleJobEventReconnect(ctx);
   } finally {
     if (state.controller === controller) state.controller = null;
   }
-  scheduleJobEventReconnect(ctx);
 }
 
 /** 订阅任务命名 SSE 信号流（始终走 fetch，绝不用 EventSource，支持 Authorization 与 Last-Event-ID）。 */

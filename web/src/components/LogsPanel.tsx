@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { downloadJobLog, errorText, streamJobLogs } from "../lib/api";
 import { filterLogLines, isErrorLogLine } from "../lib/m1d_helpers";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
@@ -40,10 +40,24 @@ function useJobLogStream(
     void (async () => {
       try {
         await streamJobLogs(projectName, jobId, token, {
-          onText: (text) => setLogText((prev) => (prev + text).slice(-MAX_LOG_CHARS)),
-          onDone: (status) => { setStreaming(false); callbacksRef.current.onDone(jobId, status); },
-          onError: (msg) => { setStreaming(false); callbacksRef.current.onError(`日志流：${msg}`); },
-          onNote: (msg) => { setLogText(""); callbacksRef.current.onNote(msg); },
+          onText: (text) => {
+            if (!controller.signal.aborted) setLogText((prev) => (prev + text).slice(-MAX_LOG_CHARS));
+          },
+          onDone: (status) => {
+            if (controller.signal.aborted) return;
+            setStreaming(false);
+            callbacksRef.current.onDone(jobId, status);
+          },
+          onError: (msg) => {
+            if (controller.signal.aborted) return;
+            setStreaming(false);
+            callbacksRef.current.onError(`日志流：${msg}`);
+          },
+          onNote: (msg) => {
+            if (controller.signal.aborted) return;
+            setLogText("");
+            callbacksRef.current.onNote(msg);
+          },
         }, controller.signal);
       } catch (caught) {
         if (!controller.signal.aborted) callbacksRef.current.onError(errorText(caught));
@@ -65,35 +79,43 @@ function useLogDownload(
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState<unknown>(null);
   const mountedRef = useRef(true);
+  const downloadReqRef = useRef(0);
+  const downloadingRef = useRef(false);
   const onErrorRef = useRef(onError);
   onErrorRef.current = onError;
-
   useEffect(() => {
     mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
+    return () => { mountedRef.current = false; };
   }, []);
-
   useEffect(() => {
+    downloadReqRef.current += 1;
+    downloadingRef.current = false;
+    setDownloading(false);
     setDownloadError(null);
+    return () => { downloadReqRef.current += 1; };
   }, [projectName, jobId, token]);
-
+  const clearError = useCallback(() => setDownloadError(null), []);
   async function download(): Promise<void> {
+    if (downloadingRef.current) return;
+    const reqId = downloadReqRef.current + 1;
+    downloadReqRef.current = reqId;
+    downloadingRef.current = true;
     setDownloading(true);
     setDownloadError(null);
     try {
       await downloadJobLog(projectName, jobId, token);
     } catch (caught) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqId !== downloadReqRef.current) return;
       setDownloadError(caught);
       onErrorRef.current(errorText(caught));
     } finally {
-      if (mountedRef.current) setDownloading(false);
+      if (mountedRef.current && reqId === downloadReqRef.current) {
+        downloadingRef.current = false;
+        setDownloading(false);
+      }
     }
   }
-
-  return { downloading, downloadError, clearError: () => setDownloadError(null), download };
+  return { downloading, downloadError, clearError, download };
 }
 
 type ToolbarProps = {
@@ -175,39 +197,43 @@ function LogLinesView({ lines, hasKeyword }: { lines: string[]; hasKeyword: bool
   );
 }
 
-function useAutoScroll(resetKey: string, linesLength: number) {
+function useAutoScroll(resetKey: string, textLength: number, linesLength: number) {
   const [autoScroll, setAutoScroll] = useState(true);
   const preRef = useRef<HTMLPreElement | null>(null);
   useEffect(() => { setAutoScroll(true); }, [resetKey]);
   useEffect(() => {
     const el = preRef.current;
     if (el && autoScroll) el.scrollTop = el.scrollHeight;
-  }, [linesLength, autoScroll]);
+  }, [textLength, linesLength, autoScroll]);
   function onScroll(): void {
     const el = preRef.current;
-    if (!el || !autoScroll) return;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight > AUTO_SCROLL_THRESHOLD_PX) setAutoScroll(false);
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (autoScroll && distance > AUTO_SCROLL_THRESHOLD_PX) setAutoScroll(false);
+    else if (!autoScroll && distance <= AUTO_SCROLL_THRESHOLD_PX) setAutoScroll(true);
   }
   function toggle(): void {
-    setAutoScroll((prev) => {
-      if (!prev && preRef.current) preRef.current.scrollTop = preRef.current.scrollHeight;
-      return !prev;
-    });
+    setAutoScroll((prev) => !prev);
   }
   return { preRef, autoScroll, onScroll, toggle };
 }
 
 /**
  * 独立日志流面板（PERF-09 / M1-D）：
- * 隔离 0.5s SSE 文本刷新；支持自动滚动开关（上滚自动暂停）、关键字过滤、报错高亮与鉴权脱敏下载。
+ * 隔离 0.5s SSE 文本刷新；支持自动滚动开关（上滚自动暂停、回底自动恢复）、关键字过滤、报错高亮与鉴权脱敏下载。
  */
 export function LogsPanel(props: LogsPanelProps) {
   const { projectName, jobId, token, streamEpoch, onDone, onError, onNote, onClose } = props;
   const { logText, streaming } = useJobLogStream(projectName, jobId, token, streamEpoch, { onDone, onError, onNote });
   const dl = useLogDownload(projectName, jobId, token, onError);
+  const { clearError } = dl;
   const [keyword, setKeyword] = useState("");
+  useEffect(() => {
+    setKeyword("");
+    clearError();
+  }, [projectName, jobId, clearError]);
   const filteredLines = useMemo(() => filterLogLines(logText, keyword), [logText, keyword]);
-  const scroll = useAutoScroll(`${projectName}:${jobId}:${streamEpoch}`, filteredLines.length);
+  const scroll = useAutoScroll(`${projectName}:${jobId}:${streamEpoch}`, logText.length, filteredLines.length);
 
   return (
     <section className="card">
@@ -219,7 +245,7 @@ export function LogsPanel(props: LogsPanelProps) {
       </div>
       <LogsToolbar keyword={keyword} matchCount={filteredLines.length} autoScroll={scroll.autoScroll} downloading={dl.downloading} onKeywordChange={setKeyword} onToggleAutoScroll={scroll.toggle} onDownload={() => void dl.download()} />
       {dl.downloadError !== null ? (
-        <FriendlyErrorBanner error={dl.downloadError} className="log-download-error" onDismiss={dl.clearError} />
+        <FriendlyErrorBanner error={dl.downloadError} className="log-download-error" onDismiss={clearError} />
       ) : null}
       <pre ref={scroll.preRef} className="log" onScroll={scroll.onScroll}>
         <LogLinesView lines={filteredLines} hasKeyword={keyword.trim().length > 0} />

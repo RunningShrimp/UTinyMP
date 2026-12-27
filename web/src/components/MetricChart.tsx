@@ -60,7 +60,7 @@ function nearestByX(points: Point[], targetX: number): Point | null {
   return best;
 }
 
-function formatSummary(points: Point[], unit: string, xLabel: string): string {
+function formatSummary(points: Point[], unit: string, xLabel: string, prefix?: string): string {
   if (points.length === 0) return "暂无主序列采样";
   let min = points[0].y;
   let max = points[0].y;
@@ -69,20 +69,23 @@ function formatSummary(points: Point[], unit: string, xLabel: string): string {
     if (points[i].y > max) max = points[i].y;
   }
   const last = points[points.length - 1];
-  return `${xLabel} ${last.x} · 最小 ${min.toFixed(3)}${unit} · 最大 ${max.toFixed(3)}${unit} · 最新 ${last.y.toFixed(3)}${unit}`;
+  const stats = `${xLabel} ${last.x} · 最小 ${min.toFixed(3)}${unit} · 最大 ${max.toFixed(3)}${unit} · 最新 ${last.y.toFixed(3)}${unit}`;
+  return prefix ? `${prefix} · ${stats}` : stats;
 }
 
 type OverlayProps = {
   box: Bounds;
   activePoint: Point | null;
+  primaryPoint: Point | null;
   secondaryMatch: Point | null;
   limit: number | null;
 };
 
-function ChartOverlays({ box, activePoint, secondaryMatch, limit }: OverlayProps) {
+function ChartOverlays({ box, activePoint, primaryPoint, secondaryMatch, limit }: OverlayProps) {
   const limitY = limit !== null && Number.isFinite(limit) ? mapY(limit, box) : null;
-  const cx = activePoint ? mapX(activePoint.x, box) : null;
-  const cy = activePoint ? mapY(activePoint.y, box) : null;
+  const lineX = activePoint ? mapX(activePoint.x, box) : null;
+  const cx = primaryPoint ? mapX(primaryPoint.x, box) : null;
+  const cy = primaryPoint ? mapY(primaryPoint.y, box) : null;
   const sx = secondaryMatch ? mapX(secondaryMatch.x, box) : null;
   const sy = secondaryMatch ? mapY(secondaryMatch.y, box) : null;
   return (
@@ -90,8 +93,8 @@ function ChartOverlays({ box, activePoint, secondaryMatch, limit }: OverlayProps
       {limitY !== null ? (
         <line x1={PAD} y1={limitY} x2={WIDTH - PAD} y2={limitY} stroke="var(--bad)" strokeWidth="1" strokeDasharray="4 4" className="chart-limit-line" />
       ) : null}
-      {cx !== null ? (
-        <line x1={cx} y1={PAD} x2={cx} y2={HEIGHT - PAD} stroke="var(--line-strong)" strokeWidth="1" className="chart-crosshair" />
+      {lineX !== null ? (
+        <line x1={lineX} y1={PAD} x2={lineX} y2={HEIGHT - PAD} stroke="var(--line-strong)" strokeWidth="1" className="chart-crosshair" />
       ) : null}
       {cx !== null && cy !== null ? (
         <circle cx={cx} cy={cy} r="3.5" fill="var(--accent)" className="chart-dot-primary" />
@@ -173,6 +176,9 @@ function ChartBody(props: ChartBodyProps) {
     ? (points.length > 0 ? nearestByX(secondaryPoints, hover.activePoint.x) : hover.activePoint)
     : null;
   const primaryDisplay = hover.activePoint && points.length > 0 ? hover.activePoint : null;
+  const summaryPrefix = points.length === 0 && secondaryText
+    ? `主序列暂无采样 · ${secondaryText}`
+    : undefined;
   return (
     <div className="chart">
       <div className="chart-head">
@@ -182,7 +188,7 @@ function ChartBody(props: ChartBodyProps) {
       <svg viewBox={`0 0 ${WIDTH} ${HEIGHT}`} role="img" aria-label={title} className={hover.hoverable ? "chart-svg-hoverable" : undefined} tabIndex={hover.hoverable ? 0 : undefined} onMouseMove={hover.hoverable ? hover.onMove : undefined} onMouseLeave={hover.hoverable ? hover.clear : undefined} onBlur={hover.hoverable ? hover.clear : undefined} onKeyDown={hover.hoverable ? hover.onKeyDown : undefined}>
         {points.length > 0 ? <polyline points={toPolylineInBounds(points, box, WIDTH, HEIGHT, PAD)} fill="none" stroke="currentColor" strokeWidth="1.5" className="chart-line-primary" /> : null}
         {secondaryPoints.length > 0 ? <polyline points={toPolylineInBounds(secondaryPoints, box, WIDTH, HEIGHT, PAD)} fill="none" stroke="var(--warn)" strokeWidth="1.5" strokeDasharray="5 3" className="chart-line-secondary" /> : null}
-        <ChartOverlays box={box} activePoint={hover.activePoint} secondaryMatch={secondaryMatch} limit={validLimit} />
+        <ChartOverlays box={box} activePoint={hover.activePoint} primaryPoint={primaryDisplay} secondaryMatch={secondaryMatch} limit={validLimit} />
       </svg>
       {hover.activePoint ? (
         <p className="chart-readout" aria-live="polite">
@@ -191,7 +197,7 @@ function ChartBody(props: ChartBodyProps) {
           {secondaryMatch ? ` · ${secondaryText ?? "对比"} ${secondaryMatch.y.toFixed(3)}${unit}` : ""}
         </p>
       ) : (
-        <p className="muted">{formatSummary(anchorSeries, unit, xLabel)}</p>
+        <p className="muted">{formatSummary(anchorSeries, unit, xLabel, summaryPrefix)}</p>
       )}
     </div>
   );
