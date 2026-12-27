@@ -32,10 +32,14 @@ PATH_TO_STATE: dict[str, list[str]] = {
 
 @pytest.fixture(autouse=True)
 def _clean_listeners() -> Any:
-    """监听器是进程级注册表：每个用例前后清空，防串场。"""
+    """监听器与远端预检钩子是进程级注册表：每个用例前后清空，防串场。"""
     chat._JOB_LISTENERS.clear()
-    yield
-    chat._JOB_LISTENERS.clear()
+    chat.register_remote_deploy_preflight(None)
+    try:
+        yield
+    finally:
+        chat._JOB_LISTENERS.clear()
+        chat.register_remote_deploy_preflight(None)
 
 
 def _walk(root: Path, cid: str, target: str, job_id: str | None = None) -> None:
@@ -280,3 +284,81 @@ def test_supervisor_hook_survives_listener_exception(tmp_path: Path) -> None:
     assert jobs.get_job(root, JID).status == "cancelled"  # 终态照落
     stages = [m for m in _messages(root, cid) if m["type"] == "stage"]
     assert len(stages) == 1  # 钩子挂了监听器，stage 行照常落库
+
+
+def test_build_success_remote_target_uses_single_slot_hook_and_catches_ftw_error(
+    tmp_path: Path,
+) -> None:
+    import yaml
+
+    from ftflow.core.errors import FtwError
+    from ftflow.core.workspace import NewProjectOptions, new_project
+
+    root = tmp_path
+    init_workspace(root, "ws")
+    new_project(root, "demo", "远端问答", None, options=NewProjectOptions(target="gpu198"))
+    jobs.create_job(root, BUILD_JID, "demo", "data.build", "echo build", "runs/demo/build.log")
+    jobs.mark_running(root, BUILD_JID)
+    conv, _ = chat.create(root, "远端", "用 demo 远端微调")
+    _walk(root, conv.id, "staging", job_id=BUILD_JID)
+
+    # 1) 未注册远端预检器时回退 n/a (ok=None)，不报错
+    card_unregistered = chat._create_deploy_card(root, conv.id, "demo")
+    assert card_unregistered.payload["target"] == "gpu198"
+    assert card_unregistered.payload["scope_key"] == "deploy:demo:gpu198"
+    assert card_unregistered.payload["preflight"][0]["ok"] is None
+    msgs = [m for m in _messages(root, conv.id) if m["type"] == "approval"]
+    assert "target=gpu198" in msgs[-1]["content"]["summary"]
+
+    # 2) 单槽位覆写：只调用最后注册的预检器
+    calls: list[str] = []
+
+    def _first(r: Path, p: str, t: str) -> list[dict[str, Any]]:
+        calls.append("first")
+        return []
+
+    def _second(r: Path, p: str, t: str) -> list[dict[str, Any]]:
+        calls.append(f"second:{p}:{t}")
+        return [{"code": "REMOTE_PREFLIGHT", "ok": True, "message": "ok", "hint": ""}]
+
+    chat.register_remote_deploy_preflight(_first)
+    chat.register_remote_deploy_preflight(_second)
+    conv2, _ = chat.create(root, "远端2", "用 demo 远端微调")
+    _walk(root, conv2.id, "staging", job_id=BUILD_JID)
+    card_hook = chat._create_deploy_card(root, conv2.id, "demo")
+    assert calls == ["second:demo:gpu198"]
+    assert card_hook.payload["preflight"][0]["ok"] is True
+
+    # 3) 钩子抛 FtwError 时不中断 on_job_terminal，落 ok=False 检查项
+    def _boom(r: Path, p: str, t: str) -> list[dict[str, Any]]:
+        raise FtwError("SSH 不可达", code=13, hint="检查隧道")
+
+    chat.register_remote_deploy_preflight(_boom)
+    boom_jid = f"{BUILD_JID}-boom"
+    jobs.create_job(root, boom_jid, "demo", "data.build", "echo build", "runs/demo/build.log")
+    jobs.mark_running(root, boom_jid)
+    conv3, _ = chat.create(root, "远端3", "用 demo 远端微调")
+    _walk(root, conv3.id, "staging", job_id=boom_jid)
+    chat.on_job_terminal(root, boom_jid, "succeeded", summary="构建完成", refs=[])
+    cards3 = [r for r in chat.list_approvals(root, conv3.id) if r.kind.value == "deploy"]
+    assert len(cards3) == 1
+    assert cards3[0].payload["preflight"] == [
+        {"code": "REMOTE_PREFLIGHT", "ok": False, "message": "SSH 不可达", "hint": "检查隧道"}
+    ]
+
+    # 4) 坏 YAML / 非 dict / 非法 target / 缺失文件一律回退 local
+    manifest = root / "projects" / "demo" / "project.yaml"
+    for content in (
+        ":::not-yaml",
+        "- a\n- b\n",
+        yaml.safe_dump({"training": {"target": "../evil"}}),
+        yaml.safe_dump({"training": {"target": "a/b"}}),
+        yaml.safe_dump({"training": {"target": "a\\b"}}),
+        yaml.safe_dump({"training": {"target": 123}}),
+        None,
+    ):
+        if content is None:
+            manifest.unlink(missing_ok=True)
+        else:
+            manifest.write_text(content, encoding="utf-8")
+        assert chat._read_project_target(root, "demo") == "local"

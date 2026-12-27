@@ -10,12 +10,16 @@ from pydantic import BaseModel, ValidationError
 
 from ftflow.core import chat
 from ftflow.core.chat import (
+    CID_PATTERN,
     ActionTaken,
     ApprovalContent,
     ApprovalKind,
     ApprovalRecord,
+    CardAction,
+    ChatCard,
     ConversationStage,
     ConversationState,
+    DeepLink,
     ErrorContent,
     Finding,
     FindingEvidence,
@@ -50,7 +54,7 @@ from ftflow.core.errors import (
     FtwError,
 )
 
-# 09 §8 #2~#13 的 12 条非创建迁移（∅ → drafting 属创建，归 ChatManager，不在表内）。
+# 09 §8 #2~#13 + ADR-0031 #14 共 14 条非创建迁移（∅ → drafting 属创建，归 ChatManager）。
 CONTRACT_TRANSITIONS = [
     ("drafting", "clarifying"),
     ("drafting", "briefing"),   # 09 §8 #2b：一次给全五项直达 briefing（08 §2 边界）
@@ -65,6 +69,7 @@ CONTRACT_TRANSITIONS = [
     ("running", "cancelled"),
     ("clarifying", "cancelled"),
     ("failed", "clarifying"),
+    ("done", "clarifying"),     # ADR-0031 #14：显式重开新迭代
 ]
 
 
@@ -76,21 +81,23 @@ def test_req_m1_001_invalid_transition_rejected() -> None:
     assert "running" in exc.value.message
     assert "状态机" in (exc.value.hint or "")
 
-    # 13 条合法迁移逐条对照 09 §8，validate 全部通过（StrEnum 成员与裸字符串都可）。
+    # 14 条合法迁移逐条对照 09 §8 与 ADR-0031，validate 全部通过（StrEnum 成员与裸字符串都可）。
     validate_transition(ConversationState.DRAFTING, ConversationState.CLARIFYING)
     for from_state, to_state in CONTRACT_TRANSITIONS:
         validate_transition(from_state, to_state)
 
-    # 表与 09 §8 完全一致：无多余迁移、无遗漏。
+    # 表与 09 §8 + ADR-0031 完全一致：无多余迁移、无遗漏。
     assert chat.LEGAL_TRANSITIONS == frozenset(CONTRACT_TRANSITIONS)
 
-    # 终态无出边（done 不可再迁移），跨分支直连（briefing→running）同样拒绝。
-    with pytest.raises(FtwError) as done_exc:
-        validate_transition("done", "running")
-    assert done_exc.value.code == 31
-    with pytest.raises(FtwError) as branch_exc:
-        validate_transition("briefing", "running")
-    assert branch_exc.value.code == 31
+    # 非法边：done→running、briefing→running、cancelled→clarifying 均拒绝（码 31）。
+    for from_state, to_state in (
+        ("done", "running"),
+        ("briefing", "running"),
+        ("cancelled", "clarifying"),
+    ):
+        with pytest.raises(FtwError) as bad_exc:
+            validate_transition(from_state, to_state)
+        assert bad_exc.value.code == 31
 
 
 def test_req_m1_009_enum_sets_match_ddl_check() -> None:
@@ -362,12 +369,12 @@ def test_req_m1_009_approval_record_round_trip() -> None:
 
 
 def test_message_closed_states_allows_failed_recovery_and_exit_constants() -> None:
-    """EXT-02 + EXT-03：MESSAGE_CLOSED_STATES 放行 failed（09 §8 #13），EXIT_* 常量单一来源。"""
-    assert chat.MESSAGE_CLOSED_STATES == frozenset(
-        {ConversationState.DONE, ConversationState.CANCELLED}
-    )
+    """ADR-0031：MESSAGE_CLOSED_STATES 仅含 cancelled，放行 done/failed（#14/#13）。"""
+    assert chat.MESSAGE_CLOSED_STATES == frozenset({ConversationState.CANCELLED})
     assert chat.STREAM_TERMINAL_STATES == chat.TERMINAL_STATES
+    assert ConversationState.DONE in chat.STREAM_TERMINAL_STATES
     assert ConversationState.FAILED in chat.STREAM_TERMINAL_STATES
+    assert ConversationState.DONE not in chat.MESSAGE_CLOSED_STATES
     assert ConversationState.FAILED not in chat.MESSAGE_CLOSED_STATES
 
     def _conv(state: str) -> chat.Conversation:
@@ -383,12 +390,11 @@ def test_message_closed_states_allows_failed_recovery_and_exit_constants() -> No
             updated_at="2026-11-12T00:00:00+00:00",
         )
 
-    chat.ensure_message_open(_conv("failed"))
-    chat.ensure_message_open(_conv("clarifying"))
-    for closed in ("done", "cancelled"):
-        with pytest.raises(FtwError) as caught:
-            chat.ensure_message_open(_conv(closed))
-        assert caught.value.code == EXIT_INVALID_STATE
+    for open_state in ("done", "failed", "clarifying"):
+        chat.ensure_message_open(_conv(open_state))
+    with pytest.raises(FtwError) as caught:
+        chat.ensure_message_open(_conv("cancelled"))
+    assert caught.value.code == EXIT_INVALID_STATE
 
     assert (
         EXIT_INTERNAL,
@@ -404,3 +410,203 @@ def test_message_closed_states_allows_failed_recovery_and_exit_constants() -> No
     ) == (9, 10, 11, 12, 13, 14, 15, 16, 17, 18)
     assert ERROR_APPROVAL_REQUIRED == "urn:ftflow:error:approval-required"
     assert not hasattr(chat, "append_job_stage")
+
+
+def test_cid_pattern_matches_generated_and_rejects_bad_ids() -> None:
+    import re
+
+    assert re.fullmatch(CID_PATTERN, chat.next_conversation_id())
+    assert re.fullmatch(CID_PATTERN, "conv-20261112-100001-0a3f")
+    for bad in (
+        "conv-../escape",
+        "conv-20261112-100001-0A3F",
+        "conv-20261112-100001-0a3f\n",
+        "conv-20261112-100001-0a3",
+    ):
+        assert re.fullmatch(CID_PATTERN, bad) is None, bad
+
+
+def _sample_card() -> ChatCard:
+    link = DeepLink(
+        view="workspace",
+        project="cls-addr",
+        step="step-1",
+        subview="synth",
+        job_id="job-20261227-100001-a1b2",
+        report_ref="reports/summary.json",
+        label="打开合成向导",
+    )
+    return ChatCard(
+        kind="data_branch",
+        title="暂无本地数据",
+        summary="可以选择上传、搜索公开数据集或合成蒸馏。",
+        payload={"strategy": "synth", "nested": {"counts": [1, 2, 3]}},
+        actions=[
+            CardAction(id="act-upload", label="上传数据", kind="open_upload"),
+            CardAction(id="act-msg", label="合成数据", kind="send_message", text="帮我造数据"),
+            CardAction(id="act-link", label="去工作台", kind="deep_link", link=link),
+        ],
+        links=[link],
+    )
+
+
+def test_text_and_train_report_none_omission_and_round_trip() -> None:
+    plain = TextContent(text="x")
+    assert plain.model_dump() == {"text": "x"}
+    assert plain.model_dump(mode="json") == {"text": "x"}
+    assert plain == _round_trip(plain)
+
+    with_empty = TextContent(text="x", cards=[], links=[])
+    assert with_empty.model_dump(mode="json") == {"text": "x", "cards": [], "links": []}
+
+    card = _sample_card()
+    rich = TextContent(text="已生成卡片", cards=[card], links=card.links)
+    assert rich == _round_trip(rich)
+    view = MessageView(
+        seq=1,
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content=rich,
+        refs=[],
+        ts="2026-12-27T10:00:00+00:00",
+    )
+    assert view == _round_trip(view)
+    assert set(view.model_dump(mode="json").keys()) == {
+        "seq",
+        "role",
+        "type",
+        "content",
+        "refs",
+        "ts",
+    }
+
+    report_no_links = TrainReportContent(
+        status="succeeded", evidence=["reports/summary.json"], buttons=["查看日志"]
+    )
+    dumped_no_links = report_no_links.model_dump(mode="json")
+    assert "links" not in dumped_no_links
+    assert "elapsed_s" in dumped_no_links and dumped_no_links["elapsed_s"] is None
+    assert "final_loss" in dumped_no_links and dumped_no_links["final_loss"] is None
+    assert report_no_links == _round_trip(report_no_links)
+
+    report_with_links = TrainReportContent(
+        status="succeeded",
+        evidence=["reports/summary.json"],
+        buttons=["去评测"],
+        links=card.links,
+    )
+    dumped_with_links = report_with_links.model_dump(mode="json")
+    assert dumped_with_links["links"] == [link.model_dump(mode="json") for link in card.links]
+    assert report_with_links == _round_trip(report_with_links)
+
+
+def test_deep_link_strict_validation() -> None:
+    ok = DeepLink(
+        view="workspace",
+        project="demo-app",
+        step="step-5",
+        subview="logs",
+        job_id="job_01.a-b",
+        report_ref="experiments/exp-001/summary.json",
+        label="查看日志",
+    )
+    assert ok == _round_trip(ok)
+    assert DeepLink(view="home", report_ref="a..b/c.d").report_ref == "a..b/c.d"
+
+    for bad_kwargs in (
+        {"view": "external"},
+        {"view": "workspace", "extra_field": 1},
+        {"view": "workspace", "project": "Demo"},
+        {"view": "workspace", "project": "../evil"},
+        {"view": "workspace", "project": "a/b"},
+        {"view": "workspace", "step": "step-6"},
+        {"view": "workspace", "subview": "unknown"},
+        {"view": "workspace", "job_id": "job/1"},
+        {"view": "workspace", "job_id": "job 1"},
+        {"view": "workspace", "job_id": ""},
+        {"view": "workspace", "job_id": "j" * 65},
+        {"view": "workspace", "job_id": "job-1\n"},
+    ):
+        with pytest.raises(ValidationError):
+            DeepLink.model_validate(bad_kwargs)
+
+    for bad_ref in (
+        "..",
+        ".",
+        "a/../b",
+        "a/./b",
+        "/abs/path",
+        "a/b/",
+        "a//b",
+        "%2e%2e/secret",
+        "http://evil",
+        "a\\b",
+        "a b",
+        "a\x00b",
+        "a/b\n",
+        "x" * 257,
+    ):
+        with pytest.raises(ValidationError, match="."):
+            DeepLink(view="workspace", report_ref=bad_ref)
+
+
+def test_card_action_and_chat_card_bounds() -> None:
+    link = DeepLink(view="playground", project="demo-app")
+    assert CardAction(id="re", label="重开", kind="reopen").kind == "reopen"
+    assert CardAction(id="up", label="上传", kind="open_upload").kind == "open_upload"
+
+    for bad_action in (
+        {"id": "m", "label": "发", "kind": "send_message"},
+        {"id": "m", "label": "发", "kind": "send_message", "text": "   "},
+        {"id": "l", "label": "跳", "kind": "deep_link"},
+        {"id": "x" * 49, "label": "重开", "kind": "reopen"},
+        {"id": "", "label": "重开", "kind": "reopen"},
+        {"id": "r", "label": "x" * 25, "kind": "reopen"},
+        {"id": "r", "label": "", "kind": "reopen"},
+        {"id": "m", "label": "发", "kind": "send_message", "text": "x" * 501},
+    ):
+        with pytest.raises(ValidationError):
+            CardAction.model_validate(bad_action)
+
+    # 32 键、depth=4 允许；超键数/超深度/超字节/NaN/非 JSON 值拒绝
+    ok_payload: dict[str, object] = {f"k{i}": i for i in range(32)}
+    assert ChatCard(kind="post_train", title="t", payload=ok_payload).payload == ok_payload
+    depth4 = {"a": {"b": {"c": {"d": 1}}}}
+    assert ChatCard(kind="post_train", title="t", payload=depth4).payload == depth4
+
+    for bad_payload in (
+        {f"k{i}": i for i in range(33)},
+        {"nested": {f"k{i}": i for i in range(33)}},
+        {"a": {"b": {"c": {"d": {"e": 1}}}}},
+        {"a": [[[{"x": 1}]]]},
+        {"a": (((("x",),),),)},
+        {"big": "中" * 5500},
+        {"nan": float("nan")},
+        {"inf": float("inf")},
+        {"obj": object()},
+    ):
+        with pytest.raises(ValidationError):
+            ChatCard(kind="post_train", title="t", payload=bad_payload)  # type: ignore[arg-type]
+
+    for bad_card in (
+        {"kind": "unknown", "title": "t"},
+        {"kind": "post_train", "title": ""},
+        {"kind": "post_train", "title": "x" * 81},
+        {"kind": "post_train", "title": "t", "summary": "x" * 301},
+        {
+            "kind": "post_train",
+            "title": "t",
+            "actions": [CardAction(id=f"a{i}", label="重开", kind="reopen") for i in range(9)],
+        },
+        {"kind": "post_train", "title": "t", "links": [link] * 9},
+    ):
+        with pytest.raises(ValidationError):
+            ChatCard.model_validate(bad_card)
+
+    card = _sample_card()
+    with pytest.raises(ValidationError):
+        TextContent(text="x", cards=[card] * 9)
+    with pytest.raises(ValidationError):
+        TextContent(text="x", links=[link] * 13)
+    with pytest.raises(ValidationError):
+        TrainReportContent(status="succeeded", evidence=[], buttons=[], links=[link] * 13)

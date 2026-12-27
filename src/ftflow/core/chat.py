@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import threading
 import uuid
@@ -24,7 +25,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, StringConstraints, ValidationError, model_validator
+import yaml
+from pydantic import (
+    Field,
+    SerializerFunctionWrapHandler,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from ftflow.core import runner
 from ftflow.core.errors import (
@@ -33,7 +43,17 @@ from ftflow.core.errors import (
     EXIT_INVALID_STATE,
     FtwError,
 )
+from ftflow.core.paths import PROJECT_NAME_PATTERN, assert_no_symlink_chain
 from ftflow.core.spec import Strict
+
+# 会话 ID 规范（与 agent/tools.py 同式，叶定义放 core 避免反向依赖）。
+CID_PATTERN = r"^conv-\d{8}-\d{6}-[0-9a-f]{4}$"
+JOB_ID_PATTERN = r"^[A-Za-z0-9._-]{1,64}$"
+_REPORT_REF_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+CARD_PAYLOAD_MAX_KEYS = 32
+CARD_PAYLOAD_MAX_DEPTH = 4
+CARD_PAYLOAD_MAX_BYTES = 16_384
 
 
 class ConversationState(StrEnum):
@@ -50,8 +70,8 @@ class ConversationState(StrEnum):
     CANCELLED = "cancelled"
 
 
-# 消息只读守卫：done/cancelled 拒绝新消息；failed 放行以便 #13（failed → clarifying）补输入。
-MESSAGE_CLOSED_STATES = frozenset({ConversationState.DONE, ConversationState.CANCELLED})
+# 消息只读守卫：仅 cancelled 拒绝新消息；done/failed 放行以便 #14/#13 续迭代或补输入。
+MESSAGE_CLOSED_STATES = frozenset({ConversationState.CANCELLED})
 # SSE 终态收流集（done/failed/cancelled 发出终态帧即关闭流）。
 STREAM_TERMINAL_STATES = frozenset(
     {ConversationState.DONE, ConversationState.FAILED, ConversationState.CANCELLED}
@@ -110,12 +130,12 @@ EVENT_MESSAGE_APPENDED = "chat.message.appended"
 EVENT_APPROVAL_REQUESTED = "chat.approval.requested"
 EVENT_STAGE_ENTERED = "chat.stage.entered"
 
-# 合法状态迁移（09 §8 #2~#13，13 条非创建迁移——含 #2b 一次给全五项直达 briefing；
+# 合法状态迁移（09 §8 #2~#13 + ADR-0031 #14，共 14 条非创建迁移——含 #2b 一次给全五项直达 briefing；
 # ∅ → drafting 属创建，归 ChatManager）。
 # 只有 ChatManager 能迁移状态（REQ-M1-001）；非法迁移抛码 31，见 validate_transition。
 LEGAL_TRANSITIONS: frozenset[tuple[str, str]] = frozenset({
     (ConversationState.DRAFTING, ConversationState.CLARIFYING),   # #2 task.analyze 出缺口
-    (ConversationState.DRAFTING, ConversationState.BRIEFING),   # #2b 一次给全五项直达 briefing
+    (ConversationState.DRAFTING, ConversationState.BRIEFING),     # #2b 一次给全五项直达 briefing
     (ConversationState.CLARIFYING, ConversationState.BRIEFING),   # #3 必填五项齐
     (ConversationState.BRIEFING, ConversationState.CLARIFYING),   # #4 审批 reject / 改需求
     (ConversationState.BRIEFING, ConversationState.APPROVED),     # #5 审批 approve
@@ -127,6 +147,7 @@ LEGAL_TRANSITIONS: frozenset[tuple[str, str]] = frozenset({
     (ConversationState.RUNNING, ConversationState.CANCELLED),     # #11 train.stop（R1 唯一出口）
     (ConversationState.CLARIFYING, ConversationState.CANCELLED),  # #12 用户显式放弃
     (ConversationState.FAILED, ConversationState.CLARIFYING),     # #13 用户补充输入
+    (ConversationState.DONE, ConversationState.CLARIFYING),       # #14 显式重开新迭代
 })
 
 
@@ -175,10 +196,141 @@ class Finding(Strict):
     at: str  # ISO 时间文本，与 DDL「时间一律 ISO 秒级文本」同口径
 
 
+DeepLinkView = Literal["home", "workspace", "playground", "chat", "doctor"]
+DeepLinkStep = Literal["step-1", "step-2", "step-3", "step-4", "step-5"]
+DeepLinkSubview = Literal[
+    "data_lab",
+    "synth",
+    "public_hub",
+    "model_config",
+    "recommend",
+    "eval",
+    "export",
+    "code",
+    "logs",
+    "series",
+]
+CardActionKind = Literal["send_message", "deep_link", "open_upload", "reopen"]
+ChatCardKind = Literal[
+    "upload_data",
+    "data_branch",
+    "selector_summary",
+    "target_picker",
+    "post_train",
+    "export_summary",
+    "eval_summary",
+    "playground_status",
+    "logs_excerpt",
+    "diagnose_summary",
+]
+
+
+def _validate_payload_node(value: Any, depth: int) -> None:
+    if isinstance(value, dict):
+        if depth > CARD_PAYLOAD_MAX_DEPTH:
+            raise ValueError(f"payload 嵌套深度超过上限 {CARD_PAYLOAD_MAX_DEPTH}")
+        if len(value) > CARD_PAYLOAD_MAX_KEYS:
+            raise ValueError(f"payload 键数量超过上限 {CARD_PAYLOAD_MAX_KEYS}")
+        for child in value.values():
+            _validate_payload_node(child, depth + 1)
+    elif isinstance(value, (list, tuple)):
+        if depth > CARD_PAYLOAD_MAX_DEPTH:
+            raise ValueError(f"payload 嵌套深度超过上限 {CARD_PAYLOAD_MAX_DEPTH}")
+        for child in value:
+            _validate_payload_node(child, depth + 1)
+
+
+def _validate_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    _validate_payload_node(payload, 1)
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"payload 必须是合法 JSON 对象：{exc}") from exc
+    if len(encoded) > CARD_PAYLOAD_MAX_BYTES:
+        raise ValueError(f"payload 序列化体积超过上限 {CARD_PAYLOAD_MAX_BYTES} 字节")
+    return payload
+
+
+class DeepLink(Strict):
+    """站内延迟深链（ADR-0031）：严控枚举与相对路径，杜绝外链与路径穿越。"""
+
+    view: DeepLinkView
+    project: str | None = None
+    step: DeepLinkStep | None = None
+    subview: DeepLinkSubview | None = None
+    job_id: str | None = Field(default=None, max_length=64, pattern=JOB_ID_PATTERN)
+    report_ref: str | None = Field(default=None, max_length=256)
+    label: str | None = Field(default=None, max_length=40)
+
+    @field_validator("project")
+    @classmethod
+    def _validate_project(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not PROJECT_NAME_PATTERN.fullmatch(value):
+            raise ValueError(f"project 名不合法：{value!r}")
+        return value
+
+    @field_validator("report_ref")
+    @classmethod
+    def _validate_report_ref(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _REPORT_REF_RE.fullmatch(value) or any(
+            seg in (".", "..") for seg in value.split("/")
+        ):
+            raise ValueError(f"report_ref 必须是安全的相对路径：{value!r}")
+        return value
+
+
+class CardAction(Strict):
+    """嵌入卡片动作按钮（ADR-0031）：cross-field 校验必填载荷。"""
+
+    id: str = Field(min_length=1, max_length=48)
+    label: str = Field(min_length=1, max_length=24)
+    kind: CardActionKind
+    text: str | None = Field(default=None, max_length=500)
+    link: DeepLink | None = None
+
+    @model_validator(mode="after")
+    def _validate_action_target(self) -> CardAction:
+        if self.kind == "send_message" and (self.text is None or not self.text.strip()):
+            raise ValueError("kind=send_message 时必须提供非空 text")
+        if self.kind == "deep_link" and self.link is None:
+            raise ValueError("kind=deep_link 时必须提供 link")
+        return self
+
+
+class ChatCard(Strict):
+    """结构化嵌入卡片（ADR-0031）：零 DDL 挂载在 TextContent.cards 上。"""
+
+    kind: ChatCardKind
+    title: str = Field(min_length=1, max_length=80)
+    summary: str = Field(default="", max_length=300)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    actions: list[CardAction] = Field(default_factory=list, max_length=8)
+    links: list[DeepLink] = Field(default_factory=list, max_length=8)
+
+    @field_validator("payload")
+    @classmethod
+    def _check_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _validate_card_payload(value)
+
+
 class TextContent(Strict):
-    """text：纯文本消息体（09 §2）。"""
+    """text：纯文本消息体（09 §2），可选挂载 M2-C 嵌入卡片与深链（ADR-0031）。"""
 
     text: str = Field(min_length=1, max_length=8000)
+    cards: list[ChatCard] | None = Field(default=None, max_length=8)
+    links: list[DeepLink] | None = Field(default=None, max_length=12)
+
+    @model_serializer(mode="wrap")
+    def _omit_none_extensions(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        for key in ("cards", "links"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class ToolCallContent(Strict):
@@ -243,6 +395,14 @@ class TrainReportContent(Strict):
     findings: list[Finding] = Field(default_factory=list)
     evidence: list[str]  # 相对工作区路径（reports/summary.json 等）
     buttons: list[ButtonLabel]
+    links: list[DeepLink] | None = Field(default=None, max_length=12)
+
+    @model_serializer(mode="wrap")
+    def _omit_none_links(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if data.get("links") is None:
+            data.pop("links", None)
+        return data
 
 
 Content = (
@@ -326,9 +486,19 @@ APPROVAL_SUMMARY_MAX_CHARS = 200
 logger = logging.getLogger(__name__)
 
 
+RemoteDeployPreflight = Callable[[Path, str, str], list[dict[str, Any]]]
+_REMOTE_DEPLOY_PREFLIGHT: RemoteDeployPreflight | None = None
+
+
 def register_job_listener(fn: JobListener) -> None:
     """注册 Job 终态回调：fn(root, cid, job_id, status)；组合根装配，核心不反向依赖。"""
     _JOB_LISTENERS.append(fn)
+
+
+def register_remote_deploy_preflight(fn: RemoteDeployPreflight | None) -> None:
+    """注册远端部署预检器（单槽位，组合根幂等覆写；核心不反向依赖 deploy）。"""
+    global _REMOTE_DEPLOY_PREFLIGHT
+    _REMOTE_DEPLOY_PREFLIGHT = fn
 
 
 def _notify_job_listeners(root: Path, cid: str, job_id: str, status: str) -> None:
@@ -506,7 +676,7 @@ def next_approval_id() -> str:
 
 
 def ensure_message_open(conversation: Conversation) -> None:
-    """消息写入守卫：done/cancelled 拒绝新消息（码 31）；failed 允许补输入（09 §8 #13）。"""
+    """消息写入守卫：cancelled 拒绝新消息（码 31）；done/failed 允许继续输入（09 §8 #14/#13）。"""
     if conversation.state in MESSAGE_CLOSED_STATES:
         raise FtwError(
             f"会话已进入终态（{conversation.state}），不再接受新消息",
@@ -1082,6 +1252,69 @@ def create_approval(
     )
 
 
+def _merge_approval_payload(
+    raw_json: str,
+    approval_id: str,
+    note: str | None,
+    payload_updates: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], str]:
+    """在写事务内合并 payload_updates，保护保留键 decision_note 并校验 JSON 序列化。"""
+    payload: dict[str, Any] = _load_json(raw_json, f"审批 {approval_id} 的 payload")
+    if payload_updates is not None:
+        existing_note = payload.get("decision_note")
+        payload.update(payload_updates)
+        if "decision_note" in payload_updates:
+            if existing_note is not None:
+                payload["decision_note"] = existing_note
+            else:
+                payload.pop("decision_note", None)
+    if note:
+        payload["decision_note"] = note
+    try:
+        payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise FtwError(
+            f"审批 payload 无法序列化为 JSON：{exc}", hint="检查 payload_updates 字段类型"
+        ) from exc
+    return payload, payload_json
+
+
+def _validate_decision_inputs(
+    decision: str, decided_by: str, payload_updates: Mapping[str, Any] | None
+) -> tuple[ApprovalStatus, Literal["human", "cli", "gui"]]:
+    if decision not in DECISION_STATUS:
+        raise FtwError(f"决策不合法：{decision!r}", hint="decision 只接受 approve / reject")
+    decided = DECIDED_BY_VALUES.get(decided_by)
+    if decided is None:
+        raise FtwError(f"决策方不合法：{decided_by!r}", hint="decided_by 枚举见 09 §1 CHECK")
+    if payload_updates is not None and not isinstance(payload_updates, Mapping):
+        raise FtwError("payload_updates 必须是映射对象", hint="传入键值字典")
+    return DECISION_STATUS[decision], decided
+
+
+def _check_pending_approval(row: sqlite3.Row | None, approval_id: str) -> sqlite3.Row:
+    if row is None:
+        raise FtwError(
+            f"审批不存在：{approval_id}",
+            code=EXIT_CONVERSATION_NOT_FOUND,
+            hint="核对卡片 id，或用 ftflow chat list 找会话",
+        )
+    status = str(row["status"])
+    if status == "expired":
+        raise FtwError(
+            f"审批已过期：{approval_id}",
+            code=EXIT_APPROVAL_DECIDED,
+            hint="过期卡片可重新发起（09 §8 配套规则）",
+        )
+    if status != "pending":
+        raise FtwError(
+            f"审批已 {status}，不能再决策：{approval_id}",
+            code=EXIT_APPROVAL_DECIDED,
+            hint="不可重复决策",
+        )
+    return row
+
+
 def decide_approval(
     root: Path,
     cid: str,
@@ -1090,52 +1323,31 @@ def decide_approval(
     *,
     note: str | None = None,
     decided_by: str = "human",
+    payload_updates: Mapping[str, Any] | None = None,
 ) -> ApprovalRecord:
-    """pending → approved/rejected 条件 UPDATE（09 §3）。
+    """pending → approved/rejected 单事务原子条件 UPDATE（09 §3 / ADR-0031）。
 
-    不存在抛码 30；已决策/已过期抛码 32。approve 的后续编译/校验（失败不落 approved、
-    状态不变）由调用方先做再调本函数——本层只负责落状态。DDL 没有 note 列（09 §1
-    逐字照抄），决策备注并入 payload_json 的保留键 decision_note，可审计可回读。
+    存在性/状态校验与 payload_updates 合并都在同一 BEGIN IMMEDIATE 事务内完成，
+    防止并发批准竞态；保留键 decision_note 在显式传 note 时优先。历史签名豁免见 ADR-0031。
     """
-    if decision not in DECISION_STATUS:
-        raise FtwError(f"决策不合法：{decision!r}", hint="decision 只接受 approve / reject")
-    decided = DECIDED_BY_VALUES.get(decided_by)
-    if decided is None:
-        raise FtwError(f"决策方不合法：{decided_by!r}", hint="decided_by 枚举见 09 §1 CHECK")
-    new_status = DECISION_STATUS[decision]
+    new_status, decided = _validate_decision_inputs(decision, decided_by, payload_updates)
     now = _now()
     _expire_if_due(root, cid, approval_id)  # 到期卡片先置 expired（独立提交）
     with _transaction(root) as connection:
-        row = connection.execute(
-            "SELECT * FROM approvals WHERE id = ? AND conversation_id = ?",
-            (approval_id, cid),
-        ).fetchone()
-        if row is None:
-            raise FtwError(
-                f"审批不存在：{approval_id}",
-                code=EXIT_CONVERSATION_NOT_FOUND,
-                hint="核对卡片 id，或用 ftflow chat list 找会话",
-            )
-        status = str(row["status"])
-        if status == "expired":
-            raise FtwError(
-                f"审批已过期：{approval_id}",
-                code=EXIT_APPROVAL_DECIDED,
-                hint="过期卡片可重新发起（09 §8 配套规则）",
-            )
-        if status != "pending":
-            raise FtwError(
-                f"审批已 {status}，不能再决策：{approval_id}",
-                code=EXIT_APPROVAL_DECIDED,
-                hint="不可重复决策",
-            )
-        payload = _load_json(row["payload_json"], f"审批 {approval_id} 的 payload")
-        if note:
-            payload["decision_note"] = note
+        row = _check_pending_approval(
+            connection.execute(
+                "SELECT * FROM approvals WHERE id = ? AND conversation_id = ?",
+                (approval_id, cid),
+            ).fetchone(),
+            approval_id,
+        )
+        payload, payload_json = _merge_approval_payload(
+            row["payload_json"], approval_id, note, payload_updates
+        )
         changed = connection.execute(
             "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ?, payload_json = ?"
             " WHERE id = ? AND status = 'pending'",
-            (new_status, now, decided_by, json.dumps(payload, ensure_ascii=False), approval_id),
+            (new_status, now, decided_by, payload_json, approval_id),
         ).rowcount
         if not changed:  # BEGIN IMMEDIATE 下不该发生；守卫同 jobs 范式保留
             raise FtwError(
@@ -1314,13 +1526,69 @@ def _deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
     return entries
 
 
-def _create_deploy_card(root: Path, cid: str, project: str) -> ApprovalRecord:
-    """构建 Job 成功后自动出 kind=deploy 起训卡片（T-M1-13 的 M1 确定性规则）。
+def _read_project_target(root: Path, project: str) -> str:
+    """安全读取 projects/<project>/project.yaml 的 training.target；异常/非法一律回退 local。"""
+    manifest = root / "projects" / project / "project.yaml"
+    try:
+        assert_no_symlink_chain(manifest, root)
+        if not manifest.is_file():
+            return "local"
+        loaded = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, FtwError):
+        return "local"
+    if not isinstance(loaded, dict):
+        return "local"
+    training = loaded.get("training")
+    if not isinstance(training, dict):
+        return "local"
+    raw = training.get("target")
+    if not isinstance(raw, str):
+        return "local"
+    target = raw.strip()
+    if (
+        not target
+        or target in {".", ".."}
+        or ".." in target
+        or not _TARGET_ALIAS_RE.fullmatch(target)
+    ):
+        return "local"
+    return target
 
-    幂等：同一工程已有 pending/approved 的 deploy 卡时直接复用。终态回填若在
+
+def _remote_deploy_preflight_payload(
+    root: Path, project: str, target: str
+) -> list[dict[str, Any]]:
+    """远端 deploy 卡片预检：经单槽位回调执行；未注册或 FtwError 均不中断终态回填。"""
+    if _REMOTE_DEPLOY_PREFLIGHT is None:
+        return [
+            {
+                "code": "REMOTE_PREFLIGHT",
+                "ok": None,
+                "message": f"n/a：未注册远端预检器（target={target}）",
+                "hint": "由组合根注入 register_remote_deploy_preflight 后再校验远端环境",
+            }
+        ]
+    try:
+        return _REMOTE_DEPLOY_PREFLIGHT(root, project, target)
+    except FtwError as exc:
+        return [
+            {
+                "code": "REMOTE_PREFLIGHT",
+                "ok": False,
+                "message": exc.message,
+                "hint": exc.hint or "",
+            }
+        ]
+
+
+def _create_deploy_card(root: Path, cid: str, project: str) -> ApprovalRecord:
+    """构建 Job 成功后自动出 kind=deploy 起训卡片（T-M1-13 / ADR-0031）。
+
+    幂等：同一工程与目标已有 pending/approved 的 deploy 卡时直接复用。终态回填若在
     「stage 消息已提交、卡片未建」之间崩溃，重试会走这里补建而不是再建一张。
     """
-    scope_key = f"deploy:{project}:local"
+    target = _read_project_target(root, project)
+    scope_key = f"deploy:{project}:{target}"
     for existing in list_approvals(root, cid, kind=ApprovalKind.DEPLOY.value):
         if (
             existing.status in ("pending", "approved")
@@ -1330,13 +1598,19 @@ def _create_deploy_card(root: Path, cid: str, project: str) -> ApprovalRecord:
     expires_at = (
         datetime.now(UTC) + timedelta(minutes=DEPLOY_EXPIRES_MINUTES)
     ).isoformat(timespec="seconds")
+    preflight = (
+        _deploy_preflight_payload(root, project)
+        if target == "local"
+        else _remote_deploy_preflight_payload(root, project, target)
+    )
     payload = {
         "project": project,
-        "target": "local",
-        "preflight": _deploy_preflight_payload(root, project),
+        "target": target,
+        "preflight": preflight,
         "scope_key": scope_key,
     }
-    summary = f"构建成功：工程 {project} 就绪，批准后在本机起训（target=local）"
+    where = "本机" if target == "local" else f"远端 {target} "
+    summary = f"构建成功：工程 {project} 就绪，批准后在{where}起训（target={target}）"
     return create_approval(
         root,
         cid,
@@ -1481,3 +1755,17 @@ def events_after(root: Path, cid: str, since_seq: int) -> list[dict[str, Any]]:
     state.changed 帧所需的 stage 取自 conversations 行，由 API 层合成（09 §6）。
     """
     return [_event_protocol(row) for row in _rows_after(root, cid, "chat_events", since_seq)]
+
+
+def latest_event_seq(root: Path, cid: str) -> int:
+    """返回会话当前最大事件 seq（无事件返回 0）；会话不存在抛码 30。"""
+    connection = _connect(root)
+    try:
+        _conversation_row(connection, cid)
+        row = connection.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS latest FROM chat_events WHERE conversation_id = ?",
+            (cid,),
+        ).fetchone()
+    finally:
+        connection.close()
+    return int(row["latest"]) if row is not None else 0

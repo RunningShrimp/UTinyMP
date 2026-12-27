@@ -22,7 +22,7 @@ from ftflow.core.errors import (
 )
 from ftflow.core.workspace import init_workspace
 
-# 从各自合法路径走到 from_state（09 §8 的路径都是表内迁移）：每步各写一行事件。
+# 从各自合法路径走到 from_state（09 §8 + ADR-0031）：每步各写一行事件。
 PATH_TO_STATE: dict[str, list[str]] = {
     "drafting": [],
     "clarifying": ["clarifying"],
@@ -30,6 +30,7 @@ PATH_TO_STATE: dict[str, list[str]] = {
     "approved": ["clarifying", "briefing", "approved"],
     "staging": ["clarifying", "briefing", "approved", "staging"],
     "running": ["clarifying", "briefing", "approved", "staging", "running"],
+    "done": ["clarifying", "briefing", "approved", "staging", "running", "done"],
     "failed": ["clarifying", "briefing", "approved", "staging", "running", "failed"],
 }
 
@@ -117,7 +118,7 @@ def test_create_rejects_blank_or_oversized_input_without_writing(workspace: Path
 
 
 def test_every_legal_transition_appends_exactly_one_event(workspace: Path) -> None:
-    """09 §8 #2~#13：每条合法迁移各 +1 行 chat_events，seq 连续无空洞。"""
+    """09 §8 #2~#13 + ADR-0031 #14：每条合法迁移各 +1 行 chat_events，seq 连续无空洞。"""
     root = workspace
     for from_state, to_state in sorted(chat.LEGAL_TRANSITIONS):
         conv, _ = chat.create(root, "", f"迁移 {from_state}->{to_state}")
@@ -150,13 +151,27 @@ def test_illegal_transition_rejected_and_db_unchanged(workspace: Path) -> None:
     assert _table_count(root, "chat_events", conv.id) == events_before
     assert _table_count(root, "messages", conv.id) == messages_before
     assert chat.get_conversation(root, conv.id).state == "drafting"
-    # 终态无出边：drafting 走到 done 后任何迁移都拒绝
+    # done 仅允许边 #14（→ clarifying），done → running 拒绝；重开后保留历史 running → done 事件
     for step in ("clarifying", "briefing", "approved", "staging", "running", "done"):
         chat.transition(root, conv.id, step)
     with pytest.raises(FtwError) as done_exc:
-        chat.transition(root, conv.id, "clarifying")
+        chat.transition(root, conv.id, "running")
     assert done_exc.value.code == EXIT_INVALID_STATE
     assert chat.get_conversation(root, conv.id).state == "done"
+    chat.transition(root, conv.id, "clarifying", actor="human", reason="新迭代")
+    assert chat.get_conversation(root, conv.id).state == "clarifying"
+    assert any(
+        (ev["from_state"], ev["to_state"]) == ("running", "done")
+        for ev in chat.events_after(root, conv.id, 0)
+    )
+    # cancelled 终态无出边
+    cancelled, _ = chat.create(root, "", "放弃会话")
+    chat.transition(root, cancelled.id, "clarifying")
+    chat.transition(root, cancelled.id, "cancelled")
+    with pytest.raises(FtwError) as cancel_exc:
+        chat.transition(root, cancelled.id, "clarifying")
+    assert cancel_exc.value.code == EXIT_INVALID_STATE
+    assert chat.get_conversation(root, cancelled.id).state == "cancelled"
 
 
 def test_transition_carries_project_job_and_stage(workspace: Path) -> None:
@@ -455,3 +470,139 @@ def test_list_conversations_foreign_keys_and_db_rebuild(tmp_path: Path) -> None:
     chat.store_path(tmp_path).unlink()
     rebuilt, _ = chat.create(tmp_path, "重建", "删库后再创建")
     assert chat.get_conversation(tmp_path, rebuilt.id).title == "重建"
+
+
+def test_latest_event_seq_empty_and_after_events(workspace: Path) -> None:
+    root = workspace
+    with pytest.raises(FtwError) as missing_exc:
+        chat.latest_event_seq(root, "conv-20261112-100001-0a3f")
+    assert missing_exc.value.code == EXIT_CONVERSATION_NOT_FOUND
+
+    conv, _ = chat.create(root, "", "事件序号")
+    assert chat.latest_event_seq(root, conv.id) == 1
+    chat.transition(root, conv.id, "clarifying", reason="出缺口")
+    chat.append_message(root, conv.id, "assistant", "text", {"text": "请补充信息"})
+    assert chat.latest_event_seq(root, conv.id) == 3
+
+    connection = sqlite3.connect(chat.store_path(root))
+    try:
+        connection.execute("DELETE FROM chat_events WHERE conversation_id = ?", (conv.id,))
+        connection.commit()
+    finally:
+        connection.close()
+    assert chat.latest_event_seq(root, conv.id) == 0
+
+
+def test_decide_approval_atomic_payload_updates(workspace: Path) -> None:
+    root = workspace
+    conv, _ = chat.create(root, "", "审批原子合并")
+    card = chat.create_approval(
+        root,
+        conv.id,
+        ApprovalKind.DEPLOY.value,
+        {"project": "demo", "target": "local", "scope_key": "deploy:demo:local"},
+        summary="部署审批",
+        expires_at=_future_iso(30),
+    )
+
+    # 非法 JSON 载荷（NaN）回滚且保持 pending 与原 payload
+    with pytest.raises(FtwError):
+        chat.decide_approval(
+            root, conv.id, card.approval_id, "approve", payload_updates={"bad": float("nan")}
+        )
+    still_pending = chat.get_approval(root, conv.id, card.approval_id)
+    assert still_pending is not None and still_pending.status == "pending"
+    assert still_pending.payload == {
+        "project": "demo",
+        "target": "local",
+        "scope_key": "deploy:demo:local",
+    }
+
+    # 显式 note 覆盖 payload_updates 中的保留键 decision_note
+    checks = [{"code": "REMOTE_PREFLIGHT", "ok": True, "message": "ok", "hint": ""}]
+    decided = chat.decide_approval(
+        root,
+        conv.id,
+        card.approval_id,
+        "approve",
+        note="真实备注",
+        decided_by="gui",
+        payload_updates={
+            "target": "gpu198",
+            "scope_key": "deploy:demo:gpu198",
+            "preflight": checks,
+            "decision_note": "不应覆盖",
+        },
+    )
+    assert decided.status == "approved"
+    assert decided.payload["target"] == "gpu198"
+    assert decided.payload["scope_key"] == "deploy:demo:gpu198"
+    assert decided.payload["preflight"] == checks
+    assert decided.payload["decision_note"] == "真实备注"
+    reloaded = chat.get_approval(root, conv.id, card.approval_id)
+    assert reloaded is not None and reloaded.payload == decided.payload
+
+    # 已批准 / 已拒绝 / 已过期卡片均抛 32 且 payload 不变
+    with pytest.raises(FtwError) as approved_exc:
+        chat.decide_approval(
+            root, conv.id, card.approval_id, "approve", payload_updates={"target": "gpu999"}
+        )
+    assert approved_exc.value.code == EXIT_APPROVAL_DECIDED
+    approved_after = chat.get_approval(root, conv.id, card.approval_id)
+    assert approved_after is not None and approved_after.payload["target"] == "gpu198"
+
+    spoof_card = chat.create_approval(
+        root,
+        conv.id,
+        ApprovalKind.DEPLOY.value,
+        {"project": "demo", "target": "local"},
+        summary="防伪造备注",
+        expires_at=_future_iso(30),
+    )
+    rejected = chat.decide_approval(
+        root, conv.id, spoof_card.approval_id, "reject", payload_updates={"decision_note": "伪造"}
+    )
+    assert rejected.status == "rejected"
+    assert "decision_note" not in rejected.payload
+    with pytest.raises(FtwError) as rejected_exc:
+        chat.decide_approval(
+            root, conv.id, spoof_card.approval_id, "approve", payload_updates={"target": "gpu2"}
+        )
+    assert rejected_exc.value.code == EXIT_APPROVAL_DECIDED
+    rejected_after = chat.get_approval(root, conv.id, spoof_card.approval_id)
+    assert rejected_after is not None and rejected_after.payload["target"] == "local"
+
+    expired = chat.create_approval(
+        root,
+        conv.id,
+        ApprovalKind.DEPLOY.value,
+        {"project": "demo", "target": "local"},
+        summary="过期不改载荷",
+        expires_at=_future_iso(-1),
+    )
+    with pytest.raises(FtwError) as expired_exc:
+        chat.decide_approval(
+            root, conv.id, expired.approval_id, "approve", payload_updates={"target": "gpu3"}
+        )
+    assert expired_exc.value.code == EXIT_APPROVAL_DECIDED
+    expired_after = chat.get_approval(root, conv.id, expired.approval_id)
+    assert expired_after is not None and expired_after.status == "expired"
+    assert expired_after.payload["target"] == "local"
+
+
+def test_workspace_new_project_target_option(workspace: Path) -> None:
+    import yaml
+
+    from ftflow.core.workspace import NewProjectOptions, new_project
+
+    gpu_proj = new_project(
+        workspace, "gpu-demo", "远端测试", None, options=NewProjectOptions(target=" gpu198 ")
+    )
+    gpu_spec = yaml.safe_load((gpu_proj / "project.yaml").read_text(encoding="utf-8"))
+    assert gpu_spec["training"]["target"] == "gpu198"
+
+    default_proj = new_project(
+        workspace, "local-demo", "默认测试", None, options=NewProjectOptions(target="   ")
+    )
+    default_spec = yaml.safe_load((default_proj / "project.yaml").read_text(encoding="utf-8"))
+    assert "target" not in default_spec["training"]

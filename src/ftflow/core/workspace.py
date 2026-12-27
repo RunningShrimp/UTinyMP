@@ -184,10 +184,11 @@ class NewProjectOptions:
     method: str | None = None
     auto_method: bool = False
     display_name: str | None = None
+    target: str | None = None
 
 
 def _apply_spec_options(spec: dict[str, Any], opts: NewProjectOptions) -> dict[str, Any]:
-    """把可选 display_name、method 与任务简报写入初始 spec 字典。"""
+    """把可选 display_name、method、target 与任务简报写入初始 spec 字典。"""
     if opts.display_name is not None:
         spec["metadata"]["display_name"] = opts.display_name
     chosen_method = opts.method
@@ -197,6 +198,8 @@ def _apply_spec_options(spec: dict[str, Any], opts: NewProjectOptions) -> dict[s
         steps = spec.get("training", {}).get("steps")
         if isinstance(steps, list) and steps and isinstance(steps[0], dict):
             steps[0]["method"] = chosen_method
+    if opts.target is not None and opts.target.strip():
+        spec.setdefault("training", {})["target"] = opts.target.strip()
     if isinstance(opts.brief, Mapping) and opts.brief:
         # 简报是确认后的第一份事实源（ADR-0015）：对话流生成的工程要写进 Spec
         # （§3.2 Spec 唯一事实源、T-M1-19 验收：project.yaml 含 /task/brief）。
@@ -260,7 +263,7 @@ def new_project(
     """按模板生成可独立运行的工程并 git init；已存在则拒绝，不覆盖。
 
     先在临时目录里造好再原子改名，任何一步失败都不留半成品工程（US-GEN-001）。
-    options 承载可选 brief / method / auto_method / display_name。
+    options 承载可选 brief / method / auto_method / display_name / target。
     """
     validate_project_name(name)
     projects_dir = root / "projects"
