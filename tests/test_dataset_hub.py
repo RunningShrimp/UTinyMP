@@ -1140,3 +1140,252 @@ def test_stream_jsonl_preview_reads_multi_member_gzip() -> None:
         {"q": "m3", "a": "3"},
     ]
     assert preview["truncated"] is False
+
+
+# --- M2-B Task 3 Fix Round 2 回归单测 -----------------------------------------
+
+_TINY_PNG = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+    b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+_SHEET_RELS_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_DOC_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_CT_WS_OVERRIDE = (
+    '<Override PartName="/xl/worksheets/{name}" '
+    'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+)
+
+
+def _patch_xlsx_entries(
+    base: bytes,
+    updates: dict[str, bytes],
+    *,
+    drop: tuple[str, ...] = (),
+) -> bytes:
+    dropped = {item.casefold() for item in drop}
+    updated_keys = {item.casefold() for item in updates}
+    buf = io.BytesIO()
+    with (
+        zipfile.ZipFile(io.BytesIO(base), "r") as src,
+        zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as dst,
+    ):
+        for info in src.infolist():
+            key = info.filename.casefold()
+            if key in dropped or key in updated_keys:
+                continue
+            dst.writestr(info, src.read(info.filename))
+        for name, data in updates.items():
+            dst.writestr(name, data)
+    return buf.getvalue()
+
+
+def _read_zip_entry(raw: bytes, entry_name: str) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        return zf.read(entry_name)
+
+
+def _build_repro_xlsx(
+    member_name: str,
+    sheet_payload: bytes,
+    *,
+    with_override: bool,
+) -> bytes:
+    base = _xlsx_bytes([["q", "a"], ["1", "2"]])
+    ct_text = _read_zip_entry(base, "[Content_Types].xml").decode("utf-8")
+    if with_override:
+        override = _CT_WS_OVERRIDE.format(name=member_name)
+        ct_text = ct_text.replace("</Types>", f"{override}</Types>")
+    wb_rels = _read_zip_entry(base, "xl/_rels/workbook.xml.rels").decode("utf-8")
+    wb_rels = wb_rels.replace("worksheets/sheet1.xml", f"worksheets/{member_name}")
+    return _patch_xlsx_entries(
+        base,
+        {
+            "[Content_Types].xml": ct_text.encode("utf-8"),
+            "xl/_rels/workbook.xml.rels": wb_rels.encode("utf-8"),
+            f"xl/worksheets/{member_name}": sheet_payload,
+        },
+        drop=("xl/worksheets/sheet1.xml",),
+    )
+
+
+def _build_media_xlsx() -> bytes:
+    base = _xlsx_bytes([["q", "a"], ["1", "2"]])
+    ct_text = _read_zip_entry(base, "[Content_Types].xml").decode("utf-8")
+    extras = (
+        '<Default Extension="png" ContentType="image/png"/>'
+        '<Override PartName="/xl/drawings/drawing1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>'
+    )
+    ct_text = ct_text.replace("</Types>", f"{extras}</Types>")
+    sheet_rels = (
+        f'<Relationships xmlns="{_SHEET_RELS_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_REL_TYPE}/drawing" '
+        'Target="../drawings/drawing1.xml"/></Relationships>'
+    )
+    drawing_rels = (
+        f'<Relationships xmlns="{_SHEET_RELS_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_REL_TYPE}/image" '
+        'Target="../media/logo.png"/></Relationships>'
+    )
+    drawing_xml = (
+        '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing"/>'
+    )
+    return _patch_xlsx_entries(
+        base,
+        {
+            "[Content_Types].xml": ct_text.encode("utf-8"),
+            "xl/media/logo.png": _TINY_PNG,
+            "xl/drawings/drawing1.xml": drawing_xml.encode("utf-8"),
+            "xl/drawings/_rels/drawing1.xml.rels": drawing_rels.encode("utf-8"),
+            "xl/worksheets/_rels/sheet1.xml.rels": sheet_rels.encode("utf-8"),
+        },
+    )
+
+
+@pytest.mark.parametrize("with_override", [True, False])
+def test_xlsx_rejects_png_utf8_and_bin_utf16_entity_bypasses(with_override: bool) -> None:
+    utf8_sheet = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<!DOCTYPE worksheet [<!ENTITY a "HELLO_FROM_ENTITY">]>'
+        b'<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>&a;</t></is></c></row></sheetData>'
+        b"</worksheet>"
+    )
+    png_bypass = _build_repro_xlsx("sheet1.png", utf8_sheet, with_override=with_override)
+    with pytest.raises(FtwError) as err1:
+        dataset_hub._parse_xlsx_preview(png_bypass, limit=20)
+    assert err1.value.code == EXIT_SOURCE
+
+    utf16_sheet = (
+        '<?xml version="1.0" encoding="UTF-16"?>'
+        '<!DOCTYPE worksheet [<!ENTITY a "UTF16_ENTITY_BYPASS">]>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>&a;</t></is></c></row></sheetData>'
+        "</worksheet>"
+    ).encode("utf-16")
+    bin_bypass = _build_repro_xlsx("sheet1.bin", utf16_sheet, with_override=with_override)
+    with pytest.raises(FtwError) as err2:
+        dataset_hub._parse_xlsx_preview(bin_bypass, limit=20)
+    assert err2.value.code == EXIT_SOURCE
+
+    # 即使未在 workbook.xml.rels 或 [Content_Types].xml 引用，也必须拒绝。
+    base = _xlsx_bytes([["q"], ["1"]])
+    for name, data in (
+        ("xl/worksheets/sheet1.png", utf8_sheet),
+        ("xl/worksheets/sheet1.bin", utf16_sheet),
+        ("xl/worksheets/sheet1.bin", utf16_sheet[2:]),  # 无 BOM 的 UTF-16LE
+    ):
+        unreferenced = _patch_xlsx_entries(base, {name: data})
+        with pytest.raises(FtwError) as err3:
+            dataset_hub._parse_xlsx_preview(unreferenced, limit=20)
+        assert err3.value.code == EXIT_SOURCE
+
+
+def test_xlsx_rejects_midstream_dtd_and_chunk_boundary_utf16(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = _xlsx_bytes([["q"], ["1"]])
+    monkeypatch.setattr(dataset_hub, "CHUNK_BYTES", 32)
+    payloads = [
+        _TINY_PNG + b'<!DOCTYPE x [<!ENTITY a "late">]>',
+        _TINY_PNG + b" " * 19 + "<!DOCTYPE x>".encode("utf-16-le"),
+        _TINY_PNG + b" " * 20 + "<!ENTITY a '1'>".encode("utf-16-be"),
+        _TINY_PNG + "<!DOCTYPE x>".encode("utf-32-le"),
+    ]
+    for data in payloads:
+        bad = _patch_xlsx_entries(base, {"xl/media/logo.png": data})
+        with pytest.raises(FtwError) as err:
+            dataset_hub._parse_xlsx_preview(bad, limit=20)
+        assert err.value.code == EXIT_SOURCE
+
+
+def test_xlsx_validates_content_types_xml() -> None:
+    base = _xlsx_bytes([["q"], ["1"]])
+    ct_orig = _read_zip_entry(base, "[Content_Types].xml").decode("utf-8")
+    ct_default_xml = ct_orig.replace(
+        "</Types>", '<Default Extension="png" ContentType="application/xml"/></Types>'
+    ).encode("utf-8")
+    ct_override_smuggle = ct_orig.replace(
+        "</Types>",
+        '<Override PartName="/xl/worksheets/sheet1.png%23.xml" ContentType="application/xml"/>'
+        "</Types>",
+    ).encode("utf-8")
+    bad_cases: list[bytes] = [
+        _patch_xlsx_entries(base, {"[Content_Types].xml": ct_default_xml}),
+        _patch_xlsx_entries(base, {"[Content_Types].xml": ct_override_smuggle}),
+        _patch_xlsx_entries(base, {}, drop=("[Content_Types].xml",)),
+        _patch_xlsx_entries(base, {"[Content_Types].xml": b"<broken"}),
+    ]
+    for payload in bad_cases:
+        with pytest.raises(FtwError) as err:
+            dataset_hub._parse_xlsx_preview(payload, limit=20)
+        assert err.value.code == EXIT_SOURCE
+
+
+@pytest.mark.parametrize(
+    ("rels_path", "rel_type", "target", "target_mode"),
+    [
+        ("xl/_rels/workbook.xml.rels", "worksheet", "worksheets/sheet1.png", None),
+        ("xl/worksheets/_rels/sheet1.xml.rels", "image", "../worksheets/sheet1.png", None),
+        ("xl/_rels/workbook.xml.rels", "worksheet", "../../evil.xml", None),
+        ("xl/_rels/workbook.xml.rels", "worksheet", "/C:/evil.xml", None),
+        ("xl/_rels/workbook.xml.rels", "hyperlink", "https://example.com", " External"),
+        ("xl/_rels/workbook.xml.rels", "worksheet", "worksheets/sheet1.png%23.xml", None),
+    ],
+)
+def test_xlsx_validates_rels_xml(
+    rels_path: str, rel_type: str, target: str, target_mode: str | None
+) -> None:
+    base = _xlsx_bytes([["q"], ["1"]])
+    mode_attr = f' TargetMode="{target_mode}"' if target_mode is not None else ""
+    rels_xml = (
+        f'<Relationships xmlns="{_SHEET_RELS_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_REL_TYPE}/{rel_type}"'
+        f'{mode_attr} Target="{target}"/></Relationships>'
+    ).encode()
+    payload = _patch_xlsx_entries(
+        base, {rels_path: rels_xml, "xl/worksheets/sheet1.png": _TINY_PNG}
+    )
+    with pytest.raises(FtwError) as err:
+        dataset_hub._parse_xlsx_preview(payload, limit=20)
+    assert err.value.code == EXIT_SOURCE
+
+
+def test_xlsx_rejects_malformed_rels_and_ucs_ebcdic_and_prechecks_total(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = _xlsx_bytes([["q"], ["1"]])
+    for name, data in (
+        ("xl/_rels/workbook.xml.rels", b"<broken"),
+        ("xl/workbook.xml", b'<?xml version="1.0" encoding="ucs-2"?><workbook/>'),
+        ("xl/workbook.xml", b'<?xml version="1.0" encoding="ucs-4"?><workbook/>'),
+        ("xl/workbook.xml", b"\x4c\x6f\xa7\x94\x40"),
+        ("xl/media/logo.bin", b"\x4c\x6f\xa7\x94\x40"),
+    ):
+        with pytest.raises(FtwError) as err:
+            dataset_hub._parse_xlsx_preview(_patch_xlsx_entries(base, {name: data}), limit=20)
+        assert err.value.code == EXIT_SOURCE
+
+    called = 0
+    real_stream = dataset_hub._stream_validate_xlsx_member
+
+    def spy_stream(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called
+        called += 1
+        return real_stream(*args, **kwargs)
+
+    monkeypatch.setattr(dataset_hub, "_stream_validate_xlsx_member", spy_stream)
+    monkeypatch.setattr(dataset_hub, "XLSX_MAX_UNCOMPRESSED_BYTES", 200)
+    with pytest.raises(FtwError) as total_err:
+        dataset_hub._parse_xlsx_preview(base, limit=20)
+    assert total_err.value.code == EXIT_SOURCE
+    assert called == 0
+
+
+def test_xlsx_benign_media_logo_png_previews_cleanly() -> None:
+    payload = _build_media_xlsx()
+    parsed = dataset_hub._parse_xlsx_preview(payload, limit=20)
+    assert parsed.columns == ["q", "a"]
+    assert parsed.rows == [{"q": "1", "a": "2"}]
+    assert parsed.truncated is False
