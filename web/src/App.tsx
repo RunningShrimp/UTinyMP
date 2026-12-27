@@ -24,6 +24,7 @@ import {
 import { RecommendCard } from "./components/RecommendCard";
 import { Sidebar } from "./components/Sidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { SynthDataWizard } from "./components/SynthDataWizard";
 import { TopBar, type ActiveView, type UiMode } from "./components/TopBar";
 import ChatView from "./components/ChatView";
 import {
@@ -73,6 +74,7 @@ import {
   type ThemeMode,
 } from "./lib/m1b_helpers";
 import { jobStatusLabel } from "./lib/m1d_helpers";
+import { detectUnpricedWarning, formatDistillCost } from "./lib/m2a_helpers";
 
 type JobFilter = "all" | "running" | "succeeded" | "failed" | "other";
 
@@ -296,6 +298,7 @@ export default function App() {
   const [uiMode, setUiMode] = useState<UiMode>(readInitialMode);
   const [devToolsOpen, setDevToolsOpen] = useState(false);
   const [recommendDetailsOpen, setRecommendDetailsOpen] = useState(false);
+  const [synthWizardOpen, setSynthWizardOpen] = useState(false);
   // 视图切换不引路由库：主视图互斥渲染，默认首页提供双起点与一键示例体验。
   const [view, setView] = useState<ActiveView>("home");
   const [health, setHealth] = useState<Health | null>(null);
@@ -464,6 +467,7 @@ export default function App() {
     setDistillPlan(null);
     setDistillBusy(false);
     setRecommendDetailsOpen(false);
+    setSynthWizardOpen(false);
     prevActiveRef.current = { project: selected, active: false };
   }, [selected]);
 
@@ -1342,6 +1346,7 @@ export default function App() {
   }
 
   function renderDistillCard(projectName: string) {
+    const planWarning = distillPlan ? detectUnpricedWarning(distillPlan) : null;
     return (
       <section className="card">
         <h3>蒸馏</h3>
@@ -1351,7 +1356,8 @@ export default function App() {
           <>
             <p className="muted">
               样本 {distill.samples} · 完成 {distill.done} · 失败 {distill.failed} · 缓存{" "}
-              {distill.cached} · 截断 {distill.truncated} · 花费 {distill.spend} {distill.currency}
+              {distill.cached} · 截断 {distill.truncated} · 花费{" "}
+              {formatDistillCost(distill.spend, distill.currency, distill.costsByCurrency)}
               {distill.traceFile ? ` · ${distill.traceFile}` : ""}
             </p>
             <div className="actions">
@@ -1371,10 +1377,20 @@ export default function App() {
             {distillPlan ? (
               <p className="banner">
                 预计 {distillPlan.samples} 条：输入 {distillPlan.tokensIn} / 输出{" "}
-                {distillPlan.tokensOut} token，合计 {distillPlan.totalCost} {distillPlan.currency}
+                {distillPlan.tokensOut} token，合计{" "}
+                {formatDistillCost(
+                  distillPlan.totalCost,
+                  distillPlan.currency,
+                  distillPlan.costsByCurrency,
+                )}
                 {distillPlan.assumptions.length > 0
                   ? `（${distillPlan.assumptions.join("；")}）`
                   : ""}
+              </p>
+            ) : null}
+            {planWarning ? (
+              <p className="banner" role="status">
+                {planWarning}
               </p>
             ) : null}
             <div className="chips">
@@ -1826,6 +1842,34 @@ export default function App() {
                 onDataChanged={handleDataOrConfigChanged}
                 onError={handleChildAuthError}
               />
+              <section className="card">
+                <h3>AI 帮我造数据（两阶段合成工作台）</h3>
+                <p className="muted">
+                  没有现成 Excel 或需要补充推理样本时，可先生成或编辑种子，再预估成本、执行合成、逐条精修并打包入训。
+                </p>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    aria-expanded={synthWizardOpen}
+                    onClick={() => setSynthWizardOpen((open) => !open)}
+                  >
+                    {synthWizardOpen ? "收起合成工作台" : "展开合成工作台"}
+                  </button>
+                </div>
+                {synthWizardOpen ? (
+                  <div style={{ marginTop: "var(--space-4)" }}>
+                    <SynthDataWizard
+                      name={summary.name}
+                      token={token}
+                      tick={detailTick}
+                      simpleMode={true}
+                      onPackaged={handleDataOrConfigChanged}
+                      onOpenLog={handleOpenLog}
+                      onAuthError={handleChildAuthError}
+                    />
+                  </div>
+                ) : null}
+              </section>
             </div>
 
             <div id="step-2" className="step-block">
