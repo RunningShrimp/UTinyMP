@@ -118,10 +118,22 @@ function findJsxSelfClosingTags(source, tagName) {
   return [...source.matchAll(re)].map((match) => match[0]);
 }
 
+function sliceBalancedBlock(source, openBraceIdx) {
+  let depth = 0;
+  for (let i = openBraceIdx; i < source.length; i += 1) {
+    if (source[i] === "{") depth += 1;
+    else if (source[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return source.slice(openBraceIdx, i + 1);
+    }
+  }
+  return null;
+}
+
 function assertM3aHygiene(label, rawSrc, strippedSrc) {
   const anyAnnotationRe =
     /:\s*any\b|\bas\s+any\b|<\s*any\s*>|\bany\s*\[\s*\]|\bArray\s*<\s*any\s*>|\bPromise\s*<\s*any\s*>|\bSet\s*<\s*any\s*>|\b(?:Map|Record)\s*<[^,>]+,\s*any\s*>/;
-  const windowDialogRe = /\bwindow\.(?:confirm|alert|prompt)\b/;
+  const windowDialogRe = /\b(?:window|globalThis)\??\.(?:confirm|alert|prompt)\b/;
   const bareDialogCallRe = /(?<![\w$.])(?:confirm|alert|prompt)\s*\(/;
   const rawColorRe = /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/;
 
@@ -129,7 +141,7 @@ function assertM3aHygiene(label, rawSrc, strippedSrc) {
   assert.equal(anyAnnotationRe.test(strippedSrc), false, `${label} 不得包含 TS any 注解`);
   assert.equal(strippedSrc.includes("dangerouslySetInnerHTML"), false, `${label} 不得使用 dangerouslySetInnerHTML`);
   assert.equal(/\bnew\s+EventSource\b/.test(strippedSrc), false, `${label} 不得直接使用 new EventSource`);
-  assert.equal(windowDialogRe.test(strippedSrc), false, `${label} 不得调用 window.confirm/alert/prompt`);
+  assert.equal(windowDialogRe.test(strippedSrc), false, `${label} 不得调用 window/globalThis confirm/alert/prompt`);
   assert.equal(bareDialogCallRe.test(strippedSrc), false, `${label} 不得调用原生 confirm/alert/prompt`);
   assert.equal(/[✓✗]/.test(rawSrc), false, `${label} 不得包含裸字符勾叉符号`);
   assert.equal(/<a\b[^>]*\bhref\s*=/i.test(strippedSrc), false, `${label} 不得包含 <a href>`);
@@ -249,9 +261,11 @@ assert.equal(/\bnamespace\s+[A-Za-z_$]/.test(helpersStripped), false, "m3a_helpe
 
 const apiSrc = readWeb("src/lib/api.ts");
 const apiStripped = scanJs(apiSrc);
-const m3aImportLines = [...apiStripped.matchAll(/^\s*import[^\n;]*["']\.\/m3a_helpers["'][^\n;]*;?/gm)].map(
-  (match) => match[0],
-);
+const m3aImportLines = [
+  ...apiStripped.matchAll(
+    /^\s*import\b\s*(?:(?:(?!^\s*import\b)[^;])*\bfrom\s*)?["']\.\/m3a_helpers["'][^\n;]*;?/gm,
+  ),
+].map((match) => match[0]);
 assert.ok(m3aImportLines.length > 0, "api.ts 应从 ./m3a_helpers 引入类型");
 for (const line of m3aImportLines) {
   assert.ok(/^\s*import\s+type\b/.test(line), `api.ts 只允许 import type 引入 ./m3a_helpers：${line}`);
@@ -306,6 +320,21 @@ assert.ok(devToolsDetails.length >= 2, 'App.tsx 须保留两处 <details classNa
 assert.ok(
   devToolsDetails.some((block) => block.includes('setView("targets")')),
   '<details className="card dev-tools"> 内须包含 setView("targets") 入口',
+);
+const refreshStart = appStripped.indexOf("const refresh = useCallback(");
+assert.ok(refreshStart !== -1, "App.tsx 须包含 refresh()");
+const refreshOpenBrace = appStripped.indexOf("{", refreshStart);
+const refreshBody = refreshOpenBrace === -1 ? null : sliceBalancedBlock(appStripped, refreshOpenBrace);
+assert.ok(refreshBody !== null, "App.tsx 须定位到完整的 refresh() 函数体");
+const targetsFulfilledIdx = refreshBody.search(/if\s*\(\s*targetsRes\.status\s*===\s*"fulfilled"\s*\)\s*\{/);
+assert.ok(targetsFulfilledIdx !== -1, 'refresh() 须处理 targetsRes.status === "fulfilled"');
+const targetsFulfilledBlock = sliceBalancedBlock(refreshBody, refreshBody.indexOf("{", targetsFulfilledIdx));
+assert.ok(targetsFulfilledBlock !== null, 'refresh() 须包含完整的 targetsRes.status === "fulfilled" 分支');
+assert.ok(
+  /setDeployPick\s*\(\s*\(\s*([\w$]+)\s*\)\s*=>[\s\S]*?\1\s*===\s*LOCAL_TARGET[\s\S]*?\.some\s*\([\s\S]*?(?:\.alias\s*===\s*\1|\1\s*===\s*[\w$]+\.alias)[\s\S]*?\?\s*\1\s*:\s*LOCAL_TARGET/.test(
+    targetsFulfilledBlock,
+  ),
+  "refresh() 刷新目标列表时须调用 setDeployPick() 并在已选别名消失时回退到 LOCAL_TARGET",
 );
 
 // 6. styles.css 覆盖率与令牌纯净度检查

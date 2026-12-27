@@ -536,7 +536,13 @@ export default function App() {
         );
       }
       if (targetsRes.status === "fulfilled") {
-        setTargets(targetsRes.value);
+        const nextTargets = targetsRes.value;
+        setTargets(nextTargets);
+        setDeployPick((previous) =>
+          previous === LOCAL_TARGET || nextTargets.some((entry) => entry.alias === previous)
+            ? previous
+            : LOCAL_TARGET,
+        );
       }
       const failures = [healthRes, projectsRes, targetsRes].flatMap((result) =>
         result.status === "rejected" ? [result.reason] : [],
