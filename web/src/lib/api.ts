@@ -6563,5 +6563,380 @@ export async function fetchSweepDetail(
   };
 }
 
+// ------------------------------------------------ M2-B 双源模型拉取与公开数据集检索导入
 
+export type ModelCacheInfo = {
+  model_id: string;
+  cached: boolean;
+  source: string;
+  path: string | null;
+  revision: string | null;
+  files: number;
+  bytes: number;
+  has_config: boolean;
+};
 
+export type FetchModelCacheOptions = {
+  model_id?: string;
+  source?: string;
+  hf_id?: string;
+};
+
+export type ModelPullStartOptions = {
+  model_id?: string;
+  source?: "modelscope" | "hf";
+  revision?: string;
+  idempotencyKey?: string;
+};
+
+export type ModelPullStartResult = {
+  job_id: string;
+  status: string;
+  kind: string;
+  model_id: string;
+  source: string;
+  sse_url: string;
+  replayed: boolean;
+};
+
+export type DatasetHubAdapterInfo = {
+  id: string;
+  display_name: string;
+  available: boolean;
+  requires_token: boolean;
+  note: string;
+};
+
+export type DatasetSearchSource = "modelscope" | "hf";
+
+export type DatasetSearchOptions = {
+  query: string;
+  source: DatasetSearchSource;
+  limit?: number;
+  license_allow?: string[];
+  idempotencyKey?: string;
+};
+
+export type DatasetSearchCandidate = {
+  id: string;
+  name: string;
+  source: string;
+  collect_type: string;
+  collect_id: string;
+  dataset_id: string | null;
+  license: string;
+  est_bytes: number | null;
+  rows: number | null;
+  downloads: number | null;
+  updated_at: string | null;
+  evidence: string | null;
+  description: string;
+  score: number | null;
+  requires_confirm: boolean;
+};
+
+export type DatasetSearchResult = {
+  search_id: string;
+  query: string;
+  source: string;
+  candidates: DatasetSearchCandidate[];
+  excluded_deny: string[];
+  replayed: boolean;
+};
+
+export type DatasetHubPreviewOptions = {
+  source: DatasetSearchSource;
+  dataset_id: string;
+  limit?: number;
+  config?: string;
+  split?: string;
+  revision?: string;
+};
+
+export type DatasetHubPreviewResult = {
+  source: string;
+  dataset_id: string;
+  revision: string | null;
+  config: string | null;
+  split: string | null;
+  columns: string[];
+  rows: JsonObject[];
+  row_count: number;
+  truncated: boolean;
+  license: string;
+  license_denied: boolean;
+  denied_reasons: string[];
+};
+
+export type DatasetHubImportOptions = {
+  source: DatasetSearchSource;
+  dataset_id: string;
+  confirm: boolean;
+  config?: string;
+  split?: string;
+  revision?: string;
+  mapping?: Record<string, string | null>;
+  idempotencyKey?: string;
+};
+
+export type DatasetHubImportResult = {
+  ok: boolean;
+  source: string;
+  dataset_id: string;
+  revision: string | null;
+  license: string;
+  imported_file: string | null;
+  rows: number;
+  bad_rows: number;
+  snapshot: string | null;
+  status: string;
+  readiness: DataReadiness | null;
+  rebuilt: boolean;
+  leakage: LeakageReport | null;
+  rebuild_error: RebuildError | null;
+  warnings: string[];
+  audit_ref: string;
+  replayed: boolean;
+};
+
+function readFinite(obj: JsonObject, key: string): number | null {
+  const value = readNumber(obj, key);
+  return value !== null && Number.isFinite(value) ? value : null;
+}
+
+function normalizeLicenseText(raw: unknown): string {
+  if (typeof raw === "string") return raw.trim() || "unknown";
+  if (Array.isArray(raw)) {
+    const parts = raw
+      .filter((item): item is string => typeof item === "string")
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    return parts.length > 0 ? parts.join(", ") : "unknown";
+  }
+  return "unknown";
+}
+
+function setNonEmptyParam(params: URLSearchParams, key: string, value: string | undefined): void {
+  const trimmed = value?.trim();
+  if (trimmed) params.set(key, trimmed);
+}
+
+function parseDatasetHubAdapter(value: unknown): DatasetHubAdapterInfo | null {
+  const obj = asObject(value);
+  const id = obj ? readString(obj, "id") : null;
+  if (!obj || id === null) return null;
+  return {
+    id,
+    display_name: readString(obj, "display_name") ?? id,
+    available: obj.available === true,
+    requires_token: obj.requires_token === true,
+    note: readString(obj, "note") ?? "",
+  };
+}
+
+function parseDatasetSearchCandidate(value: unknown): DatasetSearchCandidate | null {
+  const obj = asObject(value);
+  const id = obj ? readString(obj, "id") : null;
+  if (!obj || id === null) return null;
+  return {
+    id,
+    name: readString(obj, "name") ?? id,
+    source: readString(obj, "source") ?? "",
+    collect_type: readString(obj, "collect_type") ?? "",
+    collect_id: readString(obj, "collect_id") ?? "",
+    dataset_id: readString(obj, "dataset_id"),
+    license: normalizeLicenseText(obj.license),
+    est_bytes: readFinite(obj, "est_bytes"),
+    rows: readFinite(obj, "rows"),
+    downloads: readFinite(obj, "downloads"),
+    updated_at: readString(obj, "updated_at"),
+    evidence: readString(obj, "evidence"),
+    description: readString(obj, "description") ?? "",
+    score: readFinite(obj, "score"),
+    requires_confirm: obj.requires_confirm === true,
+  };
+}
+
+/** 只读查询工程目标模型缓存状态（GET /api/projects/{name}/models/cache）。 */
+export async function fetchModelCache(
+  name: string,
+  token: string,
+  opts: FetchModelCacheOptions = {},
+): Promise<ModelCacheInfo> {
+  const params = new URLSearchParams();
+  setNonEmptyParam(params, "model_id", opts.model_id);
+  setNonEmptyParam(params, "source", opts.source);
+  setNonEmptyParam(params, "hf_id", opts.hf_id);
+  const qs = params.toString();
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/models/cache${qs ? `?${qs}` : ""}`,
+    token,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("模型缓存响应不合法");
+  return {
+    model_id: readString(obj, "model_id") ?? opts.model_id ?? "",
+    cached: obj.cached === true,
+    source: readString(obj, "source") ?? opts.source ?? "",
+    path: readString(obj, "path"),
+    revision: readString(obj, "revision"),
+    files: readFinite(obj, "files") ?? 0,
+    bytes: readFinite(obj, "bytes") ?? 0,
+    has_config: obj.has_config === true,
+  };
+}
+
+/** 派发后台模型拉取任务（POST /api/projects/{name}/models/pull，支持 202 与 200 重放）。 */
+export async function startModelPull(
+  name: string,
+  token: string,
+  opts: ModelPullStartOptions = {},
+): Promise<ModelPullStartResult> {
+  const payload: JsonObject = {};
+  if (opts.model_id !== undefined) payload.model_id = opts.model_id;
+  if (opts.source !== undefined) payload.source = opts.source;
+  if (opts.revision !== undefined) payload.revision = opts.revision;
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/models/pull`,
+    token,
+    payload,
+    opts.idempotencyKey,
+  );
+  const obj = asObject(body);
+  const jobId = obj ? readString(obj, "job_id") : null;
+  if (!obj || jobId === null) throw new Error("模型拉取响应不合法");
+  return {
+    job_id: jobId,
+    status: readString(obj, "status") ?? "",
+    kind: readString(obj, "kind") ?? "",
+    model_id: readString(obj, "model_id") ?? opts.model_id ?? "",
+    source: readString(obj, "source") ?? opts.source ?? "",
+    sse_url: readString(obj, "sse_url") ?? "",
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 获取已注册的公开数据集平台适配器清单（GET /api/datasets/hub/adapters）。 */
+export async function fetchDatasetHubAdapters(token: string): Promise<DatasetHubAdapterInfo[]> {
+  const body = await getJson("/datasets/hub/adapters", token);
+  const obj = asObject(body);
+  if (!obj) return [];
+  return readArray(obj, "adapters")
+    .map(parseDatasetHubAdapter)
+    .filter((item): item is DatasetHubAdapterInfo => item !== null);
+}
+
+/** 检索公开数据集候选（POST /api/projects/{name}/datasets/searches，支持 202 与 200 重放）。 */
+export async function searchDatasets(
+  name: string,
+  token: string,
+  opts: DatasetSearchOptions,
+): Promise<DatasetSearchResult> {
+  const payload: JsonObject = { query: opts.query, source: opts.source };
+  if (opts.limit !== undefined) payload.limit = opts.limit;
+  if (opts.license_allow && opts.license_allow.length > 0) {
+    payload.license_allow = opts.license_allow;
+  }
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/datasets/searches`,
+    token,
+    payload,
+    opts.idempotencyKey,
+  );
+  const obj = asObject(body);
+  const searchId = obj ? readString(obj, "search_id") : null;
+  if (!obj || searchId === null) throw new Error("数据集检索响应不合法");
+  return {
+    search_id: searchId,
+    query: readString(obj, "query") ?? opts.query,
+    source: readString(obj, "source") ?? opts.source,
+    candidates: readArray(obj, "candidates")
+      .map(parseDatasetSearchCandidate)
+      .filter((item): item is DatasetSearchCandidate => item !== null),
+    excluded_deny: stringRows(obj, "excluded_deny"),
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 预览公开数据集前 N 行与许可证状态（GET /api/projects/{name}/datasets/hub/preview）。 */
+export async function previewDatasetHub(
+  name: string,
+  token: string,
+  opts: DatasetHubPreviewOptions,
+): Promise<DatasetHubPreviewResult> {
+  const params = new URLSearchParams();
+  params.set("source", opts.source);
+  params.set("dataset_id", opts.dataset_id);
+  if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+  setNonEmptyParam(params, "config", opts.config);
+  setNonEmptyParam(params, "split", opts.split);
+  setNonEmptyParam(params, "revision", opts.revision);
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/datasets/hub/preview?${params.toString()}`,
+    token,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("数据集预览响应不合法");
+  const rows = parseObjectList(obj, "rows");
+  const directReasons = stringRows(obj, "denied_reasons");
+  const deniedReasons =
+    directReasons.length > 0 ? directReasons : stringRows(obj, "license_denied_matches");
+  return {
+    source: readString(obj, "source") ?? opts.source,
+    dataset_id: readString(obj, "dataset_id") ?? opts.dataset_id,
+    revision: readString(obj, "revision"),
+    config: readString(obj, "config"),
+    split: readString(obj, "split"),
+    columns: stringRows(obj, "columns"),
+    rows,
+    row_count: readFinite(obj, "row_count") ?? rows.length,
+    truncated: obj.truncated === true,
+    license: normalizeLicenseText(obj.license),
+    license_denied: obj.license_denied === true,
+    denied_reasons: deniedReasons,
+  };
+}
+
+/** 确认导入公开数据集（POST /api/projects/{name}/datasets/hub/import，需 R4 confirm）。 */
+export async function importDatasetHub(
+  name: string,
+  token: string,
+  opts: DatasetHubImportOptions,
+): Promise<DatasetHubImportResult> {
+  const payload: JsonObject = {
+    source: opts.source,
+    dataset_id: opts.dataset_id,
+    confirm: opts.confirm,
+  };
+  if (opts.config !== undefined) payload.config = opts.config;
+  if (opts.split !== undefined) payload.split = opts.split;
+  if (opts.revision !== undefined) payload.revision = opts.revision;
+  if (opts.mapping !== undefined) payload.mapping = opts.mapping;
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/datasets/hub/import`,
+    token,
+    payload,
+    opts.idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("数据集导入响应不合法");
+  return {
+    ok: obj.ok === true,
+    source: readString(obj, "source") ?? opts.source,
+    dataset_id: readString(obj, "dataset_id") ?? opts.dataset_id,
+    revision: readString(obj, "revision"),
+    license: normalizeLicenseText(obj.license),
+    imported_file: readString(obj, "imported_file"),
+    rows: readFinite(obj, "rows") ?? 0,
+    bad_rows: readFinite(obj, "bad_rows") ?? 0,
+    snapshot: readString(obj, "snapshot"),
+    status: readString(obj, "status") ?? "",
+    readiness: parseReadiness(obj.readiness),
+    rebuilt: obj.rebuilt === true,
+    leakage: parseLeakage(obj.leakage),
+    rebuild_error: parseRebuildError(obj.rebuild_error),
+    warnings: stringRows(obj, "warnings"),
+    audit_ref: readString(obj, "audit_ref") ?? "",
+    replayed: obj.replayed === true,
+  };
+}

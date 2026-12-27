@@ -170,7 +170,7 @@ function CatalogModelCard(props: {
       <div className="catalog-card-badges">
         <span className="chip">{catalogTierLabel(item.tier)}</span>
         <span className="chip">中文 {item.chinese_score}</span>
-        {item.cached ? <span className="badge ok-soft">已缓存</span> : null}
+        {item.cached ? <span className="badge ok-soft">已缓存</span> : <span className="chip">未缓存</span>}
         {item.liger_supported ? <span className="chip">支持 Liger</span> : null}
       </div>
       <div className="catalog-card-metrics">
@@ -180,6 +180,9 @@ function CatalogModelCard(props: {
         <span>{accelerator === "mps" ? "QLoRA：MPS 不支持" : `QLoRA 显存：约 ${item.vram_qlora_gb} GB`}</span>
       </div>
       <p className="muted small">{item.summary}</p>
+      <div className="muted small">
+        {item.cached ? "本机已缓存，可直接选用" : "未缓存，选用后可一键拉取"}
+      </div>
       <div className="catalog-card-actions">
         <button type="button" className="primary-btn" onClick={() => onSelect({ model_id: item.id, model_source: "modelscope" })}>
           选用此模型

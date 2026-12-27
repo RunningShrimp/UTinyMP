@@ -34,6 +34,7 @@ import {
 import { DriftConflictModal } from "./DriftConflictModal";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import { ModelCatalogModal, type ModelCatalogSelection } from "./ModelCatalogModal";
+import { ModelPullCard } from "./ModelPullCard";
 import { AlertTriangleIcon, CheckCircleIcon, CpuIcon, RefreshIcon, SlidersIcon } from "./Icons";
 
 export type ModelConfigPanelProps = {
@@ -44,6 +45,7 @@ export type ModelConfigPanelProps = {
   target?: string;
   simpleMode?: boolean;
   onConfigSaved?: () => void;
+  onOpenLog?: (jobId: string) => void;
   onError?: (caught: unknown) => void;
 };
 
@@ -870,6 +872,8 @@ function ModelConfigPanelInner(props: ModelConfigPanelProps) {
   const handleCloseCatalog = useCallback(() => setCatalogOpen(false), []);
   const handleCancelConflict = useCallback(() => setPendingConflict(null), [setPendingConflict]);
   const handleConfirmOverwrite = useCallback(() => { void confirmOverwrite(); }, [confirmOverwrite]);
+  const reloadRecommend = loader.reload;
+  const handleCachedChanged = useCallback(() => { void reloadRecommend(); }, [reloadRecommend]);
   const actions = buildDraftHandlers(state, isMps, setCatalogOpen);
   const handleSave = () => {
     if (state.effectiveSpec === null) return;
@@ -889,6 +893,15 @@ function ModelConfigPanelInner(props: ModelConfigPanelProps) {
       <RecommendSummaryCard recommend={loader.recommend} loading={loader.loading} draftModelId={state.draft.model_id} isMps={isMps} disabled={controlsDisabled} simpleMode={simpleMode} onApplyChoice={actions.handleApplyChoice} onPickAlternative={actions.handlePickAlternative} />
       <PresetPillsRow presets={loader.recommend?.presets ?? []} activePreset={state.activePreset} disabled={controlsDisabled} onApply={actions.handleApplyPreset} />
       <ModelIdentityFields draft={state.draft} disabled={controlsDisabled} onUpdate={actions.updateDraft} onOpenCatalog={actions.handleOpenCatalog} />
+      <ModelPullCard
+        name={props.name}
+        token={token}
+        modelId={state.draft.model_id}
+        modelSource={state.draft.model_source}
+        onCachedChanged={handleCachedChanged}
+        onOpenLog={props.onOpenLog}
+        onError={onError}
+      />
       <TrainingParamsGrid draft={state.draft} isMps={isMps} savedMethod={state.savedMeta.method} disabled={controlsDisabled} onUpdate={actions.updateDraft} />
       <EfficiencySwitchGrid efficiency={state.draft.efficiency} disabled={controlsDisabled} onToggle={actions.handleToggleEff} />
       {state.saveFlow.validationError ? <div className="banner" role="alert">{state.saveFlow.validationError}</div> : null}
