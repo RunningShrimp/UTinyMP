@@ -22,10 +22,112 @@ function readWeb(relPath) {
   return readFileSync(path.join(WEB_DIR, relPath), "utf8");
 }
 
+function scanJs(source, start = 0, stopAtZeroBrace = false) {
+  const out = stopAtZeroBrace ? null : [];
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let seenOpenBrace = false;
+  let mode = "code";
+  const templateBraceStack = [];
+
+  for (let i = start; i < source.length; ) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    if (mode === "template") {
+      if (ch === "\\") {
+        if (out) out.push(source.slice(i, i + 2));
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        if (out) out.push(ch);
+        i += 1;
+        mode = "code";
+        continue;
+      }
+      if (ch === "$" && next === "{") {
+        if (out) out.push("${");
+        i += 2;
+        templateBraceStack.push(braceDepth);
+        braceDepth += 1;
+        mode = "code";
+        continue;
+      }
+      if (out) out.push(ch);
+      i += 1;
+      continue;
+    }
+
+    if (ch === "/" && next === "/") {
+      i += 2;
+      while (i < source.length && source[i] !== "\n" && source[i] !== "\r") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const commentStart = i;
+      i += 2;
+      while (i < source.length && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      if (out) out.push(source.slice(commentStart, i).includes("\n") ? "\n" : " ");
+      i = i < source.length ? i + 2 : i;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      const litStart = i;
+      i += 1;
+      while (i < source.length) {
+        if (source[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (source[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      if (out) out.push(source.slice(litStart, i));
+      continue;
+    }
+    if (ch === "`") {
+      if (out) out.push(ch);
+      i += 1;
+      mode = "template";
+      continue;
+    }
+
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+    else if (ch === "{") {
+      if (parenDepth === 0 && braceDepth === 0) seenOpenBrace = true;
+      braceDepth += 1;
+    } else if (ch === "}") {
+      braceDepth -= 1;
+      if (
+        templateBraceStack.length > 0 &&
+        braceDepth === templateBraceStack[templateBraceStack.length - 1]
+      ) {
+        templateBraceStack.pop();
+        if (out) out.push(ch);
+        i += 1;
+        mode = "template";
+        continue;
+      }
+      if (stopAtZeroBrace && seenOpenBrace && braceDepth === 0) {
+        return { text: "", end: i + 1 };
+      }
+    }
+
+    if (out) out.push(ch);
+    i += 1;
+  }
+
+  return stopAtZeroBrace ? { text: "", end: -1 } : { text: out.join(""), end: source.length };
+}
+
 function stripJsComments(source) {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/(^|[^:\\])\/\/[^\r\n]*/g, "$1");
+  return scanJs(source, 0, false).text;
 }
 
 function findJsxSelfClosingTags(source, tagName) {
@@ -36,19 +138,19 @@ function findJsxSelfClosingTags(source, tagName) {
 function sliceFunctionBody(source, header) {
   const start = source.indexOf(header);
   assert.notEqual(start, -1, `缺少函数定义：${header}`);
-  const nextFn = source.slice(start + 1).search(/\n(?:export\s+)?(?:async\s+)?function\s+/);
-  return nextFn === -1 ? source.slice(start) : source.slice(start, start + 1 + nextFn);
+  const { end } = scanJs(source, start, true);
+  assert.notEqual(end, -1, `函数体未闭合：${header}`);
+  return source.slice(start, end);
 }
 
 // 1. m2a_helpers.ts 零依赖与 Node 22 可擦除 TS 约束
 const helpersSrc = readWeb("src/lib/m2a_helpers.ts");
-assert.equal(/^\s*import\b/m.test(helpersSrc), false, "m2a_helpers.ts 不得包含 import 语句");
-assert.equal(/\bimport\s*\(/.test(helpersSrc), false, "m2a_helpers.ts 不得包含动态 import()");
-assert.equal(
-  /^\s*export\b[\s\S]*?\bfrom\s*["']/m.test(helpersSrc),
-  false,
-  "m2a_helpers.ts 不得包含 export ... from 语句",
-);
+const helpersStripped = stripJsComments(helpersSrc);
+const exportFromRe =
+  /(?:^|;)\s*export\s+(?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^}]*\})\s*from\s*["']/m;
+assert.equal(/^\s*import\b/m.test(helpersStripped), false, "m2a_helpers.ts 不得包含 import 语句");
+assert.equal(/\bimport\s*\(/.test(helpersStripped), false, "m2a_helpers.ts 不得包含动态 import()");
+assert.equal(exportFromRe.test(helpersStripped), false, "m2a_helpers.ts 不得包含 export ... from 语句");
 
 // 2. 全部 9 个纯函数运行时断言
 // 2.1 formatCurrencyMap
@@ -257,11 +359,16 @@ for (const anchor of [
   'role="progressbar"',
   'role="alert"',
 ]) {
-  assert.ok(wizardSrc.includes(anchor), `SynthDataWizard.tsx 缺少关键锚点：${anchor}`);
+  assert.ok(wizardStripped.includes(anchor), `SynthDataWizard.tsx 缺少关键锚点：${anchor}`);
 }
+const clearPlanBody = sliceFunctionBody(wizardSrc, "function clearDistillPlan()");
 assert.ok(
-  sliceFunctionBody(wizardSrc, "function clearDistillPlan()").includes("setApprove(false)"),
-  "clearDistillPlan 须重置 approve 状态",
+  clearPlanBody.length < 400,
+  `clearDistillPlan 切片过长（${clearPlanBody.length}），疑似越界`,
+);
+assert.ok(
+  clearPlanBody.includes("setDistillPlan(null)") && clearPlanBody.includes("setApprove(false)"),
+  "clearDistillPlan 须同时调用 setDistillPlan(null) 与 setApprove(false)",
 );
 
 const anyAnnotationRe =
@@ -280,10 +387,12 @@ assert.equal(
   false,
   "SynthDataWizard.tsx 不得直接使用 new EventSource",
 );
+const nativeDialogRe =
+  /\b(?:confirm|alert|prompt)\s*(?:\?\.\s*)?\(|\b(?:window|globalThis|self|top|parent|frames)\s*(?:\?\.\s*)?\[\s*(?:"(?:confirm|alert|prompt)"|'(?:confirm|alert|prompt)'|`(?:confirm|alert|prompt)`)\s*\]\s*(?:\?\.\s*)?\(/;
 assert.equal(
-  /\b(confirm|alert|prompt)\s*\(/.test(wizardStripped),
+  nativeDialogRe.test(wizardStripped),
   false,
-  "SynthDataWizard.tsx 不得调用原生 confirm/alert/prompt（含 window.*）",
+  "SynthDataWizard.tsx 不得调用原生 confirm/alert/prompt（含 window.*/globalThis.* 及下标访问）",
 );
 assert.equal(/[✓✗]/.test(wizardSrc), false, "SynthDataWizard.tsx 不得包含裸 ✓/✗ 字符");
 for (const tag of wizardStripped.match(/<a\b[^>]*>/gi) ?? []) {
@@ -315,6 +424,15 @@ assert.ok(
 );
 
 const distillCardBody = sliceFunctionBody(appSrc, "function renderDistillCard(");
+assert.ok(
+  distillCardBody.length < 4000,
+  `renderDistillCard 切片过长（${distillCardBody.length}），疑似越界`,
+);
+assert.equal(
+  distillCardBody.includes("renderSpecValidationCard"),
+  false,
+  "renderDistillCard 切片不得越界包含 renderSpecValidationCard",
+);
 assert.equal(
   distillCardBody.includes("{distill.spend} {distill.currency}"),
   false,
