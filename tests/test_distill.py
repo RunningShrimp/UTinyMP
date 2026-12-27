@@ -218,7 +218,11 @@ def test_estimate_no_network(
     project = _project(
         tmp_path,
         teacher=_teacher(provider=provider),
-        distill_section={"enabled": True, "thinking": {"capture": True, "mode": thinking}},
+        distill_section={
+            "enabled": True,
+            "thinking": {"capture": True, "mode": thinking},
+            "budget": {"limit": 100.0, "currency": currency},
+        },
     )
     plan = distill.estimate(project, 1200)
     assert calls == []
@@ -862,6 +866,7 @@ def test_anthropic_provider_uses_messages_api(
         distill_section={
             "enabled": True,
             "tasks": {"path": "distill/tasks/seeds.jsonl", "limit": 1},
+            "budget": {"limit": 100.0, "currency": "CNY"},
         },
         seeds=_seeds(1),
     )
@@ -1350,3 +1355,715 @@ def test_distill_secret_scope_fail_closed_and_parse_judge_scrub(
     assert "hf_AbCdEf1234567890" not in parsed_bad["reason"]
 
 
+# --- M2-A Task 2: 币种隔离、诚实定价、Judge 计费/缓存/隔离、A4 与防误重试 -----------
+
+
+def test_mixed_currency_budget_fails_closed_and_cny_limit_passes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """qwen(CNY) 对 USD 预算 fail-closed 退 2；对 CNY limit 通过且分桶统计。"""
+    monkeypatch.setenv(KEY_ENV, "sk-cny-test")
+    p_bad = tmp_path / "bad"
+    p_bad.mkdir()
+    _project(
+        p_bad,
+        teacher=_teacher(provider="qwen"),
+        distill_section={"enabled": True, "budget": {"usd": 10.0}},
+    )
+    with pytest.raises(FtwError) as exc:
+        distill.estimate(p_bad, 1000)
+    assert exc.value.code == distill.EXIT_CONFIG == 2
+    assert "CNY" in exc.value.message and "USD" in exc.value.message
+
+    p_ok = tmp_path / "ok"
+    p_ok.mkdir()
+    _project(
+        p_ok,
+        teacher=_teacher(provider="qwen"),
+        distill_section={"enabled": True, "budget": {"limit": 50.0, "currency": "CNY"}},
+    )
+    plan = distill.estimate(p_ok, 1000)
+    assert plan.currency == "CNY"
+    assert plan.total_cost is not None and plan.total_cost > 0
+    assert list(plan.costs_by_currency) == ["CNY"]
+    assert plan.costs_by_currency["CNY"] == plan.total_cost
+
+
+def test_spec_budget_pricing_overrides_builtin_price_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """project.yaml distill.budget.pricing 经 load_teacher 透传覆盖 PRICE_TABLE。"""
+    monkeypatch.setenv(KEY_ENV, "sk-spec-price")
+    project = _project(
+        tmp_path,
+        teacher=_teacher(provider="mystery-gw", base_url="https://gw.example.com/v1"),
+        distill_section={
+            "enabled": True,
+            "budget": {
+                "limit": 20.0,
+                "currency": "CNY",
+                "pricing": {
+                    "input_per_million": 1.5,
+                    "output_per_million": 3.0,
+                    "currency": "CNY",
+                    "source": "contract-2026",
+                    "verified_on": "2026-12-27",
+                },
+            },
+        },
+    )
+    plan = distill.estimate(project, 1000)
+    assert plan.price_in == 1.5
+    assert plan.price_out == 3.0
+    assert plan.currency == "CNY"
+    assert plan.price_source == "contract-2026"
+    assert plan.price_verified_on == "2026-12-27"
+    assert plan.unpriced is False
+
+
+def test_mixed_traces_and_cli_formatting_never_crash(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """MIXED 跨币种 trace 返回 spend=None/MIXED，且 logger/report/distill_cli/main 零 TypeError。"""
+    import argparse
+    import logging
+
+    from ftflow.cli import main as cli_main
+    from ftflow.runtime import distill_cli
+
+    monkeypatch.setenv(KEY_ENV, "sk-mixed")
+    project = _project(
+        tmp_path,
+        teacher=_teacher(
+            provider="deepseek",
+            judge={
+                "provider": "qwen",
+                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            },
+        ),
+        distill_section={
+            "enabled": True,
+            "budget": {"tokens": 100_000},
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+
+    def handler(request: httpx.Request, _idx: int) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body.get("model") == JUDGE_MODEL:
+            return httpx.Response(200, json=_judge_payload(0.95, "ok"))
+        return httpx.Response(200, json=_teacher_payload())
+
+    _install(monkeypatch, handler)
+    caplog.set_level(logging.INFO, logger="ftflow.distill")
+    summary = distill.run(project, limit=1)
+    assert summary["currency"] == "MIXED"
+    assert summary["cost"] is None
+    assert set(summary["costs_by_currency"]) == {"USD", "CNY"}
+    assert "None MIXED" not in caplog.text
+    assert "USD" in caplog.text and "CNY" in caplog.text
+
+    # status() 对混合 USD/CNY trace 文件返回 None 与 MIXED
+    mixed_proj = tmp_path / "mixed_status"
+    mixed_proj.mkdir()
+    _project(mixed_proj, teacher=_teacher())
+    traces_dir = mixed_proj / "distill" / "traces"
+    traces_dir.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {
+            "id": "a", "status": "ok", "cost": 0.1, "currency": "USD",
+            "tokens_in": 10, "tokens_out": 5,
+        },
+        {
+            "id": "b", "status": "ok", "cost": 0.5, "currency": "CNY",
+            "tokens_in": 10, "tokens_out": 5,
+        },
+        {
+            "id": "c", "status": "failed", "cost": 0.0, "currency": None,
+            "tokens_in": 0, "tokens_out": 0,
+        },
+    ]
+    (traces_dir / "v001.jsonl").write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8"
+    )
+    st = distill.status(mixed_proj)
+    assert st["currency"] == "MIXED"
+    assert st["spend"] is None
+    assert st["costs_by_currency"] == {"USD": 0.1, "CNY": 0.5}
+
+    report_md = distill.render_report(project)
+    assert "None MIXED" not in report_md
+    assert "USD" in report_md and "CNY" in report_md
+
+    # distill_cli 正常格式化 MIXED/None 金额
+    monkeypatch.setattr(distill, "run_with_progress", lambda _p, _o: summary)
+    assert distill_cli.main([str(project)]) == 0
+    cli_out = capsys.readouterr().out
+    assert "None MIXED" not in cli_out
+    assert "USD" in cli_out and "CNY" in cli_out
+
+    # cli/main.py plan/run/status 分支：:1531 单价显示教师自身币种 USD，非 MIXED
+    monkeypatch.setattr(cli_main, "_project_dir", lambda _name: project)
+    plan_args = argparse.Namespace(
+        distill_command="plan", name="demo", tokens_per_sample=100, as_json=False
+    )
+    assert cli_main._cmd_distill(plan_args) == 0
+    plan_out = capsys.readouterr().out
+    assert "（USD）" in plan_out
+    assert "（MIXED）" not in plan_out
+    assert "None MIXED" not in plan_out
+
+    run_args = argparse.Namespace(
+        distill_command="run",
+        name="demo",
+        fixture=None,
+        limit=1,
+        concurrency=1,
+        approve=False,
+        as_json=False,
+    )
+    monkeypatch.setattr(distill, "run", lambda *_a, **_kw: summary)
+    assert cli_main._cmd_distill(run_args) == 0
+    run_out = capsys.readouterr().out
+    assert "None MIXED" not in run_out
+    assert "USD" in run_out and "CNY" in run_out
+
+    status_args = argparse.Namespace(distill_command="status", name="demo", as_json=False)
+    monkeypatch.setattr(distill, "status", lambda _p: st)
+    assert cli_main._cmd_distill(status_args) == 0
+    status_out = capsys.readouterr().out
+    assert "None MIXED" not in status_out
+    assert "USD" in status_out and "CNY" in status_out
+
+
+def test_token_only_unpriced_teacher_requires_approval_and_not_mixed_with_cny_judge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """token_only 教师 currency=None：单独为 UNPRICED 须审批；配 CNY 评委不误标 MIXED。"""
+    monkeypatch.setenv(KEY_ENV, "sk-tok-only")
+    p_solo = tmp_path / "solo"
+    p_solo.mkdir()
+    _project(
+        p_solo,
+        teacher=_teacher(provider="anthropic", base_url="https://api.example.com"),
+        distill_section={
+            "enabled": True,
+            "budget": {"token_only": True, "tokens": 50_000},
+        },
+        seeds=_seeds(1),
+    )
+    plan_solo = distill.estimate(p_solo, 500)
+    assert plan_solo.unpriced is True
+    assert plan_solo.currency == "UNPRICED"
+    assert plan_solo.total_cost is None
+    assert "teacher:anthropic" in plan_solo.unpriced_currencies
+    assert plan_solo.costs_by_currency == {}
+
+    with pytest.raises(FtwError) as exc:
+        distill.run(p_solo, limit=1)
+    assert exc.value.code == distill.EXIT_APPROVAL == 6
+
+    # 配 CNY 评委时不误判为 MIXED；unit price 显示 "未核价"
+    import argparse
+
+    from ftflow.cli import main as cli_main
+
+    p_combo = tmp_path / "combo"
+    p_combo.mkdir()
+    _project(
+        p_combo,
+        teacher=_teacher(
+            provider="anthropic",
+            base_url="https://api.example.com",
+            judge={
+                "provider": "qwen",
+                "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            },
+        ),
+        distill_section={
+            "enabled": True,
+            "budget": {"token_only": True, "tokens": 50_000},
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    plan_combo = distill.estimate(p_combo, 500)
+    assert plan_combo.currency == "CNY"
+    assert plan_combo.total_cost is not None
+    assert list(plan_combo.costs_by_currency) == ["CNY"]
+    assert "teacher:anthropic" in plan_combo.unpriced_currencies
+
+    # 跑一次（approve=True）确认缓存与 trace 不造假桶
+    def anth_handler(request: httpx.Request, _idx: int) -> httpx.Response:
+        if request.url.path.endswith("/v1/messages"):
+            return httpx.Response(
+                200,
+                json={
+                    "content": [
+                        {"type": "thinking", "thinking": "想"},
+                        {"type": "text", "text": "答"},
+                    ],
+                    "usage": {"input_tokens": 20, "output_tokens": 30},
+                    "stop_reason": "end_turn",
+                },
+            )
+        return httpx.Response(200, json=_judge_payload(0.9, "pass"))
+
+    _install(monkeypatch, anth_handler)
+    res = distill.run(p_combo, limit=1, approve=True)
+    assert res["currency"] == "CNY"
+    assert list(res["costs_by_currency"]) == ["CNY"]
+    assert res["has_unpriced"] is True
+    assert res["judge_tokens_in"] == 50
+    assert res["judge_tokens_out"] == 20
+    row = _rows(p_combo)[0]
+    assert row["currency"] is None
+    assert row["judge"]["currency"] == "CNY"
+
+    # CLI plan 单价币种显示 未核价 而非 CNY
+    captured: list[str] = []
+    monkeypatch.setattr(cli_main, "_project_dir", lambda _name: p_combo)
+    monkeypatch.setattr(
+        cli_main, "_emit", lambda *_a, **kw: captured.extend(kw.get("lines", []))
+    )
+    cli_main._cmd_distill(
+        argparse.Namespace(
+            distill_command="plan", name="demo", tokens_per_sample=500, as_json=False
+        )
+    )
+    assert any("（未核价）" in line for line in captured)
+
+
+def test_judge_cost_budget_cache_hit_and_fingerprint_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Judge 计费/per-sample 预算/隔离 judge_cfg/缓存不双计/指纹变化回写。"""
+    monkeypatch.setenv(KEY_ENV, "sk-judge-cost")
+    project = _project(
+        tmp_path,
+        teacher=_teacher(
+            provider="deepseek",
+            params={"temperature": 0.7, "max_tokens": 128},
+            judge={
+                "provider": "openai",
+                "base_url": "https://api.openai.com/v1",
+                "pricing": {
+                    "input_per_million": 10.0,
+                    "output_per_million": 20.0,
+                    "currency": "USD",
+                    "source": "judge-test",
+                    "verified_on": "2026-12-27",
+                },
+            },
+        ),
+        distill_section={
+            "enabled": True,
+            "budget": {"usd": 100.0},
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    plan = distill.estimate(project, 100)
+    assert plan.judge_tokens_in_per_sample > 0
+    assert plan.judge_tokens_out_per_sample > 0
+    assert plan.judge_costs_by_currency["USD"] > 0
+    assert plan.total_cost == round(
+        plan.teacher_costs_by_currency["USD"] + plan.judge_costs_by_currency["USD"], 6
+    )
+
+    # token 预算校验把 judge per-sample token 纳入 formula
+    strict_tokens = distill.BudgetConfig(
+        tokens=plan.samples * (plan.tokens_in_per_sample + plan.tokens_out_per_sample)
+    )
+    with pytest.raises(FtwError) as bexc:
+        distill._check_budget(plan, strict_tokens)
+    assert bexc.value.code == distill.EXIT_BUDGET == 14
+
+    calls = _install(monkeypatch, _by_model(_teacher_payload(), _judge_payload(0.95, "good")))
+    first = distill.run(project, limit=1)
+    assert len(calls) == 2
+    expected_judge_cost = round((50 * 10.0 + 20 * 20.0) / 1_000_000, 8)
+    assert first["judge_tokens_in"] == 50
+    assert first["judge_tokens_out"] == 20
+    assert first["judge_costs_by_currency"]["USD"] == expected_judge_cost
+    row1 = _rows(project, "v001.jsonl")[0]
+    assert row1["judge"]["cost"] == expected_judge_cost
+    assert row1["judge"]["currency"] == "USD"
+    assert row1["judge"]["price_unverified"] is False
+
+    # 缓存命中：零网络调用，Judge 增量 cost 归 0，historical_cost 保留原值
+    calls.clear()
+    second = distill.run(project, limit=1)
+    assert calls == []
+    assert second["cost"] == 0.0
+    assert second["judge_costs_by_currency"]["USD"] == 0.0
+    row2 = _rows(project, "v002.jsonl")[0]
+    assert row2["judge"]["cost"] == 0.0
+    assert row2["judge"]["historical_cost"] == expected_judge_cost
+    assert row2["judge"]["cache_hit"] is True
+
+    # 改变 judge_base_url：指纹变化触发重评委，且立即回写缓存，第四次不再重复调评委
+    t_path = project / "distill" / "teacher.yaml"
+    t_data = yaml.safe_load(t_path.read_text(encoding="utf-8"))
+    t_data["judge"]["base_url"] = "https://judge-v2.example.com/v1"
+    t_path.write_text(yaml.safe_dump(t_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    calls.clear()
+    third = distill.run(project, limit=1)
+    assert len(calls) == 1  # 只调评委，不重调教师
+    assert "judge-v2.example.com" in str(calls[0].url)
+    assert third["judge_costs_by_currency"]["USD"] == expected_judge_cost
+
+    calls.clear()
+    fourth = distill.run(project, limit=1)
+    assert calls == []
+    assert fourth["judge_costs_by_currency"]["USD"] == 0.0
+
+    # 验证 _judge_trace 传入 _response_from_payload 的是 judge_cfg 而非教师 ctx.cfg
+    seen_cfgs: list[distill.TeacherConfig] = []
+    orig_resp = distill._response_from_payload
+
+    def spy_resp(payload: dict[str, Any], cfg: distill.TeacherConfig, text: str) -> Any:
+        seen_cfgs.append(cfg)
+        return orig_resp(payload, cfg, text)
+
+    monkeypatch.setattr(distill, "_response_from_payload", spy_resp)
+    cfg = distill.load_teacher(project)
+    ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=distill._load_prompt(project),
+        trace_path=project / "spy.jsonl",
+        fixture=None,
+        client=httpx.Client(
+            transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=_judge_payload(0.9)))
+        ),
+        client_injected=True,
+    )
+    distill._judge_trace(ctx, {"input": "q", "content": "a"})
+    assert seen_cfgs and seen_cfgs[0].model == JUDGE_MODEL
+    assert seen_cfgs[0].provider == "openai"
+    assert seen_cfgs[0].thinking_mode == "answer_only"
+
+
+def test_judge_base_url_validated_and_trust_env_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非法 judge_base_url 被拒；云教师+回环评委与本地教师+云评委均建独立 Client。"""
+    monkeypatch.setenv(KEY_ENV, "sk-iso")
+    p_bad = tmp_path / "bad_url"
+    p_bad.mkdir()
+    _project(
+        p_bad,
+        teacher=_teacher(judge={"base_url": "http://user:pass@127.0.0.1:11434/v1"}),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+    )
+    with pytest.raises(FtwError) as exc:
+        distill.load_teacher(p_bad)
+    assert exc.value.code == distill.EXIT_CONFIG == 2
+
+    created_clients: list[tuple[bool, bool, Any]] = []
+    real_client = httpx.Client
+
+    class _SpyClient(real_client):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.closed_spy = False
+            created_clients.append(
+                (
+                    bool(kwargs.get("trust_env", True)),
+                    bool(kwargs.get("follow_redirects", True)),
+                    kwargs.get("transport"),
+                )
+            )
+            super().__init__(*args, **kwargs)
+
+        def close(self) -> None:
+            self.closed_spy = True
+            super().close()
+
+    monkeypatch.setattr(httpx, "Client", _SpyClient)
+    _install(monkeypatch, _by_model(_teacher_payload(), _judge_payload(0.95, "ok")))
+
+    # 1) 云教师 (trust_env=True) + 回环评委 (trust_env=False)
+    p_c2l = tmp_path / "c2l"
+    p_c2l.mkdir()
+    _project(
+        p_c2l,
+        teacher=_teacher(judge={"base_url": "http://127.0.0.1:11434/v1"}),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    distill.run(p_c2l, limit=1)
+    assert len(created_clients) == 2
+    assert created_clients[0][0] is True and created_clients[0][1] is False
+    assert created_clients[1][0] is False and created_clients[1][1] is False
+    assert created_clients[1][2] is distill.HTTP_TRANSPORT
+
+    # 2) 本地教师 (trust_env=False) + 云评委 (trust_env=True)
+    created_clients.clear()
+    p_l2c = tmp_path / "l2c"
+    p_l2c.mkdir()
+    _project(
+        p_l2c,
+        teacher=_teacher(
+            provider="ollama",
+            base_url="http://127.0.0.1:11434/v1",
+            api_key_env=None,
+            judge={"provider": "openai", "base_url": "https://api.openai.com/v1"},
+        ),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    distill.run(p_l2c, limit=1)
+    assert len(created_clients) == 2
+    assert created_clients[0][0] is False and created_clients[0][1] is False
+    assert created_clients[1][0] is True and created_clients[1][1] is False
+    assert created_clients[1][2] is distill.HTTP_TRANSPORT
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking_mode", "output", "expect_keep", "expect_mode"),
+    [
+        ("gpt-4o", "full", {"include_reasoning": True}, False, "explicit"),
+        ("deepseek-r1", "full", {"include_reasoning": False}, True, "explicit"),
+        ("deepseek-r1", "answer_only", {}, True, "auto"),
+        ("deepseek-v4-flash", "full", {}, True, "auto"),
+        ("deepseek-r1", "full", {}, False, "auto"),
+    ],
+)
+def test_include_reasoning_a4_matrix(
+    model: str,
+    thinking_mode: str,
+    output: dict[str, Any],
+    expect_keep: bool,
+    expect_mode: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A4 矩阵：显式值 > answer_only > 推理教师识别，拒因与 dataset meta 同步。"""
+    monkeypatch.setenv(KEY_ENV, "sk-a4")
+    _install(monkeypatch, _queue([_teacher_payload(reasoning="")]))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(model=model),
+        distill_section={
+            "enabled": True,
+            "thinking": {"capture": True, "mode": thinking_mode},
+            "output": output,
+        },
+        seeds=_seeds(1),
+    )
+    summary = distill.run(project, limit=1)
+    if expect_keep:
+        assert "no_reasoning" not in summary["rejected"]
+    else:
+        assert summary["rejected"]["no_reasoning"] == 1
+    packaged = distill.package_dataset(project, "v001")
+    assert packaged["rows"] == (1 if expect_keep else 0)
+    meta = yaml.safe_load(
+        (project / "datasets" / "processed" / "v001" / "dataset.yaml").read_text(encoding="utf-8")
+    )
+    assert meta["filters"]["include_reasoning"] is (not expect_keep)
+    assert meta["filters"]["include_reasoning_mode"] == expect_mode
+
+
+def test_redirect_blocked_before_json_and_symlink_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """302 重定向在 JSON 解析前拒绝；package_dataset / _write_training_split 拒绝符号链接链。"""
+    monkeypatch.setenv(KEY_ENV, "sk-sec")
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(1))
+    cfg = distill.load_teacher(project)
+    ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=distill._load_prompt(project),
+        trace_path=project / "t.jsonl",
+        fixture=None,
+        client=None,
+    )
+    redirect_resp = httpx.Response(302, headers={"Location": "http://evil.invalid"}, text="redir")
+    outcome, wait = distill._classify_http_response(ctx, redirect_resp, 0)
+    assert outcome is not None and outcome.body is None
+    assert "302" in (outcome.error or "") and wait is None
+
+    # 符号链接链守卫
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret_trace = outside / "v001.jsonl"
+    secret_trace.write_text(
+        '{"id":"x","status":"ok","input":"q","content":"a"}\n', encoding="utf-8"
+    )
+    traces_dir = project / "distill" / "traces"
+    traces_dir.mkdir(parents=True, exist_ok=True)
+    (traces_dir / "v001.jsonl").symlink_to(secret_trace)
+    with pytest.raises(FtwError) as exc1:
+        distill.package_dataset(project, "v001")
+    assert exc1.value.code == distill.EXIT_CONFIG == 2
+
+    (project / "datasets" / "validated").parent.mkdir(parents=True, exist_ok=True)
+    (project / "datasets" / "validated").symlink_to(outside)
+    with pytest.raises(FtwError) as exc2:
+        distill._write_training_split(project, [{"input": "q", "content": "a"}])
+    assert exc2.value.code == distill.EXIT_CONFIG == 2
+
+
+def test_run_with_progress_distill_cli_worker_no_restart_retry_and_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """进度回调、distill_cli 崩溃码 15、worker 禁自动重启、retry 不带 --approve、幂等前缀。"""
+    from ftflow.core import jobs, runner
+    from ftflow.core.errors import EXIT_RUNTIME
+    from ftflow.core.workspace import init_workspace
+    from ftflow.runtime import distill_cli
+    from ftflow.supervisor import service, worker
+
+    monkeypatch.setenv(KEY_ENV, "sk-prog-secret")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(2))
+    events: list[dict[str, Any]] = []
+    opts = distill.RunOptions(limit=2, concurrency=1, on_progress=events.append)
+    distill.run_with_progress(project, opts)
+    assert len(events) == 2
+    assert events[-1]["completed"] == 2 and events[-1]["total"] == 2
+
+    # distill_cli 意外异常与 EXIT_RUNTIME=9 均收敛为 EXIT_TEACHER=15 且脱敏
+    def boom(_p: Path, _o: Any) -> dict[str, Any]:
+        raise RuntimeError("boom sk-prog-secret")
+
+    monkeypatch.setattr(distill, "run_with_progress", boom)
+    code = distill_cli.main([str(project)])
+    assert code == distill.EXIT_TEACHER == 15
+    err = capsys.readouterr().err
+    assert "sk-prog-secret" not in err
+
+    def runtime_fail(_p: Path, _o: Any) -> dict[str, Any]:
+        raise FtwError("rt fail", code=EXIT_RUNTIME)
+
+    monkeypatch.setattr(distill, "run_with_progress", runtime_fail)
+    assert distill_cli.main([str(project)]) == distill.EXIT_TEACHER == 15
+    capsys.readouterr()
+
+    # describe_distill / describe_for_kind (fail-closed approve=False)
+    _, _, argv_ok = runner.describe_distill(project, limit=5, concurrency=2, approve=True)
+    assert "--approve" in argv_ok
+    kind_r, _, argv_r = runner.describe_for_kind(project, runner.KIND_DISTILL)
+    assert kind_r == runner.KIND_DISTILL
+    assert "--approve" not in argv_r
+
+    # service.start_detached 对 KIND_DISTILL 传入 run_dir=None
+    ws = tmp_path / "ws_sup"
+    init_workspace(ws, "ws_sup")
+    wp = ws / "projects" / "demo"
+    wp.mkdir(parents=True)
+    _project(wp, teacher=_teacher(provider="vllm", api_key_env=None))
+
+    class _FakeChild:
+        pid = 12345
+
+    monkeypatch.setattr(service, "_spawn_worker", lambda *_a, **_kw: _FakeChild())
+    monkeypatch.setattr(service, "_child_pgid", lambda _c: 12345)
+    monkeypatch.setattr(service, "write_pid_file", lambda *_a, **_kw: None)
+    job = service.start_detached(ws, "demo", runner.KIND_DISTILL, "distill run")
+    assert job.run_dir is None
+
+    # worker.py 对 KIND_DISTILL 跳过自动重启循环（含退出码 125）
+    monkeypatch.setattr(worker, "_run_child", lambda *_a, **_kw: 125)
+    monkeypatch.setattr(
+        worker,
+        "_recover",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not restart distill")),
+    )
+    import io
+
+    exit_code, restarts = worker._run_with_restart(
+        ws, job, ["echo"], io.StringIO(), worker._Heartbeat(ws, job.id, 12345, 12345)
+    )
+    assert exit_code == 125 and restarts == 0
+    assert (
+        worker._handle_post_loop_exit(
+            ws, job, io.StringIO(), 125, (0, False, runner.runtime_settings(wp))
+        )
+        == 125
+    )
+
+    # jobs.clear_project_idempotency 清理新 distill scopes
+    for scope in (
+        "distill:demo",
+        "distill_seeds:demo",
+        "distill_seeds_gen:demo",
+        "distill_package:demo",
+        "distill_sample:demo:s1",
+    ):
+        jobs.idempotency_claim(ws, scope, f"k-{scope}", fingerprint="h1")
+    jobs.idempotency_claim(ws, "distill_seeds:other", "k-other", fingerprint="h1")
+    removed = jobs.clear_project_idempotency(ws, "demo")
+    assert removed == 5
+    found_other, _ = jobs.idempotency_lookup(
+        ws, "distill_seeds:other", "k-other", fingerprint="h1"
+    )
+    assert found_other is True
+
+
+def test_unpriced_anthropic_judge_records_warnings_without_usd_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """未核价 Anthropic 评委不阻断 USD 预算、不编造单价，且落盘告警与 judge token。"""
+    monkeypatch.setenv(KEY_ENV, "sk-unp-j")
+    project = _project(
+        tmp_path,
+        teacher=_teacher(
+            provider="deepseek",
+            judge={
+                "provider": "anthropic",
+                "base_url": "https://judge-anth.example.com",
+            },
+        ),
+        distill_section={
+            "enabled": True,
+            "budget": {"usd": 100.0},
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    plan = distill.estimate(project, 100)
+    assert plan.currency == "USD"
+    assert plan.judge_price_unverified is True
+    assert "judge:anthropic" in plan.unpriced_currencies
+    assert any("评委未核价" in w for w in plan.warnings)
+
+    def handler(request: httpx.Request, _idx: int) -> httpx.Response:
+        if request.url.path.endswith("/v1/messages"):
+            return httpx.Response(
+                200,
+                json={
+                    "content": [{"type": "text", "text": '{"score": 0.9, "reason": "ok"}'}],
+                    "usage": {"input_tokens": 33, "output_tokens": 11},
+                },
+            )
+        return httpx.Response(200, json=_teacher_payload())
+
+    _install(monkeypatch, handler)
+    summary = distill.run(project, limit=1)
+    assert summary["currency"] == "USD"
+    assert summary["judge_price_unverified"] is True
+    assert summary["has_unpriced"] is True
+    assert summary["judge_tokens_in"] == 33
+    assert summary["judge_tokens_out"] == 11
+    assert "judge:anthropic" in summary["unpriced_currencies"]
+    row = _rows(project)[0]
+    assert row["judge"]["currency"] is None
+    assert row["judge"]["price_unverified"] is True
+    assert row["judge"]["cost"] == 0.0

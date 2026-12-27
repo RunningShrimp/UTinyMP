@@ -293,7 +293,11 @@ def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
 
 
 def describe_distill(
-    project_dir: Path, *, limit: int | None = None, concurrency: int | None = None
+    project_dir: Path,
+    *,
+    limit: int | None = None,
+    concurrency: int | None = None,
+    approve: bool = False,
 ) -> tuple[str, str, list[str]]:
     """蒸馏跑批：独立 worker 里起 `python -m ftflow.runtime.distill_cli`。"""
     argv = [sys.executable, "-m", "ftflow.runtime.distill_cli", str(project_dir)]
@@ -301,6 +305,8 @@ def describe_distill(
         argv += ["--limit", str(limit)]
     if concurrency:
         argv += ["--concurrency", str(concurrency)]
+    if approve:
+        argv.append("--approve")
     return KIND_DISTILL, " ".join(argv), argv
 
 
@@ -415,6 +421,8 @@ def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]
         return describe_eval(project_dir)
     if kind == KIND_SERVE:
         return describe_serve(project_dir)
+    if kind == KIND_DISTILL:
+        return describe_distill(project_dir, approve=False)
     if kind == KIND_TRAIN_REMOTE:
         raise FtwError(
             "远端任务不能在本机重试",

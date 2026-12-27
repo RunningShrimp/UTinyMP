@@ -568,6 +568,9 @@ _EXACT_PROJECT_SCOPE_PREFIXES = (
     "eval:",
     "eval_judge:",
     "distill:",
+    "distill_seeds:",
+    "distill_seeds_gen:",
+    "distill_package:",
     "codegen:",
     "collect:",
     "plan:create:",
@@ -587,6 +590,7 @@ _PREFIX_PROJECT_SCOPES = (
     "apply:",
     "data:import:",
     "data:edit:",
+    "distill_sample:",
 )
 
 

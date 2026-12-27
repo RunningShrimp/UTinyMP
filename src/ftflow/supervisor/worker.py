@@ -614,6 +614,9 @@ def _note_retry_scheduled(root: Path, job: jobs.Job, note: _RetryNote) -> int:
     return note.backoff_s
 
 
+NO_AUTO_RESTART_KINDS = frozenset({runner.KIND_MODEL_EXPORT, runner.KIND_DISTILL})
+
+
 def _handle_post_loop_exit(
     root: Path,
     job: jobs.Job,
@@ -622,7 +625,7 @@ def _handle_post_loop_exit(
     state: tuple[int, bool, runner.RuntimeSettings],
 ) -> int:
     restarts, group_still_alive, settings = state
-    if exit_code == 0 or group_still_alive or job.kind == runner.KIND_MODEL_EXPORT:
+    if exit_code == 0 or group_still_alive or job.kind in NO_AUTO_RESTART_KINDS:
         return exit_code
     project_dir = root / "projects" / job.project
     run_dir = project_dir / job.run_dir if job.run_dir else None
@@ -653,7 +656,7 @@ def _run_with_restart(
     restarts = jobs.count_events(root, job.id, actor=jobs.ACTOR_SUPERVISOR, to_status="running")
     group_still_alive = False
     exit_code = _run_child(argv, project_dir, log, root=root)
-    if job.kind == runner.KIND_MODEL_EXPORT:
+    if job.kind in NO_AUTO_RESTART_KINDS:
         return exit_code, restarts
     while exit_code != 0 and restarts < settings.restart_max:
         alive = _others_in_group()

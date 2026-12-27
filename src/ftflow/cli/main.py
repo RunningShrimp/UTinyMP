@@ -1525,16 +1525,27 @@ def _cmd_distill(args: argparse.Namespace) -> int:
 
     if args.distill_command == "plan":
         plan = distill.estimate(project_dir, args.tokens_per_sample)
+        if plan.unpriced:
+            unit_cur = "未核价"
+        elif len(plan.teacher_costs_by_currency) == 1:
+            unit_cur = next(iter(plan.teacher_costs_by_currency))
+        elif plan.currency not in (distill.MIXED_CURRENCY, distill.UNPRICED_CURRENCY):
+            unit_cur = plan.currency
+        else:
+            unit_cur = "未核价"
+        plan_cost = distill._format_cost_display(
+            plan.total_cost, plan.currency, plan.costs_by_currency
+        )
         lines = [
             f"样本 {plan.samples} 条｜输入 ~{plan.tokens_in_per_sample} tok/条｜"
             f"输出 {plan.tokens_out_per_sample} tok/条",
-            f"单价 {plan.price_in}/{plan.price_out} 每百万 token（{plan.currency}）｜"
-            f"预估 {plan.total_cost} {plan.currency}",
+            f"单价 {plan.price_in}/{plan.price_out} 每百万 token（{unit_cur}）｜"
+            f"预估 {plan_cost}",
             f"单价来源：{plan.price_source}（核对于 {plan.price_verified_on}）",
         ]
         lines += [f"假设：{item}" for item in plan.assumptions]
         _emit(args.as_json, ok=True, code=EXIT_OK,
-              message=f"预估 {plan.total_cost} {plan.currency}",
+              message=f"预估 {plan_cost}",
               data=dataclasses.asdict(plan), lines=lines)
         return EXIT_OK
 
@@ -1547,10 +1558,13 @@ def _cmd_distill(args: argparse.Namespace) -> int:
             concurrency=args.concurrency,
             approve=bool(args.approve),
         )
+        summary_cost = distill._format_cost_display(
+            summary["cost"], summary["currency"], summary.get("costs_by_currency")
+        )
         lines = [
             f"样本 {summary['samples']}（成功 {summary['done']}、失败 {summary['failed']}、"
             f"缓存 {summary['cached']}）",
-            f"花费 {summary['cost']} {summary['currency']}｜"
+            f"花费 {summary_cost}｜"
             f"token 入 {summary['tokens_in']}/出 {summary['tokens_out']}",
             f"降级 {summary['degraded']}｜截断 {summary['truncated']}｜"
             f"通过率 {summary.get('pass_rate', 'n/a')}",
@@ -1562,9 +1576,12 @@ def _cmd_distill(args: argparse.Namespace) -> int:
 
     if args.distill_command == "status":
         state = distill.status(project_dir)
+        state_cost = distill._format_cost_display(
+            state["spend"], state["currency"], state.get("costs_by_currency")
+        )
         lines = [
             f"done {state['done']}｜failed {state['failed']}｜cached {state['cached']}｜"
-            f"花费 {state['spend']} {state['currency']}",
+            f"花费 {state_cost}",
             f"token 入 {state['tokens_in']}/出 {state['tokens_out']}｜"
             f"trace {state['trace_file'] or '无'}",
         ]

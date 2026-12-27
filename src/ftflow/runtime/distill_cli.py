@@ -6,12 +6,29 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
-from ftflow.core.errors import FtwError
+from ftflow.core import paths
+from ftflow.core import settings as ws_settings
+from ftflow.core.errors import EXIT_RUNTIME, FtwError
 from ftflow.runtime import distill
+
+
+def _emit_progress(event: dict[str, Any]) -> None:
+    print(f"[distill-progress] {json.dumps(event, ensure_ascii=False)}", flush=True)
+
+
+def _scrub_cli_error(project_dir: Path, text: str) -> str:
+    extra: list[str] = []
+    try:
+        extra.extend(ws_settings.secret_values_for_scrub(paths.workspace_root(project_dir)))
+    except FtwError:
+        pass
+    return ws_settings.scrub_secrets(text, extra)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -21,22 +38,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--concurrency", type=int, default=None)
     parser.add_argument("--approve", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
+    project_dir = Path(args.project)
+    opts = distill.RunOptions(
+        limit=args.limit,
+        concurrency=args.concurrency,
+        approve=bool(args.approve),
+        on_progress=_emit_progress,
+    )
     try:
-        summary = distill.run(
-            Path(args.project),
-            limit=args.limit,
-            concurrency=args.concurrency,
-            approve=bool(args.approve),
-        )
+        summary = distill.run_with_progress(project_dir, opts)
     except FtwError as exc:
         print(f"蒸馏失败：{exc.message}", file=sys.stderr)
         if exc.hint:
             print(f"提示：{exc.hint}", file=sys.stderr)
-        return exc.code
+        return distill.EXIT_TEACHER if exc.code == EXIT_RUNTIME else exc.code
+    except Exception as exc:
+        safe = _scrub_cli_error(project_dir, f"{type(exc).__name__}: {exc}")
+        print(f"蒸馏异常：{safe}", file=sys.stderr)
+        return distill.EXIT_TEACHER
+    cost_text = distill._format_cost_display(
+        summary["cost"], summary["currency"], summary.get("costs_by_currency")
+    )
     print(
         f"done={summary['done']} failed={summary['failed']} cached={summary['cached']} "
         f"tokens_in={summary['tokens_in']} tokens_out={summary['tokens_out']} "
-        f"cost={summary['cost']}"
+        f"cost={cost_text}"
     )
     return 0
 
