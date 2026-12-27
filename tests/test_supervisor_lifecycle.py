@@ -604,6 +604,25 @@ def test_reap_fails_running_job_without_pid_after_grace(
     assert job.exit_code == runner.INTERNAL_EXIT
 
 
+def test_reap_no_pid_ignores_mark_finished_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """无 pid 超宽限落盘时若 worker 刚好收尾（mark_finished 抛 FtwError），reap 应安静跳过。"""
+    root, _ = prepare(tmp_path)
+    job_id = "job-no-pid-race"
+    jobs.create_job(
+        root, job_id, "demo", "data.build", "cmd", f"state/logs/{job_id}.log"
+    )
+    jobs.mark_running(root, job_id)
+    monkeypatch.setattr(runner, "elapsed_seconds", lambda started_at: 999.0)
+
+    def race_finish(*_args: object, **_kwargs: object) -> object:
+        raise FtwError("任务已结束")
+
+    monkeypatch.setattr(jobs, "mark_finished", race_finish)
+    assert service.reap(root) == []
+
+
 def test_reap_leaves_running_remote_job_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

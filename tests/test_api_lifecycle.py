@@ -176,6 +176,7 @@ def test_api_lifecycle_roundtrip_and_guards(tmp_path: Path) -> None:
 
     trash_list = client.get("/api/trash").json()
     assert [item["trash_id"] for item in trash_list["items"]] == [trash_id]
+    assert trash_list["items"][0]["archived_pipelines"] == 0
 
     # Restore: missing 404, slug collision 409, then success 200
     assert (

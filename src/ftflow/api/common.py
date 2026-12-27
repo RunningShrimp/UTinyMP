@@ -52,6 +52,7 @@ from ftflow.core.errors import (
     FtwError,
     IdempotencyConflictError,
 )
+from ftflow.core.paths import assert_no_symlink_chain
 from ftflow.core.spec import load_project
 from ftflow.deploy import dispatch, remote
 from ftflow.supervisor import service
@@ -568,32 +569,53 @@ def _update_eta(
     metrics["eta_s"] = round(eta, 1) if eta is not None else None
 
 
+def _safe_under(root: Path, base: Path, rel: str | None) -> Path | None:
+    if not rel or Path(rel).is_absolute():
+        return None
+    try:
+        assert_no_symlink_chain(base, root)
+        return assert_no_symlink_chain(base / rel, base)
+    except FtwError:
+        return None
+
+
+def _safe_entry(directory: Path, name: str) -> Path | None:
+    try:
+        return assert_no_symlink_chain(directory / name, directory)
+    except FtwError:
+        return None
+
+
 def job_metrics_fast(
     root: Path, project: str, job: jobs.Job, *, total_epochs: int
 ) -> dict[str, Any]:
-    """按预解析 total_epochs 与 64 KiB 尾窗组装任务指标，清洗 NaN/Inf 防止 HTTP 500。"""
+    """按预解析 total_epochs 与 64 KiB 尾窗组装任务指标，清洗 NaN/Inf、脱敏错误并防软链逃逸。"""
     proj_dir = root / "projects" / project
     safe_epochs = max(1, total_epochs)
     metrics: dict[str, Any] = {"phase": job.status, "total_epochs": safe_epochs}
     vram_total = job_vram_total_mib(proj_dir, job)
     if vram_total is not None:
         metrics["vram_total_mib"] = vram_total
-    run_dir = proj_dir / job.run_dir if job.run_dir else None
+    run_dir = _safe_under(root, proj_dir, job.run_dir)
     is_terminal = job.status in jobs.TERMINAL_STATUSES
-    summary = tools.read_json_file(run_dir / "summary.json") if (is_terminal and run_dir) else None
+    summary_path = _safe_entry(run_dir, "summary.json") if (is_terminal and run_dir) else None
+    summary = tools.read_json_file(summary_path) if summary_path is not None else None
     if summary and isinstance(summary.get("duration_s"), (int, float)):
         dur = float(summary["duration_s"])
         if not isinstance(summary["duration_s"], bool) and math.isfinite(dur):
             metrics["elapsed_s"] = round(dur, 1)
-    if run_dir is not None and (peak := vram.read_peak(run_dir / vram.FILE_NAME)) is not None:
+    vram_path = _safe_entry(run_dir, vram.FILE_NAME) if run_dir is not None else None
+    if vram_path is not None and (peak := vram.read_peak(vram_path)) is not None:
         metrics["vram_mib"] = peak
     if is_terminal and not job.kind.startswith("train"):
         return _sanitize_metrics(metrics)
-    log_path = root / job.log_path if job.log_path else None
+    log_path = _safe_under(root, root, job.log_path)
     if log_path is not None and log_path.is_file():
         tail_text, _ = logs.read_tail_text(log_path)
         if tail_text:
             metrics.update(llamafactory.parse_metrics_text(tail_text))
+    if isinstance(metrics.get("error"), str):
+        metrics["error"] = scrub(root, metrics["error"])
     metrics = _sanitize_metrics(metrics)
     _update_eta(metrics, job, safe_epochs, is_terminal)
     return _sanitize_metrics(metrics)

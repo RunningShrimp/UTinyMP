@@ -454,6 +454,7 @@ def test_pipeline_lifecycle_archive_restore_purge_and_slug_start(tmp_path: Path)
     trashed = lifecycle.trash_project(root, "start", confirm=True)
     trash_id = trashed["trash_id"]
     assert trashed["archived_pipelines"] == 1
+    assert lifecycle.list_trash(root)[0]["archived_pipelines"] == 1
     assert pipelines.get_pipeline(root, "start", active.id) is None
 
     # Restore brings pipeline back
@@ -654,4 +655,12 @@ def test_run_audit_for_pipeline_uses_unique_temp_file(
         daemon.run_audit_for_pipeline(root, "demo")
     reports_dir = root / "projects" / "demo" / "reports"
     assert list(reports_dir.glob(".leakage.*.tmp")) == []
+
+
+def test_create_pipeline_rejects_invalid_project_name(tmp_path: Path) -> None:
+    root = _ws(tmp_path)
+    for bad_name in ("../escape", "a/b", "UpperCase", "x", "."):
+        with pytest.raises(FtwError):
+            pipelines.create_pipeline(root, bad_name, mode="build")
+
 

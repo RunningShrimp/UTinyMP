@@ -576,14 +576,36 @@ assert.ok(
   "App.tsx useEffect([selected]) 须同步 selectedRef 并清空 jobs/确认态/日志/曲线目标",
 );
 
+const authErrStart = appSrc.indexOf("const handleChildAuthError =");
+const authErrEnd = appSrc.indexOf("const handleDataOrConfigChanged =", authErrStart);
+assert.ok(authErrStart !== -1 && authErrEnd > authErrStart, "App.tsx 应存在 handleChildAuthError");
+const authErrSlice = appSrc.slice(authErrStart, authErrEnd);
+assert.ok(
+  authErrSlice.includes("ApiError") &&
+    authErrSlice.includes("status === 401") &&
+    authErrSlice.includes("setLastAuthStatus(401)") &&
+    authErrSlice.includes("setError(caught)"),
+  "handleChildAuthError 须在 401 时同时调用 setLastAuthStatus(401) 与 setError(caught)",
+);
+
 const retryFnStart = appSrc.indexOf("async function handleStopPlaygroundAndRetryPipeline(");
 const retryFnEnd = appSrc.indexOf("async function runAction(", retryFnStart);
 assert.ok(retryFnStart !== -1 && retryFnEnd > retryFnStart);
 const retryFnSlice = appSrc.slice(retryFnStart, retryFnEnd);
 assert.ok(
-  retryFnSlice.includes("selectedRef.current === projectName") &&
+  retryFnSlice.includes("target: string") &&
+    retryFnSlice.includes('{ mode: "build", target }') &&
+    !retryFnSlice.includes("deployPick") &&
+    retryFnSlice.includes("selectedRef.current === projectName") &&
     retryFnSlice.includes("setNotice(null)"),
-  "handleStopPlaygroundAndRetryPipeline 须用 selectedRef 守卫异步写状态并在 catch 中清空 notice",
+  "handleStopPlaygroundAndRetryPipeline 须接收并使用 pipeline.target、保持 mode: build、用 selectedRef 守卫并在 catch 中清空 notice",
+);
+
+const autoBarSrc = readWeb("src/components/AutoPipelineBar.tsx");
+assert.ok(
+  autoBarSrc.includes("onStopPlaygroundAndRetry(pipeline.target)") &&
+    autoBarSrc.includes("onStopPlaygroundAndRetry(target.projectName, retryTarget)"),
+  "AutoPipelineBar 须将 pipeline.target 传给 onStopPlaygroundAndRetry",
 );
 
 const logDoneStart = appSrc.indexOf("const handleLogDone =");

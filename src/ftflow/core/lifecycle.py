@@ -34,7 +34,7 @@ from ftflow.core import (
     workspace,
 )
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, EXIT_CONFIG, FtwError
-from ftflow.core.paths import PROJECT_NAME_PATTERN, TEMP_PROJECT_PREFIX
+from ftflow.core.paths import PROJECT_NAME_PATTERN, TEMP_PROJECT_PREFIX, assert_no_symlink_chain
 
 TRASH_ID_PATTERN = re.compile(r"^trash-\d{8}-\d{6}-[0-9a-f]{6}$")
 CHECKPOINT_DIR_PATTERN = re.compile(r"^checkpoint-\d+$")
@@ -104,28 +104,6 @@ def _validate_display_name(display_name: str) -> str:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in display_name):
         raise FtwError("display_name 不能包含控制字符", code=EXIT_CONFIG)
     return display_name.strip()
-
-
-def assert_no_symlink_chain(path: Path, boundary: Path) -> Path:
-    """拒绝 boundary 下方路径链上的任何符号链接与目录穿越。
-
-    不检查 boundary 之上的系统目录（兼容 macOS `/var -> /private/var`）。
-    """
-    if boundary.is_symlink():
-        raise FtwError(f"拒绝符号链接根目录：{boundary}", code=EXIT_CONFIG)
-    try:
-        rel = path.relative_to(boundary)
-    except ValueError as exc:
-        raise FtwError(f"路径越出边界：{path}", code=EXIT_CONFIG) from exc
-    current = boundary
-    for part in rel.parts:
-        current = current / part
-        if current.is_symlink():
-            raise FtwError(f"拒绝符号链接路径：{rel.as_posix()}", code=EXIT_CONFIG)
-    resolved = path.resolve()
-    if not resolved.is_relative_to(boundary.resolve()):
-        raise FtwError(f"路径解析越出边界：{rel.as_posix()}", code=EXIT_CONFIG)
-    return resolved
 
 
 _assert_no_symlink_chain = assert_no_symlink_chain
@@ -756,12 +734,15 @@ def _parse_trash_summary(entry_name: str, meta: dict[str, Any]) -> dict[str, Any
     slug = meta.get("slug")
     sidecars = meta.get("sidecars")
     job_ids = meta.get("archived_job_ids")
+    pipeline_ids = meta.get("archived_pipeline_ids")
     conv_count = meta.get("archived_conversations", 0)
     if not isinstance(slug, str) or not slug:
         return None
     if sidecars is not None and not isinstance(sidecars, list):
         return None
     if job_ids is not None and not isinstance(job_ids, list):
+        return None
+    if pipeline_ids is not None and not isinstance(pipeline_ids, list):
         return None
     if isinstance(conv_count, bool) or not isinstance(conv_count, int):
         return None
@@ -773,6 +754,7 @@ def _parse_trash_summary(entry_name: str, meta: dict[str, Any]) -> dict[str, Any
         "sidecars": list(sidecars or []),
         "archived_jobs": len(job_ids or []),
         "archived_conversations": conv_count,
+        "archived_pipelines": len(pipeline_ids or []),
     }
 
 

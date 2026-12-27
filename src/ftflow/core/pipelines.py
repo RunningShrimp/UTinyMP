@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import jobs
+from ftflow.core import jobs, workspace
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -210,6 +210,7 @@ def create_pipeline(
     root: Path, project: str, *, mode: str = "build", target: str = "local"
 ) -> PipelineRecord:
     """在同一 BEGIN IMMEDIATE 事务内检查活跃流水线并插入新记录（防并发双建）。"""
+    workspace.validate_project_name(project)
     if mode not in MODES:
         raise FtwError(f"不支持的流水线模式：{mode}", code=EXIT_CONFIG)
     clean_target = target.strip()

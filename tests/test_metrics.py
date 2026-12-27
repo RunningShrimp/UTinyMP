@@ -382,3 +382,107 @@ def test_job_series_returns_eval_loss_lr_grad_norm_epoch_and_skips_nan(tmp_path:
     assert len(train_only) == 4
     assert all("eval_loss" not in item for item in train_only)
 
+
+def test_job_series_rejects_bad_vram_values_and_symlinks(tmp_path: Path) -> None:
+    """_vram_series 拒绝对 bool/NaN/Inf；job_series 拒绝软链与越界路径。"""
+    from ftflow.core import vram
+
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    proj = new_project(root, "demo", "客服", None)
+    run_dir = proj / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True)
+    (run_dir / vram.SAMPLES_FILE).write_text(
+        '{"t": true, "mib": 100}\n'
+        '{"t": 1, "mib": false}\n'
+        '{"t": NaN, "mib": 200}\n'
+        '{"t": 2, "mib": Infinity}\n'
+        '{"t": 3, "mib": 512}\n',
+        encoding="utf-8",
+    )
+    outside = tmp_path / "secret.log"
+    outside.write_text("{'loss': '1.0', 'epoch': '0.1'}\n", encoding="utf-8")
+    link_log = root / "state" / "logs" / "evil.log"
+    link_log.parent.mkdir(parents=True, exist_ok=True)
+    link_log.symlink_to(outside)
+
+    series = runner.job_series(
+        root,
+        runner.MetricSource(
+            log_path="state/logs/evil.log",
+            status="running",
+            started_at=None,
+            project="demo",
+            run_dir="experiments/exp-001",
+        ),
+    )
+    assert series["loss"] == []
+    assert series["vram"] == [{"x": 3.0, "y": 512.0}]
+
+    link_samples = proj / "experiments" / "exp-002"
+    link_samples.mkdir(parents=True)
+    (link_samples / vram.SAMPLES_FILE).symlink_to(run_dir / vram.SAMPLES_FILE)
+    sym_series = runner.job_series(
+        root,
+        runner.MetricSource(
+            log_path="../secret.log",
+            status="running",
+            started_at=None,
+            project="demo",
+            run_dir="experiments/exp-002",
+        ),
+    )
+    assert sym_series["loss"] == []
+    assert sym_series["vram"] == []
+
+
+def test_job_metrics_fast_guards_symlinks_and_scrubs_error(tmp_path: Path) -> None:
+    """job_metrics_fast 拒绝软链 run_dir/summary/vram/log 并对 metrics['error'] 脱敏。"""
+    from ftflow.api.common import job_metrics_fast
+    from ftflow.core import jobs, settings, vram
+
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    proj = new_project(root, "demo", "客服", None)
+    secret_tok = "sk-secret-token-1234567890"
+    settings.update_settings(
+        root,
+        settings.SettingsPatch(distill_teacher=settings.LlmSlotPatch(api_key=secret_tok)),
+    )
+
+    log_path = root / "state" / "logs" / "job-err.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(f"RuntimeError: leaked {root}/x key={secret_tok}\n", encoding="utf-8")
+    job = jobs.create_job(root, "job-err", "demo", "train.sft", "cmd", "state/logs/job-err.log")
+    metrics = job_metrics_fast(root, "demo", job, total_epochs=2)
+    assert "error" in metrics
+    assert str(root) not in metrics["error"]
+    assert secret_tok not in metrics["error"]
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    (outside_dir / "summary.json").write_text('{"duration_s": 42}', encoding="utf-8")
+    (outside_dir / vram.FILE_NAME).write_text('{"peak_mib": 9999}', encoding="utf-8")
+    (outside_dir / "bad.log").write_text("{'loss': '0.5', 'epoch': '0.5'}\n", encoding="utf-8")
+    (proj / "experiments" / "exp-link").mkdir(parents=True)
+    (proj / "experiments" / "exp-link" / "summary.json").symlink_to(outside_dir / "summary.json")
+    (proj / "experiments" / "exp-link" / vram.FILE_NAME).symlink_to(outside_dir / vram.FILE_NAME)
+    (root / "state" / "logs" / "sym.log").symlink_to(outside_dir / "bad.log")
+    sym_job = jobs.create_job(
+        root,
+        "job-sym",
+        "demo",
+        "train.sft",
+        "cmd",
+        "state/logs/sym.log",
+        run_dir="experiments/exp-link",
+    )
+    jobs.mark_running(root, sym_job.id)
+    jobs.mark_finished(root, sym_job.id, 0)
+    finished = jobs.get_job(root, sym_job.id)
+    sym_metrics = job_metrics_fast(root, "demo", finished, total_epochs=2)
+    assert "elapsed_s" not in sym_metrics
+    assert "vram_mib" not in sym_metrics
+    assert "loss" not in sym_metrics
+
+

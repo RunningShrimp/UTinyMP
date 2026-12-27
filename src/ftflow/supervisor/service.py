@@ -377,12 +377,15 @@ def _reap_one(root: Path, job: jobs.Job) -> jobs.Job | None:
         # mark_running 之后、写 pid 之前崩溃会留下「running 但无 pid」；
         # 超过宽限仍无 pid 就判失败，否则同工程会一直被并发锁挡在 17。
         if runner.elapsed_seconds(job.started_at) > NO_PID_GRACE_S:
-            jobs.mark_finished(
-                root,
-                job.id,
-                runner.INTERNAL_EXIT,
-                reason="running 但 pid 文件缺失，超过宽限判失败",
-            )
+            try:
+                jobs.mark_finished(
+                    root,
+                    job.id,
+                    runner.INTERNAL_EXIT,
+                    reason="running 但 pid 文件缺失，超过宽限判失败",
+                )
+            except FtwError:
+                return None  # worker 刚好自己收尾了，状态已经落地
             return jobs.get_job(root, job.id)
         return None
     info = read_pid_file(root, job.id)

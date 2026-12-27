@@ -34,7 +34,7 @@ from ftflow.adapters import container, llamafactory
 from ftflow.core import generator, jobs, locks, models, vram
 from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_INTERNAL, EXIT_PREFLIGHT, FtwError
-from ftflow.core.paths import workspace_root
+from ftflow.core.paths import assert_no_symlink_chain, workspace_root
 from ftflow.core.spec import load_project
 
 KIND_BUILD = "data.build"
@@ -1104,7 +1104,14 @@ def job_series(root: Path, source: MetricSource) -> dict[str, Any]:
     驱动源为 parse_metric_rows（parse_metric_series 保持纯训练点契约）；
     x 是步数（训练/评估）或秒（显存），非有限值剔除以防 JSON 序列化报错。
     """
-    rows = llamafactory.parse_metric_rows(root / source.log_path) if source.log_path else []
+    rows: list[dict[str, Any]] = []
+    if source.log_path and not Path(source.log_path).is_absolute():
+        try:
+            safe_log = assert_no_symlink_chain(root / source.log_path, root)
+        except FtwError:
+            safe_log = None
+        if safe_log is not None:
+            rows = llamafactory.parse_metric_rows(safe_log)
     extracted = _extract_metric_series(rows)
     return {
         "loss": extracted["loss"],
@@ -1116,15 +1123,34 @@ def job_series(root: Path, source: MetricSource) -> dict[str, Any]:
     }
 
 
+def _safe_vram_run_dir(root: Path, source: MetricSource) -> Path | None:
+    if not source.project or not source.run_dir or Path(source.run_dir).is_absolute():
+        return None
+    projects_root = root / "projects"
+    proj_dir = projects_root / source.project
+    try:
+        resolved_proj = assert_no_symlink_chain(proj_dir, root)
+        if not resolved_proj.is_relative_to(projects_root.resolve()):
+            return None
+        resolved_run = assert_no_symlink_chain(proj_dir / source.run_dir, proj_dir)
+        assert_no_symlink_chain(resolved_run / vram.SAMPLES_FILE, resolved_run)
+    except FtwError:
+        return None
+    return resolved_run
+
+
 def _vram_series(root: Path, source: MetricSource) -> list[dict[str, Any]]:
-    """显存折线：采样文件里的每个点一点。"""
-    run_dir = root / "projects" / source.project / source.run_dir
+    """显存折线：采样文件里的每个有限数值点（拒绝对 bool/NaN/Inf 与软链越界）。"""
+    run_dir = _safe_vram_run_dir(root, source)
+    if run_dir is None:
+        return []
     points = vram.read_series(run_dir)
     series: list[dict[str, Any]] = []
     for _, point in _sample_indices(points, SERIES_MAX_POINTS):
-        seconds, mib = point.get("t"), point.get("mib")
-        if isinstance(seconds, (int, float)) and isinstance(mib, (int, float)):
-            series.append({"x": float(seconds), "y": float(mib)})
+        seconds = _finite_float(point.get("t"))
+        mib = _finite_float(point.get("mib"))
+        if seconds is not None and mib is not None:
+            series.append({"x": seconds, "y": mib})
     return series
 
 

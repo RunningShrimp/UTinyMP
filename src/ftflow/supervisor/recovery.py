@@ -742,17 +742,22 @@ def _assert_recipe_values(path: Path, values: dict[str, RecipeValue]) -> None:
 
 
 def _patch_recipes(
-    project_dir: Path, run_dir: Path | None, values: dict[str, RecipeValue]
+    project_dir: Path,
+    run_dir: Path | None,
+    values: dict[str, RecipeValue],
+    *,
+    preserve_run_recipe: bool = False,
 ) -> None:
     """patch 全部配方文件并逐份回读校验；任一不对就把所有配方写回原文再抛错。
 
-    配方是 Spec 的渲染物：半改状态比不改更危险，要么全改要么全不改。
+    配方是 Spec 的渲染物：半改状态比不改更危险，要么全改要么全不改；
+    requires_new_run=True 时保留旧失败运行的 run_dir/recipe.yaml 原文作为取证（AGENTS §6.7 #6）。
     """
     targets = [
         project_dir / generator.RECIPE_PATH,
         project_dir / generator.TRAIN_RECIPE_PATH,
     ]
-    if run_dir is not None:
+    if run_dir is not None and not preserve_run_recipe:
         targets.append(run_dir / "recipe.yaml")
     originals = {p: p.read_text(encoding="utf-8") for p in targets if p.is_file()}
     try:
@@ -982,18 +987,27 @@ def apply_plan(
     plan: Plan,
     *,
     accelerator: str | None = None,
+    requires_new_run: bool | None = None,
 ) -> list[dict[str, Any]]:
     """把修复落到 Spec 与配方上；返回 before/after 记录（严禁在此抢 project_lock）。"""
     _assert_accelerator_allowed(plan.fixes, accelerator)
     if not plan.fixes:
         return []
+    preserve_run_recipe = (
+        _requires_new_run(plan.fixes, False) if requires_new_run is None else requires_new_run
+    )
     raw = _read_spec(project_dir)
     applied = _apply_to_spec(raw, plan)
     spec_path = project_dir / SPEC_PATH
     spec_before = _text_or_none(spec_path)
     _atomic_write(spec_path, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
     try:
-        _patch_recipes(project_dir, run_dir, _recipe_values(applied, raw))
+        _patch_recipes(
+            project_dir,
+            run_dir,
+            _recipe_values(applied, raw),
+            preserve_run_recipe=preserve_run_recipe,
+        )
     except BaseException:
         # 不只是 FtwError：OSError/KeyboardInterrupt 也要把 Spec 写回，
         # 否则留下「Spec 改了、配方没改」的半改状态。
@@ -1244,7 +1258,13 @@ def decide_approval(
         )
         return {"action": "heal_rejected"}
     plan, needs_new_run = _prepare_approved_plan(record, decision.option_id, accelerator)
-    applied = apply_plan(project_dir, run_dir, plan, accelerator=accelerator)
+    applied = apply_plan(
+        project_dir,
+        run_dir,
+        plan,
+        accelerator=accelerator,
+        requires_new_run=needs_new_run,
+    )
     entry = {
         "action": "heal_approved",
         "approved_plan": [fix_to_dict(fix) for fix in plan.fixes],

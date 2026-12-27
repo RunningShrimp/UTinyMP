@@ -461,6 +461,7 @@ export default function App() {
     setSeriesTarget(null);
     setDeployResult(null);
     setDistillPlan(null);
+    setDistillBusy(false);
     setRecommendDetailsOpen(false);
     prevActiveRef.current = { project: selected, active: false };
   }, [selected]);
@@ -572,7 +573,10 @@ export default function App() {
 
   const reloadJobs = useCallback(
     async (name: string): Promise<void> => {
-      setJobs(await fetchJobs(name, token));
+      const nextJobs = await fetchJobs(name, token);
+      if (selectedRef.current === name) {
+        setJobs(nextJobs);
+      }
     },
     [token],
   );
@@ -664,31 +668,46 @@ export default function App() {
   }
 
   async function estimateDistill(): Promise<void> {
-    if (!selected) return;
+    const name = selected;
+    if (!name) return;
     setDistillBusy(true);
     setError(null);
     try {
-      setDistillPlan(await planDistill(selected, token, 1200));
+      const nextPlan = await planDistill(name, token, 1200);
+      if (selectedRef.current === name) setDistillPlan(nextPlan);
     } catch (caught) {
-      recordError(caught);
+      if (caught instanceof ApiError && caught.status === 401) {
+        recordError(caught);
+      } else if (selectedRef.current === name) {
+        recordError(caught);
+      }
     } finally {
-      setDistillBusy(false);
+      if (selectedRef.current === name) setDistillBusy(false);
     }
   }
 
   async function runDistill(): Promise<void> {
-    if (!selected) return;
+    const name = selected;
+    if (!name) return;
     setDistillBusy(true);
     setError(null);
     try {
-      const started = await startDistill(selected, token, null);
-      setNotice(`蒸馏任务已启动：${started.job.id}`);
-      setJobs(await fetchJobs(selected, token));
-      setDistill(await fetchDistill(selected, token));
+      const started = await startDistill(name, token, null);
+      if (selectedRef.current === name) {
+        setNotice(`蒸馏任务已启动：${started.job.id}`);
+      }
+      const nextJobs = await fetchJobs(name, token);
+      if (selectedRef.current === name) setJobs(nextJobs);
+      const nextDistill = await fetchDistill(name, token);
+      if (selectedRef.current === name) setDistill(nextDistill);
     } catch (caught) {
-      recordError(caught);
+      if (caught instanceof ApiError && caught.status === 401) {
+        recordError(caught);
+      } else if (selectedRef.current === name) {
+        recordError(caught);
+      }
     } finally {
-      setDistillBusy(false);
+      if (selectedRef.current === name) setDistillBusy(false);
     }
   }
 
@@ -700,14 +719,16 @@ export default function App() {
 
   const handleEvalStarted = useCallback(
     (job: Job) => {
+      const name = selected;
       setNotice(`评测任务 ${job.id} 已启动（${job.status}），完成后将自动刷新评测结果。`);
       setJobsTick((tick) => tick + 1);
       if (!isActiveJob(job)) {
         setDetailTick((tick) => tick + 1);
       }
-      if (selected) {
-        void fetchJobs(selected, token)
+      if (name) {
+        void fetchJobs(name, token)
           .then((rows) => {
+            if (selectedRef.current !== name) return;
             setJobs(rows);
             const matched = rows.find((item) => item.id === job.id);
             if (matched && !isActiveJob(matched)) {
@@ -832,7 +853,10 @@ export default function App() {
     }
   }, []);
 
-  async function handleStopPlaygroundAndRetryPipeline(projectName: string): Promise<void> {
+  async function handleStopPlaygroundAndRetryPipeline(
+    projectName: string,
+    target: string,
+  ): Promise<void> {
     setStoppingPlayground(true);
     setError(null);
     setTrainConflict(null);
@@ -843,7 +867,7 @@ export default function App() {
       }
       const created = await startPipeline(
         projectName,
-        { mode: "build", target: deployPick },
+        { mode: "build", target },
         token,
         newIdempotencyKey(),
       );

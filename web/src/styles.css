@@ -2595,10 +2595,6 @@ button.danger:disabled:hover {
   background: var(--ok-weak);
 }
 
-.friendly-error-actions {
-  margin-top: 8px;
-}
-
 .home-tutorial-btn {
   display: inline-flex;
   align-items: center;

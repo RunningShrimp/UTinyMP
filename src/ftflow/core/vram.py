@@ -58,7 +58,7 @@ def read_peak(path: Path) -> int | None:
     except (OSError, json.JSONDecodeError):
         return None
     value = payload.get("peak_mib") if isinstance(payload, dict) else None
-    return int(value) if isinstance(value, int) else None
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def read_series(run_dir: Path) -> list[dict[str, Any]]:

@@ -6,7 +6,7 @@ import hashlib
 import re
 from pathlib import Path
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 WORKSPACE_FILE = "ftflow.yaml"
 WORKSPACE_CACHE_DIR: str = "cache"
@@ -22,6 +22,28 @@ RECIPE_PATH = "recipes/llamafactory_sft.yaml"
 TRAIN_RECIPE_PATH = "train/recipe.yaml"
 TEACHER_PATH = "distill/teacher.yaml"
 LOCK_PATH = "ftflow.lock"
+
+
+def assert_no_symlink_chain(path: Path, boundary: Path) -> Path:
+    """拒绝 boundary 下方路径链上的任何符号链接与目录穿越。
+
+    不检查 boundary 之上的系统目录（兼容 macOS `/var -> /private/var`）。
+    """
+    if boundary.is_symlink():
+        raise FtwError(f"拒绝符号链接根目录：{boundary}", code=EXIT_CONFIG)
+    try:
+        rel = path.relative_to(boundary)
+    except ValueError as exc:
+        raise FtwError(f"路径越出边界：{path}", code=EXIT_CONFIG) from exc
+    current = boundary
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise FtwError(f"拒绝符号链接路径：{rel.as_posix()}", code=EXIT_CONFIG)
+    resolved = path.resolve()
+    if not resolved.is_relative_to(boundary.resolve()):
+        raise FtwError(f"路径解析越出边界：{rel.as_posix()}", code=EXIT_CONFIG)
+    return resolved
 
 
 def workspace_root(start: Path) -> Path:

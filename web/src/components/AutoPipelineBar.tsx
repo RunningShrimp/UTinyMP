@@ -22,7 +22,7 @@ export type AutoPipelineBarProps = {
   onPipelineActiveChange: (active: boolean) => void;
   onJobCreated: (jobId?: string) => void;
   onDataOrConfigChanged: () => void;
-  onStopPlaygroundAndRetry: (projectName: string) => Promise<void>;
+  onStopPlaygroundAndRetry: (projectName: string, target: string) => Promise<void>;
   onOpenLogs: (jobId: string) => void;
   onJumpDataFix: () => void;
   onError: (error: unknown) => void;
@@ -132,7 +132,7 @@ function PipelineJobLogButtons({ pipeline, onOpenLogs }: { pipeline: PipelineRec
 type ErrorCardProps = {
   pipeline: PipelineRecord;
   busy: boolean;
-  onStopPlaygroundAndRetry: () => void;
+  onStopPlaygroundAndRetry: (target: string) => void;
   onJumpDataFix: () => void;
   onOpenLogs: (jobId: string) => void;
 };
@@ -154,7 +154,7 @@ function PipelineErrorCard({ pipeline, busy, onStopPlaygroundAndRetry, onJumpDat
       {pipeline.deploy_checks ? <DeployChecksList checks={pipeline.deploy_checks} /> : null}
       <div className="auto-pipeline-actions">
         {canRetryPlayground ? (
-          <button type="button" className="primary-btn" disabled={busy} onClick={onStopPlaygroundAndRetry}>
+          <button type="button" className="primary-btn" disabled={busy} onClick={() => onStopPlaygroundAndRetry(pipeline.target)}>
             {busy ? "正在处理..." : "停止在线试聊并重试训练"}
           </button>
         ) : null}
@@ -353,9 +353,9 @@ function usePipelineActions(
     [pipeline, target.projectName, target.token, refs, setters],
   );
   const stopPlaygroundRetry = useCallback(
-    () =>
+    (retryTarget: string) =>
       runExclusiveAction(refs, setters, async (reqEpoch) => {
-        await refs.cbRef.current.onStopPlaygroundAndRetry(target.projectName);
+        await refs.cbRef.current.onStopPlaygroundAndRetry(target.projectName, retryTarget);
         if (refs.mountedRef.current && reqEpoch === refs.epochRef.current) {
           refs.listSeqRef.current += 1;
           refs.seenRef.current = null;
@@ -506,7 +506,7 @@ function AutoPipelineBarInner(props: AutoPipelineBarProps) {
         </div>
       ) : null}
       {showErrorCard && pipeline ? (
-        <PipelineErrorCard pipeline={pipeline} busy={ctrl.busy} onStopPlaygroundAndRetry={() => void ctrl.stopPlaygroundRetry()} onJumpDataFix={onJumpDataFix} onOpenLogs={onOpenLogs} />
+        <PipelineErrorCard pipeline={pipeline} busy={ctrl.busy} onStopPlaygroundAndRetry={(retryTarget) => void ctrl.stopPlaygroundRetry(retryTarget)} onJumpDataFix={onJumpDataFix} onOpenLogs={onOpenLogs} />
       ) : null}
       {ctrl.localError !== null ? <FriendlyErrorBanner error={ctrl.localError} onDismiss={ctrl.clearError} /> : null}
     </section>

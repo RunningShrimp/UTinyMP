@@ -866,14 +866,15 @@ def _assert_lora_fp16_recipes(recipe_paths: tuple[Path, ...]) -> None:
 def test_apply_plan_multifield_and_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """多字段补丁：含 run_dir/recipe.yaml 三处同步替换，失败逐字节回滚。"""
+    """多字段越界补丁：仅更新两份工程配方并保留 run_dir/recipe.yaml 取证，失败逐字节回滚。"""
     project, run_dir = _setup_full_bf16_with_run_recipe(tmp_path)
     spec_path = project / "project.yaml"
-    recipe_paths = (
+    project_recipes = (
         project / generator.RECIPE_PATH,
         project / generator.TRAIN_RECIPE_PATH,
-        run_dir / "recipe.yaml",
     )
+    run_recipe = run_dir / "recipe.yaml"
+    run_recipe_before = run_recipe.read_text(encoding="utf-8")
     plan = recovery.Plan(
         fixes=(
             recovery.Fix("method", "full", "lora", "full -> lora"),
@@ -886,10 +887,13 @@ def test_apply_plan_multifield_and_rollback(
     step = yaml.safe_load(spec_path.read_text(encoding="utf-8"))["training"]["steps"][0]
     assert (step["method"], step["precision"]) == ("lora", "fp16")
     assert step["lora"] == {"rank": 16, "alpha": 32, "target_modules": "all_linear"}
-    _assert_lora_fp16_recipes(recipe_paths)
+    _assert_lora_fp16_recipes(project_recipes)
+    assert run_recipe.read_text(encoding="utf-8") == run_recipe_before
 
     spec_before = spec_path.read_text(encoding="utf-8")
-    recipes_before = {path: path.read_text(encoding="utf-8") for path in recipe_paths}
+    recipes_before = {
+        path: path.read_text(encoding="utf-8") for path in (*project_recipes, run_recipe)
+    }
     qlora_plan = recovery.Plan(
         fixes=(recovery.Fix("method", "lora", "qlora", "lora -> qlora"),),
         requires_approval=False,
@@ -902,15 +906,68 @@ def test_apply_plan_multifield_and_rollback(
         with pytest.raises(FtwError, match="多字段配方校验失败"):
             recovery.apply_plan(project, run_dir, qlora_plan)
     assert spec_path.read_text(encoding="utf-8") == spec_before
-    assert {path: path.read_text(encoding="utf-8") for path in recipe_paths} == recipes_before
+    assert {
+        path: path.read_text(encoding="utf-8") for path in (*project_recipes, run_recipe)
+    } == recipes_before
 
     recovery.apply_plan(project, run_dir, qlora_plan)
     method = yaml.safe_load(spec_path.read_text(encoding="utf-8"))["training"]["steps"][0]["method"]
     assert method == "qlora"
-    for path in recipe_paths:
+    for path in project_recipes:
         recipe = yaml.safe_load(path.read_text(encoding="utf-8"))
         assert (recipe["finetuning_type"], recipe["quantization_bit"]) == ("lora", 4)
         assert (recipe["lora_rank"], recipe["lora_target"]) == (16, "all")
+    assert run_recipe.read_text(encoding="utf-8") == run_recipe_before
+
+
+def test_decide_approval_preserves_run_recipe_on_option_requires_new_run(tmp_path: Path) -> None:
+    """选项显式 requires_new_run=True（即使仅白名单键）也必须保留旧 run_dir/recipe.yaml 取证。"""
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        training={
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 512},
+        },
+    )
+    run_dir = project / "experiments" / "exp-opt"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_recipe = run_dir / "recipe.yaml"
+    original = (project / generator.TRAIN_RECIPE_PATH).read_text(encoding="utf-8")
+    run_recipe.write_text(original, encoding="utf-8")
+    recovery.record_attempt(
+        run_dir,
+        "job-opt",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "选项重开",
+            "evidence": ["oom"],
+            "options": [
+                {
+                    "id": "opt_new_run",
+                    "title": "重开训练",
+                    "description": "requires_new_run=True",
+                    "fixes": [{"field": "batch_size", "before": 8, "after": 4, "reason": "减半"}],
+                    "requires_new_run": True,
+                }
+            ],
+        },
+    )
+    res = recovery.decide_approval(
+        run_dir,
+        project,
+        "job-opt",
+        recovery.ApprovalDecision(approved=True, option_id="opt_new_run"),
+    )
+    assert res["requires_new_run"] is True
+    assert run_recipe.read_text(encoding="utf-8") == original
+    updated_train = yaml.safe_load(
+        (project / generator.TRAIN_RECIPE_PATH).read_text(encoding="utf-8")
+    )
+    assert updated_train["per_device_train_batch_size"] == 4
+
 
 
 def test_approval_findings_cites_error_json(tmp_path: Path) -> None:

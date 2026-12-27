@@ -140,3 +140,12 @@ def test_status_table_has_vram_column(
     body = "\n".join(_status_lines(rows, 0, {}))
 
     assert "VRAM(MiB)" in body
+
+
+def test_read_peak_rejects_bool(tmp_path: Path) -> None:
+    """JSON true/false 不得被当成 1/0 MiB 峰值。"""
+    vram_file = tmp_path / "vram.json"
+    for raw in ('{"peak_mib": true}', '{"peak_mib": false}'):
+        vram_file.write_text(raw, encoding="utf-8")
+        assert vram.read_peak(vram_file) is None
+
