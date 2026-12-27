@@ -318,6 +318,7 @@ def test_target_add_request_validation_parity(workspace: Path) -> None:
     assert valid.status_code == 201
     assert valid.json()["host"] == "2001:db8::1"
     assert "key" not in valid.json()
+    assert valid.json()["has_key"] is True
 
 
 def test_target_parse_ssh_command(workspace: Path) -> None:
@@ -492,6 +493,8 @@ def test_target_bootstrap_key_error_scrubbing_and_mapping(
         assert resp.status_code == expected_status
         assert resp.json()["type"] == expected_type
         assert secret not in resp.text
+        if exc.hint and secret in exc.hint:
+            assert "***" in resp.json()["hint"]
 
 
 def test_target_bootstrap_key_unexpected_exception_hides_secret_and_traceback(
@@ -559,10 +562,13 @@ def test_target_list_returns_local_build_hardware_drift_and_strips_key(
     assert body["count"] == 3
     by_alias = {row["alias"]: row for row in body["targets"]}
     assert "key" not in by_alias["alpha"]
+    assert by_alias["alpha"]["has_key"] is True
     assert by_alias["alpha"]["drift"] is True
     assert by_alias["alpha"]["hardware"]["gpu_name"] == "RTX 4090"
+    assert by_alias["beta"]["has_key"] is False
     assert by_alias["beta"]["drift"] is False
     assert by_alias["beta"]["hardware"] is None
+    assert by_alias["gamma"]["has_key"] is False
     assert by_alias["gamma"]["drift"] is False
     assert by_alias["gamma"]["hardware"] is None
 

@@ -147,10 +147,10 @@ class TargetDeployRequest(BaseModel):
 
 
 def _public_target(alias: str, record: dict[str, Any]) -> dict[str, Any]:
-    """登记记录 → 响应体：私钥路径只在存储里留，响应不回显（AGENTS §2.1 #1）。"""
+    """登记记录 → 响应体：私钥路径只在存储里留，响应仅透出 has_key 布尔位（AGENTS §2.1 #1）。"""
     public = dict(record)
-    public.pop("key", None)
-    return {"alias": alias, **public}
+    has_key = bool(public.pop("key", None))
+    return {"alias": alias, **public, "has_key": has_key}
 
 
 def _load_target_hardware(alias: str) -> dict[str, Any] | None:
