@@ -20,6 +20,7 @@ import pty
 import re
 import select
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -87,7 +88,7 @@ _HOST_KEY_PROMPT_RE = re.compile(
 _OTP_PROMPT_RE = re.compile(
     r"(?:verification code|one[- ]time|totp|hotp|\botp\b|\bmfa\b|"
     r"second[- ]factor|security code|\b2fa\b|two[- ]factor|authenticator|"
-    r"passcode|duo passcode)",
+    r"passcode)",
     re.IGNORECASE,
 )
 _PASSWORD_PROMPT_RE = re.compile(r"(?:password|passphrase)[^\r\n]*:[ \t]*\Z", re.IGNORECASE)
@@ -863,6 +864,10 @@ def _drain_pty_session(
 
 
 def _spawn_pty_ssh(argv: list[str], slave_fd: int) -> subprocess.Popen[bytes]:
+    if not argv or shutil.which(argv[0]) is None:
+        raise FtwError(
+            "本机没有 ssh 命令", code=EXIT_ENV_PRECHECK, hint="安装 OpenSSH 客户端"
+        )
     trampoline_argv = [sys.executable, "-c", _PTY_TRAMPOLINE, *argv]
     try:
         return subprocess.Popen(
@@ -924,7 +929,15 @@ def _inject_pubkey_via_pty(
 def _verify_pubkey_login(target: dict[str, Any], priv_path: Path, password: str) -> None:
     candidate = {**target, "key": str(priv_path)}
     argv = ssh_argv(candidate, "true")
-    argv[1:1] = ["-o", "IdentitiesOnly=yes"]
+    # 置顶以覆盖 ssh_argv 的默认复用选项，防止既有 ControlMaster socket 掩盖新公钥失败。
+    argv[1:1] = [
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+    ]
     try:
         completed = _run(argv)
     except FtwError as exc:
@@ -1463,8 +1476,9 @@ def _restore_agent_files(target: dict[str, Any], rb: _RollbackContext) -> bool:
             f'{{ [ ! -f "{AGENT_LAUNCHER}.old" ] || '
             f'mv -f "{AGENT_LAUNCHER}.old" "{AGENT_LAUNCHER}"; }}'
         )
+    parts.append(f'rm -rf "{AGENT_ROOT}/src.new" "{AGENT_LAUNCHER}.new"')
     if rb.mode == "systemd":
-        if rb.unit_written or rb.previous.get("unit") != "systemd":
+        if rb.unit_written:
             parts.append(
                 f'if [ -f "{UNIT_PATH}.old" ]; then '
                 f'mv -f "{UNIT_PATH}.old" "{UNIT_PATH}"; '
@@ -1473,11 +1487,10 @@ def _restore_agent_files(target: dict[str, Any], rb: _RollbackContext) -> bool:
             )
         else:
             parts.append(
-                f'if [ -f "{UNIT_PATH}.old" ]; then '
-                f'mv -f "{UNIT_PATH}.old" "{UNIT_PATH}" && '
-                "systemctl --user daemon-reload; fi"
+                f'{{ [ ! -f "{UNIT_PATH}.old" ] || '
+                f'mv -f "{UNIT_PATH}.old" "{UNIT_PATH}"; }} && '
+                "systemctl --user daemon-reload"
             )
-    parts.append(f'rm -rf "{AGENT_ROOT}/src.new" "{AGENT_LAUNCHER}.new"')
     return _run(ssh_argv(target, " && ".join(parts)), timeout=START_TIMEOUT).returncode == 0
 
 
@@ -1512,7 +1525,7 @@ def _swap_and_start_with_rollback(
             rb.unit_written = True
         pid = _start_agent(target, python_path, rb.mode, port)
         rb.new_pid = pid
-        if not (pid.isascii() and pid.isdigit()):
+        if not (pid.isascii() and pid.isdigit() and int(pid) > 0):
             raise FtwError(
                 "agent 启动失败：没有拿到 pid",
                 code=EXIT_REMOTE_UNREACHABLE,

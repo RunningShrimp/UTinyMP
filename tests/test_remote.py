@@ -1719,6 +1719,12 @@ def test_bootstrap_public_key_openpty_state_machine_verify_first_and_scrub(
         verify_calls.append(list(argv))
         assert "BatchMode=yes" in opts
         assert "IdentitiesOnly=yes" in opts
+        assert "ControlMaster=no" in opts
+        assert "ControlPath=none" in opts
+        assert opts.index("ControlMaster=no") < opts.index("ControlMaster=auto")
+        assert opts.index("ControlPath=none") < opts.index(
+            f"ControlPath={remote.SSH_CONTROL_PATH}"
+        )
         assert "-i" in argv
         assert argv[argv.index("-i") + 1] == str(fake_home / ".ftflow" / "id_ed25519")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -2563,3 +2569,69 @@ def test_stage_and_verify_cleans_up_on_launcher_write_failure(
         remote._stage_and_verify_agent(target, "python3.12")
     expected_rm = 'rm -rf "$HOME/.ftflow/agent/src.new" "$HOME/.ftflow/agent/bin/ftflow-agent.new"'
     assert any(expected_rm in c for c in cmds)
+
+
+def test_restore_agent_files_scenario_c_preserves_unit_and_cleans_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    systemctl = fake_bin / "systemctl"
+    systemctl.write_text(
+        '#!/bin/sh\nif [ "$1" = "--user" ] && [ "$2" = "daemon-reload" ]; then '
+        "exit 1; fi\nexit 0\n",
+        encoding="utf-8",
+    )
+    systemctl.chmod(0o755)
+
+    def run_local(argv, timeout=None):
+        cp = subprocess.run(
+            ["sh", "-c", argv[-1]],
+            env={"HOME": str(tmp_path), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_local)
+    agent = tmp_path / ".ftflow" / "agent"
+    bin_dir = agent / "bin"
+    bin_dir.mkdir(parents=True)
+    unit_path = tmp_path / ".config" / "systemd" / "user" / "ftflow-agent.service"
+    unit_path.parent.mkdir(parents=True)
+    unit_text = "[Unit]\nDescription=pre-existing\n"
+    unit_path.write_text(unit_text, encoding="utf-8")
+    (agent / "src.old").mkdir()
+    (agent / "src.old" / "v.txt").write_text("old", encoding="utf-8")
+    (agent / "src.new").mkdir()
+    (bin_dir / "ftflow-agent.old").write_text("old-bin", encoding="utf-8")
+    (bin_dir / "ftflow-agent.new").write_text("new-bin", encoding="utf-8")
+
+    rb = remote._RollbackContext(
+        mode="systemd",
+        previous={"running": True, "unit": "nohup"},
+        swapped=True,
+        unit_written=False,
+    )
+    assert remote._restore_agent_files(target, rb) is False
+    assert unit_path.read_text(encoding="utf-8") == unit_text
+    assert not (agent / "src.new").exists()
+    assert not (bin_dir / "ftflow-agent.new").exists()
+
+
+def test_spawn_pty_ssh_missing_binary_raises_env_precheck() -> None:
+    import os
+    import pty
+
+    master_fd, slave_fd = pty.openpty()
+    try:
+        with pytest.raises(FtwError) as caught:
+            remote._spawn_pty_ssh(["definitely_missing_ssh_bin_xyz"], slave_fd)
+        assert caught.value.code == remote.EXIT_ENV_PRECHECK
+    finally:
+        os.close(slave_fd)
+        os.close(master_fd)
