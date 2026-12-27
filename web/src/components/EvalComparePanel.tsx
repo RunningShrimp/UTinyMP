@@ -272,7 +272,7 @@ function JudgePlanConfirmBox(props: {
   onCancel: () => void;
 }) {
   const { plan, running, onConfirm, onCancel } = props;
-  const ready = plan.configured && plan.has_api_key && plan.sample_count > 0;
+  const ready = plan.configured && plan.sample_count > 0;
   return (
     <div className="judge-plan-box" role="region" aria-label="LLM Judge 费用预估确认">
       <div className="judge-header">
@@ -299,9 +299,13 @@ function JudgePlanConfirmBox(props: {
         </span>
         <span className="chip">{plan.blind ? "盲测乱序：开启" : "盲测乱序：关闭"}</span>
       </div>
-      {!plan.configured || !plan.has_api_key ? (
+      {!plan.configured ? (
         <div className="eval-compare-warning">
-          <AlertTriangleIcon size={14} /> 尚未配置有效的裁判模型槽位（eval_judge）或 API Key，请前往「设置中心」完成后再发起调用。
+          <AlertTriangleIcon size={14} /> 尚未配置有效的裁判模型槽位（eval_judge），请前往「设置中心」完成后再发起调用。
+        </div>
+      ) : !plan.has_api_key ? (
+        <div className="eval-compare-summary small">
+          <InfoIcon size={14} /> 当前裁判槽位未配置 API Key，将按无密钥本地服务（如 Ollama/vLLM）发起请求。
         </div>
       ) : null}
       {plan.sample_count <= 0 ? (
@@ -369,11 +373,11 @@ export function EvalComparePanel({
         if (epochRef.current !== epoch) return;
         setAdapters(res.adapters);
         setSelectedAdapter((prev) => {
-          if (prev && res.adapters.some((item) => item.name === prev || item.path === prev)) {
+          if (prev && res.adapters.some((item) => item.path === prev)) {
             return prev;
           }
           if (res.newest) return res.newest;
-          return res.adapters[0]?.name ?? "";
+          return res.adapters[0]?.path ?? "";
         });
       } catch (cause) {
         if (epochRef.current !== epoch) return;
@@ -526,7 +530,7 @@ export function EvalComparePanel({
             >
               <option value="">默认最新微调权重</option>
               {adapters.map((item) => (
-                <option key={item.path} value={item.name}>
+                <option key={item.path} value={item.path}>
                   {item.exp_id || item.name}
                 </option>
               ))}

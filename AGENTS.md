@@ -49,7 +49,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54 · pytest/ruff/mypy；React 19.3 + TS 5.9 + Vite 8.3（`web/`）；LLaMA-Factory（Unsloth 顺延 M8）；Podman 6.1.4；OpenSSH；教师 OpenAI/Anthropic；SQLite（`jobs.db`/`chat.db` 已落地）；计划：MLflow file store | `uv run python -V`、`node -v`；逐项复核 |
 | 语言 | Python（控制面 `src/ftflow/`）；TypeScript（GUI `web/`） | `ls src/ftflow` |
 | 构建 | `uv sync`（35 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
-| 测试 | `uv run pytest`：~~1194~~ → ~~1253 passed、2 failed、1 skipped~~ → 1301 passed、2 failed（本 VM 基线：缺 podman/容器 stop 时序）、1 skipped（2026-12-26，容器需 `FTFLOW_CONTAINER=1`） | 重跑看 passed/failed/skipped |
+| 测试 | `uv run pytest`：~~1301~~ → 1359 passed、2 failed（VM 基线）+ 1 时序抖动（单跑过）、1 skipped（2026-12-27，容器需 `FTFLOW_CONTAINER=1`） | 重跑看 passed/failed/skipped |
 | 静态检查 | `uv run ruff check .`、`uv run mypy`：0 error，退出码 0；`pnpm -C web build` 含 `tsc --noEmit`；`scripts/fitness_check.sh`：退出码 0 | 重跑看退出码 |
 | 运行 | `uv run ftflow <子命令>`；命令见 `README.md` 与 `--help`；退出码 0（5 质量门未过、6 需审批、10 预检不过、12 verify 契约破坏、13 远端不可达、14 预算超限、15 教师失败、17 并发、18 指纹/版本不符、30 会话不存在、31 状态非法、32 审批已决） | 重跑看退出码 |
 | 引用与依赖 | `uv lock --check`：退出码 0（35 包）；import 图检查未选工具 | 重跑看退出码 |
@@ -62,7 +62,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 生成物 adapter 解析 | serve/eval 模板自动解析 `artifacts/adapters/exp-NNN`（与平台 `newest_adapter` 同口径，fb9ed2d；实测见 local-training-smoke.md §5） | 改模板后重跑 guide §5 |
 | 远端派发 | agent 绑 127.0.0.1 经 ssh urllib 调用，不持远端进程；失联 60s 标 lost、重连补收、远端 stop；指纹钉 `~/.ftflow/known_hosts`（变了退 18）；代码指纹自动升级；容器与 gpu198 真数据全流程已通（2026-11-16）；本地 reap 跳过远端；显存采样按文件路径加载 `core/vram.py`（见 `docs/guide/remote-real-data-run.md`） | ssh 跑一次 `ftflow train --target` |
 | 对话闭环 | chat 全回合链真机已通（2026-11-17）；send 回合路径做终态对账；REPL `/approve` 批准，部署 L3 不代批（见 `docs/guide/chat-e2e.md`） | 改槽位提取或 staging 链后按指南重跑 |
-| M1-B/C/D 底座 | 设置/体检/回收站/教程/双主题/5步（ADR-0025）；.xlsx/数据工作台/5系列目录/MPS预算/漂移写回（ADR-0026）；持久化流水线/监控/自愈（ADR-0027） | 跑 M1-B/C/D 单测与 `node web/scripts/check_m1d_monitoring.mjs` |
+| M1 闭环底座 | 体检/5步（ADR-0025）；.xlsx/数据工作台/5族目录（ADR-0026）；流水线/监控/自愈（ADR-0027）；多轮评测/Judge/流式盲测/5族导出（ADR-0028） | 跑 M1 单测与 `web/scripts/check_m1*.mjs` |
 
 训练运行时版本以训练镜像为准（见 §1.3）。
 
@@ -79,6 +79,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
 | detached 远端实时信号流 | detached 派发的远端任务在回收前本地日志不更新（无实时信号/折线）；事件回填本体已实现（chat 终态对账 + daemon 终态补发） | 需要时由 agent 周期推日志尾或控制面拉 | 远端可观测增强（P2） |
+| llama.cpp 在线摘要 | GitHub API 403，内置 SHA-256 为空（fail-closed 退 10）；离线用 `FTFLOW_LLAMA_CPP_DIR` | 联网录入真实摘要后跑 `test_llama_cpp.py` | 联网核验前 |
 
 ## 2 不可妥协底线
 

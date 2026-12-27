@@ -313,7 +313,7 @@ export function PlaygroundPanel({
       .then((res) => {
         if (epochRef.current !== epoch) return;
         setAdapters(res.adapters);
-        setSelectedAdapter(res.newest ?? res.adapters[0]?.name ?? "");
+        setSelectedAdapter(res.newest || res.adapters[0]?.path || "");
       })
       .catch((caught: unknown) => {
         if (epochRef.current !== epoch) return;
@@ -846,7 +846,7 @@ export function PlaygroundPanel({
             >
               <option value="">默认最新微调权重</option>
               {adapters.map((item) => (
-                <option key={item.path} value={item.name}>
+                <option key={item.path} value={item.path}>
                   {item.exp_id || item.name}
                 </option>
               ))}

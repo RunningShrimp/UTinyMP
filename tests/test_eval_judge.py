@@ -863,3 +863,69 @@ def test_read_workbench_reports_malformed_and_symlinked_eval_files(tmp_path: Pat
         data_workbench.read_workbench_reports(proj_dir)
     assert judge_err.value.code == EXIT_CONFIG
 
+
+def test_eval_judge_handles_400_digit_score_overflow_without_500(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """评委 JSON 返回 400 位整数 score_a 时转为样本错误，绝不抛出 OverflowError/HTTP 500。"""
+    root, proj_dir = _make_workspace(tmp_path)
+    _write_evaluation(proj_dir, _sample_evaluation(1))
+    _configure_judge(root)
+    huge_int = "9" * 400
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda *a, **kw: _openai_resp(
+            f'{{"winner":"A","score_a":{huge_int},"score_b":3,"reason":"overflow"}}'
+        ),
+    )
+    client = TestClient(create_app(root))
+    resp = client.post(
+        "/api/projects/demo/eval/judge",
+        json={"dry_run": False, "confirm": True, "max_samples": 1, "blind": False},
+        headers={"Idempotency-Key": "judge-huge-int"},
+    )
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["status"] == "failed"
+    assert body["judged_count"] == 0
+    assert body["failed_count"] == 1
+    saved = json.loads((proj_dir / eval_report.EVAL_JUDGE_REL_PATH).read_text(encoding="utf-8"))
+    assert saved["results"][0]["status"] == "error"
+    assert "score_a" in saved["results"][0]["error"]
+    assert "非法" in saved["results"][0]["error"]
+
+
+def test_eval_judge_stray_ftflow_yaml_does_not_bypass_audit_symlink_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """工程内混入 ftflow.yaml 时，仍须拦截工作区审计软链且 0 次 LLM 调用。"""
+    root, proj_dir = _make_workspace(tmp_path)
+    _write_evaluation(proj_dir, _sample_evaluation(1))
+    _configure_judge(root)
+    # 在 projects/demo/ 下放置干扰 ftflow.yaml，诱导 agent_home() 误判根目录
+    (proj_dir / "ftflow.yaml").write_text("name: decoy\n", encoding="utf-8")
+
+    outside_file = tmp_path / "outside-audit.jsonl"
+    outside_file.write_text("", encoding="utf-8")
+    audit_file = root / "agent" / "audit" / "demo.jsonl"
+    audit_file.parent.mkdir(parents=True, exist_ok=True)
+    audit_file.symlink_to(outside_file)
+
+    http_calls = 0
+
+    def _fail_post(*args: Any, **kwargs: Any) -> httpx.Response:
+        nonlocal http_calls
+        http_calls += 1
+        raise AssertionError("must not call LLM when workspace audit path is symlinked")
+
+    monkeypatch.setattr(httpx, "post", _fail_post)
+    client = TestClient(create_app(root))
+    resp = client.post(
+        "/api/projects/demo/eval/judge",
+        json={"dry_run": False, "confirm": True, "max_samples": 1, "blind": False},
+        headers={"Idempotency-Key": "judge-stray-yaml-sym"},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["code"] == EXIT_CONFIG
+    assert http_calls == 0

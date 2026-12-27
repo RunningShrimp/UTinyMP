@@ -850,7 +850,7 @@ def _replay_or_claim_judge(
 def _execute_eval_judge(
     root: Path, name: str, proj_path: Path, req: EvalJudgeRequest
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    audit_path = workspace.agent_audit_path(proj_path)
+    audit_path = root / "agent" / "audit" / f"{name}.jsonl"
     paths.assert_no_symlink_chain(audit_path.parent, root)
     paths.assert_no_symlink_chain(audit_path, root)
     opts = eval_report.JudgeRunOptions(

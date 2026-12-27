@@ -93,14 +93,29 @@ function copyToClipboard(text: string, label: string, onDone: (message: string) 
   onDone(`当前浏览器不支持剪贴板 API，请手动选中复制 ${label}。`);
 }
 
-function buildClientGuides(item: ModelExportItem): { ollama: string; lmStudio: string; cherry: string } {
+function hasOllamaModelfile(item: ModelExportItem): boolean {
+  if (item.format === "ollama" || Boolean(item.ollama_command && item.ollama_command.trim())) {
+    return true;
+  }
+  return item.files.some((file) => {
+    const base = file.path.replace(/\\/g, "/").split("/").pop() ?? "";
+    return base.toLowerCase() === "modelfile";
+  });
+}
+
+function buildClientGuides(item: ModelExportItem): {
+  ollama: string | null;
+  lmStudio: string;
+  cherry: string;
+} {
   const rawDir = (item.local_path || "").trim();
   const displayDir = rawDir || "./artifacts/exports";
   const modelfilePath = `${displayDir.replace(/[/\\]+$/, "") || "./artifacts/exports"}/Modelfile`;
   const modelName = item.export_id || "my-model";
-  const ollama =
-    item.ollama_command ||
-    `ollama create ${sanitizeLocalCliArg(modelName)} -f ${sanitizeLocalCliArg(modelfilePath)}\nollama run ${sanitizeLocalCliArg(modelName)}`;
+  const ollama = hasOllamaModelfile(item)
+    ? item.ollama_command?.trim() ||
+      `ollama create ${sanitizeLocalCliArg(modelName)} -f ${sanitizeLocalCliArg(modelfilePath)}\nollama run ${sanitizeLocalCliArg(modelName)}`
+    : null;
   const lmStudio = `在 LM Studio 中选择「Local Models」并导入目录：${displayDir}（选择 .gguf 文件加载后开启 Local Server 127.0.0.1:1234/v1）`;
   const cherry = `在 Cherry Studio「模型服务」中选择 Ollama 或 OpenAI 兼容端点，填入本地地址（如 http://127.0.0.1:11434/v1 或 LM Studio 端口）与模型名 ${modelName}`;
   return { ollama, lmStudio, cherry };
@@ -109,11 +124,12 @@ function buildClientGuides(item: ModelExportItem): { ollama: string; lmStudio: s
 function ExportPreviewCard(props: {
   preview: ModelExportPreview;
   simpleMode: boolean;
+  previewing: boolean;
   starting: boolean;
   onStart: () => void;
   onCancel: () => void;
 }) {
-  const { preview, simpleMode, starting, onStart, onCancel } = props;
+  const { preview, simpleMode, previewing, starting, onStart, onCancel } = props;
   const badge = templateFamilyBadge(preview.template, preview.template_warning);
   const autoCleanF16 = preview.format !== "merged" && preview.quant !== "f16";
 
@@ -166,7 +182,12 @@ function ExportPreviewCard(props: {
       ) : null}
 
       <div className="export-panel-actions">
-        <button type="button" className="primary-btn" disabled={starting} onClick={onStart}>
+        <button
+          type="button"
+          className="primary-btn"
+          disabled={starting || previewing}
+          onClick={onStart}
+        >
           <PlayIcon size={14} /> {starting ? "正在提交导出…" : "开始后台导出"}
         </button>
         <button type="button" disabled={starting} onClick={onCancel}>
@@ -256,17 +277,29 @@ function ExportHistoryCard(props: {
       <details>
         <summary className="small">本地工具接入指引（Ollama / LM Studio / Cherry Studio）</summary>
         <div className="export-panel-list">
-          {item.format === "ollama" || item.format === "gguf" ? (
+          {guides.ollama ? (
             <div className="export-panel-field">
               <div className="eval-compare-header">
                 <span className="small muted">
                   <strong>Ollama</strong>
                 </span>
-                <button type="button" onClick={() => onCopy(guides.ollama, "Ollama 命令")}>
+                <button
+                  type="button"
+                  onClick={() => onCopy(guides.ollama ?? "", "Ollama 命令")}
+                >
                   <CopyIcon size={13} /> 复制命令
                 </button>
               </div>
               <pre className="export-panel-cmd">{guides.ollama}</pre>
+            </div>
+          ) : item.format === "gguf" ? (
+            <div className="export-panel-field">
+              <span className="small muted">
+                <strong>Ollama</strong>
+              </span>
+              <p className="muted small">
+                GGUF 文件可直接导入 LM Studio；如需 Modelfile 一键注册 Ollama，请改用 Ollama 格式导出。
+              </p>
             </div>
           ) : null}
           <div className="export-panel-field">
@@ -344,11 +377,11 @@ export function ExportDeployPanel({
         if (epochRef.current !== epoch) return;
         setAdapters(adapterRes.adapters);
         setSelectedAdapter((prev) => {
-          if (prev && adapterRes.adapters.some((item) => item.name === prev || item.path === prev)) {
+          if (prev && adapterRes.adapters.some((item) => item.path === prev)) {
             return prev;
           }
           if (adapterRes.newest) return adapterRes.newest;
-          return adapterRes.adapters[0]?.name ?? "";
+          return adapterRes.adapters[0]?.path ?? "";
         });
         setLlamaStatus(llamaRes);
         setExportsList(exportItems);
@@ -425,7 +458,7 @@ export function ExportDeployPanel({
   }
 
   async function handleStartExport(): Promise<void> {
-    if (starting || !preview) return;
+    if (starting || previewing || !preview) return;
     const epoch = epochRef.current;
     setStarting(true);
     setError(null);
@@ -441,7 +474,7 @@ export function ExportDeployPanel({
       });
       const result = await startModelExport(name, token, req, newIdempotencyKey());
       if (epochRef.current !== epoch) return;
-      setPreview(null);
+      clearPreview();
       setJobNotice({
         jobId: result.job.id,
         text: `${result.replayed ? "已复用后台导出任务" : "已启动后台导出任务"} ${result.job.id}（${result.job.status}）`,
@@ -538,7 +571,7 @@ export function ExportDeployPanel({
           >
             <option value="">默认最新微调权重</option>
             {adapters.map((item) => (
-              <option key={item.path} value={item.name}>
+              <option key={item.path} value={item.path}>
                 {item.exp_id || item.name}
               </option>
             ))}
@@ -654,6 +687,7 @@ export function ExportDeployPanel({
         <ExportPreviewCard
           preview={preview}
           simpleMode={simpleMode}
+          previewing={previewing}
           starting={starting}
           onStart={() => void handleStartExport()}
           onCancel={clearPreview}

@@ -299,6 +299,48 @@ assert.ok(
     exportPanelSrc.includes("downloadExportFile("),
   "ExportDeployPanel.tsx 须大小写不敏感过滤 cmd.json 并使用 downloadExportFile",
 );
+assert.ok(
+  exportPanelSrc.includes("disabled={starting || previewing}") &&
+    exportPanelSrc.includes("previewing={previewing}") &&
+    exportPanelSrc.includes("if (starting || previewing || !preview) return;"),
+  "ExportDeployPanel.tsx 须在 previewing 期间禁用并拦截开始后台导出",
+);
+assert.ok(
+  /const result = await startModelExport\([\s\S]*?clearPreview\(\);/.test(exportPanelSrc),
+  "ExportDeployPanel.tsx 启动导出后须调用 clearPreview() 防止旧预检竞态回填",
+);
+assert.ok(
+  exportPanelSrc.includes('item.format === "ollama"') &&
+    exportPanelSrc.includes('base.toLowerCase() === "modelfile"') &&
+    exportPanelSrc.includes("guides.ollama ? (") &&
+    !exportPanelSrc.includes('item.format === "ollama" || item.format === "gguf"'),
+  "ExportDeployPanel.tsx 须仅在 ollama 格式、已有 ollama_command 或含 Modelfile 时展示 ollama create 命令",
+);
+
+const evalCompareSrc = readWeb("src/components/EvalComparePanel.tsx");
+const playgroundSrc = readWeb("src/components/PlaygroundPanel.tsx");
+for (const [panelName, src] of [
+  ["EvalComparePanel.tsx", evalCompareSrc],
+  ["PlaygroundPanel.tsx", playgroundSrc],
+  ["ExportDeployPanel.tsx", exportPanelSrc],
+]) {
+  assert.ok(
+    src.includes("<option key={item.path} value={item.path}>") &&
+      !src.includes('value={item.name}'),
+    `${panelName} 的适配器下拉选项须使用 value={item.path}（不得使用 value={item.name}）`,
+  );
+  assert.equal(
+    /adapters\[0\]\?\.name\b/.test(src),
+    false,
+    `${panelName} 不得以 adapters[0]?.name 作为 selectedAdapter 回退值`,
+  );
+}
+assert.ok(
+  evalCompareSrc.includes("const ready = plan.configured && plan.sample_count > 0;") &&
+    !/const ready\s*=.*has_api_key/.test(evalCompareSrc) &&
+    evalCompareSrc.includes("!plan.has_api_key ?"),
+  "EvalComparePanel.tsx 不得以 plan.has_api_key 阻塞无密钥本地裁判服务",
+);
 
 const devExportSrc = readWeb("src/components/DevExportCard.tsx");
 assert.ok(
