@@ -27,6 +27,7 @@ from ftflow.api import (
     routes_chat,
     routes_code,
     routes_data,
+    routes_distill,
     routes_doctor,
     routes_export,
     routes_lifecycle,
@@ -408,6 +409,7 @@ def create_app(
         routes_ops.build_router,
         routes_playground.build_router,
         routes_export.build_router,
+        routes_distill.build_router,
     ):
         app.include_router(builder(ctx))
 

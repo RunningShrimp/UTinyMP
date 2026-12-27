@@ -102,3 +102,37 @@ def test_distill_traces_filter(workspace: Path) -> None:
 
     bad = client.get("/api/projects/demo/distill/traces", params={"source": "x"})
     assert bad.status_code == 422
+
+
+def test_distill_run_accepts_concurrency_64_and_approve(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured_argv: list[str] = []
+
+    def _capture_start(
+        root: Path, name: str, kind: str, command: str, **kwargs: object
+    ) -> jobs.Job:
+        argv = kwargs.get("argv")
+        if isinstance(argv, list):
+            captured_argv.extend(str(item) for item in argv)
+        return _fake_start(root, name, kind, command, **kwargs)
+
+    monkeypatch.setattr(app_module.service, "start_detached", _capture_start)
+    client = TestClient(create_app(workspace))
+
+    res = client.post(
+        "/api/projects/demo/distill/run",
+        json={"limit": 4, "concurrency": 64, "approve": True},
+        headers={"Idempotency-Key": "d-approve-64"},
+    )
+    assert res.status_code == 202
+    assert "--concurrency" in captured_argv
+    assert "64" in captured_argv
+    assert "--approve" in captured_argv
+
+    too_high = client.post(
+        "/api/projects/demo/distill/run",
+        json={"concurrency": 65},
+        headers={"Idempotency-Key": "d-bad-65"},
+    )
+    assert too_high.status_code == 422

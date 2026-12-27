@@ -134,7 +134,8 @@ class DistillRunRequest(BaseModel):
     """起一批合成：limit/concurrency 为空时用 Spec 的值。"""
 
     limit: int | None = Field(default=None, ge=1)
-    concurrency: int | None = Field(default=None, ge=1, le=16)
+    concurrency: int | None = Field(default=None, ge=1, le=64)
+    approve: bool = False
 
 
 class EfficiencyPatch(BaseModel):
@@ -1327,7 +1328,10 @@ def build_router(ctx: AppContext) -> APIRouter:
             return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
         try:
             kind, command, argv = runner.describe_distill(
-                proj_dir, limit=payload.limit, concurrency=payload.concurrency
+                proj_dir,
+                limit=payload.limit,
+                concurrency=payload.concurrency,
+                approve=payload.approve,
             )
             job = service.start_detached(root, name, kind, command, argv=argv)
         except FtwError as exc:
