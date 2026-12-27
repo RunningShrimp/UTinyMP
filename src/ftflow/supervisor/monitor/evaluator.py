@@ -52,6 +52,7 @@ EVENT_RETRY: Final = "train.retry.scheduled"
 EVENT_JOB_FINISHED: Final = "job.finished"
 EVENT_JOB_FAILED: Final = "job.failed"
 EVENT_JOB_LOST: Final = "job.lost"
+EVENT_MODEL_PULL_PROGRESS: Final = "model.pull.progress"
 JOB_TERMINAL_EVENTS = (EVENT_JOB_FINISHED, EVENT_JOB_FAILED, EVENT_JOB_LOST)
 
 # 规则 ID → 用于日志行号反查的指标键。
@@ -155,6 +156,20 @@ class JobLostSignal(_DedupOptionalSignal):
     reason: str = Field(min_length=1)
 
 
+class ModelPullProgressSignal(_DedupOptionalSignal):
+    event: Literal["model.pull.progress"] = EVENT_MODEL_PULL_PROGRESS
+    model_id: str
+    source: str
+    bytes_done: int = Field(ge=0)
+    bytes_total: int | None = Field(default=None, ge=0)
+    percent: float | None = Field(default=None, ge=0, le=100)
+    speed_bps: float = Field(default=0.0, ge=0)
+    eta_s: float | None = Field(default=None, ge=0)
+    files_done: int = Field(default=0, ge=0)
+    files_total: int = Field(default=0, ge=0)
+    current_file: str = Field(default="", max_length=256)
+
+
 SIGNAL_MODELS: dict[str, type[SignalEnvelope]] = {
     EVENT_MILESTONE_EPOCH: EpochDoneSignal,
     EVENT_MILESTONE_PROGRESS: ProgressSignal,
@@ -167,14 +182,21 @@ SIGNAL_MODELS: dict[str, type[SignalEnvelope]] = {
     EVENT_JOB_LOST: JobLostSignal,
 }
 ALL_SIGNAL_EVENTS: tuple[str, ...] = tuple(SIGNAL_MODELS.keys())
+AUX_SIGNAL_MODELS: dict[str, type[SignalEnvelope]] = {
+    EVENT_MODEL_PULL_PROGRESS: ModelPullProgressSignal,
+}
+ALL_JOB_SIGNAL_MODELS: dict[str, type[SignalEnvelope]] = {
+    **SIGNAL_MODELS,
+    **AUX_SIGNAL_MODELS,
+}
 
 
 def validate_signal(row: Mapping[str, Any]) -> dict[str, Any]:
     """按 ADR-0021 §2 校验单条执行域扁平事件载荷并返回规范字典。"""
     event = row.get("event")
-    if not isinstance(event, str) or event not in SIGNAL_MODELS:
+    if not isinstance(event, str) or event not in ALL_JOB_SIGNAL_MODELS:
         raise ValueError(f"未知执行域事件：{event!r}")
-    model = SIGNAL_MODELS[event].model_validate(row)
+    model = ALL_JOB_SIGNAL_MODELS[event].model_validate(row)
     dumped = model.model_dump(mode="json")
     if event != EVENT_ALERT and dumped.get("dedup_key") is None:
         dumped.pop("dedup_key", None)
@@ -329,7 +351,7 @@ def append_signal(
     now: datetime | None = None,
 ) -> bool:
     """追加一条信号；写盘前按 ADR-0021 §2 校验载荷，同类告警抑制窗口内返回 False。"""
-    if event not in SIGNAL_MODELS:
+    if event not in ALL_JOB_SIGNAL_MODELS:
         raise ValueError(f"未知执行域事件：{event!r}")
     meta = SignalMeta(project=project, dedup_key=dedup_key, now=now)
     entry = _SignalEntry(job_id, event, data, meta)

@@ -162,11 +162,111 @@ def _child_env_and_secrets(
     return ws_settings.merged_hub_env(ws_root)
 
 
+MODEL_PULL_PROGRESS_PREFIX = "[model-pull-progress] "
+MODEL_PULL_SIGNAL_FIELDS = frozenset(
+    {
+        "model_id",
+        "source",
+        "bytes_done",
+        "bytes_total",
+        "percent",
+        "speed_bps",
+        "eta_s",
+        "files_done",
+        "files_total",
+        "current_file",
+    }
+)
+MAX_CURRENT_FILE_CHARS = 256
+
+
+class _PullLogState:
+    def __init__(self, secret_values: tuple[str, ...]) -> None:
+        self.secret_values = secret_values
+        self.files_done: int | None = None
+        self.logged_done = False
+        self.warned_signal = False
+
+
+def _extract_pull_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    payload = {key: raw[key] for key in MODEL_PULL_SIGNAL_FIELDS if key in raw}
+    current_file = payload.get("current_file")
+    if isinstance(current_file, str):
+        payload["current_file"] = current_file[:MAX_CURRENT_FILE_CHARS]
+    return payload
+
+
+def _log_pull_summary(payload: dict[str, Any], log: Any, state: _PullLogState) -> None:
+    files_done = payload.get("files_done")
+    files_total = payload.get("files_total")
+    pct = payload.get("percent")
+    valid_fd = isinstance(files_done, int) and not isinstance(files_done, bool)
+    is_done = not isinstance(pct, bool) and isinstance(pct, (int, float)) and float(pct) == 100.0
+    file_advanced = valid_fd and state.files_done is not None and files_done != state.files_done
+    if file_advanced or (is_done and not state.logged_done):
+        if is_done:
+            state.logged_done = True
+        pct_text = (
+            f"{float(pct):.1f}%"
+            if not isinstance(pct, bool) and isinstance(pct, (int, float))
+            else "-"
+        )
+        log.write(
+            f"[model-pull] {payload.get('model_id') or ''} "
+            f"files={files_done}/{files_total} progress={pct_text}\n"
+        )
+        log.flush()
+    if valid_fd:
+        state.files_done = files_done
+
+
+def _handle_pull_progress_line(
+    line: str,
+    log: Any,
+    signal_ctx: tuple[Path, jobs.Job] | None,
+    state: _PullLogState,
+) -> None:
+    safe_line = ws_settings.scrub_secrets(line, state.secret_values)
+    raw_body = safe_line[len(MODEL_PULL_PROGRESS_PREFIX) :].strip()
+    try:
+        parsed = json.loads(raw_body)
+    except ValueError:
+        log.write(f"[model-pull-progress] 忽略非法进度行：{raw_body[:200]}\n")
+        log.flush()
+        return
+    if not isinstance(parsed, dict):
+        return
+    payload = _extract_pull_payload(parsed)
+    if signal_ctx is not None:
+        ws_root, job = signal_ctx
+        try:
+            monitor.append_signal(
+                ws_root,
+                job.id,
+                monitor.EVENT_MODEL_PULL_PROGRESS,
+                payload,
+                project=job.project,
+            )
+        except (ValueError, OSError, FtwError) as exc:
+            if not state.warned_signal:
+                state.warned_signal = True
+                safe_err = ws_settings.scrub_secrets(str(exc), state.secret_values)[:200]
+                log.write(f"[model-pull] 写入进度信号失败：{safe_err}\n")
+                log.flush()
+    _log_pull_summary(payload, log, state)
+
+
 def _run_child(
-    argv: list[str], project_dir: Path, log: Any, *, root: Path | None = None
+    argv: list[str],
+    project_dir: Path,
+    log: Any,
+    *,
+    root: Path | None = None,
+    signal_ctx: tuple[Path, jobs.Job] | None = None,
 ) -> int:
     """跑一次子进程：合并工作区 hub env，逐行脱敏后写日志，并透传锁 fd。"""
     merged_env, secret_values = _child_env_and_secrets(project_dir, root)
+    pull_state = _PullLogState(secret_values)
     try:
         proc = subprocess.Popen(
             argv,
@@ -186,6 +286,9 @@ def _run_child(
         assert proc.stdout is not None
         with proc.stdout:
             for line in proc.stdout:
+                if line.startswith(MODEL_PULL_PROGRESS_PREFIX):
+                    _handle_pull_progress_line(line, log, signal_ctx, pull_state)
+                    continue
                 log.write(ws_settings.scrub_secrets(line, secret_values))
                 log.flush()
     finally:
@@ -614,7 +717,9 @@ def _note_retry_scheduled(root: Path, job: jobs.Job, note: _RetryNote) -> int:
     return note.backoff_s
 
 
-NO_AUTO_RESTART_KINDS = frozenset({runner.KIND_MODEL_EXPORT, runner.KIND_DISTILL})
+NO_AUTO_RESTART_KINDS = frozenset(
+    {runner.KIND_MODEL_EXPORT, runner.KIND_DISTILL, runner.KIND_MODEL_PULL}
+)
 
 
 def _handle_post_loop_exit(
@@ -655,7 +760,7 @@ def _run_with_restart(
     settings = runner.runtime_settings(project_dir)
     restarts = jobs.count_events(root, job.id, actor=jobs.ACTOR_SUPERVISOR, to_status="running")
     group_still_alive = False
-    exit_code = _run_child(argv, project_dir, log, root=root)
+    exit_code = _run_child(argv, project_dir, log, root=root, signal_ctx=(root, job))
     if job.kind in NO_AUTO_RESTART_KINDS:
         return exit_code, restarts
     while exit_code != 0 and restarts < settings.restart_max:
@@ -688,7 +793,7 @@ def _run_with_restart(
         heartbeat.phase("backoff")
         time.sleep(backoff)
         heartbeat.phase("running")
-        exit_code = _run_child(argv, project_dir, log, root=root)
+        exit_code = _run_child(argv, project_dir, log, root=root, signal_ctx=(root, job))
         restarts += 1
     exit_code = _handle_post_loop_exit(
         root, job, log, exit_code, (restarts, group_still_alive, settings)

@@ -31,6 +31,7 @@ from ftflow.api import (
     routes_doctor,
     routes_export,
     routes_lifecycle,
+    routes_models,
     routes_ops,
     routes_playground,
     routes_projects,
@@ -410,6 +411,7 @@ def create_app(
         routes_playground.build_router,
         routes_export.build_router,
         routes_distill.build_router,
+        routes_models.build_router,
     ):
         app.include_router(builder(ctx))
 

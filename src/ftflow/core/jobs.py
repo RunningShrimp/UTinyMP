@@ -578,8 +578,10 @@ _EXACT_PROJECT_SCOPE_PREFIXES = (
     "data:delete:",
     "data:dedupe:",
     "data:tutorial:",
+    "data:hub_import:",
     "playground:start:",
     "model_export:",
+    "model_pull:",
     "pipeline:start:",
     "config:update:",
 )

@@ -33,7 +33,7 @@ import yaml
 from ftflow.adapters import container, llamafactory
 from ftflow.core import generator, jobs, locks, models, vram
 from ftflow.core import settings as ws_settings
-from ftflow.core.errors import EXIT_INTERNAL, EXIT_PREFLIGHT, FtwError
+from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, EXIT_PREFLIGHT, FtwError
 from ftflow.core.paths import assert_no_symlink_chain, workspace_root
 from ftflow.core.spec import load_project
 
@@ -48,6 +48,7 @@ KIND_SWEEP = f"train.sweep.{llamafactory.KIND}"
 KIND_EVAL = "eval.compare"
 KIND_SERVE = "serve.http"
 KIND_DISTILL = "distill.run"
+KIND_MODEL_PULL = "model.pull"
 SERVE_HOST = "127.0.0.1"
 SERVE_PORT = 8000
 EVAL_PYTHON_ENV = "FTFLOW_PYTHON"
@@ -74,6 +75,7 @@ TIMEOUT_BY_KIND: dict[str, int | None] = {
     KIND_SERVE: None,
     KIND_TRAIN: None,
     KIND_TRAIN_CONTAINER: None,
+    KIND_MODEL_PULL: models.DOWNLOAD_TIMEOUT_S,
 }
 DEFAULT_TIMEOUT = 3600
 
@@ -310,6 +312,44 @@ def describe_distill(
     return KIND_DISTILL, " ".join(argv), argv
 
 
+@dataclass(frozen=True)
+class ModelPullOptions:
+    """模型拉取任务参数对象（保持 describe_model_pull 参数 <= 5）。"""
+
+    model_id: str
+    source: str
+    revision: str | None = None
+
+
+def describe_model_pull(
+    root: Path, project_dir: Path, opts: ModelPullOptions
+) -> tuple[str, str, list[str]]:
+    """双源模型拉取：独立 worker 里起 `python -m ftflow.runtime.model_pull_cli`。"""
+    if opts.source not in {"modelscope", "hf"}:
+        raise FtwError(
+            f"不支持从 {opts.source} 拉取模型",
+            code=EXIT_CONFIG,
+            hint="仅支持 modelscope 或 hf 来源",
+        )
+    models.validate_strict_hub_id(opts.model_id)
+    if opts.revision is not None:
+        models.validate_revision(opts.revision)
+    argv = [
+        sys.executable,
+        "-m",
+        "ftflow.runtime.model_pull_cli",
+        str(root),
+        project_dir.name,
+        "--model-id",
+        opts.model_id,
+        "--source",
+        opts.source,
+    ]
+    if opts.revision is not None:
+        argv += ["--revision", opts.revision]
+    return KIND_MODEL_PULL, " ".join(argv), argv
+
+
 def eval_python(project_dir: Path) -> str:
     """评测/服务解释器：FTFLOW_PYTHON 优先，其次探测 .cache/train-venv/bin/python。"""
     override = os.environ.get(EVAL_PYTHON_ENV)
@@ -423,6 +463,20 @@ def describe_for_kind(project_dir: Path, kind: str) -> tuple[str, str, list[str]
         return describe_serve(project_dir)
     if kind == KIND_DISTILL:
         return describe_distill(project_dir, approve=False)
+    if kind == KIND_MODEL_PULL:
+        if project_dir.parent.name != "projects":
+            raise FtwError(
+                f"无法从工程目录推导工作区根：{project_dir}",
+                code=EXIT_CONFIG,
+                hint="请确保工程位于 <workspace>/projects/<name>",
+            )
+        ws_root = project_dir.parent.parent
+        project, errors = load_project(project_dir / "project.yaml")
+        if errors:
+            detail = "；".join(f"{error.loc}: {error.message}" for error in errors[:3])
+            raise FtwError(f"工程 Spec 校验不过：{detail}", code=EXIT_CONFIG)
+        opts = ModelPullOptions(model_id=project.model.id, source=project.model.source)
+        return describe_model_pull(ws_root, project_dir, opts)
     if kind == KIND_TRAIN_REMOTE:
         raise FtwError(
             "远端任务不能在本机重试",

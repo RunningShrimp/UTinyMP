@@ -221,12 +221,17 @@ def start_detached(
         port_value = port if port is not None else runner.port_from_command(command)
         if kind == runner.KIND_SERVE and argv is None and port_value is not None:
             base_argv = runner.serve_argv(project_dir, port_value)
-        if kind in (runner.KIND_MODEL_EXPORT, runner.KIND_DISTILL):
-            if (
+        if kind in (runner.KIND_MODEL_EXPORT, runner.KIND_DISTILL, runner.KIND_MODEL_PULL):
+            needs_job_id = (
                 kind == runner.KIND_MODEL_EXPORT
                 and "ftflow.runtime.model_export_cli" in base_argv
                 and "--job-id" not in base_argv
-            ):
+            ) or (
+                kind == runner.KIND_MODEL_PULL
+                and "ftflow.runtime.model_pull_cli" in base_argv
+                and "--job-id" not in base_argv
+            )
+            if needs_job_id:
                 base_argv = [*base_argv, "--job-id", job_id]
             jobs.create_job(
                 root,
