@@ -16,7 +16,6 @@ import hashlib
 import hmac
 import json
 import os
-import shutil
 import tempfile
 import time
 from collections.abc import Callable
@@ -260,11 +259,23 @@ def _record_offline(run: runner.RunContext) -> float:
     return _offline_seconds(run)
 
 
+def _has_preserved_lost_phase(run_dir: Path) -> bool:
+    try:
+        data = json.loads((run_dir / "status.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(data, dict)
+        and data.get("status") == "lost"
+        and data.get("phase") in {"stop_unconfirmed", "stop_unreachable"}
+    )
+
+
 def _mark_lost(root: Path, run: runner.RunContext, job_id: str, offline_s: float) -> None:
     """标 lost：联系不上远端。远端任务可能还在跑，既不算成功也不算失败。"""
     prev_status = jobs.get_job(root, job_id).status
     jobs.mark_lost(root, job_id, reason=f"远端失联 {offline_s:.0f}s 无心跳")
-    if prev_status == "running":
+    if prev_status == "running" and not _has_preserved_lost_phase(run.run_dir):
         runner.write_run_state(run.run_dir, job_id, "lost", "no_heartbeat")
 
 
@@ -619,13 +630,6 @@ def _matches_manifest(path: Path, expected_sha: object, expected_size: int | Non
     return hmac.compare_digest(actual_sha, expected_sha)
 
 
-def _remove_part(part: Path) -> None:
-    if part.is_dir() and not part.is_symlink():
-        shutil.rmtree(part, ignore_errors=True)
-    else:
-        part.unlink(missing_ok=True)
-
-
 def _refresh_one_live_artifact(
     target: dict[str, Any], job_id: str, local: Path, row: dict[str, Any]
 ) -> None:
@@ -664,7 +668,7 @@ def _refresh_one_live_artifact(
             )
         os.replace(part, local)
     except BaseException:
-        _remove_part(part)
+        remote.remove_part(part)
         raise
 
 
@@ -689,7 +693,7 @@ def _refresh_live_telemetry_artifacts(
         if not relative or not expected_sha:
             continue
         rel_posix = PurePosixPath(relative)
-        if relative.startswith("logs/") or rel_posix.parts[:1] == ("logs",):
+        if len(rel_posix.parts) >= 2 and rel_posix.parts[0] == "logs":
             continue
         if rel_posix.name not in LIVE_TELEMETRY_FILES:
             continue

@@ -2822,3 +2822,89 @@ def test_fetch_artifacts_skips_dot_logs_rejects_non_ascii_sha_and_cleans_dir_par
     )
     assert results == [{"path": "artifacts/dir.bin", "status": "mismatch", "sha256": ""}]
     assert not list((project / "artifacts").glob("*.part"))
+
+
+def test_fetch_artifacts_rejects_in_project_dangling_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    artifacts = project / "artifacts"
+    artifacts.mkdir(parents=True)
+    link = artifacts / "link.bin"
+    link.symlink_to(artifacts / "target.bin")
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: pytest.fail("符号链接不得发起 scp"),
+    )
+    with pytest.raises(FtwError) as caught:
+        remote.fetch_artifacts(
+            {"host": "h", "user": "u", "port": 22, "key": None},
+            "job-1",
+            project,
+            [{"path": "artifacts/link.bin", "sha256": "0" * 64}],
+        )
+    assert caught.value.code == remote.EXIT_CONFIG
+
+
+@pytest.mark.parametrize("bad_sha", ["   ", " abc "])
+def test_fetch_artifacts_rejects_whitespace_sha256_pre_scp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_sha: str
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: pytest.fail("非法 sha256 不得发起 scp"),
+    )
+    with pytest.raises(FtwError) as caught:
+        remote.fetch_artifacts(
+            {"host": "h", "user": "u", "port": 22, "key": None},
+            "job-1",
+            project,
+            [{"path": "artifacts/a.bin", "sha256": bad_sha}],
+        )
+    assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+
+
+def test_agent_call_treats_whitespace_blocking_job_id_as_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None, "agent_port": 41000}
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"error": "GPU busy", "code": 17, "blocking_job_id": "   "}),
+            stderr="",
+        ),
+    )
+    with pytest.raises(FtwError) as caught:
+        remote.dispatch_job(target, {"id": "job-ws"})
+    assert caught.value.code == 17
+    assert "占用任务" not in caught.value.message
+    assert caught.value.hint == "同一张远端 GPU 同时只跑一个训练；等它结束或先 ftflow stop"
+
+
+def test_fetch_artifacts_skips_log_dir_but_not_bare_logs_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    payload = b"bare logs file"
+    digest = hashlib.sha256(payload).hexdigest()
+    (project / "logs").write_bytes(payload)
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: pytest.fail("不应发起 scp"),
+    )
+    results = remote.fetch_artifacts(
+        {"host": "h", "user": "u", "port": 22, "key": None},
+        "job-1",
+        project,
+        [
+            {"path": "./logs/a.log", "sha256": digest},
+            {"path": "logs/a.log", "sha256": digest},
+            {"path": "logs", "sha256": digest},
+        ],
+    )
+    assert results == [{"path": "logs", "status": "skipped", "sha256": digest}]

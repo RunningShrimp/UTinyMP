@@ -14,6 +14,7 @@ import base64
 import binascii
 import errno
 import hashlib
+import hmac
 import json
 import os
 import pty
@@ -34,7 +35,7 @@ from typing import Any
 import ftflow
 from ftflow.adapters import container
 from ftflow.agent.service import LOG_TAIL_LIMIT, build_hash
-from ftflow.core import doctor, hardware, runner
+from ftflow.core import doctor, hardware, paths, runner
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -1804,18 +1805,7 @@ def _validate_agent_query(query: str) -> None:
         seen.add(key)
 
 
-def agent_call(
-    target: dict[str, Any],
-    method: str,
-    path: str,
-    payload: dict[str, Any] | None = None,
-    timeout: int = AGENT_TIMEOUT,
-) -> dict[str, Any]:
-    """经 ssh 调远端 agent 的 HTTP 接口。
-
-    agent 只绑 127.0.0.1，控制面不开隧道：一条远端命令把请求打过去。
-    远端不一定有 curl，用它自己的 python + urllib。
-    """
+def _validate_agent_call_args(target: dict[str, Any], path: str) -> int:
     port = int(target.get("agent_port") or 0)
     if port <= 0:
         raise FtwError(
@@ -1837,10 +1827,13 @@ def agent_call(
         )
     if separator:
         _validate_agent_query(query)
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    return port
+
+
+def _build_agent_call_script(port: int, method: str, path: str, body: bytes | None) -> str:
     # 内嵌脚本用 http.client + 字面量回环主机名（端口/路径已在上文校验）；
     # 认证令牌由远端脚本直接从 $HOME/.ftflow/agent/agent.token 读取，绝不经命令行传密钥。
-    script = (
+    return (
         "import http.client, json, os\n"
         "headers = {'Content-Type': 'application/json'}\n"
         f"token_path = os.path.expanduser({AGENT_TOKEN_PATH!r})\n"
@@ -1860,6 +1853,23 @@ def agent_call(
         "except Exception as exc:\n"
         "    print(json.dumps({'error': str(exc)}))\n"
     )
+
+
+def agent_call(
+    target: dict[str, Any],
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    timeout: int = AGENT_TIMEOUT,
+) -> dict[str, Any]:
+    """经 ssh 调远端 agent 的 HTTP 接口。
+
+    agent 只绑 127.0.0.1，控制面不开隧道：一条远端命令把请求打过去。
+    远端不一定有 curl，用它自己的 python + urllib。
+    """
+    port = _validate_agent_call_args(target, path)
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    script = _build_agent_call_script(port, method, path, body)
     python = str(target.get("python") or "python3")
     completed = _run(
         ssh_argv(target, f"{shlex.quote(python)} -c {shlex.quote(script)}"), timeout=timeout
@@ -1881,8 +1891,9 @@ def agent_call(
 def _raise_agent_error(data: dict[str, Any]) -> None:
     msg = str(data["error"])[:120]
     if data.get("code") == EXIT_CONCURRENT:
-        blocker = data.get("blocking_job_id")
-        has_blocker = isinstance(blocker, str) and bool(blocker)
+        raw_blocker = data.get("blocking_job_id")
+        blocker = raw_blocker.strip() if isinstance(raw_blocker, str) else ""
+        has_blocker = bool(blocker)
         suffix = f"（占用任务：{blocker}）" if has_blocker else ""
         hint = (
             f"等待任务 {blocker} 结束或先 ftflow stop {blocker}"
@@ -2244,7 +2255,7 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _remove_part(part: Path) -> None:
+def remove_part(part: Path) -> None:
     if part.is_dir() and not part.is_symlink():
         shutil.rmtree(part, ignore_errors=True)
     else:
@@ -2261,13 +2272,13 @@ def _fetch_one_artifact(
     try:
         completed = _run(scp_from_argv(target, remote_src, part), timeout=INSTALL_TIMEOUT)
         actual = _sha256(part) if part.is_file() and not part.is_symlink() else ""
-        if completed.returncode == 0 and actual == expected:
+        if completed.returncode == 0 and hmac.compare_digest(actual, expected):
             os.replace(part, local)
             return "ok", actual
-        _remove_part(part)
+        remove_part(part)
         return "mismatch", actual
     except BaseException:
-        _remove_part(part)
+        remove_part(part)
         raise
 
 
@@ -2283,34 +2294,30 @@ def fetch_artifacts(
     for row in files:
         relative = str(row.get("path") or "")
         raw_expected = row.get("sha256")
-        if (
-            not relative or not raw_expected
-            or relative.startswith("logs/")
-            or PurePosixPath(relative).parts[:1] == ("logs",)
-        ):
+        parts = PurePosixPath(relative).parts
+        if not relative or not raw_expected or (len(parts) >= 2 and parts[0] == "logs"):
             continue
-        # manifest 由远端 agent 生成：不信任其中的路径，拒绝绝对路径与 ..
-        # 解析后必须仍落在工程内，否则可能借 scp 写控制面或读远端任意文件。
+        # manifest 由远端 agent 生成：不信任其中的路径，拒绝绝对路径、.. 与符号链接链。
         candidate = Path(relative)
         if candidate.is_absolute() or ".." in candidate.parts:
             raise FtwError(
                 f"远端 manifest 路径非法：{relative}", code=EXIT_CONFIG,
                 hint="拒绝绝对路径与 ..；排查远端 agent 产物清单",
             )
-        local = (base / candidate).resolve()
-        if local != base and not local.is_relative_to(base):
-            raise FtwError(
-                f"远端 manifest 路径越出工程：{relative}", code=EXIT_CONFIG,
-                hint="拒绝工程外写入；排查远端 agent 产物清单",
-            )
-        if not isinstance(raw_expected, str) or not raw_expected.isascii():
+        local = paths.assert_no_symlink_chain(base / candidate, base)
+        if (
+            not isinstance(raw_expected, str)
+            or not raw_expected.strip()
+            or raw_expected.strip() != raw_expected
+            or not raw_expected.isascii()
+        ):
             raise FtwError(
                 f"远端 manifest sha256 非法：{relative}", code=EXIT_REMOTE_VERIFY,
                 hint="排查远端 agent 产物清单",
             )
-        if local.is_file() and not local.is_symlink():
+        if local.is_file():
             actual = _sha256(local)
-            status = "skipped" if actual == raw_expected else "conflict"
+            status = "skipped" if hmac.compare_digest(actual, raw_expected) else "conflict"
             results.append({"path": relative, "status": status, "sha256": actual})
             continue
         remote_src = f"{remote_run_dir_sftp(job_id)}/{relative}"

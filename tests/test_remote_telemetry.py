@@ -789,3 +789,19 @@ def test_mark_lost_preserves_prior_stop_unconfirmed_phase(
     status_data = json.loads((run_path / "status.json").read_text(encoding="utf-8"))
     assert status_data["status"] == "lost"
     assert status_data["phase"] == "stop_unconfirmed"
+
+
+def test_mark_lost_preserves_stop_unconfirmed_when_prev_status_running(workspace: Path) -> None:
+    project_dir, job = _make_remote_job(
+        workspace, job_id="job-lost-race", run_dir="experiments/exp-race", status="running"
+    )
+    run = runner.run_context(project_dir, job)
+    assert run is not None
+    runner.write_run_state(run.run_dir, job.id, "lost", "stop_unconfirmed")
+
+    dispatch._mark_lost(workspace, run, job.id, offline_s=65.0)
+
+    assert jobs.get_job(workspace, job.id).status == "lost"
+    status_data = json.loads((run.run_dir / "status.json").read_text(encoding="utf-8"))
+    assert status_data["status"] == "lost"
+    assert status_data["phase"] == "stop_unconfirmed"
