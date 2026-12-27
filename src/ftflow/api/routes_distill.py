@@ -26,8 +26,8 @@ from ftflow.api.common import (
     scrub,
     scrub_obj,
 )
-from ftflow.core import distill_workbench, jobs, locks, paths, runner
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_PARSE, FtwError
+from ftflow.core import distill_workbench, jobs, lifecycle, locks, paths, runner
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_PARSE, FtwError
 from ftflow.runtime import distill
 
 
@@ -86,6 +86,8 @@ class _VersionConflictError(Exception):
 
 
 def _checked_project_dir(root: Path, name: str) -> Path:
+    if "\x00" in name:
+        raise FtwError("工程名不能包含空字节", code=EXIT_CONFIG)
     if "/" in name or "\\" in name or ".." in name:
         raise HTTPException(status_code=404, detail=f"工程不存在：{name}")
     paths.assert_no_symlink_chain(root / "projects" / name, root)
@@ -123,6 +125,7 @@ def _run_idempotent_json(
         return replay
     try:
         body = scrub_obj(root, action())
+        jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
     except _VersionConflictError as exc:
         jobs.idempotency_release(root, scope, key)
         return problem_response(
@@ -131,14 +134,36 @@ def _run_idempotent_json(
             f"数据版本 {exc.version} 已存在",
             hint="换个版本号或留空自动递增（版本不可变）",
         )
+    except distill_workbench.SampleNotFoundError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return problem_response(
+            request,
+            404,
+            scrub(root, exc.message),
+            code=exc.code,
+            hint=scrub(root, exc.hint) if exc.hint else None,
+        )
     except FtwError as exc:
         jobs.idempotency_release(root, scope, key)
         return ftw_problem_response(root, request, exc)
     except BaseException:
         jobs.idempotency_release(root, scope, key)
         raise
-    jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
     return JSONResponse(status_code=200, content=body)
+
+
+def _check_package_symlinks(root: Path, proj_dir: Path, name: str) -> None:
+    for rel in (
+        "datasets",
+        distill_workbench.PROCESSED_REL_DIR,
+        "distill",
+        "distill/teacher.yaml",
+        "distill/traces",
+        "reports",
+        distill_workbench.REPORT_REL_PATH,
+    ):
+        paths.assert_no_symlink_chain(proj_dir / rel, root)
+    paths.assert_no_symlink_chain(root / "agent" / "audit" / f"{name}.jsonl", root)
 
 
 def _execute_package(
@@ -152,8 +177,7 @@ def _execute_package(
         )
     with locks.acquire(root, (runner.project_lock(name), f"edit:{name}")):
         distill_workbench.ensure_idle(root, name)
-        paths.assert_no_symlink_chain(proj_dir / "datasets", root)
-        paths.assert_no_symlink_chain(proj_dir / distill_workbench.PROCESSED_REL_DIR, root)
+        _check_package_symlinks(root, proj_dir, name)
         raw_version = (payload.version or "").strip()
         if raw_version:
             if not distill_workbench.VERSION_PARAM_RE.fullmatch(raw_version):
@@ -170,10 +194,26 @@ def _execute_package(
         if out_dir.exists():
             raise _VersionConflictError(target_version)
         result = distill.package_dataset(proj_dir, target_version, to_training=payload.to_training)
-    warnings: list[str] = []
-    if payload.to_training and int(result.get("rows", 0)) < distill_workbench.MIN_AUDIT_SPLIT_ROWS:
-        warnings.append(distill_workbench.SMALL_SPLIT_WARNING)
-    return {**result, "warnings": warnings}
+        warnings: list[str] = []
+        if (
+            payload.to_training
+            and int(result.get("rows", 0)) < distill_workbench.MIN_AUDIT_SPLIT_ROWS
+        ):
+            warnings.append(distill_workbench.SMALL_SPLIT_WARNING)
+        audit_ref = lifecycle.append_project_audit(
+            root,
+            name,
+            {
+                "action": "distill.package_dataset",
+                "actor": "web",
+                "version": result.get("version", target_version),
+                "to_training": payload.to_training,
+                "rows": int(result.get("rows", 0)),
+                "warnings": warnings,
+                "confirmed": True,
+            },
+        )
+    return {**result, "warnings": warnings, "audit_ref": audit_ref}
 
 
 def _mount_seed_routes(router: APIRouter, root: Path) -> None:

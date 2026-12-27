@@ -45,11 +45,13 @@ SEED_GEN_MAX_TIMEOUT_S = 300
 SEED_GEN_MIN_COUNT = 1
 SEED_GEN_MAX_COUNT = 100
 SEED_GEN_MAX_RESPONSE_BYTES = 1_048_576
+SEED_GEN_STREAM_CHUNK_BYTES = 16_384
 SEED_GEN_MAX_OUTPUT_TOKENS = 8192
 SEED_GEN_BASE_PROMPT_TOKENS = 200
 SEED_GEN_TOKENS_PER_ITEM = 120
 SEED_GEN_WARN_COUNT = 50
 SEED_GEN_ERROR_TAIL_CHARS = 200
+MAX_TRACES_FILE_BYTES = 64 * 1024 * 1024
 MAX_SAMPLE_CONTENT_BYTES = 262_144
 MAX_SAMPLE_REASONING_BYTES = 262_144
 DEFAULT_SAMPLE_LIMIT = 50
@@ -141,6 +143,18 @@ class SampleEditPatch(BaseModel):
         return _validate_sample_text(value, "reasoning_content", MAX_SAMPLE_REASONING_BYTES)
 
 
+class SampleNotFoundError(FtwError):
+    """样本或 trace 文件不存在（API 边界映射为 HTTP 404，退出码保持 EXIT_CONFIG）。"""
+
+
+@dataclass(frozen=True)
+class _SeedCommitContext:
+    root: Path
+    project_dir: Path
+    name: str
+    slot_cfg: settings.LlmSlotSettings
+
+
 @dataclass(frozen=True)
 class _HttpPostSpec:
     url: str
@@ -166,12 +180,17 @@ def _now_iso() -> str:
 
 
 def validate_sample_id(sample_id: str) -> str:
-    """严格校验 sample_id（显式拦截 '..'），须在进入幂等作用域前调用。"""
-    if not sample_id or ".." in sample_id or not SAMPLE_ID_RE.fullmatch(sample_id):
+    """严格校验 sample_id（显式拦截 '.'/'..'），须在进入幂等作用域前调用。"""
+    if (
+        not sample_id
+        or sample_id in {".", ".."}
+        or ".." in sample_id
+        or not SAMPLE_ID_RE.fullmatch(sample_id)
+    ):
         raise FtwError(
             "sample_id 不合法",
             code=EXIT_PARSE,
-            hint="仅允许 1..128 位字母、数字、._:- 且不能包含 ..",
+            hint="仅允许 1..128 位字母、数字、._:- 且不能为 . 或包含 ..",
         )
     return sample_id
 
@@ -282,29 +301,80 @@ def _next_seed_id(used_ids: set[str], start_idx: int) -> str:
         idx += 1
 
 
+def _explicit_seed_id(item: dict[str, Any]) -> str | None:
+    raw_id = item.get("id")
+    if isinstance(raw_id, str) and raw_id.strip() and "\x00" not in raw_id:
+        return raw_id.strip()
+    return None
+
+
+def _reserve_explicit_seed_ids(seeds: list[Any]) -> set[str]:
+    used_ids: set[str] = set()
+    for idx, item in enumerate(seeds, 1):
+        if not isinstance(item, dict):
+            raise FtwError(f"seeds[{idx}] 必须是对象", code=EXIT_PARSE)
+        explicit_id = _explicit_seed_id(item)
+        if explicit_id is None:
+            continue
+        if explicit_id in used_ids:
+            raise FtwError(f"seeds[{idx}].id 重复：{explicit_id}", code=EXIT_CONFIG)
+        used_ids.add(explicit_id)
+    return used_ids
+
+
+def _clean_seed_row(item: dict[str, Any], idx: int, used_ids: set[str]) -> dict[str, Any]:
+    raw_input = item.get("input")
+    if not isinstance(raw_input, str) or not raw_input.strip() or "\x00" in raw_input:
+        raise FtwError(f"seeds[{idx}].input 必须是非空字符串且无空字节", code=EXIT_PARSE)
+    row = dict(item)
+    row["input"] = raw_input.strip()
+    explicit_id = _explicit_seed_id(row)
+    if explicit_id is not None:
+        row["id"] = explicit_id
+    else:
+        assigned = _next_seed_id(used_ids, idx)
+        row["id"] = assigned
+        used_ids.add(assigned)
+    return row
+
+
+def _dedupe_generated_ids(
+    existing: list[dict[str, Any]], generated: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """为生成的种子去重：冲突 ID 重分配新 ID，其余合法唯一 ID 原样保留。"""
+    existing_ids = {eid for row in existing if (eid := _explicit_seed_id(row)) is not None}
+    reserved_ids = set(existing_ids)
+    for row in generated:
+        if (eid := _explicit_seed_id(row)) is not None:
+            reserved_ids.add(eid)
+    seen_ids = set(existing_ids)
+    result: list[dict[str, Any]] = []
+    for idx, row in enumerate(generated, len(existing) + 1):
+        item = dict(row)
+        current_id = _explicit_seed_id(item)
+        if current_id is None or current_id in seen_ids:
+            new_id = _next_seed_id(reserved_ids, idx)
+            item["id"] = new_id
+            reserved_ids.add(new_id)
+            seen_ids.add(new_id)
+        else:
+            item["id"] = current_id
+            seen_ids.add(current_id)
+        result.append(item)
+    return result
+
+
 def _validate_and_serialize_seeds(seeds: Any) -> tuple[list[dict[str, Any]], str, str]:
     if not isinstance(seeds, list):
         raise FtwError("seeds 必须是数组", code=EXIT_PARSE)
     if len(seeds) > MAX_SEED_COUNT:
         raise FtwError(f"种子数量不能超过 {MAX_SEED_COUNT}", code=EXIT_PARSE)
-    used_ids: set[str] = set()
+    used_ids = _reserve_explicit_seed_ids(seeds)
     cleaned: list[dict[str, Any]] = []
     lines: list[str] = []
     total_bytes = 0
     for idx, item in enumerate(seeds, 1):
-        if not isinstance(item, dict):
-            raise FtwError(f"seeds[{idx}] 必须是对象", code=EXIT_PARSE)
-        raw_input = item.get("input")
-        if not isinstance(raw_input, str) or not raw_input.strip() or "\x00" in raw_input:
-            raise FtwError(f"seeds[{idx}].input 必须是非空字符串且无空字节", code=EXIT_PARSE)
-        row = dict(item)
-        row["input"] = raw_input.strip()
-        raw_id = row.get("id")
-        if isinstance(raw_id, str) and raw_id.strip() and "\x00" not in raw_id:
-            row["id"] = raw_id.strip()
-        else:
-            row["id"] = _next_seed_id(used_ids, idx)
-        used_ids.add(row["id"])
+        row = _clean_seed_row(item, idx, used_ids)
         line = json.dumps(row, ensure_ascii=False)
         item_bytes = len(line.encode("utf-8"))
         if item_bytes > MAX_SEED_ITEM_BYTES:
@@ -466,13 +536,14 @@ def _build_seed_gen_request(
     )
     style_note = f"\n风格要求：{opts.style.strip()}" if opts.style.strip() else ""
     user_prompt = f"业务目标：{goal}\n请生成 {opts.count} 条多样化的用户提问种子。{style_note}"
+    clean_key = api_key.strip()
     if slot_cfg.provider.strip().lower() == settings.ANTHROPIC_PROVIDER:
         headers = {
             "anthropic-version": settings.ANTHROPIC_VERSION,
             "Content-Type": "application/json",
         }
-        if api_key:
-            headers["x-api-key"] = api_key
+        if clean_key:
+            headers["x-api-key"] = clean_key
         body: dict[str, Any] = {
             "model": slot_cfg.model.strip(),
             "max_tokens": SEED_GEN_MAX_OUTPUT_TOKENS,
@@ -481,8 +552,8 @@ def _build_seed_gen_request(
         }
         return f"{base}/v1/messages", headers, body
     headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    if clean_key:
+        headers["Authorization"] = f"Bearer {clean_key}"
     body = {
         "model": slot_cfg.model.strip(),
         "max_tokens": SEED_GEN_MAX_OUTPUT_TOKENS,
@@ -494,9 +565,22 @@ def _build_seed_gen_request(
     return f"{base}/chat/completions", headers, body
 
 
+def _check_content_length(resp: httpx.Response, limit: int) -> None:
+    raw_len = resp.headers.get("content-length")
+    if not raw_len:
+        return
+    try:
+        content_length = int(raw_len.strip())
+    except ValueError:
+        return
+    if content_length > limit:
+        raise FtwError(f"教师响应体超过大小上限（{limit} 字节）", code=EXIT_TEACHER)
+
+
 def _read_bounded_bytes(resp: httpx.Response, limit: int) -> bytes:
+    _check_content_length(resp, limit)
     buf = bytearray()
-    for chunk in resp.iter_bytes():
+    for chunk in resp.iter_bytes(chunk_size=SEED_GEN_STREAM_CHUNK_BYTES):
         buf.extend(chunk)
         if len(buf) > limit:
             raise FtwError(f"教师响应体超过大小上限（{limit} 字节）", code=EXIT_TEACHER)
@@ -565,36 +649,41 @@ def _parse_generated_seeds(text: str, count: int) -> list[dict[str, Any]]:
     if not isinstance(parsed, list) or not parsed:
         raise FtwError("教师返回的种子列表为空或不是数组", code=EXIT_TEACHER)
     sliced = parsed[:count]
-    cleaned, _, _ = _validate_and_serialize_seeds(sliced)
+    for idx, item in enumerate(sliced, 1):
+        if not isinstance(item, dict):
+            raise FtwError(f"seeds[{idx}] 必须是对象", code=EXIT_PARSE)
+    deduped = _dedupe_generated_ids([], sliced)
+    cleaned, _, _ = _validate_and_serialize_seeds(deduped)
     return cleaned
 
 
 def _commit_generated_seeds(
-    root: Path,
-    project_dir: Path,
-    name: str,
+    ctx: _SeedCommitContext,
     generated: list[dict[str, Any]],
     opts: SeedGenOptions,
 ) -> dict[str, Any]:
-    seeds_path, snapshots_dir = _check_seed_paths(root, project_dir, name)
+    seeds_path, snapshots_dir = _check_seed_paths(ctx.root, ctx.project_dir, ctx.name)
     existing = (
-        _read_jsonl_rows(seeds_path, root, max_bytes=MAX_SEEDS_FILE_BYTES) if opts.append else []
+        _read_jsonl_rows(seeds_path, ctx.root, max_bytes=MAX_SEEDS_FILE_BYTES)
+        if opts.append
+        else []
     )
-    merged_input = [*existing, *generated]
+    deduped = _dedupe_generated_ids(existing, generated)
+    merged_input = [*existing, *deduped]
     cleaned, serialized, digest = _validate_and_serialize_seeds(merged_input)
-    snapshot = _snapshot_seeds(seeds_path, snapshots_dir, root)
-    _atomic_write_text(seeds_path, serialized, root)
-    slot_cfg, _ = settings.resolve_slot(root, "distill_teacher")
+    added_seeds = cleaned[len(existing) :]
+    snapshot = _snapshot_seeds(seeds_path, snapshots_dir, ctx.root)
+    _atomic_write_text(seeds_path, serialized, ctx.root)
     audit_ref = lifecycle.append_project_audit(
-        root,
-        name,
+        ctx.root,
+        ctx.name,
         {
             "action": "distill.generate_seeds",
             "actor": opts.actor,
-            "provider": slot_cfg.provider.strip(),
-            "model": slot_cfg.model.strip(),
+            "provider": ctx.slot_cfg.provider.strip(),
+            "model": ctx.slot_cfg.model.strip(),
             "requested": opts.count,
-            "generated": len(generated),
+            "generated": len(added_seeds),
             "total": len(cleaned),
             "append": opts.append,
             "confirmed": True,
@@ -604,9 +693,9 @@ def _commit_generated_seeds(
     )
     return {
         "ok": True,
-        "generated": len(generated),
+        "generated": len(added_seeds),
         "count": len(cleaned),
-        "added_seeds": generated,
+        "added_seeds": added_seeds,
         "seeds": cleaned,
         "snapshot": snapshot,
         "path": SEEDS_REL_PATH,
@@ -650,7 +739,8 @@ def generate_seeds(root: Path, name: str, opts: SeedGenOptions) -> dict[str, Any
             raise FtwError("教师响应体不是合法 UTF-8 JSON", code=EXIT_TEACHER) from exc
         text = _extract_assistant_text(slot_cfg.provider, payload, extra_scrub)
         generated = _parse_generated_seeds(text, opts.count)
-        return _commit_generated_seeds(root, project_dir, name, generated, opts)
+        ctx = _SeedCommitContext(root=root, project_dir=project_dir, name=name, slot_cfg=slot_cfg)
+        return _commit_generated_seeds(ctx, generated, opts)
 
 
 def read_distill_report(root: Path, name: str) -> dict[str, Any]:
@@ -742,7 +832,7 @@ def list_samples(root: Path, name: str, opts: SampleQueryOptions) -> dict[str, A
             "samples": [],
         }
     latest = files[-1]
-    rows = _read_jsonl_rows(latest, root)
+    rows = _read_jsonl_rows(latest, root, max_bytes=MAX_TRACES_FILE_BYTES)
     filtered = [
         row
         for row in rows
@@ -778,7 +868,7 @@ def _replace_sample_rows(
         else:
             new_rows.append(row)
     if updated_row is None:
-        raise FtwError(f"样本不存在：{clean_id}", code=EXIT_CONFIG)
+        raise SampleNotFoundError(f"样本不存在：{clean_id}", code=EXIT_CONFIG)
     return new_rows, updated_row
 
 
@@ -798,6 +888,38 @@ def _commit_trace_version(
     return next_path.name, audit_ref
 
 
+def _commit_edited_trace(
+    root: Path,
+    project_dir: Path,
+    name: str,
+    rows: list[dict[str, Any]],
+    audit_fields: dict[str, Any],
+) -> tuple[str, str, dict[str, Any]]:
+    next_path = _next_trace_path(project_dir, root)
+    pre_serialized = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    payload_sha256 = hashlib.sha256(pre_serialized.encode("utf-8")).hexdigest()
+    record = {
+        **audit_fields,
+        "actor": "web",
+        "trace_file": next_path.name,
+        "payload_sha256": payload_sha256,
+    }
+    audit_ref = lifecycle.append_project_audit(root, name, record)
+    clean_id = str(audit_fields["sample_id"])
+    final_rows: list[dict[str, Any]] = []
+    final_updated: dict[str, Any] = {}
+    for row in rows:
+        if str(row.get("id") or "") == clean_id:
+            stamped = {**row, "audit_ref": audit_ref}
+            final_updated = stamped
+            final_rows.append(stamped)
+        else:
+            final_rows.append(row)
+    serialized = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in final_rows)
+    _atomic_write_text(next_path, serialized, root)
+    return next_path.name, audit_ref, final_updated
+
+
 def edit_sample(root: Path, name: str, sample_id: str, patch: SampleEditPatch) -> dict[str, Any]:
     """不可变修订样本：生成新 vNNN+1.jsonl（不覆盖旧版）并追加审计。"""
     clean_id = validate_sample_id(sample_id)
@@ -813,15 +935,14 @@ def edit_sample(root: Path, name: str, sample_id: str, patch: SampleEditPatch) -
         paths.assert_no_symlink_chain(root / "agent" / "audit" / f"{name}.jsonl", root)
         files = _trace_files(project_dir, root)
         if not files:
-            raise FtwError("没有可编辑的 trace", code=EXIT_CONFIG)
+            raise SampleNotFoundError("没有可编辑的 trace", code=EXIT_CONFIG)
         latest = files[-1]
-        meta = {
-            "edited_from": latest.name,
-            "edited_at": _now_iso(),
-            "audit_ref": f"agent/audit/{name}.jsonl",
-        }
-        new_rows, updated_row = _replace_sample_rows(
-            _read_jsonl_rows(latest, root), clean_id, updates, meta
+        meta = {"edited_from": latest.name, "edited_at": _now_iso()}
+        new_rows, _ = _replace_sample_rows(
+            _read_jsonl_rows(latest, root, max_bytes=MAX_TRACES_FILE_BYTES),
+            clean_id,
+            updates,
+            meta,
         )
         audit_fields = {
             "action": "distill.edit_sample",
@@ -829,7 +950,7 @@ def edit_sample(root: Path, name: str, sample_id: str, patch: SampleEditPatch) -
             "edited_from": latest.name,
             "fields": sorted(updates.keys()),
         }
-        trace_name, audit_ref = _commit_trace_version(
+        trace_name, audit_ref, updated_row = _commit_edited_trace(
             root, project_dir, name, new_rows, audit_fields
         )
     extra = settings.secret_values_for_scrub(root)
@@ -852,13 +973,13 @@ def delete_sample(root: Path, name: str, sample_id: str) -> dict[str, Any]:
         paths.assert_no_symlink_chain(root / "agent" / "audit" / f"{name}.jsonl", root)
         files = _trace_files(project_dir, root)
         if not files:
-            raise FtwError("没有可删除的 trace", code=EXIT_CONFIG)
+            raise SampleNotFoundError("没有可删除的 trace", code=EXIT_CONFIG)
         latest = files[-1]
-        rows = _read_jsonl_rows(latest, root)
+        rows = _read_jsonl_rows(latest, root, max_bytes=MAX_TRACES_FILE_BYTES)
         kept = [row for row in rows if str(row.get("id") or "") != clean_id]
         removed = len(rows) - len(kept)
         if removed == 0:
-            raise FtwError(f"样本不存在：{clean_id}", code=EXIT_CONFIG)
+            raise SampleNotFoundError(f"样本不存在：{clean_id}", code=EXIT_CONFIG)
         audit_fields = {
             "action": "distill.delete_sample",
             "sample_id": clean_id,

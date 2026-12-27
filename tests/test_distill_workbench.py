@@ -11,7 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from ftflow.core import distill_workbench as dwb
-from ftflow.core import jobs, locks, runner, settings
+from ftflow.core import jobs, lifecycle, locks, runner, settings
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -205,7 +205,7 @@ def test_seed_bounds_and_sample_id_and_patch_caps(ws: Path) -> None:
     with pytest.raises(ValidationError):
         dwb.SampleEditPatch(reasoning_content="y" * (dwb.MAX_SAMPLE_REASONING_BYTES + 1))
 
-    for bad_id in ("..", "a..b", "a/b", "a b", "", "x" * 129, "a\nb"):
+    for bad_id in (".", "..", "a..b", "a/b", "a b", "", "x" * 129, "a\nb"):
         with pytest.raises(FtwError) as bad_exc:
             dwb.validate_sample_id(bad_id)
         assert bad_exc.value.code == EXIT_PARSE
@@ -303,6 +303,8 @@ def test_generate_seeds_openai_anthropic_loopback_and_scrubbing(
         ws, "demo", dwb.SeedGenOptions(goal="售后", count=2, confirm=True, timeout_s=45)
     )
     assert res["generated"] == 2
+    res_ids = [row["id"] for row in res["seeds"]]
+    assert len(res_ids) == len(set(res_ids))
     assert captured[-1].url == httpx.URL("https://api.example.com/v1/chat/completions")
     assert captured[-1].headers["authorization"] == "Bearer sk-secret-openai-999"
     assert seen[-1] == {"trust_env": True, "timeout": 45, "follow_redirects": False}
@@ -327,6 +329,9 @@ def test_generate_seeds_openai_anthropic_loopback_and_scrubbing(
     )
     assert res2["generated"] == 1
     assert res2["count"] == 3
+    res2_ids = [row["id"] for row in res2["seeds"]]
+    assert len(res2_ids) == len(set(res2_ids))
+    assert res2["added_seeds"][0]["id"] not in set(res_ids)
     assert res2["snapshot"] is not None
     assert captured[-1].url == httpx.URL("https://api.anthropic.com/v1/messages")
     assert captured[-1].headers["x-api-key"] == "sk-ant-secret-888"
@@ -448,3 +453,167 @@ def test_read_distill_report_has_no_markdown_and_scrubs_secrets(ws: Path) -> Non
     assert loaded["present"] is True
     assert "markdown" not in loaded
     assert "sk-secret-report-5555" not in json.dumps(loaded["report"])
+
+
+def test_seed_id_uniqueness_and_append_dedupe(ws: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(FtwError) as dup_exc:
+        dwb.save_seeds(
+            ws, "demo", [{"id": "seed-001", "input": "A"}, {"id": "seed-001", "input": "B"}]
+        )
+    assert dup_exc.value.code == EXIT_CONFIG
+
+    # Omitted ID must not collide with an explicit later seed-001
+    dwb.save_seeds(ws, "demo", [{"input": "A"}, {"id": "seed-001", "input": "B"}])
+    saved = dwb.load_seeds(ws, "demo")["seeds"]
+    assert [row["id"] for row in saved] == ["seed-002", "seed-001"]
+
+    # generate_seeds(append=True) reassigns colliding seed-001 and keeps valid seed-003 untouched
+    _write_teacher_slot(
+        ws, provider="ollama", base_url="http://127.0.0.1:11434/v1", model="qwen", api_key=""
+    )
+
+    def _dup_llm(request: httpx.Request) -> httpx.Response:
+        content = '[{"id":"seed-001","input":"冲突"},{"id":"seed-003","input":"唯一"}]'
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    monkeypatch.setattr(dwb, "HTTP_TRANSPORT", httpx.MockTransport(_dup_llm))
+    res = dwb.generate_seeds(
+        ws, "demo", dwb.SeedGenOptions(goal="目标", count=2, append=True, confirm=True)
+    )
+    all_ids = [row["id"] for row in res["seeds"]]
+    assert len(all_ids) == len(set(all_ids)) == 4
+    assert [row["id"] for row in res["added_seeds"]] == ["seed-004", "seed-003"]
+    assert all(row["id"] in all_ids for row in res["added_seeds"])
+
+    # Single-batch duplicate IDs returned by LLM are also deduplicated
+    def _batch_dup_llm(request: httpx.Request) -> httpx.Response:
+        content = '[{"id":"seed-001","input":"X"},{"id":"seed-001","input":"Y"}]'
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    monkeypatch.setattr(dwb, "HTTP_TRANSPORT", httpx.MockTransport(_batch_dup_llm))
+    batch = dwb.generate_seeds(
+        ws, "demo", dwb.SeedGenOptions(goal="目标", count=2, append=False, confirm=True)
+    )
+    assert [row["id"] for row in batch["seeds"]] == ["seed-001", "seed-002"]
+
+
+def test_seed_gen_whitespace_keys_and_content_length(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opts = dwb.SeedGenOptions(goal="问题", count=1, confirm=True)
+    openai_cfg = settings.LlmSlotSettings(
+        provider="openai", base_url="https://api.example.com/v1", model="m1"
+    )
+    _, oa_headers, _ = dwb._build_seed_gen_request(openai_cfg, "   ", opts, "问题")
+    assert "Authorization" not in oa_headers
+
+    anth_cfg = settings.LlmSlotSettings(
+        provider="anthropic", base_url="https://api.anthropic.com", model="c1"
+    )
+    _, an_headers, _ = dwb._build_seed_gen_request(anth_cfg, " \t ", opts, "问题")
+    assert "x-api-key" not in an_headers
+
+    class _BoomStream(httpx.SyncByteStream):
+        def __iter__(self) -> Any:
+            raise AssertionError("body must not be read when Content-Length exceeds limit")
+
+    _write_teacher_slot(
+        ws, provider="ollama", base_url="http://127.0.0.1:11434/v1", model="qwen", api_key=""
+    )
+    monkeypatch.setattr(
+        dwb,
+        "HTTP_TRANSPORT",
+        httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                headers={"Content-Length": str(dwb.SEED_GEN_MAX_RESPONSE_BYTES + 1)},
+                stream=_BoomStream(),
+            )
+        ),
+    )
+    with pytest.raises(FtwError) as cl_exc:
+        dwb.generate_seeds(ws, "demo", opts)
+    assert cl_exc.value.code == EXIT_TEACHER
+
+
+def test_seed_gen_single_resolve_and_chunk_size(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opts = dwb.SeedGenOptions(goal="问题", count=1, confirm=True)
+    _write_teacher_slot(
+        ws, provider="ollama", base_url="http://127.0.0.1:11434/v1", model="qwen", api_key=""
+    )
+    body = json.dumps({"choices": [{"message": {"content": '[{"input":"好"}]'}}]}).encode("utf-8")
+
+    class _ChunkStream(httpx.SyncByteStream):
+        def __iter__(self) -> Any:
+            yield body
+
+    resolve_calls = 0
+    real_resolve = settings.resolve_slot
+
+    def _spy_resolve(root: Path, slot: str) -> Any:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return real_resolve(root, slot)
+
+    seen_chunks: list[int | None] = []
+    real_iter_bytes = httpx.Response.iter_bytes
+
+    def _spy_iter(self: httpx.Response, chunk_size: int | None = None) -> Any:
+        seen_chunks.append(chunk_size)
+        return real_iter_bytes(self, chunk_size=chunk_size)
+
+    monkeypatch.setattr(settings, "resolve_slot", _spy_resolve)
+    monkeypatch.setattr(httpx.Response, "iter_bytes", _spy_iter)
+    monkeypatch.setattr(
+        dwb,
+        "HTTP_TRANSPORT",
+        httpx.MockTransport(lambda req: httpx.Response(200, stream=_ChunkStream())),
+    )
+    dwb.generate_seeds(ws, "demo", opts)
+    assert resolve_calls == 1
+    assert seen_chunks == [dwb.SEED_GEN_STREAM_CHUNK_BYTES]
+
+
+def test_sample_audit_ref_not_found_and_max_bytes(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(dwb.SampleNotFoundError) as empty_edit:
+        dwb.edit_sample(ws, "demo", "s-1", dwb.SampleEditPatch(content="x"))
+    assert empty_edit.value.code == EXIT_CONFIG
+
+    with pytest.raises(dwb.SampleNotFoundError) as empty_del:
+        dwb.delete_sample(ws, "demo", "s-1")
+    assert empty_del.value.code == EXIT_CONFIG
+
+    v1 = _write_trace(
+        ws, "demo", "v001.jsonl", [{"id": "s-1", "input": "q", "content": "a", "status": "ok"}]
+    )
+    seen_limits: list[int | None] = []
+    real_read = dwb._read_jsonl_rows
+
+    def _spy_read(path: Path, root: Path, *, max_bytes: int | None = None) -> list[dict[str, Any]]:
+        seen_limits.append(max_bytes)
+        return real_read(path, root, max_bytes=max_bytes)
+
+    monkeypatch.setattr(dwb, "_read_jsonl_rows", _spy_read)
+    monkeypatch.setattr(
+        lifecycle, "append_project_audit", lambda *a, **kw: "agent/audit/custom.jsonl"
+    )
+
+    dwb.list_samples(ws, "demo", dwb.SampleQueryOptions())
+    edited = dwb.edit_sample(ws, "demo", "s-1", dwb.SampleEditPatch(content="b"))
+    assert edited["audit_ref"] == "agent/audit/custom.jsonl"
+    assert edited["sample"]["audit_ref"] == "agent/audit/custom.jsonl"
+    v2_row = json.loads((v1.parent / "v002.jsonl").read_text(encoding="utf-8").strip())
+    assert v2_row["audit_ref"] == "agent/audit/custom.jsonl"
+
+    with pytest.raises(dwb.SampleNotFoundError) as miss_del:
+        dwb.delete_sample(ws, "demo", "missing")
+    assert miss_del.value.code == EXIT_CONFIG
+    assert seen_limits == [
+        dwb.MAX_TRACES_FILE_BYTES,
+        dwb.MAX_TRACES_FILE_BYTES,
+        dwb.MAX_TRACES_FILE_BYTES,
+    ]

@@ -361,3 +361,116 @@ def test_package_confirm_version_norm_idle_release_and_warnings(ws: Path) -> Non
     assert leak_res.status_code == 409
     assert validated_train.read_bytes() == prev_bytes
     assert jobs.idempotency_lookup(ws, "distill_package:demo", "pkg-leak")[0] is False
+
+
+def test_package_audit_and_symlink_rejections(
+    ws: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_trace(
+        ws,
+        [{"id": "s1", "input": "问1", "content": "答1", "status": "ok", "verdict": "pass"}],
+    )
+    client = TestClient(create_app(ws))
+
+    # Successful package appends R4 audit record with version/to_training/rows/warnings
+    ok = client.post(
+        "/api/projects/demo/distill/package",
+        json={"confirm": True, "to_training": True},
+        headers={"Idempotency-Key": "pkg-audit-1"},
+    )
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["audit_ref"] == "agent/audit/demo.jsonl"
+    audit_path = ws / body["audit_ref"]
+    audits = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    pkg_audits = [row for row in audits if row.get("action") == "distill.package_dataset"]
+    assert len(pkg_audits) == 1
+    assert pkg_audits[0]["version"] == "v001"
+    assert pkg_audits[0]["to_training"] is True
+    assert pkg_audits[0]["rows"] == 1
+    assert pkg_audits[0]["warnings"] == body["warnings"]
+
+    # Symlinked reports/distill.json must fail BEFORE distill.package_dataset runs
+    called = False
+    real_pkg = distill.package_dataset
+
+    def _spy_pkg(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal called
+        called = True
+        return real_pkg(*args, **kwargs)
+
+    monkeypatch.setattr(distill, "package_dataset", _spy_pkg)
+    outside = tmp_path_factory.mktemp("outside")
+    outside_report = outside / "distill.json"
+    outside_report.write_text("{}", encoding="utf-8")
+    report_path = ws / "projects" / "demo" / "reports" / "distill.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    if report_path.exists():
+        report_path.unlink()
+    report_path.symlink_to(outside_report)
+    sym_res = client.post(
+        "/api/projects/demo/distill/package",
+        json={"confirm": True},
+        headers={"Idempotency-Key": "pkg-sym"},
+    )
+    assert sym_res.status_code == 422
+    assert called is False
+    assert jobs.idempotency_lookup(ws, "distill_package:demo", "pkg-sym")[0] is False
+    assert not (ws / "projects" / "demo" / "datasets" / "processed" / "v002").exists()
+
+
+def test_sample_404_null_project_and_bind_failure_release(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = TestClient(create_app(ws))
+
+    # Null byte in project name -> 422 (never 500)
+    null_res = client.get("/api/projects/de%00mo/distill/seeds")
+    assert null_res.status_code == 422
+
+    # Empty traces dir -> 404 and releases idempotency key
+    empty_put = client.put(
+        "/api/projects/demo/distill/samples/s-1",
+        json={"content": "x"},
+        headers={"Idempotency-Key": "empty-put"},
+    )
+    assert empty_put.status_code == 404
+    assert jobs.idempotency_lookup(ws, "distill_sample:demo:s-1", "empty-put")[0] is False
+
+    empty_del = client.delete(
+        "/api/projects/demo/distill/samples/s-1",
+        headers={"Idempotency-Key": "empty-del"},
+    )
+    assert empty_del.status_code == 404
+    assert jobs.idempotency_lookup(ws, "distill_sample:demo:s-1", "empty-del")[0] is False
+
+    # Non-empty trace with missing sample_id -> 404 and releases idempotency key
+    _write_trace(ws, [{"id": "s-1", "input": "q", "content": "a", "status": "ok"}])
+    miss_put = client.put(
+        "/api/projects/demo/distill/samples/missing",
+        json={"content": "x"},
+        headers={"Idempotency-Key": "miss-put"},
+    )
+    assert miss_put.status_code == 404
+    assert jobs.idempotency_lookup(ws, "distill_sample:demo:missing", "miss-put")[0] is False
+
+    miss_del = client.delete(
+        "/api/projects/demo/distill/samples/missing",
+        headers={"Idempotency-Key": "miss-del"},
+    )
+    assert miss_del.status_code == 404
+    assert jobs.idempotency_lookup(ws, "distill_sample:demo:missing", "miss-del")[0] is False
+
+    # idempotency_bind failure releases claim
+    def _boom_bind(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("bind failed")
+
+    monkeypatch.setattr(jobs, "idempotency_bind", _boom_bind)
+    err_client = TestClient(create_app(ws), raise_server_exceptions=False)
+    res = err_client.put(
+        "/api/projects/demo/distill/seeds",
+        json={"seeds": [{"id": "s1", "input": "ok"}]},
+        headers={"Idempotency-Key": "bind-fail"},
+    )
+    assert res.status_code == 500
+    assert jobs.idempotency_lookup(ws, "distill_seeds:demo", "bind-fail")[0] is False
