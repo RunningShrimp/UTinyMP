@@ -21,8 +21,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import jobs, runner
-from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core import audit, generator, hardware, importer, jobs, pipelines, runner
+from ftflow.core.errors import EXIT_CONFIG, EXIT_QUALITY_GATE, FtwError
 from ftflow.supervisor import monitor, service
 
 STATE_PATH = "state/daemon.json"
@@ -301,6 +301,73 @@ def _wait_or_stop(seconds: float) -> None:
         time.sleep(TICK_S)
 
 
+def _apply_recommend_for_pipeline(root: Path, project: str) -> dict[str, Any]:
+    proj_dir = root / "projects" / project
+    chosen = generator.recommend_target(proj_dir, None)
+    profile = hardware.profile(chosen, root)
+    recommendation = generator.project_recommendation(proj_dir, profile)
+    if not recommendation.choices:
+        raise FtwError(
+            "没有可写入的主推荐（task 不受支持或候选都放不下）",
+            code=EXIT_CONFIG,
+            hint="先换 target 或调整数据规模，再应用推荐",
+        )
+    diff = generator.apply_recommendation(proj_dir, recommendation.choices[0], chosen)
+    payload: dict[str, Any] = {
+        "project": project,
+        "target": chosen,
+        "applied": True,
+        **recommendation.model_dump(mode="json"),
+        "spec_diff": diff,
+    }
+    generator.save_recommend_card(root, project, payload)
+    return payload
+
+
+def _start_build_for_pipeline(root: Path, project: str) -> jobs.Job:
+    proj_dir = root / "projects" / project
+    raw_path = proj_dir / importer.SOURCE_DIR / importer.TARGET
+    if raw_path.is_file():
+        count = importer.count_effective_rows(raw_path, stop_at=importer.READINESS_MIN_ROWS)
+        if count < importer.READINESS_MIN_ROWS:
+            readiness = importer.assess_readiness(count)
+            raise FtwError(
+                str(readiness["message"]),
+                code=EXIT_QUALITY_GATE,
+                hint=str(readiness["advice"]),
+            )
+    kind, command, argv = runner.describe_build(proj_dir, False)
+    return service.start_detached(root, project, kind, command, argv=argv)
+
+
+def _run_audit_for_pipeline(root: Path, project: str) -> dict[str, Any]:
+    proj_dir = root / "projects" / project
+    report = audit.audit_overlaps(proj_dir, require_splits=True)
+    leakage_path = proj_dir / "reports" / "leakage.json"
+    leakage_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = leakage_path.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_path, leakage_path)
+    return report
+
+
+def _start_train_for_pipeline(root: Path, project: str) -> jobs.Job:
+    proj_dir = root / "projects" / project
+    kind, command, argv = runner.describe_train(proj_dir)
+    return service.start_detached(root, project, kind, command, argv=argv)
+
+
+def _local_pipeline_executors() -> pipelines.PipelineExecutors:
+    """daemon 仅注入本地执行体（dispatch_train=None），远端流水线留给 ftflow web。"""
+    return pipelines.PipelineExecutors(
+        apply_recommend=_apply_recommend_for_pipeline,
+        start_build=_start_build_for_pipeline,
+        run_audit=_run_audit_for_pipeline,
+        start_train=_start_train_for_pipeline,
+        dispatch_train=None,
+    )
+
+
 def main(args: list[str]) -> int:
     """supervisor 主循环：收尾消失的任务 + 刷新托管清单。"""
     if len(args) != 1:
@@ -325,6 +392,7 @@ def main(args: list[str]) -> int:
             "managed": managed_jobs(root),
         },
     )
+    local_executors = _local_pipeline_executors()
     try:
         while not _STOP:
             # reap 只把「进程已消失」的任务标失败，不碰活着的（R1）。
@@ -334,6 +402,10 @@ def main(args: list[str]) -> int:
                 monitor.poll(root)
             except Exception as exc:  # 监控故障不能拖垮 daemon 主循环
                 print(f"monitor 轮询失败：{exc}", file=sys.stderr)
+            try:
+                pipelines.advance_pipelines(root, local_executors, owner="daemon")
+            except Exception as exc:  # 流水线故障不能拖垮 daemon 主循环
+                print(f"pipeline 推进失败：{exc}", file=sys.stderr)
             refresh(root)
             _wait_or_stop(POLL_INTERVAL_S)
     finally:

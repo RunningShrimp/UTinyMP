@@ -85,6 +85,33 @@ CREATE TABLE IF NOT EXISTS idempotency (
 )
 """
 
+PIPELINES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pipelines (
+    id                 TEXT PRIMARY KEY,
+    project            TEXT NOT NULL,
+    target             TEXT NOT NULL DEFAULT 'local',
+    mode               TEXT NOT NULL,
+    status             TEXT NOT NULL,
+    current_step       TEXT,
+    step_state         TEXT NOT NULL DEFAULT 'idle',
+    steps_json         TEXT NOT NULL,
+    build_job_id       TEXT,
+    train_job_id       TEXT,
+    status_message     TEXT,
+    error_code         INTEGER,
+    error_detail       TEXT,
+    error_hint         TEXT,
+    deploy_checks_json TEXT,
+    claim_owner        TEXT,
+    claim_until        TEXT,
+    created_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    finished_at        TEXT,
+    archived_at        TEXT,
+    trash_id           TEXT
+)
+"""
+
 IDEMPOTENCY_TTL_HOURS = 24
 
 JOBS_INDEX_STATEMENTS = (
@@ -94,6 +121,12 @@ JOBS_INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_jobs_trash_id ON jobs (trash_id)",
     "CREATE INDEX IF NOT EXISTS idx_job_events_job_id ON job_events (job_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency (created_at)",
+)
+
+PIPELINES_INDEX_STATEMENTS = (
+    "CREATE INDEX IF NOT EXISTS idx_pipelines_project_created ON pipelines (project, created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_pipelines_status_claim ON pipelines (status, claim_until)",
+    "CREATE INDEX IF NOT EXISTS idx_pipelines_trash_id ON pipelines (trash_id)",
 )
 
 # 进程内记忆已初始化的库路径（resolve 后），避免每次读写重复跑 WAL/DDL/PRAGMA table_info。
@@ -112,6 +145,14 @@ MIGRATIONS: dict[str, dict[str, str]] = {
     },
     "job_events": {"detail": "TEXT"},
     "idempotency": {"request_hash": "TEXT"},
+    "pipelines": {
+        "step_state": "TEXT NOT NULL DEFAULT 'idle'",
+        "deploy_checks_json": "TEXT",
+        "claim_owner": "TEXT",
+        "claim_until": "TEXT",
+        "archived_at": "TEXT",
+        "trash_id": "TEXT",
+    },
 }
 
 
@@ -176,6 +217,24 @@ def next_id() -> str:
     return f"job-{stamp}-{uuid.uuid4().hex[:4]}"
 
 
+def _ensure_pipeline_columns(connection: sqlite3.Connection) -> None:
+    existing = {row["name"] for row in connection.execute("PRAGMA table_info(pipelines)")}
+    if "step_state" not in existing:
+        connection.execute(
+            "ALTER TABLE pipelines ADD COLUMN step_state TEXT NOT NULL DEFAULT 'idle'"
+        )
+    if "deploy_checks_json" not in existing:
+        connection.execute("ALTER TABLE pipelines ADD COLUMN deploy_checks_json TEXT")
+    if "claim_owner" not in existing:
+        connection.execute("ALTER TABLE pipelines ADD COLUMN claim_owner TEXT")
+    if "claim_until" not in existing:
+        connection.execute("ALTER TABLE pipelines ADD COLUMN claim_until TEXT")
+    if "archived_at" not in existing:
+        connection.execute("ALTER TABLE pipelines ADD COLUMN archived_at TEXT")
+    if "trash_id" not in existing:
+        connection.execute("ALTER TABLE pipelines ADD COLUMN trash_id TEXT")
+
+
 def _ensure_columns(connection: sqlite3.Connection) -> None:
     """按 PRAGMA table_info 补列；已有列不动，老库可以原地升级。
 
@@ -208,6 +267,8 @@ def _ensure_columns(connection: sqlite3.Connection) -> None:
             }
             if "request_hash" not in existing:
                 connection.execute("ALTER TABLE idempotency ADD COLUMN request_hash TEXT")
+        elif table == "pipelines":
+            _ensure_pipeline_columns(connection)
 
 
 def _connect(root: Path) -> sqlite3.Connection:
@@ -229,8 +290,9 @@ def _connect(root: Path) -> sqlite3.Connection:
                     connection.execute(JOBS_SCHEMA)
                     connection.execute(EVENTS_SCHEMA)
                     connection.execute(IDEMPOTENCY_SCHEMA)
+                    connection.execute(PIPELINES_SCHEMA)
                     _ensure_columns(connection)
-                    for statement in JOBS_INDEX_STATEMENTS:
+                    for statement in (*JOBS_INDEX_STATEMENTS, *PIPELINES_INDEX_STATEMENTS):
                         connection.execute(statement)
                     _INITIALIZED_DBS.add(resolved)
         except BaseException:
@@ -513,6 +575,7 @@ _EXACT_PROJECT_SCOPE_PREFIXES = (
     "data:dedupe:",
     "data:tutorial:",
     "playground:start:",
+    "pipeline:start:",
     "config:update:",
 )
 _PREFIX_PROJECT_SCOPES = (
@@ -550,13 +613,17 @@ def clear_project_idempotency(
     slug: str,
     *,
     archived_job_ids: Sequence[str] = (),
+    archived_pipeline_ids: Sequence[str] = (),
     exclude_key: tuple[str, str] | None = None,
 ) -> int:
-    """精确清理属于指定工程及归档 job_id 的幂等键，跳过活跃删除/purge 请求自身。"""
+    """精确清理属于指定工程及归档 job/pipeline 的幂等键，跳过活跃删除/purge 请求自身。"""
     if not store_path(root).is_file():
         return 0
-    job_scopes = frozenset(
-        name for jid in archived_job_ids for name in (f"stop:{jid}", f"heal:{jid}")
+    entity_scopes = frozenset(
+        [
+            *(name for jid in archived_job_ids for name in (f"stop:{jid}", f"heal:{jid}")),
+            *(f"pipeline_cancel:{pid}" for pid in archived_pipeline_ids),
+        ]
     )
     with _transaction(root) as connection:
         rows = connection.execute("SELECT scope, key, job_id FROM idempotency").fetchall()
@@ -568,7 +635,7 @@ def clear_project_idempotency(
                 str(row["scope"]),
                 None if row["job_id"] is None else str(row["job_id"]),
                 slug,
-                job_scopes,
+                entity_scopes,
             )
         ]
         if targets:

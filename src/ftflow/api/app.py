@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import time
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -109,10 +112,10 @@ from ftflow.api.routes_targets import (
     TargetDeployRequest,
     TargetTestRequest,
 )
-from ftflow.core import chat, logs, runner
-from ftflow.core.errors import FtwError
+from ftflow.core import chat, importer, jobs, logs, pipelines, runner
+from ftflow.core.errors import EXIT_INTERNAL, EXIT_QUALITY_GATE, FtwError
 from ftflow.deploy import dispatch, orchestrate, remote
-from ftflow.supervisor import service
+from ftflow.supervisor import daemon, service
 
 # 向后兼容别名：保持既有测试对 ftflow.api.app 内部函数与模块对象的直接访问。
 _idempotent_lookup = idempotent_lookup
@@ -200,6 +203,85 @@ def _resolve_correlation_id(request: Request) -> str:
     return uuid.uuid4().hex[:16]
 
 
+def _build_pipeline_executors(executors: planner.Executors) -> pipelines.PipelineExecutors:
+    """装配完整流水线执行体（本机复用 daemon 逻辑，远端经 orchestrate.deploy 走预检）。"""
+
+    def _require_starter() -> planner.StartDetached:
+        if executors.start_detached is None:
+            raise FtwError("未接线 start_detached 执行体", code=EXIT_INTERNAL)
+        return executors.start_detached
+
+    def _start_build(root: Path, project: str) -> jobs.Job:
+        proj_dir = root / "projects" / project
+        raw_path = proj_dir / importer.SOURCE_DIR / importer.TARGET
+        if raw_path.is_file():
+            count = importer.count_effective_rows(raw_path, stop_at=importer.READINESS_MIN_ROWS)
+            if count < importer.READINESS_MIN_ROWS:
+                readiness = importer.assess_readiness(count)
+                raise FtwError(
+                    str(readiness["message"]),
+                    code=EXIT_QUALITY_GATE,
+                    hint=str(readiness["advice"]),
+                )
+        kind, command, argv = runner.describe_build(proj_dir, False)
+        return _require_starter()(root, project, kind, command, argv=argv)
+
+    def _start_train(root: Path, project: str) -> jobs.Job:
+        proj_dir = root / "projects" / project
+        kind, command, argv = runner.describe_train(proj_dir)
+        return _require_starter()(root, project, kind, command, argv=argv)
+
+    def _dispatch_train(
+        root: Path, project: str, target: str
+    ) -> tuple[bool, jobs.Job | None, dict[str, Any]]:
+        result = orchestrate.deploy(root, project, target, executors=executors)
+        return True, jobs.get_job(root, str(result["job_id"])), result
+
+    return pipelines.PipelineExecutors(
+        apply_recommend=daemon._apply_recommend_for_pipeline,
+        start_build=_start_build,
+        run_audit=daemon._run_audit_for_pipeline,
+        start_train=_start_train,
+        dispatch_train=_dispatch_train if executors.dispatch_train is not None else None,
+    )
+
+
+async def _pipeline_loop(
+    app: FastAPI, root: Path, pipe_exec: pipelines.PipelineExecutors
+) -> None:
+    while True:
+        await asyncio.sleep(pipelines.POLL_INTERVAL_S)
+        if not getattr(app.state, "pipeline_worker_enabled", True):
+            continue
+        if not jobs.store_path(root).is_file():
+            continue
+        try:
+            await asyncio.to_thread(pipelines.advance_pipelines, root, pipe_exec, owner="web")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 后台流水线异常不得拖垮 web 进程
+            logger.warning("pipeline worker tick failed: %s", scrub(root, str(exc)))
+
+
+def _pipeline_lifespan(root: Path, executors: planner.Executors) -> Any:
+    pipe_exec = _build_pipeline_executors(executors)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        task: asyncio.Task[None] | None = None
+        if getattr(app.state, "pipeline_worker_enabled", True):
+            task = asyncio.create_task(_pipeline_loop(app, root, pipe_exec))
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    return lifespan
+
+
 def _register_exception_handlers(app: FastAPI, root: Path) -> None:
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(
@@ -247,12 +329,21 @@ def create_app(
 ) -> FastAPI:
     """装配控制面（鉴权、关联 ID 中间件、异常映射与九组子路由）。"""
     guarded = token is not None
+    if executors is None:
+        executors = planner.Executors(
+            root=root,
+            start_detached=service.start_detached,
+            stop_job=service.stop_job,
+            dispatch_train=dispatch.dispatch_train,
+            dispatch_stop=dispatch.stop_remote,
+        )
     app = FastAPI(
         title="ftflow web",
         version=__version__,
         docs_url=None if guarded else "/docs",
         redoc_url=None if guarded else "/redoc",
         openapi_url=None if guarded else "/openapi.json",
+        lifespan=_pipeline_lifespan(root, executors),
     )
 
     @app.middleware("http")
@@ -288,14 +379,6 @@ def create_app(
 
     _register_exception_handlers(app, root)
     orchestrate.register_local_executor(service.start_detached)
-    if executors is None:
-        executors = planner.Executors(
-            root=root,
-            start_detached=service.start_detached,
-            stop_job=service.stop_job,
-            dispatch_train=dispatch.dispatch_train,
-            dispatch_stop=dispatch.stop_remote,
-        )
     explicit_backend = chat_backend is not None
     ctx = AppContext(
         root=root,

@@ -8,11 +8,11 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ftflow.api.common import (
     API_PREFIX,
@@ -32,7 +32,7 @@ from ftflow.api.common import (
     sse_frame,
     target_failure,
 )
-from ftflow.core import jobs, runner
+from ftflow.core import jobs, locks, pipelines, runner
 from ftflow.core.errors import (
     EXIT_REMOTE_UNREACHABLE,
     EXIT_REMOTE_VERIFY,
@@ -56,6 +56,23 @@ class DeployRequest(BaseModel):
 
     target: str = "local"
     unit: str = Field(default="auto", pattern="^(auto|systemd|nohup)$")
+
+
+class PipelineCreateRequest(BaseModel):
+    """创建持久化流水线请求体（ADR-0027 / REQ-RUN-101）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["build", "recommend"] = "build"
+    target: str = Field(default="local", min_length=1, max_length=64)
+
+    @field_validator("target")
+    @classmethod
+    def _strip_target(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("target 不能为空白")
+        return cleaned
 
 
 def _job_frame(event: str, seq: int, data: dict[str, Any]) -> str:
@@ -210,4 +227,109 @@ def build_router(ctx: AppContext) -> APIRouter:
         result["cli"] = f"ftflow train {name} --target {payload.target}"
         return JSONResponse(status_code=202, content=scrub_obj(root, result))
 
+    @router.post(f"{API_PREFIX}/projects/{{name}}/pipelines", status_code=202)
+    def create_pipeline_route(
+        name: str, payload: PipelineCreateRequest, request: Request
+    ) -> JSONResponse:
+        """创建持久化流水线（仅在 DB 校验/插入期间持 project_lock，零执行器调用）。"""
+        return _handle_create_pipeline(root, name, payload, request)
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/pipelines")
+    def list_pipelines_route(
+        name: str, limit: Annotated[int, Query(ge=1, le=100)] = 20
+    ) -> JSONResponse:
+        project_dir(root, name)
+        items = pipelines.list_pipelines(root, name, limit=limit)
+        rows = [scrub_obj(root, item.to_dict()) for item in items]
+        return JSONResponse(status_code=200, content={"pipelines": rows, "count": len(rows)})
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/pipelines/{{pipeline_id}}")
+    def get_pipeline_route(name: str, pipeline_id: str, request: Request) -> JSONResponse:
+        project_dir(root, name)
+        record = pipelines.get_pipeline(root, name, pipeline_id)
+        if record is None:
+            return problem_response(request, 404, f"流水线不存在：{pipeline_id}")
+        payload = {"pipeline": scrub_obj(root, record.to_dict())}
+        return JSONResponse(status_code=200, content=payload)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/pipelines/{{pipeline_id}}/cancel")
+    def cancel_pipeline_route(name: str, pipeline_id: str, request: Request) -> JSONResponse:
+        """取消流水线（R1：只清租约与状态，绝不停止已在跑后台任务）。"""
+        return _handle_cancel_pipeline(root, name, pipeline_id, request)
+
     return router
+
+
+def _replay_pipeline_response(
+    root: Path, request: Request, name: str, bound: str
+) -> JSONResponse:
+    existing = pipelines.get_pipeline(root, name, bound)
+    if existing is None:
+        return problem_response(request, 404, f"流水线不存在：{bound}")
+    return JSONResponse(
+        status_code=200,
+        content={"pipeline": scrub_obj(root, existing.to_dict()), "replayed": True},
+    )
+
+
+def _handle_create_pipeline(
+    root: Path, name: str, payload: PipelineCreateRequest, request: Request
+) -> JSONResponse:
+    project_dir(root, name)
+    key = idempotency_key(request)
+    scope = f"pipeline:start:{name}"
+    fp = jobs.request_fingerprint({"project": name, "mode": payload.mode, "target": payload.target})
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fp)
+    if found and bound is not None:
+        return _replay_pipeline_response(root, request, name, bound)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fp):
+        return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    try:
+        with locks.acquire(root, (runner.project_lock(name),)):
+            if not (root / "projects" / name / "project.yaml").is_file():
+                jobs.idempotency_release(root, scope, key)
+                return problem_response(request, 404, f"工程不存在：{name}")
+            record = pipelines.create_pipeline(
+                root, name, mode=payload.mode, target=payload.target
+            )
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return data_problem(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, record.id)
+    return JSONResponse(
+        status_code=202,
+        content={"pipeline": scrub_obj(root, record.to_dict()), "replayed": False},
+    )
+
+
+def _handle_cancel_pipeline(
+    root: Path, name: str, pipeline_id: str, request: Request
+) -> JSONResponse:
+    project_dir(root, name)
+    key = idempotency_key(request)
+    scope = f"pipeline_cancel:{pipeline_id}"
+    fp = jobs.request_fingerprint({"project": name, "pipeline_id": pipeline_id, "action": "cancel"})
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fp)
+    if found and bound is not None:
+        return _replay_pipeline_response(root, request, name, bound)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fp):
+        return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    try:
+        record = pipelines.cancel_pipeline(root, name, pipeline_id)
+    except pipelines.PipelineNotFoundError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return problem_response(request, 404, scrub(root, exc.message), code=exc.code)
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return data_problem(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, record.id)
+    return JSONResponse(
+        status_code=200,
+        content={"pipeline": scrub_obj(root, record.to_dict()), "replayed": False},
+    )

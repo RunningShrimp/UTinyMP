@@ -21,7 +21,18 @@ from typing import Any
 
 import yaml
 
-from ftflow.core import chat, edits, export, jobs, locks, registry, runner, spec, workspace
+from ftflow.core import (
+    chat,
+    edits,
+    export,
+    jobs,
+    locks,
+    pipelines,
+    registry,
+    runner,
+    spec,
+    workspace,
+)
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, EXIT_CONFIG, FtwError
 from ftflow.core.paths import PROJECT_NAME_PATTERN, TEMP_PROJECT_PREFIX
 
@@ -183,6 +194,14 @@ def _ensure_no_active_jobs(root: Path, slug: str, action: str) -> None:
             f"工程 {slug} 存在活跃任务（{ids}），拒绝{action}",
             code=EXIT_CONCURRENT,
             hint="请等待任务结束或先停止任务（R1/R6）",
+        )
+    active_pipes = pipelines.active_project_pipelines(root, slug)
+    if active_pipes:
+        ids = ", ".join(pipe.id for pipe in active_pipes[:5])
+        raise FtwError(
+            f"工程 {slug} 存在活跃流水线（{ids}），拒绝{action}",
+            code=EXIT_CONCURRENT,
+            hint="请等待流水线结束或先取消流水线（R1/R6）",
         )
 
 
@@ -581,6 +600,9 @@ def _rollback_trash(
 ) -> None:
     trash_id = str(state["trash_id"])
     with suppress(Exception):
+        if state.get("db_pipelines"):
+            pipelines.restore_project_pipelines(root, trash_id)
+    with suppress(Exception):
         if state["db_chat"]:
             chat.restore_project_conversations(root, trash_id)
     with suppress(Exception):
@@ -604,6 +626,21 @@ def _rollback_trash(
     if all_restored:
         with suppress(FtwError, OSError):
             _safe_rmtree(trash_dir, root)
+
+
+def _archive_project_db_rows(root: Path, slug: str, state: dict[str, Any]) -> None:
+    trash_id = str(state["trash_id"])
+    archived_at = str(state["archived_at"])
+    state["saved_reg"] = registry.remove_record(root, slug)
+    archived_ids = jobs.archive_project_jobs(root, slug, trash_id, archived_at)
+    state["db_jobs"] = True
+    state["archived_ids"] = archived_ids
+    archived_convs = chat.archive_project_conversations(root, slug, trash_id, archived_at)
+    state["db_chat"] = True
+    state["archived_convs"] = archived_convs
+    archived_pipes = pipelines.archive_project_pipelines(root, slug, trash_id, archived_at)
+    state["db_pipelines"] = True
+    state["archived_pipeline_ids"] = archived_pipes
 
 
 def _execute_trash_moves(
@@ -634,13 +671,7 @@ def _execute_trash_moves(
         state["moved_sidecars"].append((src, dst))
         moved_keys.append(key)
     state["moved_keys"] = moved_keys
-    state["saved_reg"] = registry.remove_record(root, slug)
-    archived_ids = jobs.archive_project_jobs(root, slug, trash_id, archived_at)
-    state["db_jobs"] = True
-    state["archived_ids"] = archived_ids
-    archived_convs = chat.archive_project_conversations(root, slug, trash_id, archived_at)
-    state["db_chat"] = True
-    state["archived_convs"] = archived_convs
+    _archive_project_db_rows(root, slug, state)
     _write_trash_meta(
         trash_dir,
         {
@@ -650,8 +681,9 @@ def _execute_trash_moves(
             "archived_at": archived_at,
             "sidecars": moved_keys,
             "registry_record": state["saved_reg"],
-            "archived_job_ids": archived_ids,
-            "archived_conversations": archived_convs,
+            "archived_job_ids": state["archived_ids"],
+            "archived_conversations": state["archived_convs"],
+            "archived_pipeline_ids": state["archived_pipeline_ids"],
         },
     )
 
@@ -667,8 +699,10 @@ def _init_trash_state(trash_id: str, archived_at: str, display_name: str | None)
         "saved_reg": None,
         "db_jobs": False,
         "db_chat": False,
+        "db_pipelines": False,
         "archived_ids": [],
         "archived_convs": 0,
+        "archived_pipeline_ids": [],
     }
 
 
@@ -702,6 +736,7 @@ def trash_project(root: Path, slug: str, *, confirm: bool = False) -> dict[str, 
                 "sidecars": state["moved_keys"],
                 "archived_job_ids": state["archived_ids"],
                 "archived_conversations": state["archived_convs"],
+                "archived_pipeline_ids": state["archived_pipeline_ids"],
             },
         )
     return {
@@ -711,6 +746,7 @@ def trash_project(root: Path, slug: str, *, confirm: bool = False) -> dict[str, 
         "archived_at": archived_at,
         "archived_jobs": len(state["archived_ids"]),
         "archived_conversations": int(state["archived_convs"]),
+        "archived_pipelines": len(state["archived_pipeline_ids"]),
         "sidecars": state["moved_keys"],
         "audit_ref": audit_ref,
     }
@@ -773,6 +809,9 @@ def _load_trash_target(root: Path, trash_id: str) -> _TrashTarget:
 
 def _rollback_restore(root: Path, target: _TrashTarget, state: dict[str, Any]) -> None:
     archived_at = str(target.meta.get("archived_at") or _now_iso())
+    with suppress(Exception):
+        if state.get("db_pipelines"):
+            pipelines.archive_project_pipelines(root, target.slug, target.trash_id, archived_at)
     with suppress(Exception):
         if state["db_chat"]:
             chat.archive_project_conversations(root, target.slug, target.trash_id, archived_at)
@@ -846,6 +885,8 @@ def _execute_restore_moves(
     state["db_jobs"] = True
     chat.restore_project_conversations(root, target.trash_id)
     state["db_chat"] = True
+    pipelines.restore_project_pipelines(root, target.trash_id)
+    state["db_pipelines"] = True
     _safe_rmtree(target.trash_dir, root)
 
 
@@ -873,6 +914,7 @@ def restore_project(root: Path, trash_id: str) -> dict[str, Any]:
             "registry": False,
             "db_jobs": False,
             "db_chat": False,
+            "db_pipelines": False,
         }
         try:
             _execute_restore_moves(root, target, project_dst, sidecar_pairs, state)
@@ -904,10 +946,12 @@ def purge_trash(
         _assert_no_symlink_chain(target.trash_dir, root)
         chat.mark_project_conversations_purged(root, trash_id)
         purged_job_ids = jobs.mark_project_jobs_purged(root, trash_id)
+        purged_pipeline_ids = pipelines.mark_project_pipelines_purged(root, trash_id)
         cleared = jobs.clear_project_idempotency(
             root,
             target.slug,
             archived_job_ids=purged_job_ids,
+            archived_pipeline_ids=purged_pipeline_ids,
             exclude_key=keep_idempotency_key,
         )
         _safe_rmtree(target.trash_dir, root)
