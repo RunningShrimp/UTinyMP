@@ -2635,3 +2635,190 @@ def test_spawn_pty_ssh_missing_binary_raises_env_precheck() -> None:
     finally:
         os.close(slave_fd)
         os.close(master_fd)
+
+
+def test_deploy_persists_build_on_fresh_and_unchanged_paths(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
+    expected_build = remote.local_build()
+    ready_build = "deadbeef12345678"
+
+    # (a) 全新部署：优先持久化 ready["build"]。
+    fake_custom = FakeRemote()
+    orig_custom = fake_custom.__call__
+
+    def run_custom(argv, timeout=None):
+        if "--status" in argv[-1] and fake_custom.running:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "running": True,
+                    "pid": 4321,
+                    "port": 41234,
+                    "version": fake_custom.version,
+                    "build": ready_build,
+                }),
+                stderr="",
+            )
+        return orig_custom(argv, timeout=timeout)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_custom)
+    res_fresh = remote.deploy(workspace, "gpu")
+    assert res_fresh["action"] == "started"
+    assert remote.list_remotes(workspace)["gpu"]["build"] == ready_build
+
+    # (b) 全新部署但 ready 缺 build：回退 local_build()。
+    fake_missing = FakeRemote()
+    orig_missing = fake_missing.__call__
+
+    def run_missing_build(argv, timeout=None):
+        if "--status" in argv[-1] and fake_missing.running:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({
+                    "running": True,
+                    "pid": 4321,
+                    "port": 41234,
+                    "version": fake_missing.version,
+                }),
+                stderr="",
+            )
+        return orig_missing(argv, timeout=timeout)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_missing_build)
+    res_fallback = remote.deploy(workspace, "gpu", force=True)
+    assert res_fallback["action"] == "started"
+    assert remote.list_remotes(workspace)["gpu"]["build"] == expected_build
+
+    # (c) unchanged 复用路径：持久化 current["build"]。
+    data = remote._read(workspace)
+    data["gpu"].pop("build", None)
+    remote._write(workspace, data)
+    fake_same = FakeRemote()
+    fake_same.running = True
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_same)
+    res_same = remote.deploy(workspace, "gpu")
+    assert res_same["action"] == "unchanged"
+    assert remote.list_remotes(workspace)["gpu"]["build"] == expected_build
+
+
+def test_agent_call_maps_host_key_mismatch_to_exit_18(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None, "agent_port": 41000}
+    long_prefix = "W" * 140
+    for stderr_text, expected_code in (
+        ("Host key verification failed.\n", remote.EXIT_REMOTE_VERIFY),
+        (f"{long_prefix}\nREMOTE HOST IDENTIFICATION HAS CHANGED!\n", remote.EXIT_REMOTE_VERIFY),
+        (
+            "ssh: connect to host 10.0.0.5 port 22: Connection refused\n",
+            remote.EXIT_REMOTE_UNREACHABLE,
+        ),
+    ):
+        monkeypatch.setattr(
+            "ftflow.deploy.remote._run",
+            lambda argv, timeout=None, _err=stderr_text: SimpleNamespace(
+                returncode=255, stdout="", stderr=_err
+            ),
+        )
+        with pytest.raises(FtwError) as caught:
+            remote.agent_call(target, "GET", "/jobs/job-1")
+        assert caught.value.code == expected_code
+
+
+def test_agent_call_preserves_exit_concurrent_and_blocker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None, "agent_port": 41000}
+
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"error": "GPU busy", "code": 17, "blocking_job_id": "job-a"}),
+            stderr="",
+        ),
+    )
+    with pytest.raises(FtwError) as busy_err:
+        remote.dispatch_job(target, {"id": "job-b"})
+    assert busy_err.value.code == 17
+    assert "job-a" in busy_err.value.message
+    assert "job-a" in (busy_err.value.hint or "")
+
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"error": "GPU busy", "code": 17, "blocking_job_id": ""}),
+            stderr="",
+        ),
+    )
+    with pytest.raises(FtwError) as busy_no_id:
+        remote.dispatch_job(target, {"id": "job-c"})
+    assert busy_no_id.value.code == 17
+    assert "占用任务" not in busy_no_id.value.message
+
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"error": "internal boom"}),
+            stderr="",
+        ),
+    )
+    with pytest.raises(FtwError) as generic_err:
+        remote.dispatch_job(target, {"id": "job-d"})
+    assert generic_err.value.code == remote.EXIT_REMOTE_VERIFY
+
+
+def test_fetch_artifacts_skips_dot_logs_rejects_non_ascii_sha_and_cleans_dir_part(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "proj"
+    project.mkdir()
+    target = {"host": "h", "user": "u", "port": 22, "key": None}
+    digest = hashlib.sha256(b"payload").hexdigest()
+
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: pytest.fail("不得发起 scp"),
+    )
+    skipped = remote.fetch_artifacts(
+        target,
+        "job-1",
+        project,
+        [
+            {"path": "./logs/train.log", "sha256": digest},
+            {"path": "logs/train2.log", "sha256": "你好"},
+        ],
+    )
+    assert skipped == []
+
+    with pytest.raises(FtwError) as sha_err:
+        remote.fetch_artifacts(
+            target,
+            "job-1",
+            project,
+            [{"path": "artifacts/a.bin", "sha256": "你好"}],
+        )
+    assert sha_err.value.code == remote.EXIT_REMOTE_VERIFY
+
+    def _dir_scp(argv, timeout=None):
+        part = Path(argv[-1])
+        assert part.name.endswith(".part")
+        part.unlink(missing_ok=True)
+        part.mkdir()
+        (part / "nested.txt").write_text("x", encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", _dir_scp)
+    results = remote.fetch_artifacts(
+        target,
+        "job-1",
+        project,
+        [{"path": "artifacts/dir.bin", "sha256": digest}],
+    )
+    assert results == [{"path": "artifacts/dir.bin", "status": "mismatch", "sha256": ""}]
+    assert not list((project / "artifacts").glob("*.part"))

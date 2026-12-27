@@ -120,31 +120,33 @@ def test_sync_remote_job_rejects_path_traversal_and_symlink_escape(
 
     for bad_log in (str(outside / "escape.log"), "../escape.log", "."):
         bad_job = jobs.Job(**{**job.__dict__, "log_path": bad_log})
+        monkeypatch.setattr(jobs, "get_job", lambda root, jid, _j=bad_job: _j)
         with pytest.raises(FtwError) as caught:
-            dispatch.sync_remote_job(workspace, bad_job)
+            dispatch.sync_remote_job(workspace, job)
         assert caught.value.code == EXIT_CONFIG
 
     for bad_run in (str(outside / "run"), "../other-project/exp-001"):
         bad_job = jobs.Job(**{**job.__dict__, "run_dir": bad_run})
+        monkeypatch.setattr(jobs, "get_job", lambda root, jid, _j=bad_job: _j)
         with pytest.raises(FtwError) as caught:
-            dispatch.sync_remote_job(workspace, bad_job)
+            dispatch.sync_remote_job(workspace, job)
         assert caught.value.code == EXIT_CONFIG
 
     link_log = workspace / "state" / "logs" / "link.log"
     link_log.parent.mkdir(parents=True, exist_ok=True)
     link_log.symlink_to(outside / "target.log")
+    bad_link_log = jobs.Job(**{**job.__dict__, "log_path": "state/logs/link.log"})
+    monkeypatch.setattr(jobs, "get_job", lambda root, jid, _j=bad_link_log: _j)
     with pytest.raises(FtwError) as caught:
-        dispatch.sync_remote_job(
-            workspace, jobs.Job(**{**job.__dict__, "log_path": "state/logs/link.log"})
-        )
+        dispatch.sync_remote_job(workspace, job)
     assert caught.value.code == EXIT_CONFIG
 
     link_run = workspace / "projects" / "demo" / "experiments" / "exp-link"
     link_run.symlink_to(outside)
+    bad_link_run = jobs.Job(**{**job.__dict__, "run_dir": "experiments/exp-link"})
+    monkeypatch.setattr(jobs, "get_job", lambda root, jid, _j=bad_link_run: _j)
     with pytest.raises(FtwError) as caught:
-        dispatch.sync_remote_job(
-            workspace, jobs.Job(**{**job.__dict__, "run_dir": "experiments/exp-link"})
-        )
+        dispatch.sync_remote_job(workspace, job)
     assert caught.value.code == EXIT_CONFIG
     assert list(outside.iterdir()) == []
 
@@ -668,12 +670,9 @@ def test_refresh_live_telemetry_rejects_non_ascii_sha_and_scopes_paths(
     logs_vram = logs_dir / "vram.json"
     logs_vram.write_bytes(b'{"logs": true}')
 
-    def _fake_scp(argv: list[str], timeout: int = 0) -> subprocess.CompletedProcess[str]:
-        local_dst = Path(argv[-1])
-        local_dst.write_bytes(b'{"peak_mib": 2}')
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(remote, "_run", _fake_scp)
+    monkeypatch.setattr(
+        remote, "_run", lambda *a, **k: pytest.fail("非法 sha256 不得发起 scp")
+    )
     with pytest.raises(FtwError) as caught:
         dispatch._refresh_live_telemetry_artifacts(
             _target_stub(),
@@ -732,3 +731,61 @@ def test_refresh_live_telemetry_rejects_non_ascii_sha_and_scopes_paths(
     with pytest.raises(FtwError) as caught:
         dispatch._load_telemetry_cursor(run_path)
     assert caught.value.code == EXIT_CONFIG
+
+
+def test_matches_manifest_rejects_symlink_target(tmp_path: Path) -> None:
+    content = b'{"peak_mib": 1}\n'
+    sha, size = _sha_and_size(content)
+    real = tmp_path / "vram.json"
+    real.write_bytes(content)
+    link = tmp_path / "vram-link.json"
+    link.symlink_to(real)
+    assert dispatch._matches_manifest(real, sha, size) is True
+    assert dispatch._matches_manifest(link, sha, size) is False
+
+
+def test_sync_locked_propagates_host_key_mismatch_exit_18(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, job = _make_remote_job(workspace, job_id="job-hk-18")
+    run_path = project_dir / str(job.run_dir)
+    monkeypatch.setattr(remote, "get_remote", lambda root, alias: _target_stub())
+    monkeypatch.setattr(
+        remote,
+        "_run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=255,
+            stdout="",
+            stderr="REMOTE HOST IDENTIFICATION HAS CHANGED!\n",
+        ),
+    )
+    with pytest.raises(FtwError) as caught:
+        dispatch._sync_locked(workspace, job)
+    assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+    assert not (run_path / "first_offline").exists()
+    assert jobs.get_job(workspace, job.id).status == "running"
+
+
+def test_mark_lost_preserves_prior_stop_unconfirmed_phase(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, job = _make_remote_job(workspace, job_id="job-lost-phase", status="lost")
+    run_path = project_dir / str(job.run_dir)
+    runner.write_run_state(run_path, job.id, "lost", "stop_unconfirmed")
+    marker = run_path / "first_offline"
+    marker.write_text("2026-01-01T00:00:00+00:00", encoding="utf-8")
+    old_time = time.time() - dispatch.LOST_AFTER_S - 5.0
+    os.utime(marker, (old_time, old_time))
+    monkeypatch.setattr(remote, "get_remote", lambda root, alias: _target_stub())
+    monkeypatch.setattr(
+        remote,
+        "job_telemetry",
+        lambda *a, **k: (_ for _ in ()).throw(
+            FtwError("ssh unreachable", code=remote.EXIT_REMOTE_UNREACHABLE)
+        ),
+    )
+    res = dispatch.sync_remote_job(workspace, job)
+    assert res == {"job_id": job.id, "status": "lost"}
+    status_data = json.loads((run_path / "status.json").read_text(encoding="utf-8"))
+    assert status_data["status"] == "lost"
+    assert status_data["phase"] == "stop_unconfirmed"

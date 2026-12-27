@@ -262,8 +262,10 @@ def _record_offline(run: runner.RunContext) -> float:
 
 def _mark_lost(root: Path, run: runner.RunContext, job_id: str, offline_s: float) -> None:
     """标 lost：联系不上远端。远端任务可能还在跑，既不算成功也不算失败。"""
+    prev_status = jobs.get_job(root, job_id).status
     jobs.mark_lost(root, job_id, reason=f"远端失联 {offline_s:.0f}s 无心跳")
-    runner.write_run_state(run.run_dir, job_id, "lost", "no_heartbeat")
+    if prev_status == "running":
+        runner.write_run_state(run.run_dir, job_id, "lost", "no_heartbeat")
 
 
 def alias_of(project_dir: Path, job: jobs.Job) -> str:
@@ -609,7 +611,7 @@ def _safe_manifest_local_path(project_dir: Path, relative: str) -> Path:
 def _matches_manifest(path: Path, expected_sha: object, expected_size: int | None) -> bool:
     if not isinstance(expected_sha, str) or not expected_sha.isascii():
         return False
-    if not path.is_file():
+    if not path.is_file() or path.is_symlink():
         return False
     actual_sha, actual_size = _file_sha256_and_size(path)
     if expected_size is not None and actual_size != expected_size:
@@ -629,6 +631,11 @@ def _refresh_one_live_artifact(
 ) -> None:
     relative = str(row.get("path") or "")
     expected_sha = row.get("sha256")
+    if not isinstance(expected_sha, str) or not expected_sha or not expected_sha.isascii():
+        raise FtwError(
+            f"实时遥测产物 sha256 非法：{relative}",
+            code=remote.EXIT_REMOTE_VERIFY,
+        )
     raw_size = row.get("size")
     expected_size: int | None = None
     if raw_size is not None:
@@ -825,13 +832,7 @@ def _sync_locked(root: Path, job: jobs.Job) -> tuple[dict[str, Any], bool]:
     current = jobs.get_job(root, job.id)
     if current.status not in ("running", "lost"):
         return {"job_id": job.id, "status": "skipped_terminal"}, False
-    log_path, run_path = _validate_job_paths(root, job)
-    if (current.project, current.log_path, current.run_dir) != (
-        job.project,
-        job.log_path,
-        job.run_dir,
-    ):
-        log_path, run_path = _validate_job_paths(root, current)
+    log_path, run_path = _validate_job_paths(root, current)
     project_dir = root / "projects" / current.project
     run = runner.run_context(project_dir, current) if run_path is not None else None
     alias = alias_of(project_dir, current)

@@ -35,7 +35,13 @@ import ftflow
 from ftflow.adapters import container
 from ftflow.agent.service import LOG_TAIL_LIMIT, build_hash
 from ftflow.core import doctor, hardware, runner
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_FINGERPRINT, FtwError
+from ftflow.core.errors import (
+    EXIT_APPROVAL,
+    EXIT_CONCURRENT,
+    EXIT_CONFIG,
+    EXIT_FINGERPRINT,
+    FtwError,
+)
 
 STATE_DIR = "state"
 REMOTES_FILE = "remotes.json"
@@ -1566,7 +1572,11 @@ def deploy(
     mode = _unit_mode(target, opts.unit, current)
     current_unit = current.get("unit") or "nohup"
     if _is_unchanged_deploy(current, mode, opts):
-        _save_deploy(root, alias, target, python_path, current["port"], "ready", unit=current_unit)
+        _save_deploy(
+            root, alias,
+            _DeployState(python_path, current["port"], "ready", current_unit,
+                         str(current.get("build") or local_build())),
+        )
         return {
             "alias": alias, "status": "ready", "action": "unchanged",
             "unit": current_unit, "python": python_path,
@@ -1580,21 +1590,39 @@ def deploy(
     _stop_agent(target, current)
     rb = _RollbackContext(mode=mode, previous=current)
     ready, pid = _swap_and_start_with_rollback(target, python_path, port, rb)
-    _save_deploy(root, alias, target, python_path, int(ready["port"]), "ready", unit=mode)
+    _save_deploy(
+        root, alias,
+        _DeployState(python_path, int(ready["port"]), "ready", mode,
+                     str(ready.get("build") or local_build())),
+    )
     return {
         "alias": alias, "status": "ready", "action": "started", "pid": int(pid),
         "unit": mode, "python": python_path, "port": int(ready["port"]), "preflight": preflight,
     }
 
 
-def _save_deploy(root: Path, alias: str, target: dict[str, Any], python_path: str,
-                 agent_port: int, state: str, unit: str = "nohup") -> None:
+@dataclass(frozen=True)
+class _DeployState:
+    python_path: str
+    agent_port: int
+    state: str
+    unit: str = "nohup"
+    build: str = ""
+
+
+def _save_deploy(root: Path, alias: str, info: _DeployState) -> None:
     """`port` 是 SSH 端口，`agent_port` 才是 agent 监听端口：两者不能互相覆盖。"""
     data = _read(root)
     record = dict(data[alias])
-    record.update({"python": python_path, "agent_port": agent_port, "unit": unit,
-                   "version": ftflow.__version__, "status": state,
-                   "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
+    record.update({
+        "python": info.python_path,
+        "agent_port": info.agent_port,
+        "unit": info.unit,
+        "version": ftflow.__version__,
+        "build": info.build or local_build(),
+        "status": info.state,
+        "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+    })
     data[alias] = record
     _write(root, data)
 
@@ -1838,19 +1866,31 @@ def agent_call(
     )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
+        code = _failure_code(detail)
         raise FtwError(
             f"远端 agent 调用失败：{detail[:120]}",
-            code=EXIT_REMOTE_UNREACHABLE,
-            hint=_failure_hint(EXIT_REMOTE_UNREACHABLE),
+            code=code,
+            hint=_failure_hint(code),
         )
     data = _parse_json(completed.stdout, "agent 调用")
     if data.get("error"):
-        raise FtwError(
-            f"远端 agent 报错：{str(data['error'])[:120]}",
-            code=EXIT_REMOTE_VERIFY,
-            hint="看远端 agent 日志",
-        )
+        _raise_agent_error(data)
     return data
+
+
+def _raise_agent_error(data: dict[str, Any]) -> None:
+    msg = str(data["error"])[:120]
+    if data.get("code") == EXIT_CONCURRENT:
+        blocker = data.get("blocking_job_id")
+        has_blocker = isinstance(blocker, str) and bool(blocker)
+        suffix = f"（占用任务：{blocker}）" if has_blocker else ""
+        hint = (
+            f"等待任务 {blocker} 结束或先 ftflow stop {blocker}"
+            if has_blocker
+            else "同一张远端 GPU 同时只跑一个训练；等它结束或先 ftflow stop"
+        )
+        raise FtwError(f"远端 agent 报错：{msg}{suffix}", code=EXIT_CONCURRENT, hint=hint)
+    raise FtwError(f"远端 agent 报错：{msg}", code=EXIT_REMOTE_VERIFY, hint="看远端 agent 日志")
 
 
 def dispatch_job(target: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
@@ -2204,69 +2244,78 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _remove_part(part: Path) -> None:
+    if part.is_dir() and not part.is_symlink():
+        shutil.rmtree(part, ignore_errors=True)
+    else:
+        part.unlink(missing_ok=True)
+
+
+def _fetch_one_artifact(
+    target: dict[str, Any], remote_src: str, local: Path, expected: str
+) -> tuple[str, str]:
+    local.parent.mkdir(parents=True, exist_ok=True)
+    fd, part_name = tempfile.mkstemp(dir=local.parent, prefix=f".{local.name}.", suffix=".part")
+    os.close(fd)
+    part = Path(part_name)
+    try:
+        completed = _run(scp_from_argv(target, remote_src, part), timeout=INSTALL_TIMEOUT)
+        actual = _sha256(part) if part.is_file() and not part.is_symlink() else ""
+        if completed.returncode == 0 and actual == expected:
+            os.replace(part, local)
+            return "ok", actual
+        _remove_part(part)
+        return "mismatch", actual
+    except BaseException:
+        _remove_part(part)
+        raise
+
+
 def fetch_artifacts(
-    target: dict[str, Any],
-    job_id: str,
-    project_dir: Path,
-    files: list[dict[str, Any]],
+    target: dict[str, Any], job_id: str, project_dir: Path, files: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """按 manifest 把产物拉回本地并校验 sha256。
 
     缺失的重传；已有的不覆盖——哈希一致算已到位，不一致如实报冲突（AGENTS §2.3 #1）。
     """
     results: list[dict[str, Any]] = []
+    base = project_dir.resolve()
     for row in files:
         relative = str(row.get("path") or "")
-        expected = str(row.get("sha256") or "")
-        if not relative or not expected or relative.startswith("logs/"):
+        raw_expected = row.get("sha256")
+        if (
+            not relative or not raw_expected
+            or relative.startswith("logs/")
+            or PurePosixPath(relative).parts[:1] == ("logs",)
+        ):
             continue
         # manifest 由远端 agent 生成：不信任其中的路径，拒绝绝对路径与 ..
         # 解析后必须仍落在工程内，否则可能借 scp 写控制面或读远端任意文件。
         candidate = Path(relative)
         if candidate.is_absolute() or ".." in candidate.parts:
             raise FtwError(
-                f"远端 manifest 路径非法：{relative}",
-                code=EXIT_CONFIG,
+                f"远端 manifest 路径非法：{relative}", code=EXIT_CONFIG,
                 hint="拒绝绝对路径与 ..；排查远端 agent 产物清单",
             )
-        base = project_dir.resolve()
         local = (base / candidate).resolve()
         if local != base and not local.is_relative_to(base):
             raise FtwError(
-                f"远端 manifest 路径越出工程：{relative}",
-                code=EXIT_CONFIG,
+                f"远端 manifest 路径越出工程：{relative}", code=EXIT_CONFIG,
                 hint="拒绝工程外写入；排查远端 agent 产物清单",
             )
-        if local.is_file():
+        if not isinstance(raw_expected, str) or not raw_expected.isascii():
+            raise FtwError(
+                f"远端 manifest sha256 非法：{relative}", code=EXIT_REMOTE_VERIFY,
+                hint="排查远端 agent 产物清单",
+            )
+        if local.is_file() and not local.is_symlink():
             actual = _sha256(local)
-            status = "skipped" if actual == expected else "conflict"
+            status = "skipped" if actual == raw_expected else "conflict"
             results.append({"path": relative, "status": status, "sha256": actual})
             continue
-        local.parent.mkdir(parents=True, exist_ok=True)
-        part = local.with_name(f".{local.name}.{os.getpid()}.part")
-        part.unlink(missing_ok=True)
-        try:
-            completed = _run(
-                scp_from_argv(target, f"{remote_run_dir_sftp(job_id)}/{relative}", part),
-                timeout=INSTALL_TIMEOUT,
-            )
-            actual = _sha256(part) if part.is_file() else ""
-            if completed.returncode == 0 and actual == expected:
-                os.replace(part, local)
-                status = "ok"
-            else:
-                part.unlink(missing_ok=True)
-                status = "mismatch"
-        except BaseException:
-            part.unlink(missing_ok=True)
-            raise
-        results.append(
-            {
-                "path": relative,
-                "status": status,
-                "sha256": actual,
-            }
-        )
+        remote_src = f"{remote_run_dir_sftp(job_id)}/{relative}"
+        status, actual = _fetch_one_artifact(target, remote_src, local, raw_expected)
+        results.append({"path": relative, "status": status, "sha256": actual})
     return results
 
 
