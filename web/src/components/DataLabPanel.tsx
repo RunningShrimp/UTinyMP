@@ -238,7 +238,13 @@ function resolveRawTotalRows(
 ): number | null {
   const readinessRows = reports?.readiness ? asNum(reports.readiness.rows) : null;
   if (readinessRows !== null) return readinessRows;
-  if (page && page.split === "raw" && view.split === "raw" && view.query === "") {
+  if (
+    page &&
+    page.split === "raw" &&
+    page.query === "" &&
+    view.split === "raw" &&
+    view.query === ""
+  ) {
     return page.total;
   }
   return reports?.profile ? asNum(reports.profile.rows) : null;
@@ -475,7 +481,7 @@ function useEpochLoader<T>(params: EpochLoaderParams<T>) {
     void reload();
   }, [reload, trigger]);
 
-  return useMemo(() => ({ data, loading, error, reload }), [data, loading, error, reload]);
+  return useMemo(() => ({ data, loading, error }), [data, loading, error]);
 }
 
 type OverviewPayload = {
@@ -507,7 +513,6 @@ function useWorkbenchOverview(params: {
     overlaps: state.data?.overlaps ?? null,
     loading: state.loading,
     error: state.error,
-    reload: state.reload,
   }), [state]);
 }
 
@@ -1137,17 +1142,17 @@ function SamplesToolbar(props: {
   );
 }
 
-function PaginationBar(props: { offset: number; total: number; shown: number; onPageChange: (nextOffset: number) => void }) {
+function PaginationBar(props: { offset: number; total: number; shown: number; disabled: boolean; onPageChange: (nextOffset: number) => void }) {
   const start = props.total === 0 ? 0 : props.offset + 1;
   const end = Math.min(props.total, props.offset + props.shown);
   return (
     <div className="datalab-pagination">
       <span>第 {start}–{end} 条 / 共 {props.total} 条</span>
       <div className="datalab-actions">
-        <button type="button" disabled={props.offset <= 0} onClick={() => props.onPageChange(Math.max(0, props.offset - PAGE_LIMIT))}>
+        <button type="button" disabled={props.disabled || props.offset <= 0} onClick={() => props.onPageChange(Math.max(0, props.offset - PAGE_LIMIT))}>
           上一页
         </button>
-        <button type="button" disabled={props.offset + PAGE_LIMIT >= props.total} onClick={() => props.onPageChange(props.offset + PAGE_LIMIT)}>
+        <button type="button" disabled={props.disabled || props.offset + PAGE_LIMIT >= props.total} onClick={() => props.onPageChange(props.offset + PAGE_LIMIT)}>
           下一页
         </button>
       </div>
@@ -1199,7 +1204,7 @@ function SamplesTableCard(props: {
           </tbody>
         </table>
       </div>
-      <PaginationBar offset={props.page.offset} total={props.page.total} shown={props.page.items.length} onPageChange={props.onPageChange} />
+      <PaginationBar offset={props.page.offset} total={props.page.total} shown={props.page.items.length} disabled={props.busy} onPageChange={props.onPageChange} />
     </>
   );
 }
@@ -1510,6 +1515,7 @@ function buildSampleHandlers(
       }
       return;
     }
+    if (rawTotalRows !== null && rawTotalRows < MIN_SPLIT_ROWS) return;
     void mutations.confirmDedupe();
   };
   return {
@@ -1566,7 +1572,10 @@ function DataLabTabBody(props: {
       busy={ctrl.mutations.busy}
       confirmTarget={ctrl.editor.confirmTarget}
       onOpenDedupeConfirm={() => ctrl.editor.setConfirmTarget({ kind: "dedupe" })}
-      onConfirmDedupe={() => { void ctrl.mutations.confirmDedupe(); }}
+      onConfirmDedupe={() => {
+        if (rawTotalRows !== null && rawTotalRows < MIN_SPLIT_ROWS) return;
+        void ctrl.mutations.confirmDedupe();
+      }}
       onCancelConfirm={() => ctrl.editor.setConfirmTarget(null)}
       onJumpRawRow={props.onJumpRawRow}
     />
