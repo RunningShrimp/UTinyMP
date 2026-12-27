@@ -441,3 +441,19 @@ def test_corrupt_and_symlinked_settings_json(tmp_path: Path) -> None:
     assert cache_sym.severity == "error"
     assert cache_sym.auto_fixable is False
     assert doctor.plan_fixes(ws_sym, synthetic) == []
+
+
+def test_doctor_mps_copy_reflects_budget_not_1b_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """doctor.py MPS 提示更新为 memory_gb×0.6 预算口径，不再声称仅适合 ≤1B 冒烟。"""
+    from ftflow.core import hardware
+
+    mps_profile = hardware.HardwareProfile(
+        target="local", accelerator="mps", memory_gb=24, disk_free_gb=100, arch="arm64"
+    )
+    monkeypatch.setattr(hardware, "collect_local", lambda: mps_profile)
+    check = doctor._check_hardware()
+    assert check.ok is True
+    assert "≤1B" not in check.detail
+    assert "14.4 GB" in check.detail
+    assert "不支持 QLoRA" in check.detail
+

@@ -257,3 +257,67 @@ def test_recommend_is_pure_and_deterministic() -> None:
     first = recommend(brief(), cuda_12g(), candidates=DEFAULT_CANDIDATES)
     second = recommend(brief(), cuda_12g(), candidates=DEFAULT_CANDIDATES)
     assert first == second
+
+
+def test_mps_budget_lifts_1b_cap_forbids_qlora_and_full() -> None:
+    """24GB MPS 放开 ≤1B 限制推荐 >1B LoRA 且主推与备选均无 qlora；64GB+60k 样本仍拒 full。"""
+    rec = recommend(brief(), mps_24g(), candidates=DEFAULT_CANDIDATES)
+    assert len(rec.choices) == 1
+    choice = rec.choices[0]
+    assert choice.method == "lora"
+    assert choice.model == "Qwen/Qwen3-4B"
+    assert not [note for note in rec.alternatives if note.method == "qlora"]
+    assert any("无 MPS 后端" in m for m in messages(rec))
+
+    # 仅给 1.7B 候选时旧版 _alternatives 会误推 qlora 备选（MPS 预算 14.4GB >= 3.88GB）
+    alt_rec = recommend(brief(), mps_24g(), candidates=[QWEN3_17B])
+    assert alt_rec.choices[0].method == "lora"
+    assert not [note for note in alt_rec.alternatives if note.method == "qlora"]
+
+    # 64GB MPS + 60k 样本仍禁 full，保持 lora
+    mps_64g = HardwareProfile(
+        target="local", accelerator="mps", memory_gb=64,
+        bf16_supported=True, arch="arm64", collected_at="2026-11-13T00:00:00+00:00",
+    )
+    big_rec = recommend(brief(sample_count=60_000), mps_64g, candidates=[QWEN25_05B])
+    assert big_rec.choices[0].method == "lora"
+    assert not [note for note in big_rec.alternatives if note.method == "qlora"]
+
+    # 8GB MPS（预算 4.8GB）放不下 7B bf16 LoRA，绝不回退 QLoRA
+    mps_8g = HardwareProfile(
+        target="local", accelerator="mps", memory_gb=8,
+        bf16_supported=True, arch="arm64", collected_at="2026-11-13T00:00:00+00:00",
+    )
+    tight = recommend(brief(), mps_8g, candidates=[QWEN25_7B])
+    assert tight.choices == []
+
+
+def test_catalog_five_series_glm_not_liger_and_presets_keep_model() -> None:
+    """五系列目录齐全，GLM 严禁进 LIGER_FAMILIES，三档预设绝不替换 model.id。"""
+    series_set = {item.series for item in selector.MODEL_CATALOG}
+    assert series_set == {"Qwen", "DeepSeek", "Llama", "Gemma", "GLM"}
+    glm_families = {item.family for item in selector.MODEL_CATALOG if item.series == "GLM"}
+    assert glm_families.isdisjoint(selector.LIGER_FAMILIES)
+
+    rec = recommend(brief(), cuda_12g(), candidates=DEFAULT_CANDIDATES)
+    choice = rec.choices[0]
+    eta_cuda = selector.estimate_duration_minutes(4.0, "lora", 500, 3, "cuda")
+    eta_mps = selector.estimate_duration_minutes(4.0, "lora", 500, 3, "mps")
+    eta_zero = selector.estimate_duration_minutes(4.0, "lora", 0, 3, "cuda")
+    assert eta_zero == 0.0
+    assert 0.0 < eta_cuda < eta_mps
+
+    explanation = selector.plain_explanation(choice, cuda_12g(), 500)
+    assert choice.model in explanation
+    assert "GB" in explanation
+
+    presets = selector.preset_configs(choice, cuda_12g(), 500)
+    assert [p["id"] for p in presets] == ["speed", "balanced", "quality"]
+    assert all(p["model"] == choice.model for p in presets)
+    assert all(p["patch"]["cutoff_len"] % 64 == 0 for p in presets)
+
+    mps_rec = recommend(brief(), mps_24g(), candidates=DEFAULT_CANDIDATES)
+    mps_presets = selector.preset_configs(mps_rec.choices[0], mps_24g(), 500)
+    assert all(p["method"] == "lora" for p in mps_presets)
+    assert all(p["patch"]["efficiency"]["packing"] is False for p in mps_presets)
+

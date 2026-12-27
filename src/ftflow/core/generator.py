@@ -13,10 +13,11 @@ edits 基线，ADR-0017 §2），`plan_regeneration` 只算差异、供 CLI/API 
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -25,8 +26,14 @@ from typing import Any
 import yaml
 
 from ftflow import __version__
-from ftflow.core import edits, locks
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
+from ftflow.core import edits, jobs, locks
+from ftflow.core.errors import (
+    EXIT_APPROVAL,
+    EXIT_CONCURRENT,
+    EXIT_CONFIG,
+    EXIT_VERIFY,
+    FtwError,
+)
 from ftflow.core.hardware import HardwareProfile
 from ftflow.core.paths import (
     LOCK_PATH,
@@ -48,7 +55,14 @@ from ftflow.core.selector import (
     SelectorBrief,
     recommend,
 )
-from ftflow.core.spec import SUPPORTED_TASKS, Project, TrainingStep, load_project, patch_spec
+from ftflow.core.spec import (
+    SUPPORTED_TASKS,
+    Project,
+    TrainingStep,
+    load_project,
+    patch_spec,
+    validate_mapping,
+)
 
 # Spec → 配方键的直拷映射（ADR-0017 §5）：11c 漂移检测（core/drift.py）与改参数
 # 路由（agent/code_proposals.py）共用这一份，别再各写一张表。只收「值原样进配方」
@@ -457,6 +471,29 @@ def _adopt_files(project_dir: Path, files: list[str]) -> None:
     )
 
 
+def clear_adopted_files(project_dir: Path, files: Collection[str]) -> None:
+    """从 baseline.json 的 adopted 集合移除指定文件（其余键原样保留）。"""
+    if not files:
+        return
+    payload = _baseline_payload(project_dir)
+    rows = payload.get("adopted")
+    if not isinstance(rows, list):
+        return
+    existing = sorted({str(row) for row in rows})
+    remaining = sorted(set(existing) - set(files))
+    if remaining == existing:
+        return
+    if remaining:
+        payload["adopted"] = remaining
+    else:
+        payload.pop("adopted", None)
+    path = edits.baseline_path(project_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
 def stage_regeneration(target: Path, project: Project) -> Regeneration:
     """再生成暂存（CLI regenerate 与 POST /regenerate 同口径，REQ-EDIT-001）：
     added 直接落盘（盘上没有的东西不存在覆盖损失），changed 写
@@ -634,6 +671,11 @@ def _sample_count(project_dir: Path) -> int | None:
         return None
     rows = payload.get("rows") if isinstance(payload, dict) else None
     return rows if isinstance(rows, int) and rows >= 0 else None
+
+
+def project_sample_count(project_dir: Path) -> int | None:
+    """公开读取工程样本数（优先 validated/train.jsonl，回退画像源行数）。"""
+    return _sample_count(project_dir)
 
 
 def selector_brief(project: Project, project_dir: Path) -> SelectorBrief:
@@ -846,6 +888,358 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
         "path": "project.yaml",
         "changes": [change for change in changes if change["changed"]],
     }
+
+
+# ---------------------------------------------------------------- 可视化配置写回（M1-C）
+#
+# generator 不得反向 import drift 或 runner（防止模块级与函数级循环依赖）：
+# 锁前缀与 runner.project_lock 保持一致；漂移检测由组合根通过 drift_checker 回调注入。
+
+RECIPE_FILES: frozenset[str] = frozenset({TRAIN_RECIPE_PATH, RECIPE_PATH})
+PROJECT_LOCK_PREFIX = "project-"
+EFFICIENCY_KEYS: tuple[str, ...] = ("liger", "flash_attn", "packing", "offload_optimizer")
+MPS_QLORA_WARNING = (
+    "当前工程在 MPS（Apple Silicon）上仍使用不支持的 qlora"
+    "（bitsandbytes 无 MPS 后端）；建议切换为 lora 后再启动训练"
+)
+
+
+class ConfigDriftConflictError(FtwError):
+    """配方文件存在手改、已采纳或漂移且未显式 force_overwrite（HTTP 409 / code 6）。"""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        hand_edited_files: Sequence[str],
+        adopted_files: Sequence[str],
+        drifts: Sequence[dict[str, Any]],
+    ) -> None:
+        super().__init__(
+            message,
+            code=EXIT_APPROVAL,
+            hint="确认放弃手改并覆写后带 force_overwrite=true 重试，或先处理配方漂移",
+        )
+        self.hand_edited_files = list(hand_edited_files)
+        self.adopted_files = list(adopted_files)
+        self.drifts = list(drifts)
+
+
+@dataclass(frozen=True)
+class VisualConfigPatch:
+    """可视化配置补丁：None 表示保持原 Spec 字段不变。"""
+
+    epochs: int | None = None
+    lr: float | None = None
+    batch_size: int | None = None
+    grad_accum: int | None = None
+    cutoff_len: int | None = None
+    lora_rank: int | None = None
+    lora_alpha: int | None = None
+    warmup_ratio: float | None = None
+    scheduler: str | None = None
+    efficiency: Mapping[str, bool | None] | None = None
+    method: str | None = None
+    precision: str | None = None
+    model_id: str | None = None
+    model_source: str | None = None
+
+
+@dataclass(frozen=True)
+class ApplyConfigOptions:
+    """apply_visual_config 选项与组合根注入的漂移检测回调。"""
+
+    force_overwrite: bool = False
+    actor: str = "web"
+    target_profile: HardwareProfile | None = None
+    drift_checker: Callable[[Path], Sequence[dict[str, Any]]] | None = None
+
+
+def _validate_model_id_value(model_id: str, source: str) -> str:
+    cleaned = model_id.strip()
+    if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise FtwError("model_id 不能为空或含控制字符", code=EXIT_CONFIG)
+    if source != "local" and ".." in Path(cleaned).parts:
+        raise FtwError(f"非法的 model_id：{cleaned}", code=EXIT_CONFIG)
+    return cleaned
+
+
+def _apply_model_and_step_patch(
+    updated_raw: dict[str, Any],
+    project: Project,
+    patch: VisualConfigPatch,
+    changes: list[dict[str, Any]],
+) -> None:
+    model_raw = updated_raw.setdefault("model", {})
+    effective_source = patch.model_source or project.model.source
+    if patch.model_source is not None:
+        changes.append(_change("/model/source", project.model.source, patch.model_source))
+        model_raw["source"] = patch.model_source
+    if patch.model_id is not None:
+        clean_id = _validate_model_id_value(patch.model_id, effective_source)
+        changes.append(_change("/model/id", project.model.id, clean_id))
+        model_raw["id"] = clean_id
+    step = _single_step(project)
+    step_raw = updated_raw.setdefault("training", {}).setdefault("steps", [{}])[0]
+    if patch.method is not None:
+        changes.append(_change("/training/steps/0/method", step.method, patch.method))
+        step_raw["method"] = patch.method
+    if patch.precision is not None:
+        changes.append(_change("/training/steps/0/precision", step.precision, patch.precision))
+        step_raw["precision"] = patch.precision
+    if patch.lora_rank is not None or patch.lora_alpha is not None:
+        lora_raw = step_raw.get("lora")
+        if not isinstance(lora_raw, dict):
+            lora_raw = step.lora.model_dump()
+            step_raw["lora"] = lora_raw
+        if patch.lora_rank is not None:
+            changes.append(_change("/training/steps/0/lora/rank", step.lora.rank, patch.lora_rank))
+            lora_raw["rank"] = patch.lora_rank
+        if patch.lora_alpha is not None:
+            changes.append(
+                _change("/training/steps/0/lora/alpha", step.lora.alpha, patch.lora_alpha)
+            )
+            lora_raw["alpha"] = patch.lora_alpha
+
+
+def _apply_hyper_and_eff_patch(
+    updated_raw: dict[str, Any],
+    project: Project,
+    patch: VisualConfigPatch,
+    changes: list[dict[str, Any]],
+) -> None:
+    training_raw = updated_raw.setdefault("training", {})
+    hyper_raw = training_raw.setdefault("hyperparameters", {})
+    for field_name in ("epochs", "lr", "batch_size", "grad_accum", "scheduler", "warmup_ratio"):
+        new_val = getattr(patch, field_name)
+        if new_val is not None:
+            old_val = project.training.hyperparameters.get(field_name)
+            changes.append(_change(f"/training/hyperparameters/{field_name}", old_val, new_val))
+            hyper_raw[field_name] = new_val
+    if patch.cutoff_len is not None:
+        options_raw = training_raw.setdefault("backend_options", {})
+        old_cutoff = project.training.backend_options.get("cutoff_len")
+        changes.append(
+            _change("/training/backend_options/cutoff_len", old_cutoff, patch.cutoff_len)
+        )
+        options_raw["cutoff_len"] = patch.cutoff_len
+    if patch.efficiency is not None:
+        eff_raw = training_raw.setdefault("efficiency", {})
+        for key, value in patch.efficiency.items():
+            if key not in EFFICIENCY_KEYS:
+                raise FtwError(f"不支持的效率开关：{key}", code=EXIT_CONFIG)
+            if value is not None:
+                old_flag = getattr(project.training.efficiency, key)
+                changes.append(_change(f"/training/efficiency/{key}", old_flag, value))
+                eff_raw[key] = value
+
+
+def _apply_visual_patch(
+    raw: dict[str, Any], project: Project, patch: VisualConfigPatch
+) -> tuple[dict[str, Any], Project, list[dict[str, Any]]]:
+    updated_raw = copy.deepcopy(raw)
+    changes: list[dict[str, Any]] = []
+    _apply_model_and_step_patch(updated_raw, project, patch, changes)
+    _apply_hyper_and_eff_patch(updated_raw, project, patch, changes)
+    errors = validate_mapping(updated_raw)
+    if errors:
+        raise FtwError(
+            f"配置校验失败：{errors[0].message}",
+            code=EXIT_CONFIG,
+            hint=f"位置 {errors[0].loc}",
+        )
+    return updated_raw, Project.model_validate(updated_raw), [c for c in changes if c["changed"]]
+
+
+def _check_recipe_conflicts(
+    project_dir: Path,
+    project: Project,
+    drift_checker: Callable[[Path], Sequence[dict[str, Any]]] | None,
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    states = edits.classify_files(project_dir, project)
+    adopted = set(adopted_files(project_dir))
+    hand_edited = sorted(
+        rel for rel in RECIPE_FILES if states.get(rel) in edits.HAND_EDITED_STATES
+    )
+    adopted_recipes = sorted(rel for rel in RECIPE_FILES if rel in adopted)
+    raw_drifts = list(drift_checker(project_dir)) if drift_checker is not None else []
+    recipe_drifts = [
+        entry
+        for entry in raw_drifts
+        if entry.get("file") in RECIPE_FILES
+        and (
+            entry.get("file") in adopted
+            or states.get(str(entry.get("file"))) != edits.FileState.SPEC_AHEAD
+        )
+    ]
+    return hand_edited, adopted_recipes, recipe_drifts
+
+
+def _clear_sidecars_and_adopted(
+    project_dir: Path,
+    targets: Collection[str],
+    fresh_rendered: Mapping[str, str],
+) -> None:
+    clear_adopted_files(project_dir, targets)
+    refresh_hashes: dict[str, str] = {}
+    for rel in targets:
+        sidecar = project_dir / f"{rel}{edits.FTFLOW_NEW_SUFFIX}"
+        if not (project_dir / rel).parent.is_symlink():
+            sidecar.unlink(missing_ok=True)
+        body = fresh_rendered.get(rel)
+        dest = project_dir / rel
+        if body is not None and dest.is_file() and dest.read_text(encoding="utf-8") == body:
+            refresh_hashes[rel] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+    if refresh_hashes:
+        edits.baseline_update(project_dir, refresh_hashes)
+
+
+def _load_spec_raw_and_model(project_dir: Path) -> tuple[dict[str, Any], Project]:
+    spec_path = project_dir / "project.yaml"
+    if spec_path.is_symlink():
+        raise FtwError("project.yaml 不得为符号链接", code=EXIT_CONFIG)
+    if not spec_path.is_file():
+        raise FtwError(f"工程不存在：{project_dir.name}", hint="先 ftflow new 创建工程")
+    try:
+        raw = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise FtwError(f"读取 project.yaml 失败：{exc}", code=EXIT_CONFIG) from exc
+    if not isinstance(raw, dict):
+        raise FtwError("project.yaml 顶层必须是映射", code=EXIT_CONFIG)
+    project, errors = load_project(spec_path)
+    if errors:
+        raise FtwError(f"工程 Spec 校验不过：{errors[0]}", code=EXIT_CONFIG)
+    return raw, project
+
+
+def _check_mps_and_warnings(
+    profile: HardwareProfile | None,
+    patch: VisualConfigPatch,
+    updated_project: Project,
+) -> list[str]:
+    if profile is not None and profile.accelerator == "mps" and patch.method == "qlora":
+        raise FtwError(
+            "MPS（Apple Silicon）不支持 qlora（bitsandbytes 无 MPS 后端）",
+            code=EXIT_CONFIG,
+            hint="请将微调方式切换为 lora",
+        )
+    if (
+        profile is not None
+        and profile.accelerator == "mps"
+        and patch.method is None
+        and _single_step(updated_project).method == "qlora"
+    ):
+        return [MPS_QLORA_WARNING]
+    return []
+
+
+def _commit_visual_files(
+    root: Path,
+    name: str,
+    updated_raw: dict[str, Any],
+    updated_project: Project,
+    opts: ApplyConfigOptions,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    fresh_rendered = render_files(updated_project)
+    files_to_write = {
+        "project.yaml": yaml.safe_dump(updated_raw, allow_unicode=True, sort_keys=False),
+        **{rel: fresh_rendered[rel] for rel in sorted(RECIPE_FILES) if rel in fresh_rendered},
+    }
+    reason = (
+        "visual config update（覆盖配方手改）"
+        if opts.force_overwrite
+        else "visual config update"
+    )
+    regen_result = edits.apply_regeneration(
+        root,
+        name,
+        files_to_write,
+        source=edits.EditSource.GUI,
+        actor=opts.actor,
+        reason=reason,
+        lock_held=True,
+        update_baseline=True,
+    )
+    if regen_result.get("rolled_back"):
+        raise FtwError(
+            "配置写回校验失败，已整批回滚",
+            code=EXIT_VERIFY,
+            hint=f"查看校验报告：{regen_result.get('verify_report') or '无'}",
+        )
+    return regen_result, fresh_rendered
+
+
+def _drift_after_summary(
+    project_dir: Path,
+    drift_checker: Callable[[Path], Sequence[dict[str, Any]]] | None,
+) -> dict[str, Any]:
+    after_raw = list(drift_checker(project_dir)) if drift_checker is not None else []
+    recipe_after = [entry for entry in after_raw if entry.get("file") in RECIPE_FILES]
+    return {"has_drift": bool(recipe_after), "count": len(recipe_after), "drifts": recipe_after}
+
+
+def _write_visual_config_locked(
+    root: Path,
+    name: str,
+    patch: VisualConfigPatch,
+    opts: ApplyConfigOptions,
+) -> dict[str, Any]:
+    if jobs.active_project_jobs(root, name):
+        raise FtwError(
+            f"工程 {name} 有运行中或排队中的任务，暂不允许修改配置",
+            code=EXIT_CONCURRENT,
+            hint="等待任务结束或先停止任务再保存配置",
+        )
+    project_dir = root / "projects" / name
+    raw, project = _load_spec_raw_and_model(project_dir)
+    profile = opts.target_profile
+    if profile is not None and profile.accelerator == "mps" and patch.method == "qlora":
+        _check_mps_and_warnings(profile, patch, project)
+    updated_raw, updated_project, changes = _apply_visual_patch(raw, project, patch)
+    warnings = _check_mps_and_warnings(profile, patch, updated_project)
+    hand_edited, adopted_recipes, recipe_drifts = _check_recipe_conflicts(
+        project_dir, project, opts.drift_checker
+    )
+    if (hand_edited or adopted_recipes or recipe_drifts) and not opts.force_overwrite:
+        raise ConfigDriftConflictError(
+            "配方文件存在手改、已采纳或漂移，请确认是否覆盖写入",
+            hand_edited_files=hand_edited,
+            adopted_files=adopted_recipes,
+            drifts=recipe_drifts,
+        )
+    regen_result, fresh_rendered = _commit_visual_files(
+        root, name, updated_raw, updated_project, opts
+    )
+    written_recipes = set(regen_result.get("written", [])) & RECIPE_FILES
+    cleared_targets = sorted(
+        written_recipes
+        | (set(hand_edited) | set(adopted_recipes) if opts.force_overwrite else set())
+    )
+    _clear_sidecars_and_adopted(project_dir, cleared_targets, fresh_rendered)
+    return {
+        "ok": True,
+        "changes": changes,
+        "warnings": warnings,
+        "edit_id": regen_result.get("edit_id"),
+        "overwritten": cleared_targets,
+        "drift_after": _drift_after_summary(project_dir, opts.drift_checker),
+        "spec": updated_project.model_dump(mode="json"),
+    }
+
+
+def apply_visual_config(
+    root: Path,
+    name: str,
+    patch: VisualConfigPatch,
+    *,
+    options: ApplyConfigOptions | None = None,
+) -> dict[str, Any]:
+    """在双锁内完成漂移检查与配方原子写回（lock_held=True，零循环依赖）。"""
+    if not PROJECT_NAME_PATTERN.fullmatch(name):
+        raise FtwError(f"工程名非法：{name}", code=EXIT_CONFIG)
+    opts = options or ApplyConfigOptions()
+    with locks.acquire(root, (f"{PROJECT_LOCK_PREFIX}{name}", f"edit:{name}")):
+        return _write_visual_config_locked(root, name, patch, opts)
 
 
 # 向 edits 注册渲染器，打破 generator ↔ edits 双向模块导入。

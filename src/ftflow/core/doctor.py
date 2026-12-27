@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ftflow.adapters import llamafactory
-from ftflow.core import hardware, jobs, models, settings
+from ftflow.core import hardware, jobs, models, selector, settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, FtwError
 from ftflow.core.paths import WORKSPACE_CACHE_DIR, WORKSPACE_FILE
 
@@ -234,8 +234,12 @@ def _check_hardware() -> DoctorCheck:
         severity: Severity = "warn" if (profile.stale or low_disk) else "info"
         return DoctorCheck("hardware_accelerator", not low_disk, severity, detail)
     if profile.accelerator == "mps":
-        mem_part = f"统一内存 {profile.memory_gb} GB，" if profile.memory_gb is not None else ""
-        detail = f"Apple MPS（{mem_part}仅适合 ≤1B 冒烟）；{disk_text}"
+        if profile.memory_gb is not None:
+            budget = round(profile.memory_gb * selector.MPS_MEMORY_RATIO, 1)
+            mem_part = f"统一内存 {profile.memory_gb} GB，LoRA 预算约 {budget:g} GB"
+        else:
+            mem_part = f"支持 bf16 LoRA，按统一内存×{selector.MPS_MEMORY_RATIO} 折算预算"
+        detail = f"Apple MPS（{mem_part}，不支持 QLoRA）；{disk_text}"
         return DoctorCheck(
             "hardware_accelerator",
             not low_disk,

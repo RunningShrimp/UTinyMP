@@ -103,6 +103,48 @@ def resolve_snapshot(
     return None
 
 
+def _has_snapshot(snapshots: Path) -> bool:
+    """检查快照目录是否存在至少一个含 config.json 的子目录（只读、吞 OSError）。"""
+    try:
+        return _newest_snapshot(snapshots, require_config=True) is not None
+    except OSError:
+        return False
+
+
+def _is_safe_hub_id(model_id: str) -> bool:
+    if not model_id or "\x00" in model_id or "\\" in model_id:
+        return False
+    if model_id.startswith("/") or model_id.startswith("~"):
+        return False
+    return ".." not in Path(model_id).parts
+
+
+def is_model_cached(root: Path, model_id: str, *, hf_id: str | None = None) -> bool:
+    """只读检查 Hub 模型是否已缓存（ModelScope 与 HF）；忽略本地同名目录碰撞。
+
+    读取工作区 settings.json 或缓存目录遇到 (FtwError, OSError) 时兜底返回 False，
+    绝不因损坏配置弄崩只读模型目录接口。HF 快照要求存在 config.json。
+    """
+    if not _is_safe_hub_id(model_id):
+        return False
+    try:
+        pull_cache = settings.effective_cache_root(root)
+    except (FtwError, OSError):
+        pull_cache = None
+    ms_slug = model_id.replace("/", "--")
+    ms_roots: list[Path] = []
+    if pull_cache is not None:
+        ms_roots.append(pull_cache / "models")
+    ms_roots.append(_modelscope_cache() / "models")
+    if any(_has_snapshot(base / ms_slug / "snapshots") for base in ms_roots):
+        return True
+    hf_target = hf_id if hf_id is not None else model_id
+    if not _is_safe_hub_id(hf_target):
+        return False
+    hf_slug = hf_target.replace("/", "--")
+    return _has_snapshot(_hf_cache() / f"models--{hf_slug}" / "snapshots")
+
+
 def _snapshot_stats(snapshot: Path) -> dict[str, Any]:
     """快照里的文件数与总大小：给用户看落了多少东西。"""
     files = [path for path in snapshot.rglob("*") if path.is_file()]

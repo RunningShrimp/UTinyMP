@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from collections.abc import AsyncIterator
 from dataclasses import asdict
@@ -12,7 +13,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ftflow import __version__
 from ftflow.api.common import (
@@ -41,22 +42,29 @@ from ftflow.api.common import (
     read_job,
     read_jobs,
     run_cli,
+    scrub,
+    scrub_obj,
     spec_payload,
     sse_frame,
     target_failure,
 )
 from ftflow.core import (
     audit,
+    drift,
     generator,
     hardware,
     importer,
     jobs,
     lifecycle,
     logs,
+    models,
     runner,
+    selector,
     workspace,
 )
 from ftflow.core.errors import (
+    ERROR_APPROVAL_REQUIRED,
+    EXIT_APPROVAL,
     EXIT_CONCURRENT,
     EXIT_CONFIG,
     EXIT_LEAK,
@@ -103,6 +111,252 @@ class DistillRunRequest(BaseModel):
 
     limit: int | None = Field(default=None, ge=1)
     concurrency: int | None = Field(default=None, ge=1, le=16)
+
+
+class EfficiencyPatch(BaseModel):
+    """可视化配置效率开关补丁（仅允许 4 个布尔可选键）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    liger: bool | None = None
+    flash_attn: bool | None = None
+    packing: bool | None = None
+    offload_optimizer: bool | None = None
+
+
+class ConfigUpdateRequest(BaseModel):
+    """PUT /api/projects/{name}/config 请求体（extra=forbid，严格边界校验）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    epochs: int | None = Field(default=None, ge=1, le=20)
+    lr: float | None = Field(default=None, ge=1.0e-7, le=1.0e-2)
+    batch_size: int | None = Field(default=None, ge=1, le=64)
+    grad_accum: int | None = Field(default=None, ge=1, le=128)
+    cutoff_len: int | None = Field(default=None, ge=128, le=32768)
+    lora_rank: int | None = Field(default=None, ge=1, le=256)
+    lora_alpha: int | None = Field(default=None, ge=1, le=512)
+    warmup_ratio: float | None = Field(default=None, ge=0.0, le=0.5)
+    scheduler: Literal[
+        "linear",
+        "cosine",
+        "cosine_with_restarts",
+        "polynomial",
+        "constant",
+        "constant_with_warmup",
+    ] | None = None
+    efficiency: EfficiencyPatch | None = None
+    method: Literal["full", "lora", "qlora"] | None = None
+    precision: Literal["bf16", "fp16"] | None = None
+    model_id: str | None = Field(default=None, min_length=1, max_length=256)
+    model_source: Literal["modelscope", "hf", "local", "http"] | None = None
+    force_overwrite: bool = False
+
+    @field_validator(
+        "epochs", "lr", "batch_size", "grad_accum", "cutoff_len",
+        "lora_rank", "lora_alpha", "warmup_ratio", mode="before",
+    )
+    @classmethod
+    def _reject_bool(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("数值字段不接受布尔值")
+        return value
+
+    @field_validator("cutoff_len")
+    @classmethod
+    def _cutoff_multiple_of_64(cls, value: int | None) -> int | None:
+        if value is not None and value % 64 != 0:
+            raise ValueError("cutoff_len 必须是 64 的倍数")
+        return value
+
+    @field_validator("lr", "warmup_ratio")
+    @classmethod
+    def _finite_float(cls, value: float | None) -> float | None:
+        if value is not None and not math.isfinite(value):
+            raise ValueError("数值必须为有限浮点数")
+        return value
+
+
+def _drift_entries_for(proj_dir: Path) -> list[dict[str, Any]]:
+    return [entry.to_dict() for entry in drift.detect_drift(proj_dir).drifts]
+
+
+def _catalog_item_payload(
+    root: Path,
+    item: selector.CatalogModel,
+    profile: hardware.HardwareProfile,
+    budget: float | None,
+) -> dict[str, Any]:
+    vram_lora = round(selector.vram_est_gb(item.params_b, "lora"), 2)
+    vram_qlora = round(selector.vram_est_gb(item.params_b, "qlora"), 2)
+    vram_full = round(selector.vram_est_gb(item.params_b, "full"), 2)
+    rec_method: str | None = None
+    if budget is not None:
+        if vram_lora <= budget:
+            rec_method = "lora"
+        elif profile.accelerator != "mps" and vram_qlora <= budget:
+            rec_method = "qlora"
+    return {
+        **item.model_dump(mode="json"),
+        "vram_lora_gb": vram_lora,
+        "vram_qlora_gb": vram_qlora,
+        "vram_full_gb": vram_full,
+        "feasible": rec_method is not None,
+        "recommended_method": rec_method,
+        "liger_supported": item.family in selector.LIGER_FAMILIES,
+        "cached": models.is_model_cached(root, item.id, hf_id=item.hf_id),
+    }
+
+
+def _enrich_recommend_payload(
+    root: Path,
+    proj_dir: Path,
+    profile: hardware.HardwareProfile,
+    recommendation: selector.Recommendation,
+) -> dict[str, Any]:
+    budget = selector.budget_gb(profile)
+    sample_count = generator.project_sample_count(proj_dir)
+    if recommendation.choices:
+        choice = recommendation.choices[0]
+        params_b = selector.params_b_of(choice.model)
+        estimated_minutes: float | None = selector.estimate_duration_minutes(
+            params_b,
+            choice.method,
+            sample_count,
+            choice.hyperparams.epochs,
+            profile.accelerator,
+        )
+        explanation: str | None = selector.plain_explanation(choice, profile, sample_count)
+        presets: list[dict[str, Any]] = selector.preset_configs(choice, profile, sample_count)
+    else:
+        estimated_minutes = None
+        explanation = None
+        presets = []
+    candidate_ids: list[str] = []
+    for mid in [c.model for c in recommendation.choices] + [
+        n.model for n in recommendation.alternatives if n.model
+    ]:
+        if mid not in candidate_ids:
+            candidate_ids.append(mid)
+    cached_models = [
+        mid
+        for mid in candidate_ids
+        if models.is_model_cached(
+            root,
+            mid,
+            hf_id=(
+                cat.hf_id if (cat := selector.lookup_catalog_model(mid)) is not None else None
+            ),
+        )
+    ]
+    return {
+        "hardware": profile.model_dump(mode="json"),
+        "budget_gb": round(budget, 1) if budget is not None else None,
+        "sample_count": sample_count,
+        "explanation": explanation,
+        "estimated_minutes": estimated_minutes,
+        "presets": presets,
+        "cached_models": cached_models,
+    }
+
+
+def _build_visual_patch(payload: ConfigUpdateRequest) -> generator.VisualConfigPatch:
+    efficiency = (
+        payload.efficiency.model_dump(exclude_none=True)
+        if payload.efficiency is not None
+        else None
+    )
+    return generator.VisualConfigPatch(
+        epochs=payload.epochs,
+        lr=payload.lr,
+        batch_size=payload.batch_size,
+        grad_accum=payload.grad_accum,
+        cutoff_len=payload.cutoff_len,
+        lora_rank=payload.lora_rank,
+        lora_alpha=payload.lora_alpha,
+        warmup_ratio=payload.warmup_ratio,
+        scheduler=payload.scheduler,
+        efficiency=efficiency,
+        method=payload.method,
+        precision=payload.precision,
+        model_id=payload.model_id,
+        model_source=payload.model_source,
+    )
+
+
+def _drift_conflict_response(
+    root: Path, request: Request, exc: generator.ConfigDriftConflictError
+) -> JSONResponse:
+    body = problem_body(
+        409,
+        scrub(root, exc.message),
+        request.url.path,
+        type_uri=ERROR_APPROVAL_REQUIRED,
+        code=EXIT_APPROVAL,
+    )
+    if exc.hint:
+        body["hint"] = scrub(root, exc.hint)
+    body["hand_edited_files"] = list(exc.hand_edited_files)
+    body["adopted_files"] = list(exc.adopted_files)
+    body["drifts"] = scrub_obj(root, exc.drifts)
+    return JSONResponse(status_code=409, content=body)
+
+
+def _replay_or_claim_config(
+    root: Path, request: Request, scope: str, payload_obj: dict[str, Any]
+) -> tuple[str, JSONResponse | None]:
+    key = idempotency_key(request)
+    fingerprint = jobs.request_fingerprint(payload_obj)
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+    if found and bound is not None:
+        try:
+            cached = json.loads(bound)
+        except ValueError:
+            cached = None
+        if isinstance(cached, dict):
+            cached["replayed"] = True
+            return key, JSONResponse(status_code=200, content=cached)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+        return key, problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    return key, None
+
+
+def _update_project_config_response(
+    root: Path,
+    name: str,
+    payload: ConfigUpdateRequest,
+    request: Request,
+    target: str | None,
+) -> JSONResponse:
+    proj_dir = project_dir(root, name)
+    scope = f"config:update:{name}"
+    fp_payload = {**payload.model_dump(), "_target": target}
+    key, replay = _replay_or_claim_config(root, request, scope, fp_payload)
+    if replay is not None:
+        return replay
+    try:
+        chosen = generator.recommend_target(proj_dir, target)
+        profile = hardware.profile(chosen, root)
+        opts = generator.ApplyConfigOptions(
+            force_overwrite=payload.force_overwrite,
+            actor="web",
+            target_profile=profile,
+            drift_checker=_drift_entries_for,
+        )
+        body = generator.apply_visual_config(
+            root, name, _build_visual_patch(payload), options=opts
+        )
+    except generator.ConfigDriftConflictError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return _drift_conflict_response(root, request, exc)
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return target_failure(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
+    return JSONResponse(status_code=200, content=body)
 
 
 def _safe_log_path(root: Path, raw: object) -> Path:
@@ -367,6 +621,45 @@ def build_router(ctx: AppContext) -> APIRouter:
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
 
+    @router.get(f"{API_PREFIX}/models/catalog")
+    def models_catalog(
+        request: Request,
+        series: str | None = None,
+        tier: str | None = None,
+        q: str = "",
+        target: str = "local",
+    ) -> JSONResponse:
+        """五系列模型目录：按硬件预算与本地缓存状态实时装配。"""
+        try:
+            profile = hardware.profile(target, root)
+        except FtwError as exc:
+            return target_failure(root, request, exc)
+        budget = selector.budget_gb(profile)
+        needle = q.strip().casefold()
+        series_key = series.strip().casefold() if series else ""
+        tier_key = tier.strip().casefold() if tier else ""
+        items: list[dict[str, Any]] = []
+        for entry in selector.MODEL_CATALOG:
+            if series_key and entry.series.casefold() != series_key:
+                continue
+            if tier_key and entry.tier.casefold() != tier_key:
+                continue
+            if needle and needle not in (
+                f"{entry.id} {entry.hf_id or ''} {entry.family} {entry.summary}".casefold()
+            ):
+                continue
+            items.append(_catalog_item_payload(root, entry, profile, budget))
+        return JSONResponse(
+            status_code=200,
+            content={
+                "models": items,
+                "series": list(selector.CATALOG_SERIES),
+                "budget_gb": round(budget, 1) if budget is not None else None,
+                "accelerator": profile.accelerator,
+                "target": target,
+            },
+        )
+
     @router.get(f"{API_PREFIX}/projects/{{name}}/recommend")
     def project_recommend(
         name: str, request: Request, target: str | None = None
@@ -390,9 +683,20 @@ def build_router(ctx: AppContext) -> APIRouter:
             "applied": False,
             **recommendation.model_dump(mode="json"),
             "spec_diff": None,
+            **_enrich_recommend_payload(root, proj_dir, profile, recommendation),
         }
         generator.save_recommend_card(root, name, payload)
         return JSONResponse(status_code=200, content=payload)
+
+    @router.put(f"{API_PREFIX}/projects/{{name}}/config")
+    def update_project_config(
+        name: str,
+        payload: ConfigUpdateRequest,
+        request: Request,
+        target: str | None = None,
+    ) -> JSONResponse:
+        """漂移安全的可视化配置写回：双锁内检测漂移并原子重渲染双配方。"""
+        return _update_project_config_response(root, name, payload, request, target)
 
     @router.post(f"{API_PREFIX}/projects/{{name}}/recommend/apply")
     def project_recommend_apply(

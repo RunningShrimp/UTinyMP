@@ -241,3 +241,74 @@ def test_warmup_ratio_zero_roundtrip(tmp_path: Path) -> None:
     assert edits.classify_files(project, loaded)["train/recipe.yaml"] == (
         edits.FileState.GENERATED_CLEAN
     )
+
+
+def test_drift_ten_new_keys_zero_legacy_false_drift_and_detect_only_code_wins(
+    tmp_path: Path,
+) -> None:
+    """新增 10 键在旧工程零假漂移；逐键篡改均检出且 code_wins 归入 unmigrated 只检测。"""
+    _root, project = make(tmp_path)
+    assert not drift.detect_drift(project).has_drift
+
+    # 将工程切为 lora 并打开所有效率开关与 bf16，便于同时验证全部 10 个键
+    patch_spec(
+        project,
+        {
+            "training": {
+                "steps": [
+                    {
+                        "task": "sft",
+                        "method": "lora",
+                        "precision": "bf16",
+                        "lora": {"rank": 16, "alpha": 32, "target_modules": "all_linear"},
+                    }
+                ],
+                "efficiency": {
+                    "liger": True,
+                    "flash_attn": True,
+                    "packing": True,
+                    "offload_optimizer": False,
+                },
+            }
+        },
+    )
+    rendered = render_files(load_spec(project))
+    for rel in ("train/recipe.yaml", "recipes/llamafactory_sft.yaml"):
+        (project / rel).write_text(rendered[rel], encoding="utf-8")
+    edits.baseline_init(project)
+    assert not drift.detect_drift(project).has_drift
+
+    # 篡改全部 10 个键（补入 fp16 与 optim 冲突项）
+    extra_tamper = (
+        "\nfp16: true\noptim: adamw_8bit\n"
+    )
+    for rel in ("train/recipe.yaml", "recipes/llamafactory_sft.yaml"):
+        path = project / rel
+        text = path.read_text(encoding="utf-8")
+        text = (
+            text.replace("lora_rank: 16", "lora_rank: 32")
+            .replace("lora_alpha: 32", "lora_alpha: 64")
+            .replace("lora_target: all", "lora_target: q_proj, v_proj")
+            .replace("bf16: true", "bf16: false")
+            .replace("enable_liger_kernel: true", "enable_liger_kernel: false")
+            .replace("flash_attn: fa2", "flash_attn: sdpa")
+            .replace("packing: true", "packing: false")
+            .replace("neat_packing: true", "neat_packing: false")
+        ) + extra_tamper
+        path.write_text(text, encoding="utf-8")
+
+    report = drift.detect_drift(project)
+    detected_keys = {entry.key for entry in report.drifts}
+    expected_keys = {key for _ptr, key in drift.EXTENDED_RECIPE_KEYS}
+    assert expected_keys == {
+        "lora_rank", "lora_alpha", "lora_target", "bf16", "fp16",
+        "enable_liger_kernel", "flash_attn", "packing", "neat_packing", "optim",
+    }
+    assert expected_keys.issubset(detected_keys)
+
+    result = drift.resolve_code_wins(project, actor="tester")
+    joined = "\n".join(result["unmigrated"])
+    for key in expected_keys:
+        assert key in joined
+    assert result["patched"] == []
+

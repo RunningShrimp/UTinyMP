@@ -513,6 +513,7 @@ _EXACT_PROJECT_SCOPE_PREFIXES = (
     "data:dedupe:",
     "data:tutorial:",
     "playground:start:",
+    "config:update:",
 )
 _PREFIX_PROJECT_SCOPES = (
     "run:",

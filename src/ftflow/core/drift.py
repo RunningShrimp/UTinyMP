@@ -52,6 +52,21 @@ _METHOD_FROM_RECIPE: dict[tuple[str, int | None], str] = {
     ("lora", 4): "qlora",
 }
 
+# ADR-0026：增量检测的 10 个配方键（只检测不自动回写 Spec，避免互斥/耦合键产生矛盾）。
+EXTENDED_RECIPE_KEYS: tuple[tuple[str, str], ...] = (
+    ("/training/steps/0/lora/rank", "lora_rank"),
+    ("/training/steps/0/lora/alpha", "lora_alpha"),
+    ("/training/steps/0/lora/target_modules", "lora_target"),
+    ("/training/steps/0/precision", "bf16"),
+    ("/training/steps/0/precision", "fp16"),
+    ("/training/efficiency/liger", "enable_liger_kernel"),
+    ("/training/efficiency/flash_attn", "flash_attn"),
+    ("/training/efficiency/packing", "packing"),
+    ("/training/efficiency/packing", "neat_packing"),
+    ("/training/efficiency/offload_optimizer", "optim"),
+)
+_DETECT_ONLY_KEYS: frozenset[str] = frozenset(key for _ptr, key in EXTENDED_RECIPE_KEYS)
+
 
 @dataclass(frozen=True)
 class DriftEntry:
@@ -121,6 +136,10 @@ def detect_drift(project_dir: Path) -> DriftReport:
     return DriftReport(drifts=tuple(drifts))
 
 
+def _values_differ(left: Any, right: Any) -> bool:
+    return bool(left != right or isinstance(left, bool) != isinstance(right, bool))
+
+
 def _recipe_drift(
     project_dir: Path, rendered: dict[str, str], project: Project
 ) -> list[DriftEntry]:
@@ -137,16 +156,19 @@ def _recipe_drift(
         if not isinstance(disk, dict) or not isinstance(fresh, dict):
             continue  # 缺文件/坏文件归 verify 管
         for pointer, key in SPEC_PARAM_MAP.items():
-            spec_value = fresh.get(key)
-            code_value = disk.get(key)
-            if spec_value != code_value:
+            spec_value, code_value = fresh.get(key), disk.get(key)
+            if _values_differ(spec_value, code_value):
                 drifts.append(DriftEntry(relative, pointer, key, spec_value, code_value))
         for key, spec_value in derived.items():
             code_value = disk.get(key)
-            if spec_value != code_value:
+            if _values_differ(spec_value, code_value):
                 drifts.append(
                     DriftEntry(relative, "/training/steps/0/method", key, spec_value, code_value)
                 )
+        for pointer, key in EXTENDED_RECIPE_KEYS:
+            spec_value, code_value = fresh.get(key), disk.get(key)
+            if _values_differ(spec_value, code_value):
+                drifts.append(DriftEntry(relative, pointer, key, spec_value, code_value))
     return drifts
 
 
@@ -285,6 +307,7 @@ def resolve_code_wins(project_dir: Path, *, actor: str = "human") -> dict[str, A
     unmigrated: list[str] = []
     pipeline_migrated = False
     teacher_migrated = False
+    seen_detect_only: set[tuple[str, str]] = set()
     for entry in report.drifts:
         if entry.pointer in SPEC_PARAM_MAP:
             if entry.code_value is None:
@@ -304,6 +327,14 @@ def resolve_code_wins(project_dir: Path, *, actor: str = "human") -> dict[str, A
                 )
                 continue
             teacher_migrated = _migrate_teacher(project_dir, raw) or teacher_migrated
+        elif entry.key in _DETECT_ONLY_KEYS:
+            token = (entry.pointer, entry.key)
+            if token not in seen_detect_only:
+                seen_detect_only.add(token)
+                unmigrated.append(
+                    f"{entry.pointer}（{entry.key} 只检测不自动回写 Spec；"
+                    "走 spec_wins 或 PUT /config）"
+                )
         else:
             unmigrated.append(entry.pointer)
     if any(entry.pointer == "/training/steps/0/method" for entry in report.drifts):

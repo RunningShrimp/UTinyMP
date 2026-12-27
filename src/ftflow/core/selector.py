@@ -17,12 +17,12 @@ qlora = params_b×0.52+3。可行判据：估算 ≤ 预算。
 R0 基座：候选缺省取 DEFAULT_CANDIDATES（Qwen2.5/Qwen3 0.5B~14B，id 口径同 Spec
 model.id）。主选 =「bf16 LoRA 可行」的最大候选；没有再回退「QLoRA 可行」的最大候选
 （此时主推必为 QLoRA，出 R1 拒绝警告）；都没有 → 不出卡片。goal 含「冒烟」→ 候选先按
-params_b≤1 过滤；MPS 上候选先按 params_b≤1 过滤（R2④）。主选 >4B 出 efficient §4.4
+params_b≤1 过滤；MPS 按统一内存×0.6 预算筛选 bf16 LoRA（R2④）。主选 >4B 出 efficient §4.4
 舒适区警告。同参数量并列取传入顺序第一个。
 
-R2 方法（对主选候选）：①full 可行 且 sample_count≥50000 且非 code_heavy → full；
-②否则 bf16 LoRA 可行 → lora；③否则 → qlora（R0 已保证此时 QLoRA 可行）；
-④MPS：拒绝 qlora（bitsandbytes 无 MPS 后端）、拒绝非默认 backend（backend 与
+R2 方法（对主选候选）：①full 可行 且 sample_count≥50000 且非 code_heavy（非 MPS）→ full；
+②否则 bf16 LoRA 可行 → lora；③否则 → qlora（R0 已保证此时 QLoRA 可行，非 MPS）；
+④MPS：拒绝 full 与 qlora（bitsandbytes 无 MPS 后端）、拒绝非默认 backend（backend 与
 spec.TrainingStep 默认值不同即拒，引擎名不进 core，由能力表在组合根终判）；
 ⑤code_heavy 且方法非 full → 「LoRA 劣于全参；放不下全参建议换目标机」警告。
 
@@ -50,7 +50,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -73,7 +73,7 @@ MPS_MEMORY_RATIO = 0.6
 CC_BF16_MIN = 8.0
 FULL_MIN_SAMPLES = 50_000
 SMOKE_MAX_BASE_B = 1.0
-MPS_MAX_BASE_B = 1.0
+MPS_MAX_BASE_B: float | None = None
 COMFORT_MAX_BASE_B = 4.0
 CUTOFF_MIN = 512
 CUTOFF_MAX = 2048
@@ -92,7 +92,17 @@ BS_QLORA_HEADROOM = 2
 WARMUP_RATIO = 0.03
 SCHEDULER = "cosine"
 
-# Liger 支持列表常量（efficient-training §2.3：Qwen2.5/Qwen3 系已覆盖）。
+# 耗时估算经验常量（按样本/秒基准折算，仅作相对量级参考）。
+ESTIMATE_DEFAULT_SAMPLES = 200
+ESTIMATE_FALLBACK_PARAMS_B = 4.0
+ESTIMATE_SPS_BY_ACCEL: dict[str, float] = {"cuda": 8.0, "mps": 2.0, "cpu": 0.3}
+ESTIMATE_METHOD_FACTOR: dict[str, float] = {"full": 0.5, "lora": 1.0, "qlora": 0.77}
+ESTIMATE_PARAMS_EXPONENT = 0.75
+ESTIMATE_MIN_MINUTES = 0.1
+ESTIMATE_MIN_SPS = 0.05
+PRESET_CUTOFF_ROUND = 64
+
+# Liger 支持列表常量（efficient-training §2.3：Qwen2.5/Qwen3 系已覆盖；严禁加入 GLM）。
 LIGER_FAMILIES: tuple[str, ...] = ("Qwen2.5", "Qwen3")
 LIGER_RISK = "Liger × 引擎 0.9.5 兼容风险（社区 issue #5542），正式训练前先跑 10 步冒烟"
 
@@ -109,6 +119,10 @@ GRPO_REFERENCE = (
     "（LoRA/QLoRA + num_generations=8 起步）；7B 全参 40~80 GB 拒"
 )
 
+CatalogSeries = Literal["Qwen", "DeepSeek", "Llama", "Gemma", "GLM"]
+CatalogTier = Literal["tiny", "small", "medium", "large"]
+CATALOG_SERIES: tuple[CatalogSeries, ...] = ("Qwen", "DeepSeek", "Llama", "Gemma", "GLM")
+
 
 class ModelCandidate(Strict):
     """基座候选：id 口径与 Spec model.id 一致（如 Qwen/Qwen2.5-7B-Instruct）。"""
@@ -118,7 +132,21 @@ class ModelCandidate(Strict):
     family: str
 
 
-# 候选白名单常量表（03-selector §3：Qwen2.5/Qwen3 0.5B~14B）。
+class CatalogModel(Strict):
+    """五系列可选模型目录条目：series 供 UI 筛选，family 供 Liger 等内核判断。"""
+
+    id: str
+    hf_id: str | None = None
+    series: CatalogSeries
+    family: str
+    params_b: float
+    tier: CatalogTier
+    download_gb: float
+    chinese_score: int
+    summary: str
+
+
+# 候选白名单常量表（03-selector §3：Qwen2.5/Qwen3 0.5B~14B，默认自动选型基线不动）。
 DEFAULT_CANDIDATES: tuple[ModelCandidate, ...] = (
     ModelCandidate(id="Qwen/Qwen2.5-0.5B-Instruct", params_b=0.5, family="Qwen2.5"),
     ModelCandidate(id="Qwen/Qwen2.5-1.5B-Instruct", params_b=1.5, family="Qwen2.5"),
@@ -130,6 +158,116 @@ DEFAULT_CANDIDATES: tuple[ModelCandidate, ...] = (
     ModelCandidate(id="Qwen/Qwen3-4B", params_b=4.0, family="Qwen3"),
     ModelCandidate(id="Qwen/Qwen3-8B", params_b=8.0, family="Qwen3"),
     ModelCandidate(id="Qwen/Qwen3-14B", params_b=14.0, family="Qwen3"),
+)
+
+MODEL_CATALOG: tuple[CatalogModel, ...] = (
+    CatalogModel(
+        id="Qwen/Qwen2.5-0.5B-Instruct", series="Qwen", family="Qwen2.5",
+        params_b=0.5, tier="tiny", download_gb=1.0, chinese_score=72,
+        summary="轻量冒烟与快速验证首选",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen2.5-1.5B-Instruct", series="Qwen", family="Qwen2.5",
+        params_b=1.5, tier="tiny", download_gb=3.1, chinese_score=78,
+        summary="低显存入门微调，中文基础稳健",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen2.5-3B-Instruct", series="Qwen", family="Qwen2.5",
+        params_b=3.0, tier="small", download_gb=6.2, chinese_score=83,
+        summary="小卡友好，客服与分类任务性价比高",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen2.5-7B-Instruct", series="Qwen", family="Qwen2.5",
+        params_b=7.0, tier="medium", download_gb=14.5, chinese_score=88,
+        summary="经典中文对话基座，生态完善",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen2.5-14B-Instruct", series="Qwen", family="Qwen2.5",
+        params_b=14.0, tier="large", download_gb=28.0, chinese_score=92,
+        summary="中大型中文基座，复杂指令遵循强",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen3-0.6B", series="Qwen", family="Qwen3",
+        params_b=0.6, tier="tiny", download_gb=1.2, chinese_score=76,
+        summary="新一代超轻量基座，端侧与冒烟推荐",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen3-1.7B", series="Qwen", family="Qwen3",
+        params_b=1.7, tier="tiny", download_gb=3.5, chinese_score=82,
+        summary="轻量高能效，笔记本 MPS 可流畅运行",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen3-4B", series="Qwen", family="Qwen3",
+        params_b=4.0, tier="small", download_gb=8.0, chinese_score=89,
+        summary="12G 单卡与 24G MPS 默认推荐甜点基座",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen3-8B", series="Qwen", family="Qwen3",
+        params_b=8.0, tier="medium", download_gb=16.0, chinese_score=93,
+        summary="主流 8B 强基座，综合中文表现出色",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen3-14B", series="Qwen", family="Qwen3",
+        params_b=14.0, tier="large", download_gb=28.0, chinese_score=95,
+        summary="高阶 14B 旗舰，适合大显存精调",
+    ),
+    CatalogModel(
+        id="deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", series="DeepSeek",
+        family="DeepSeek-R1-Distill", params_b=1.5, tier="tiny",
+        download_gb=3.6, chinese_score=79, summary="轻量推理蒸馏基座",
+    ),
+    CatalogModel(
+        id="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B", series="DeepSeek",
+        family="DeepSeek-R1-Distill", params_b=7.0, tier="medium",
+        download_gb=15.2, chinese_score=89, summary="7B 推理增强，适合复杂问答与思维链",
+    ),
+    CatalogModel(
+        id="deepseek-ai/DeepSeek-R1-Distill-Qwen-14B", series="DeepSeek",
+        family="DeepSeek-R1-Distill", params_b=14.0, tier="large",
+        download_gb=29.0, chinese_score=92, summary="14B 推理蒸馏，高难度推理优选",
+    ),
+    CatalogModel(
+        id="LLM-Research/Llama-3.2-1B-Instruct",
+        hf_id="meta-llama/Llama-3.2-1B-Instruct", series="Llama", family="Llama-3.2",
+        params_b=1.0, tier="tiny", download_gb=2.5, chinese_score=68,
+        summary="英文与多语言超轻量基座",
+    ),
+    CatalogModel(
+        id="LLM-Research/Llama-3.2-3B-Instruct",
+        hf_id="meta-llama/Llama-3.2-3B-Instruct", series="Llama", family="Llama-3.2",
+        params_b=3.0, tier="small", download_gb=6.4, chinese_score=73,
+        summary="轻量多语言对话基座，英文表现强",
+    ),
+    CatalogModel(
+        id="LLM-Research/Meta-Llama-3.1-8B-Instruct",
+        hf_id="meta-llama/Llama-3.1-8B-Instruct", series="Llama", family="Llama-3.1",
+        params_b=8.0, tier="medium", download_gb=16.1, chinese_score=78,
+        summary="经典 8B 英文通用微调基座",
+    ),
+    CatalogModel(
+        id="LLM-Research/gemma-2-2b-it",
+        hf_id="google/gemma-2-2b-it", series="Gemma", family="Gemma-2",
+        params_b=2.0, tier="small", download_gb=5.2, chinese_score=72,
+        summary="Google 紧凑型指令基座，多语言均衡",
+    ),
+    CatalogModel(
+        id="LLM-Research/gemma-2-9b-it",
+        hf_id="google/gemma-2-9b-it", series="Gemma", family="Gemma-2",
+        params_b=9.0, tier="medium", download_gb=18.5, chinese_score=80,
+        summary="Google 中等规模高质量指令基座",
+    ),
+    CatalogModel(
+        id="ZhipuAI/glm-4-9b-chat",
+        hf_id="THUDM/glm-4-9b-chat", series="GLM", family="GLM-4",
+        params_b=9.0, tier="medium", download_gb=18.8, chinese_score=91,
+        summary="智谱中文长文本对话基座",
+    ),
+    CatalogModel(
+        id="ZhipuAI/GLM-4-9B-0414",
+        hf_id="THUDM/GLM-4-9B-0414", series="GLM", family="GLM-4",
+        params_b=9.0, tier="medium", download_gb=18.8, chinese_score=92,
+        summary="智谱更新版 9B 基座，中文理解与工具调用强",
+    ),
 )
 
 
@@ -274,11 +412,11 @@ def _epochs(sample_count: int | None) -> int:
 
 def _pool_for(brief: SelectorBrief, profile: HardwareProfile,
               pool: Sequence[ModelCandidate]) -> list[ModelCandidate]:
-    """R0 候选过滤：冒烟 ≤1B；MPS 上仅 ≤1B（R2④）。"""
+    """R0 候选过滤：冒烟 ≤1B；MPS 按统一内存×0.6 预算筛选。"""
     kept = list(pool)
     if brief.goal is not None and "冒烟" in brief.goal:
         kept = [c for c in kept if c.params_b <= SMOKE_MAX_BASE_B]
-    if profile.accelerator == "mps":
+    if profile.accelerator == "mps" and MPS_MAX_BASE_B is not None:
         kept = [c for c in kept if c.params_b <= MPS_MAX_BASE_B]
     return kept
 
@@ -297,7 +435,9 @@ def _pick_candidate(brief: SelectorBrief, profile: HardwareProfile, pool: list[M
             Note(
                 rule_id="R2",
                 basis=BASIS_METHOD,
-                message="MPS 上仅 ≤1B bf16 LoRA 可选，传入候选都放不下或超出 1B",
+                message=(
+                    f"MPS 上仅 bf16 LoRA 可用（预算 {_fmt1(budget)}GB），传入候选都放不下"
+                ),
             )
         )
         return None
@@ -318,15 +458,16 @@ def _pick_candidate(brief: SelectorBrief, profile: HardwareProfile, pool: list[M
 
 def _method_of(brief: SelectorBrief, profile: HardwareProfile, pick: ModelCandidate,
                budget: float) -> Literal["full", "lora", "qlora"]:
-    """R2：①full 可行且样本≥50k 且非 code_heavy；②lora 可行；③qlora 兜底（R0 已保证）。"""
+    """R2：①full 可行且样本≥50k 且非 code_heavy（非 MPS）；②lora 可行；③qlora 兜底（非 MPS）。"""
     if (
-        _est_gb(pick.params_b, "full") <= budget
+        profile.accelerator != "mps"
+        and _est_gb(pick.params_b, "full") <= budget
         and brief.sample_count is not None
         and brief.sample_count >= FULL_MIN_SAMPLES
         and not brief.code_heavy
     ):
         return "full"
-    if _est_gb(pick.params_b, "lora") <= budget:
+    if _est_gb(pick.params_b, "lora") <= budget or profile.accelerator == "mps":
         return "lora"
     return "qlora"
 
@@ -524,8 +665,10 @@ def _qlora_alternatives(pick: ModelCandidate, kept: list[ModelCandidate], budget
 
 
 def _alternatives(pick: ModelCandidate, kept: list[ModelCandidate], budget: float,
-                  choice: Choice) -> list[Note]:
-    """备选卡：主推 QLoRA → 见 _qlora_alternatives；主推 LoRA → QLoRA 备选（R2/§3.2）。"""
+                  choice: Choice, profile: HardwareProfile) -> list[Note]:
+    """备选卡：MPS 禁推荐 qlora；主推 QLoRA → _qlora_alternatives；主推 LoRA → QLoRA 备选。"""
+    if profile.accelerator == "mps":
+        return []
     if choice.method == "qlora":
         return _qlora_alternatives(pick, kept, budget)
     notes: list[Note] = []
@@ -558,8 +701,14 @@ def _unsupported_note(task: str) -> Note:
 def _mps_notes(profile: HardwareProfile) -> list[Note]:
     """MPS 的常驻警告：qlora 拒判依据 + 显存折算口径（R2④/R1）。"""
     notes = [
-        Note(rule_id="R2", basis=BASIS_METHOD,
-             message="qlora 在 MPS 上不可用（bitsandbytes 无 MPS 后端）；仅 bf16 LoRA 且基座 ≤1B")
+        Note(
+            rule_id="R2",
+            basis=BASIS_METHOD,
+            message=(
+                "qlora 在 MPS 上不可用（bitsandbytes 无 MPS 后端）；"
+                "仅 bf16 LoRA（按统一内存×0.6 预算筛选）"
+            ),
+        )
     ]
     if profile.memory_gb:
         notes.append(
@@ -578,6 +727,157 @@ def _backend_note(brief: SelectorBrief, profile: HardwareProfile) -> list[Note]:
         Note(rule_id="R2", basis=BASIS_METHOD,
              message=(f"backend={brief.backend} 在 MPS 上不可用（无 MPS 后端）；"
                       "仅默认 backend（Spec backend 默认值）可用"))
+    ]
+
+
+def budget_gb(profile: HardwareProfile) -> float | None:
+    """公开显存预算计算（GB）：供目录与推荐 API 复用，避免访问私有 _budget_gb。"""
+    return _budget_gb(profile)
+
+
+def vram_est_gb(params_b: float, method: str) -> float:
+    """公开显存估算（GB）：full/lora/qlora 三口径。"""
+    return _est_gb(params_b, method)
+
+
+def lookup_catalog_model(model_id: str) -> CatalogModel | None:
+    """按模型 id 查五系列目录条目；未收录返回 None。"""
+    for item in MODEL_CATALOG:
+        if item.id == model_id:
+            return item
+    return None
+
+
+def params_b_of(model_id: str) -> float:
+    """查询模型参数量（B）；优先目录与默认候选，未收录回退 4B。"""
+    item = lookup_catalog_model(model_id)
+    if item is not None:
+        return item.params_b
+    for candidate in DEFAULT_CANDIDATES:
+        if candidate.id == model_id:
+            return candidate.params_b
+    return ESTIMATE_FALLBACK_PARAMS_B
+
+
+def estimate_duration_minutes(
+    params_b: float,
+    method: str,
+    sample_count: int | None,
+    epochs: int,
+    accelerator: str,
+) -> float:
+    """纯函数训练耗时估算（分钟）：随参数量、样本数、epochs 与硬件单调变化。"""
+    if sample_count is not None and sample_count <= 0:
+        return 0.0
+    samples = sample_count if sample_count is not None else ESTIMATE_DEFAULT_SAMPLES
+    base_sps = ESTIMATE_SPS_BY_ACCEL.get(accelerator, ESTIMATE_SPS_BY_ACCEL["cpu"])
+    method_factor = ESTIMATE_METHOD_FACTOR.get(method, 1.0)
+    scale = max(params_b, 0.5) ** ESTIMATE_PARAMS_EXPONENT
+    sps = max(base_sps * method_factor / scale, ESTIMATE_MIN_SPS)
+    minutes = (samples * max(epochs, 1)) / sps / 60.0
+    return max(ESTIMATE_MIN_MINUTES, round(minutes, 1))
+
+
+def plain_explanation(
+    choice: Choice, profile: HardwareProfile, sample_count: int | None
+) -> str:
+    """生成面向零基础用户的白话推荐理由（纯函数）。"""
+    budget = _budget_gb(profile)
+    budget_text = (
+        f"约 {_fmt1(budget)} GB（{_budget_label(profile, budget)}）"
+        if budget is not None
+        else "未知"
+    )
+    sample_text = f"约 {sample_count} 条样本" if sample_count is not None else "暂未导入数据"
+    params_b = params_b_of(choice.model)
+    eta = estimate_duration_minutes(
+        params_b, choice.method, sample_count, choice.hyperparams.epochs, profile.accelerator
+    )
+    method_label = {"full": "全参数微调", "lora": "bf16 LoRA", "qlora": "QLoRA 量化微调"}.get(
+        choice.method, choice.method
+    )
+    return (
+        f"当前目标机（{profile.accelerator.upper()}）可用显存预算{budget_text}，"
+        f"结合{sample_text}，推荐使用 {choice.model}（{method_label} / {choice.precision}）。"
+        f"预计占用显存约 {_fmt2(choice.vram_est_gb)} GB，"
+        f"训练 {choice.hyperparams.epochs} 轮预计耗时约 {eta:g} 分钟。"
+    )
+
+
+def _round_cutoff_64(value: int) -> int:
+    rounded = max(128, min(32768, (value // PRESET_CUTOFF_ROUND) * PRESET_CUTOFF_ROUND))
+    return rounded
+
+
+def _build_preset(
+    preset_id: Literal["speed", "balanced", "quality"],
+    choice: Choice,
+    profile: HardwareProfile,
+    sample_count: int | None,
+    patch: dict[str, Any],
+) -> dict[str, Any]:
+    labels = {"speed": "速度优先", "balanced": "平衡推荐", "quality": "效果优先"}
+    descs = {
+        "speed": "缩短轮次与上下文并减小 LoRA rank，适合快速试跑验证",
+        "balanced": "采用硬件感知默认推荐配置，兼顾训练速度与稳定效果",
+        "quality": "增加训练轮次与 LoRA rank 并适度放长上下文，追求更稳效果",
+    }
+    params_b = params_b_of(choice.model)
+    eta = estimate_duration_minutes(
+        params_b, choice.method, sample_count, int(patch["epochs"]), profile.accelerator
+    )
+    return {
+        "id": preset_id,
+        "label": labels[preset_id],
+        "description": descs[preset_id],
+        "model": choice.model,
+        "method": choice.method,
+        "precision": choice.precision,
+        "estimated_minutes": eta,
+        "patch": patch,
+    }
+
+
+def preset_configs(
+    choice: Choice, profile: HardwareProfile, sample_count: int | None
+) -> list[dict[str, Any]]:
+    """产出速度/平衡/效果三档预设（绝不替换 model.id，且遵守 MPS 限制）。"""
+    hyper = choice.hyperparams
+    base_eff = hyper.efficiency.model_dump()
+    is_full = choice.method == "full"
+    base_patch: dict[str, Any] = {
+        "epochs": hyper.epochs,
+        "lr": hyper.lr,
+        "batch_size": hyper.bs,
+        "grad_accum": hyper.grad_accum,
+        "cutoff_len": _round_cutoff_64(hyper.cutoff_len),
+        "lora_rank": hyper.rank,
+        "lora_alpha": hyper.alpha,
+        "scheduler": hyper.scheduler,
+        "warmup_ratio": hyper.warmup_ratio,
+        "efficiency": dict(base_eff),
+    }
+    speed_patch: dict[str, Any] = {
+        **base_patch,
+        "epochs": max(1, hyper.epochs - 1),
+        "cutoff_len": _round_cutoff_64(min(hyper.cutoff_len, CUTOFF_MIN)),
+        "lora_rank": None if is_full else 8,
+        "lora_alpha": None if is_full else 16,
+        "efficiency": {**base_eff, "packing": profile.accelerator == "cuda"},
+    }
+    quality_patch: dict[str, Any] = {
+        **base_patch,
+        "epochs": min(20, hyper.epochs + 1),
+        "lr": max(1.0e-7, round(hyper.lr * 0.8, 8)),
+        "cutoff_len": _round_cutoff_64(min(CUTOFF_MAX, max(hyper.cutoff_len, CUTOFF_FALLBACK))),
+        "lora_rank": None if is_full else 32,
+        "lora_alpha": None if is_full else 64,
+        "warmup_ratio": min(0.5, max(hyper.warmup_ratio, 0.05)),
+    }
+    return [
+        _build_preset("speed", choice, profile, sample_count, speed_patch),
+        _build_preset("balanced", choice, profile, sample_count, base_patch),
+        _build_preset("quality", choice, profile, sample_count, quality_patch),
     ]
 
 
@@ -612,5 +912,5 @@ def recommend(brief: SelectorBrief, profile: HardwareProfile,
     kept = _pool_for(brief, profile, pool)
     return Recommendation(
         choices=[choice], warnings=warnings,
-        alternatives=_alternatives(pick, kept, budget, choice),
+        alternatives=_alternatives(pick, kept, budget, choice, profile),
     )

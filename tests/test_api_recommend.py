@@ -195,3 +195,30 @@ def test_recommend_maps_ftw_error_instead_of_500(
     )
     unreachable = client.get("/api/projects/demo/recommend?target=lab")
     assert unreachable.status_code == 502
+
+
+def test_recommend_enriches_payload_and_handles_empty_choices(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /recommend 增量返回 hardware/budget_gb/explanation/ETA/presets/cached_models；
+    choices 为空时返回 None/[] 且不报错。"""
+    client = TestClient(create_app(workspace))
+    body = client.get("/api/projects/demo/recommend").json()
+    assert body["hardware"]["accelerator"] == "cuda"
+    assert body["budget_gb"] == 10.8
+    assert isinstance(body["explanation"], str)
+    assert body["choices"][0]["model"] in body["explanation"]
+    assert isinstance(body["estimated_minutes"], (int, float))
+    assert [p["id"] for p in body["presets"]] == ["speed", "balanced", "quality"]
+    assert all(p["model"] == body["choices"][0]["model"] for p in body["presets"])
+    assert isinstance(body["cached_models"], list)
+
+    cpu = hardware.HardwareProfile(target="local", accelerator="cpu")
+    monkeypatch.setattr(hardware, "profile", lambda *args, **kwargs: cpu)
+    empty = client.get("/api/projects/demo/recommend").json()
+    assert empty["choices"] == []
+    assert empty["explanation"] is None
+    assert empty["estimated_minutes"] is None
+    assert empty["presets"] == []
+    assert empty["cached_models"] == []
+
