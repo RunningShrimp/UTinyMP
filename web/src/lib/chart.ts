@@ -45,3 +45,77 @@ export function toPolyline(points: Point[], width: number, height: number, pad =
     })
     .join(" ");
 }
+
+/** 计算多条序列的联合取值范围；全部为空时返回 null。 */
+export function combinedBounds(seriesList: Point[][]): Bounds | null {
+  let box: Bounds | null = null;
+  for (const points of seriesList) {
+    for (const point of points) {
+      if (box === null) {
+        box = { minX: point.x, maxX: point.x, minY: point.y, maxY: point.y };
+        continue;
+      }
+      if (point.x < box.minX) box.minX = point.x;
+      if (point.x > box.maxX) box.maxX = point.x;
+      if (point.y < box.minY) box.minY = point.y;
+      if (point.y > box.maxY) box.maxY = point.y;
+    }
+  }
+  return box;
+}
+
+/** 在指定联合边界 box 内将点集映射为 SVG polyline points 串。 */
+export function toPolylineInBounds(
+  points: Point[],
+  box: Bounds,
+  width: number,
+  height: number,
+  pad = 4,
+): string {
+  if (points.length === 0) return "";
+  const innerWidth = Math.max(1, width - pad * 2);
+  const innerHeight = Math.max(1, height - pad * 2);
+  const spanX = box.maxX - box.minX;
+  const spanY = box.maxY - box.minY;
+  return points
+    .map((point) => {
+      const x =
+        spanX === 0
+          ? pad + innerWidth / 2
+          : pad + ((point.x - box.minX) / spanX) * innerWidth;
+      const y =
+        spanY === 0
+          ? pad + innerHeight / 2
+          : pad + innerHeight - ((point.y - box.minY) / spanY) * innerHeight;
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
+    })
+    .join(" ");
+}
+
+/** 根据 SVG X 坐标在指定边界内查找距离最近的采样点下标。 */
+export function nearestPointIndex(
+  points: Point[],
+  box: Bounds,
+  svgX: number,
+  width: number,
+  pad = 4,
+): number | null {
+  if (points.length === 0 || !Number.isFinite(svgX)) return null;
+  const innerWidth = Math.max(1, width - pad * 2);
+  const spanX = box.maxX - box.minX;
+  let bestIndex = 0;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < points.length; i += 1) {
+    const px =
+      spanX === 0
+        ? pad + innerWidth / 2
+        : pad + ((points[i].x - box.minX) / spanX) * innerWidth;
+    const dist = Math.abs(px - svgX);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
+}
+

@@ -395,6 +395,13 @@ export type Metrics = {
   vram_mib: number | null;
   elapsed_s: number | null;
   eta_s: number | null;
+  epoch_index?: number | null;
+  total_epochs?: number | null;
+  vram_total_mib?: number | null;
+  eval_loss?: number | null;
+  grad_norm?: number | null;
+  tokens_per_s?: number | null;
+  error?: string | null;
 };
 
 function parseMetrics(value: unknown): Metrics | null {
@@ -409,6 +416,13 @@ function parseMetrics(value: unknown): Metrics | null {
     vram_mib: readNumber(obj, "vram_mib"),
     elapsed_s: readNumber(obj, "elapsed_s"),
     eta_s: readNumber(obj, "eta_s"),
+    ...("epoch_index" in obj ? { epoch_index: readNumber(obj, "epoch_index") } : {}),
+    ...("total_epochs" in obj ? { total_epochs: readNumber(obj, "total_epochs") } : {}),
+    ...("vram_total_mib" in obj ? { vram_total_mib: readNumber(obj, "vram_total_mib") } : {}),
+    ...("eval_loss" in obj ? { eval_loss: readNumber(obj, "eval_loss") } : {}),
+    ...("grad_norm" in obj ? { grad_norm: readNumber(obj, "grad_norm") } : {}),
+    ...("tokens_per_s" in obj ? { tokens_per_s: readNumber(obj, "tokens_per_s") } : {}),
+    ...("error" in obj ? { error: readString(obj, "error") } : {}),
   };
 }
 
@@ -778,6 +792,10 @@ export async function fetchReports(name: string, token: string): Promise<Reports
 export type Series = {
   loss: Point[];
   vram: Point[];
+  eval_loss?: Point[];
+  lr?: Point[];
+  grad_norm?: Point[];
+  epoch?: Point[];
 };
 
 function parsePoints(source: JsonObject | null, key: string): Point[] {
@@ -2573,6 +2591,21 @@ function parseContentDispositionFilename(header: string | null, fallback: string
   return parsePlainFilename(header) ?? fallback;
 }
 
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  anchor.rel = "noopener";
+  try {
+    document.body.appendChild(anchor);
+    anchor.click();
+  } finally {
+    if (anchor.parentNode) anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), BLOB_REVOKE_DELAY_MS);
+  }
+}
+
 /** 鉴权下载数据模板（GET /api/data/templates/{fmt}）：fetch → Blob URL → 触发下载 → 释放 URL。 */
 export async function downloadDataTemplate(
   fmt: DataTemplateFormat,
@@ -2589,18 +2622,7 @@ export async function downloadDataTemplate(
     response.headers.get("content-disposition"),
     `ftflow-template.${fmt}`,
   );
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = objectUrl;
-  anchor.download = filename;
-  anchor.rel = "noopener";
-  try {
-    document.body.appendChild(anchor);
-    anchor.click();
-  } finally {
-    if (anchor.parentNode) anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), BLOB_REVOKE_DELAY_MS);
-  }
+  triggerBlobDownload(blob, filename);
   return filename;
 }
 
@@ -4065,4 +4087,691 @@ export async function saveProjectConfig(
     replayed: obj.replayed === true,
   };
 }
+
+// ------------------------------------------------ M1-D 运行监控、自愈审批与持久化流水线
+
+const JOB_TERMINAL_EVENTS: ReadonlySet<string> = new Set([
+  "job.finished",
+  "job.failed",
+  "job.lost",
+]);
+const JOB_EVENT_RECONNECT_DELAYS_MS: readonly number[] = [1000, 2000, 5000];
+const NON_RETRYABLE_SSE_STATUSES: ReadonlySet<number> = new Set([401, 403, 404]);
+
+export type JobHealthAlert = {
+  rule_id: string;
+  signal: string;
+  severity: string;
+  message: string;
+  suggestion: string;
+};
+
+export type JobHealth = {
+  status: "ok" | "warn" | "error" | "unknown";
+  summary: string;
+  alerts: JobHealthAlert[];
+};
+
+export type JobDetailSeries = {
+  loss: Point[];
+  vram: Point[];
+  eval_loss: Point[];
+  lr: Point[];
+  grad_norm: Point[];
+  epoch: Point[];
+};
+
+export type JobDetail = Job & {
+  attempts: number;
+  port: number | null;
+  run_dir: string;
+  series: JobDetailSeries;
+  health: JobHealth;
+  error_report: JsonObject | null;
+  pending_approval: JsonObject | null;
+};
+
+export type JobSignalEvent = {
+  seq: number;
+  event: string;
+  at: string;
+  job_id: string;
+  project: string;
+  data: JsonObject;
+};
+
+export type JobEventHandlers = {
+  onEvent: (event: JobSignalEvent) => void;
+  onError?: (message: string) => void;
+  onGiveup?: () => void;
+};
+
+export type RecoveryFix = {
+  field: string;
+  before: number | string;
+  after: number | string;
+  reason: string;
+};
+
+export type RecoveryOption = {
+  id: string;
+  label: string;
+  description: string;
+  fixes: RecoveryFix[];
+  requires_new_run: boolean;
+  download_gb?: number | null;
+  cached?: boolean | null;
+};
+
+export type RecoveryPending = {
+  action: string;
+  reason: string;
+  evidence: string[];
+  plan: RecoveryFix[];
+  options: RecoveryOption[];
+  at: string | null;
+};
+
+export type RecoveryState = {
+  job_id: string;
+  run_dir: string;
+  recovery_ref: string;
+  pending: RecoveryPending | null;
+  attempts: JsonObject[];
+  oom_heal_count: number;
+  max_oom_heals: number;
+  last_decision: JsonObject | null;
+  accelerator: string | null;
+};
+
+export type HealDecisionPayload = {
+  approved: boolean;
+  note?: string;
+  option_id?: string;
+  rerun?: boolean;
+};
+
+export type RerunError = {
+  code: number;
+  message: string;
+  hint: string;
+};
+
+export type HealDecisionResult = {
+  action?: string;
+  applied?: RecoveryFix[];
+  requires_new_run?: boolean;
+  option_id?: string | null;
+  replayed?: boolean;
+  decision?: boolean;
+  job_id?: string;
+  rerun_job?: Job | null;
+  rerun_error?: RerunError | null;
+  cli?: string | null;
+};
+
+export type PipelineRecord = {
+  id: string;
+  project: string;
+  target: string;
+  mode: string;
+  status: string;
+  current_step: string | null;
+  step_state?: string;
+  steps: Record<string, string>;
+  build_job_id: string | null;
+  train_job_id: string | null;
+  status_message: string | null;
+  error_code: number | null;
+  error_detail: string | null;
+  error_hint: string | null;
+  deploy_checks: DeployCheck[] | null;
+  claim_owner: string | null;
+  claim_until: string | null;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+};
+
+export type StartPipelinePayload = {
+  mode: "build" | "recommend";
+  target: string;
+};
+
+function parseFinitePoints(source: JsonObject | null, key: string): Point[] {
+  return parsePoints(source, key).filter(
+    (point) => Number.isFinite(point.x) && Number.isFinite(point.y),
+  );
+}
+
+function parseJobDetailSeries(value: unknown): JobDetailSeries {
+  const obj = asObject(value);
+  return {
+    loss: parseFinitePoints(obj, "loss"),
+    vram: parseFinitePoints(obj, "vram"),
+    eval_loss: parseFinitePoints(obj, "eval_loss"),
+    lr: parseFinitePoints(obj, "lr"),
+    grad_norm: parseFinitePoints(obj, "grad_norm"),
+    epoch: parseFinitePoints(obj, "epoch"),
+  };
+}
+
+function parseJobHealth(value: unknown): JobHealth {
+  const obj = asObject(value);
+  const rawStatus = obj ? readString(obj, "status") : null;
+  const status: JobHealth["status"] =
+    rawStatus === "ok" || rawStatus === "warn" || rawStatus === "error" || rawStatus === "unknown"
+      ? rawStatus
+      : "unknown";
+  const alerts: JobHealthAlert[] = readArray(obj ?? {}, "alerts").flatMap((item) => {
+    const row = asObject(item);
+    if (!row) return [];
+    return [
+      {
+        rule_id: readString(row, "rule_id") ?? "",
+        signal: readString(row, "signal") ?? "",
+        severity: readString(row, "severity") ?? "warn",
+        message: readString(row, "message") ?? "",
+        suggestion: readString(row, "suggestion") ?? "",
+      },
+    ];
+  });
+  return {
+    status,
+    summary: obj ? (readString(obj, "summary") ?? "暂无指标采样") : "暂无指标采样",
+    alerts,
+  };
+}
+
+/** 读取任务详情（含扩展曲线、健康解读、脱敏报错与待审批记录）。 */
+export async function fetchJobDetail(
+  name: string,
+  jobId: string,
+  token: string,
+): Promise<JobDetail> {
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}`,
+    token,
+  );
+  const obj = asObject(body);
+  const job = parseJob(obj);
+  if (!obj || !job) throw new Error("任务详情响应不合法");
+  return {
+    ...job,
+    attempts: readNumber(obj, "attempts") ?? 0,
+    port: readNumber(obj, "port"),
+    run_dir: readString(obj, "run_dir") ?? "",
+    series: parseJobDetailSeries(obj.series),
+    health: parseJobHealth(obj.health),
+    error_report: readObject(obj, "error_report"),
+    pending_approval: readObject(obj, "pending_approval"),
+  };
+}
+
+type ParsedSignalFrame =
+  | { kind: "ignore" }
+  | { kind: "error"; message: string; id: number | null }
+  | { kind: "event"; event: JobSignalEvent; id: number | null };
+
+function parseNonNegativeInt(raw: string): number | null {
+  if (!/^\d+$/.test(raw)) return null;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
+function parseJobSignalFrame(frame: string): ParsedSignalFrame {
+  let eventName = "";
+  let idText = "";
+  const dataLines: string[] = [];
+  for (const line of frame.split("\n")) {
+    if (line.startsWith(":")) continue;
+    if (line.startsWith("event:")) eventName = line.slice(6).trim();
+    else if (line.startsWith("id:")) idText = line.slice(3).trim();
+    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+  }
+  if (dataLines.length === 0) return { kind: "ignore" };
+  let payload: JsonObject | null = null;
+  try {
+    payload = asObject(JSON.parse(dataLines.join("\n")) as unknown);
+  } catch {
+    return { kind: "ignore" };
+  }
+  if (!payload) return { kind: "ignore" };
+  const frameId = parseNonNegativeInt(idText);
+  if (!eventName && readString(payload, "type") === "error") {
+    return { kind: "error", message: readString(payload, "message") ?? "事件流异常", id: frameId };
+  }
+  const resolvedEvent = eventName || readString(payload, "event") || "";
+  if (!resolvedEvent) return { kind: "ignore" };
+  const seqFromBody = readNumber(payload, "seq");
+  const seq =
+    frameId ?? (seqFromBody !== null && Number.isFinite(seqFromBody) ? seqFromBody : 0);
+  return {
+    kind: "event",
+    id: frameId ?? (seq > 0 ? seq : null),
+    event: {
+      seq,
+      event: resolvedEvent,
+      at: readString(payload, "at") ?? "",
+      job_id: readString(payload, "job_id") ?? "",
+      project: readString(payload, "project") ?? "",
+      data: payload,
+    },
+  };
+}
+
+async function readEventErrorText(response: Response): Promise<string> {
+  try {
+    const problem = parseProblem((await response.json()) as unknown);
+    if (problem?.detail) return `${response.status} ${problem.detail}`;
+  } catch {
+    // 忽略非 JSON 错误体，回退状态码文本。
+  }
+  return `${response.status} ${response.statusText || "请求失败"}`;
+}
+
+type JobStreamState = {
+  closed: boolean;
+  failures: number;
+  cursor: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  controller: AbortController | null;
+};
+
+async function drainJobEventStream(
+  response: Response,
+  state: JobStreamState,
+  onFrame: (frame: string) => boolean,
+): Promise<boolean> {
+  if (!response.body) return false;
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let sawData = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || state.closed) break;
+      buffer = (buffer + decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+      let boundary = buffer.indexOf("\n\n");
+      while (boundary >= 0) {
+        if (onFrame(buffer.slice(0, boundary))) sawData = true;
+        if (state.closed) return sawData;
+        buffer = buffer.slice(boundary + 2);
+        boundary = buffer.indexOf("\n\n");
+      }
+    }
+  } finally {
+    if (state.closed) void reader.cancel().catch(() => {});
+  }
+  return sawData;
+}
+
+type JobEventContext = {
+  url: (cursor: number) => string;
+  token: string;
+  handlers: JobEventHandlers;
+  state: JobStreamState;
+  close: () => void;
+};
+
+function scheduleJobEventReconnect(ctx: JobEventContext): void {
+  const { state, handlers, close } = ctx;
+  if (state.closed) return;
+  if (state.failures >= JOB_EVENT_RECONNECT_DELAYS_MS.length) {
+    close();
+    handlers.onGiveup?.();
+    return;
+  }
+  const delay = JOB_EVENT_RECONNECT_DELAYS_MS[state.failures];
+  state.failures += 1;
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    if (!state.closed) void connectJobEventStream(ctx);
+  }, delay);
+}
+
+function handleJobEventFrame(ctx: JobEventContext, rawFrame: string): boolean {
+  const parsed = parseJobSignalFrame(rawFrame);
+  if (parsed.kind === "ignore") return false;
+  if (parsed.id !== null && parsed.id > ctx.state.cursor) ctx.state.cursor = parsed.id;
+  if (parsed.kind === "error") {
+    ctx.handlers.onError?.(parsed.message);
+    return true;
+  }
+  ctx.handlers.onEvent(parsed.event);
+  if (JOB_TERMINAL_EVENTS.has(parsed.event.event)) ctx.close();
+  return true;
+}
+
+async function connectJobEventStream(ctx: JobEventContext): Promise<void> {
+  const { state, handlers, close } = ctx;
+  if (state.closed) return;
+  const headers: Record<string, string> = authHeaders(ctx.token);
+  if (state.cursor > 0) headers["Last-Event-ID"] = String(state.cursor);
+  const controller = new AbortController();
+  state.controller = controller;
+  try {
+    const response = await fetch(ctx.url(state.cursor), { headers, signal: controller.signal });
+    if (state.closed) return;
+    if (!response.ok) {
+      if (NON_RETRYABLE_SSE_STATUSES.has(response.status)) {
+        handlers.onError?.(await readEventErrorText(response));
+        close();
+        handlers.onGiveup?.();
+        return;
+      }
+      scheduleJobEventReconnect(ctx);
+      return;
+    }
+    const sawData = await drainJobEventStream(response, state, (raw) =>
+      handleJobEventFrame(ctx, raw),
+    );
+    if (state.closed) return;
+    if (sawData) state.failures = 0;
+  } catch {
+    // 网络断开或异常走有界指数退避；主动 close() 后不会再重连。
+  } finally {
+    if (state.controller === controller) state.controller = null;
+  }
+  scheduleJobEventReconnect(ctx);
+}
+
+/** 订阅任务命名 SSE 信号流（始终走 fetch，绝不用 EventSource，支持 Authorization 与 Last-Event-ID）。 */
+export function streamJobEvents(
+  name: string,
+  jobId: string,
+  token: string,
+  handlers: JobEventHandlers,
+  signal?: AbortSignal,
+): { close: () => void } {
+  const state: JobStreamState = {
+    closed: false,
+    failures: 0,
+    cursor: 0,
+    timer: null,
+    controller: null,
+  };
+  const close = (): void => {
+    if (state.closed) return;
+    state.closed = true;
+    if (state.timer !== null) {
+      clearTimeout(state.timer);
+      state.timer = null;
+    }
+    state.controller?.abort();
+    state.controller = null;
+    signal?.removeEventListener("abort", close);
+  };
+  const basePath = `${BASE}/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/events`;
+  const ctx: JobEventContext = {
+    url: (cursor) => (cursor > 0 ? `${basePath}?last_event_id=${cursor}` : basePath),
+    token,
+    handlers,
+    state,
+    close,
+  };
+  if (signal?.aborted) {
+    state.closed = true;
+    return { close };
+  }
+  signal?.addEventListener("abort", close, { once: true });
+  void connectJobEventStream(ctx);
+  return { close };
+}
+
+function parseRecoveryFix(value: unknown): RecoveryFix | null {
+  const obj = asObject(value);
+  const field = obj ? readString(obj, "field") : null;
+  if (!obj || field === null) return null;
+  const before = obj.before;
+  const after = obj.after;
+  if (
+    (typeof before !== "number" && typeof before !== "string") ||
+    (typeof after !== "number" && typeof after !== "string")
+  ) {
+    return null;
+  }
+  return { field, before, after, reason: readString(obj, "reason") ?? "" };
+}
+
+function parseRecoveryOption(value: unknown): RecoveryOption | null {
+  const obj = asObject(value);
+  const id = obj ? readString(obj, "id") : null;
+  if (!obj || id === null) return null;
+  const fixes = readArray(obj, "fixes")
+    .map(parseRecoveryFix)
+    .filter((item): item is RecoveryFix => item !== null);
+  return {
+    id,
+    label: readString(obj, "label") ?? id,
+    description: readString(obj, "description") ?? "",
+    fixes,
+    requires_new_run: obj.requires_new_run === true,
+    ...("download_gb" in obj ? { download_gb: readNumber(obj, "download_gb") } : {}),
+    ...("cached" in obj ? { cached: typeof obj.cached === "boolean" ? obj.cached : null } : {}),
+  };
+}
+
+function parseRecoveryPending(value: unknown): RecoveryPending | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  return {
+    action: readString(obj, "action") ?? "requires_approval",
+    reason: readString(obj, "reason") ?? "",
+    evidence: stringRows(obj, "evidence"),
+    plan: readArray(obj, "plan")
+      .map(parseRecoveryFix)
+      .filter((item): item is RecoveryFix => item !== null),
+    options: readArray(obj, "options")
+      .map(parseRecoveryOption)
+      .filter((item): item is RecoveryOption => item !== null),
+    at: readString(obj, "at"),
+  };
+}
+
+function parseObjectList(source: JsonObject, key: string): JsonObject[] {
+  return readArray(source, key).flatMap((item) => {
+    const row = asObject(item);
+    return row ? [row] : [];
+  });
+}
+
+/** 读取任务只读自愈状态（GET /api/projects/{name}/jobs/{job_id}/recovery）。 */
+export async function fetchJobRecovery(
+  name: string,
+  jobId: string,
+  token: string,
+): Promise<RecoveryState> {
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/recovery`,
+    token,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("自愈状态响应不合法");
+  return {
+    job_id: readString(obj, "job_id") ?? jobId,
+    run_dir: readString(obj, "run_dir") ?? "",
+    recovery_ref: readString(obj, "recovery_ref") ?? "",
+    pending: parseRecoveryPending(obj.pending),
+    attempts: parseObjectList(obj, "attempts"),
+    oom_heal_count: readNumber(obj, "oom_heal_count") ?? 0,
+    max_oom_heals: readNumber(obj, "max_oom_heals") ?? 2,
+    last_decision: readObject(obj, "last_decision"),
+    accelerator: readString(obj, "accelerator"),
+  };
+}
+
+function parseRerunError(value: unknown): RerunError | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const message = readString(obj, "message");
+  if (message === null) return null;
+  return {
+    code: readNumber(obj, "code") ?? 0,
+    message,
+    hint: readString(obj, "hint") ?? "",
+  };
+}
+
+/** 提交自愈审批决策（可选 rerun=true 立即发起新 run）。 */
+export async function decideHeal(
+  name: string,
+  jobId: string,
+  payload: HealDecisionPayload,
+  token: string,
+  idempotencyKey?: string,
+): Promise<HealDecisionResult> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/heal/decision`,
+    token,
+    payload,
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("自愈审批响应不合法");
+  const applied = Array.isArray(obj.applied)
+    ? obj.applied.map(parseRecoveryFix).filter((item): item is RecoveryFix => item !== null)
+    : undefined;
+  return {
+    action: readString(obj, "action") ?? undefined,
+    applied,
+    ...(typeof obj.requires_new_run === "boolean"
+      ? { requires_new_run: obj.requires_new_run }
+      : {}),
+    ...("option_id" in obj ? { option_id: readString(obj, "option_id") } : {}),
+    ...(typeof obj.replayed === "boolean" ? { replayed: obj.replayed } : {}),
+    ...(typeof obj.decision === "boolean" ? { decision: obj.decision } : {}),
+    ...(readString(obj, "job_id") ? { job_id: readString(obj, "job_id") ?? undefined } : {}),
+    ...("rerun_job" in obj ? { rerun_job: parseJob(obj.rerun_job) } : {}),
+    ...("rerun_error" in obj ? { rerun_error: parseRerunError(obj.rerun_error) } : {}),
+    ...("cli" in obj ? { cli: readString(obj, "cli") } : {}),
+  };
+}
+
+function safeJobLogFallback(jobId: string): string {
+  const cleaned = jobId.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "");
+  const candidate = cleaned ? (cleaned.endsWith(".log") ? cleaned : `${cleaned}.log`) : "job.log";
+  return isSafeDownloadFilename(candidate) ? candidate : "job.log";
+}
+
+/** 鉴权下载脱敏日志（GET /api/projects/{name}/jobs/{job_id}/logs/download）。 */
+export async function downloadJobLog(
+  name: string,
+  jobId: string,
+  token: string,
+): Promise<string> {
+  const response = await fetch(
+    `${BASE}/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/logs/download`,
+    { headers: authHeaders(token) },
+  );
+  if (!response.ok) {
+    await throwFromResponse(response);
+  }
+  const blob = await response.blob();
+  const filename = parseContentDispositionFilename(
+    response.headers.get("content-disposition"),
+    safeJobLogFallback(jobId),
+  );
+  triggerBlobDownload(blob, filename);
+  return filename;
+}
+
+function parseDeployChecksValue(value: unknown): DeployCheck[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.flatMap((item) => {
+    const row = asObject(item);
+    const code = row ? readString(row, "code") : null;
+    if (!row || code === null) return [];
+    return [
+      {
+        code,
+        ok: typeof row.ok === "boolean" ? row.ok : null,
+        message: readString(row, "message") ?? "",
+      },
+    ];
+  });
+}
+
+function parsePipelineRecord(value: unknown): PipelineRecord | null {
+  const obj = asObject(value);
+  const id = obj ? readString(obj, "id") : null;
+  if (!obj || id === null) return null;
+  const stepsObj = readObject(obj, "steps") ?? {};
+  const steps: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(stepsObj)) {
+    if (typeof entry === "string") steps[key] = entry;
+  }
+  return {
+    id,
+    project: readString(obj, "project") ?? "",
+    target: readString(obj, "target") ?? "local",
+    mode: readString(obj, "mode") ?? "build",
+    status: readString(obj, "status") ?? "queued",
+    current_step: readString(obj, "current_step"),
+    step_state: readString(obj, "step_state") ?? undefined,
+    steps,
+    build_job_id: readString(obj, "build_job_id"),
+    train_job_id: readString(obj, "train_job_id"),
+    status_message: readString(obj, "status_message"),
+    error_code: readNumber(obj, "error_code"),
+    error_detail: readString(obj, "error_detail"),
+    error_hint: readString(obj, "error_hint"),
+    deploy_checks: parseDeployChecksValue(obj.deploy_checks),
+    claim_owner: readString(obj, "claim_owner"),
+    claim_until: readString(obj, "claim_until"),
+    created_at: readString(obj, "created_at") ?? "",
+    updated_at: readString(obj, "updated_at") ?? "",
+    finished_at: readString(obj, "finished_at"),
+  };
+}
+
+/** 发起持久化自动流水线（POST /api/projects/{name}/pipelines）。 */
+export async function startPipeline(
+  name: string,
+  payload: StartPipelinePayload,
+  token: string,
+  idempotencyKey?: string,
+): Promise<PipelineRecord> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/pipelines`,
+    token,
+    payload,
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  const record = parsePipelineRecord(obj ? obj.pipeline : null);
+  if (!record) throw new Error("创建流水线响应不合法");
+  return record;
+}
+
+/** 查询工程下的持久化自动流水线列表（最新在前）。 */
+export async function fetchPipelines(name: string, token: string): Promise<PipelineRecord[]> {
+  const body = await getJson(`/projects/${encodeURIComponent(name)}/pipelines`, token);
+  const obj = asObject(body);
+  if (!obj) return [];
+  return readArray(obj, "pipelines")
+    .map(parsePipelineRecord)
+    .filter((item): item is PipelineRecord => item !== null);
+}
+
+/** 取消持久化自动流水线（R1：仅更新状态与释放租约，绝不停止后台已在跑任务）。 */
+export async function cancelPipeline(
+  name: string,
+  pipelineId: string,
+  token: string,
+  idempotencyKey?: string,
+): Promise<PipelineRecord> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/pipelines/${encodeURIComponent(pipelineId)}/cancel`,
+    token,
+    undefined,
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  const record = parsePipelineRecord(obj ? obj.pipeline : null);
+  if (!record) throw new Error("取消流水线响应不合法");
+  return record;
+}
+
 
