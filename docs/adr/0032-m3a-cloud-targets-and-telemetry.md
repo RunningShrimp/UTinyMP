@@ -32,7 +32,7 @@ REQ: REQ-CLOUD-001, REQ-CLOUD-003
    - 既有测试核对：`tests/test_api_targets.py` 中仅 `:126` 与 `:250` 的 deploy 用例带 `Idempotency-Key`，其余 `POST /api/targets`、`DELETE /api/targets/{alias}`、`POST /api/targets/{alias}/test`（含 `tests/test_error_codes_contract.py:183, 192`）均省略 `Idempotency-Key`。既有目标写路由须锁定为「可选且命中时生效（optional-honored）」。
 6. **前端远端卡片分散 3 处且缺独立一级入口**：
    - `web/src/components/TopBar.tsx:19, 39-46` 的 `ActiveView` 与 `NAV_ITEMS` 仅含 6 项（无 `"targets"` / `"算力与云卡"`）；`web/src/components/Icons.tsx`（共 324 行，末项 `ShuffleIcon` `:311-321`）无 `ServerIcon`。
-   - `web/src/App.tsx:1316-1436` 的 `renderRemoteTargetsCard()` 在 `:1936`、`:1979`、`:2249` 重复挂载 3 次，无 SSH 粘贴解析、无公钥引导、无 GPU/容器卡片、无漂移升级横幅，删除按钮（`:1418-1424`）无内联二次确认。
+   - `web/src/App.tsx:1313-1436` 的 `renderRemoteTargetsCard()` 在 `:1936`、`:1979`、`:2249` 重复挂载 3 次，无 SSH 粘贴解析、无公钥引导、无 GPU/容器卡片、无漂移升级横幅，删除按钮（`:1418-1424`）无内联二次确认。
 
 ## 决策
 
@@ -46,7 +46,7 @@ sequenceDiagram
 
     U->>API: "POST /api/targets/parse (ssh -p ... user@host)"
     API->>RM: "parse_ssh_command(raw)"
-    RM-->>U: "host / port / user / key_hint (拦截元字符)"
+    RM-->>U: "host / port / user / key (拦截元字符)"
     U->>API: "POST /api/targets (登记主机记录)"
     U->>API: "POST /api/targets/{alias}/test (accept_new_host_key=false)"
     API->>RM: "ensure_host_key -> _capture_host_key_entry"
@@ -59,10 +59,13 @@ sequenceDiagram
     RM->>SSH: "pty.openpty + Popen 单次密码状态机注入公钥 (硬化 SSH 选项)"
     SSH->>H: "umask 077 + grep -qxF -- + 尾换行保护追加 authorized_keys (0600)"
     RM->>SSH: "BatchMode=yes 使用候选 key 验证免密连通"
-    RM-->>U: "验证通过后原子写入 remotes.json 的 key 并丢弃密码引用 (200)"
+    RM-->>API: "验证通过后原子写入 remotes.json 的 key 并丢弃密码引用"
+    API-->>U: "200 (经 scrub_obj 清洗，不回显 key 或密码)"
     U->>API: "POST /api/targets/{alias}/test"
-    RM->>H: "probe(with_hardware=True) + hardware.collect_remote() + 双容器探测"
-    RM-->>U: "GPU / 显存 / CUDA / 磁盘 / podman 与 docker 就绪卡片"
+    API->>RM: "probe(root, alias, with_hardware=True)"
+    RM->>H: "hardware.collect_remote() + 双容器探测"
+    RM-->>API: "探针与可选 hardware 摘要 (stale/unknown 置 None 不写缓存)"
+    API-->>U: "200 GPU / 显存 / CUDA / 磁盘 / podman 与 docker 就绪卡片"
 ```
 
 *图 1：云卡粘贴 SSH 解析、首次主机指纹确认（认证失败退出 `255` 仍先读 `tmp_known` 且 `-o HashKnownHosts=no`）、`pty.openpty` 一次性公钥引导（先验 `BatchMode=yes` 再落盘 `key`）与免密探测时序（触发：`REQ-CLOUD-001` / `ADR-0032` / `AGENTS.md §2.4 #5`）。*
@@ -81,7 +84,7 @@ flowchart LR
     H --> I["monitor.poll 告警 + routes_projects.stream_log SSE 增量推流"]
     E -- "远端进入终态" --> P["先排空尾部日志积压 (有界循环 / fallback LOG_TAIL)"]
     P --> J["_collect() 先 .part 临时校验刷新 vram.json/vram_samples.jsonl 再 fetch_artifacts + on_terminal"]
-    K["POST /api/targets/{alias}/deploy -> remote.deploy(DeployOptions)"] --> M["running_jobs 门禁 + src.new 暂存校验 + 停旧 + 备份 launcher/unit + src/src.old 原子切换与回滚"]
+    K["POST /api/targets/{alias}/deploy -> remote.deploy(..., confirm_with_running_jobs)"] --> M["running_jobs 门禁 + src.new 暂存校验 + 停旧 + 备份 launcher/unit + src/src.old 原子切换与回滚"]
 ```
 
 *图 2：detached 远端任务周期增量拉取（`ControlMaster` + 字节/行边界游标 + 终态排空日志与 `.part` 刷新遥测 + `evaluator.py` 远端别名 VRAM 零 `local` 回退 + 现有 `stream_log` SSE）与 agent 原子升级回滚流（触发：`REQ-CLOUD-003` / `ADR-0032` / `AGENTS.md §1.3`）。*
@@ -138,7 +141,7 @@ flowchart LR
   - **注记 `key_path` 安全**：`remotes.json`（`0o600`）仅存路径，API 响应经 `_public_target`（`routes_targets.py:59-63`）剥离 `"key"`。
 - **向后兼容扩展 `probe(root, alias, *, with_hardware: bool = False)`（`:460-492`）**：
   - 保留全部既有键 `{alias, host, system, python, gpu, agent_dir_exists, checked_at}`；同时兼容解析旧 4 字段输出（`Linux|Python 3.12.3|/usr/bin/nvidia-smi|yes`）与带 `containers`/`disk_free_gb` 的扩展输出（保持 `tests/test_remote.py:107-121` 通过）。
-  - 仅当 `with_hardware=True`（由 `routes_targets.py:targets_test` 与 CLI `target test` 传入）时才调用 `hardware.collect_remote(alias, root)`，避免污染 `lab.json` 及在 `orchestrate.py:199` / `remote.py:1431` 引入额外 SSH 往返；仅当采集成功时调用 `hardware.save_cache`，采集失败（`FtwError`）时跳过写缓存并置 `"hardware": None`（不阻断连通测试）。
+  - 仅当 `with_hardware=True`（由 `routes_targets.py:targets_test` 与 CLI `target test` 传入）时才调用 `hardware.collect_remote(alias, root)`，避免污染 `lab.json` 及在 `src/ftflow/deploy/orchestrate.py:199` / `src/ftflow/deploy/remote.py:1430` 引入额外 SSH 往返；因 `src/ftflow/core/hardware.py:281-290` 内部捕获 `FtwError` 并返回兜底 `HardwareProfile(accelerator="cpu", arch="unknown", stale=True)`，仅当未抛 `FtwError` 且 `not (profile.stale or profile.arch == "unknown")` 时才调用 `hardware.save_cache(profile)`，在 `except FtwError:` 或 `profile.stale or profile.arch == "unknown"` 时跳过写缓存并置 `"hardware": None`（不阻断连通测试）。
 - **`agent_call` 查询白名单与 `job_telemetry`（`:957, 1010-1024`）**：
   - 将 `:957` 的 query 校验由 `r"tail=[0-9]{1,9}"` 改为参数级严格白名单解析：拆解 `&` 分段后仅允许 `{tail, offset, log_offset, vram_offset, max_bytes}` 且每个键至多出现一次、值严格匹配 `^[0-9]{1,9}$`。既有违规用例 `"/jobs/job-1/log?tail=10&x=1"`（`tests/test_remote.py:838-851`）仍抛 `EXIT_CONFIG`。
   - 新增 `job_telemetry(target: dict[str, Any], job_id: str, *, log_offset: int = 0, vram_offset: int = 0, max_bytes: int = 200_000) -> dict[str, Any]`，调用 `GET /jobs/{job_id}/telemetry?log_offset={...}&vram_offset={...}&max_bytes={...}`。
@@ -148,9 +151,9 @@ flowchart LR
   - 若已运行、版本/代码指纹/unit 全一致且 `not opts.force`，走 `unchanged` 快路径，**不写入远端目录**。
   - 真正安装/升级时（避免 POSIX `mv src src.old` 嵌套 bug 并兼顾首次安装）：
     1. 暂存前：`rm -rf "$AGENT_ROOT/src.new" && mkdir -p "$AGENT_ROOT/src.new" "$AGENT_ROOT/bin"`，将平台包 `scp` 至 `$AGENT_ROOT/src.new/`，以 `PYTHONPATH="$AGENT_ROOT/src.new"` 校验 `--version`；失败则删除 `src.new` 中止，**在跑旧进程不受影响**。
-    2. 停旧进程并等待退出；覆盖启动器前备份既有 `$AGENT_LAUNCHER` 为 `$AGENT_LAUNCHER.old`（当 `mode == "systemd"` 时同时备份 unit 文件为 `.old`）。
+    2. 停旧进程并等待退出；覆盖启动器前按存在性备份既有 `$AGENT_LAUNCHER` 与 systemd unit（`$UNIT_PATH`，定义于 `remote.py:532, 569`）：`{ [ ! -f "$AGENT_LAUNCHER" ] || mv "$AGENT_LAUNCHER" "$AGENT_LAUNCHER.old"; }`（当 `mode == "systemd"` 时同时执行 `{ [ ! -f "$UNIT_PATH" ] || mv "$UNIT_PATH" "$UNIT_PATH.old"; }`，兼顾首次安装无旧文件）。
     3. 原子切换：`rm -rf "$AGENT_ROOT/src.old" && { [ ! -d "$AGENT_ROOT/src" ] || mv "$AGENT_ROOT/src" "$AGENT_ROOT/src.old"; } && mv "$AGENT_ROOT/src.new" "$AGENT_ROOT/src"`。
-    4. 写入启动器（与 unit）并拉起新 agent 轮询 `_wait_ready`；若失败，执行回滚：`rm -rf "$AGENT_ROOT/src.failed" && { [ ! -d "$AGENT_ROOT/src" ] || mv "$AGENT_ROOT/src" "$AGENT_ROOT/src.failed"; } && { [ ! -d "$AGENT_ROOT/src.old" ] || mv "$AGENT_ROOT/src.old" "$AGENT_ROOT/src"; }`，并恢复 `$AGENT_LAUNCHER.old` 与备份的 systemd unit 文件后尽力重启旧 agent（在错误提示中标注已回滚）。
+    4. 写入启动器（与 unit）并拉起新 agent 轮询 `_wait_ready`；若失败，执行回滚：`rm -rf "$AGENT_ROOT/src.failed" && { [ ! -d "$AGENT_ROOT/src" ] || mv "$AGENT_ROOT/src" "$AGENT_ROOT/src.failed"; } && { [ ! -d "$AGENT_ROOT/src.old" ] || mv "$AGENT_ROOT/src.old" "$AGENT_ROOT/src"; }`，并按存在性恢复 `{ [ ! -f "$AGENT_LAUNCHER.old" ] || mv "$AGENT_LAUNCHER.old" "$AGENT_LAUNCHER"; }`（`mode == "systemd"` 时同步执行 `{ [ ! -f "$UNIT_PATH.old" ] || mv "$UNIT_PATH.old" "$UNIT_PATH"; }`）后尽力重启旧 agent（在错误提示中标注已回滚）。
   - `status(root, alias)`（`:862-888`）在**全部三条返回路径**（`:872` systemd 未活动、`:880` 未安装、`:888` 正常运行）均附带 `"local_build": local_build()`、`"drift"`（未运行时为 `False`，运行时为 `payload.get("build") != local_build()`）及 `"running_jobs"`（未运行时为 `0`）。
 
 ### D3：`dispatch.py` detached 增量同步、`evaluator.py` 远端 VRAM 与无循环接线
@@ -195,7 +198,7 @@ flowchart LR
      - `200` 响应经 `scrub_obj(root, result)` 清洗后返回 `{"alias", "bootstrapped": True, "fingerprint", "cli": f"ftflow target test {alias}"}`（不回显 `key` 或 `password`）；`api/app.py:345-353` 的 `validation_exception_handler` 仅拼接 `loc` 与 `msg`（不含 `input`），确保密码永不进入日志、响应或异常堆栈。
 - **扩展既有端点**：
   - `GET /api/targets`（`:71-78`）：继续调用 `_public_target`（`:59-63`）剥离 `"key"`，同时附带 `"local_build": remote.local_build()`；每行经 `try/except FtwError` 包裹 `hardware.load_cached(alias)` 读取可选缓存 `"hardware"` 摘要（损坏或无缓存时降级 `None`，不阻断列表）及 `"drift": bool(row.get("build") and row.get("build") != local_build)`（在线运行漂移以 `/status` 为准）。
-  - `POST /api/targets/{alias}/test`（`:98-110`）调用 `remote.probe(root, alias, with_hardware=True)`；与 `GET /api/targets/{alias}/status`（`:112-119`）均经 `scrub_obj(root, ...)` 透传扩展字段。
+  - `POST /api/targets/{alias}/test`（`:98-110`）调用 `remote.probe(root, alias, with_hardware=True)`（`remote.probe` 默认仍为 `with_hardware: bool = False`；Task 4 仅更新 `tests/test_api_targets.py:73, 100, 219` 的 3 处 `def` 桩签名及 `:58, 169` 的 2 处 `lambda root, alias:` 桩以接收 `with_hardware: bool = False` 或 `**_`，既有断言逐字保留且通过）；与 `GET /api/targets/{alias}/status`（`:112-119`）均经 `scrub_obj(root, ...)` 透传扩展字段。
   - `POST /api/targets/{alias}/deploy`（`:121-139`）：`TargetDeployRequest` 新增 `confirm_with_running_jobs: bool = False`。在 `_target_lock(alias)` 内调用 `remote.deploy(...)`（保留既有 `python`/`port`/`force`/`unit` 关键字并在 `confirm_with_running_jobs=True` 时透传，确保 `tests/test_api_targets.py:108-134` 不修改即可通过）；运行中任务拦截统一由 `remote.deploy()` 执行并在 `status()` 抛 `13`/`18` 时 fail-closed 返回 `target_failure`。由于 `problem_response()`（`api/common.py:238-253`）无 `running_jobs` 关键字参数，捕获 `remote.RunningJobsError`（`code=EXIT_APPROVAL` = `6`）时直接用 `problem_body(...)` 显式写入 `body["running_jobs"] = exc.running_jobs` 后返回 HTTP `409` `JSONResponse`（`type="urn:ftflow:error:approval-required"`）。
 - **`Idempotency-Key` 合同（与既有测试对齐）**：
   - `tests/test_api_targets.py`（除 `:126`、`:250` 的 deploy 外）与 `tests/test_error_codes_contract.py:183, 192` 均省略 `Idempotency-Key`。
@@ -216,22 +219,22 @@ flowchart LR
 - **API 客户端 `web/src/lib/api.ts`**：
   - 仅使用 `import type` 引入类型，保持运行时无多余循环依赖。
   - 新增类型：`ParsedSshCommand`、`TargetContainers`、`TargetHardwareSummary`、`TargetBootstrapResult`、`TargetDeployOptions`；扩展 `Target`（可选 `hardware?`、`drift?`、`local_build?`）、`TargetProbe`（可选 `containers?`、`disk_free_gb?`、`hardware?`）、`TargetStatus`（可选 `local_build?`、`drift?`、`running_jobs?`）。
-  - 新增函数：`parseTargetSshCommand(token, command)`、`bootstrapTargetKey(token, alias, payload)`；扩展 `deployTarget` 的 `TargetDeployOptions` 参数保持可选且向后兼容（`confirmWithRunningJobs?: boolean` 映射为 `confirm_with_running_jobs`），确保 Task 5 期间尚未移除 `renderRemoteTargetsCard()`（`App.tsx:1284`）时编译通过。
+  - 新增函数：`parseTargetSshCommand(token, command)`、`bootstrapTargetKey(token, alias, payload)`；扩展 `deployTarget` 的 `TargetDeployOptions` 参数保持可选且向后兼容（`confirmWithRunningJobs?: boolean` 映射为 `confirm_with_running_jobs`），确保 Task 5 期间尚未移除 `renderRemoteTargetsCard()`（`web/src/App.tsx:1283`）时编译通过。
 - **组件 `web/src/components/TargetsPanel.tsx`（全部函数 `<= 50` 行、参数 `<= 5`）**：
   - 覆盖完整向导流：粘贴 SSH 命令自动解析填表 → 登记 → 测试与可视化指纹确认卡（待确认 vs 指纹变更绝不自动重试）→ 认证方式二选一（一次性密码注入公钥并立即清空输入框 state / 本地密钥文件路径）→ 硬件卡片（GPU 型号、显存、CUDA、可用磁盘、`podman`/`docker` 双引擎就绪徽章）→ agent 状态与代码漂移横幅（检测到 `drift` 或 `running_jobs > 0` 时展示内联确认再升级）→ 目标列表行内二次确认删除。
   - 严守静态卫生：零 `window.confirm`/`alert`/`prompt`、零 `#hex`/`rgb()`/`rgba()`/`hsl()`（含注释）、零 TS `any`、零 `dangerouslySetInnerHTML`、零 `<a href>`、零 `new EventSource`、零裸 `✓`/`✗`。
 - **`web/src/App.tsx` 与 `web/src/styles.css`**：
-  - `App.tsx` 在 `renderActiveView()`（`:2438-2504`）新增 `case "targets":` 挂载 `<TargetsPanel />`；移除 `renderRemoteTargetsCard()`（`:1316-1436`）及仅服务它的冗杂表单状态，将 `:1936`、`:1979`、`:2249` 三处重复挂载替换为单个导航按钮（`"去算力与云卡配置"` `<button type="button" onClick={() => setView("targets")}>`），保留 `<details className="card dev-tools">`（`:1930-1938`）、全部 `#step-1..5` 锚点、`useEffect([selected])` -> `useEffect([view])` -> `pendingDeepLink` 顺序及全部既有 JSX 自闭合计数。
+  - `App.tsx` 在 `renderActiveView()`（`:2438-2504`）新增 `case "targets":` 挂载 `<TargetsPanel />`；移除 `renderRemoteTargetsCard()`（`:1313-1436`）及仅服务它的冗杂表单状态，将 `:1936`、`:1979`、`:2249` 三处重复挂载替换为单个导航按钮（`"去算力与云卡配置"` `<button type="button" onClick={() => setView("targets")}>`），保留 `<details className="card dev-tools">`（`:1930-1938`）、全部 `#step-1..5` 锚点、`useEffect([selected])` -> `useEffect([view])` -> `pendingDeepLink` 顺序及全部既有 JSX 自闭合计数。
   - `web/src/styles.css`（当前共 `6202` 行）仅在文件末尾（`:6202` 之后）追加仅使用 CSS 主题变量的 `.cloud-m3a-*` 样式类，零裸色值。
-  - 新增第 12 项自检脚本 `web/scripts/check_m3a_cloud.mjs`（运行时测试 `m3a_helpers.ts` 纯函数；扫描 `TargetsPanel.tsx`/`TopBar.tsx`/`Icons.tsx` 的零 `<a href>` 与卫生红线，**不扫描 `App.tsx` 既有 `:2006` `<a href={`#step-${item.number}`}>`**；校验 `App.tsx` 挂载、零 `renderRemoteTargetsCard`、`styles.css` 类覆盖与 `api.ts` 契约）。
+  - 新增第 12 项自检脚本 `web/scripts/check_m3a_cloud.mjs`（运行时测试 `m3a_helpers.ts` 纯函数；扫描 `TargetsPanel.tsx`/`TopBar.tsx`/`Icons.tsx` 的零 `<a href>` 与卫生红线，**不扫描 `App.tsx` 既有 `:2004` `<a href={`#step-${item.number}`}>`**；校验 `App.tsx` 挂载、零 `renderRemoteTargetsCard`、`styles.css` 类覆盖与 `api.ts` 契约）。
 
 ### D6：测试策略与诚实边界
 
 - **离线自动化测试（无真实外网或 GPU）**：
   - `tests/test_agent_service.py`：覆盖 `build_hash` 含 `core/vram.py` 变化、只读 `GET /health` 的 `build` 与 `running_jobs`、`run_dir` 持久化与逐段 symlink 拒绝、锁先于截断日志获取、非阻塞 `gpu.lock` 并发 `409` (`code=17`, `blocking_job_id`) 且经 `pass_fds` 跨越 agent 重启、`/log?offset=&max_bytes=` 限幅 `1..LOG_TAIL_LIMIT` 与 UTF-8 边界截断重置、`/telemetry` `vram.json` 损坏容错与 `vram_samples.jsonl` 行边界截断。
-  - `tests/test_remote.py`：覆盖 `parse_ssh_command` / `add_remote` 正反例（前导 `-`、元字符、`-o ProxyCommand`、`-L`/`-R`、重复 `-p`/`-i`、无方括号 IPv6、换行、越界端口、空 host/user）、`_capture_host_key_entry` 认证退 `255` 仍返回指纹且含 `-o HashKnownHosts=no`、无公钥行仍退 `13`、`bootstrap_public_key` 假 `pty.openpty` + `Popen` 验证（先钉指纹、单次提示状态机、拒绝 symlink、先验 `BatchMode=yes` 再写 `key`、密码脱敏不入 argv/env/盘/异常）、`probe` 旧 4 字段兼容与 `with_hardware=True` 门控、`agent_call` 查询白名单、`deploy` `DeployOptions` / `RunningJobsError` 门禁 / `src.new` 暂存校验与 `src.old` + launcher/unit 失败回滚、`status` 三路径 `drift`/`running_jobs`。
+  - `tests/test_remote.py`：覆盖 `parse_ssh_command` / `add_remote` 正反例（前导 `-`、元字符、`-o ProxyCommand`、`-L`/`-R`、重复 `-p`/`-i`、无方括号 IPv6、换行、越界端口、空 host/user）、`_capture_host_key_entry` 认证退 `255` 仍返回指纹且含 `-o HashKnownHosts=no`、无公钥行仍退 `13`、`bootstrap_public_key` 假 `pty.openpty` + `Popen` 验证（先钉指纹、单次提示状态机、拒绝 symlink、先验 `BatchMode=yes` 再写 `key`、密码脱敏不入 argv/env/盘/异常）、`probe` 旧 4 字段兼容与 `with_hardware=True` 门控（含 `except FtwError:` 与 `profile.stale or profile.arch == "unknown"` 跳过 `save_cache` 置 `None`）、`agent_call` 查询白名单、`deploy` `DeployOptions` / `RunningJobsError` 门禁 / `src.new` 暂存校验与 `src.old` + launcher/unit（`[ ! -f ... ] || mv ...`）失败回滚、`status` 三路径 `drift`/`running_jobs`。
   - `tests/test_remote_telemetry.py`（新建）+ `tests/test_monitor.py` + `tests/test_daemon.py`：覆盖 `sync_remote_job` 并发 `remote_sync-{id}` 锁跳过、路径归属校验、字节增量 `"ab"` 追加、截断重置游标、原子 `vram.json`、`60s` 失联标 `lost`（含 `run is None` 守卫）、终态前排空尾部日志与 `_collect()` 仅对 `vram.json`/`vram_samples.jsonl` 做 `.part` SHA-256 刷新防 `conflict` + `on_terminal` 回调、`evaluator._vram_pair` 对远端缺失/损坏 `remote.json` 返回 `(peak, None)`（绝不回退 `"local"`）与 `daemon.py`/`api/app.py` 接线。
-  - `tests/test_api_targets.py`：覆盖 `/targets/parse`、`TargetAddRequest` 注入拦截、`/targets/{alias}/bootstrap-key`（`_target_lock`、`SecretStr` 不回显、控制字符 422、异常无 traceback 日志、指纹错误映射）、`GET /targets`（无 `key`、`hardware` `FtwError` 容错、`local_build`/`drift`）、`/targets/{alias}/deploy` 经 `remote.deploy()` 拦截 `running_jobs > 0` 返 `409` `code=6` + `running_jobs` 字段、可选 `Idempotency-Key` 精确 scope 重放/`409`/失败释放。
+  - `tests/test_api_targets.py`：仅更新 `:73, 100, 219`（及 `:58, 169` lambda 桩）接受 `with_hardware: bool = False` / `**_`，保留全部既有断言不变；新增覆盖 `/targets/parse`、`TargetAddRequest` 注入拦截、`/targets/{alias}/bootstrap-key`（`_target_lock`、`SecretStr` 不回显、控制字符 422、异常无 traceback 日志、指纹错误映射）、`GET /targets`（无 `key`、`hardware` `FtwError` 容错、`local_build`/`drift`）、`/targets/{alias}/deploy` 经 `remote.deploy()` 拦截 `running_jobs > 0` 返 `409` `code=6` + `running_jobs` 字段、可选 `Idempotency-Key` 精确 scope 重放/`409`/失败释放。
   - 前端门禁：`pnpm -C web build` + 全部 **12 项** `web/scripts/check_*.mjs`（含新增 `check_m3a_cloud.mjs`）。
 - **诚实边界与未验证声明**：
   - 本里程碑全部单测在无 GPU 的 Linux VM 离线执行；**真实 AutoDL / RunPod 云卡 SSH 密码引导、真实 `nvidia-smi` 显存曲线、`cuda:0` 训练期实时遥测 screenshots 以及 `AGENTS.md §1.3`「detached 远端实时信号流」的真机闭环**，必须在接入真实 GPU 云主机后另行验收并更新 `AGENTS.md §1.3`。
@@ -262,7 +265,7 @@ flowchart LR
 ## 验收判据（GWT）
 
 1. **`REQ-CLOUD-001`（SSH 解析、指纹抓取修复与公钥引导）**：Given 一段 `ssh -p 31234 root@connect.example.com` 或含前导 `-`/`;`/`-o ProxyCommand`/`-L`/重复 `-p`/换行的恶意串，When 调用 `POST /api/targets/parse`、`POST /api/targets`、`POST /api/targets/{alias}/test` 与 `POST /api/targets/{alias}/bootstrap-key`，Then 合法串正确拆解而恶意串返 `422`（`code=2`）；认证退 `255` 但 `tmp_known` 有公钥时仍返回 `code=18` 与 `SHA256:` 指纹（`-o HashKnownHosts=no`，无公钥行仍退 `13`）；公钥引导先钉指纹、采用 `pty.openpty()` + `Popen` 单次提示状态机、拒绝 symlink、密码绝不出现在 argv/env/盘/日志/响应/异常、先通过 `BatchMode=yes` 验证再原子写入 `0600` `id_ed25519` 路径。
-2. **`REQ-CLOUD-001`（`probe` 扩展、导航与云卡向导）**：Given 已免密连通目标机，When 打开顶栏第 7 项「算力与云卡」并执行测试，Then `probe(with_hardware=True)` 兼容旧 4 字段并追加 `containers: {podman, docker}`、`disk_free_gb` 与可选 `hardware` 摘要（采集失败不写缓存）；`GET /api/targets` 不含 `key`；`TargetsPanel.tsx` 覆盖粘贴解析、指纹确认、认证方式切换、硬件/容器卡片、内联删除确认且通过 `check_m3a_cloud.mjs` 与全部既有 11 项 `check_*.mjs`。
+2. **`REQ-CLOUD-001`（`probe` 扩展、导航与云卡向导）**：Given 已免密连通目标机，When 打开顶栏第 7 项「算力与云卡」并执行测试，Then `probe(with_hardware=True)` 兼容旧 4 字段并追加 `containers: {podman, docker}`、`disk_free_gb` 与可选 `hardware` 摘要（`except FtwError:` 或 `profile.stale or profile.arch == "unknown"` 时跳过写缓存并置 `None`）；`GET /api/targets` 不含 `key`；`TargetsPanel.tsx` 覆盖粘贴解析、指纹确认、认证方式切换、硬件/容器卡片、内联删除确认且通过 `check_m3a_cloud.mjs` 与全部既有 11 项 `check_*.mjs`。
 3. **`REQ-CLOUD-003`（agent 底座、GPU 互斥锁与原子升级）**：Given `agent/service.py` 纯标准库运行，When 修改 `core/vram.py`、`POST /jobs` 并发起第二 GPU 任务或调用 `deploy()` 升级，Then `build_hash` 发生变化、`GET /health` 只读返回 `build` 与 `running_jobs`、锁先于打开 `log_path` 获取且经 `pass_fds` 跨 agent 重启存活、第二个 `exclusive_gpu=True` 任务获 HTTP `409`（`code=17` + `blocking_job_id`）、`running_jobs > 0` 且未确认时 `remote.deploy()` 与 `POST /api/targets/{alias}/deploy` 返 HTTP `409`（`code=6` + `running_jobs`）、`status()` 异常 fail-closed、`deploy` 经 `src.new` 校验后原子切换并在失败时回滚 `src.old` 与 launcher/unit 备份。
 4. **`REQ-CLOUD-003`（detached 增量遥测与远端 VRAM 评估）**：Given 远端 detached 任务运行中及随后进入终态，When `daemon.py` / `api/app.py` 周期触发 `dispatch.sync_remote_jobs`，Then 获 `remote_sync-{job_id}` 非阻塞锁、经 `GET /jobs/<id>/telemetry` 增量 `"ab"` 追加本地日志与 `vram_samples.jsonl`（UTF-8/行边界截断，`truncated=true` 时重置偏移 `0`）、原子替换 `vram.json`、`evaluator._vram_pair` 读 `remote.json` 合法 `alias` 或在远端无效时返回 `(peak, None)`（绝不回退 `"local"`）、`stream_log` 持续推送新增日志、连续失联满 `60s` 标 `lost`、远端退出后先排空尾部日志再在 `_collect()` 刷新两项遥测缓存文件并校验全部产物 SHA-256 及触发 `on_terminal`。
 5. **门禁与边界约束**：Given 无改动冻结文件（含 `AGENTS.md` `388 行 / 32,559 字节`、`uv.lock` 35 包），When 执行后端 gate（`uv run pytest -q`、`uv run ruff check .`、`uv run mypy`、`bash scripts/fitness_check.sh`）与前端 gate（`pnpm -C web build` + 全部 12 项 `web/scripts/check_*.mjs`），Then 全部通过（除已知 VM 基线外）；真实云卡真机 smoke 与 `AGENTS.md §1.3` 闭合列为真机待验项。
