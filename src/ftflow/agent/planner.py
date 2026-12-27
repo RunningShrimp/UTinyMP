@@ -108,7 +108,13 @@ from ftflow.core.chat import (
     TextContent,
     TrainReportContent,
 )
-from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, EXIT_INVALID_STATE, FtwError
+from ftflow.core.errors import (
+    EXIT_APPROVAL,
+    EXIT_CONFIG,
+    EXIT_INTERNAL,
+    EXIT_INVALID_STATE,
+    FtwError,
+)
 from ftflow.core.spec import validate_mapping
 from ftflow.core.workspace import DEFAULT_MODEL
 
@@ -243,7 +249,7 @@ _MODEL_TOKEN = re.compile(
     r"(?:qwen|deepseek|llama|mistral|gemma|chatglm|glm|yi|phi|baichuan|internlm|minicpm)"
     r"[A-Za-z0-9.\-_]*\d[A-Za-z0-9.\-_]*"
 )
-_AUTO_MODEL_WORDS = re.compile(r"(?i)(?<![A-Za-z0-9_])auto(?![A-Za-z0-9_])|自动选型|自动推荐")
+_AUTO_MODEL_WORDS = re.compile(r"(?i)(?<![A-Za-z0-9_\-])auto(?![A-Za-z0-9_\-])|自动选型|自动推荐")
 _TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 # 验收：指标词 + 数字阈值；全角比较符一并归一。
 _ACCEPTANCE_TOKEN = re.compile(
@@ -852,8 +858,9 @@ def _resolve_complete(ctx: _CompleteCtx) -> Turn:
     brief = compose_brief(brief_slots, _first_user_text(ctx.history, ctx.user_input))
     reply = _briefing_reply(brief, ctx.merged.get(SLOT_CONSTRAINT), ctx.note, ctx.conflicts)
     updates = dict(ctx.changed)
-    if ctx.data_strategy:
-        updates[SLOT_DATA_STRATEGY] = ctx.data_strategy
+    detected_strategy = detect_data_strategy(ctx.user_input)
+    if detected_strategy:
+        updates[SLOT_DATA_STRATEGY] = detected_strategy
     updates[BRIEF_KEY] = brief
     return Turn(
         intent=INTENT_PROVIDE_INFO,
@@ -1515,6 +1522,7 @@ def _load_planner_state(root: Path, cid: str) -> dict[str, Any]:
             "code_applied": [],
             "deploy_failed": [],
             "stop_approval_id": None,
+            "scaffold_project": None,
             SLOT_DATA_STRATEGY: None,
             SLOT_TARGET: None,
         }
@@ -1535,6 +1543,7 @@ def _load_planner_state(root: Path, cid: str) -> dict[str, Any]:
         "code_applied": payload.get("code_applied") or [],
         "deploy_failed": payload.get("deploy_failed") or [],
         "stop_approval_id": payload.get("stop_approval_id"),
+        "scaffold_project": payload.get("scaffold_project"),
         SLOT_DATA_STRATEGY: payload.get(SLOT_DATA_STRATEGY),
         SLOT_TARGET: payload.get(SLOT_TARGET),
     }
@@ -2072,16 +2081,26 @@ def _finish_no_data_scaffold(
     selector_res = _run_selector_step(ctx)
     _transition_tolerant(
         ctx.root, ctx.cid, ChatState.BRIEFING.value,
-        reason="无数据脚手架已生成，待准备数据后继续（09 §8 #7）",
+        reason="无数据脚手架已生成，退回简报中转（09 §8 #7）",
     )
-    conv = chat.get_conversation(ctx.root, ctx.cid)
-    brief = conv.brief or _load_brief_yaml(ctx.root, ctx.cid) or {}
-    refs = _enter_briefing(ctx.root, ctx.cid, brief, state)
+    _transition_tolerant(
+        ctx.root, ctx.cid, ChatState.CLARIFYING.value,
+        reason="无数据待准备，回到澄清阶段（09 §8 #4）",
+    )
+    state["scaffold_project"] = ctx.project
+    state["approval_id"] = None
+    refs = _existing_refs(ctx.root, [_brief_ref(ctx.cid)])
     card, link = _data_strategy_card_and_link(ctx.data_strategy, ctx.project)
+    added = len(generated.get("added") or [])
+    head = (
+        f"脚手架工程 {ctx.project} 已生成（新增 {added} 个文件）"
+        if generated.get("created", True)
+        else f"已复用脚手架工程 {ctx.project}"
+    )
     summary = (
-        f"脚手架工程 {ctx.project} 已生成（新增 {len(generated.get('added') or [])} 个文件）；"
-        f"{_selector_note(selector_res)}"
-        f"当前策略为 {ctx.data_strategy}，已跳过导入/画像/审计/构建；准备数据后可重新确认。"
+        f"{head}；{_selector_note(selector_res)}"
+        f"当前策略为 {ctx.data_strategy}，已跳过导入/画像/审计/构建，会话已回到澄清阶段。"
+        "请先通过下方入口准备数据，准备好后回复数据文件路径再确认继续。"
     )
     _save_assistant(
         ctx.root, ctx.cid,
@@ -2117,6 +2136,7 @@ def _run_standard_staging(
         return
     job_id = str(build.get("job_id") or "")
     chat.set_job(ctx.root, ctx.cid, job_id)
+    state["scaffold_project"] = None
     refs = [
         f"projects/{ctx.project}/{profile.PROFILE_PATH}",
         f"projects/{ctx.project}/reports/leakage.json",
@@ -2132,22 +2152,61 @@ def _run_standard_staging(
     _append_assistant(ctx.root, ctx.cid, INTENT_ACTION, summary, refs, state)
 
 
+def _reusable_scaffold_project(
+    root: Path, state: Mapping[str, Any], data_strategy: str
+) -> str | None:
+    """仅复用 synth/search 脚手架记录且 project.yaml 已存在的工程，保留失败重试递增命名。"""
+    if data_strategy not in (DATA_STRATEGY_SYNTH, DATA_STRATEGY_SEARCH):
+        return None
+    candidate = str(state.get("scaffold_project") or "").strip()
+    if not candidate or not workspace.PROJECT_NAME_PATTERN.fullmatch(candidate):
+        return None
+    if not (root / "projects" / candidate / "project.yaml").is_file():
+        return None
+    return candidate
+
+
+def _generate_or_reuse_scaffold(
+    ctx: _StagingCtx,
+    spec_mapping: dict[str, Any],
+    brief_card: chat.ApprovalRecord | None,
+    reused: bool,
+) -> Mapping[str, Any]:
+    if reused:
+        return {"created": False, "added": [], "changed": [], "unchanged": []}
+    gen_params: dict[str, Any] = {
+        "project": ctx.project, "spec": spec_mapping,
+        "idempotency_key": f"{CHAIN_KEY_PREFIX}-{ctx.cid}", "force": False,
+    }
+    return _run_chain_step(
+        ctx.root, ctx.cid, TOOL_CODE_GENERATE, gen_params,
+        lambda: run_tool(
+            TOOL_CODE_GENERATE, gen_params, approval=brief_card, executors=ctx.exec_map
+        ),
+    )
+
+
 def _run_staging_chain(
     root: Path, cid: str, state: dict[str, Any], executors: Mapping[str, Any] | None
 ) -> None:
     """approved 之后的自动链：支持标准导入构建链与 synth/search 无数据脚手架分支。"""
     exec_map: dict[str, Any] = {**dict(executors or {}), "root": root}
-    if exec_map.get(EXEC_START_DETACHED) is None:
-        return
     conversation = chat.get_conversation(root, cid)
-    brief = conversation.brief or _load_brief_yaml(root, cid) or {}
     slots = dict(state["slots"])
-    name = next_project_name(root, conversation.title)
+    data_strategy = str(state.get(SLOT_DATA_STRATEGY) or slots.get(SLOT_DATA_STRATEGY) or "")
+    data_path = str(slots.get(SLOT_DATA_PATH) or "").strip()
+    source_exists = bool(data_path) and _resolve_source(root, data_path).is_file()
+    no_data_branch = (
+        data_strategy in (DATA_STRATEGY_SYNTH, DATA_STRATEGY_SEARCH) and not source_exists
+    )
+    if not no_data_branch and exec_map.get(EXEC_START_DETACHED) is None:
+        return
+    brief = conversation.brief or _load_brief_yaml(root, cid) or {}
+    reused_name = _reusable_scaffold_project(root, state, data_strategy)
+    name = reused_name or next_project_name(root, conversation.title)
     brief_cards = chat.list_approvals(root, cid, kind=ApprovalKind.BRIEF.value, status="approved")
     brief_card = brief_cards[-1] if brief_cards else None
     target = _valid_target_alias(state.get(SLOT_TARGET) or slots.get(SLOT_TARGET)) or "local"
-    data_strategy = str(state.get(SLOT_DATA_STRATEGY) or slots.get(SLOT_DATA_STRATEGY) or "")
-    data_path = str(slots.get(SLOT_DATA_PATH) or "").strip()
     spec_mapping = draft_spec_mapping(brief, slots)
     spec_mapping["metadata"]["name"] = name
     spec_mapping["training"]["target"] = target
@@ -2161,22 +2220,14 @@ def _run_staging_chain(
         reason="简报批准，进入工程生成（09 §8 #6）",
         project=name, stage=ConversationStage.CODEGEN.value,
     )
-    gen_params: dict[str, Any] = {
-        "project": name, "spec": spec_mapping,
-        "idempotency_key": f"{CHAIN_KEY_PREFIX}-{cid}", "force": False,
-    }
     try:
-        generated = _run_chain_step(
-            root, cid, TOOL_CODE_GENERATE, gen_params,
-            lambda: run_tool(
-                TOOL_CODE_GENERATE, gen_params, approval=brief_card, executors=exec_map
-            ),
+        generated = _generate_or_reuse_scaffold(
+            ctx, spec_mapping, brief_card, reused_name is not None
         )
     except _ChainStepError as failure:
         _recover_chain_failure(root, cid, failure, state)
         return
-    source_exists = bool(data_path) and _resolve_source(root, data_path).is_file()
-    if data_strategy in (DATA_STRATEGY_SYNTH, DATA_STRATEGY_SEARCH) and not source_exists:
+    if no_data_branch:
         _finish_no_data_scaffold(ctx, generated, state)
         return
     _run_standard_staging(ctx, generated, state)
@@ -2894,7 +2945,7 @@ def _sanitize_target_row(row: Mapping[str, Any]) -> dict[str, Any]:
         elif key == "hardware" and isinstance(value, Mapping):
             clean[key] = {
                 hk: hv for hk, hv in value.items()
-                if isinstance(hv, (str, int, float, bool)) or hv is None
+                if hk != "key" and (isinstance(hv, (str, int, float, bool)) or hv is None)
             }
     return clean
 
@@ -2914,6 +2965,8 @@ def _action_reopen(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
     state[SLOT_DATA_STRATEGY] = None
     state["approval_id"] = None
     state["deploy_failed"] = []
+    state.pop("stop_approval_id", None)
+    state.pop("scaffold_project", None)
     links: list[DeepLink] | None = None
     if ctx.conversation.job_id and ctx.conversation.project:
         links = [DeepLink(
@@ -3040,7 +3093,7 @@ def _action_targets(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
     if not targets or targets[0].get("alias") != "local":
         others = [row for row in targets if row.get("alias") != "local"]
         targets = [{"alias": "local", "label": "本机", "kind": "local"}, *others]
-    chosen = _parse_target_alias_choice(ctx.user_input, targets)
+    chosen = _valid_target_alias(_parse_target_alias_choice(ctx.user_input, targets))
     if chosen:
         state[SLOT_TARGET] = chosen
     selected = str(state.get(SLOT_TARGET) or "local")
@@ -3302,13 +3355,12 @@ def _finalize_turn_reply(ctx: _TurnExecCtx, turn: Turn, state: dict[str, Any]) -
         message_refs = _enter_briefing(ctx.root, ctx.cid, turn.slot_updates[BRIEF_KEY], state)
     cards: list[ChatCard] | None = None
     links: list[DeepLink] | None = None
-    detected_strategy = turn.slot_updates.get(SLOT_DATA_STRATEGY) or (
+    detected_strategy = (
         detect_data_strategy(ctx.user_input) if ctx.current not in _NON_EDITABLE_STATES else None
     )
     if detected_strategy:
-        strategy_str = str(detected_strategy)
-        state[SLOT_DATA_STRATEGY] = strategy_str
-        card, link = _data_strategy_card_and_link(strategy_str, ctx.conversation.project)
+        state[SLOT_DATA_STRATEGY] = detected_strategy
+        card, link = _data_strategy_card_and_link(detected_strategy, ctx.conversation.project)
         cards, links = [card], [link]
     _save_assistant(
         ctx.root, ctx.cid,
@@ -3448,34 +3500,57 @@ def backfill_job_terminal(
         return  # 会话域故障不阻塞读取路径
 
 
-def _run_approved_eval(
+def _load_approved_deploy_card(
+    root: Path, cid: str, approval: chat.ApprovalRecord, action: str
+) -> chat.ApprovalRecord | None:
+    """重读 DB 终态审批卡（API/CLI 可能传入决策前 pending 卡），拒绝未批或动作不符的卡片。"""
+    fresh = chat.get_approval(root, cid, approval.approval_id)
+    if (
+        fresh is not None
+        and fresh.kind == ApprovalKind.DEPLOY
+        and fresh.status == "approved"
+        and fresh.payload.get("action") == action
+    ):
+        return fresh
+    _append_error(
+        root,
+        cid,
+        FtwError(
+            f"审批卡 {approval.approval_id} 未处于已批准的 deploy/{action} 状态，拒绝执行",
+            code=EXIT_APPROVAL,
+            hint="请先批准对应审批卡片后重试",
+        ),
+        retryable=False,
+    )
+    return None
+
+
+def _parse_eval_max_new_tokens(raw: Any) -> int:
+    """校验审批卡 max_new_tokens：仅接受 None（默认）或正整数，拒绝 bool/非整数。"""
+    if raw is None:
+        return DEFAULT_EVAL_MAX_NEW_TOKENS
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        raise FtwError(
+            f"审批卡 max_new_tokens 不合法：{raw!r}",
+            code=EXIT_APPROVAL,
+            hint="max_new_tokens 必须为正整数",
+        )
+    return raw
+
+
+def _reply_eval_started(
     root: Path,
     cid: str,
-    approval: chat.ApprovalRecord,
+    result: Mapping[str, Any],
+    params: Mapping[str, Any],
     state: dict[str, Any],
-    exec_map: Mapping[str, Any],
 ) -> None:
-    payload = approval.payload
-    project = str(payload.get("project") or "")
-    params: dict[str, Any] = {
-        "project": project,
-        "adapter": str(payload.get("adapter") or ""),
-        "max_new_tokens": int(payload.get("max_new_tokens") or DEFAULT_EVAL_MAX_NEW_TOKENS),
-        "idempotency_key": f"chat-{ACTION_EVAL}-{approval.approval_id}",
-    }
-    try:
-        result = _tool_pair(
-            root, cid, TOOL_EVAL_RUN, params,
-            lambda: run_tool(TOOL_EVAL_RUN, params, approval=approval, executors=exec_map),
-        )
-    except FtwError as exc:
-        _append_error(root, cid, exc, retryable=True)
-        return
+    project = str(params["project"])
     job_id = str(result.get("job_id") or "")
+    report_ref = str(result.get("report_ref") or "")
     link = DeepLink(
         view="workspace", project=project or None, step="step-4", subview="eval",
-        job_id=job_id or None, report_ref=str(result.get("report_ref") or "") or None,
-        label="打开评测结果",
+        job_id=job_id or None, report_ref=report_ref or None, label="打开评测结果",
     )
     card = ChatCard(
         kind="eval_summary",
@@ -3483,8 +3558,7 @@ def _run_approved_eval(
         summary=f"任务 {job_id} 正在后台执行（不覆盖主训练 job_id）。",
         payload={
             "project": project, "job_id": job_id, "status": "running",
-            "max_new_tokens": params["max_new_tokens"],
-            "report_ref": str(result.get("report_ref") or ""),
+            "max_new_tokens": params["max_new_tokens"], "report_ref": report_ref,
         },
         actions=[CardAction(id="open-eval-run", label="查看评测页", kind="deep_link", link=link)],
         links=[link],
@@ -3498,31 +3572,14 @@ def _run_approved_eval(
     )
 
 
-def _run_approved_export(
+def _reply_export_started(
     root: Path,
     cid: str,
-    approval: chat.ApprovalRecord,
+    result: Mapping[str, Any],
+    params: Mapping[str, Any],
     state: dict[str, Any],
-    exec_map: Mapping[str, Any],
 ) -> None:
-    payload = approval.payload
-    project = str(payload.get("project") or "")
-    params: dict[str, Any] = {
-        "project": project,
-        "fmt": str(payload.get("fmt") or DEFAULT_EXPORT_FMT),
-        "quant": str(payload.get("quant") or DEFAULT_EXPORT_QUANT),
-        "adapter": str(payload.get("adapter") or ""),
-        "dry_run": False,
-        "idempotency_key": f"chat-{ACTION_EXPORT}-{approval.approval_id}",
-    }
-    try:
-        result = _tool_pair(
-            root, cid, TOOL_MODEL_EXPORT, params,
-            lambda: run_tool(TOOL_MODEL_EXPORT, params, approval=approval, executors=exec_map),
-        )
-    except FtwError as exc:
-        _append_error(root, cid, exc, retryable=True)
-        return
+    project = str(params["project"])
     job_id = str(result.get("job_id") or "")
     link = DeepLink(
         view="workspace", project=project or None, step="step-5", subview="export",
@@ -3548,6 +3605,64 @@ def _run_approved_export(
         ),
         state,
     )
+
+
+def _run_approved_eval(
+    root: Path,
+    cid: str,
+    approval: chat.ApprovalRecord,
+    state: dict[str, Any],
+    exec_map: Mapping[str, Any],
+) -> None:
+    fresh = _load_approved_deploy_card(root, cid, approval, ACTION_EVAL)
+    if fresh is None:
+        return
+    payload = fresh.payload
+    params: dict[str, Any] = {
+        "project": str(payload.get("project") or ""),
+        "adapter": str(payload.get("adapter") or ""),
+        "max_new_tokens": _parse_eval_max_new_tokens(payload.get("max_new_tokens")),
+        "idempotency_key": f"chat-{ACTION_EVAL}-{fresh.approval_id}",
+    }
+    try:
+        result = _tool_pair(
+            root, cid, TOOL_EVAL_RUN, params,
+            lambda: run_tool(TOOL_EVAL_RUN, params, approval=fresh, executors=exec_map),
+        )
+    except FtwError as exc:
+        _append_error(root, cid, exc, retryable=True)
+        return
+    _reply_eval_started(root, cid, result, params, state)
+
+
+def _run_approved_export(
+    root: Path,
+    cid: str,
+    approval: chat.ApprovalRecord,
+    state: dict[str, Any],
+    exec_map: Mapping[str, Any],
+) -> None:
+    fresh = _load_approved_deploy_card(root, cid, approval, ACTION_EXPORT)
+    if fresh is None:
+        return
+    payload = fresh.payload
+    params: dict[str, Any] = {
+        "project": str(payload.get("project") or ""),
+        "fmt": str(payload.get("fmt") or DEFAULT_EXPORT_FMT),
+        "quant": str(payload.get("quant") or DEFAULT_EXPORT_QUANT),
+        "adapter": str(payload.get("adapter") or ""),
+        "dry_run": False,
+        "idempotency_key": f"chat-{ACTION_EXPORT}-{fresh.approval_id}",
+    }
+    try:
+        result = _tool_pair(
+            root, cid, TOOL_MODEL_EXPORT, params,
+            lambda: run_tool(TOOL_MODEL_EXPORT, params, approval=fresh, executors=exec_map),
+        )
+    except FtwError as exc:
+        _append_error(root, cid, exc, retryable=True)
+        return
+    _reply_export_started(root, cid, result, params, state)
 
 
 def _handle_brief_decision(

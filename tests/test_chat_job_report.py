@@ -536,7 +536,7 @@ def test_staging_selector_and_no_data_scaffold(tmp_path: Path) -> None:
     stub = _M2cStubRunner()
     executors = {"root": tmp_path, "start_detached": stub.start_detached}
 
-    # 1) 无数据 synth 脚手架：跳过 run_import / build，发 data_branch 卡片并回 BRIEFING
+    # 1) 无数据 synth 脚手架：跳过导入/构建，发 data_branch 卡并回 CLARIFYING（无 pending 卡）
     conv, _ = chat.create(tmp_path, "synth-demo", "我想做客服微调")
     cid = conv.id
     handle_user_message(
@@ -559,8 +559,10 @@ def test_staging_selector_and_no_data_scaffold(tmp_path: Path) -> None:
     assert chat.get_conversation(tmp_path, cid).state == "briefing"
     handle_user_message(tmp_path, cid, "确认", backend=RuleChatBackend(), executors=executors)
     after = chat.get_conversation(tmp_path, cid)
-    assert after.state == "briefing"
+    assert after.state == "clarifying"
     assert after.project is not None
+    assert chat.list_approvals(tmp_path, cid, kind="brief", status="pending") == []
+    assert json.loads(state_file.read_text(encoding="utf-8"))["scaffold_project"] == after.project
     assert stub.jobs == []  # 跳过 KIND_BUILD
     tool_names = [
         m["content"]["name"] for m in _messages(tmp_path, cid) if m["type"] == "tool_call"
@@ -643,6 +645,9 @@ def test_done_post_train_actions_and_reopen_guard(
             "assistant_intents": [],
             "approval_id": "apr-old",
             "deploy_failed": ["apr-fail"],
+            "stop_approval_id": "apr-stop",
+            "scaffold_project": "demo-scaffold",
+            "code_applied": ["apr-code"],
             SLOT_DATA_STRATEGY: "synth",
         }),
         encoding="utf-8",
@@ -675,7 +680,7 @@ def test_done_post_train_actions_and_reopen_guard(
     }
     assert {"logs_excerpt", "diagnose_summary", "playground_status"} <= card_kinds
 
-    # eval：精确载荷 + 审批执行不覆盖 conversations.job_id
+    # eval：精确载荷 + 传决策前 pending 卡（匹配 API/CLI）仍重读 DB 终态且不覆盖主 job_id
     handle_user_message(root, cid, "开始评测", backend=RuleChatBackend(), executors=executors)
     eval_card = [
         a for a in chat.list_approvals(root, cid, kind="deploy", status="pending")
@@ -684,12 +689,12 @@ def test_done_post_train_actions_and_reopen_guard(
     assert eval_card.payload == {
         "action": "eval", "project": "demo", "adapter": "", "max_new_tokens": 256,
     }
-    decided_eval = chat.decide_approval(root, cid, eval_card.approval_id, "approve")
-    run_decision_consequences(root, cid, decided_eval, "approve", executors=executors)
+    chat.decide_approval(root, cid, eval_card.approval_id, "approve")
+    run_decision_consequences(root, cid, eval_card, "approve", executors=executors)
     assert chat.get_conversation(root, cid).job_id == JID  # 绝不覆盖主训练 job_id
     assert any(job.kind.startswith("eval") for job in stub.jobs)
 
-    # export：dry_run 预览 + 精确载荷 + 审批执行不覆盖 conversations.job_id
+    # export：dry_run 预览 + 精确载荷 + 传决策前 pending 卡（匹配 API/CLI）不覆盖主 job_id
     monkeypatch.setattr(
         planner.tools.model_export,
         "describe_model_export",
@@ -712,12 +717,12 @@ def test_done_post_train_actions_and_reopen_guard(
     assert export_card.payload == {
         "action": "export", "project": "demo", "fmt": "gguf", "quant": "q8_0", "adapter": "",
     }
-    decided_export = chat.decide_approval(root, cid, export_card.approval_id, "approve")
-    run_decision_consequences(root, cid, decided_export, "approve", executors=executors)
+    chat.decide_approval(root, cid, export_card.approval_id, "approve")
+    run_decision_consequences(root, cid, export_card, "approve", executors=executors)
     assert chat.get_conversation(root, cid).job_id == JID  # 绝不覆盖主训练 job_id
     assert any(job.kind == "model.export" for job in stub.jobs)
 
-    # reopen：DONE → CLARIFYING（保留 running→done 审计事件），清四个键，保留 job_id/project
+    # reopen：DONE → CLARIFYING（保留 running→done），清相关键，保留 job_id/project/code_applied
     handle_user_message(root, cid, "开始新回合", backend=RuleChatBackend(), executors=executors)
     reopened = chat.get_conversation(root, cid)
     assert reopened.state == "clarifying"
@@ -728,6 +733,9 @@ def test_done_post_train_actions_and_reopen_guard(
     assert cleared[SLOT_DATA_STRATEGY] is None
     assert cleared["approval_id"] is None
     assert cleared["deploy_failed"] == []
+    assert "stop_approval_id" not in cleared
+    assert "scaffold_project" not in cleared
+    assert cleared["code_applied"] == ["apr-code"]
     events = chat.events_after(root, cid, 0)
     assert any(e["from_state"] == "running" and e["to_state"] == "done" for e in events)
     assert any(e["from_state"] == "done" and e["to_state"] == "clarifying" for e in events)
@@ -744,3 +752,118 @@ def test_done_post_train_actions_and_reopen_guard(
             root, conv_fail.id, "开始新回合", backend=RuleChatBackend(), executors=executors
         )
     assert caught_fail.value.code == EXIT_INVALID_STATE
+
+
+def test_approved_eval_rejects_pending_and_tampered_max_tokens(tmp_path: Path) -> None:
+    from ftflow.agent.planner import _parse_eval_max_new_tokens, run_decision_consequences
+    from ftflow.core.errors import EXIT_APPROVAL, FtwError
+
+    init_workspace(tmp_path, "ws")
+    _fake_project(tmp_path)
+    conv, _ = chat.create(tmp_path, "eval-tamper", "评测校验")
+    cid = conv.id
+    stub = _M2cStubRunner()
+    executors = {"root": tmp_path, "start_detached": stub.start_detached}
+
+    pending_card = chat.create_approval(
+        tmp_path, cid, "deploy",
+        {"action": "eval", "project": "demo", "adapter": "", "max_new_tokens": 128},
+        summary="pending eval", expires_at="2099-01-01T00:00:00+00:00",
+    )
+    run_decision_consequences(tmp_path, cid, pending_card, "approve", executors=executors)
+    errors = [m for m in _messages(tmp_path, cid) if m["type"] == "error"]
+    assert errors and errors[-1]["content"]["code"] == EXIT_APPROVAL
+    assert stub.jobs == []
+
+    bad_card = chat.create_approval(
+        tmp_path, cid, "deploy",
+        {"action": "eval", "project": "demo", "adapter": "", "max_new_tokens": "bad"},
+        summary="bad tokens", expires_at="2099-01-01T00:00:00+00:00",
+    )
+    chat.decide_approval(tmp_path, cid, bad_card.approval_id, "approve")
+    run_decision_consequences(tmp_path, cid, bad_card, "approve", executors=executors)
+    errors = [m for m in _messages(tmp_path, cid) if m["type"] == "error"]
+    assert len(errors) == 2 and errors[-1]["content"]["code"] == EXIT_APPROVAL
+    assert stub.jobs == []
+
+    for bad_value in ("bad", True, False, 0, -4, 3.5):
+        with pytest.raises(FtwError) as caught:
+            _parse_eval_max_new_tokens(bad_value)
+        assert caught.value.code == EXIT_APPROVAL
+
+
+def test_no_data_scaffold_without_runner_and_reuses_project(tmp_path: Path) -> None:
+    from ftflow.agent.planner import RuleChatBackend, handle_user_message
+
+    init_workspace(tmp_path, "ws")
+    conv, _ = chat.create(tmp_path, "search-reuse", "找公开数据微调")
+    cid = conv.id
+    backend = RuleChatBackend()
+    no_runner: dict[str, Any] = {"root": tmp_path}
+    for text in ("搜公开数据集，基座 auto", "跳过", "跳过", "确认"):
+        handle_user_message(tmp_path, cid, text, backend=backend, executors=no_runner)
+    after = chat.get_conversation(tmp_path, cid)
+    assert after.state == "clarifying"
+    assert after.project is not None
+    assert chat.list_approvals(tmp_path, cid, kind="brief", status="pending") == []
+    state_file = tmp_path / "agent" / "chat" / cid / "planner-state.json"
+    assert json.loads(state_file.read_text(encoding="utf-8"))["scaffold_project"] == after.project
+    first_proj = after.project
+
+    raw = tmp_path / "prepared.jsonl"
+    raw.write_text('{"instruction":"hi","output":"hello"}\n', encoding="utf-8")
+    stub = _M2cStubRunner()
+    with_runner = {"root": tmp_path, "start_detached": stub.start_detached}
+    handle_user_message(tmp_path, cid, f"数据在 {raw}", backend=backend, executors=with_runner)
+    assert chat.get_conversation(tmp_path, cid).state == "briefing"
+    handle_user_message(tmp_path, cid, "确认", backend=backend, executors=with_runner)
+    reused = chat.get_conversation(tmp_path, cid)
+    assert reused.state == "staging"
+    assert reused.project == first_proj
+    assert not (tmp_path / "projects" / f"{first_proj}-2").exists()
+    assert json.loads(state_file.read_text(encoding="utf-8"))["scaffold_project"] is None
+    codegen_calls = [
+        m for m in _messages(tmp_path, cid)
+        if m["type"] == "tool_call" and m["content"]["name"] == "code.generate"
+    ]
+    assert len(codegen_calls) == 1
+    assert any(job.project == first_proj for job in stub.jobs)
+
+
+def test_targets_reject_invalid_alias_and_strip_nested_hardware_key(tmp_path: Path) -> None:
+    from ftflow.agent.planner import (
+        SLOT_TARGET,
+        RuleChatBackend,
+        _sanitize_target_row,
+        handle_user_message,
+    )
+
+    clean = _sanitize_target_row({
+        "alias": "gpu198",
+        "key": "/secret/top",
+        "hardware": {"gpu": "L40", "key": "/secret/nested", "vram_gb": 48},
+    })
+    assert "key" not in clean
+    assert "key" not in clean["hardware"]
+    assert clean["hardware"]["gpu"] == "L40"
+
+    init_workspace(tmp_path, "ws")
+    conv, _ = chat.create(tmp_path, "bad-target", "目标校验")
+    cid = conv.id
+    _walk_done(tmp_path, cid, job_id=JID)
+    executors = {
+        "root": tmp_path,
+        "list_targets": lambda _r: [{"alias": "../bad", "label": "bad", "host": "10.0.0.2"}],
+    }
+    handle_user_message(
+        tmp_path, cid, "切换目标 ../bad", backend=RuleChatBackend(), executors=executors
+    )
+    state_file = tmp_path / "agent" / "chat" / cid / "planner-state.json"
+    assert json.loads(state_file.read_text(encoding="utf-8"))[SLOT_TARGET] is None
+    target_cards = [
+        card for msg in _messages(tmp_path, cid)
+        if msg["role"] == "assistant" and msg["type"] == "text"
+        for card in (msg["content"].get("cards") or [])
+        if card["kind"] == "target_picker"
+    ]
+    assert target_cards[-1]["payload"]["selected"] == "local"

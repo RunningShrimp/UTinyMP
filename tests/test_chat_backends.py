@@ -569,8 +569,9 @@ def test_m2c_expanded_model_token_and_auto() -> None:
     ):
         turn = backend.turn(ChatState.CLARIFYING, {}, ASK_HISTORY, text)
         assert turn.slot_updates.get(SLOT_BASE_MODEL) == expected, text
-    not_model = backend.turn(ChatState.CLARIFYING, {}, ASK_HISTORY, "开启 auto_heal 试试")
-    assert SLOT_BASE_MODEL not in not_model.slot_updates
+    for text in ("开启 auto_heal 试试", "non-auto 模式", "auto-select 策略", "auto-heal 开关"):
+        not_model = backend.turn(ChatState.CLARIFYING, {}, ASK_HISTORY, text)
+        assert SLOT_BASE_MODEL not in not_model.slot_updates, text
 
 
 def test_m2c_llm_schema_and_edit_priority() -> None:
@@ -706,3 +707,37 @@ def test_m2c_action_words_precedence_and_non_goal_guard() -> None:
 
     assert ACTION_TARGETS not in _detect_actions("非目标：跳过")
     assert ACTION_TARGETS in _detect_actions("切换目标为 gpu198")
+
+
+def test_m2c_no_duplicate_data_branch_card_on_followup(tmp_path: Any) -> None:
+    from ftflow.agent.planner import handle_user_message
+    from ftflow.core import chat
+    from ftflow.core.workspace import init_workspace
+
+    init_workspace(tmp_path, "ws")
+    backend = RuleChatBackend()
+    # 单元级：synth 已在 slots 中时，补齐/跳过进入 briefing 不得再把 data_strategy 写入 slot_updates
+    seeded = {
+        SLOT_DATA_STRATEGY: "synth",
+        SLOT_BASE_MODEL: "auto",
+        SLOT_ACCEPTANCE: DEFAULT_NOVICE_ACCEPTANCE,
+        SLOT_CONSTRAINT: DEFAULT_CONSTRAINT,
+    }
+    complete_turn = backend.turn(ChatState.CLARIFYING, seeded, ASK_HISTORY, "跳过")
+    assert complete_turn.next_state == ChatState.BRIEFING
+    assert SLOT_DATA_STRATEGY not in complete_turn.slot_updates
+    assert "synth" in complete_turn.slot_updates[BRIEF_KEY]["goal"]
+
+    # 端到端：首轮发 1 张 data_branch 卡，后续改槽位与「跳过」均不重复发卡
+    conv, _ = chat.create(tmp_path, "no-dup-card", "我想微调客服")
+    cid = conv.id
+    executors = {"root": tmp_path}
+    for text in ("没有数据，想造数据，基座 auto", "约束：本机 1 小时", "跳过"):
+        handle_user_message(tmp_path, cid, text, backend=backend, executors=executors)
+    data_cards = [
+        card for msg in chat.messages_after(tmp_path, cid, 0)
+        if msg["role"] == "assistant" and msg["type"] == "text"
+        for card in (msg["content"].get("cards") or [])
+        if card["kind"] == "data_branch"
+    ]
+    assert len(data_cards) == 1
