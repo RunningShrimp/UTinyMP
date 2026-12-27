@@ -3083,6 +3083,94 @@ button.danger:disabled:hover {
   background: var(--surface-subtle);
 }
 
+.datalab-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.datalab-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.datalab-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--accent-weak);
+  font-size: 13px;
+}
+
+.datalab-notice.ok {
+  border-color: color-mix(in srgb, var(--ok) 35%, var(--line));
+  border-left-color: var(--ok);
+  background: var(--ok-weak);
+}
+
+.datalab-notice.warn {
+  border-color: color-mix(in srgb, var(--warn) 42%, var(--line));
+  border-left-color: var(--warn);
+  background: var(--warn-weak);
+}
+
+.datalab-notice-warn {
+  font-size: 13px;
+  color: var(--warn);
+}
+
+.datalab-details summary {
+  cursor: pointer;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.datalab-details ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.datalab-badge-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.datalab-row-highlight {
+  background: var(--accent-weak);
+}
+
+.datalab-checkbox {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.datalab-pre {
+  margin: 0;
+  max-width: 440px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.datalab-btn-danger {
+  border-color: color-mix(in srgb, var(--bad) 45%, var(--line));
+  color: var(--bad);
+  background: var(--bad-weak);
+}
+
 /* ModelConfigPanel */
 
 .model-config-panel {
