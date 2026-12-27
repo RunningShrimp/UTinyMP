@@ -21,6 +21,7 @@ import {
   ProjectManageModal,
   type ProjectManageTab,
 } from "./components/ProjectManageModal";
+import { PublicDatasetPanel } from "./components/PublicDatasetPanel";
 import { RecommendCard } from "./components/RecommendCard";
 import { Sidebar } from "./components/Sidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -299,6 +300,7 @@ export default function App() {
   const [devToolsOpen, setDevToolsOpen] = useState(false);
   const [recommendDetailsOpen, setRecommendDetailsOpen] = useState(false);
   const [synthWizardOpen, setSynthWizardOpen] = useState(false);
+  const [publicHubOpen, setPublicHubOpen] = useState(false);
   // 视图切换不引路由库：主视图互斥渲染，默认首页提供双起点与一键示例体验。
   const [view, setView] = useState<ActiveView>("home");
   const [health, setHealth] = useState<Health | null>(null);
@@ -1879,6 +1881,31 @@ export default function App() {
                   </div>
                 ) : null}
               </section>
+              <section className="card">
+                <h3>公开数据集检索与一键导入（ModelScope / HuggingFace）</h3>
+                <p className="muted">
+                  支持检索公开数据集、预览前 20 行与许可证自动审查，确认后快照备份并一键导入。
+                </p>
+                <div className="row-actions">
+                  <button
+                    type="button"
+                    aria-expanded={publicHubOpen}
+                    onClick={() => setPublicHubOpen((open) => !open)}
+                  >
+                    {publicHubOpen ? "收起公开数据集" : "展开公开数据集"}
+                  </button>
+                </div>
+                {publicHubOpen ? (
+                  <div style={{ marginTop: "var(--space-4)" }}>
+                    <PublicDatasetPanel
+                      name={summary.name}
+                      token={token}
+                      onDataChanged={handleDataOrConfigChanged}
+                      onAuthError={handleChildAuthError}
+                    />
+                  </div>
+                ) : null}
+              </section>
             </div>
 
             <div id="step-2" className="step-block">
@@ -1891,6 +1918,7 @@ export default function App() {
                 target={recommendTarget}
                 simpleMode={true}
                 onConfigSaved={handleDataOrConfigChanged}
+                onOpenLog={handleOpenLog}
                 onError={handleChildAuthError}
               />
               <details
@@ -2056,6 +2084,7 @@ export default function App() {
               target={recommendTarget}
               simpleMode={false}
               onConfigSaved={handleDataOrConfigChanged}
+              onOpenLog={handleOpenLog}
               onError={handleChildAuthError}
             />
             <RecommendCard
