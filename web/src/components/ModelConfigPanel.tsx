@@ -436,10 +436,11 @@ function RecommendChoiceBlock(props: {
   choice: RecommendChoice;
   headroom: ReturnType<typeof formatHeadroom>;
   simpleMode: boolean;
+  disabled: boolean;
   cachedSet: Set<string>;
   onApply: (choice: RecommendChoice) => void;
 }) {
-  const { recommend, choice, headroom, simpleMode, cachedSet } = props;
+  const { recommend, choice, headroom, simpleMode, disabled, cachedSet } = props;
   const pct = Math.round(headroom.ratio * 100);
   return (
     <>
@@ -458,7 +459,7 @@ function RecommendChoiceBlock(props: {
           主推荐：<span className="mono">{choice.model}</span> · {choice.method} / {choice.precision}
           {cachedSet.has(choice.model) ? "（已缓存）" : ""}
         </span>
-        <button type="button" onClick={() => props.onApply(choice)}>套用主推荐参数</button>
+        <button type="button" disabled={disabled} onClick={() => props.onApply(choice)}>套用主推荐参数</button>
       </div>
     </>
   );
@@ -468,6 +469,7 @@ function AlternativesList(props: {
   alternatives: RecommendNote[];
   draftModelId: string;
   isMps: boolean;
+  disabled: boolean;
   cachedSet: Set<string>;
   onPick: (note: RecommendNote) => void;
 }) {
@@ -480,7 +482,7 @@ function AlternativesList(props: {
         <button
           key={`${note.model}:${note.method}:${idx}`}
           type="button"
-          disabled={props.isMps && (note.method === "qlora" || note.method === "full")}
+          disabled={props.disabled || (props.isMps && (note.method === "qlora" || note.method === "full"))}
           className={`config-alt-item ${props.draftModelId === note.model ? "active" : ""}`}
           onClick={() => props.onPick(note)}
         >
@@ -502,11 +504,12 @@ function RecommendSummaryCard(props: {
   loading: boolean;
   draftModelId: string;
   isMps: boolean;
+  disabled: boolean;
   simpleMode: boolean;
   onApplyChoice: (choice: RecommendChoice) => void;
   onPickAlternative: (note: RecommendNote) => void;
 }) {
-  const { recommend, loading, draftModelId, isMps, simpleMode } = props;
+  const { recommend, loading, draftModelId, isMps, disabled, simpleMode } = props;
   if (loading && !recommend) return <div className="datalab-empty">正在读取硬件画像与选型推荐…</div>;
   if (!recommend) return null;
   const choice = recommend.choices[0] ?? null;
@@ -523,7 +526,7 @@ function RecommendSummaryCard(props: {
         {cachedSet.size > 0 ? <span className="badge ok-soft">本机已缓存 {cachedSet.size} 个推荐模型</span> : null}
       </div>
       {choice ? (
-        <RecommendChoiceBlock recommend={recommend} choice={choice} headroom={headroom} simpleMode={simpleMode} cachedSet={cachedSet} onApply={props.onApplyChoice} />
+        <RecommendChoiceBlock recommend={recommend} choice={choice} headroom={headroom} simpleMode={simpleMode} disabled={disabled} cachedSet={cachedSet} onApply={props.onApplyChoice} />
       ) : (
         <div className="datalab-notice warn" role="status">
           <strong>暂无满足显存预算的默认推荐</strong>
@@ -532,7 +535,7 @@ function RecommendSummaryCard(props: {
           </div>
         </div>
       )}
-      <AlternativesList alternatives={recommend.alternatives} draftModelId={draftModelId} isMps={isMps} cachedSet={cachedSet} onPick={props.onPickAlternative} />
+      <AlternativesList alternatives={recommend.alternatives} draftModelId={draftModelId} isMps={isMps} disabled={disabled} cachedSet={cachedSet} onPick={props.onPickAlternative} />
       {recommend.warnings.length > 0 ? (
         <div className="config-warning-list">
           {recommend.warnings.map((note, idx) => (
@@ -804,13 +807,54 @@ function useConfigDraftState(props: ModelConfigPanelProps, loader: ReturnType<ty
 
   const saveFlow = useSaveExecutors({ name, token, target, refs, onSavedOk: handleSavedOk });
   const { resetKeys } = saveFlow;
-  const markDirty = useCallback(() => { dirtyRef.current = true; setDirty(true); resetKeys(); }, [resetKeys]);
+  const markDirty = useCallback(() => {
+    if (effectiveSpec === null) return;
+    dirtyRef.current = true; setDirty(true); resetKeys();
+  }, [effectiveSpec, resetKeys]);
   const restoreSaved = useCallback(() => {
     dirtyRef.current = false; setDirty(false); setActivePreset(null); resetKeys();
     setDraft(buildInitialDraft(effectiveSpec, loader.recommend?.choices[0] ?? null));
   }, [effectiveSpec, loader.recommend, resetKeys]);
 
   return { draft, setDraft, dirty, activePreset, setActivePreset, savedMeta, effectiveSpec, saveFlow, markDirty, restoreSaved };
+}
+
+function buildDraftHandlers(
+  state: ReturnType<typeof useConfigDraftState>,
+  isMps: boolean,
+  setCatalogOpen: (open: boolean) => void,
+) {
+  const canEdit = state.effectiveSpec !== null;
+  const updateDraft = (patch: Partial<ConfigDraft>) => {
+    if (!canEdit) return;
+    state.markDirty(); state.setActivePreset(null); state.setDraft((p) => ({ ...p, ...patch }));
+  };
+  const handleSelectCatalog = (sel: ModelCatalogSelection) => {
+    if (!canEdit) return;
+    state.markDirty(); state.setDraft((p) => ({ ...p, model_id: sel.model_id, model_source: sel.model_source })); setCatalogOpen(false);
+  };
+  const handleApplyChoice = (choice: RecommendChoice) => {
+    if (!canEdit) return;
+    state.markDirty(); state.setActivePreset(null); state.setDraft((p) => applyChoiceToDraft(p, choice, isMps));
+  };
+  const handlePickAlternative = (note: RecommendNote) => {
+    if (!canEdit || !note.model) return;
+    state.markDirty(); state.setActivePreset(null);
+    state.setDraft((p) => ({ ...p, model_id: note.model ?? p.model_id, model_source: "modelscope", method: safeMethodOnAccel(note.method, isMps, p.method) }));
+  };
+  const handleApplyPreset = (preset: RecommendPreset) => {
+    if (!canEdit) return;
+    state.markDirty(); state.setActivePreset(preset.id); state.setDraft((p) => applyPresetToDraft(p, preset));
+  };
+  const handleToggleEff = (key: keyof EfficiencyDraft, next: boolean) => {
+    if (!canEdit) return;
+    state.markDirty(); state.setActivePreset(null); state.setDraft((p) => ({ ...p, efficiency: { ...p.efficiency, [key]: next } }));
+  };
+  const handleOpenCatalog = () => {
+    if (!canEdit) return;
+    setCatalogOpen(true);
+  };
+  return { updateDraft, handleSelectCatalog, handleApplyChoice, handlePickAlternative, handleApplyPreset, handleToggleEff, handleOpenCatalog };
 }
 
 function ModelConfigPanelInner(props: ModelConfigPanelProps) {
@@ -820,20 +864,13 @@ function ModelConfigPanelInner(props: ModelConfigPanelProps) {
   const state = useConfigDraftState(props, loader, refs);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const isMps = loader.recommend?.hardware?.accelerator === "mps";
+  const controlsDisabled = state.saveFlow.saving || state.effectiveSpec === null;
   const { setPendingConflict, confirmOverwrite } = state.saveFlow;
 
   const handleCloseCatalog = useCallback(() => setCatalogOpen(false), []);
   const handleCancelConflict = useCallback(() => setPendingConflict(null), [setPendingConflict]);
   const handleConfirmOverwrite = useCallback(() => { void confirmOverwrite(); }, [confirmOverwrite]);
-  const updateDraft = (patch: Partial<ConfigDraft>) => { state.markDirty(); state.setActivePreset(null); state.setDraft((p) => ({ ...p, ...patch })); };
-  const handleSelectCatalog = (sel: ModelCatalogSelection) => {
-    state.markDirty(); state.setDraft((p) => ({ ...p, model_id: sel.model_id, model_source: sel.model_source })); setCatalogOpen(false);
-  };
-  const handlePickAlternative = (n: RecommendNote) => {
-    if (!n.model) return;
-    state.markDirty(); state.setActivePreset(null);
-    state.setDraft((p) => ({ ...p, model_id: n.model ?? p.model_id, model_source: "modelscope", method: safeMethodOnAccel(n.method, isMps, p.method) }));
-  };
+  const actions = buildDraftHandlers(state, isMps, setCatalogOpen);
   const handleSave = () => {
     if (state.effectiveSpec === null) return;
     const payload = buildConfigPatch(state.draft, state.savedMeta);
@@ -849,16 +886,16 @@ function ModelConfigPanelInner(props: ModelConfigPanelProps) {
         <button type="button" disabled={loader.loading || state.saveFlow.saving} onClick={() => void loader.reload()}><RefreshIcon size={14} /> 刷新推荐</button>
       </div>
       {loader.loadError ? <FriendlyErrorBanner error={loader.loadError} /> : null}
-      <RecommendSummaryCard recommend={loader.recommend} loading={loader.loading} draftModelId={state.draft.model_id} isMps={isMps} simpleMode={simpleMode} onApplyChoice={(c) => { state.markDirty(); state.setActivePreset(null); state.setDraft((p) => applyChoiceToDraft(p, c, isMps)); }} onPickAlternative={handlePickAlternative} />
-      <PresetPillsRow presets={loader.recommend?.presets ?? []} activePreset={state.activePreset} disabled={state.saveFlow.saving} onApply={(pr) => { state.markDirty(); state.setActivePreset(pr.id); state.setDraft((p) => applyPresetToDraft(p, pr)); }} />
-      <ModelIdentityFields draft={state.draft} disabled={state.saveFlow.saving} onUpdate={updateDraft} onOpenCatalog={() => setCatalogOpen(true)} />
-      <TrainingParamsGrid draft={state.draft} isMps={isMps} savedMethod={state.savedMeta.method} disabled={state.saveFlow.saving} onUpdate={updateDraft} />
-      <EfficiencySwitchGrid efficiency={state.draft.efficiency} disabled={state.saveFlow.saving} onToggle={(k, v) => { state.markDirty(); state.setActivePreset(null); state.setDraft((p) => ({ ...p, efficiency: { ...p.efficiency, [k]: v } })); }} />
+      <RecommendSummaryCard recommend={loader.recommend} loading={loader.loading} draftModelId={state.draft.model_id} isMps={isMps} disabled={controlsDisabled} simpleMode={simpleMode} onApplyChoice={actions.handleApplyChoice} onPickAlternative={actions.handlePickAlternative} />
+      <PresetPillsRow presets={loader.recommend?.presets ?? []} activePreset={state.activePreset} disabled={controlsDisabled} onApply={actions.handleApplyPreset} />
+      <ModelIdentityFields draft={state.draft} disabled={controlsDisabled} onUpdate={actions.updateDraft} onOpenCatalog={actions.handleOpenCatalog} />
+      <TrainingParamsGrid draft={state.draft} isMps={isMps} savedMethod={state.savedMeta.method} disabled={controlsDisabled} onUpdate={actions.updateDraft} />
+      <EfficiencySwitchGrid efficiency={state.draft.efficiency} disabled={controlsDisabled} onToggle={actions.handleToggleEff} />
       {state.saveFlow.validationError ? <div className="banner" role="alert">{state.saveFlow.validationError}</div> : null}
       {state.saveFlow.saveError ? <FriendlyErrorBanner error={state.saveFlow.saveError} /> : null}
       {state.saveFlow.saveResult ? <SaveResultBanner result={state.saveFlow.saveResult} simpleMode={simpleMode} /> : null}
       <ConfigActionsBar dirty={state.dirty} saving={state.saveFlow.saving} specReady={state.effectiveSpec !== null} onRestore={state.restoreSaved} onSave={handleSave} />
-      <ModelCatalogModal open={catalogOpen} token={token} target={target} currentModelId={state.draft.model_id} currentSource={state.draft.model_source} onSelectModel={handleSelectCatalog} onClose={handleCloseCatalog} onError={onError} />
+      <ModelCatalogModal open={catalogOpen} token={token} target={target} currentModelId={state.draft.model_id} currentSource={state.draft.model_source} onSelectModel={actions.handleSelectCatalog} onClose={handleCloseCatalog} onError={onError} />
       {state.saveFlow.pendingConflict ? <DriftConflictModal conflict={state.saveFlow.pendingConflict.conflict} busy={state.saveFlow.saving} onConfirmOverwrite={handleConfirmOverwrite} onCancel={handleCancelConflict} /> : null}
     </section>
   );
