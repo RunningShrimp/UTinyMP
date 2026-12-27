@@ -1,7 +1,9 @@
 /** 交互式数据工作台（M1-C / ADR-0026）：画像、模板/示例加载、分片样本编辑、坏行排查与 R2 去重。 */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import {
+  ApiError,
+  asObject,
   dedupeData,
   deleteDataSamples,
   downloadDataTemplate,
@@ -68,6 +70,8 @@ type MutationNoticeState = {
 
 type ConfirmTarget = { kind: "delete"; rows: number[] } | { kind: "dedupe" } | null;
 
+type EditorMessageDraft = DataSampleMessage & { key: number };
+
 type LengthDist = {
   p50: number | null;
   p95: number | null;
@@ -77,7 +81,7 @@ type LengthDist = {
 
 type ProfileSummary = {
   hasProfile: boolean;
-  rows: number;
+  rows: number | null;
   tokenMethod: string;
   tokens: LengthDist | null;
   chars: LengthDist | null;
@@ -98,8 +102,6 @@ type SampleIssueBadge = {
   title: string;
 };
 
-type RefBox<T> = { current: T };
-
 type SampleTabHandlers = {
   onSplitChange: (next: DataSampleSplit) => void;
   onQueryInputChange: (next: string) => void;
@@ -110,7 +112,8 @@ type SampleTabHandlers = {
   onStartEdit: (item: DataSampleItem) => void;
   onRequestDelete: (rowIndex: number) => void;
   onPageChange: (nextOffset: number) => void;
-  onEditorChange: (next: DataSampleMessage[]) => void;
+  onEditorChange: (next: EditorMessageDraft[]) => void;
+  onEditorAdd: () => void;
   onEditorSave: () => void;
   onEditorCancel: () => void;
   onConfirmAction: () => void;
@@ -120,6 +123,7 @@ type SampleTabHandlers = {
 const PAGE_LIMIT = 20;
 const REJECTS_LIMIT = 50;
 const OVERLAPS_LIMIT = 200;
+const LEAKAGE_OVERLAP_CAP = 50;
 const DEFAULT_MIN_CHARS = 4;
 const DEFAULT_MAX_CHARS = 8192;
 const PREVIEW_MAX_CHARS = 220;
@@ -132,12 +136,6 @@ const SPLIT_OPTIONS: readonly { value: DataSampleSplit; label: string }[] = [
   { value: "valid", label: "valid（只读）" },
   { value: "test", label: "test（只读）" },
 ];
-
-function asObj(value: unknown): JsonObject | null {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as JsonObject)
-    : null;
-}
 
 function asNum(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -160,7 +158,7 @@ function truncateText(text: string, maxLen = PREVIEW_MAX_CHARS): string {
 }
 
 function readDist(value: unknown): LengthDist | null {
-  const obj = asObj(value);
+  const obj = asObject(value);
   if (!obj) return null;
   return { p50: asNum(obj.p50), p95: asNum(obj.p95), max: asNum(obj.max), avg: asNum(obj.avg) };
 }
@@ -168,12 +166,12 @@ function readDist(value: unknown): LengthDist | null {
 function pickPrimaryField(profile: JsonObject): JsonObject | null {
   const rawFields = profile.fields;
   if (!Array.isArray(rawFields)) return null;
-  const fields = rawFields.map(asObj).filter((item): item is JsonObject => item !== null);
+  const fields = rawFields.map(asObject).filter((item): item is JsonObject => item !== null);
   for (const fieldName of ["messages[].content", "content", "text", "messages"]) {
     const found = fields.find((item) => asStr(item.name) === fieldName);
     if (found) return found;
   }
-  return fields.find((item) => asObj(item.tokens) !== null) ?? null;
+  return fields.find((item) => asObject(item.tokens) !== null) ?? null;
 }
 
 function collectQuestions(profile: JsonObject): { field: string; text: string }[] {
@@ -182,7 +180,7 @@ function collectQuestions(profile: JsonObject): { field: string; text: string }[
   const seen = new Set<string>();
   const out: { field: string; text: string }[] = [];
   for (const entry of rawFields) {
-    const obj = asObj(entry);
+    const obj = asObject(entry);
     const field = obj ? (asStr(obj.name) ?? "字段") : "字段";
     const qs = obj && Array.isArray(obj.open_questions) ? obj.open_questions : [];
     for (const q of qs) {
@@ -212,12 +210,12 @@ function formatQualityLine(qualityReport: JsonObject | null): { version: string 
 
 function computeProfileSummary(reports: Reports | null): ProfileSummary {
   const profile = reports?.profile ?? null;
-  const quality = profile ? asObj(profile.quality) : null;
+  const quality = profile ? asObject(profile.quality) : null;
   const primary = profile ? pickPrimaryField(profile) : null;
   const built = formatQualityLine(reports?.data_quality ?? null);
   return {
     hasProfile: profile !== null,
-    rows: reports?.readiness?.rows ?? (profile ? (asNum(profile.rows) ?? 0) : 0),
+    rows: reports?.readiness ? asNum(reports.readiness.rows) : (profile ? asNum(profile.rows) : null),
     tokenMethod: (profile ? asStr(profile.token_method) : null) ?? "cjk-aware (estimate)",
     tokens: primary ? readDist(primary.tokens) : null,
     chars: primary ? readDist(primary.length) : null,
@@ -231,6 +229,19 @@ function computeProfileSummary(reports: Reports | null): ProfileSummary {
     qualityVersion: built.version,
     qualityLine: built.line,
   };
+}
+
+function resolveRawTotalRows(
+  reports: Reports | null,
+  page: DataSamplesPage | null,
+  view: { split: DataSampleSplit; query: string },
+): number | null {
+  const readinessRows = reports?.readiness ? asNum(reports.readiness.rows) : null;
+  if (readinessRows !== null) return readinessRows;
+  if (page && page.split === "raw" && view.split === "raw" && view.query === "") {
+    return page.total;
+  }
+  return reports?.profile ? asNum(reports.profile.rows) : null;
 }
 
 function bodyLengthOfSample(item: DataSampleItem): number {
@@ -276,7 +287,7 @@ function computeSampleIssues(
 ): SampleIssueBadge[] {
   const badges: SampleIssueBadge[] = [];
   if (ctx.split === "raw" && ctx.overlapRows.has(item.row_index)) {
-    badges.push({ label: "重叠", tone: "bad", title: "与验证或测试集存在泄漏冲突（overlaps.raw_rows）" });
+    badges.push({ label: "重叠", tone: "bad", title: "与验证或测试集存在内容重叠，请查看「重复与防泄漏处理」分页" });
   }
   const trimmedPrompt = item.prompt.trim();
   if (trimmedPrompt && ctx.dupPrompts.has(trimmedPrompt)) {
@@ -313,12 +324,25 @@ function normalizeMessages(messages: readonly DataSampleMessage[]): DataSampleMe
 
 function formatLeakageSummary(leakage: LeakageReport | null): string | null {
   if (!leakage) return null;
+  const parts: string[] = [];
   if (leakage.missing_splits.length > 0) {
-    return `缺少分片：${leakage.missing_splits.join(" / ")}`;
+    parts.push(`缺少分片：${leakage.missing_splits.join(" / ")}`);
   }
   const count = leakage.overlaps.length;
-  if (count > 0) return `检测到 ${count} 条跨分片重叠`;
-  return leakage.ok ? "防泄漏审计通过（0 条重叠）" : (leakage.reasons[0] ?? "防泄漏审计未通过");
+  if (count > 0) {
+    const capNote = count >= LEAKAGE_OVERLAP_CAP
+      ? `（明细最多显示 ${LEAKAGE_OVERLAP_CAP} 条，实际可能更多）`
+      : "";
+    parts.push(`检测到 ${count} 条跨分片重叠${capNote}`);
+  }
+  if (!leakage.ok) {
+    const reasonsText = leakage.reasons.filter((reason) => reason.trim() !== "").join("；");
+    if (reasonsText) parts.push(reasonsText);
+    else if (parts.length === 0) parts.push("防泄漏审计未通过");
+  } else if (parts.length === 0) {
+    parts.push("防泄漏审计通过（0 条重叠）");
+  }
+  return parts.join("；");
 }
 
 function buildMutationNotice(
@@ -338,8 +362,29 @@ function buildMutationNotice(
       title: `${title}（原数据已保存，重建未完成）`,
       detail: fullDetail,
       snapshot: res.snapshot,
+      leakageSummary,
       warning: res.profile_warning,
       rebuildError: `码 ${res.rebuild_error.code}：${res.rebuild_error.message}${hintPart}`,
+    };
+  }
+  if (!res.rebuilt && !res.rebuild_error) {
+    return {
+      kind: "warn",
+      title: `${title}（原数据已保存，重建与审计已跳过）`,
+      detail: `${fullDetail} 未执行阶段 2 重建与 R2 防泄漏审计（例如当前不足 ${MIN_SPLIT_ROWS} 条样本），validated/ 分片暂未更新。`,
+      snapshot: res.snapshot,
+      leakageSummary,
+      warning: res.profile_warning,
+    };
+  }
+  if (res.leakage && !res.leakage.ok) {
+    return {
+      kind: "warn",
+      title: `${title}（防泄漏审计未通过）`,
+      detail: fullDetail,
+      snapshot: res.snapshot,
+      leakageSummary,
+      warning: res.profile_warning,
     };
   }
   if (res.profile_warning) {
@@ -348,11 +393,29 @@ function buildMutationNotice(
   return { kind: "ok", title, detail: fullDetail, snapshot: res.snapshot, leakageSummary };
 }
 
+function buildTutorialNotice(res: { status: string; rows: number; bad_rows: number; replayed: boolean; snapshot: string | null }): MutationNoticeState {
+  const isDup = res.status === "duplicate";
+  return {
+    kind: isDup ? "info" : "ok",
+    title: isDup ? "内置客服样例已存在（未重复写入）" : "已加载内置客服样例",
+    detail: `当前导入 ${res.rows} 条有效样本，坏行 ${res.bad_rows} 条${res.replayed ? "（幂等重放）" : ""}。`,
+    snapshot: res.snapshot,
+  };
+}
+
+function buildDedupeNotice(res: DataDedupeResult): MutationNoticeState {
+  const noOp = res.removed_count === 0;
+  const detail = noOp
+    ? `未发现需要合并的重复或近似重复簇（保留 ${res.kept_rows.length} 条），未修改原数据。`
+    : `合并 ${res.cluster_count} 个重复簇，移除 ${res.removed_count} 条，保留 ${res.kept_rows.length} 条。`;
+  return buildMutationNotice("全局 R2 自动去重完成", res, detail, noOp);
+}
+
 function fallbackImportRejects(reports: Reports | null): ImportRejectedSample[] {
   const raw = reports?.import_report?.rejected_samples;
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((entry) => {
-    const obj = asObj(entry);
+    const obj = asObject(entry);
     if (!obj) return [];
     const line = asNum(obj.line) ?? 0;
     const reason = asStr(obj.reason) ?? "";
@@ -372,39 +435,33 @@ function useKeyRef() {
   const clear = useCallback((): void => {
     ref.current = null;
   }, []);
-  return { obtain, clear };
+  return useMemo(() => ({ obtain, clear }), [obtain, clear]);
 }
 
-function useWorkbenchOverview(params: {
-  name: string;
-  token: string;
-  tick: number;
-  onErrorRef: RefBox<((caught: unknown) => void) | undefined>;
-  mountedRef: RefBox<boolean>;
-}) {
-  const { name, token, tick, onErrorRef, mountedRef } = params;
+type EpochLoaderParams<T> = {
+  enabled: boolean;
+  trigger: string;
+  fetcher: () => Promise<T>;
+  onErrorRef: RefObject<((caught: unknown) => void) | undefined>;
+  mountedRef: RefObject<boolean>;
+};
+
+function useEpochLoader<T>(params: EpochLoaderParams<T>) {
+  const { enabled, trigger, fetcher, onErrorRef, mountedRef } = params;
   const epochRef = useRef(0);
-  const [reports, setReports] = useState<Reports | null>(null);
-  const [rejects, setRejects] = useState<DataRejectsReport | null>(null);
-  const [overlaps, setOverlaps] = useState<DataOverlapsReport | null>(null);
+  const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
   const reload = useCallback(async () => {
-    if (!name) return;
+    if (!enabled) return;
     const epoch = (epochRef.current += 1);
     setLoading(true);
     setError(null);
     try {
-      const [rep, rej, ov] = await Promise.all([
-        fetchReports(name, token),
-        fetchDataRejects(name, token, REJECTS_LIMIT),
-        fetchDataOverlaps(name, token, OVERLAPS_LIMIT),
-      ]);
+      const next = await fetcher();
       if (!mountedRef.current || epochRef.current !== epoch) return;
-      setReports(rep);
-      setRejects(rej);
-      setOverlaps(ov);
+      setData(next);
     } catch (caught) {
       if (!mountedRef.current || epochRef.current !== epoch) return;
       setError(caught);
@@ -412,65 +469,89 @@ function useWorkbenchOverview(params: {
     } finally {
       if (mountedRef.current && epochRef.current === epoch) setLoading(false);
     }
-  }, [name, token, mountedRef, onErrorRef]);
+  }, [enabled, fetcher, mountedRef, onErrorRef]);
 
   useEffect(() => {
     void reload();
-  }, [reload, tick]);
+  }, [reload, trigger]);
 
-  return { reports, rejects, overlaps, loading, error, reload };
+  return useMemo(() => ({ data, loading, error, reload }), [data, loading, error, reload]);
+}
+
+type OverviewPayload = {
+  reports: Reports;
+  rejects: DataRejectsReport;
+  overlaps: DataOverlapsReport;
+};
+
+function useWorkbenchOverview(params: {
+  name: string;
+  token: string;
+  trigger: string;
+  onErrorRef: RefObject<((caught: unknown) => void) | undefined>;
+  mountedRef: RefObject<boolean>;
+}) {
+  const { name, token, trigger, onErrorRef, mountedRef } = params;
+  const fetcher = useCallback(async (): Promise<OverviewPayload> => {
+    const [reports, rejects, overlaps] = await Promise.all([
+      fetchReports(name, token),
+      fetchDataRejects(name, token, REJECTS_LIMIT),
+      fetchDataOverlaps(name, token, OVERLAPS_LIMIT),
+    ]);
+    return { reports, rejects, overlaps };
+  }, [name, token]);
+  const state = useEpochLoader({ enabled: Boolean(name), trigger, fetcher, onErrorRef, mountedRef });
+  return useMemo(() => ({
+    reports: state.data?.reports ?? null,
+    rejects: state.data?.rejects ?? null,
+    overlaps: state.data?.overlaps ?? null,
+    loading: state.loading,
+    error: state.error,
+    reload: state.reload,
+  }), [state]);
 }
 
 function useSamplesLoader(params: {
   name: string;
   token: string;
-  tick: number;
+  trigger: string;
   split: DataSampleSplit;
   offset: number;
   query: string;
-  onErrorRef: RefBox<((caught: unknown) => void) | undefined>;
-  mountedRef: RefBox<boolean>;
+  onErrorRef: RefObject<((caught: unknown) => void) | undefined>;
+  mountedRef: RefObject<boolean>;
 }) {
-  const { name, token, tick, split, offset, query, onErrorRef, mountedRef } = params;
-  const epochRef = useRef(0);
-  const [page, setPage] = useState<DataSamplesPage | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<unknown>(null);
+  const { name, token, trigger, split, offset, query, onErrorRef, mountedRef } = params;
+  const fetcher = useCallback(
+    () => fetchDataSamples(name, token, { split, offset, limit: PAGE_LIMIT, query }),
+    [name, token, split, offset, query],
+  );
+  return useEpochLoader({ enabled: Boolean(name), trigger, fetcher, onErrorRef, mountedRef });
+}
 
-  const reload = useCallback(async () => {
-    if (!name) return;
-    const epoch = (epochRef.current += 1);
-    setLoading(true);
-    setError(null);
-    try {
-      const next = await fetchDataSamples(name, token, { split, offset, limit: PAGE_LIMIT, query });
-      if (!mountedRef.current || epochRef.current !== epoch) return;
-      setPage(next);
-    } catch (caught) {
-      if (!mountedRef.current || epochRef.current !== epoch) return;
-      setError(caught);
-      onErrorRef.current?.(caught);
-    } finally {
-      if (mountedRef.current && epochRef.current === epoch) setLoading(false);
-    }
-  }, [name, token, split, offset, query, mountedRef, onErrorRef]);
-
-  useEffect(() => {
-    void reload();
-  }, [reload, tick]);
-
-  return { page, loading, error, reload };
+function forwardActionError(
+  caught: unknown,
+  mounted: boolean,
+  onError: ((err: unknown) => void) | undefined,
+): void {
+  if (mounted || (caught instanceof ApiError && caught.status === 401)) {
+    onError?.(caught);
+  }
 }
 
 function useActionRunner(params: {
   name: string;
-  mountedRef: RefBox<boolean>;
-  onErrorRef: RefBox<((caught: unknown) => void) | undefined>;
+  mountedRef: RefObject<boolean>;
+  onErrorRef: RefObject<((caught: unknown) => void) | undefined>;
 }) {
   const { name, mountedRef, onErrorRef } = params;
   const busyRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<unknown>(null);
+
+  const clearActionError = useCallback(() => {
+    setActionError(null);
+  }, []);
 
   const runAction = useCallback(
     async <T,>(task: () => Promise<T>, onOk: (result: T) => Promise<void>): Promise<boolean> => {
@@ -485,7 +566,7 @@ function useActionRunner(params: {
         return true;
       } catch (caught) {
         if (mountedRef.current) setActionError(caught);
-        onErrorRef.current?.(caught);
+        forwardActionError(caught, mountedRef.current, onErrorRef.current);
         return false;
       } finally {
         busyRef.current = false;
@@ -495,52 +576,40 @@ function useActionRunner(params: {
     [name, mountedRef, onErrorRef],
   );
 
-  return { busy, actionError, setActionError, runAction };
+  return useMemo(
+    () => ({ busy, actionError, setActionError, clearActionError, runAction }),
+    [busy, actionError, clearActionError, runAction],
+  );
 }
 
 function useTemplateDownloader(params: {
   token: string;
-  mountedRef: RefBox<boolean>;
-  onErrorRef: RefBox<((caught: unknown) => void) | undefined>;
+  mountedRef: RefObject<boolean>;
+  onErrorRef: RefObject<((caught: unknown) => void) | undefined>;
   setActionError: (err: unknown) => void;
 }) {
   const { token, mountedRef, onErrorRef, setActionError } = params;
+  const busyRef = useRef(false);
   const [downloadingFmt, setDownloadingFmt] = useState<DataTemplateFormat | null>(null);
   const downloadTemplate = useCallback(
     async (fmt: DataTemplateFormat) => {
-      if (downloadingFmt !== null) return;
+      if (busyRef.current) return;
+      busyRef.current = true;
       setDownloadingFmt(fmt);
       setActionError(null);
       try {
         await downloadDataTemplate(fmt, token);
       } catch (caught) {
         if (mountedRef.current) setActionError(caught);
-        onErrorRef.current?.(caught);
+        forwardActionError(caught, mountedRef.current, onErrorRef.current);
       } finally {
+        busyRef.current = false;
         if (mountedRef.current) setDownloadingFmt(null);
       }
     },
-    [downloadingFmt, token, mountedRef, onErrorRef, setActionError],
+    [token, mountedRef, onErrorRef, setActionError],
   );
-  return { downloadingFmt, downloadTemplate };
-}
-
-function buildTutorialNotice(res: { status: string; rows: number; bad_rows: number; replayed: boolean; snapshot: string | null }): MutationNoticeState {
-  const isDup = res.status === "duplicate";
-  return {
-    kind: isDup ? "info" : "ok",
-    title: isDup ? "内置客服样例已存在（未重复写入）" : "已加载内置客服样例",
-    detail: `当前导入 ${res.rows} 条有效样本，坏行 ${res.bad_rows} 条${res.replayed ? "（幂等重放）" : ""}。`,
-    snapshot: res.snapshot,
-  };
-}
-
-function buildDedupeNotice(res: DataDedupeResult): MutationNoticeState {
-  const noOp = res.removed_count === 0;
-  const detail = noOp
-    ? `未发现需要合并的重复或近似重复簇（保留 ${res.kept_rows.length} 条），未修改原数据。`
-    : `合并 ${res.cluster_count} 个重复簇，移除 ${res.removed_count} 条，保留 ${res.kept_rows.length} 条。`;
-  return buildMutationNotice("全局 R2 自动去重完成", res, detail, noOp);
+  return useMemo(() => ({ downloadingFmt, downloadTemplate }), [downloadingFmt, downloadTemplate]);
 }
 
 function useRowMutations(ctx: {
@@ -574,14 +643,14 @@ function useRowMutations(ctx: {
       },
     );
   }, [name, token, deleteKey, runAction, onSuccess]);
-  return { saveEdit, confirmDelete };
+  return useMemo(() => ({ saveEdit, confirmDelete }), [saveEdit, confirmDelete]);
 }
 
 function useDataLabMutations(params: {
   name: string;
   token: string;
-  mountedRef: RefBox<boolean>;
-  onErrorRef: RefBox<((caught: unknown) => void) | undefined>;
+  mountedRef: RefObject<boolean>;
+  onErrorRef: RefObject<((caught: unknown) => void) | undefined>;
   onSuccess: (notice: MutationNoticeState, nextRows?: number) => Promise<void>;
 }) {
   const { name, token, mountedRef, onErrorRef, onSuccess } = params;
@@ -610,6 +679,7 @@ function useDataLabMutations(params: {
   return {
     busy: runner.busy,
     actionError: runner.actionError,
+    clearActionError: runner.clearActionError,
     downloadingFmt: downloader.downloadingFmt,
     downloadTemplate: downloader.downloadTemplate,
     loadTutorial,
@@ -619,14 +689,47 @@ function useDataLabMutations(params: {
   };
 }
 
+function computeNextOffsetAfterMutation(params: {
+  offset: number;
+  query: string;
+  page: DataSamplesPage | null;
+  nextRows: number | undefined;
+}): number {
+  const { offset, query, page, nextRows } = params;
+  if (offset <= 0 || nextRows === undefined) return offset;
+  if (query !== "" && page && page.offset > 0 && nextRows <= page.offset) {
+    return 0;
+  }
+  if (nextRows <= offset) {
+    return Math.max(0, Math.floor((Math.max(nextRows, 1) - 1) / PAGE_LIMIT) * PAGE_LIMIT);
+  }
+  return offset;
+}
+
+function draftsFromSample(item: DataSampleItem, allocKey: () => number): EditorMessageDraft[] {
+  if (item.messages.length > 0) {
+    return item.messages.map((m) => ({ key: allocKey(), role: m.role, content: m.content }));
+  }
+  return [
+    { key: allocKey(), role: "user", content: item.prompt },
+    { key: allocKey(), role: "assistant", content: "" },
+  ];
+}
+
 function useEditorState() {
+  const nextMsgKeyRef = useRef(1);
   const [selectedRows, setSelectedRows] = useState<number[]>([]);
   const [highlightRow, setHighlightRow] = useState<number | null>(null);
   const [editingRow, setEditingRow] = useState<number | null>(null);
-  const [editingMessages, setEditingMessages] = useState<DataSampleMessage[]>([]);
+  const [editingMessages, setEditingMessages] = useState<EditorMessageDraft[]>([]);
   const [editorError, setEditorError] = useState<string | null>(null);
   const [confirmTarget, setConfirmTarget] = useState<ConfirmTarget>(null);
 
+  const allocKey = useCallback((): number => {
+    const id = nextMsgKeyRef.current;
+    nextMsgKeyRef.current += 1;
+    return id;
+  }, []);
   const resetTransient = useCallback(() => {
     setSelectedRows([]);
     setEditingRow(null);
@@ -634,38 +737,25 @@ function useEditorState() {
     setEditorError(null);
     setConfirmTarget(null);
   }, []);
-
   const toggleRow = useCallback((rowIndex: number) => {
     setSelectedRows((prev) =>
       prev.includes(rowIndex) ? prev.filter((id) => id !== rowIndex) : [...prev, rowIndex],
     );
   }, []);
-
   const startEdit = useCallback((item: DataSampleItem) => {
     setConfirmTarget(null);
     setEditorError(null);
     setEditingRow(item.row_index);
-    setEditingMessages(
-      item.messages.length > 0
-        ? item.messages.map((m) => ({ role: m.role, content: m.content }))
-        : [{ role: "user", content: item.prompt }, { role: "assistant", content: "" }],
-    );
-  }, []);
+    setEditingMessages(draftsFromSample(item, allocKey));
+  }, [allocKey]);
+  const addMessage = useCallback(() => {
+    setEditingMessages((prev) => [...prev, { key: allocKey(), role: "user", content: "" }]);
+  }, [allocKey]);
 
   return {
-    selectedRows,
-    highlightRow,
-    editingRow,
-    editingMessages,
-    editorError,
-    confirmTarget,
-    setHighlightRow,
-    setEditingMessages,
-    setEditorError,
-    setConfirmTarget,
-    resetTransient,
-    toggleRow,
-    startEdit,
+    selectedRows, highlightRow, editingRow, editingMessages, editorError, confirmTarget,
+    setHighlightRow, setEditingMessages, setEditorError, setConfirmTarget,
+    resetTransient, toggleRow, startEdit, addMessage,
   };
 }
 
@@ -765,7 +855,7 @@ function ProfileOverview({ summary }: { summary: ProfileSummary }) {
       <div className="datalab-profile-grid">
         <div className="datalab-stat">
           <div className="datalab-stat-label">有效样本数</div>
-          <div className="datalab-stat-value">{summary.rows}</div>
+          <div className="datalab-stat-value">{fmtNum(summary.rows)}</div>
         </div>
         <div className="datalab-stat">
           <div className="datalab-stat-label">Token p50 / p95 / max</div>
@@ -802,7 +892,7 @@ function ProfileOverview({ summary }: { summary: ProfileSummary }) {
 
 function SampleEditorRow(props: {
   idx: number;
-  msg: DataSampleMessage;
+  msg: EditorMessageDraft;
   busy: boolean;
   canRemove: boolean;
   onUpdate: (patch: Partial<DataSampleMessage>) => void;
@@ -831,15 +921,16 @@ function SampleEditorRow(props: {
 
 function SampleEditorForm(props: {
   rowIndex: number;
-  messages: DataSampleMessage[];
+  messages: EditorMessageDraft[];
   error: string | null;
   busy: boolean;
-  onChange: (next: DataSampleMessage[]) => void;
+  onChange: (next: EditorMessageDraft[]) => void;
+  onAdd: () => void;
   onSave: () => void;
   onCancel: () => void;
 }) {
-  const updateAt = (idx: number, patch: Partial<DataSampleMessage>) => {
-    props.onChange(props.messages.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+  const updateByKey = (key: number, patch: Partial<DataSampleMessage>) => {
+    props.onChange(props.messages.map((item) => (item.key === key ? { ...item, ...patch } : item)));
   };
   return (
     <div className="datalab-editor">
@@ -849,18 +940,18 @@ function SampleEditorForm(props: {
       </div>
       {props.messages.map((msg, idx) => (
         <SampleEditorRow
-          key={idx}
+          key={msg.key}
           idx={idx}
           msg={msg}
           busy={props.busy}
           canRemove={props.messages.length > 1}
-          onUpdate={(patch) => updateAt(idx, patch)}
-          onRemove={() => props.onChange(props.messages.filter((_, i) => i !== idx))}
+          onUpdate={(patch) => updateByKey(msg.key, patch)}
+          onRemove={() => props.onChange(props.messages.filter((item) => item.key !== msg.key))}
         />
       ))}
       {props.error ? <div className="datalab-notice-warn" role="alert">{props.error}</div> : null}
       <div className="datalab-actions">
-        <button type="button" disabled={props.busy} onClick={() => props.onChange([...props.messages, { role: "user", content: "" }])}>
+        <button type="button" disabled={props.busy} onClick={props.onAdd}>
           新增一轮
         </button>
         <button type="button" className="primary-btn" disabled={props.busy} onClick={props.onSave}>
@@ -900,9 +991,9 @@ function InlineConfirmBox(props: {
     <div className="datalab-confirm-box" role="alertdialog" aria-label="确认全局自动去重">
       <strong><AlertTriangleIcon size={15} /> R4 确认：一键自动去重并修复泄漏</strong>
       <div className="muted">
-        将对 <code>raw.jsonl</code> 全局聚类合并完全重复与近似重复样本（并查集 + <code>PromptIndex.match_all</code>）。
+        将对 <code>raw.jsonl</code> 进行全局聚类，自动合并完全重复与近似重复的样本。
         保留优先级：<code>test</code> 集 &gt; <code>valid</code> 集 &gt; 最早的 <code>raw</code> 行；绝不直接修改 <code>validated/test.jsonl</code>。
-        覆盖前会生成不可变 <code>vNNN</code> 快照，随后重建分片并复跑 R2 审计；若去重后不足 3 条将拒绝覆盖。
+        覆盖前会生成不可变 <code>vNNN</code> 快照，随后重建分片并复跑 R2 审计；若去重后不足 {MIN_SPLIT_ROWS} 条将拒绝覆盖。
       </div>
       <div className="datalab-actions">
         <button type="button" className="primary-btn" disabled={props.busy} onClick={props.onConfirm}>
@@ -967,6 +1058,7 @@ function SampleRowItem(props: {
 }) {
   const { item } = props;
   const disabled = props.readonly || props.busy;
+  const deleteReason = props.disableDeleteAll ? "至少需保留 1 条样本，不可删空" : undefined;
   return (
     <tr className={props.highlighted ? "datalab-row-highlight" : undefined}>
       <td>
@@ -982,7 +1074,8 @@ function SampleRowItem(props: {
             type="button"
             className="datalab-btn-danger"
             disabled={disabled || props.disableDeleteAll}
-            title={props.disableDeleteAll ? "至少需保留 1 条样本，不可删空" : undefined}
+            title={deleteReason}
+            aria-label={deleteReason ? `无法删除第 ${item.row_index} 行：${deleteReason}` : `删除第 ${item.row_index} 行`}
             onClick={() => props.onDelete(item.row_index)}
           >
             <TrashIcon size={13} /> 删除
@@ -1021,6 +1114,7 @@ function SamplesToolbar(props: {
   onBatchDelete: () => void;
 }) {
   const readonly = props.split !== "raw";
+  const batchReason = props.deleteAllBlocked ? "不能删除全部样本，至少保留 1 条" : undefined;
   return (
     <div className="datalab-toolbar">
       <SplitPills split={props.split} onSplitChange={props.onSplitChange} />
@@ -1032,7 +1126,8 @@ function SamplesToolbar(props: {
           type="button"
           className="datalab-btn-danger"
           disabled={readonly || props.busy || props.selectedCount === 0 || props.deleteAllBlocked}
-          title={props.deleteAllBlocked ? "不能删除全部样本，至少保留 1 条" : undefined}
+          title={batchReason}
+          aria-label={batchReason ? `无法批量删除：${batchReason}` : `批量删除已选 ${props.selectedCount} 条`}
           onClick={props.onBatchDelete}
         >
           <TrashIcon size={13} /> 批量删除（{props.selectedCount}）
@@ -1063,7 +1158,7 @@ function PaginationBar(props: { offset: number; total: number; shown: number; on
 function SamplesTableCard(props: {
   page: DataSamplesPage;
   split: DataSampleSplit;
-  rawTotalRows: number;
+  rawTotalRows: number | null;
   selectedRows: number[];
   highlightRow: number | null;
   issueCtx: { minChars: number; maxChars: number; overlapRows: Set<number> };
@@ -1076,6 +1171,7 @@ function SamplesTableCard(props: {
   const readonly = props.split !== "raw" || props.page.readonly;
   const dupPrompts = useMemo(() => collectPageDuplicates(props.page.items), [props.page.items]);
   const selectedSet = useMemo(() => new Set(props.selectedRows), [props.selectedRows]);
+  const disableDeleteAll = props.rawTotalRows !== null && props.rawTotalRows <= 1;
   if (props.page.items.length === 0) {
     return <div className="datalab-empty">当前筛选条件下暂无样本。{props.split !== "raw" ? "请先完成数据构建以生成分片。" : ""}</div>;
   }
@@ -1094,7 +1190,7 @@ function SamplesTableCard(props: {
                 highlighted={props.highlightRow === item.row_index && props.split === "raw"}
                 issues={computeSampleIssues(item, { split: props.split, ...props.issueCtx, dupPrompts })}
                 busy={props.busy}
-                disableDeleteAll={props.rawTotalRows <= 1}
+                disableDeleteAll={disableDeleteAll}
                 onToggle={props.onToggleRow}
                 onEdit={props.onEdit}
                 onDelete={props.onDelete}
@@ -1147,15 +1243,18 @@ function RejectsTable(props: {
 function RejectsSection(props: { rejects: DataRejectsReport | null; reports: Reports | null; loading: boolean }) {
   if (props.loading && !props.rejects) return <div className="datalab-empty">正在读取坏行记录…</div>;
   const importSamples = props.rejects ? props.rejects.import_rejected_samples : fallbackImportRejects(props.reports);
+  const importTotal = props.rejects?.import_rejected_count
+    ?? asNum(props.reports?.import_report?.rejected)
+    ?? importSamples.length;
   const importRows = importSamples.map((item) => ({ line: item.line, reason: item.reason, raw: item.raw ?? "" }));
   const buildRows = (props.rejects?.build_rejects ?? []).map((item) => ({
     line: asNum(item.line) ?? 0,
     reason: asStr(item.reason) ?? "",
-    raw: asStr(item.raw) ?? JSON.stringify(item),
+    raw: asStr(item.raw) ?? (item.row !== undefined ? JSON.stringify(item.row) : JSON.stringify(item)),
   }));
   return (
     <div className="datalab-section">
-      <RejectsTable title="导入阶段坏行（import.json）" totalCount={props.rejects?.import_rejected_count ?? importSamples.length} rows={importRows} />
+      <RejectsTable title="导入阶段坏行（import.json）" totalCount={importTotal} rows={importRows} />
       <RejectsTable title="构建阶段坏行（rejects.jsonl）" totalCount={props.rejects?.build_rejects_count ?? buildRows.length} rows={buildRows} />
     </div>
   );
@@ -1205,7 +1304,7 @@ function OverlapsTable(props: { overlaps: DataOverlapsReport; onJumpRawRow: (row
 
 function OverlapsSection(props: {
   overlaps: DataOverlapsReport | null;
-  liveRows: number;
+  liveRows: number | null;
   loading: boolean;
   busy: boolean;
   confirmTarget: ConfirmTarget;
@@ -1214,16 +1313,21 @@ function OverlapsSection(props: {
   onCancelConfirm: () => void;
   onJumpRawRow: (rowIndex: number) => void;
 }) {
-  const tooFewRows = props.liveRows < MIN_SPLIT_ROWS;
+  const tooFewRows = props.liveRows !== null && props.liveRows < MIN_SPLIT_ROWS;
+  const dedupeReason = tooFewRows ? `当前有效样本不足 ${MIN_SPLIT_ROWS} 条，暂无法执行去重重建` : undefined;
   return (
     <div className="datalab-section">
       <div className="datalab-toolbar">
-        <span className="muted">点击「第 N 行」可跳转至 raw 分片对应样本（1-based）；分片下标标记为 0-based，仅作定位参考。</span>
+        <span className="muted">
+          点击「第 N 行」可跳转至 raw 分片对应样本（1-based）；分片下标标记为 0-based，仅作定位参考。
+          {dedupeReason ? ` ${dedupeReason}。` : ""}
+        </span>
         <button
           type="button"
           className="primary-btn"
           disabled={props.busy || tooFewRows}
-          title={tooFewRows ? "有效样本不足 3 条，暂无法执行去重重建" : undefined}
+          title={dedupeReason}
+          aria-label={dedupeReason ? `无法自动去重：${dedupeReason}` : "一键自动去重并修复泄漏"}
           onClick={props.onOpenDedupeConfirm}
         >
           一键自动去重并修复泄漏
@@ -1243,15 +1347,20 @@ function OverlapsSection(props: {
   );
 }
 
+function isDeleteAllBlocked(rawTotalRows: number | null, count: number): boolean {
+  return rawTotalRows !== null && count > 0 && count >= rawTotalRows;
+}
+
 function SamplesTabView(props: {
   samplesState: { page: DataSamplesPage | null; loading: boolean; error: unknown };
-  view: { split: DataSampleSplit; queryInput: string; selectedRows: number[]; highlightRow: number | null; editingRow: number | null; editingMessages: DataSampleMessage[]; editorError: string | null; confirmTarget: ConfirmTarget; busy: boolean };
+  view: { split: DataSampleSplit; queryInput: string; selectedRows: number[]; highlightRow: number | null; editingRow: number | null; editingMessages: EditorMessageDraft[]; editorError: string | null; confirmTarget: ConfirmTarget; busy: boolean };
   summary: ProfileSummary;
+  rawTotalRows: number | null;
   overlapRows: Set<number>;
   handlers: SampleTabHandlers;
 }) {
   const { handlers, samplesState, view } = props;
-  const deleteAllBlocked = view.selectedRows.length > 0 && view.selectedRows.length >= props.summary.rows;
+  const deleteAllBlocked = isDeleteAllBlocked(props.rawTotalRows, view.selectedRows.length);
   return (
     <div className="datalab-section">
       <SamplesToolbar
@@ -1268,7 +1377,7 @@ function SamplesTabView(props: {
       />
       {deleteAllBlocked && view.split === "raw" ? <div className="datalab-notice-warn">已选中全部样本，不允许删空数据集，请至少取消勾选 1 条。</div> : null}
       {view.editingRow !== null && view.split === "raw" ? (
-        <SampleEditorForm rowIndex={view.editingRow} messages={view.editingMessages} error={view.editorError} busy={view.busy} onChange={handlers.onEditorChange} onSave={handlers.onEditorSave} onCancel={handlers.onEditorCancel} />
+        <SampleEditorForm rowIndex={view.editingRow} messages={view.editingMessages} error={view.editorError} busy={view.busy} onChange={handlers.onEditorChange} onAdd={handlers.onEditorAdd} onSave={handlers.onEditorSave} onCancel={handlers.onEditorCancel} />
       ) : null}
       {view.confirmTarget?.kind === "delete" && view.split === "raw" ? (
         <InlineConfirmBox target={view.confirmTarget} busy={view.busy} onConfirm={handlers.onConfirmAction} onCancel={handlers.onCancelConfirm} />
@@ -1278,7 +1387,7 @@ function SamplesTabView(props: {
         <SamplesTableCard
           page={samplesState.page}
           split={view.split}
-          rawTotalRows={props.summary.rows}
+          rawTotalRows={props.rawTotalRows}
           selectedRows={view.selectedRows}
           highlightRow={view.highlightRow}
           issueCtx={{ minChars: props.summary.minChars, maxChars: props.summary.maxChars, overlapRows: props.overlapRows }}
@@ -1302,7 +1411,16 @@ function DataLabTabs(props: { activeTab: WorkbenchTab; rejectsCount: number; ove
   return (
     <div className="datalab-tabs" role="tablist" aria-label="数据工作台分页">
       {tabs.map((tab) => (
-        <button key={tab.id} type="button" role="tab" aria-selected={props.activeTab === tab.id} className={`datalab-tab${props.activeTab === tab.id ? " active" : ""}`} onClick={() => props.onSelect(tab.id)}>
+        <button
+          key={tab.id}
+          id={`datalab-tab-${tab.id}`}
+          type="button"
+          role="tab"
+          aria-selected={props.activeTab === tab.id}
+          aria-controls={`datalab-panel-${tab.id}`}
+          className={`datalab-tab${props.activeTab === tab.id ? " active" : ""}`}
+          onClick={() => props.onSelect(tab.id)}
+        >
           {tab.label}
         </button>
       ))}
@@ -1310,10 +1428,25 @@ function DataLabTabs(props: { activeTab: WorkbenchTab; rejectsCount: number; ove
   );
 }
 
-function useDataLabController({ name, token, tick, onDataChanged, onError }: DataLabPanelProps) {
+function useControllerRefs(
+  onError: DataLabPanelProps["onError"],
+  onDataChanged: DataLabPanelProps["onDataChanged"],
+) {
   const mountedRef = useRef(true);
   const onErrorRef = useRef(onError);
   const onDataChangedRef = useRef(onDataChanged);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  useEffect(() => { onErrorRef.current = onError; }, [onError]);
+  useEffect(() => { onDataChangedRef.current = onDataChanged; }, [onDataChanged]);
+  return { mountedRef, onErrorRef, onDataChangedRef };
+}
+
+function useDataLabController({ name, token, tick, onDataChanged, onError }: DataLabPanelProps) {
+  const { mountedRef, onErrorRef, onDataChangedRef } = useControllerRefs(onError, onDataChanged);
+  const [localTick, setLocalTick] = useState(0);
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("samples");
   const [split, setSplit] = useState<DataSampleSplit>("raw");
   const [offset, setOffset] = useState(0);
@@ -1323,66 +1456,81 @@ function useDataLabController({ name, token, tick, onDataChanged, onError }: Dat
   const editor = useEditorState();
   const { resetTransient } = editor;
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-  useEffect(() => { onErrorRef.current = onError; }, [onError]);
-  useEffect(() => { onDataChangedRef.current = onDataChanged; }, [onDataChanged]);
   useEffect(() => { resetTransient(); }, [split, offset, query, resetTransient]);
+  const trigger = `${tick}:${localTick}`;
+  const overview = useWorkbenchOverview({ name, token, trigger, onErrorRef, mountedRef });
+  const samples = useSamplesLoader({ name, token, trigger, split, offset, query, onErrorRef, mountedRef });
+  const bumpLocalTick = useCallback(() => { setLocalTick((prev) => prev + 1); }, []);
 
-  const overview = useWorkbenchOverview({ name, token, tick, onErrorRef, mountedRef });
-  const samples = useSamplesLoader({ name, token, tick, split, offset, query, onErrorRef, mountedRef });
-  const { reload: reloadOverview } = overview;
-  const { reload: reloadSamples } = samples;
+  useEffect(() => {
+    const pg = samples.data;
+    if (!pg || samples.loading || pg.split !== split || pg.query !== query || pg.offset !== offset) return;
+    if (pg.items.length === 0 && pg.total > 0 && offset > 0) {
+      setOffset(Math.floor((pg.total - 1) / PAGE_LIMIT) * PAGE_LIMIT);
+    }
+  }, [samples.data, samples.loading, split, query, offset]);
 
   const onSuccess = useCallback(async (nextNotice: MutationNoticeState, nextRows?: number) => {
     setNotice(nextNotice);
     resetTransient();
-    if (nextRows !== undefined && nextRows <= offset && offset > 0) {
-      setOffset(Math.max(0, Math.floor((Math.max(nextRows, 1) - 1) / PAGE_LIMIT) * PAGE_LIMIT));
-    }
-    await Promise.all([reloadOverview(), reloadSamples()]);
+    const nextOffset = computeNextOffsetAfterMutation({ offset, query, page: samples.data, nextRows });
+    if (nextOffset !== offset) setOffset(nextOffset);
+    setLocalTick((prev) => prev + 1);
+    // DataLabPanel self-refreshes via localTick so offset changes never trigger stale imperative reloads;
+    // when parent onDataChanged synchronously bumps tick, React batches both into one fetch per loader.
     onDataChangedRef.current?.();
-  }, [offset, resetTransient, reloadOverview, reloadSamples]);
+  }, [offset, query, samples.data, resetTransient, onDataChangedRef]);
 
   const mutations = useDataLabMutations({ name, token, mountedRef, onErrorRef, onSuccess });
-  return { activeTab, setActiveTab, split, setSplit, offset, setOffset, queryInput, setQueryInput, setQuery, notice, setNotice, editor, overview, samples, mutations };
+  return {
+    activeTab, setActiveTab, split, setSplit, offset, setOffset,
+    queryInput, setQueryInput, query, setQuery, notice, setNotice,
+    bumpLocalTick, editor, overview, samples, mutations,
+  };
 }
 
-function buildSampleHandlers(ctrl: ReturnType<typeof useDataLabController>): SampleTabHandlers {
-  const { split, setSplit, setOffset, queryInput, setQueryInput, setQuery, editor, mutations } = ctrl;
+function buildSampleHandlers(
+  ctrl: ReturnType<typeof useDataLabController>,
+  rawTotalRows: number | null,
+): SampleTabHandlers {
+  const { split, setSplit, setOffset, queryInput, setQueryInput, setQuery, editor, mutations, samples } = ctrl;
+  const writeBlocked = split !== "raw" || (samples.data?.split === split && samples.data.readonly);
   const handleSaveEdit = () => {
-    if (editor.editingRow === null || split !== "raw") return;
+    if (editor.editingRow === null || writeBlocked) return;
     const err = validateEditorMessages(editor.editingMessages);
-    if (err) {
-      editor.setEditorError(err);
-      return;
-    }
+    if (err) { editor.setEditorError(err); return; }
     editor.setEditorError(null);
     void mutations.saveEdit(editor.editingRow, editor.editingMessages);
   };
   const handleConfirm = () => {
     if (!editor.confirmTarget) return;
     if (editor.confirmTarget.kind === "delete") {
-      if (split === "raw") void mutations.confirmDelete(editor.confirmTarget.rows);
+      if (!writeBlocked && !isDeleteAllBlocked(rawTotalRows, editor.confirmTarget.rows.length)) {
+        void mutations.confirmDelete(editor.confirmTarget.rows);
+      }
       return;
     }
     void mutations.confirmDedupe();
   };
   return {
-    onSplitChange: (next) => { setSplit(next); setOffset(0); editor.setHighlightRow(null); },
+    onSplitChange: (next) => { mutations.clearActionError(); setSplit(next); setOffset(0); editor.setHighlightRow(null); },
     onQueryInputChange: setQueryInput,
-    onSearchSubmit: () => { setOffset(0); setQuery(queryInput.trim()); editor.setHighlightRow(null); },
-    onSearchClear: () => { setQueryInput(""); setQuery(""); setOffset(0); editor.setHighlightRow(null); },
-    onBatchDelete: () => { if (split === "raw") editor.setConfirmTarget({ kind: "delete", rows: [...editor.selectedRows].sort((a, b) => a - b) }); },
-    onToggleRow: editor.toggleRow,
-    onStartEdit: (item) => { if (split === "raw") editor.startEdit(item); },
-    onRequestDelete: (rowNo) => { if (split === "raw") editor.setConfirmTarget({ kind: "delete", rows: [rowNo] }); },
+    onSearchSubmit: () => { mutations.clearActionError(); setOffset(0); setQuery(queryInput.trim()); editor.setHighlightRow(null); },
+    onSearchClear: () => { mutations.clearActionError(); setQueryInput(""); setQuery(""); setOffset(0); editor.setHighlightRow(null); },
+    onBatchDelete: () => {
+      if (writeBlocked || editor.selectedRows.length === 0 || isDeleteAllBlocked(rawTotalRows, editor.selectedRows.length)) return;
+      editor.setConfirmTarget({ kind: "delete", rows: [...editor.selectedRows].sort((a, b) => a - b) });
+    },
+    onToggleRow: (rowNo) => { if (!writeBlocked) editor.toggleRow(rowNo); },
+    onStartEdit: (item) => { if (!writeBlocked) editor.startEdit(item); },
+    onRequestDelete: (rowNo) => {
+      if (!writeBlocked && !(rawTotalRows !== null && rawTotalRows <= 1)) {
+        editor.setConfirmTarget({ kind: "delete", rows: [rowNo] });
+      }
+    },
     onPageChange: (nextOffset) => { setOffset(nextOffset); editor.setHighlightRow(null); },
     onEditorChange: editor.setEditingMessages,
+    onEditorAdd: editor.addMessage,
     onEditorSave: handleSaveEdit,
     onEditorCancel: editor.resetTransient,
     onConfirmAction: handleConfirm,
@@ -1393,28 +1541,27 @@ function buildSampleHandlers(ctrl: ReturnType<typeof useDataLabController>): Sam
 function DataLabTabBody(props: {
   ctrl: ReturnType<typeof useDataLabController>;
   summary: ProfileSummary;
+  rawTotalRows: number | null;
+  visiblePage: DataSamplesPage | null;
   overlapRows: Set<number>;
   onJumpRawRow: (rowNo: number) => void;
 }) {
-  const { ctrl, summary, overlapRows } = props;
-  if (ctrl.activeTab === "samples") {
-    return (
-      <SamplesTabView
-        samplesState={{ page: ctrl.samples.page, loading: ctrl.samples.loading, error: ctrl.samples.error }}
-        view={{ split: ctrl.split, queryInput: ctrl.queryInput, selectedRows: ctrl.editor.selectedRows, highlightRow: ctrl.editor.highlightRow, editingRow: ctrl.editor.editingRow, editingMessages: ctrl.editor.editingMessages, editorError: ctrl.editor.editorError, confirmTarget: ctrl.editor.confirmTarget, busy: ctrl.mutations.busy }}
-        summary={summary}
-        overlapRows={overlapRows}
-        handlers={buildSampleHandlers(ctrl)}
-      />
-    );
-  }
-  if (ctrl.activeTab === "rejects") {
-    return <RejectsSection rejects={ctrl.overview.rejects} reports={ctrl.overview.reports} loading={ctrl.overview.loading} />;
-  }
-  return (
+  const { ctrl, summary, rawTotalRows, visiblePage, overlapRows } = props;
+  const content = ctrl.activeTab === "samples" ? (
+    <SamplesTabView
+      samplesState={{ page: visiblePage, loading: ctrl.samples.loading, error: ctrl.samples.error }}
+      view={{ split: ctrl.split, queryInput: ctrl.queryInput, selectedRows: ctrl.editor.selectedRows, highlightRow: ctrl.editor.highlightRow, editingRow: ctrl.editor.editingRow, editingMessages: ctrl.editor.editingMessages, editorError: ctrl.editor.editorError, confirmTarget: ctrl.editor.confirmTarget, busy: ctrl.mutations.busy }}
+      summary={summary}
+      rawTotalRows={rawTotalRows}
+      overlapRows={overlapRows}
+      handlers={buildSampleHandlers(ctrl, rawTotalRows)}
+    />
+  ) : ctrl.activeTab === "rejects" ? (
+    <RejectsSection rejects={ctrl.overview.rejects} reports={ctrl.overview.reports} loading={ctrl.overview.loading} />
+  ) : (
     <OverlapsSection
       overlaps={ctrl.overview.overlaps}
-      liveRows={summary.rows}
+      liveRows={rawTotalRows}
       loading={ctrl.overview.loading}
       busy={ctrl.mutations.busy}
       confirmTarget={ctrl.editor.confirmTarget}
@@ -1424,24 +1571,55 @@ function DataLabTabBody(props: {
       onJumpRawRow={props.onJumpRawRow}
     />
   );
+  return (
+    <div role="tabpanel" id={`datalab-panel-${ctrl.activeTab}`} aria-labelledby={`datalab-tab-${ctrl.activeTab}`}>
+      {content}
+    </div>
+  );
+}
+
+function performJumpRawRow(
+  ctrl: ReturnType<typeof useDataLabController>,
+  rowNo: number,
+  rawTotalRows: number | null,
+): void {
+  if (rowNo < 1) return;
+  if (rawTotalRows !== null && rowNo > rawTotalRows) {
+    ctrl.setNotice({
+      kind: "warn",
+      title: `无法定位第 ${rowNo} 行样本`,
+      detail: `当前原始数据集共 ${rawTotalRows} 行，冲突记录引用的行号已超出范围，请先刷新数据后再查看。`,
+    });
+    return;
+  }
+  ctrl.setActiveTab("samples");
+  ctrl.editor.resetTransient();
+  ctrl.mutations.clearActionError();
+  ctrl.setSplit("raw");
+  ctrl.setQueryInput("");
+  ctrl.setQuery("");
+  ctrl.setOffset(Math.floor((rowNo - 1) / PAGE_LIMIT) * PAGE_LIMIT);
+  ctrl.editor.setHighlightRow(rowNo);
 }
 
 function DataLabPanelInner(props: DataLabPanelProps) {
   const ctrl = useDataLabController(props);
   const summary = useMemo(() => computeProfileSummary(ctrl.overview.reports), [ctrl.overview.reports]);
   const overlapRows = useMemo(() => collectOverlapRawRows(ctrl.overview.overlaps), [ctrl.overview.overlaps]);
+  const visiblePage = ctrl.samples.data && ctrl.samples.data.split === ctrl.split ? ctrl.samples.data : null;
+  const rawTotalRows = useMemo(
+    () => resolveRawTotalRows(ctrl.overview.reports, visiblePage, { split: ctrl.split, query: ctrl.query }),
+    [ctrl.overview.reports, visiblePage, ctrl.split, ctrl.query],
+  );
   const totalRejects = ctrl.overview.rejects
     ? ctrl.overview.rejects.import_rejected_count + ctrl.overview.rejects.build_rejects_count
     : summary.rejectsCount;
-  const selectTab = (tab: WorkbenchTab) => { ctrl.setActiveTab(tab); ctrl.editor.setConfirmTarget(null); };
-  const jumpRawRow = (rowNo: number) => {
-    selectTab("samples");
-    ctrl.setSplit("raw");
-    ctrl.setQueryInput("");
-    ctrl.setQuery("");
-    ctrl.setOffset(Math.floor(Math.max(rowNo - 1, 0) / PAGE_LIMIT) * PAGE_LIMIT);
-    ctrl.editor.setHighlightRow(rowNo);
+  const selectTab = (tab: WorkbenchTab) => {
+    ctrl.setActiveTab(tab);
+    ctrl.editor.resetTransient();
+    ctrl.mutations.clearActionError();
   };
+  const jumpRawRow = (rowNo: number) => { performJumpRawRow(ctrl, rowNo, rawTotalRows); };
   return (
     <section className="datalab-panel" aria-label="交互式数据工作台">
       <DataLabHeaderStrip
@@ -1450,14 +1628,14 @@ function DataLabPanelInner(props: DataLabPanelProps) {
         busy={ctrl.mutations.busy || ctrl.overview.loading}
         onDownload={(fmt) => { void ctrl.mutations.downloadTemplate(fmt); }}
         onLoadTutorial={() => { void ctrl.mutations.loadTutorial(); }}
-        onRefresh={() => { void Promise.all([ctrl.overview.reload(), ctrl.samples.reload()]); }}
+        onRefresh={() => { ctrl.mutations.clearActionError(); ctrl.bumpLocalTick(); }}
       />
       {ctrl.mutations.actionError ? <FriendlyErrorBanner error={ctrl.mutations.actionError} /> : null}
       {ctrl.overview.error ? <FriendlyErrorBanner error={ctrl.overview.error} /> : null}
       {ctrl.notice ? <MutationNoticeBanner notice={ctrl.notice} onDismiss={() => ctrl.setNotice(null)} /> : null}
       <ProfileOverview summary={summary} />
       <DataLabTabs activeTab={ctrl.activeTab} rejectsCount={totalRejects} overlapsCount={ctrl.overview.overlaps?.total ?? 0} onSelect={selectTab} />
-      <DataLabTabBody ctrl={ctrl} summary={summary} overlapRows={overlapRows} onJumpRawRow={jumpRawRow} />
+      <DataLabTabBody ctrl={ctrl} summary={summary} rawTotalRows={rawTotalRows} visiblePage={visiblePage} overlapRows={overlapRows} onJumpRawRow={jumpRawRow} />
     </section>
   );
 }
