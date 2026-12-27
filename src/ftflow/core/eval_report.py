@@ -42,6 +42,8 @@ ANTHROPIC_PROVIDER = "anthropic"
 ANTHROPIC_VERSION = "2023-06-01"
 EVAL_JUDGE_SLOT = "eval_judge"
 WINNER_VALUES = frozenset({"A", "B", "tie"})
+MIN_JUDGE_SCORE = 1.0
+MAX_JUDGE_SCORE = 5.0
 MAX_SEED = 2**31 - 1
 FILE_MODE = 0o644
 
@@ -60,7 +62,7 @@ JUDGE_SYSTEM_PROMPT = (
 )
 
 TAG_PATTERN = re.compile(
-    r"<\s*(/?)\s*(question|reference|candidate_a|candidate_b)\s*>",
+    r"<\s*(/?)\s*(question|reference|candidate_a|candidate_b)\b([^>]*)>",
     re.IGNORECASE,
 )
 
@@ -144,36 +146,47 @@ def _build_metric_entry(
     }
 
 
-def _extract_pairs(evaluation: dict[str, Any]) -> list[_SamplePair]:
+def _build_aligned_pair(idx: int, b_row: Any, f_row: Any) -> _SamplePair | None:
+    if not isinstance(b_row, dict) or not isinstance(f_row, dict):
+        return None
+    b_prompt = str(b_row.get("prompt") or "")
+    f_prompt = str(f_row.get("prompt") or "")
+    b_gold = str(b_row.get("gold") or "")
+    f_gold = str(f_row.get("gold") or "")
+    if b_prompt != f_prompt or b_gold != f_gold:
+        return None
+    raw_turns = f_row.get("turns", b_row.get("turns"))
+    turns = raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) else None
+    return _SamplePair(
+        index=idx,
+        prompt=f_prompt,
+        gold=f_gold,
+        base_answer=str(b_row.get("answer") or ""),
+        finetuned_answer=str(f_row.get("answer") or ""),
+        base_f1=_finite_float(b_row.get("f1")),
+        finetuned_f1=_finite_float(f_row.get("f1")),
+        turns=turns,
+    )
+
+
+def _extract_pairs(evaluation: dict[str, Any]) -> tuple[list[_SamplePair], int]:
     base_sec = evaluation.get("base")
     ft_sec = evaluation.get("finetuned")
     if not isinstance(base_sec, dict) or not isinstance(ft_sec, dict):
-        return []
+        return [], 0
     base_samples = base_sec.get("samples")
     ft_samples = ft_sec.get("samples")
     if not isinstance(base_samples, list) or not isinstance(ft_samples, list):
-        return []
+        return [], 0
+    misaligned = abs(len(base_samples) - len(ft_samples))
     pairs: list[_SamplePair] = []
     for idx, (b_row, f_row) in enumerate(zip(base_samples, ft_samples, strict=False)):
-        if not isinstance(b_row, dict) or not isinstance(f_row, dict):
-            continue
-        raw_turns = f_row.get("turns", b_row.get("turns"))
-        turns = (
-            raw_turns if isinstance(raw_turns, int) and not isinstance(raw_turns, bool) else None
-        )
-        pairs.append(
-            _SamplePair(
-                index=idx,
-                prompt=str(f_row.get("prompt") or b_row.get("prompt") or ""),
-                gold=str(f_row.get("gold") or b_row.get("gold") or ""),
-                base_answer=str(b_row.get("answer") or ""),
-                finetuned_answer=str(f_row.get("answer") or ""),
-                base_f1=_finite_float(b_row.get("f1")),
-                finetuned_f1=_finite_float(f_row.get("f1")),
-                turns=turns,
-            )
-        )
-    return pairs
+        pair = _build_aligned_pair(idx, b_row, f_row)
+        if pair is None:
+            misaligned += 1
+        else:
+            pairs.append(pair)
+    return pairs, misaligned
 
 
 def _rank_f1_samples(pairs: list[_SamplePair]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -227,6 +240,7 @@ def _compose_summary_text(
     metrics: dict[str, dict[str, Any]],
     has_finetuned: bool,
     low_warning: str | None,
+    misaligned_count: int = 0,
 ) -> str:
     if not has_finetuned:
         text = "当前仅评测了基座模型，尚未加载微调 adapter 进行对比。"
@@ -239,11 +253,18 @@ def _compose_summary_text(
         if worse:
             parts.append(f"在{'、'.join(worse)}上略逊于基座")
         text = "；".join(parts) + "。" if parts else "微调前后各项指标持平或暂无有效差值。"
-    return f"{text}{low_warning}" if low_warning else text
+    if low_warning:
+        text = f"{text}{low_warning}"
+    if misaligned_count > 0:
+        text = (
+            f"{text}检测到 {misaligned_count} 条基座与微调样本未对齐"
+            "（数量或 prompt/gold 不一致），已跳过其对比排序。"
+        )
+    return text
 
 
 def build_evaluation_summary(evaluation: dict[str, Any]) -> dict[str, Any]:
-    """构建中文评测解读：方向语义、低样本告警与按 char_f1 差值排序的典型样例。"""
+    """构建中文评测解读：方向语义、低样本告警与按 char_f1 差值排序的对齐样例。"""
     raw_base = evaluation.get("base")
     raw_ft = evaluation.get("finetuned")
     raw_d = evaluation.get("delta")
@@ -259,12 +280,14 @@ def build_evaluation_summary(evaluation: dict[str, Any]) -> dict[str, Any]:
         if sample_count < LOW_SAMPLE_THRESHOLD
         else None
     )
-    improved, regressed = _rank_f1_samples(_extract_pairs(evaluation))
-    summary = _compose_summary_text(metrics, bool(ft_sec), low_warning)
+    pairs, misaligned_count = _extract_pairs(evaluation)
+    improved, regressed = _rank_f1_samples(pairs)
+    summary = _compose_summary_text(metrics, bool(ft_sec), low_warning, misaligned_count)
     return {
         "metrics": metrics,
         "sample_count": sample_count,
         "low_sample_warning": low_warning,
+        "misaligned_count": misaligned_count,
         "summary": summary,
         "ranking_metric": "char_f1",
         "improved_samples": improved,
@@ -283,6 +306,55 @@ def _validate_max_samples(max_samples: int) -> int:
     return max_samples
 
 
+def _validate_sample_lists(payload: dict[str, Any]) -> tuple[list[Any], list[Any]]:
+    base_sec = payload.get("base")
+    if not isinstance(base_sec, dict) or not isinstance(base_sec.get("samples"), list):
+        raise FtwError(
+            "评测报告缺少 base.samples，无法执行对比评审",
+            code=EXIT_CONFIG,
+            hint="请重新运行评测生成包含 base.samples 的报告",
+        )
+    ft_sec = payload.get("finetuned")
+    if not isinstance(ft_sec, dict) or not isinstance(ft_sec.get("samples"), list):
+        raise FtwError(
+            "评测报告缺少 finetuned.samples，无法执行对比评审",
+            code=EXIT_CONFIG,
+            hint="请使用包含 adapter 的评测报告后再试",
+        )
+    base_samples = base_sec["samples"]
+    ft_samples = ft_sec["samples"]
+    if not base_samples:
+        raise FtwError("评测报告中 base.samples 为空，无法执行对比评审", code=EXIT_CONFIG)
+    if not ft_samples:
+        raise FtwError("评测报告中 finetuned.samples 为空，无法执行对比评审", code=EXIT_CONFIG)
+    if len(base_samples) != len(ft_samples):
+        raise FtwError(
+            f"评测报告样本数量不一致：base={len(base_samples)}，finetuned={len(ft_samples)}",
+            code=EXIT_CONFIG,
+            hint="请重新运行评测以确保基座与微调评估同一测试集",
+        )
+    return base_samples, ft_samples
+
+
+def _pair_strict(idx: int, b_row: Any, f_row: Any) -> _SamplePair:
+    if not isinstance(b_row, dict) or not isinstance(f_row, dict):
+        raise FtwError(f"评测报告第 {idx} 条样本格式非法（须为对象）", code=EXIT_CONFIG)
+    mismatched: list[str] = []
+    if str(b_row.get("prompt") or "") != str(f_row.get("prompt") or ""):
+        mismatched.append("prompt")
+    if str(b_row.get("gold") or "") != str(f_row.get("gold") or ""):
+        mismatched.append("gold")
+    if mismatched:
+        raise FtwError(
+            f"评测报告第 {idx} 条样本未对齐（{'/'.join(mismatched)} 不一致）",
+            code=EXIT_CONFIG,
+            hint="请重新运行评测以确保基座与微调评估相同顺序与内容",
+        )
+    pair = _build_aligned_pair(idx, b_row, f_row)
+    assert pair is not None
+    return pair
+
+
 def _load_evaluation_pairs(root: Path, project_dir: Path) -> list[_SamplePair]:
     eval_path = project_dir / EVALUATION_REL_PATH
     paths.assert_no_symlink_chain(eval_path, root)
@@ -298,21 +370,11 @@ def _load_evaluation_pairs(root: Path, project_dir: Path) -> list[_SamplePair]:
         raise FtwError(f"评测报告无法读取：{exc}", code=EXIT_CONFIG) from exc
     if not isinstance(payload, dict):
         raise FtwError("评测报告顶层必须是 JSON 对象", code=EXIT_CONFIG)
-    ft_sec = payload.get("finetuned")
-    if not isinstance(ft_sec, dict) or not isinstance(ft_sec.get("samples"), list):
-        raise FtwError(
-            "评测报告缺少 finetuned.samples，无法执行对比评审",
-            code=EXIT_CONFIG,
-            hint="请使用包含 adapter 的评测报告后再试",
-        )
-    pairs = _extract_pairs(payload)
-    if not pairs:
-        raise FtwError(
-            "评测报告中 finetuned.samples 为空或无匹配样本",
-            code=EXIT_CONFIG,
-            hint="请重新运行评测并确保测试集非空",
-        )
-    return pairs
+    base_samples, ft_samples = _validate_sample_lists(payload)
+    return [
+        _pair_strict(idx, b_row, f_row)
+        for idx, (b_row, f_row) in enumerate(zip(base_samples, ft_samples, strict=True))
+    ]
 
 
 def _resolve_judge_slot(root: Path) -> tuple[settings.LlmSlotSettings, str]:
@@ -374,7 +436,7 @@ def plan_eval_judge(
 
 
 def _escape_data_block(text: str) -> str:
-    return TAG_PATTERN.sub(r"&lt;\1\2&gt;", text)
+    return TAG_PATTERN.sub(r"&lt;\1\2\3&gt;", text)
 
 
 def _build_judge_prompt(pair: _SamplePair, cand_a: str, cand_b: str) -> str:
@@ -439,34 +501,40 @@ def _extract_response_text(provider: str, payload: dict[str, Any]) -> str:
     return str(payload.get("content") or "")
 
 
+def _scrub_error_text(raw: str, extra_scrub: tuple[str, ...]) -> str:
+    return settings.scrub_secrets(raw, extra_scrub)[:MAX_ERROR_CHARS]
+
+
+def _validate_score(raw: Any, field: str, extra_scrub: tuple[str, ...]) -> float | str:
+    number = _finite_float(raw)
+    if number is None or not (MIN_JUDGE_SCORE <= number <= MAX_JUDGE_SCORE):
+        cleaned = _scrub_error_text(str(raw), extra_scrub)
+        return f"评委 {field} 非法（须为 1-5 有限数值）：{cleaned}"
+    return number
+
+
 def _parse_verdict(content: str, extra_scrub: tuple[str, ...]) -> dict[str, Any] | str:
     text = content.strip()
     start, end = text.find("{"), text.rfind("}")
     if start < 0 or end <= start:
-        return f"评委输出缺少 JSON：{settings.scrub_secrets(text, extra_scrub)[:MAX_ERROR_CHARS]}"
+        return f"评委输出缺少 JSON：{_scrub_error_text(text, extra_scrub)}"
     try:
         parsed = json.loads(text[start : end + 1])
     except json.JSONDecodeError as exc:
-        return f"评委 JSON 解析失败：{settings.scrub_secrets(str(exc), extra_scrub)}"
+        return f"评委 JSON 解析失败：{_scrub_error_text(str(exc), extra_scrub)}"
     if not isinstance(parsed, dict):
         return "评委输出不是 JSON 对象"
     winner = parsed.get("winner")
     if not isinstance(winner, str) or winner not in WINNER_VALUES:
-        cleaned = settings.scrub_secrets(str(winner), extra_scrub)[:MAX_ERROR_CHARS]
-        return f"评委 winner 非法：{cleaned}"
-    reason = settings.scrub_secrets(str(parsed.get("reason") or ""), extra_scrub)[
-        :MAX_ERROR_CHARS
-    ]
-    return {
-        "winner": winner,
-        "score_a": _finite_float(parsed.get("score_a")),
-        "score_b": _finite_float(parsed.get("score_b")),
-        "reason": reason,
-    }
-
-
-def _scrub_error_text(raw: str, extra_scrub: tuple[str, ...]) -> str:
-    return settings.scrub_secrets(raw, extra_scrub)[:MAX_ERROR_CHARS]
+        return f"评委 winner 非法：{_scrub_error_text(str(winner), extra_scrub)}"
+    score_a = _validate_score(parsed.get("score_a"), "score_a", extra_scrub)
+    if isinstance(score_a, str):
+        return score_a
+    score_b = _validate_score(parsed.get("score_b"), "score_b", extra_scrub)
+    if isinstance(score_b, str):
+        return score_b
+    reason = _scrub_error_text(str(parsed.get("reason") or ""), extra_scrub)
+    return {"winner": winner, "score_a": score_a, "score_b": score_b, "reason": reason}
 
 
 def _sample_error(index: int, swapped: bool, error: str) -> dict[str, Any]:
@@ -483,7 +551,9 @@ def _post_judge_verdict(
         )
     except Exception as exc:  # noqa: BLE001 - 单条超时或网络失败转为样本错误记录
         return _scrub_error_text(str(exc) or type(exc).__name__, target.extra_scrub)
-    if resp.status_code >= 400:
+    if 300 <= resp.status_code < 400:
+        return _scrub_error_text(f"禁止重定向：HTTP {resp.status_code}", target.extra_scrub)
+    if not (200 <= resp.status_code < 300):
         return _scrub_error_text(
             f"HTTP {resp.status_code}: {resp.text or ''}", target.extra_scrub
         )
@@ -589,7 +659,7 @@ def _execute_judge_loop(
 
 
 def _assemble_judge_report(
-    slot: settings.LlmSlotSettings,
+    target: _JudgeTarget,
     opts: JudgeRunOptions,
     seed: int,
     requested: int,
@@ -606,9 +676,9 @@ def _assemble_judge_report(
     return {
         "version": 1,
         "status": status,
-        "provider": slot.provider or "openai",
-        "base_url": slot.base_url,
-        "model": slot.model,
+        "provider": settings.scrub_secrets(target.slot.provider or "openai", target.extra_scrub),
+        "base_url": settings.scrub_secrets(target.slot.base_url, target.extra_scrub),
+        "model": settings.scrub_secrets(target.slot.model, target.extra_scrub),
         "blind": opts.blind,
         "seed": seed,
         "requested_samples": requested,
@@ -647,6 +717,6 @@ def run_eval_judge(
     seed = opts.seed if opts.seed is not None else random.SystemRandom().randint(0, MAX_SEED)
     selected = pairs[:safe_max]
     outcome = _execute_judge_loop(target, selected, opts.blind, seed)
-    report = _assemble_judge_report(slot, opts, seed, len(selected), outcome)
+    report = _assemble_judge_report(target, opts, seed, len(selected), outcome)
     _atomic_write_json(output_path, report, root)
     return report

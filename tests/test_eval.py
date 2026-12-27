@@ -918,3 +918,65 @@ def test_list_adapters_filters_config_and_rejects_symlink(tmp_path: Path) -> Non
     linked_adapters.symlink_to(outside)
     assert runner.list_adapters(linked_project) == []
 
+
+def test_eval_template_newest_adapter_skips_escaping_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """eval.py 的 newest_adapter 跳过越出工程根的软链目录与软链配置。"""
+    project, valid_adapter = _prepare_eval_project(tmp_path)
+    outside = tmp_path / "outside-exp"
+    outside.mkdir()
+    (outside / "adapter_config.json").write_text("{}", encoding="utf-8")
+    base = project / "artifacts" / "adapters"
+    (base / "exp-003").symlink_to(outside)
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_sym_dir", monkeypatch)
+    assert eval_mod.newest_adapter(base) == valid_adapter.resolve()
+
+    # 仅存在越界软链时返回 None，且 main() 不得加载越界 adapter
+    (valid_adapter / "adapter_config.json").unlink()
+    assert eval_mod.newest_adapter(base) is None
+    _write_recipe(project, {"model_name_or_path": "Org/Name"})
+    _configure_precision_stubs(
+        monkeypatch, eval_mod, _StubConfig(cuda=False, mps=False, bf16_supported=False)
+    )
+
+    class _FailPeft:
+        @staticmethod
+        def from_pretrained(base_model: Any, path: str) -> Any:
+            raise AssertionError(f"must not load escaping symlink: {path}")
+
+    eval_mod.PeftModel = _FailPeft
+    _invoke_mod_load(eval_mod, "eval", project, monkeypatch)
+
+
+def test_eval_template_skips_symlinked_adapter_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """eval.py 跳过内部目录中指向工程外的 adapter_config.json 软链。"""
+    project, valid_adapter = _prepare_eval_project(tmp_path)
+    outside_cfg = tmp_path / "outside_adapter_config.json"
+    outside_cfg.write_text("{}", encoding="utf-8")
+    base = project / "artifacts" / "adapters"
+    (base / "exp-002").mkdir(parents=True)
+    (base / "exp-002" / "adapter_config.json").symlink_to(outside_cfg)
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_sym_cfg", monkeypatch)
+    assert eval_mod.newest_adapter(base) == valid_adapter.resolve()
+
+    _write_recipe(project, {"model_name_or_path": "Org/Name"})
+    _configure_precision_stubs(
+        monkeypatch, eval_mod, _StubConfig(cuda=False, mps=False, bf16_supported=False)
+    )
+
+    class _FailPeft:
+        @staticmethod
+        def from_pretrained(base_model: Any, path: str) -> Any:
+            raise AssertionError(f"must not load symlinked config: {path}")
+
+    eval_mod.PeftModel = _FailPeft
+    monkeypatch.setattr(
+        eval_mod,
+        "evaluate",
+        lambda model, tokenizer, rows, device: {"rows": 1, "loss": 1.0, "ppl": 2.7, "char_f1": 0.5},
+    )
+    monkeypatch.setattr(sys, "argv", ["eval.py", "--adapter", "artifacts/adapters/exp-002"])
+    assert eval_mod.main() == 0

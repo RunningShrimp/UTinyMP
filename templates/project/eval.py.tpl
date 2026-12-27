@@ -229,15 +229,37 @@ def resolve_adapter(value: str) -> Path:
     return path
 
 
+def _is_safe_adapter_dir(adapter: Path, root_resolved: Path) -> bool:
+    """确认 adapter 目录与 adapter_config.json 非软链且解析后位于工程根内。"""
+    cfg = adapter / "adapter_config.json"
+    if adapter.is_symlink() or cfg.is_symlink():
+        return False
+    try:
+        adapter_resolved = adapter.resolve()
+        cfg_resolved = cfg.resolve()
+    except OSError:
+        return False
+    return (
+        adapter_resolved.is_relative_to(root_resolved)
+        and cfg_resolved.is_relative_to(root_resolved)
+        and adapter_resolved.is_dir()
+        and cfg_resolved.is_file()
+    )
+
+
 def newest_adapter(base: Path) -> Path | None:
-    """编号最大且真有 adapter_config.json 的 exp-NNN（与平台 newest_adapter 同口径）。"""
+    """编号最大且真有 adapter_config.json 的 exp-NNN（拒绝越界与软链）。"""
+    root_resolved = ROOT.resolve()
+    if base.is_symlink() or not base.resolve().is_relative_to(root_resolved):
+        return None
     best: tuple[int, Path] | None = None
     for entry in base.iterdir():
-        match = re.fullmatch(r"exp-(\d+)", entry.name)
-        if match and entry.is_dir() and (entry / "adapter_config.json").is_file():
-            number = int(match.group(1))
-            if best is None or number > best[0]:
-                best = (number, entry)
+        match = re.fullmatch(r"exp-([0-9]+)", entry.name)
+        if not match or not _is_safe_adapter_dir(entry, root_resolved):
+            continue
+        number = int(match.group(1))
+        if best is None or number > best[0]:
+            best = (number, entry.resolve())
     return best[1] if best else None
 
 
@@ -427,16 +449,20 @@ def _run_eval_models(
     base = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
     if not quantized:
         base = base.to(device)
+    root_resolved = ROOT.resolve()
+    adapter_resolved = adapter.resolve()
+    if not adapter_resolved.is_relative_to(root_resolved):
+        fail(f"adapter 路径越出工程目录：{args.adapter}（退出码 {EXIT_CONFIG}）", EXIT_CONFIG)
     result: dict[str, Any] = {
         "model": model_id,
         "device": device,
-        "adapter": str(adapter.relative_to(ROOT.resolve())),
+        "adapter": str(adapter_resolved.relative_to(root_resolved)),
         "max_new_tokens": args.max_new_tokens,
     }
     print(f"评测基座 {model_id}（{len(rows)} 行，{device}）", flush=True)
     result["base"] = _evaluate_section(base, tokenizer, rows, device, args.max_new_tokens)
-    if adapter.is_dir() and (adapter / "adapter_config.json").is_file():
-        tuned = PeftModel.from_pretrained(base, str(adapter))
+    if _is_safe_adapter_dir(adapter_resolved, root_resolved):
+        tuned = PeftModel.from_pretrained(base, str(adapter_resolved))
         if not quantized:
             tuned = tuned.to(device)
         print("评测 adapter", flush=True)

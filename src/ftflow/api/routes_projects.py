@@ -740,6 +740,12 @@ def _checked_eval_project_path(root: Path, name: str) -> Path:
 def _validate_eval_adapter(proj_path: Path, adapter_arg: str) -> None:
     if not adapter_arg:
         return
+    if "\x00" in adapter_arg:
+        raise FtwError(
+            "adapter 路径包含非法空字节",
+            code=EXIT_CONFIG,
+            hint="adapter 必须是当前工程内的相对路径",
+        )
     adapter_rel = Path(adapter_arg)
     if adapter_rel.is_absolute() or ".." in adapter_rel.parts:
         raise FtwError(
@@ -844,6 +850,9 @@ def _replay_or_claim_judge(
 def _execute_eval_judge(
     root: Path, name: str, proj_path: Path, req: EvalJudgeRequest
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    audit_path = workspace.agent_audit_path(proj_path)
+    paths.assert_no_symlink_chain(audit_path.parent, root)
+    paths.assert_no_symlink_chain(audit_path, root)
     opts = eval_report.JudgeRunOptions(
         confirm=req.confirm, max_samples=req.max_samples, blind=req.blind
     )
@@ -1140,7 +1149,7 @@ def build_router(ctx: AppContext) -> APIRouter:
         try:
             proj_path = _checked_eval_project_path(root, name)
             adapters = runner.list_adapters(proj_path)
-            newest = runner.newest_adapter(proj_path) or None
+            newest = adapters[0]["path"] if adapters else None
         except FtwError as exc:
             return ftw_problem_response(root, request, exc)
         return JSONResponse(status_code=200, content={"adapters": adapters, "newest": newest})

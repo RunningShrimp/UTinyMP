@@ -493,6 +493,7 @@ def test_eval_route_adapters_and_validation(
     listed = client.get("/api/projects/demo/adapters")
     assert listed.status_code == 200
     assert [a["exp_id"] for a in listed.json()["adapters"]] == ["exp-001"]
+    assert listed.json()["newest"] == "artifacts/adapters/exp-001"
 
     missing_cfg = client.post(
         "/api/projects/demo/eval",
@@ -509,6 +510,14 @@ def test_eval_route_adapters_and_validation(
     )
     assert sym.status_code == 422
     assert sym.json()["code"] == EXIT_CONFIG
+
+    nul = client.post(
+        "/api/projects/demo/eval",
+        json={"adapter": "artifacts/adapters/exp-001\x00bad"},
+        headers={"Idempotency-Key": "eval-nul"},
+    )
+    assert nul.status_code == 422
+    assert nul.json()["code"] == EXIT_CONFIG
 
     abs_path = client.post(
         "/api/projects/demo/eval",
@@ -566,3 +575,291 @@ def test_reports_endpoint_includes_summary_and_judge_preserving_legacy_keys(
     assert body["evaluation_summary"]["ranking_metric"] == "char_f1"
     assert body["evaluation_summary"]["metrics"]["loss"]["direction"] == "lower"
     assert body["evaluation_judge"] == {"status": "succeeded", "judged_count": 3}
+
+
+def test_runner_newest_adapter_rejects_symlink_and_unicode_digits(tmp_path: Path) -> None:
+    """runner.newest_adapter 复用 list_adapters 拒软链，_exp_number 拒非 ASCII 数字。"""
+    from ftflow.core import runner
+
+    _, proj_dir = _make_workspace(tmp_path)
+    base = proj_dir / "artifacts" / "adapters"
+    (base / "exp-001").mkdir(parents=True)
+    (base / "exp-001" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (base / "exp-²").mkdir(parents=True)
+    (base / "exp-²" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    outside = tmp_path / "outside-exp"
+    outside.mkdir()
+    (outside / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (base / "exp-003").symlink_to(outside)
+
+    assert runner._exp_number("exp-²") is None
+    assert runner._exp_number("exp-002") == 2
+    assert runner.newest_adapter(proj_dir) == "artifacts/adapters/exp-001"
+    assert [a["exp_id"] for a in runner.list_adapters(proj_dir)] == ["exp-001"]
+
+    (base / "exp-001" / "adapter_config.json").unlink()
+    assert runner.newest_adapter(proj_dir) == ""
+
+
+def test_eval_judge_rejects_3xx_redirects(tmp_path: Path) -> None:
+    """302 重定向即使附带合法 JSON 或 HTML 体都必须拒绝并报禁止重定向。"""
+    root, proj_dir = _make_workspace(tmp_path)
+    _write_evaluation(proj_dir, _sample_evaluation(2))
+    _configure_judge(root)
+    valid_body = {
+        "choices": [
+            {"message": {"content": '{"winner":"A","score_a":5,"score_b":2,"reason":"ok"}'}}
+        ]
+    }
+    responses = iter(
+        [
+            httpx.Response(
+                302,
+                json=valid_body,
+                headers={"Location": "https://evil.example/steal"},
+                request=httpx.Request("POST", "https://judge.example.com/v1/chat/completions"),
+            ),
+            httpx.Response(
+                302,
+                text="<html>Redirecting</html>",
+                headers={"Location": "https://evil.example/steal"},
+                request=httpx.Request("POST", "https://judge.example.com/v1/chat/completions"),
+            ),
+        ]
+    )
+    report = eval_report.run_eval_judge(
+        root,
+        proj_dir,
+        opts=eval_report.JudgeRunOptions(
+            confirm=True, max_samples=2, blind=False, http_post=lambda *a, **kw: next(responses)
+        ),
+    )
+    assert report["status"] == "failed"
+    assert report["judged_count"] == 0
+    assert report["failed_count"] == 2
+    for item in report["results"]:
+        assert item["status"] == "error"
+        assert "禁止重定向" in item["error"]
+        assert "302" in item["error"]
+        assert "evil.example" not in item["error"]
+
+
+def test_eval_summary_and_judge_reject_misaligned_samples(tmp_path: Path) -> None:
+    """summary 仅排序对齐样本并标出 misaligned_count；judge 拒绝缺/空/不等长/错位样本。"""
+    misaligned = _sample_evaluation(3)
+    misaligned["finetuned"]["samples"][1]["prompt"] = "DIFFERENT_PROMPT"
+    misaligned["finetuned"]["samples"][1]["f1"] = 1.0
+    misaligned["finetuned"]["samples"].append(
+        {"prompt": "EXTRA", "gold": "G", "answer": "A", "f1": 1.0, "turns": 1}
+    )
+    summary = eval_report.build_evaluation_summary(misaligned)
+    assert summary["misaligned_count"] == 2
+    assert "未对齐" in summary["summary"]
+    ranked_idx = [s["index"] for s in summary["improved_samples"] + summary["regressed_samples"]]
+    assert 1 not in ranked_idx
+    assert 3 not in ranked_idx
+
+    root, proj_dir = _make_workspace(tmp_path)
+    _configure_judge(root)
+    bad_cases = [
+        {"base": {"rows": 1}, "finetuned": {"samples": [{"prompt": "q", "gold": "g"}]}},
+        {"base": {"samples": []}, "finetuned": {"samples": [{"prompt": "q", "gold": "g"}]}},
+        {"base": {"samples": [{"prompt": "q", "gold": "g"}]}, "finetuned": {"samples": []}},
+        {
+            "base": {"samples": [{"prompt": "q1", "gold": "g1"}]},
+            "finetuned": {
+                "samples": [
+                    {"prompt": "q1", "gold": "g1"},
+                    {"prompt": "q2", "gold": "g2"},
+                ]
+            },
+        },
+        {
+            "base": {"samples": [{"prompt": "q1", "gold": "g1"}]},
+            "finetuned": {"samples": [{"prompt": "q1", "gold": "g2"}]},
+        },
+        {
+            "base": {"samples": [{"prompt": "q1", "gold": "g1"}]},
+            "finetuned": {"samples": [{"prompt": "q2", "gold": "g1"}]},
+        },
+    ]
+    for case in bad_cases:
+        _write_evaluation(proj_dir, case)
+        with pytest.raises(eval_report.FtwError) as caught:
+            eval_report.plan_eval_judge(root, proj_dir)
+        assert caught.value.code == EXIT_CONFIG
+        with pytest.raises(eval_report.FtwError) as run_caught:
+            eval_report.run_eval_judge(
+                root, proj_dir, opts=eval_report.JudgeRunOptions(confirm=True)
+            )
+        assert run_caught.value.code == EXIT_CONFIG
+
+
+def test_eval_judge_tag_escape_score_bounds_and_truncation() -> None:
+    """转义带属性/尾缀标签、拒绝布尔/越界/非有限/缺失分值并截断 JSON 解析错误。"""
+    escaped = eval_report._escape_data_block(
+        '<candidate_a x="1">hi</candidate_a foo><QUESTION y=2></reference >'
+    )
+    assert "<candidate_a" not in escaped
+    assert "</candidate_a" not in escaped
+    assert "<QUESTION" not in escaped
+    assert "</reference" not in escaped
+    assert '&lt;candidate_a x="1"&gt;' in escaped
+    assert "&lt;questionable&gt;" not in eval_report._escape_data_block("<questionable>")
+
+    bad_scores = (
+        '{"winner":"A","score_a":true,"score_b":3,"reason":"bool"}',
+        '{"winner":"A","score_a":0,"score_b":3,"reason":"low"}',
+        '{"winner":"A","score_a":3,"score_b":6,"reason":"high"}',
+        '{"winner":"A","score_a":NaN,"score_b":3,"reason":"nan"}',
+        '{"winner":"A","score_a":Infinity,"score_b":3,"reason":"inf"}',
+        '{"winner":"A","reason":"missing"}',
+    )
+    for raw in bad_scores:
+        parsed = eval_report._parse_verdict(raw, (SECRET_KEY,))
+        assert isinstance(parsed, str)
+        assert "非法" in parsed
+
+    huge_bad = '{"x": "' + ("a" * 500) + SECRET_KEY
+    err = eval_report._parse_verdict(huge_bad, (SECRET_KEY,))
+    assert isinstance(err, str)
+    assert SECRET_KEY not in err
+    assert len(err) <= eval_report.MAX_ERROR_CHARS + 20
+
+
+def test_eval_judge_scrubs_provider_and_model_on_disk(tmp_path: Path) -> None:
+    """落盘 reports/evaluation_judge.json 前对 provider 与 model 脱敏。"""
+    root, proj_dir = _make_workspace(tmp_path)
+    _write_evaluation(proj_dir, _sample_evaluation(1))
+    _configure_judge(
+        root,
+        provider=f"openai-{SECRET_KEY}",
+        model=f"model-{SECRET_KEY}",
+        api_key=SECRET_KEY,
+    )
+    report = eval_report.run_eval_judge(
+        root,
+        proj_dir,
+        opts=eval_report.JudgeRunOptions(
+            confirm=True,
+            max_samples=1,
+            blind=False,
+            http_post=lambda *a, **kw: _openai_resp(
+                '{"winner":"A","score_a":5,"score_b":2,"reason":"ok"}'
+            ),
+        ),
+    )
+    saved_text = (proj_dir / eval_report.EVAL_JUDGE_REL_PATH).read_text(encoding="utf-8")
+    assert SECRET_KEY not in saved_text
+    assert SECRET_KEY not in report["provider"]
+    assert SECRET_KEY not in report["model"]
+
+
+def test_eval_judge_audit_symlink_precheck_blocks_before_llm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 审计路径或父目录为软链时，在发起付费 LLM 请求前直接返回 422。"""
+    root, proj_dir = _make_workspace(tmp_path)
+    _write_evaluation(proj_dir, _sample_evaluation(2))
+    _configure_judge(root)
+    called: list[str] = []
+
+    def _fail_post(url: str, **kwargs: Any) -> httpx.Response:
+        called.append(url)
+        raise AssertionError("must not call LLM when audit path is symlinked")
+
+    monkeypatch.setattr(httpx, "post", _fail_post)
+    client = TestClient(create_app(root))
+
+    outside_file = tmp_path / "outside.jsonl"
+    outside_file.write_text("", encoding="utf-8")
+    audit_file = root / "agent" / "audit" / "demo.jsonl"
+    audit_file.parent.mkdir(parents=True, exist_ok=True)
+    audit_file.symlink_to(outside_file)
+    resp_file = client.post(
+        "/api/projects/demo/eval/judge",
+        json={"dry_run": False, "confirm": True, "max_samples": 1},
+        headers={"Idempotency-Key": "judge-audit-file-sym"},
+    )
+    assert resp_file.status_code == 422
+    assert resp_file.json()["code"] == EXIT_CONFIG
+    assert called == []
+
+    audit_file.unlink()
+    outside_dir = tmp_path / "outside-audit"
+    outside_dir.mkdir()
+    audit_dir = root / "agent" / "audit"
+    audit_dir.rmdir()
+    audit_dir.symlink_to(outside_dir)
+    resp_dir = client.post(
+        "/api/projects/demo/eval/judge",
+        json={"dry_run": False, "confirm": True, "max_samples": 1},
+        headers={"Idempotency-Key": "judge-audit-dir-sym"},
+    )
+    assert resp_dir.status_code == 422
+    assert resp_dir.json()["code"] == EXIT_CONFIG
+    assert called == []
+
+
+def test_eval_judge_blind_polarity_and_seed_reproducibility(tmp_path: Path) -> None:
+    """固定 seed 同时覆盖 swapped=True/False 两种极性并准确回映得分与胜者，且可复现。"""
+    root, proj_dir = _make_workspace(tmp_path)
+    _write_evaluation(proj_dir, _sample_evaluation(8))
+    _configure_judge(root)
+    prompts_seen: list[str] = []
+
+    def _always_a(url: str, **kwargs: Any) -> httpx.Response:
+        prompts_seen.append(kwargs["json"]["messages"][1]["content"])
+        return _openai_resp('{"winner":"A","score_a":5,"score_b":2,"reason":"A更好"}')
+
+    opts = eval_report.JudgeRunOptions(
+        confirm=True, max_samples=8, blind=True, seed=42, http_post=_always_a
+    )
+    first = eval_report.run_eval_judge(root, proj_dir, opts=opts)
+    second = eval_report.run_eval_judge(root, proj_dir, opts=opts)
+    swaps = [item["swapped"] for item in first["results"]]
+    assert True in swaps and False in swaps
+    assert swaps == [item["swapped"] for item in second["results"]]
+    for item, prompt in zip(first["results"], prompts_seen[:8], strict=True):
+        cand_a = prompt.split("<candidate_a>", 1)[1].split("</candidate_a>", 1)[0]
+        if item["swapped"]:
+            assert "FT_ANS_" in cand_a
+            assert item["winner"] == "finetuned"
+            assert item["score_base"] == 2.0 and item["score_finetuned"] == 5.0
+        else:
+            assert "BASE_ANS_" in cand_a
+            assert item["winner"] == "base"
+            assert item["score_base"] == 5.0 and item["score_finetuned"] == 2.0
+
+
+def test_read_workbench_reports_malformed_and_symlinked_eval_files(tmp_path: Path) -> None:
+    """read_workbench_reports 容错坏 JSON 并拦截软链 evaluation*.json。"""
+    from ftflow.core import data_workbench
+
+    _, proj_dir = _make_workspace(tmp_path)
+    eval_path = proj_dir / eval_report.EVALUATION_REL_PATH
+    judge_path = proj_dir / eval_report.EVAL_JUDGE_REL_PATH
+    eval_path.parent.mkdir(parents=True, exist_ok=True)
+    eval_path.write_text("{broken json", encoding="utf-8")
+    judge_path.write_text("{broken json", encoding="utf-8")
+    body = data_workbench.read_workbench_reports(proj_dir)
+    assert body["evaluation"] is None
+    assert body["evaluation_summary"] is None
+    assert body["evaluation_judge"] is None
+
+    outside = tmp_path / "escape.json"
+    outside.write_text("{}", encoding="utf-8")
+    eval_path.unlink()
+    eval_path.symlink_to(outside)
+    with pytest.raises(eval_report.FtwError) as eval_err:
+        data_workbench.read_workbench_reports(proj_dir)
+    assert eval_err.value.code == EXIT_CONFIG
+
+    eval_path.unlink()
+    eval_path.write_text("{}", encoding="utf-8")
+    judge_path.unlink()
+    judge_path.symlink_to(outside)
+    with pytest.raises(eval_report.FtwError) as judge_err:
+        data_workbench.read_workbench_reports(proj_dir)
+    assert judge_err.value.code == EXIT_CONFIG
+

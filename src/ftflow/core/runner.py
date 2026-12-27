@@ -421,7 +421,7 @@ def _exp_number(name: str) -> int | None:
     if not name.startswith("exp-"):
         return None
     suffix = name[4:]
-    return int(suffix) if suffix.isdigit() else None
+    return int(suffix) if suffix.isascii() and suffix.isdigit() else None
 
 
 def allocate_run_dir(project_dir: Path) -> Path:
@@ -450,27 +450,9 @@ def adapter_dir(run_dir: Path) -> str:
 
 
 def newest_adapter(project_dir: Path) -> str:
-    """最新一次训练的 adapter（相对工程根）：artifacts/adapters 下编号最大的
-    exp-NNN，且目录里真有 adapter_config.json。
-
-    每次训练把 adapter 写进 experiments 目录对应的 exp-NNN（§6.7 #3），
-    eval.py 的默认 artifacts/adapters 永远只是父目录——不解析就拿着父目录
-    去加载，报「找不到 adapter_config.json」。编号单调且不复用
-    （allocate_run_dir 锁内分配），最大号即最新；没有就返回空串。
-    """
-    base = project_dir / "artifacts" / "adapters"
-    if not base.is_dir():
-        return ""
-    best: tuple[int, str] | None = None
-    for entry in base.iterdir():
-        number = _exp_number(entry.name)
-        if number is None or not entry.is_dir():
-            continue
-        if not (entry / "adapter_config.json").is_file():
-            continue
-        if best is None or number > best[0]:
-            best = (number, entry.name)
-    return f"artifacts/adapters/{best[1]}" if best is not None else ""
+    """最新一次训练的 adapter（相对工程根）：复用 list_adapters 过滤无配置与软链逃逸目录。"""
+    adapters = list_adapters(project_dir)
+    return str(adapters[0]["path"]) if adapters else ""
 
 
 def list_adapters(project_dir: Path) -> list[dict[str, Any]]:
