@@ -22,6 +22,7 @@ import select
 import shlex
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -47,6 +48,11 @@ PTY_READ_BYTES = 4096
 PTY_POLL_INTERVAL_S = 0.2
 PTY_OUTPUT_CAP_BYTES = 65536
 PTY_TERM_WAIT_S = 2.0
+_PTY_TRAMPOLINE = (
+    "import fcntl, os, sys, termios; "
+    "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
+    "os.execvp(sys.argv[1], sys.argv[1:])"
+)
 _UMASK_LOCK = threading.Lock()
 
 # 远端 agent 目录：ssh 的远端命令走 shell，用 $HOME；scp 走 SFTP，不展开 $HOME，用 ~。
@@ -79,10 +85,12 @@ _HOST_KEY_PROMPT_RE = re.compile(
     re.IGNORECASE,
 )
 _OTP_PROMPT_RE = re.compile(
-    r"verification code|one[- ]time password|\botp\b|\b2fa\b|authenticator|passcode|duo passcode",
+    r"(?:verification code|one[- ]time|totp|hotp|\botp\b|\bmfa\b|"
+    r"second[- ]factor|security code|\b2fa\b|two[- ]factor|authenticator|"
+    r"passcode|duo passcode)",
     re.IGNORECASE,
 )
-_PASSWORD_PROMPT_RE = re.compile(r"(?:password|passphrase)[^\r\n]*:[ \t]*$", re.IGNORECASE)
+_PASSWORD_PROMPT_RE = re.compile(r"(?:password|passphrase)[^\r\n]*:[ \t]*\Z", re.IGNORECASE)
 
 # PRD §10.4 的退出码。
 EXIT_ENV_PRECHECK = 10
@@ -353,6 +361,10 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 
+def _is_plain_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _validate_remote_fields(host: str, user: str, key: str | None) -> None:
     """parse_ssh_command / add_remote 共用同口径校验，防选项注入与路径穿越。"""
     if not user or _has_control_chars(user) or not _USER_RE.fullmatch(user):
@@ -460,8 +472,8 @@ def add_remote(
 ) -> dict[str, Any]:
     if not host:
         raise FtwError("host 不能为空", hint="ftflow target add <alias> --host <host>")
-    if not MIN_PORT <= port <= MAX_PORT:
-        raise FtwError(f"端口非法：{port}", hint="端口范围 1–65535")
+    if not _is_plain_int(port) or not MIN_PORT <= port <= MAX_PORT:
+        raise FtwError(f"端口非法：{port}", code=EXIT_CONFIG, hint="端口范围 1–65535")
     _validate_remote_fields(host, user, key or None)
     data = _read(root)
     if alias in data:
@@ -649,6 +661,12 @@ def _derive_pubkey_file(priv_path: Path, pub_path: Path) -> None:
         raise FtwError(
             "本机没有 ssh-keygen 命令", code=EXIT_ENV_PRECHECK, hint="安装 OpenSSH 客户端"
         ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise FtwError(
+            f"导出平台公钥超时（>{PROBE_TIMEOUT}s）",
+            code=EXIT_REMOTE_UNREACHABLE,
+            hint="检查本机 ssh-keygen 状态",
+        ) from exc
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise FtwError(f"导出平台公钥失败：{detail[:120]}", code=EXIT_CONFIG)
@@ -677,6 +695,12 @@ def _generate_keypair_files(priv_path: Path, pub_path: Path) -> None:
         raise FtwError(
             "本机没有 ssh-keygen 命令", code=EXIT_ENV_PRECHECK, hint="安装 OpenSSH 客户端"
         ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise FtwError(
+            f"生成平台密钥对超时（>{PROBE_TIMEOUT}s）",
+            code=EXIT_REMOTE_UNREACHABLE,
+            hint="检查本机 ssh-keygen 状态",
+        ) from exc
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise FtwError(f"生成平台密钥对失败：{detail[:120]}", code=EXIT_CONFIG)
@@ -696,6 +720,7 @@ def _ensure_platform_keypair() -> tuple[Path, Path]:
     if priv_path.is_symlink() or pub_path.is_symlink():
         raise FtwError("平台密钥文件不能是符号链接", code=EXIT_CONFIG)
     if priv_path.exists() and not pub_path.exists():
+        os.chmod(priv_path, 0o600)
         _derive_pubkey_file(priv_path, pub_path)
     elif not priv_path.exists():
         _generate_keypair_files(priv_path, pub_path)
@@ -721,6 +746,7 @@ def _bootstrap_ssh_argv(target: dict[str, Any], remote_cmd: str) -> list[str]:
         "-o", "IdentitiesOnly=yes",
         "-o", f"ConnectTimeout={CONNECT_TIMEOUT}",
         "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
         "-o", "StrictHostKeyChecking=yes",
         "-o", f"UserKnownHostsFile={_known_hosts_path()}",
         "-p", str(target["port"]),
@@ -827,14 +853,20 @@ def _drain_pty_session(
         pending += chunk.decode("utf-8", errors="replace")
         sent, pending = _handle_pty_prompts(master_fd, pending, password, sent)
     wait_budget = max(0.5, deadline - time.monotonic())
-    rc = proc.wait(timeout=wait_budget)
+    try:
+        rc = proc.wait(timeout=wait_budget)
+    except subprocess.TimeoutExpired as exc:
+        raise FtwError(
+            "公钥引导超时", code=EXIT_REMOTE_UNREACHABLE, hint="检查网络与 sshd"
+        ) from exc
     return rc, bytes(raw_buf)
 
 
 def _spawn_pty_ssh(argv: list[str], slave_fd: int) -> subprocess.Popen[bytes]:
+    trampoline_argv = [sys.executable, "-c", _PTY_TRAMPOLINE, *argv]
     try:
         return subprocess.Popen(
-            argv,
+            trampoline_argv,
             stdin=slave_fd,
             stdout=slave_fd,
             stderr=slave_fd,
@@ -891,8 +923,10 @@ def _inject_pubkey_via_pty(
 
 def _verify_pubkey_login(target: dict[str, Any], priv_path: Path, password: str) -> None:
     candidate = {**target, "key": str(priv_path)}
+    argv = ssh_argv(candidate, "true")
+    argv[1:1] = ["-o", "IdentitiesOnly=yes"]
     try:
-        completed = _run(ssh_argv(candidate, "true"))
+        completed = _run(argv)
     except FtwError as exc:
         raise FtwError(
             _scrub_secret(exc.message, password),
@@ -944,7 +978,9 @@ def _parse_probe_output(output: str) -> dict[str, Any]:
     elif len(parts) == 7:
         system, python, gpu, agent, podman, docker_bin, disk_raw = parts
         containers = {"podman": podman == "yes", "docker": docker_bin == "yes"}
-        disk_free_gb = int(disk_raw) // (1024**2) if disk_raw.isdigit() else None
+        disk_free_gb = (
+            int(disk_raw) // (1024**2) if disk_raw.isascii() and disk_raw.isdigit() else None
+        )
     else:
         raise FtwError(
             f"探测输出异常：{output.strip()[:80]}",
@@ -1222,6 +1258,25 @@ class RunningJobsError(FtwError):
         )
 
 
+_VALID_DEPLOY_UNITS = frozenset({"auto", "systemd", "nohup"})
+
+
+def _validate_deploy_options(opts: DeployOptions) -> DeployOptions:
+    if not _is_plain_int(opts.port) or not (0 <= opts.port <= MAX_PORT):
+        raise FtwError(
+            f"agent 端口非法：{opts.port!r}",
+            code=EXIT_CONFIG,
+            hint="端口须为 0（自动）或 1–65535 整数",
+        )
+    if not isinstance(opts.unit, str) or opts.unit not in _VALID_DEPLOY_UNITS:
+        raise FtwError(
+            f"unit 模式非法：{opts.unit!r}",
+            code=EXIT_CONFIG,
+            hint="仅允许 auto / systemd / nohup",
+        )
+    return opts
+
+
 def _resolve_deploy_options(
     options: DeployOptions | None, legacy_kwargs: dict[str, Any]
 ) -> DeployOptions:
@@ -1235,13 +1290,22 @@ def _resolve_deploy_options(
     if options is not None and legacy_kwargs:
         raise FtwError("不能同时传 DeployOptions 与旧关键字参数", code=EXIT_CONFIG)
     if options is not None:
-        return options
-    return DeployOptions(
-        python=legacy_kwargs.get("python"),
-        port=int(legacy_kwargs.get("port", 0)),
-        force=bool(legacy_kwargs.get("force", False)),
-        unit=str(legacy_kwargs.get("unit", "auto")),
-        confirm_with_running_jobs=bool(legacy_kwargs.get("confirm_with_running_jobs", False)),
+        return _validate_deploy_options(options)
+    raw_port = legacy_kwargs.get("port", 0)
+    if not _is_plain_int(raw_port):
+        raise FtwError(
+            f"agent 端口非法：{raw_port!r}",
+            code=EXIT_CONFIG,
+            hint="端口须为 0（自动）或 1–65535 整数",
+        )
+    return _validate_deploy_options(
+        DeployOptions(
+            python=legacy_kwargs.get("python"),
+            port=raw_port,
+            force=bool(legacy_kwargs.get("force", False)),
+            unit=legacy_kwargs.get("unit", "auto"),
+            confirm_with_running_jobs=bool(legacy_kwargs.get("confirm_with_running_jobs", False)),
+        )
     )
 
 
@@ -1281,17 +1345,17 @@ def _stage_and_verify_agent(target: dict[str, Any], python_path: str) -> None:
             hint=_failure_hint(code),
         )
     script = launcher_script(python_path)
-    _remote_call(
-        target,
-        f"printf '%s' {shlex.quote(script)} > \"{AGENT_LAUNCHER}.new\" "
-        f'&& chmod 700 "{AGENT_LAUNCHER}.new"',
-        timeout=START_TIMEOUT,
-    )
     version_cmd = (
         f'PYTHONPATH="{AGENT_ROOT}/src.new" {shlex.quote(python_path)} '
         f'-m ftflow.agent.service --state "{AGENT_ROOT}" --version'
     )
     try:
+        _remote_call(
+            target,
+            f"printf '%s' {shlex.quote(script)} > \"{AGENT_LAUNCHER}.new\" "
+            f'&& chmod 700 "{AGENT_LAUNCHER}.new"',
+            timeout=START_TIMEOUT,
+        )
         handshake = _parse_json(_remote_call(target, version_cmd).stdout, "版本握手")
     except FtwError:
         _cleanup_staging(target)
@@ -1318,21 +1382,21 @@ def _stop_agent(target: dict[str, Any], current: dict[str, Any]) -> None:
 
 
 def _backup_and_swap_agent(target: dict[str, Any], mode: str) -> None:
-    stale_rm = f'rm -f "{AGENT_LAUNCHER}.old"'
-    backup_parts = [
-        f'{{ [ ! -f "{AGENT_LAUNCHER}" ] || mv "{AGENT_LAUNCHER}" "{AGENT_LAUNCHER}.old"; }}'
+    stale_rm = f'rm -rf "{AGENT_ROOT}/src.old" "{AGENT_LAUNCHER}.old"'
+    parts = [
+        stale_rm,
+        f'{{ [ ! -f "{AGENT_LAUNCHER}" ] || mv "{AGENT_LAUNCHER}" "{AGENT_LAUNCHER}.old"; }}',
     ]
     if mode == "systemd":
-        stale_rm += f' "{UNIT_PATH}.old"'
-        backup_parts.append(f'{{ [ ! -f "{UNIT_PATH}" ] || mv "{UNIT_PATH}" "{UNIT_PATH}.old"; }}')
-    _remote_call(target, " && ".join([stale_rm, *backup_parts]), timeout=START_TIMEOUT)
-    swap_cmd = (
-        f'rm -rf "{AGENT_ROOT}/src.old" && '
-        f'{{ [ ! -d "{AGENT_ROOT}/src" ] || mv "{AGENT_ROOT}/src" "{AGENT_ROOT}/src.old"; }} && '
-        f'mv "{AGENT_ROOT}/src.new" "{AGENT_ROOT}/src" && '
-        f'mv "{AGENT_LAUNCHER}.new" "{AGENT_LAUNCHER}" && chmod 700 "{AGENT_LAUNCHER}"'
-    )
-    _remote_call(target, swap_cmd, timeout=START_TIMEOUT)
+        parts[0] += f' "{UNIT_PATH}.old"'
+        parts.append(f'{{ [ ! -f "{UNIT_PATH}" ] || mv "{UNIT_PATH}" "{UNIT_PATH}.old"; }}')
+    parts.extend([
+        f'{{ [ ! -d "{AGENT_ROOT}/src" ] || mv "{AGENT_ROOT}/src" "{AGENT_ROOT}/src.old"; }}',
+        f'mv "{AGENT_ROOT}/src.new" "{AGENT_ROOT}/src"',
+        f'mv "{AGENT_LAUNCHER}.new" "{AGENT_LAUNCHER}"',
+        f'chmod 700 "{AGENT_LAUNCHER}"',
+    ])
+    _remote_call(target, " && ".join(parts), timeout=START_TIMEOUT)
 
 
 def _start_agent(target: dict[str, Any], python_path: str, mode: str, port: int) -> str:
@@ -1341,7 +1405,7 @@ def _start_agent(target: dict[str, Any], python_path: str, mode: str, port: int)
         main_pid = _remote_call(
             target, f"systemctl --user show -p MainPID --value {UNIT_NAME}", timeout=START_TIMEOUT
         ).stdout.strip()
-        return main_pid if main_pid.isdigit() and int(main_pid) > 0 else ""
+        return main_pid if main_pid.isascii() and main_pid.isdigit() and int(main_pid) > 0 else ""
     started = _remote_call(
         target,
         f"nohup {AGENT_LAUNCHER} --serve --port {port} >> {AGENT_ROOT}/agent.log 2>&1 & echo $!",
@@ -1350,40 +1414,115 @@ def _start_agent(target: dict[str, Any], python_path: str, mode: str, port: int)
     return started[-1] if started else ""
 
 
-def _rollback_deploy(
-    target: dict[str, Any], mode: str, previous: dict[str, Any], swapped: bool
-) -> bool:
+@dataclass
+class _RollbackContext:
+    mode: str
+    previous: dict[str, Any]
+    swapped: bool = False
+    unit_written: bool = False
+    new_pid: str = ""
+
+
+def _stop_new_agent(target: dict[str, Any], rb: _RollbackContext) -> bool:
+    if rb.mode == "systemd":
+        cmd = f"systemctl --user stop {UNIT_NAME} 2>/dev/null || true"
+        if rb.previous.get("unit") != "systemd":
+            cmd += f"; systemctl --user disable {UNIT_NAME} 2>/dev/null || true"
+        ok = _run(ssh_argv(target, cmd), timeout=START_TIMEOUT).returncode == 0
+        _wait_stopped(target)
+        return ok
+    if rb.new_pid.isascii() and rb.new_pid.isdigit() and int(rb.new_pid) > 0:
+        kill_cmd = f"kill {int(rb.new_pid)} 2>/dev/null || true"
+        ok = _run(ssh_argv(target, kill_cmd), timeout=START_TIMEOUT).returncode == 0
+        _wait_stopped(target)
+        return ok
+    return True
+
+
+def _restore_agent_files(target: dict[str, Any], rb: _RollbackContext) -> bool:
     parts: list[str] = []
-    if swapped:
+    if rb.swapped:
         parts.append(
+            f'if [ -d "{AGENT_ROOT}/src.old" ]; then '
             f'rm -rf "{AGENT_ROOT}/src.failed" && '
             f'{{ [ ! -d "{AGENT_ROOT}/src" ] || '
             f'mv "{AGENT_ROOT}/src" "{AGENT_ROOT}/src.failed"; }} && '
-            f'{{ [ ! -d "{AGENT_ROOT}/src.old" ] || '
-            f'mv "{AGENT_ROOT}/src.old" "{AGENT_ROOT}/src"; }}'
+            f'mv "{AGENT_ROOT}/src.old" "{AGENT_ROOT}/src"; '
+            f'elif [ ! -d "{AGENT_ROOT}/src.new" ] && [ -d "{AGENT_ROOT}/src" ]; then '
+            f'rm -rf "{AGENT_ROOT}/src.failed" && '
+            f'mv "{AGENT_ROOT}/src" "{AGENT_ROOT}/src.failed"; fi'
         )
-    parts.append(
-        f'{{ [ ! -f "{AGENT_LAUNCHER}.old" ] || mv "{AGENT_LAUNCHER}.old" "{AGENT_LAUNCHER}"; }}'
-    )
-    if mode == "systemd":
-        parts.append(f'{{ [ ! -f "{UNIT_PATH}.old" ] || mv "{UNIT_PATH}.old" "{UNIT_PATH}"; }}')
-    parts.append(f'rm -f "{AGENT_LAUNCHER}.new"')
-    completed = _run(ssh_argv(target, " && ".join(parts)), timeout=START_TIMEOUT)
-    if previous.get("running"):
-        if previous.get("unit") == "systemd":
-            restart_cmd = f"systemctl --user daemon-reload && systemctl --user start {UNIT_NAME}"
-            _run(ssh_argv(target, restart_cmd), timeout=START_TIMEOUT)
-        else:
-            prev_port = int(previous.get("port") or 0)
-            _run(
-                ssh_argv(
-                    target,
-                    f"nohup {AGENT_LAUNCHER} --serve --port {prev_port} "
-                    f">> {AGENT_ROOT}/agent.log 2>&1 &",
-                ),
-                timeout=START_TIMEOUT,
+        parts.append(
+            f'if [ -f "{AGENT_LAUNCHER}.old" ]; then '
+            f'mv -f "{AGENT_LAUNCHER}.old" "{AGENT_LAUNCHER}"; '
+            f'elif [ ! -f "{AGENT_LAUNCHER}.new" ]; then '
+            f'rm -f "{AGENT_LAUNCHER}"; fi'
+        )
+    else:
+        parts.append(
+            f'{{ [ ! -f "{AGENT_LAUNCHER}.old" ] || '
+            f'mv -f "{AGENT_LAUNCHER}.old" "{AGENT_LAUNCHER}"; }}'
+        )
+    if rb.mode == "systemd":
+        if rb.unit_written or rb.previous.get("unit") != "systemd":
+            parts.append(
+                f'if [ -f "{UNIT_PATH}.old" ]; then '
+                f'mv -f "{UNIT_PATH}.old" "{UNIT_PATH}"; '
+                f'else rm -f "{UNIT_PATH}"; fi && '
+                "systemctl --user daemon-reload"
             )
-    return completed.returncode == 0
+        else:
+            parts.append(
+                f'if [ -f "{UNIT_PATH}.old" ]; then '
+                f'mv -f "{UNIT_PATH}.old" "{UNIT_PATH}" && '
+                "systemctl --user daemon-reload; fi"
+            )
+    parts.append(f'rm -rf "{AGENT_ROOT}/src.new" "{AGENT_LAUNCHER}.new"')
+    return _run(ssh_argv(target, " && ".join(parts)), timeout=START_TIMEOUT).returncode == 0
+
+
+def _restart_previous_agent(target: dict[str, Any], previous: dict[str, Any]) -> bool:
+    if not previous.get("running"):
+        return True
+    if previous.get("unit") == "systemd":
+        cmd = f"systemctl --user daemon-reload && systemctl --user restart {UNIT_NAME}"
+    else:
+        prev_port = int(previous.get("port") or 0)
+        cmd = (
+            f"nohup {AGENT_LAUNCHER} --serve --port {prev_port} "
+            f">> {AGENT_ROOT}/agent.log 2>&1 &"
+        )
+    return _run(ssh_argv(target, cmd), timeout=START_TIMEOUT).returncode == 0
+
+
+def _rollback_deploy(target: dict[str, Any], rb: _RollbackContext) -> bool:
+    stopped_ok = _stop_new_agent(target, rb)
+    restored_ok = _restore_agent_files(target, rb)
+    restarted_ok = _restart_previous_agent(target, rb.previous)
+    return stopped_ok and restored_ok and restarted_ok
+
+
+def _swap_and_start_with_rollback(
+    target: dict[str, Any], python_path: str, port: int, rb: _RollbackContext
+) -> tuple[dict[str, Any], str]:
+    try:
+        rb.swapped = True
+        _backup_and_swap_agent(target, rb.mode)
+        if rb.mode == "systemd":
+            rb.unit_written = True
+        pid = _start_agent(target, python_path, rb.mode, port)
+        rb.new_pid = pid
+        if not (pid.isascii() and pid.isdigit()):
+            raise FtwError(
+                "agent 启动失败：没有拿到 pid",
+                code=EXIT_REMOTE_UNREACHABLE,
+                hint=f"看远端 {AGENT_ROOT}/agent.log 或 systemctl --user status {UNIT_NAME}",
+            )
+        return _wait_ready(target, python_path), pid
+    except FtwError as exc:
+        rolled_back = _rollback_deploy(target, rb)
+        suffix = "（已回滚至旧版本）" if rolled_back else "（回滚命令部分失败，请检查远端）"
+        raise FtwError(f"{exc.message}{suffix}", code=exc.code, hint=exc.hint) from exc
 
 
 def _is_unchanged_deploy(current: dict[str, Any], mode: str, opts: DeployOptions) -> bool:
@@ -1426,22 +1565,8 @@ def deploy(
     port = _free_port(target, python_path) if mode == "systemd" and opts.port == 0 else opts.port
     _stage_and_verify_agent(target, python_path)
     _stop_agent(target, current)
-    swapped = False
-    try:
-        _backup_and_swap_agent(target, mode)
-        swapped = True
-        pid = _start_agent(target, python_path, mode, port)
-        if not pid.isdigit():
-            raise FtwError(
-                "agent 启动失败：没有拿到 pid",
-                code=EXIT_REMOTE_UNREACHABLE,
-                hint=f"看远端 {AGENT_ROOT}/agent.log 或 systemctl --user status {UNIT_NAME}",
-            )
-        ready = _wait_ready(target, python_path)
-    except FtwError as exc:
-        rolled_back = _rollback_deploy(target, mode, current, swapped=swapped)
-        suffix = "（已回滚至旧版本）" if rolled_back else "（回滚命令部分失败，请检查远端）"
-        raise FtwError(f"{exc.message}{suffix}", code=exc.code, hint=exc.hint) from exc
+    rb = _RollbackContext(mode=mode, previous=current)
+    ready, pid = _swap_and_start_with_rollback(target, python_path, port, rb)
     _save_deploy(root, alias, target, python_path, int(ready["port"]), "ready", unit=mode)
     return {
         "alias": alias, "status": "ready", "action": "started", "pid": int(pid),
@@ -1737,15 +1862,15 @@ def job_telemetry(
     max_bytes: int = LOG_TAIL_LIMIT,
 ) -> dict[str, Any]:
     """按字节偏移增量拉取远端任务状态、日志与显存采样。"""
-    if not JOB_ID_RE.match(job_id):
+    if not JOB_ID_RE.fullmatch(job_id) or job_id in {".", ".."}:
         raise FtwError(
             f"任务 id 非法：{job_id}",
             code=EXIT_CONFIG,
             hint="任务 id 由平台生成，不接受外部拼接",
         )
     if (
-        isinstance(log_offset, bool)
-        or isinstance(vram_offset, bool)
+        not _is_plain_int(log_offset)
+        or not _is_plain_int(vram_offset)
         or log_offset < 0
         or vram_offset < 0
     ):
@@ -1754,10 +1879,16 @@ def job_telemetry(
             code=EXIT_CONFIG,
             hint="log_offset 与 vram_offset 必须 >= 0",
         )
-    clamped_max = max(1, min(int(max_bytes), LOG_TAIL_LIMIT))
+    if not _is_plain_int(max_bytes):
+        raise FtwError(
+            "max_bytes 必须为整数",
+            code=EXIT_CONFIG,
+            hint="max_bytes 必须为整数",
+        )
+    clamped_max = max(1, min(max_bytes, LOG_TAIL_LIMIT))
     path = (
         f"/jobs/{job_id}/telemetry"
-        f"?log_offset={int(log_offset)}&vram_offset={int(vram_offset)}&max_bytes={clamped_max}"
+        f"?log_offset={log_offset}&vram_offset={vram_offset}&max_bytes={clamped_max}"
     )
     return agent_call(target, "GET", path)
 

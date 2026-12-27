@@ -1718,9 +1718,12 @@ def test_bootstrap_public_key_openpty_state_machine_verify_first_and_scrub(
             return _write_kh_and_exit(argv, KEY_LINE, rc=255)
         verify_calls.append(list(argv))
         assert "BatchMode=yes" in opts
+        assert "IdentitiesOnly=yes" in opts
         assert "-i" in argv
         assert argv[argv.index("-i") + 1] == str(fake_home / ".ftflow" / "id_ed25519")
         return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    import sys
 
     monkeypatch.setattr("ftflow.deploy.remote._run", fake_ssh_run)
     result = remote.bootstrap_public_key(workspace, "cloud", secret, accept_new_host_key=True)
@@ -1733,8 +1736,11 @@ def test_bootstrap_public_key_openpty_state_machine_verify_first_and_scrub(
     assert (fake_home / ".ftflow" / "id_ed25519.pub").stat().st_mode & 0o777 == 0o644
     argv = recorder["argv"]
     assert isinstance(argv, list)
+    assert argv[:3] == [sys.executable, "-c", remote._PTY_TRAMPOLINE]
     assert secret not in " ".join(argv)
-    opts = _options(argv)
+    ssh_argv = argv[3:]
+    assert ssh_argv[0] == "ssh"
+    opts = _options(ssh_argv)
     for required in (
         "BatchMode=no",
         "NumberOfPasswordPrompts=1",
@@ -1747,10 +1753,11 @@ def test_bootstrap_public_key_openpty_state_machine_verify_first_and_scrub(
         "ClearAllForwardings=yes",
         "IdentitiesOnly=yes",
         "ControlMaster=no",
+        "ControlPath=none",
         "StrictHostKeyChecking=yes",
     ):
         assert required in opts
-    remote_cmd = argv[-1]
+    remote_cmd = ssh_argv[-1]
     assert f"PUB={shlex.quote(pubkey)};" in remote_cmd
     assert 'grep -qxF -- "$PUB" "$HOME/.ssh/authorized_keys"' in remote_cmd
     assert "tail -c1" in remote_cmd
@@ -2184,3 +2191,375 @@ def test_status_exposes_fields_on_all_three_return_paths(
     p3_drift = remote.status(workspace, "gpu")
     assert p3_drift["drift"] is True
     assert p3_drift["running_jobs"] == 2
+
+
+# ---------------------------------------------------------------------------
+# M3-A Task 2 Fix：PTY 控制终端、提示正则锚点、原子升级回滚与边界加固
+# ---------------------------------------------------------------------------
+
+
+def test_pty_trampoline_acquires_controlling_tty_real_openpty() -> None:
+    import os
+    import pty
+    import sys
+
+    probe_code = (
+        "import os; fd = os.open('/dev/tty', os.O_RDWR); "
+        "os.close(fd); print('TTY_OK', flush=True)"
+    )
+    master_fd, slave_fd = pty.openpty()
+    proc = None
+    slave_open = True
+    try:
+        proc = remote._spawn_pty_ssh([sys.executable, "-c", probe_code], slave_fd)
+        os.close(slave_fd)
+        slave_open = False
+        rc, output = remote._drain_pty_session(master_fd, proc, "unused", timeout=10)
+    finally:
+        if slave_open:
+            os.close(slave_fd)
+        os.close(master_fd)
+        if proc is not None and proc.poll() is None:
+            remote._terminate_process_group(proc)
+    assert rc == 0
+    assert b"TTY_OK" in output
+
+
+def test_password_prompt_anchor_and_otp_prompt_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    assert remote._PASSWORD_PROMPT_RE.search("Contact support for your password: \n") is None
+    assert remote._PASSWORD_PROMPT_RE.search("root@host's password: ") is not None
+    assert remote._PASSWORD_PROMPT_RE.search("Enter passphrase for key: ") is not None
+    for otp_banner in (
+        "TOTP password: ",
+        "HOTP code: ",
+        "MFA verification:",
+        "Second-factor token: ",
+        "Security code: ",
+        "One-time code: ",
+        "2FA prompt: ",
+    ):
+        assert remote._OTP_PROMPT_RE.search(otp_banner) is not None, otp_banner
+
+    target = {"host": "10.0.0.5", "user": "root", "port": 22}
+    pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestOtpCheck ftflow"
+    secret = "NeverSendMe123"
+    rec_banner: dict[str, object] = {}
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _make_fake_pty_popen(
+            [b"Contact support for your password: \n"], final_rc=255, recorder=rec_banner
+        ),
+    )
+    with pytest.raises(FtwError):
+        remote._inject_pubkey_via_pty(target, pubkey, secret)
+    assert secret.encode() not in bytes(rec_banner["received"])
+
+    rec_totp: dict[str, object] = {}
+    monkeypatch.setattr(
+        subprocess,
+        "Popen",
+        _make_fake_pty_popen([b"TOTP password: "], final_rc=255, recorder=rec_totp),
+    )
+    with pytest.raises(FtwError) as totp_err:
+        remote._inject_pubkey_via_pty(target, pubkey, secret)
+    assert totp_err.value.code == remote.EXIT_REMOTE_VERIFY
+    assert secret.encode() not in bytes(rec_totp["received"])
+
+
+def test_backup_and_swap_is_single_command_and_partial_swap_rolls_back(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    _pin_remote(workspace, tmp_path, monkeypatch, "gpu")
+    fake = FakeRemote()
+    fake.running = True
+    fake.build = "old"
+    swap_cmds: list[str] = []
+
+    def partial_fail(argv, timeout=None):
+        cmd = argv[-1]
+        if "systemctl --user is-active" in cmd:
+            return SimpleNamespace(returncode=3, stdout="inactive\n", stderr="")
+        if "src.new" in cmd and "src.old" in cmd and "chmod 700" in cmd:
+            swap_cmds.append(cmd)
+            return SimpleNamespace(returncode=1, stdout="", stderr="mv failed")
+        return fake(argv, timeout=timeout)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", partial_fail)
+    with pytest.raises(FtwError) as caught:
+        remote.deploy(workspace, "gpu", unit="nohup")
+    assert "已回滚至旧版本" in caught.value.message
+    assert len(swap_cmds) == 1
+    assert "ftflow-agent.old" in swap_cmds[0] and "src.new" in swap_cmds[0]
+    cmds = [call[-1] for call in fake.calls]
+    assert any('[ -d "$HOME/.ftflow/agent/src.old" ]' in c and "src.failed" in c for c in cmds)
+    assert any('rm -rf "$HOME/.ftflow/agent/src.new"' in c for c in cmds)
+    assert any(c.startswith("nohup ") and "--port 41234" in c for c in cmds)
+
+
+def test_rollback_first_install_and_nohup_to_systemd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+    events: list[str] = []
+
+    def record_ok(argv, timeout=None):
+        events.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout='{"running": false}', stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", record_ok)
+    rb_first = remote._RollbackContext(
+        mode="systemd",
+        previous={"running": False, "unit": "nohup"},
+        swapped=True,
+        unit_written=True,
+    )
+    assert remote._rollback_deploy(target, rb_first) is True
+    assert "systemctl --user stop" in events[0] and "systemctl --user disable" in events[0]
+    restore_first = next(c for c in events if "daemon-reload" in c)
+    assert 'rm -f "$HOME/.ftflow/agent/bin/ftflow-agent"' in restore_first
+    assert 'rm -f "$HOME/.config/systemd/user/ftflow-agent.service"' in restore_first
+    assert not any(c.startswith("nohup ") or "restart" in c for c in events)
+
+    events.clear()
+    rb_upgrade = remote._RollbackContext(
+        mode="systemd",
+        previous={"running": True, "unit": "nohup", "port": 41234},
+        swapped=True,
+        unit_written=True,
+    )
+    assert remote._rollback_deploy(target, rb_upgrade) is True
+    stop_idx = next(i for i, c in enumerate(events) if "systemctl --user stop" in c)
+    restore_idx = next(i for i, c in enumerate(events) if "src.old" in c)
+    restart_idx = next(i for i, c in enumerate(events) if c.startswith("nohup "))
+    assert stop_idx < restore_idx < restart_idx
+    assert "systemctl --user disable" in events[stop_idx]
+
+
+def test_rollback_restart_exit_code_and_unswapped_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+    events: list[str] = []
+
+    def restart_fails(argv, timeout=None):
+        if "systemctl --user restart" in argv[-1]:
+            return SimpleNamespace(returncode=1, stdout="", stderr="failed")
+        return SimpleNamespace(returncode=0, stdout='{"running": false}', stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", restart_fails)
+    rb_restart = remote._RollbackContext(
+        mode="nohup",
+        previous={"running": True, "unit": "systemd", "port": 41234},
+        swapped=True,
+        new_pid="9876",
+    )
+    assert remote._rollback_deploy(target, rb_restart) is False
+
+    def record_ok(argv, timeout=None):
+        events.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout='{"running": false}', stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", record_ok)
+    rb_unswapped = remote._RollbackContext(
+        mode="nohup", previous={"running": False, "unit": "nohup"}, swapped=False
+    )
+    assert remote._rollback_deploy(target, rb_unswapped) is True
+    assert any('rm -rf "$HOME/.ftflow/agent/src.new"' in c for c in events)
+    assert not any('rm -f "$HOME/.ftflow/agent/bin/ftflow-agent"' in c for c in events)
+
+
+def test_restore_agent_files_shell_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+
+    def run_local(argv, timeout=None):
+        cp = subprocess.run(
+            ["sh", "-c", argv[-1]],
+            env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_local)
+    agent = tmp_path / ".ftflow" / "agent"
+    bin_dir = agent / "bin"
+    bin_dir.mkdir(parents=True)
+
+    # 场景 A：部分切换（src.old 存在、src 缺失、src.new 残留）-> 恢复 src.old 并删 src.new。
+    (agent / "src.old").mkdir()
+    (agent / "src.old" / "v.txt").write_text("old", encoding="utf-8")
+    (agent / "src.new").mkdir()
+    (bin_dir / "ftflow-agent.old").write_text("old-bin", encoding="utf-8")
+    (bin_dir / "ftflow-agent.new").write_text("new-bin", encoding="utf-8")
+    rb = remote._RollbackContext(mode="nohup", previous={"running": False}, swapped=True)
+    assert remote._restore_agent_files(target, rb) is True
+    assert (agent / "src" / "v.txt").read_text(encoding="utf-8") == "old"
+    assert not (agent / "src.new").exists()
+    assert (bin_dir / "ftflow-agent").read_text(encoding="utf-8") == "old-bin"
+    assert not (bin_dir / "ftflow-agent.new").exists()
+
+    # 场景 B：首次安装已切换（无 .old、无 .new）-> 移走 broken src 并删除 launcher。
+    (bin_dir / "ftflow-agent").write_text("broken-first", encoding="utf-8")
+    assert remote._restore_agent_files(target, rb) is True
+    assert not (agent / "src").exists()
+    assert (agent / "src.failed" / "v.txt").read_text(encoding="utf-8") == "old"
+    assert not (bin_dir / "ftflow-agent").exists()
+
+
+def test_rollback_stops_new_nohup_pid_before_restore(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+    events: list[str] = []
+
+    def record(argv, timeout=None):
+        events.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout='{"running": false}', stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", record)
+    rb = remote._RollbackContext(
+        mode="nohup",
+        previous={"running": True, "unit": "nohup", "port": 41234},
+        swapped=True,
+        new_pid="9876",
+    )
+    assert remote._rollback_deploy(target, rb) is True
+    kill_idx = next(i for i, c in enumerate(events) if c.startswith("kill 9876"))
+    restore_idx = next(i for i, c in enumerate(events) if "src.old" in c)
+    assert kill_idx < restore_idx
+
+
+def test_hardening_probe_bootstrap_telemetry_and_ports(
+    workspace: Path,
+) -> None:
+    parsed = remote._parse_probe_output("Linux|Python 3.12|/usr/bin/nvidia-smi|yes|yes|no|²")
+    assert parsed["disk_free_gb"] is None
+    boot_opts = _options(
+        remote._bootstrap_ssh_argv({"host": "h", "user": "u", "port": 22}, "true")
+    )
+    assert "ControlPath=none" in boot_opts and "ControlMaster=no" in boot_opts
+
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "agent_port": 41000}
+    for bad_id in ("job-1\n", ".", ".."):
+        with pytest.raises(FtwError) as id_err:
+            remote.job_telemetry(target, bad_id)
+        assert id_err.value.code == remote.EXIT_CONFIG
+    for bad_kw in (
+        {"log_offset": True},
+        {"vram_offset": False},
+        {"max_bytes": True},
+        {"max_bytes": "100"},
+    ):
+        with pytest.raises(FtwError) as kw_err:
+            remote.job_telemetry(target, "job-1", **bad_kw)
+        assert kw_err.value.code == remote.EXIT_CONFIG
+
+    with pytest.raises(FtwError) as add_err:
+        remote.add_remote(workspace, "b", "10.0.0.5", port=True)
+    assert add_err.value.code == remote.EXIT_CONFIG
+    for kwargs in (
+        {"port": True},
+        {"port": -1},
+        {"port": 65536},
+        {"port": "22"},
+        {"unit": "bad"},
+    ):
+        with pytest.raises(FtwError) as opt_err:
+            remote._resolve_deploy_options(None, kwargs)
+        assert opt_err.value.code == remote.EXIT_CONFIG
+    with pytest.raises(FtwError):
+        remote._resolve_deploy_options(remote.DeployOptions(port=True), {})
+    with pytest.raises(FtwError):
+        remote._resolve_deploy_options(remote.DeployOptions(unit="bad"), {})
+
+
+def test_hardening_chmod_before_derive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    fake_home = _setup_bootstrap_home(tmp_path, monkeypatch)
+    priv = fake_home / ".ftflow" / "id_ed25519"
+    priv.parent.mkdir(parents=True, exist_ok=True)
+    priv.write_text("PRIV\n", encoding="utf-8")
+    os.chmod(priv, 0o644)
+    seen_mode: list[int] = []
+
+    def fake_derive(p: Path, out: Path) -> None:
+        seen_mode.append(p.stat().st_mode & 0o777)
+        out.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest ftflow\n", encoding="utf-8")
+
+    monkeypatch.setattr(remote, "_derive_pubkey_file", fake_derive)
+    remote._ensure_platform_keypair()
+    assert seen_mode == [0o600]
+
+
+def test_hardening_timeout_wrapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import subprocess
+
+    priv = tmp_path / "id_ed25519"
+    pub = tmp_path / "id_ed25519.pub"
+    priv.write_text("PRIV\n", encoding="utf-8")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **kwargs: (_ for _ in ()).throw(subprocess.TimeoutExpired(argv, 1)),
+    )
+    with pytest.raises(FtwError) as d_err:
+        remote._derive_pubkey_file(priv, pub)
+    assert d_err.value.code == remote.EXIT_REMOTE_UNREACHABLE
+    pub.unlink(missing_ok=True)
+    priv.unlink(missing_ok=True)
+    with pytest.raises(FtwError) as g_err:
+        remote._generate_keypair_files(priv, pub)
+    assert g_err.value.code == remote.EXIT_REMOTE_UNREACHABLE
+
+    class HangingProc:
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(["ssh"], timeout or 1)
+
+    r_fd, w_fd = os.pipe()
+    os.close(w_fd)
+    try:
+        with pytest.raises(FtwError) as pty_to:
+            remote._drain_pty_session(r_fd, HangingProc(), "pw", timeout=5)  # type: ignore[arg-type]
+        assert pty_to.value.code == remote.EXIT_REMOTE_UNREACHABLE
+    finally:
+        os.close(r_fd)
+
+
+def test_stage_and_verify_cleans_up_on_launcher_write_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+    cmds: list[str] = []
+
+    def fake_run(argv, timeout=None):
+        cmd = argv[-1]
+        cmds.append(cmd)
+        if "ftflow-agent.new" in cmd and "printf" in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="disk full")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    with pytest.raises(FtwError):
+        remote._stage_and_verify_agent(target, "python3.12")
+    expected_rm = 'rm -rf "$HOME/.ftflow/agent/src.new" "$HOME/.ftflow/agent/bin/ftflow-agent.new"'
+    assert any(expected_rm in c for c in cmds)
