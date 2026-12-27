@@ -15,22 +15,35 @@ from ftflow.agent.planner import (
     ACTION_CONFIRM_BRIEF,
     ACTION_DEPLOY,
     ACTION_ESCALATE,
+    ACTION_EVAL,
+    ACTION_EXPORT,
     ACTION_LOGS,
+    ACTION_PLAYGROUND,
+    ACTION_REOPEN,
+    ACTION_SPEC_FIELD,
     ACTION_STATUS,
     ACTION_STOP,
+    ACTION_TARGETS,
     BRIEF_KEY,
     DEFAULT_CONSTRAINT,
     DEFAULT_NON_GOAL,
+    DEFAULT_NOVICE_ACCEPTANCE,
     INTENT_ACTION,
     INTENT_CONFIRM,
+    INTENT_EDIT,
     INTENT_OFF_TOPIC,
     INTENT_PROVIDE_INFO,
     INTENT_REVISE,
+    LLM_INTENTS,
+    LLM_SYSTEM_PROMPT,
     SLOT_ACCEPTANCE,
     SLOT_BASE_MODEL,
     SLOT_CONSTRAINT,
     SLOT_DATA_PATH,
+    SLOT_DATA_STRATEGY,
+    SLOT_KEYS,
     SLOT_NON_GOAL,
+    SLOT_TARGET,
     ChatBackend,
     ChatBackendError,
     ChatState,
@@ -482,3 +495,214 @@ def test_llm_turn_scrubs_secret_in_fallback_error() -> None:
     assert "已降级 rule" in turn.reply
     assert secret not in turn.reply
 
+
+# --- M2-C Task 3：无数据分流 / 新手默认验收 / 扩模型词表 / LLM 全意图 / 守卫 ------
+
+
+def test_m2c_no_data_triage_and_outside_slot_keys() -> None:
+    assert SLOT_DATA_STRATEGY not in SLOT_KEYS
+    assert SLOT_TARGET not in SLOT_KEYS
+    backend = RuleChatBackend()
+    for text, expected in (
+        ("没有数据", "synth"),
+        ("暂无数据，帮我想想", "synth"),
+        ("想造数据微调", "synth"),
+        ("需要合成数据", "synth"),
+        ("用蒸馏数据训练", "synth"),
+        ("没有数据，搜公开数据集", "search"),
+        ("帮我找公开数据", "search"),
+        ("公开数据集推荐", "search"),
+        ("没有数据，我想上传数据", "upload"),
+        ("支持拖拽上传吗", "upload"),
+    ):
+        turn = backend.turn(ChatState.CLARIFYING, {}, ASK_HISTORY, text)
+        assert turn.intent == INTENT_PROVIDE_INFO, text
+        assert turn.slot_updates[SLOT_DATA_STRATEGY] == expected, text
+        assert SLOT_DATA_PATH not in turn.slot_updates
+
+
+def test_m2c_novice_default_acceptance_autofill() -> None:
+    backend = RuleChatBackend()
+    # 缺基座不自动填默认验收
+    no_model = backend.turn(
+        ChatState.CLARIFYING, {}, ASK_HISTORY, "数据在 ~/data/qa.jsonl"
+    )
+    assert SLOT_ACCEPTANCE not in no_model.slot_updates
+    # 有目标 + 数据 + 基座，无显式验收 → 自动填新手默认验收
+    filled = backend.turn(
+        ChatState.CLARIFYING, {}, ASK_HISTORY, "数据在 ~/data/qa.jsonl，基座 Qwen2.5-0.5B"
+    )
+    assert filled.slot_updates[SLOT_ACCEPTANCE] == DEFAULT_NOVICE_ACCEPTANCE
+    # 有目标 + 无数据策略 + auto → 也自动填新手默认验收
+    auto_synth = backend.turn(
+        ChatState.CLARIFYING, {}, ASK_HISTORY, "我没有数据，基座用 auto"
+    )
+    assert auto_synth.slot_updates[SLOT_DATA_STRATEGY] == "synth"
+    assert auto_synth.slot_updates[SLOT_BASE_MODEL] == "auto"
+    assert auto_synth.slot_updates[SLOT_ACCEPTANCE] == DEFAULT_NOVICE_ACCEPTANCE
+    # 已有显式指标或关键词时绝不覆盖
+    explicit = backend.turn(
+        ChatState.CLARIFYING, {}, ASK_HISTORY, "数据在 ~/data/qa.jsonl，基座 Qwen2.5-0.5B，loss<1.8"
+    )
+    assert explicit.slot_updates[SLOT_ACCEPTANCE] == "loss < 1.8"
+
+
+def test_m2c_expanded_model_token_and_auto() -> None:
+    backend = RuleChatBackend()
+    for text, expected in (
+        ("用 DeepSeek-R1-Distill-Qwen-7B", "DeepSeek-R1-Distill-Qwen-7B"),
+        (
+            "微调 deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+            "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+        ),
+        ("用 gemma-2-2b-it", "gemma-2-2b-it"),
+        ("用 ZhipuAI/GLM-4-9B-0414", "ZhipuAI/GLM-4-9B-0414"),
+        ("用 chatglm3-6b", "chatglm3-6b"),
+        ("用 yi-1.5-9b", "yi-1.5-9b"),
+        ("用 phi-3-mini-4k-instruct", "phi-3-mini-4k-instruct"),
+        ("用 baichuan2-7b", "baichuan2-7b"),
+        ("用 internlm2-7b", "internlm2-7b"),
+        ("用 minicpm-2b", "minicpm-2b"),
+        ("基座 auto", "auto"),
+        ("自动选型", "auto"),
+        ("自动推荐一个模型", "auto"),
+    ):
+        turn = backend.turn(ChatState.CLARIFYING, {}, ASK_HISTORY, text)
+        assert turn.slot_updates.get(SLOT_BASE_MODEL) == expected, text
+    not_model = backend.turn(ChatState.CLARIFYING, {}, ASK_HISTORY, "开启 auto_heal 试试")
+    assert SLOT_BASE_MODEL not in not_model.slot_updates
+
+
+def test_m2c_llm_schema_and_edit_priority() -> None:
+    assert INTENT_EDIT in LLM_INTENTS
+    assert "edit_code" in LLM_SYSTEM_PROMPT
+    assert "actions" in LLM_SYSTEM_PROMPT
+    called = False
+
+    def should_not_run(_prompt: str) -> str:
+        nonlocal called
+        called = True
+        return '{"intent": "revise", "slot_updates": {}, "reply": "不应该走到这里"}'
+
+    backend = LlmChatBackend(
+        provider="p", model="m", fallback=RuleChatBackend(), caller=should_not_run
+    )
+    turn = backend.turn(ChatState.BRIEFING, dict(ALL_FIVE), ASK_HISTORY, "把 epochs 改成 5")
+    assert not called
+    assert turn.intent == INTENT_EDIT
+    assert ACTION_SPEC_FIELD in turn.actions
+
+
+def test_m2c_llm_resolve_all_intents_and_no_confirm_loop() -> None:
+    def make_llm(payload: str) -> LlmChatBackend:
+        return LlmChatBackend(
+            provider="p", model="m", fallback=RuleChatBackend(), caller=lambda _p: payload
+        )
+
+    # BRIEFING + confirm 无变更 → 不出 BRIEF_KEY（破死循环）
+    confirm = make_llm('{"intent": "confirm", "slot_updates": {}, "reply": "确认收到"}').turn(
+        ChatState.BRIEFING, dict(ALL_FIVE), ASK_HISTORY, "确认"
+    )
+    assert confirm.intent == INTENT_CONFIRM
+    assert confirm.actions == (ACTION_CONFIRM_BRIEF,)
+    assert BRIEF_KEY not in confirm.slot_updates
+    assert confirm.next_state is None
+
+    # BRIEFING + revise 无变更 → 回 CLARIFYING，不出 BRIEF_KEY
+    revise = make_llm('{"intent": "revise", "slot_updates": {}, "reply": "好的，改哪项？"}').turn(
+        ChatState.BRIEFING, dict(ALL_FIVE), ASK_HISTORY, "不对，我想改一下"
+    )
+    assert revise.intent == INTENT_REVISE
+    assert revise.next_state == ChatState.CLARIFYING
+    assert BRIEF_KEY not in revise.slot_updates
+
+    # BRIEFING + off_topic 两轮 → 不出 BRIEF_KEY，第二轮 escalate
+    off_llm = make_llm('{"intent": "off_topic", "slot_updates": {}, "reply": "不太相关"}')
+    first = off_llm.turn(ChatState.BRIEFING, dict(ALL_FIVE), ASK_HISTORY, "今天吃什么")
+    assert first.intent == INTENT_OFF_TOPIC
+    assert first.actions == ()
+    assert BRIEF_KEY not in first.slot_updates
+    hist2 = [
+        *ASK_HISTORY,
+        {"role": "assistant", "content": first.reply, "intent": INTENT_OFF_TOPIC},
+    ]
+    second = off_llm.turn(ChatState.BRIEFING, dict(ALL_FIVE), hist2, "明天呢")
+    assert second.actions == (ACTION_ESCALATE,)
+    assert BRIEF_KEY not in second.slot_updates
+
+    # action → _detect_actions + allowlist，过滤未知动作
+    act = make_llm(
+        '{"intent": "action", "slot_updates": {}, "actions": ["logs", "rm_rf"], "reply": "好的"}'
+    ).turn(ChatState.DONE, dict(ALL_FIVE), ASK_HISTORY, "开始评测")
+    assert act.intent == INTENT_ACTION
+    assert ACTION_EVAL in act.actions
+    assert ACTION_LOGS in act.actions
+    assert ACTION_DEPLOY not in act.actions
+    assert "rm_rf" not in act.actions
+    assert BRIEF_KEY not in act.slot_updates
+
+    # edit_code 未命中正则表时安全回话，不出 BRIEF_KEY
+    unrouted = make_llm(
+        '{"intent": "edit_code", "slot_updates": {}, "reply": "请指明要改的文件与内容"}'
+    ).turn(ChatState.CLARIFYING, dict(ALL_FIVE), ASK_HISTORY, "帮我调得更稳一点")
+    assert unrouted.intent == INTENT_EDIT
+    assert BRIEF_KEY not in unrouted.slot_updates
+
+    # 非可编辑态（STAGING/RUNNING/DONE）永不出 BRIEF_KEY
+    for locked in (ChatState.STAGING, ChatState.RUNNING, ChatState.DONE):
+        payload = (
+            '{"intent": "provide_info", '
+            '"slot_updates": {"acceptance": "loss < 1.0"}, "reply": "收到"}'
+        )
+        out = make_llm(payload).turn(locked, dict(ALL_FIVE), ASK_HISTORY, "改成 loss < 1.0")
+        assert BRIEF_KEY not in out.slot_updates, locked
+        assert "简报已就绪" not in out.reply, locked
+
+
+def test_m2c_rule_non_editable_states_emitter_guard() -> None:
+    backend = RuleChatBackend()
+    done_turn = backend.turn(ChatState.DONE, dict(ALL_FIVE), ASK_HISTORY, "改成 loss < 1.5")
+    assert BRIEF_KEY not in done_turn.slot_updates
+    assert done_turn.slot_updates == {}
+    assert "简报已就绪" not in done_turn.reply
+    assert "开始新回合" in done_turn.reply
+
+    for locked in (ChatState.STAGING, ChatState.RUNNING, ChatState.APPROVED, ChatState.CANCELLED):
+        turn = backend.turn(locked, dict(ALL_FIVE), ASK_HISTORY, "改成 loss < 1.5")
+        assert BRIEF_KEY not in turn.slot_updates, locked
+        assert turn.slot_updates == {}, locked
+        assert "简报已就绪" not in turn.reply, locked
+
+    failed_turn = backend.turn(
+        ChatState.FAILED, dict(ALL_FIVE), ASK_HISTORY, "数据在 raw.jsonl，重试"
+    )
+    assert BRIEF_KEY not in failed_turn.slot_updates
+    assert failed_turn.slot_updates == {}
+    assert "简报已就绪" not in failed_turn.reply
+    assert failed_turn.next_state == ChatState.CLARIFYING
+    assert "reopen" not in failed_turn.reply.lower()
+    assert "开始新回合" not in failed_turn.reply
+    assert "重新训练" not in failed_turn.reply
+
+
+def test_m2c_action_words_precedence_and_non_goal_guard() -> None:
+    backend = RuleChatBackend()
+    eval_turn = backend.turn(ChatState.DONE, dict(ALL_FIVE), ASK_HISTORY, "开始评测")
+    assert eval_turn.actions == (ACTION_EVAL,)
+    export_turn = backend.turn(ChatState.DONE, dict(ALL_FIVE), ASK_HISTORY, "开始导出")
+    assert export_turn.actions == (ACTION_EXPORT,)
+    gguf_turn = backend.turn(ChatState.DONE, dict(ALL_FIVE), ASK_HISTORY, "导出 GGUF")
+    assert gguf_turn.actions == (ACTION_EXPORT,)
+    play_turn = backend.turn(ChatState.DONE, dict(ALL_FIVE), ASK_HISTORY, "开始试聊")
+    assert play_turn.actions == (ACTION_PLAYGROUND,)
+    reopen_turn = backend.turn(ChatState.DONE, dict(ALL_FIVE), ASK_HISTORY, "开始新回合")
+    assert reopen_turn.actions == (ACTION_REOPEN,)
+    target_turn = backend.turn(ChatState.CLARIFYING, {}, ASK_HISTORY, "查看目标云卡")
+    assert target_turn.actions == (ACTION_TARGETS,)
+    deploy_turn = backend.turn(ChatState.CLARIFYING, {}, ASK_HISTORY, "开始部署吧")
+    assert deploy_turn.actions == (ACTION_DEPLOY,)
+    # 「非目标：跳过」绝不可误触发 ACTION_TARGETS
+    from ftflow.agent.planner import _detect_actions
+
+    assert ACTION_TARGETS not in _detect_actions("非目标：跳过")
+    assert ACTION_TARGETS in _detect_actions("切换目标为 gpu198")

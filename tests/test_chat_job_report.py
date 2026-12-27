@@ -390,3 +390,357 @@ def test_read_project_target_rejects_traversal_symlink_and_bad_targets(tmp_path:
     manifest.unlink()
     manifest.symlink_to(outside)
     assert chat._read_project_target(tmp_path, "demo") == "local"
+
+
+# --- M2-C Task 3：staging 选型/无数据脚手架/严格审批匹配/DONE 后训练动作 --------
+
+
+class _M2cStubRunner:
+    def __init__(self) -> None:
+        self.jobs: list[jobs.Job] = []
+
+    def start_detached(
+        self,
+        root: Path,
+        name: str,
+        kind: str,
+        command: str,
+        *,
+        argv: list[str] | None = None,
+        port: int | None = None,
+        options: Any | None = None,
+    ) -> jobs.Job:
+        job_id = jobs.next_id()
+        jobs.create_job(
+            root, job_id, name, kind, f"{command} (stub)", f"state/logs/{job_id}.log",
+            argv=list(argv or []),
+        )
+        jobs.mark_running(root, job_id)
+        job = jobs.get_job(root, job_id)
+        self.jobs.append(job)
+        return job
+
+
+def _walk_done(root: Path, cid: str, job_id: str) -> None:
+    _walk(root, cid, "running", job_id=job_id)
+    chat.transition(root, cid, "done", actor="planner", reason="训练完成")
+
+
+def _write_clean_splits(root: Path, project: str) -> None:
+    splits = root / "projects" / project / "datasets" / "validated"
+    splits.mkdir(parents=True, exist_ok=True)
+    (splits / "train.jsonl").write_text(
+        json.dumps({"prompt": "你好请问有什么可以帮您", "response": "你好！"}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    (splits / "valid.jsonl").write_text(
+        json.dumps({"prompt": "退货流程怎么办理请问", "response": "请提供单号"}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    (splits / "test.jsonl").write_text(
+        json.dumps({"prompt": "配送时间一般要多久呢", "response": "48小时内"}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_terminal_success_report_includes_links_and_short_buttons(tmp_path: Path) -> None:
+    root = tmp_path
+    init_workspace(root, "ws")
+    _fake_project(root)
+    _fake_run_artifacts(root, failed=False)
+    _fabricate_job(root, "demo")
+    conv, _ = chat.create(root, "链接检查", "微调")
+    _walk(root, conv.id, "running", job_id=JID)
+    chat.register_job_listener(planner_on_job_terminal)
+    chat.on_job_terminal(root, JID, "succeeded", summary="完成", refs=[LOG_REL])
+    report = [m for m in _messages(root, conv.id) if m["type"] == "train_report"][-1]["content"]
+    assert all(len(btn) <= 20 for btn in report["buttons"])
+    links = report.get("links") or []
+    keys = {(item["view"], item.get("subview")) for item in links}
+    assert ("workspace", "logs") in keys
+    assert ("workspace", "series") in keys
+    assert ("workspace", "eval") in keys
+    assert ("playground", None) in keys
+    assert ("workspace", "export") in keys
+
+
+def test_executors_exposes_optional_target_and_preflight_preserving_setdefault(
+    tmp_path: Path,
+) -> None:
+    from ftflow.agent.planner import Executors
+    from ftflow.agent.tools import EXEC_LIST_TARGETS, EXEC_PREFLIGHT_REMOTE
+
+    empty_map = Executors(root=tmp_path).as_mapping()
+    assert EXEC_LIST_TARGETS not in empty_map
+    assert EXEC_PREFLIGHT_REMOTE not in empty_map
+    empty_map.setdefault(EXEC_LIST_TARGETS, lambda _r: [])
+    empty_map.setdefault(EXEC_PREFLIGHT_REMOTE, lambda _r, _p, _t: [])
+    assert callable(empty_map[EXEC_LIST_TARGETS])
+    assert callable(empty_map[EXEC_PREFLIGHT_REMOTE])
+
+    def list_fn(_r: Path) -> list[dict[str, Any]]:
+        return [{"alias": "gpu198"}]
+
+    def preflight_fn(_r: Path, _p: str, _t: str) -> list[dict[str, Any]]:
+        return []
+
+    full_map = Executors(
+        root=tmp_path, list_targets=list_fn, preflight_remote=preflight_fn
+    ).as_mapping()
+    assert full_map[EXEC_LIST_TARGETS] is list_fn
+    assert full_map[EXEC_PREFLIGHT_REMOTE] is preflight_fn
+
+
+def test_approved_card_strict_action_match(tmp_path: Path) -> None:
+    from ftflow.agent.planner import _approved_card
+
+    init_workspace(tmp_path, "ws")
+    conv, _ = chat.create(tmp_path, "卡匹配", "测试")
+    cid = conv.id
+    for payload in (
+        {"project": "demo"},
+        {"project": "demo", "action": ""},
+        {"project": "demo", "action": "train"},
+        {"project": "demo", "action": "eval"},
+        {"project": "demo", "action": "export"},
+        {"project": "demo", "action": "stop"},
+    ):
+        card = chat.create_approval(
+            tmp_path, cid, "deploy", payload,
+            summary="test", expires_at="2099-01-01T00:00:00+00:00",
+        )
+        chat.decide_approval(tmp_path, cid, card.approval_id, "approve")
+
+    train_card = _approved_card(tmp_path, cid, action=None)
+    assert train_card is not None and train_card.payload.get("action") == "train"
+    assert _approved_card(tmp_path, cid, action="eval").payload["action"] == "eval"  # type: ignore[union-attr]
+    assert _approved_card(tmp_path, cid, action="export").payload["action"] == "export"  # type: ignore[union-attr]
+    assert _approved_card(tmp_path, cid, action="stop").payload["action"] == "stop"  # type: ignore[union-attr]
+    assert _approved_card(tmp_path, cid, action="unknown") is None
+
+
+def test_staging_selector_and_no_data_scaffold(tmp_path: Path) -> None:
+    import yaml
+
+    from ftflow.agent.planner import (
+        SLOT_DATA_STRATEGY,
+        SLOT_TARGET,
+        RuleChatBackend,
+        handle_user_message,
+    )
+
+    init_workspace(tmp_path, "ws")
+    stub = _M2cStubRunner()
+    executors = {"root": tmp_path, "start_detached": stub.start_detached}
+
+    # 1) 无数据 synth 脚手架：跳过 run_import / build，发 data_branch 卡片并回 BRIEFING
+    conv, _ = chat.create(tmp_path, "synth-demo", "我想做客服微调")
+    cid = conv.id
+    handle_user_message(
+        tmp_path, cid, "没有数据，想造数据，基座 auto",
+        backend=RuleChatBackend(), executors=executors,
+    )
+    state_file = tmp_path / "agent" / "chat" / cid / "planner-state.json"
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved[SLOT_DATA_STRATEGY] == "synth"
+    assert SLOT_DATA_STRATEGY not in saved["slots"]
+    first_cards = [
+        c for m in _messages(tmp_path, cid)
+        if m["role"] == "assistant" and m["type"] == "text"
+        for c in (m["content"].get("cards") or [])
+    ]
+    assert any(card["kind"] == "data_branch" for card in first_cards)
+
+    handle_user_message(tmp_path, cid, "跳过", backend=RuleChatBackend(), executors=executors)
+    handle_user_message(tmp_path, cid, "跳过", backend=RuleChatBackend(), executors=executors)
+    assert chat.get_conversation(tmp_path, cid).state == "briefing"
+    handle_user_message(tmp_path, cid, "确认", backend=RuleChatBackend(), executors=executors)
+    after = chat.get_conversation(tmp_path, cid)
+    assert after.state == "briefing"
+    assert after.project is not None
+    assert stub.jobs == []  # 跳过 KIND_BUILD
+    tool_names = [
+        m["content"]["name"] for m in _messages(tmp_path, cid) if m["type"] == "tool_call"
+    ]
+    assert "code.generate" in tool_names
+    assert "selector.recommend" in tool_names
+    assert "data.import" not in tool_names
+    assert "data.profile" not in tool_names
+    assert "audit.run" not in tool_names
+    assistant_links = [
+        lnk for m in _messages(tmp_path, cid)
+        if m["role"] == "assistant" and m["type"] == "text"
+        for lnk in (m["content"].get("links") or [])
+    ]
+    assert any(
+        lnk.get("subview") == "synth" and lnk.get("project") == after.project
+        for lnk in assistant_links
+    )
+
+    # 2) 远端 target + 真数据：selector.recommend 仅记 warning 不改写 project.yaml
+    raw = tmp_path / "raw.jsonl"
+    raw.write_text('{"instruction":"hi","output":"hello"}\n', encoding="utf-8")
+    conv2, _ = chat.create(tmp_path, "remote-demo", "远端微调")
+    cid2 = conv2.id
+    handle_user_message(
+        tmp_path, cid2,
+        f"数据在 {raw}，基座 Qwen2.5-0.5B，验收 loss<2.0，本机 1 小时，不做多语言",
+        backend=RuleChatBackend(), executors=executors,
+    )
+    st2_path = tmp_path / "agent" / "chat" / cid2 / "planner-state.json"
+    st2 = json.loads(st2_path.read_text(encoding="utf-8"))
+    st2[SLOT_TARGET] = "gpu198"
+    st2_path.write_text(json.dumps(st2, ensure_ascii=False), encoding="utf-8")
+    handle_user_message(tmp_path, cid2, "确认", backend=RuleChatBackend(), executors=executors)
+    after2 = chat.get_conversation(tmp_path, cid2)
+    assert after2.state == "staging" and after2.project is not None
+    spec_data = yaml.safe_load(
+        (tmp_path / "projects" / after2.project / "project.yaml").read_text(encoding="utf-8")
+    )
+    assert spec_data["training"]["target"] == "gpu198"
+    calls2 = [m["content"]["name"] for m in _messages(tmp_path, cid2) if m["type"] == "tool_call"]
+    assert "selector.recommend" in calls2
+
+
+def test_done_post_train_actions_and_reopen_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.agent import planner
+    from ftflow.agent.planner import (
+        SLOT_DATA_STRATEGY,
+        SLOT_TARGET,
+        Executors,
+        RuleChatBackend,
+        handle_user_message,
+        run_decision_consequences,
+    )
+    from ftflow.core.errors import EXIT_INVALID_STATE, FtwError
+
+    root = tmp_path
+    init_workspace(root, "ws")
+    _fake_project(root)
+    _fake_run_artifacts(root, failed=False)
+    _write_clean_splits(root, "demo")
+    _fabricate_job(root, "demo")
+    stub = _M2cStubRunner()
+    executors = Executors(
+        root=root,
+        start_detached=stub.start_detached,
+        list_targets=lambda _r: {"gpu198": {"host": "10.0.0.1", "key": "/secret/id_rsa"}},
+    ).as_mapping()
+
+    conv, _ = chat.create(root, "done-demo", "客服问答微调")
+    cid = conv.id
+    _walk_done(root, cid, job_id=JID)
+    state_path = root / "agent" / "chat" / cid / "planner-state.json"
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(
+        json.dumps({
+            "slots": {"base_model": "Qwen2.5-0.5B"},
+            "assistant_intents": [],
+            "approval_id": "apr-old",
+            "deploy_failed": ["apr-fail"],
+            SLOT_DATA_STRATEGY: "synth",
+        }),
+        encoding="utf-8",
+    )
+
+    # targets：剥离 key，local 在前，并能绑定远端别名
+    handle_user_message(
+        root, cid, "查看目标 gpu198", backend=RuleChatBackend(), executors=executors
+    )
+    target_cards = [
+        c for m in _messages(root, cid)
+        if m["role"] == "assistant" and m["type"] == "text"
+        for c in (m["content"].get("cards") or [])
+        if c["kind"] == "target_picker"
+    ]
+    assert target_cards
+    t_rows = target_cards[-1]["payload"]["targets"]
+    assert t_rows[0]["alias"] == "local"
+    assert all("key" not in row for row in t_rows)
+    assert json.loads(state_path.read_text(encoding="utf-8"))[SLOT_TARGET] == "gpu198"
+
+    # logs / diagnose / playground
+    handle_user_message(root, cid, "查看日志", backend=RuleChatBackend(), executors=executors)
+    handle_user_message(root, cid, "诊断一下", backend=RuleChatBackend(), executors=executors)
+    handle_user_message(root, cid, "打开试聊", backend=RuleChatBackend(), executors=executors)
+    card_kinds = {
+        c["kind"] for m in _messages(root, cid)
+        if m["role"] == "assistant" and m["type"] == "text"
+        for c in (m["content"].get("cards") or [])
+    }
+    assert {"logs_excerpt", "diagnose_summary", "playground_status"} <= card_kinds
+
+    # eval：精确载荷 + 审批执行不覆盖 conversations.job_id
+    handle_user_message(root, cid, "开始评测", backend=RuleChatBackend(), executors=executors)
+    eval_card = [
+        a for a in chat.list_approvals(root, cid, kind="deploy", status="pending")
+        if a.payload.get("action") == "eval"
+    ][-1]
+    assert eval_card.payload == {
+        "action": "eval", "project": "demo", "adapter": "", "max_new_tokens": 256,
+    }
+    decided_eval = chat.decide_approval(root, cid, eval_card.approval_id, "approve")
+    run_decision_consequences(root, cid, decided_eval, "approve", executors=executors)
+    assert chat.get_conversation(root, cid).job_id == JID  # 绝不覆盖主训练 job_id
+    assert any(job.kind.startswith("eval") for job in stub.jobs)
+
+    # export：dry_run 预览 + 精确载荷 + 审批执行不覆盖 conversations.job_id
+    monkeypatch.setattr(
+        planner.tools.model_export,
+        "describe_model_export",
+        lambda _r, _p, options=None: (
+            "model.export",
+            "echo export",
+            ["echo", "export"],
+            {
+                "export_id": "exp-001",
+                "output_dir": "exports/exp-001",
+                "dry_run": bool(getattr(options, "dry_run", False)),
+            },
+        ),
+    )
+    handle_user_message(root, cid, "导出 gguf q8_0", backend=RuleChatBackend(), executors=executors)
+    export_card = [
+        a for a in chat.list_approvals(root, cid, kind="deploy", status="pending")
+        if a.payload.get("action") == "export"
+    ][-1]
+    assert export_card.payload == {
+        "action": "export", "project": "demo", "fmt": "gguf", "quant": "q8_0", "adapter": "",
+    }
+    decided_export = chat.decide_approval(root, cid, export_card.approval_id, "approve")
+    run_decision_consequences(root, cid, decided_export, "approve", executors=executors)
+    assert chat.get_conversation(root, cid).job_id == JID  # 绝不覆盖主训练 job_id
+    assert any(job.kind == "model.export" for job in stub.jobs)
+
+    # reopen：DONE → CLARIFYING（保留 running→done 审计事件），清四个键，保留 job_id/project
+    handle_user_message(root, cid, "开始新回合", backend=RuleChatBackend(), executors=executors)
+    reopened = chat.get_conversation(root, cid)
+    assert reopened.state == "clarifying"
+    assert reopened.job_id == JID
+    assert reopened.project == "demo"
+    cleared = json.loads(state_path.read_text(encoding="utf-8"))
+    assert cleared["slots"] == {}
+    assert cleared[SLOT_DATA_STRATEGY] is None
+    assert cleared["approval_id"] is None
+    assert cleared["deploy_failed"] == []
+    events = chat.events_after(root, cid, 0)
+    assert any(e["from_state"] == "running" and e["to_state"] == "done" for e in events)
+    assert any(e["from_state"] == "done" and e["to_state"] == "clarifying" for e in events)
+
+    # reopen 守卫：非 DONE 态（含 FAILED / CLARIFYING）一律抛 EXIT_INVALID_STATE (31)
+    with pytest.raises(FtwError) as caught:
+        handle_user_message(root, cid, "开始新回合", backend=RuleChatBackend(), executors=executors)
+    assert caught.value.code == EXIT_INVALID_STATE
+    conv_fail, _ = chat.create(root, "fail-demo", "失败会话")
+    for step in ("clarifying", "briefing", "approved", "staging", "running", "failed"):
+        chat.transition(root, conv_fail.id, step, actor="planner", reason="走到 failed")
+    with pytest.raises(FtwError) as caught_fail:
+        handle_user_message(
+            root, conv_fail.id, "开始新回合", backend=RuleChatBackend(), executors=executors
+        )
+    assert caught_fail.value.code == EXIT_INVALID_STATE

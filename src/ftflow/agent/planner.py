@@ -62,12 +62,20 @@ from ftflow.agent import code_proposals, tools
 from ftflow.agent.tools import (
     EXEC_DISPATCH_STOP,
     EXEC_DISPATCH_TRAIN,
+    EXEC_LIST_TARGETS,
+    EXEC_PREFLIGHT_REMOTE,
     EXEC_START_DETACHED,
     EXEC_STOP_JOB,
     TOOL_CODE_APPLY,
     TOOL_CODE_GENERATE,
     TOOL_CODE_PROPOSE,
+    TOOL_EVAL_RUN,
+    TOOL_JOB_LOGS,
     TOOL_JOB_STATUS,
+    TOOL_MODEL_EXPORT,
+    TOOL_PLAYGROUND_STATUS,
+    TOOL_SELECTOR_RECOMMEND,
+    TOOL_TARGET_LIST,
     TOOL_TASK_ANALYZE,
     TOOL_TRAIN_DEPLOY,
     TOOL_TRAIN_DIAGNOSE,
@@ -83,16 +91,21 @@ from ftflow.core import (
     locks,
     profile,
     runner,
+    selector,
     settings,
     vram,
     workspace,
 )
 from ftflow.core.chat import (
     ApprovalKind,
+    CardAction,
+    ChatCard,
     ConversationStage,
     ConversationState,
+    DeepLink,
     MessageRole,
     MessageType,
+    TextContent,
     TrainReportContent,
 )
 from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, EXIT_INVALID_STATE, FtwError
@@ -115,10 +128,20 @@ SLOT_KEYS: tuple[str, ...] = (
     SLOT_CONSTRAINT,
     SLOT_NON_GOAL,
 )
+# M2-C：存在 planner-state.json 顶层的扩展键（刻意放在 SLOT_KEYS 外，保住 task.analyze 缺口契约）。
+SLOT_DATA_STRATEGY = "data_strategy"
+SLOT_TARGET = "target"
+DATA_STRATEGY_SYNTH = "synth"
+DATA_STRATEGY_SEARCH = "search"
+DATA_STRATEGY_UPLOAD = "upload"
 # 08 §0 R6：数据位置/验收判据/基座必答；约束/非目标可「跳过」落显式默认值。
 REQUIRED_SLOTS: tuple[str, ...] = (SLOT_DATA_PATH, SLOT_ACCEPTANCE, SLOT_BASE_MODEL)
 DEFAULT_CONSTRAINT = "本机 MPS + Spec 默认超参"
 DEFAULT_NON_GOAL: list[str] = ["无（由用户确认）"]
+DEFAULT_NOVICE_ACCEPTANCE = "测试集基座对比指标优于基座 + 试聊对比人工体验通过"
+DEFAULT_EXPORT_FMT = "merged"
+DEFAULT_EXPORT_QUANT = "q4_k_m"
+DEFAULT_EVAL_MAX_NEW_TOKENS = 256
 # slot_updates 的保留键：简报合成产物（非槽位），进入 briefing 时写入。
 BRIEF_KEY = "brief"
 
@@ -128,11 +151,13 @@ INTENT_CONFIRM = "confirm"
 INTENT_REVISE = "revise"
 INTENT_ACTION = "action"
 INTENT_OFF_TOPIC = "off_topic"
+INTENT_EDIT = "edit_code"
 LLM_INTENTS: frozenset[str] = frozenset({
     INTENT_PROVIDE_INFO,
     INTENT_CONFIRM,
     INTENT_REVISE,
     INTENT_ACTION,
+    INTENT_EDIT,
     INTENT_OFF_TOPIC,
 })
 
@@ -143,17 +168,32 @@ ACTION_STOP = "stop"
 ACTION_STATUS = "status"
 ACTION_LOGS = "logs"
 ACTION_DIAGNOSE = "diagnose"
+ACTION_TARGETS = "targets"
+ACTION_EVAL = "eval"
+ACTION_EXPORT = "export"
+ACTION_PLAYGROUND = "playground"
+ACTION_REOPEN = "reopen"
 ACTION_ESCALATE = "escalate"
 
-# 11c 对话改码（ADR-0017 / 04-codegen §3）：意图只有 rule 后端会出（LLM 提示词
-# 未扩，LLM 模式遇改码诉求经 fallback 走 rule 同表），执行归 handle_user_message
-# 胶水——backend 只建议，不落盘（R3）。
-INTENT_EDIT = "edit_code"
+# 11c 对话改码（ADR-0017 / 04-codegen §3）：执行归 handle_user_message 胶水，backend 不落盘（R3）。
 ACTION_SPEC_FIELD = "spec_field"
 ACTION_CODE_EDIT = "code_edit"
 # slot_updates 的保留键：spec_field 命中的 Spec patch（由路由规则确定性算出），
 # 与 BRIEF_KEY 同款「保留键绕过槽位合并」。
 SPEC_PATCH_KEY = "spec_field_patch"
+
+_SPECIFIC_ACTIONS: frozenset[str] = frozenset({
+    ACTION_EVAL,
+    ACTION_EXPORT,
+    ACTION_PLAYGROUND,
+    ACTION_REOPEN,
+    ACTION_TARGETS,
+    ACTION_LOGS,
+    ACTION_DIAGNOSE,
+    ACTION_STATUS,
+    ACTION_STOP,
+})
+LLM_ACTIONS_ALLOWLIST: frozenset[str] = _SPECIFIC_ACTIONS | {ACTION_DEPLOY}
 
 # 一次澄清最多问三个缺口（08 §2 澄清剧本）；优先级即 SLOT_KEYS 顺序。
 MAX_QUESTIONS_PER_TURN = 3
@@ -177,18 +217,34 @@ SLOT_QUESTIONS: dict[str, str] = {
 }
 
 # --- 08 §2 规则表：关键词与模式（确定性，全部在此一处定义） -------------------
+# 无数据分流短语：具体策略（search/upload）优先于宽泛的「没有数据」。
+_DATA_STRATEGY_PATTERNS: tuple[tuple[str, str], ...] = (
+    ("搜公开数据集", DATA_STRATEGY_SEARCH),
+    ("找公开数据", DATA_STRATEGY_SEARCH),
+    ("公开数据集", DATA_STRATEGY_SEARCH),
+    ("上传数据", DATA_STRATEGY_UPLOAD),
+    ("拖拽上传", DATA_STRATEGY_UPLOAD),
+    ("造数据", DATA_STRATEGY_SYNTH),
+    ("合成数据", DATA_STRATEGY_SYNTH),
+    ("蒸馏数据", DATA_STRATEGY_SYNTH),
+    ("没有数据", DATA_STRATEGY_SYNTH),
+    ("没数据", DATA_STRATEGY_SYNTH),
+    ("暂无数据", DATA_STRATEGY_SYNTH),
+)
 # 路径：含 / 或 ~ 或数据扩展名；再要求含字母或 ~，滤掉「1/2」这类纯数字片段。
 _PATH_TOKEN = re.compile(
     r"~/?[A-Za-z0-9.\-_]+(?:/[A-Za-z0-9.\-_]+)*"
     r"|/?[A-Za-z0-9.\-_]+(?:/[A-Za-z0-9.\-_]+)+"
     r"|/?[A-Za-z0-9.\-_]+\.(?:jsonl|json|csv|xlsx)"
 )
-# 模型名：qwen|llama|mistral + 规格号（须含数字）；否定的前后缀排除 CJK 粘连。
+# 模型名：覆盖主流开源系（chatglm 排 glm 前避免截断）；保留组织前缀以防 HF 401。
 _MODEL_TOKEN = re.compile(
-    r"(?i)(?<![A-Za-z0-9_])(?:[A-Za-z0-9.\-_]+/)?(?:qwen|llama|mistral)[A-Za-z0-9.\-_]*\d[A-Za-z0-9.\-_]*"
+    r"(?i)(?<![A-Za-z0-9_])(?:[A-Za-z0-9.\-_]+/)?"
+    r"(?:qwen|deepseek|llama|mistral|gemma|chatglm|glm|yi|phi|baichuan|internlm|minicpm)"
+    r"[A-Za-z0-9.\-_]*\d[A-Za-z0-9.\-_]*"
 )
-# 组织前缀（Qwen/Qwen2.5-…）必须一起收：截成裸 id 后本地快照解析不到、
-# 引擎按裸 id 去 HF 拉会 401——2026-11-17 真机对话实测抓出。
+_AUTO_MODEL_WORDS = re.compile(r"(?i)(?<![A-Za-z0-9_])auto(?![A-Za-z0-9_])|自动选型|自动推荐")
+_TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 # 验收：指标词 + 数字阈值；全角比较符一并归一。
 _ACCEPTANCE_TOKEN = re.compile(
     r"(?i)(loss|accuracy|exact[\-_ ]?match|acc|em|f1|bleu|rouge)"
@@ -223,6 +279,10 @@ _SKIP_TARGETED = re.compile(
 _CONFIRM_WORDS = re.compile(r"确认|可以|批准|同意|(?<![a-z])ok(?![a-z])", re.IGNORECASE)
 _REVISE_WORDS = re.compile(r"不对|换|改")
 _ACTION_WORDS: tuple[tuple[str, str], ...] = (
+    ("开始新回合", ACTION_REOPEN),
+    ("重新训练", ACTION_REOPEN),
+    ("新一轮", ACTION_REOPEN),
+    ("重开会话", ACTION_REOPEN),
     ("开始", ACTION_DEPLOY),
     ("部署", ACTION_DEPLOY),
     ("停止", ACTION_STOP),
@@ -234,6 +294,20 @@ _ACTION_WORDS: tuple[tuple[str, str], ...] = (
     ("好了吗", ACTION_STATUS),
     ("日志", ACTION_LOGS),
     ("诊断", ACTION_DIAGNOSE),
+    ("目标", ACTION_TARGETS),
+    ("云卡", ACTION_TARGETS),
+    ("远端", ACTION_TARGETS),
+    ("算力", ACTION_TARGETS),
+    ("gpu", ACTION_TARGETS),
+    ("评测", ACTION_EVAL),
+    ("评估", ACTION_EVAL),
+    ("导出", ACTION_EXPORT),
+    ("gguf", ACTION_EXPORT),
+    ("ollama", ACTION_EXPORT),
+    ("合并权重", ACTION_EXPORT),
+    ("试聊", ACTION_PLAYGROUND),
+    ("对比", ACTION_PLAYGROUND),
+    ("对话测试", ACTION_PLAYGROUND),
 )
 # 结果类问句（「训练完了吗/结果如何/好了吗」）归 status——用户在 running/done
 # 态最常问的就是这个，当 off-topic 会把人推向转人工（chat-e2e UX 缺口 1）。
@@ -243,6 +317,15 @@ _TO_CLARIFYING = frozenset({
     ChatState.DRAFTING, ChatState.CLARIFYING, ChatState.BRIEFING, ChatState.FAILED,
 })
 _TO_BRIEFING = frozenset({ChatState.DRAFTING, ChatState.CLARIFYING})
+_BRIEF_EMIT_STATES = frozenset({ChatState.DRAFTING, ChatState.CLARIFYING, ChatState.BRIEFING})
+_NON_EDITABLE_STATES = frozenset({
+    ChatState.STAGING,
+    ChatState.RUNNING,
+    ChatState.APPROVED,
+    ChatState.FAILED,
+    ChatState.CANCELLED,
+    ChatState.DONE,
+})
 
 # ADR-0016 提示词四要点：①只理解不承诺执行；②严格 JSON；③槽位表与跳过语义；
 # ④结论引用原文不编造。
@@ -250,9 +333,11 @@ LLM_SYSTEM_PROMPT = (
     "你是 ftflow 对话规划器的理解模块，只做理解与规划：抽槽位、判意图、写回复。"
     "禁止承诺执行任何操作：训练/部署/删除都由确定性代码与审批负责。\n"
     "输出严格的 JSON 对象，不要输出 JSON 之外的任何文字。schema：\n"
-    '{"intent": "provide_info|confirm|revise|action|off_topic", '
+    '{"intent": "provide_info|confirm|revise|action|edit_code|off_topic", '
     '"slot_updates": {"data_path": "str", "acceptance": "str", "base_model": "str", '
-    '"constraint": "str", "non_goal": ["str"]}, "reply": "str"}\n'
+    '"constraint": "str", "non_goal": ["str"]}, "actions": ["str"], "reply": "str"}\n'
+    "intent 说明：edit_code=改参数或改代码；actions 为可选动作词表"
+    "（deploy/stop/status/logs/diagnose/targets/eval/export/playground/reopen）。\n"
     "槽位定义：data_path=数据文件路径；acceptance=验收判据（指标+阈值原文）；"
     "base_model=基座模型；constraint=目标机/时限/显存/预算约束；non_goal=非目标列表。\n"
     "跳过语义：用户对约束/非目标回答跳过时写对应键，值分别用"
@@ -358,15 +443,79 @@ def _extract_non_goals(user_input: str) -> list[str]:
     return items
 
 
+def _valid_target_alias(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    alias = raw.strip()
+    if (
+        not alias
+        or alias in {".", ".."}
+        or ".." in alias
+        or "/" in alias
+        or "\\" in alias
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in alias)
+        or not _TARGET_ALIAS_RE.fullmatch(alias)
+    ):
+        return None
+    return alias
+
+
+def _catalog_model_names() -> tuple[str, ...]:
+    names: set[str] = set()
+    for item in selector.MODEL_CATALOG:
+        names.add(item.id)
+        if item.hf_id:
+            names.add(item.hf_id)
+        names.add(item.id.rsplit("/", 1)[-1])
+    for cand in selector.DEFAULT_CANDIDATES:
+        names.add(cand.id)
+        names.add(cand.id.rsplit("/", 1)[-1])
+    return tuple(sorted(names, key=len, reverse=True))
+
+
+_CATALOG_NAMES: tuple[str, ...] = _catalog_model_names()
+
+
+def _extract_base_model(user_input: str) -> str | None:
+    """识别模型名：先走正则词表（保留组织前缀），再查目录表，最后匹配 auto/自动选型。"""
+    matched = _MODEL_TOKEN.search(user_input)
+    if matched:
+        return matched.group(0)
+    lower = user_input.lower()
+    for candidate in _CATALOG_NAMES:
+        idx = lower.find(candidate.lower())
+        if idx < 0:
+            continue
+        before = user_input[idx - 1] if idx > 0 else ""
+        end = idx + len(candidate)
+        after = user_input[end] if end < len(user_input) else ""
+        if (before and (before.isascii() and (before.isalnum() or before == "_"))) or (
+            after and (after.isascii() and (after.isalnum() or after == "_"))
+        ):
+            continue
+        return user_input[idx:end]
+    if _AUTO_MODEL_WORDS.search(user_input):
+        return "auto"
+    return None
+
+
+def detect_data_strategy(user_input: str) -> str | None:
+    """显式无数据分流词 → synth/search/upload；不匹配则返回 None。"""
+    for phrase, strategy in _DATA_STRATEGY_PATTERNS:
+        if phrase in user_input:
+            return strategy
+    return None
+
+
 def _extract_slots(user_input: str) -> dict[str, Any]:
     """按规则表抽五槽位；命中任意一项即视为 provide_info。"""
     extracted: dict[str, Any] = {}
     path = _first_path(user_input)
     if path:
         extracted[SLOT_DATA_PATH] = path
-    model = _MODEL_TOKEN.search(user_input)
+    model = _extract_base_model(user_input)
     if model:
-        extracted[SLOT_BASE_MODEL] = model.group(0)
+        extracted[SLOT_BASE_MODEL] = model
     acceptance = _extract_acceptance(user_input)
     if acceptance:
         extracted[SLOT_ACCEPTANCE] = acceptance
@@ -414,6 +563,34 @@ def _merge_slots(
 def _gaps(merged: Mapping[str, Any]) -> list[str]:
     """缺的槽位，按 数据位置→验收→基座→约束→非目标 优先级排列。"""
     return [key for key in SLOT_KEYS if not merged.get(key)]
+
+
+def _backend_gaps(merged: Mapping[str, Any], data_strategy: str | None) -> list[str]:
+    """后端澄清缺口：synth/search 策略下可先建脚手架，不再重复追问 data_path。"""
+    gaps = _gaps(merged)
+    if data_strategy in (DATA_STRATEGY_SYNTH, DATA_STRATEGY_SEARCH):
+        return [key for key in gaps if key != SLOT_DATA_PATH]
+    return gaps
+
+
+def _apply_novice_acceptance(
+    merged: dict[str, Any],
+    changed: dict[str, Any],
+    *,
+    data_strategy: str | None,
+    has_goal: bool,
+    user_input: str,
+) -> bool:
+    """目标+数据/策略+基座齐且无显式验收词时，自动补新手默认验收判据。"""
+    if not has_goal or merged.get(SLOT_ACCEPTANCE) or _extract_acceptance(user_input) is not None:
+        return False
+    has_data = bool(merged.get(SLOT_DATA_PATH) or data_strategy)
+    has_model = bool(merged.get(SLOT_BASE_MODEL))
+    if not (has_data and has_model):
+        return False
+    merged[SLOT_ACCEPTANCE] = DEFAULT_NOVICE_ACCEPTANCE
+    changed[SLOT_ACCEPTANCE] = DEFAULT_NOVICE_ACCEPTANCE
+    return True
 
 
 def extract_slots(user_input: str) -> dict[str, Any]:
@@ -485,10 +662,12 @@ def _acceptance_item(acceptance_raw: str) -> dict[str, str]:
 def compose_brief(merged_slots: Mapping[str, Any], background: str) -> dict[str, Any]:
     """slots → 简报（08 §2 简报合成的唯一定义处，rule 与 llm 后端共用）。"""
     acceptance_raw = str(merged_slots.get(SLOT_ACCEPTANCE, ""))
-    goal = (
-        f"用 {merged_slots.get(SLOT_DATA_PATH, '')} 微调 "
-        f"{merged_slots.get(SLOT_BASE_MODEL, '')}，验收：{acceptance_raw}"
+    strategy = merged_slots.get(SLOT_DATA_STRATEGY)
+    data_label = str(
+        merged_slots.get(SLOT_DATA_PATH)
+        or (f"待准备（策略：{strategy}）" if strategy else "")
     )
+    goal = f"用 {data_label} 微调 {merged_slots.get(SLOT_BASE_MODEL, '')}，验收：{acceptance_raw}"
     non_goals = merged_slots.get(SLOT_NON_GOAL)
     return {
         "background": background,
@@ -530,13 +709,67 @@ def _consecutive_offtopic(history: list[dict[str, Any]]) -> int:
     return count
 
 
+def _suppress_generic_deploy(user_input: str, actions: tuple[str, ...]) -> tuple[str, ...]:
+    """命中任一具体动作且用户未显式说「部署」时，抑制泛化的「开始→deploy」。"""
+    has_specific = any(action in _SPECIFIC_ACTIONS for action in actions)
+    if has_specific and "部署" not in user_input:
+        return tuple(action for action in actions if action != ACTION_DEPLOY)
+    return actions
+
+
 def _detect_actions(user_input: str) -> tuple[str, ...]:
-    """动作词表（08 §2）：开始/部署→deploy，停→stop，状态/日志/诊断→同名。"""
+    """动作词表（08 §2 + M2-C）：忽略「非目标」，具体动作抑制泛化「开始→deploy」。"""
+    lower = user_input.lower()
     actions: list[str] = []
     for word, action in _ACTION_WORDS:
-        if word in user_input and action not in actions:
+        if word == "目标":
+            matched = bool(re.search(r"(?<!非)目标", user_input))
+        else:
+            matched = word in lower
+        if matched and action not in actions:
             actions.append(action)
-    return tuple(actions)
+    return _suppress_generic_deploy(user_input, tuple(actions))
+
+
+def _non_editable_turn(state: ChatState, intent: str) -> Turn:
+    """非可编辑态守卫：绝不出 BRIEF_KEY、不改槽位、不谎称「简报已就绪」。"""
+    if state == ChatState.DONE:
+        reply = (
+            "当前训练已完成。可执行后训练动作（评测/试聊/导出/查看日志/诊断/查看目标），"
+            "或说「开始新回合」重开一轮。"
+        )
+        return Turn(intent=intent, reply=reply, next_state=None)
+    if state == ChatState.FAILED:
+        reply = "当前会话处于失败态，已回到澄清阶段。请补充数据、基座或验收信息后重新确认。"
+        return Turn(
+            intent=intent,
+            reply=reply,
+            next_state=_propose_state(ChatState.FAILED, ChatState.CLARIFYING),
+        )
+    messages = {
+        ChatState.STAGING: (
+            "当前会话正在准备工程或等待部署审批，暂不修改需求槽位；可查询状态或日志。"
+        ),
+        ChatState.RUNNING: (
+            "当前训练正在进行中，暂不修改需求槽位；可查询状态、查看日志、诊断或请求停止。"
+        ),
+        ChatState.APPROVED: "当前简报已批准，等待进入工程生成阶段，暂不修改需求槽位。",
+        ChatState.CANCELLED: "当前会话已取消，不再接收槽位修改。",
+    }
+    return Turn(intent=intent, reply=messages.get(state, "当前状态暂不支持修改需求槽位。"))
+
+
+def _strategy_note(strategy: str) -> str:
+    notes = {
+        DATA_STRATEGY_SYNTH: (
+            "已按「合成数据」准备：可点下方卡片打开合成向导，或随时上传本地样例。"
+        ),
+        DATA_STRATEGY_SEARCH: (
+            "已按「公开数据集」准备：可点下方卡片搜索公开数据集，或随时上传本地样例。"
+        ),
+        DATA_STRATEGY_UPLOAD: "已按「上传数据」准备：请通过下方卡片上传或拖拽数据文件。",
+    }
+    return notes.get(strategy, "")
 
 
 def _propose_state(current: ChatState, target: ChatState) -> ChatState | None:
@@ -567,8 +800,9 @@ def _clarify_reply(
         parts.append("已识别：" + "；".join(known))
     if note:
         parts.append(note)
-    questions = " ".join(SLOT_QUESTIONS[gap] for gap in gaps[:MAX_QUESTIONS_PER_TURN])
-    parts.append("还差：" + questions)
+    if gaps:
+        questions = " ".join(SLOT_QUESTIONS[gap] for gap in gaps[:MAX_QUESTIONS_PER_TURN])
+        parts.append("还差：" + questions)
     return "\n".join(parts)
 
 
@@ -596,40 +830,37 @@ def _briefing_reply(
 # --- RuleChatBackend 的回合解析（无状态纯函数） --------------------------------
 
 
-def _resolve_complete(
-    state: ChatState,
-    merged: dict[str, Any],
-    changed: dict[str, Any],
-    conflicts: list[str],
-    history: list[dict[str, Any]],
-    user_input: str,
-    note: str | None,
-) -> Turn:
-    """五项齐 → briefing：附确认动作与合成简报（08 §2 边界：一次给全直达）。"""
-    brief = compose_brief(merged, _first_user_text(history, user_input))
-    reply = _briefing_reply(brief, merged.get(SLOT_CONSTRAINT), note, conflicts)
+@dataclass(frozen=True)
+class _CompleteCtx:
+    state: ChatState
+    merged: dict[str, Any]
+    changed: dict[str, Any]
+    conflicts: list[str]
+    history: list[dict[str, Any]]
+    user_input: str
+    note: str | None = None
+    data_strategy: str | None = None
+
+
+def _resolve_complete(ctx: _CompleteCtx) -> Turn:
+    """五项齐 → briefing：非可编辑态守卫拦截，绝不出 BRIEF_KEY。"""
+    if ctx.state not in _BRIEF_EMIT_STATES:
+        return _non_editable_turn(ctx.state, INTENT_PROVIDE_INFO)
+    brief_slots = dict(ctx.merged)
+    if ctx.data_strategy:
+        brief_slots[SLOT_DATA_STRATEGY] = ctx.data_strategy
+    brief = compose_brief(brief_slots, _first_user_text(ctx.history, ctx.user_input))
+    reply = _briefing_reply(brief, ctx.merged.get(SLOT_CONSTRAINT), ctx.note, ctx.conflicts)
+    updates = dict(ctx.changed)
+    if ctx.data_strategy:
+        updates[SLOT_DATA_STRATEGY] = ctx.data_strategy
+    updates[BRIEF_KEY] = brief
     return Turn(
         intent=INTENT_PROVIDE_INFO,
-        slot_updates={**changed, BRIEF_KEY: brief},
+        slot_updates=updates,
         reply=reply,
-        next_state=_propose_state(state, ChatState.BRIEFING),
+        next_state=_propose_state(ctx.state, ChatState.BRIEFING),
         actions=(ACTION_CONFIRM_BRIEF,),
-    )
-
-
-def _resolve_clarify(
-    state: ChatState,
-    merged: dict[str, Any],
-    changed: dict[str, Any],
-    conflicts: list[str],
-    gaps: list[str],
-    note: str | None,
-) -> Turn:
-    return Turn(
-        intent=INTENT_PROVIDE_INFO,
-        slot_updates=dict(changed),
-        reply=_clarify_reply(merged, gaps, conflicts, note),
-        next_state=_propose_state(state, ChatState.CLARIFYING),
     )
 
 
@@ -713,6 +944,29 @@ def _edit_intent_turn(user_input: str) -> Turn | None:
     )
 
 
+def _merge_notes(*notes: str | None) -> str | None:
+    parts = [text for text in notes if text]
+    return "\n".join(parts) if parts else None
+
+
+def _apply_rule_skip(
+    merged: dict[str, Any],
+    changed: dict[str, Any],
+    user_input: str,
+    strategy: str | None,
+) -> tuple[list[str], str | None]:
+    gaps = _backend_gaps(merged, strategy)
+    skip = _skip_update(user_input, gaps)
+    if skip is None:
+        return gaps, None
+    slot_name, default_value = skip
+    merged_next, skip_changed, _ = _merge_slots(merged, {slot_name: default_value})
+    merged.clear()
+    merged.update(merged_next)
+    changed.update(skip_changed)
+    return _backend_gaps(merged, strategy), _skip_note(slot_name)
+
+
 class RuleChatBackend:
     """规则后端：确定性规则表，无 IO 无 LLM（风格照 agent/proposals.py 的 rule 模式）。
 
@@ -728,37 +982,67 @@ class RuleChatBackend:
         history: list[dict[str, Any]],
         user_input: str,
     ) -> Turn:
-        # 11c 改码意图最先判（"把 epochs 改成 5" 若走到槽位链会被 revise 词误收）。
         edit_turn = _edit_intent_turn(user_input)
         if edit_turn is not None:
             return edit_turn
+        if state in _NON_EDITABLE_STATES:
+            actions = _detect_actions(user_input)
+            if actions:
+                return Turn(
+                    intent=INTENT_ACTION,
+                    actions=actions,
+                    reply=f"已记录动作：{'、'.join(actions)}。",
+                )
+            return _non_editable_turn(state, INTENT_PROVIDE_INFO)
+        detected = detect_data_strategy(user_input)
+        strategy = detected or (
+            str(slots[SLOT_DATA_STRATEGY]) if slots.get(SLOT_DATA_STRATEGY) else None
+        )
         extracted = _extract_slots(user_input)
         merged, changed, conflicts = _merge_slots(slots, extracted)
-        gaps = _gaps(merged)
-        skip = _skip_update(user_input, gaps)
-        note: str | None = None
-        if skip is not None:
-            slot_name, default_value = skip
-            merged, skip_changed, _ = _merge_slots(merged, {slot_name: default_value})
-            changed.update(skip_changed)
-            gaps = _gaps(merged)
-            note = _skip_note(slot_name)
+        _apply_novice_acceptance(
+            merged, changed, data_strategy=strategy,
+            has_goal=bool(_first_user_text(history, user_input).strip()), user_input=user_input,
+        )
+        gaps, skip_note = _apply_rule_skip(merged, changed, user_input, strategy)
+        note = _merge_notes(_strategy_note(detected) if detected else None, skip_note)
+        updates = {**changed, SLOT_DATA_STRATEGY: detected} if detected else dict(changed)
         if not gaps:
-            if changed or note or conflicts or extracted:
-                return _resolve_complete(
-                    state, merged, changed, conflicts, history, user_input, note
-                )
+            if changed or note or conflicts or extracted or detected:
+                return _resolve_complete(_CompleteCtx(
+                    state=state, merged=merged, changed=changed, conflicts=conflicts,
+                    history=history, user_input=user_input, note=note, data_strategy=strategy,
+                ))
             return _resolve_without_slots(state, gaps, history, user_input)
-        if extracted or skip is not None:
-            return _resolve_clarify(state, merged, changed, conflicts, gaps, note)
+        if extracted or skip_note is not None or detected:
+            return Turn(
+                intent=INTENT_PROVIDE_INFO,
+                slot_updates=updates,
+                reply=_clarify_reply(merged, gaps, conflicts, note),
+                next_state=_propose_state(state, ChatState.CLARIFYING),
+            )
         return _resolve_without_slots(state, gaps, history, user_input)
 
 
-# --- LlmChatBackend（ADR-0016 占位实现） ---------------------------------------
+# --- LlmChatBackend（ADR-0016 + M2-C 全意图） ---------------------------------
 
 
-def _parse_llm_payload(raw: str) -> tuple[str, dict[str, Any], str]:
-    """校验 LLM 输出 schema（intent/slot_updates/reply）；不合 schema 抛 ValueError。"""
+def _parse_llm_actions(payload: Mapping[str, Any]) -> tuple[str, ...]:
+    raw_actions = payload.get("actions", [])
+    if raw_actions is None:
+        return ()
+    if not isinstance(raw_actions, list) or not all(isinstance(a, str) for a in raw_actions):
+        raise ValueError("actions 必须是字符串列表")
+    cleaned: list[str] = []
+    for item in raw_actions:
+        action = item.strip()
+        if action in LLM_ACTIONS_ALLOWLIST and action not in cleaned:
+            cleaned.append(action)
+    return tuple(cleaned)
+
+
+def _parse_llm_response(raw: str) -> tuple[str, dict[str, Any], str, tuple[str, ...]]:
+    """校验 LLM 输出 schema（intent/slot_updates/actions/reply）；不合 schema 抛 ValueError。"""
     text = raw.strip()
     if text.startswith("```"):
         text = text.lstrip("`")
@@ -789,7 +1073,13 @@ def _parse_llm_payload(raw: str) -> tuple[str, dict[str, Any], str]:
     reply = payload.get("reply")
     if not isinstance(reply, str) or not reply.strip():
         raise ValueError("reply 必须是非空字符串")
-    return str(intent), clean, reply.strip()
+    return str(intent), clean, reply.strip(), _parse_llm_actions(payload)
+
+
+def _parse_llm_payload(raw: str) -> tuple[str, dict[str, Any], str]:
+    """兼容旧三元组签名。"""
+    intent, clean, reply, _actions = _parse_llm_response(raw)
+    return intent, clean, reply
 
 
 ANTHROPIC_PROVIDER = settings.ANTHROPIC_PROVIDER
@@ -889,6 +1179,72 @@ def _http_complete(
     return content
 
 
+@dataclass(frozen=True)
+class _LlmTurnCtx:
+    state: ChatState
+    intent: str
+    updates: dict[str, Any]
+    reply: str
+    slots: dict[str, Any]
+    history: list[dict[str, Any]]
+    user_input: str
+    llm_actions: tuple[str, ...] = ()
+
+
+def _merge_llm_actions(user_input: str, llm_actions: tuple[str, ...]) -> tuple[str, ...]:
+    merged = list(_detect_actions(user_input))
+    for action in llm_actions:
+        if action in LLM_ACTIONS_ALLOWLIST and action not in merged:
+            merged.append(action)
+    return _suppress_generic_deploy(user_input, tuple(merged))
+
+
+def _llm_off_topic_turn(
+    state: ChatState, reply: str, history: list[dict[str, Any]], *, next_state: ChatState | None
+) -> Turn:
+    actions: tuple[str, ...] = ()
+    text = reply
+    if _consecutive_offtopic(history) + 1 >= OFF_TOPIC_ESCALATE_AFTER:
+        actions = (ACTION_ESCALATE,)
+        text = f"{reply}\n（连续未识别，建议转人工确认需求）"
+    return Turn(intent=INTENT_OFF_TOPIC, reply=text, next_state=next_state, actions=actions)
+
+
+def _resolve_llm_complete(
+    ctx: _LlmTurnCtx,
+    merged: dict[str, Any],
+    changed: dict[str, Any],
+    extra: dict[str, Any],
+    parts: list[str],
+) -> Turn:
+    if ctx.state == ChatState.BRIEFING and not changed:
+        if ctx.intent == INTENT_CONFIRM:
+            return Turn(intent=INTENT_CONFIRM, reply=ctx.reply, actions=(ACTION_CONFIRM_BRIEF,))
+        if ctx.intent == INTENT_REVISE:
+            return Turn(
+                intent=INTENT_REVISE,
+                reply=ctx.reply,
+                next_state=_propose_state(ctx.state, ChatState.CLARIFYING),
+            )
+        if ctx.intent == INTENT_OFF_TOPIC:
+            return _llm_off_topic_turn(ctx.state, ctx.reply, ctx.history, next_state=None)
+        return Turn(intent=ctx.intent, reply=ctx.reply)
+    if ctx.intent == INTENT_OFF_TOPIC and not changed:
+        return _llm_off_topic_turn(ctx.state, ctx.reply, ctx.history, next_state=None)
+    if ctx.state in _BRIEF_EMIT_STATES and (changed or ctx.state != ChatState.BRIEFING):
+        brief_slots = {**merged, **extra}
+        brief = compose_brief(brief_slots, _first_user_text(ctx.history, ctx.user_input))
+        parts.append("简报已就绪，请确认。")
+        return Turn(
+            intent=ctx.intent,
+            slot_updates={**changed, **extra, BRIEF_KEY: brief},
+            reply="\n".join(parts),
+            next_state=_propose_state(ctx.state, ChatState.BRIEFING),
+            actions=(ACTION_CONFIRM_BRIEF,),
+        )
+    return Turn(intent=ctx.intent, reply="\n".join(parts))
+
+
 class LlmChatBackend:
     """LLM 后端（ADR-0016）：LLM 只做理解，状态机/简报仍走 rule 的确定性逻辑。
 
@@ -947,9 +1303,12 @@ class LlmChatBackend:
         history: list[dict[str, Any]],
         user_input: str,
     ) -> Turn:
+        edit_turn = _edit_intent_turn(user_input)
+        if edit_turn is not None:
+            return edit_turn
         prompt = self._build_prompt(state, slots, history, user_input)
         try:
-            intent, updates, reply = _parse_llm_payload(self._complete(prompt))
+            intent, updates, reply, llm_actions = _parse_llm_response(self._complete(prompt))
         except Exception as exc:  # ADR-0016 条件 2：任何失败一律降级，不外泄
             base = self._fallback.turn(state, slots, history, user_input)
             try:
@@ -959,7 +1318,10 @@ class LlmChatBackend:
             extra = (key,) if key else ()
             reason = settings.scrub_secrets(str(exc) or "未知错误", extra)
             return replace(base, reply=f"{base.reply}\n（已降级 rule：{reason}）")
-        return self._resolve_llm(state, intent, updates, reply, slots, history, user_input)
+        return self._resolve_llm(_LlmTurnCtx(
+            state=state, intent=intent, updates=updates, reply=reply,
+            slots=slots, history=history, user_input=user_input, llm_actions=llm_actions,
+        ))
 
     def _complete(self, prompt: str) -> str:
         if self._caller is not None:
@@ -984,35 +1346,47 @@ class LlmChatBackend:
         lines.append(f"用户新输入：{user_input}")
         return "\n".join(lines)
 
-    def _resolve_llm(
-        self,
-        state: ChatState,
-        intent: str,
-        updates: dict[str, Any],
-        reply: str,
-        slots: dict[str, Any],
-        history: list[dict[str, Any]],
-        user_input: str,
-    ) -> Turn:
-        """LLM 出理解（intent/槽位/回复文案），确定性代码出状态推进与简报。"""
-        merged, changed, conflicts = _merge_slots(slots, updates)
-        gaps = _gaps(merged)
-        parts = [reply]
+    def _resolve_llm(self, ctx: _LlmTurnCtx) -> Turn:
+        """LLM 出理解，确定性代码负责全意图路由、状态推进与简报守卫。"""
+        if ctx.intent == INTENT_EDIT:
+            routed = _edit_intent_turn(ctx.user_input)
+            return routed if routed is not None else Turn(intent=INTENT_EDIT, reply=ctx.reply)
+        if ctx.intent == INTENT_ACTION:
+            actions = _merge_llm_actions(ctx.user_input, ctx.llm_actions)
+            return Turn(intent=INTENT_ACTION, reply=ctx.reply, actions=actions)
+        if ctx.state in _NON_EDITABLE_STATES:
+            actions = _detect_actions(ctx.user_input)
+            if actions:
+                return Turn(intent=INTENT_ACTION, reply=ctx.reply, actions=actions)
+            return _non_editable_turn(ctx.state, ctx.intent)
+        detected = detect_data_strategy(ctx.user_input)
+        strategy = detected or (
+            str(ctx.slots[SLOT_DATA_STRATEGY]) if ctx.slots.get(SLOT_DATA_STRATEGY) else None
+        )
+        extra = {SLOT_DATA_STRATEGY: detected} if detected else {}
+        merged, changed, conflicts = _merge_slots(ctx.slots, ctx.updates)
+        _apply_novice_acceptance(
+            merged, changed, data_strategy=strategy,
+            has_goal=bool(_first_user_text(ctx.history, ctx.user_input).strip()),
+            user_input=ctx.user_input,
+        )
+        gaps = _backend_gaps(merged, strategy)
+        parts = [ctx.reply]
         if conflicts:
             parts.append("以新值为准；" + "；".join(conflicts))
         if gaps:
             questions = " ".join(SLOT_QUESTIONS[g] for g in gaps[:MAX_QUESTIONS_PER_TURN])
             parts.append("还差：" + questions)
+            if ctx.intent == INTENT_OFF_TOPIC:
+                return _llm_off_topic_turn(
+                    ctx.state, "\n".join(parts), ctx.history,
+                    next_state=_propose_state(ctx.state, ChatState.CLARIFYING),
+                )
             return Turn(
-                intent=intent, slot_updates=dict(changed), reply="\n".join(parts),
-                next_state=_propose_state(state, ChatState.CLARIFYING),
+                intent=ctx.intent, slot_updates={**changed, **extra}, reply="\n".join(parts),
+                next_state=_propose_state(ctx.state, ChatState.CLARIFYING),
             )
-        brief = compose_brief(merged, _first_user_text(history, user_input))
-        parts.append("简报已就绪，请确认。")
-        return Turn(
-            intent=intent, slot_updates={**changed, BRIEF_KEY: brief}, reply="\n".join(parts),
-            next_state=_propose_state(state, ChatState.BRIEFING), actions=(ACTION_CONFIRM_BRIEF,),
-        )
+        return _resolve_llm_complete(ctx, merged, changed, extra, parts)
 
 
 def build_backend(config: Mapping[str, Any] | None, explicit: str | None = None) -> ChatBackend:
@@ -1134,7 +1508,16 @@ def _load_planner_state(root: Path, cid: str) -> dict[str, Any]:
     """读会话工作态；坏了 fail-closed（与 chat.db 同口径，不静默重建）。"""
     path = _chat_dir(root, cid) / PLANNER_STATE_NAME
     if not path.is_file():
-        return {"slots": {}, "assistant_intents": [], "approval_id": None}
+        return {
+            "slots": {},
+            "assistant_intents": [],
+            "approval_id": None,
+            "code_applied": [],
+            "deploy_failed": [],
+            "stop_approval_id": None,
+            SLOT_DATA_STRATEGY: None,
+            SLOT_TARGET: None,
+        }
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1150,6 +1533,10 @@ def _load_planner_state(root: Path, cid: str) -> dict[str, Any]:
         "approval_id": payload.get("approval_id"),
         # 已消费的 kind=code 审批 id 列表（11c）：防止旧卡在后续每条消息重复触发落盘。
         "code_applied": payload.get("code_applied") or [],
+        "deploy_failed": payload.get("deploy_failed") or [],
+        "stop_approval_id": payload.get("stop_approval_id"),
+        SLOT_DATA_STRATEGY: payload.get(SLOT_DATA_STRATEGY),
+        SLOT_TARGET: payload.get(SLOT_TARGET),
     }
 
 
@@ -1253,15 +1640,34 @@ def _run_task_analyze(
     return [str(item) for item in evidence_refs]
 
 
+@dataclass(frozen=True)
+class _AssistantReply:
+    intent: str
+    text: str
+    refs: list[str] = field(default_factory=list)
+    cards: list[ChatCard] | None = None
+    links: list[DeepLink] | None = None
+
+
+def _save_assistant(
+    root: Path, cid: str, reply: _AssistantReply, state: dict[str, Any]
+) -> None:
+    """assistant 回复落库（校验 cards/links 且 None 省略）+ 意图序列同增 + 工作态落盘。"""
+    content = TextContent(text=reply.text, cards=reply.cards, links=reply.links).model_dump(
+        mode="json"
+    )
+    chat.append_message(
+        root, cid, MessageRole.ASSISTANT.value, MessageType.TEXT.value, content, reply.refs
+    )
+    state["assistant_intents"] = [*(state.get("assistant_intents") or []), reply.intent]
+    _save_planner_state(root, cid, state)
+
+
 def _append_assistant(
     root: Path, cid: str, intent: str, reply: str, refs: list[str], state: dict[str, Any]
 ) -> None:
     """assistant 回复落库（带证据 refs）+ 意图序列同增 + 工作态一次落盘。"""
-    chat.append_message(
-        root, cid, MessageRole.ASSISTANT.value, MessageType.TEXT.value, {"text": reply}, refs
-    )
-    state["assistant_intents"] = [*(state.get("assistant_intents") or []), intent]
-    _save_planner_state(root, cid, state)
+    _save_assistant(root, cid, _AssistantReply(intent=intent, text=reply, refs=refs), state)
 
 
 # ---------------------------------------------------------------------------
@@ -1322,23 +1728,30 @@ class DispatchStop(Protocol):
 
 @dataclass(frozen=True)
 class Executors:
-    """组合根注入的执行体（T-M1-12）；字段 None 表示未接线（handler 显式失败）。"""
+    """组合根注入的执行体（T-M1-12 + M2-C）；字段 None 表示未接线。"""
 
     root: Path
     start_detached: StartDetached | None = None
     stop_job: StopJob | None = None
     dispatch_train: DispatchTrain | None = None
     dispatch_stop: DispatchStop | None = None
+    list_targets: Any = None
+    preflight_remote: Any = None
 
     def as_mapping(self) -> dict[str, Any]:
-        """run_tool 的 executors 映射形状（tools.py 的 EXEC_* 键 + root）。"""
-        return {
+        """run_tool 的 executors 映射形状；未设的可选键不写入以保组合根 setdefault 兼容。"""
+        mapping: dict[str, Any] = {
             "root": self.root,
             EXEC_START_DETACHED: self.start_detached,
             EXEC_STOP_JOB: self.stop_job,
             EXEC_DISPATCH_TRAIN: self.dispatch_train,
             EXEC_DISPATCH_STOP: self.dispatch_stop,
         }
+        if self.list_targets is not None:
+            mapping[EXEC_LIST_TARGETS] = self.list_targets
+        if self.preflight_remote is not None:
+            mapping[EXEC_PREFLIGHT_REMOTE] = self.preflight_remote
+        return mapping
 
 
 # ---------------------------------------------------------------------------
@@ -1452,6 +1865,21 @@ def _tool_summary(name: str, result: Mapping[str, Any]) -> str:
         if result.get("rolled_back"):
             return "落盘失败，已整体回滚（verify 未过）"
         return f"已落盘 {len(result.get('applied') or [])} 个文件，verify 通过"
+    if name == TOOL_JOB_LOGS:
+        lines = len(str(result.get("text") or "").splitlines())
+        return f"读取日志 {lines} 行（status={result.get('status')}）"
+    if name == TOOL_SELECTOR_RECOMMEND:
+        return f"选型 feasible={result.get('feasible')}，applied={result.get('applied')}"
+    if name == TOOL_TARGET_LIST:
+        return f"枚举可用目标 {result.get('count', 0)} 个"
+    if name == TOOL_EVAL_RUN:
+        return f"已起评测 {result.get('job_id', '')}"
+    if name == TOOL_MODEL_EXPORT:
+        if result.get("dry_run"):
+            return "导出预览就绪"
+        return f"已起导出 {result.get('job_id', '')}"
+    if name == TOOL_PLAYGROUND_STATUS:
+        return f"试聊就绪={result.get('ready')}（adapter {len(result.get('adapters') or [])} 个）"
     return "完成"
 
 
@@ -1553,21 +1981,161 @@ def _recover_chain_failure(
     _save_planner_state(root, cid, state)  # approval_id 已换新卡，立即落盘（下次回合要读）
 
 
-def _run_staging_chain(
-    root: Path,
-    cid: str,
-    state: dict[str, Any],
-    executors: Mapping[str, Any] | None,
+_DATA_STRATEGY_CARDS: dict[str, tuple[str, str, str, str, str]] = {
+    DATA_STRATEGY_UPLOAD: (
+        "data_lab", "upload_data", "上传训练数据",
+        "支持拖拽或选择 jsonl/json/csv/xlsx 文件，上传后自动预览并回填 data_path。",
+        "去数据工坊上传",
+    ),
+    DATA_STRATEGY_SEARCH: (
+        "public_hub", "data_branch", "搜索公开数据集",
+        "已记录数据策略为公开数据集检索（search），可前往公开数据集面板选择并拉取。",
+        "搜索公开数据集",
+    ),
+    DATA_STRATEGY_SYNTH: (
+        "synth", "data_branch", "没有数据？可先合成/蒸馏数据",
+        "已记录数据策略为合成数据（synth），可前往合成数据向导，或先上传本地样例。",
+        "打开合成数据向导",
+    ),
+}
+
+
+def _data_strategy_card_and_link(
+    strategy: str, project: str | None = None
+) -> tuple[ChatCard, DeepLink]:
+    key = strategy if strategy in _DATA_STRATEGY_CARDS else DATA_STRATEGY_SYNTH
+    subview, kind, title, summary, link_label = _DATA_STRATEGY_CARDS[key]
+    link = DeepLink(
+        view="workspace", project=project, step="step-1",
+        subview=subview, label=link_label,  # type: ignore[arg-type]
+    )
+    if key == DATA_STRATEGY_UPLOAD:
+        actions = [
+            CardAction(id="open-upload", label="上传数据文件", kind="open_upload"),
+            CardAction(id="open-data-lab", label="打开数据工坊", kind="deep_link", link=link),
+        ]
+    else:
+        btn_id = "open-hub" if key == DATA_STRATEGY_SEARCH else "open-synth"
+        btn_label = "去搜公开数据" if key == DATA_STRATEGY_SEARCH else "去合成数据"
+        actions = [
+            CardAction(id=btn_id, label=btn_label, kind="deep_link", link=link),
+            CardAction(id="open-upload", label="改为上传数据", kind="open_upload"),
+        ]
+    card = ChatCard(
+        kind=kind, title=title, summary=summary,  # type: ignore[arg-type]
+        payload={"strategy": key}, actions=actions, links=[link],
+    )
+    return card, link
+
+
+@dataclass(frozen=True)
+class _StagingCtx:
+    root: Path
+    cid: str
+    project: str
+    target: str
+    model_slot: str
+    data_strategy: str
+    data_path: str
+    exec_map: dict[str, Any]
+
+
+def _run_selector_step(ctx: _StagingCtx) -> dict[str, Any]:
+    """staging 选型步（CPU/远端安全）：警告或无解只记录提示，不阻断 staging。"""
+    params: dict[str, Any] = {
+        "project": ctx.project,
+        "target": ctx.target,
+        "apply": True,
+        "allow_model_override": ctx.model_slot == "auto",
+    }
+    try:
+        return _tool_pair(
+            ctx.root, ctx.cid, TOOL_SELECTOR_RECOMMEND, params,
+            lambda: run_tool(TOOL_SELECTOR_RECOMMEND, params, executors=ctx.exec_map),
+        )
+    except FtwError as exc:
+        return {"applied": False, "choices": [], "warning": str(exc.message)}
+
+
+def _selector_note(result: Mapping[str, Any]) -> str:
+    if result.get("applied"):
+        return "选型推荐已应用到 project.yaml。"
+    warning = str(result.get("warning") or "").strip()
+    if warning:
+        return f"选型提示：{warning}。"
+    return "当前环境未自动改写选型配置。"
+
+
+def _finish_no_data_scaffold(
+    ctx: _StagingCtx, generated: Mapping[str, Any], state: dict[str, Any]
 ) -> None:
-    """approved 之后的自动链：生成 → 导入 → 画像 → 只读审计 → KIND_BUILD 构建 Job。
+    selector_res = _run_selector_step(ctx)
+    _transition_tolerant(
+        ctx.root, ctx.cid, ChatState.BRIEFING.value,
+        reason="无数据脚手架已生成，待准备数据后继续（09 §8 #7）",
+    )
+    conv = chat.get_conversation(ctx.root, ctx.cid)
+    brief = conv.brief or _load_brief_yaml(ctx.root, ctx.cid) or {}
+    refs = _enter_briefing(ctx.root, ctx.cid, brief, state)
+    card, link = _data_strategy_card_and_link(ctx.data_strategy, ctx.project)
+    summary = (
+        f"脚手架工程 {ctx.project} 已生成（新增 {len(generated.get('added') or [])} 个文件）；"
+        f"{_selector_note(selector_res)}"
+        f"当前策略为 {ctx.data_strategy}，已跳过导入/画像/审计/构建；准备数据后可重新确认。"
+    )
+    _save_assistant(
+        ctx.root, ctx.cid,
+        _AssistantReply(intent=INTENT_ACTION, text=summary, refs=refs, cards=[card], links=[link]),
+        state,
+    )
 
-    先 transition(approved→staging, project=工程名)——失败要走 09 §8 #7 回
-    briefing，必须先在 staging；构建 Job 起跑成功后 set_job 绑 conversations.job_id
-    （on_job_terminal 靠它反查会话）。每步 tool_call/tool_result 成对落库。
 
-    组合根未注入 start_detached（批次 4/5 装配点）时链不起跑：会话停 approved，
-    不做「半条链」——工程建了却起不了构建 Job，回 briefing 只会让用户空确认一次。
-    """
+def _run_standard_staging(
+    ctx: _StagingCtx, generated: Mapping[str, Any], state: dict[str, Any]
+) -> None:
+    project_dir = ctx.root / "projects" / ctx.project
+    try:
+        imported = _run_chain_step(
+            ctx.root, ctx.cid, CHAIN_IMPORT, {"project": ctx.project, "source": ctx.data_path},
+            lambda: importer.run_import(project_dir, _resolve_source(ctx.root, ctx.data_path)),
+        )
+        profiled = _run_chain_step(
+            ctx.root, ctx.cid, CHAIN_PROFILE, {"project": ctx.project},
+            lambda: profile.generate_profile(project_dir),
+        )
+        selector_res = _run_selector_step(ctx)
+        leaked = _run_chain_step(
+            ctx.root, ctx.cid, CHAIN_AUDIT, {"project": ctx.project, "require_splits": False},
+            lambda: _run_audit_step(project_dir),
+        )
+        build = _run_chain_step(
+            ctx.root, ctx.cid, CHAIN_BUILD, {"project": ctx.project, "kind": runner.KIND_BUILD},
+            lambda: _start_build_job(ctx.root, ctx.project, ctx.exec_map),
+        )
+    except _ChainStepError as failure:
+        _recover_chain_failure(ctx.root, ctx.cid, failure, state)
+        return
+    job_id = str(build.get("job_id") or "")
+    chat.set_job(ctx.root, ctx.cid, job_id)
+    refs = [
+        f"projects/{ctx.project}/{profile.PROFILE_PATH}",
+        f"projects/{ctx.project}/reports/leakage.json",
+    ]
+    added_count = len(generated.get("added") or [])
+    summary = (
+        f"staging 完成：工程 {ctx.project} 已生成（新增 {added_count} 个文件）；"
+        f"数据导入 {imported.get('rows', 0)} 行（拒 {imported.get('rejected', 0)} 行）；"
+        f"画像 {profiled.get('rows', 0)} 行数据就绪；{_selector_note(selector_res)}"
+        f"重叠审计：{leaked.get('message') or '完成'}。"
+        f"构建 Job {job_id} 已起，成功后会出起训卡片。"
+    )
+    _append_assistant(ctx.root, ctx.cid, INTENT_ACTION, summary, refs, state)
+
+
+def _run_staging_chain(
+    root: Path, cid: str, state: dict[str, Any], executors: Mapping[str, Any] | None
+) -> None:
+    """approved 之后的自动链：支持标准导入构建链与 synth/search 无数据脚手架分支。"""
     exec_map: dict[str, Any] = {**dict(executors or {}), "root": root}
     if exec_map.get(EXEC_START_DETACHED) is None:
         return
@@ -1575,73 +2143,43 @@ def _run_staging_chain(
     brief = conversation.brief or _load_brief_yaml(root, cid) or {}
     slots = dict(state["slots"])
     name = next_project_name(root, conversation.title)
-    project_dir = root / "projects" / name
-    # code.generate 的 L3 门禁在 M1 认 approved 的 kind=brief 卡（09 §4 例外）：
-    # 链持这张卡执行工程生成，审批留痕同一张卡。
     brief_cards = chat.list_approvals(root, cid, kind=ApprovalKind.BRIEF.value, status="approved")
     brief_card = brief_cards[-1] if brief_cards else None
+    target = _valid_target_alias(state.get(SLOT_TARGET) or slots.get(SLOT_TARGET)) or "local"
+    data_strategy = str(state.get(SLOT_DATA_STRATEGY) or slots.get(SLOT_DATA_STRATEGY) or "")
+    data_path = str(slots.get(SLOT_DATA_PATH) or "").strip()
     spec_mapping = draft_spec_mapping(brief, slots)
     spec_mapping["metadata"]["name"] = name
-    data_path = str(slots.get(SLOT_DATA_PATH) or "")
+    spec_mapping["training"]["target"] = target
+    ctx = _StagingCtx(
+        root=root, cid=cid, project=name, target=target,
+        model_slot=str(slots.get(SLOT_BASE_MODEL) or "").strip(),
+        data_strategy=data_strategy, data_path=data_path, exec_map=exec_map,
+    )
     chat.transition(
         root, cid, ChatState.STAGING.value, actor="planner",
         reason="简报批准，进入工程生成（09 §8 #6）",
         project=name, stage=ConversationStage.CODEGEN.value,
     )
+    gen_params: dict[str, Any] = {
+        "project": name, "spec": spec_mapping,
+        "idempotency_key": f"{CHAIN_KEY_PREFIX}-{cid}", "force": False,
+    }
     try:
         generated = _run_chain_step(
-            root, cid, TOOL_CODE_GENERATE,
-            {
-                "project": name,
-                "spec": spec_mapping,
-                "idempotency_key": f"{CHAIN_KEY_PREFIX}-{cid}",
-                "force": False,
-            },
+            root, cid, TOOL_CODE_GENERATE, gen_params,
             lambda: run_tool(
-                TOOL_CODE_GENERATE,
-                {
-                    "project": name,
-                    "spec": spec_mapping,
-                    "idempotency_key": f"{CHAIN_KEY_PREFIX}-{cid}",
-                    "force": False,
-                },
-                approval=brief_card,
-                executors=exec_map,
+                TOOL_CODE_GENERATE, gen_params, approval=brief_card, executors=exec_map
             ),
-        )
-        imported = _run_chain_step(
-            root, cid, CHAIN_IMPORT, {"project": name, "source": data_path},
-            lambda: importer.run_import(project_dir, _resolve_source(root, data_path)),
-        )
-        profiled = _run_chain_step(
-            root, cid, CHAIN_PROFILE, {"project": name},
-            lambda: profile.generate_profile(project_dir),
-        )
-        leaked = _run_chain_step(
-            root, cid, CHAIN_AUDIT, {"project": name, "require_splits": False},
-            lambda: _run_audit_step(project_dir),
-        )
-        build = _run_chain_step(
-            root, cid, CHAIN_BUILD, {"project": name, "kind": runner.KIND_BUILD},
-            lambda: _start_build_job(root, name, exec_map),
         )
     except _ChainStepError as failure:
         _recover_chain_failure(root, cid, failure, state)
         return
-    job_id = str(build.get("job_id") or "")
-    chat.set_job(root, cid, job_id)
-    refs = [
-        f"projects/{name}/{profile.PROFILE_PATH}",
-        f"projects/{name}/reports/leakage.json",
-    ]
-    summary = (
-        f"staging 完成：工程 {name} 已生成（新增 {len(generated.get('added') or [])} 个文件）；"
-        f"数据导入 {imported.get('rows', 0)} 行（拒 {imported.get('rejected', 0)} 行）；"
-        f"画像 {profiled.get('rows', 0)} 行数据就绪；"
-        f"重叠审计：{leaked.get('message') or '完成'}。"
-        f"构建 Job {job_id} 已起，成功后会出起训卡片。"
-    )
-    _append_assistant(root, cid, INTENT_ACTION, summary, refs, state)
+    source_exists = bool(data_path) and _resolve_source(root, data_path).is_file()
+    if data_strategy in (DATA_STRATEGY_SYNTH, DATA_STRATEGY_SEARCH) and not source_exists:
+        _finish_no_data_scaffold(ctx, generated, state)
+        return
+    _run_standard_staging(ctx, generated, state)
 
 
 # ---------------------------------------------------------------------------
@@ -1687,16 +2225,15 @@ def _reply_job_status(
 
 
 def _approved_card(root: Path, cid: str, *, action: str | None) -> chat.ApprovalRecord | None:
-    """最新一张 approved 的 kind=deploy 卡。
-
-    M1 裁决：09 §1 的 kind 枚举没有 stop——停止卡与起训卡共用 kind=deploy，
-    以 payload 的保留键 ``action`` 区分（stop 工具侧 approval_kind=None 不校验 kind）。
-    """
+    """最新一张 approved 的 kind=deploy 卡，严格按 payload.action 匹配。"""
     for record in reversed(
         chat.list_approvals(root, cid, kind=ApprovalKind.DEPLOY.value, status="approved")
     ):
         payload_action = record.payload.get("action")
-        if (payload_action == ACTION_STOP) == (action == ACTION_STOP):
+        if action is None:
+            if payload_action in (None, "", "train"):
+                return record
+        elif payload_action == action:
             return record
     return None
 
@@ -2030,8 +2567,32 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     return tools.read_json_file(path)
 
 
+def _success_report_links(job: jobs.Job) -> list[DeepLink]:
+    if not job.project:
+        return []
+    return [
+        DeepLink(
+            view="workspace", project=job.project, step="step-3",
+            subview="logs", job_id=job.id, label="查看日志",
+        ),
+        DeepLink(
+            view="workspace", project=job.project, step="step-3",
+            subview="series", job_id=job.id, label="查看曲线",
+        ),
+        DeepLink(
+            view="workspace", project=job.project, step="step-4",
+            subview="eval", job_id=job.id, label="查看评测",
+        ),
+        DeepLink(view="playground", project=job.project, label="打开试聊"),
+        DeepLink(
+            view="workspace", project=job.project, step="step-5",
+            subview="export", label="导出模型",
+        ),
+    ]
+
+
 def _report_success(root: Path, cid: str, job_id: str) -> None:
-    """running→done 的回话（09 §8 #9）：05 §5 成功格式——关键数字 + 证据 + 按钮。"""
+    """running→done 的回话（09 §8 #9）：关键数字 + 证据 + 深链 + 按钮。"""
     job = jobs.get_job(root, job_id)
     run_rel = f"projects/{job.project}/{job.run_dir}" if job.run_dir else ""
     run_dir = root / run_rel if run_rel else None
@@ -2057,7 +2618,8 @@ def _report_success(root: Path, cid: str, job_id: str) -> None:
             f"{run_rel}/{vram.FILE_NAME}" if run_rel else "",
             job.log_path,
         ]),
-        buttons=["查看日志", "查看状态"],
+        buttons=["查看评测", "打开试聊", "导出模型", "查看日志"],
+        links=_success_report_links(job) or None,
     )
     chat.append_message(
         root, cid, MessageRole.ASSISTANT.value, MessageType.TRAIN_REPORT.value,
@@ -2243,14 +2805,14 @@ def _confirm_brief(
 
 
 def draft_spec_mapping(brief: Mapping[str, Any], slots: Mapping[str, Any]) -> dict[str, Any]:
-    """即将创建工程的 Spec 草稿映射（09 §8 #5 编译对象；唯一实现，测试同源）。
-
-    R2'（08 §0）：goal → metadata.goal、基座 → model.id 同步写入；/task/brief
-    校验 0 错是 approved 的前置（G-CHAT-002）。工程名用占位常量，数据路径与
-    基座缺省时落 Spec 默认值（只影响编译草稿，不落工程）。
-    """
+    """即将创建工程的 Spec 草稿映射（09 §8 #5 编译对象；不硬编码 method，交选型器决定）。"""
     data_path = str(slots.get(SLOT_DATA_PATH) or "datasets/source/raw.jsonl")
-    model_id = str(slots.get(SLOT_BASE_MODEL) or DEFAULT_MODEL)
+    raw_model = str(slots.get(SLOT_BASE_MODEL) or "").strip()
+    model_id = DEFAULT_MODEL if (not raw_model or raw_model == "auto") else raw_model
+    training: dict[str, Any] = {"steps": [{"task": "sft", "backend": "llamafactory"}]}
+    target = _valid_target_alias(slots.get(SLOT_TARGET))
+    if target:
+        training["target"] = target
     return {
         "apiVersion": "ftflow/v1",
         "kind": "TrainingProject",
@@ -2275,8 +2837,486 @@ def draft_spec_mapping(brief: Mapping[str, Any], slots: Mapping[str, Any]) -> di
             "pipeline": [{"id": "inspect"}, {"id": "split", "with": {"train": 0.9}}],
         },
         "model": {"id": model_id, "source": "modelscope"},
-        "training": {"steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}]},
+        "training": training,
     }
+
+
+@dataclass(frozen=True)
+class _TurnExecCtx:
+    root: Path
+    cid: str
+    conversation: chat.Conversation
+    current: ChatState
+    user_input: str
+    tool_refs: list[str]
+    exec_map: Mapping[str, Any] | None
+
+    def tool_exec(self) -> dict[str, Any]:
+        return {**dict(self.exec_map or {}), "root": self.root}
+
+
+def _expiry_iso() -> str:
+    return (datetime.now(UTC) + timedelta(minutes=BRIEF_EXPIRES_MINUTES)).isoformat(
+        timespec="seconds"
+    )
+
+
+def _parse_export_options(user_input: str) -> tuple[str, str]:
+    lower = user_input.lower()
+    fmt = "ollama" if "ollama" in lower else ("gguf" if "gguf" in lower else DEFAULT_EXPORT_FMT)
+    quant = "q8_0" if "q8_0" in lower else ("f16" if "f16" in lower else DEFAULT_EXPORT_QUANT)
+    return fmt, quant
+
+
+def _parse_target_alias_choice(user_input: str, targets: list[dict[str, Any]]) -> str | None:
+    remote_aliases = sorted(
+        (str(row["alias"]) for row in targets if row.get("alias") and row["alias"] != "local"),
+        key=len,
+        reverse=True,
+    )
+    lower = user_input.lower()
+    for alias in remote_aliases:
+        pattern = rf"(?<![A-Za-z0-9._-]){re.escape(alias.lower())}(?![A-Za-z0-9._-])"
+        if re.search(pattern, lower):
+            return alias
+    if "本机" in user_input or re.search(r"(?<![A-Za-z0-9_])local(?![A-Za-z0-9_])", lower):
+        return "local"
+    return None
+
+
+def _sanitize_target_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    clean: dict[str, Any] = {}
+    for key, value in row.items():
+        if key == "key":
+            continue
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            clean[key] = value
+        elif key == "hardware" and isinstance(value, Mapping):
+            clean[key] = {
+                hk: hv for hk, hv in value.items()
+                if isinstance(hv, (str, int, float, bool)) or hv is None
+            }
+    return clean
+
+
+def _action_reopen(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
+    if ctx.current != ChatState.DONE:
+        raise FtwError(
+            f"仅 done 态会话可重开新回合，当前状态为 {ctx.current.value}",
+            code=EXIT_INVALID_STATE,
+            hint="failed 态请直接补充信息继续澄清；其余状态请先完成或取消",
+        )
+    chat.transition(
+        ctx.root, ctx.cid, ChatState.CLARIFYING.value,
+        actor="planner", reason="用户重开新回合（ADR-0031 #14）",
+    )
+    state["slots"] = {}
+    state[SLOT_DATA_STRATEGY] = None
+    state["approval_id"] = None
+    state["deploy_failed"] = []
+    links: list[DeepLink] | None = None
+    if ctx.conversation.job_id and ctx.conversation.project:
+        links = [DeepLink(
+            view="workspace", project=ctx.conversation.project, step="step-3",
+            subview="logs", job_id=ctx.conversation.job_id, label="查看上轮日志",
+        )]
+    _save_assistant(
+        ctx.root, ctx.cid,
+        _AssistantReply(
+            intent=INTENT_ACTION,
+            text="已重开新回合，回到澄清阶段。请描述新的数据、基座或验收目标；原任务记录已保留。",
+            refs=list(ctx.tool_refs),
+            links=links,
+        ),
+        state,
+    )
+
+
+def _action_logs(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
+    job_id = ctx.conversation.job_id
+    if not job_id:
+        _append_assistant(
+            ctx.root, ctx.cid, INTENT_ACTION, "当前会话还没有关联任务，暂无日志可看。",
+            ctx.tool_refs, state,
+        )
+        return
+    params: dict[str, Any] = {"job_id": job_id, "tail_lines": 50}
+    try:
+        result = _tool_pair(
+            ctx.root, ctx.cid, TOOL_JOB_LOGS, params,
+            lambda: run_tool(TOOL_JOB_LOGS, params, executors=ctx.tool_exec()),
+        )
+    except FtwError as exc:
+        _append_assistant(
+            ctx.root, ctx.cid, INTENT_ACTION, f"读取日志失败：{exc}", ctx.tool_refs, state
+        )
+        return
+    excerpt = str(result.get("text") or "")[-2000:]
+    link = DeepLink(
+        view="workspace", project=ctx.conversation.project, step="step-3",
+        subview="logs", job_id=job_id, label="打开完整日志",
+    )
+    card = ChatCard(
+        kind="logs_excerpt",
+        title=f"任务日志摘要（{job_id}）",
+        summary=f"状态：{result.get('status')}",
+        payload={"job_id": job_id, "status": str(result.get("status") or ""), "text": excerpt},
+        actions=[CardAction(id="open-logs", label="打开完整日志", kind="deep_link", link=link)],
+        links=[link],
+    )
+    _save_assistant(
+        ctx.root, ctx.cid,
+        _AssistantReply(
+            intent=INTENT_ACTION, text=f"已读取 {job_id} 日志末尾。",
+            refs=list(ctx.tool_refs), cards=[card], links=[link],
+        ),
+        state,
+    )
+
+
+def _action_diagnose(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
+    job_id = ctx.conversation.job_id
+    if not job_id:
+        _append_assistant(
+            ctx.root, ctx.cid, INTENT_ACTION, "当前会话还没有关联任务，暂无可诊断记录。",
+            ctx.tool_refs, state,
+        )
+        return
+    params: dict[str, Any] = {"job_id": job_id, "attempt": 0, "auto_heal": False}
+    try:
+        result = _tool_pair(
+            ctx.root, ctx.cid, TOOL_TRAIN_DIAGNOSE, params,
+            lambda: run_tool(TOOL_TRAIN_DIAGNOSE, params, executors=ctx.tool_exec()),
+        )
+    except FtwError as exc:
+        _append_assistant(
+            ctx.root, ctx.cid, INTENT_ACTION, f"诊断失败：{exc}", ctx.tool_refs, state
+        )
+        return
+    findings = list(result.get("findings") or [])
+    conclusions = [str(item.get("conclusion") or "")[:200] for item in findings[:5]]
+    needs_human = bool(result.get("requires_approval"))
+    link = DeepLink(
+        view="workspace", project=ctx.conversation.project, step="step-3",
+        subview="logs", job_id=job_id, label="查看日志定位",
+    )
+    card = ChatCard(
+        kind="diagnose_summary",
+        title=f"只读诊断（{job_id}）",
+        summary=f"共发现 {len(findings)} 条结论，需人工介入={needs_human}。",
+        payload={
+            "job_id": job_id,
+            "finding_count": len(findings),
+            "requires_approval": needs_human,
+            "conclusions": conclusions,
+        },
+        actions=[CardAction(id="diag-logs", label="查看日志定位", kind="deep_link", link=link)],
+        links=[link],
+    )
+    _save_assistant(
+        ctx.root, ctx.cid,
+        _AssistantReply(
+            intent=INTENT_ACTION, text=f"已完成 {job_id} 只读诊断（{len(findings)} 条结论）。",
+            refs=list(ctx.tool_refs), cards=[card], links=[link],
+        ),
+        state,
+    )
+
+
+def _action_targets(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
+    params: dict[str, Any] = {"include_local": True}
+    try:
+        result = _tool_pair(
+            ctx.root, ctx.cid, TOOL_TARGET_LIST, params,
+            lambda: run_tool(TOOL_TARGET_LIST, params, executors=ctx.tool_exec()),
+        )
+    except FtwError as exc:
+        _append_assistant(
+            ctx.root, ctx.cid, INTENT_ACTION, f"枚举目标失败：{exc}", ctx.tool_refs, state
+        )
+        return
+    raw_rows = result.get("targets") or []
+    targets = [_sanitize_target_row(row) for row in raw_rows if isinstance(row, Mapping)]
+    if not targets or targets[0].get("alias") != "local":
+        others = [row for row in targets if row.get("alias") != "local"]
+        targets = [{"alias": "local", "label": "本机", "kind": "local"}, *others]
+    chosen = _parse_target_alias_choice(ctx.user_input, targets)
+    if chosen:
+        state[SLOT_TARGET] = chosen
+    selected = str(state.get(SLOT_TARGET) or "local")
+    buttons = [
+        CardAction(
+            id=f"pick-{str(row['alias'])[:40]}",
+            label=f"选 {str(row.get('label') or row['alias'])}"[:24],
+            kind="send_message",
+            text=f"切换目标 {row['alias']}",
+        )
+        for row in targets[:8]
+        if row.get("alias")
+    ]
+    card = ChatCard(
+        kind="target_picker",
+        title="选择训练目标",
+        summary=f"可用目标 {len(targets)} 个；当前已选：{selected}。",
+        payload={"targets": targets[:16], "selected": selected},
+        actions=buttons,
+    )
+    text = f"可用目标 {len(targets)} 个，当前目标：{selected}。"
+    if chosen:
+        text = f"已绑定训练目标为 {chosen}（共 {len(targets)} 个可用目标）。"
+    _save_assistant(
+        ctx.root, ctx.cid,
+        _AssistantReply(intent=INTENT_ACTION, text=text, refs=list(ctx.tool_refs), cards=[card]),
+        state,
+    )
+
+
+def _ensure_pending_deploy_card(
+    root: Path, cid: str, payload: dict[str, Any], summary: str
+) -> bool:
+    """幂等创建 pending kind=deploy 卡；已存在完全一致载荷时返回 False。"""
+    pending = chat.list_approvals(root, cid, kind=ApprovalKind.DEPLOY.value, status="pending")
+    if any(r.payload == payload for r in pending):
+        return False
+    chat.create_approval(
+        root, cid, ApprovalKind.DEPLOY.value, payload,
+        summary=summary[:APPROVAL_SUMMARY_MAX],
+        expires_at=_expiry_iso(),
+    )
+    return True
+
+
+def _action_eval(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
+    project = ctx.conversation.project
+    if not project:
+        _no_project_reply(ctx.root, ctx.cid, INTENT_ACTION, state)
+        return
+    payload = {
+        "action": ACTION_EVAL,
+        "project": project,
+        "adapter": "",
+        "max_new_tokens": DEFAULT_EVAL_MAX_NEW_TOKENS,
+    }
+    summary = (
+        f"评测工程 {project}（max_new_tokens={DEFAULT_EVAL_MAX_NEW_TOKENS}）："
+        "批准后执行 eval.run"
+    )
+    created = _ensure_pending_deploy_card(ctx.root, ctx.cid, payload, summary)
+    link = DeepLink(
+        view="workspace", project=project, step="step-4", subview="eval", label="打开评测页"
+    )
+    card = ChatCard(
+        kind="eval_summary",
+        title=f"待批准：评测 {project}",
+        summary="评测属 L3 动作，批准卡片后后台启动 eval.run（不覆盖主训练 job_id）。",
+        payload=payload,
+        actions=[CardAction(id="open-eval", label="打开评测页", kind="deep_link", link=link)],
+        links=[link],
+    )
+    msg = (
+        "已出评测审批卡片，批准后即执行 eval.run。"
+        if created
+        else "已有待批准的评测卡片，批准后即执行 eval.run。"
+    )
+    _save_assistant(
+        ctx.root, ctx.cid,
+        _AssistantReply(
+            intent=INTENT_ACTION, text=msg, refs=list(ctx.tool_refs), cards=[card], links=[link]
+        ),
+        state,
+    )
+
+
+def _action_export(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
+    project = ctx.conversation.project
+    if not project:
+        _no_project_reply(ctx.root, ctx.cid, INTENT_ACTION, state)
+        return
+    fmt, quant = _parse_export_options(ctx.user_input)
+    preview_params: dict[str, Any] = {
+        "project": project, "fmt": fmt, "quant": quant, "adapter": "", "dry_run": True,
+    }
+    try:
+        preview = _tool_pair(
+            ctx.root, ctx.cid, TOOL_MODEL_EXPORT, preview_params,
+            lambda: run_tool(TOOL_MODEL_EXPORT, preview_params, executors=ctx.tool_exec()),
+        )
+    except FtwError as exc:
+        _append_error(ctx.root, ctx.cid, exc, retryable=True)
+        return
+    payload = {
+        "action": ACTION_EXPORT, "project": project, "fmt": fmt, "quant": quant, "adapter": "",
+    }
+    summary = f"导出工程 {project}（{fmt}/{quant}）：批准后执行 model.export"
+    created = _ensure_pending_deploy_card(ctx.root, ctx.cid, payload, summary)
+    link = DeepLink(
+        view="workspace", project=project, step="step-5", subview="export", label="打开导出页"
+    )
+    card = ChatCard(
+        kind="export_summary",
+        title=f"导出预览：{project}（{fmt}/{quant}）",
+        summary=f"输出目录：{preview.get('output_dir') or '待生成'}；批准后后台执行 model.export。",
+        payload={
+            "project": project, "fmt": fmt, "quant": quant, "dry_run": True,
+            "export_id": str(preview.get("export_id") or ""),
+            "output_dir": str(preview.get("output_dir") or ""),
+        },
+        actions=[CardAction(id="open-export", label="打开导出页", kind="deep_link", link=link)],
+        links=[link],
+    )
+    msg = (
+        "已生成导出预览并发出审批卡片，批准后执行 model.export。"
+        if created
+        else "已生成导出预览并保留待批卡片，批准后执行 model.export。"
+    )
+    _save_assistant(
+        ctx.root, ctx.cid,
+        _AssistantReply(
+            intent=INTENT_ACTION, text=msg, refs=list(ctx.tool_refs), cards=[card], links=[link]
+        ),
+        state,
+    )
+
+
+def _action_playground(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
+    project = ctx.conversation.project
+    if not project:
+        _no_project_reply(ctx.root, ctx.cid, INTENT_ACTION, state)
+        return
+    params: dict[str, Any] = {"project": project}
+    try:
+        result = _tool_pair(
+            ctx.root, ctx.cid, TOOL_PLAYGROUND_STATUS, params,
+            lambda: run_tool(TOOL_PLAYGROUND_STATUS, params, executors=ctx.tool_exec()),
+        )
+    except FtwError as exc:
+        _append_assistant(
+            ctx.root, ctx.cid, INTENT_ACTION, f"查询试聊状态失败：{exc}", ctx.tool_refs, state
+        )
+        return
+    adapters = [str(item) for item in (result.get("adapters") or [])]
+    ready = bool(result.get("ready"))
+    status_note = "可立即试聊对比" if ready else "尚无可用 adapter"
+    link = DeepLink(view="playground", project=project, label="打开试聊对比")
+    card = ChatCard(
+        kind="playground_status",
+        title=f"试聊状态：{project}",
+        summary=f"可用 adapter {len(adapters)} 个；{status_note}。",
+        payload={
+            "project": project,
+            "ready": ready,
+            "adapter_count": len(adapters),
+            "adapters": adapters[:8],
+        },
+        actions=[
+            CardAction(id="open-playground", label="打开试聊对比", kind="deep_link", link=link)
+        ],
+        links=[link],
+    )
+    _save_assistant(
+        ctx.root, ctx.cid,
+        _AssistantReply(
+            intent=INTENT_ACTION,
+            text=f"试聊{'已就绪' if ready else '暂未就绪'}（adapter {len(adapters)} 个）。",
+            refs=list(ctx.tool_refs), cards=[card], links=[link],
+        ),
+        state,
+    )
+
+
+def _dispatch_chat_action(
+    ctx: _TurnExecCtx, actions: tuple[str, ...], state: dict[str, Any]
+) -> bool:
+    if ACTION_REOPEN in actions:
+        _action_reopen(ctx, state)
+        return True
+    if ACTION_EVAL in actions:
+        _action_eval(ctx, state)
+        return True
+    if ACTION_EXPORT in actions:
+        _action_export(ctx, state)
+        return True
+    if ACTION_PLAYGROUND in actions:
+        _action_playground(ctx, state)
+        return True
+    if ACTION_TARGETS in actions:
+        _action_targets(ctx, state)
+        return True
+    if ACTION_DIAGNOSE in actions:
+        _action_diagnose(ctx, state)
+        return True
+    if ACTION_LOGS in actions:
+        _action_logs(ctx, state)
+        return True
+    if ACTION_STATUS in actions and ctx.conversation.job_id:
+        _reply_job_status(ctx.root, ctx.cid, state, ctx.tool_refs, ctx.exec_map)
+        return True
+    if ctx.current == ChatState.RUNNING and ACTION_STOP in actions:
+        _request_stop(ctx.root, ctx.cid, ctx.conversation, state)
+        return True
+    return False
+
+
+def _run_approved_prechecks(
+    root: Path,
+    cid: str,
+    current: ChatState,
+    state: dict[str, Any],
+    exec_map: Mapping[str, Any] | None,
+) -> bool:
+    failed_deploys = set(state.get("deploy_failed") or [])
+    deploy_card = _approved_card(root, cid, action=None)
+    if (
+        current == ChatState.STAGING
+        and deploy_card is not None
+        and deploy_card.approval_id not in failed_deploys
+    ):
+        _run_deploy(root, cid, state, exec_map)
+        return True
+    if current == ChatState.RUNNING and _approved_card(root, cid, action=ACTION_STOP) is not None:
+        _run_stop(root, cid, state, exec_map)
+        return True
+    consumed_cards = set(state.get("code_applied") or [])
+    code_card = _approved_code_card(root, cid)
+    if code_card is not None and code_card.approval_id not in consumed_cards:
+        _run_code_apply(root, cid, state)
+        return True
+    return False
+
+
+def _finalize_turn_reply(ctx: _TurnExecCtx, turn: Turn, state: dict[str, Any]) -> None:
+    if ctx.current == ChatState.BRIEFING and turn.next_state == ChatState.CLARIFYING:
+        _reject_pending_brief(ctx.root, ctx.cid, state, "用户改需求，撤销当前简报卡片")
+    next_state = turn.next_state
+    if next_state == ChatState.BRIEFING and (
+        BRIEF_KEY not in turn.slot_updates or ctx.current not in _BRIEF_EMIT_STATES
+    ):
+        next_state = None
+    if next_state is not None and next_state != ctx.current:
+        chat.transition(
+            ctx.root, ctx.cid, next_state.value,
+            actor="planner", reason=f"planner 推进（intent={turn.intent}）",
+        )
+    message_refs = list(ctx.tool_refs)
+    if BRIEF_KEY in turn.slot_updates and ctx.current in _BRIEF_EMIT_STATES:
+        message_refs = _enter_briefing(ctx.root, ctx.cid, turn.slot_updates[BRIEF_KEY], state)
+    cards: list[ChatCard] | None = None
+    links: list[DeepLink] | None = None
+    detected_strategy = turn.slot_updates.get(SLOT_DATA_STRATEGY) or (
+        detect_data_strategy(ctx.user_input) if ctx.current not in _NON_EDITABLE_STATES else None
+    )
+    if detected_strategy:
+        strategy_str = str(detected_strategy)
+        state[SLOT_DATA_STRATEGY] = strategy_str
+        card, link = _data_strategy_card_and_link(strategy_str, ctx.conversation.project)
+        cards, links = [card], [link]
+    _save_assistant(
+        ctx.root, ctx.cid,
+        _AssistantReply(
+            intent=turn.intent, text=turn.reply, refs=message_refs, cards=cards, links=links
+        ),
+        state,
+    )
 
 
 def handle_user_message(
@@ -2287,17 +3327,7 @@ def handle_user_message(
     backend: ChatBackend,
     executors: Mapping[str, Any] | None = None,
 ) -> None:
-    """一回合编排入口（同步）：user 补齐 → history → backend.turn → task.analyze
-    工具对 → 槽位合并持久化 → 状态迁移 / 简报卡片 / 确认编译。
-
-    失败路径：task.analyze 失败落 tool_result(ok=False) 不阻断回复；简报编译
-    失败落 422 语义错误消息（G-CHAT-002）；escalate（连续两轮 off_topic）落
-    转人工消息且状态停留（REQ-M1-004）。
-
-    executors 接受两种形状：``Executors`` dataclass（组合根构造，T-M1-12）
-    或 run_tool 同款 Mapping（``"root"`` + EXEC_* 键）；None = 执行体未接线，
-    staging 链不起跑（见 _run_staging_chain 的守卫）。
-    """
+    """一回合编排入口（同步）：user 补齐 → history → backend.turn → 工具/状态/卡片落库。"""
     conversation = chat.get_conversation(root, cid)
     state = _load_planner_state(root, cid)
     exec_map = executors.as_mapping() if isinstance(executors, Executors) else executors
@@ -2306,46 +3336,28 @@ def handle_user_message(
         messages = chat.messages_after(root, cid, 0)
     history = _build_history(messages, state["assistant_intents"])
     current = ChatState(conversation.state)
-    # 已批准的动作先行（T-M1-12：staging 有 approved 起训卡 / running 有 approved
-    # 停止卡时，任意一条消息都会触发执行——卡片批准发生在 api/cli 侧，planner
-    # 在下一回合消费它）。
-    failed_deploys = set(state.get("deploy_failed") or [])
-    deploy_card = _approved_card(root, cid, action=None)
-    if (
-        current == ChatState.STAGING
-        and deploy_card is not None
-        and deploy_card.approval_id not in failed_deploys
-    ):
-        _run_deploy(root, cid, state, exec_map)
+    if _run_approved_prechecks(root, cid, current, state, exec_map):
         return
-    if current == ChatState.RUNNING and _approved_card(root, cid, action=ACTION_STOP) is not None:
-        _run_stop(root, cid, state, exec_map)
-        return
-    # 11c：已批准的 kind=code 卡先行（任意状态；卡片批准发生在 api/cli 侧，
-    # planner 在下一回合消费它）。已消费/已失败的卡不再抢先吞掉本轮输入。
-    consumed_cards = set(state.get("code_applied") or [])
-    code_card = _approved_code_card(root, cid)
-    if code_card is not None and code_card.approval_id not in consumed_cards:
-        _run_code_apply(root, cid, state)
-        return
-    turn = backend.turn(current, dict(state["slots"]), history, user_input)
+    slots_for_turn = dict(state["slots"])
+    if state.get(SLOT_DATA_STRATEGY):
+        slots_for_turn[SLOT_DATA_STRATEGY] = state[SLOT_DATA_STRATEGY]
+    turn = backend.turn(current, slots_for_turn, history, user_input)
     tool_refs = _run_task_analyze(root, cid, conversation, user_input, exec_map)
-    merged_slots, _, _ = _merge_slots(state["slots"], turn.slot_updates)
-    state["slots"] = merged_slots
-    # 11c：改参数（L2 直做）与改代码（出卡片）两条对话改码回路（ADR-0017）。
+    if current not in _NON_EDITABLE_STATES:
+        merged_slots, _, _ = _merge_slots(state["slots"], turn.slot_updates)
+        state["slots"] = merged_slots
+    ctx = _TurnExecCtx(
+        root=root, cid=cid, conversation=conversation, current=current,
+        user_input=user_input, tool_refs=tool_refs, exec_map=exec_map,
+    )
     if ACTION_SPEC_FIELD in turn.actions:
         _run_spec_field(root, cid, conversation, turn, state, tool_refs, user_input)
         return
     if ACTION_CODE_EDIT in turn.actions:
         _run_code_edit(root, cid, conversation, turn, state, tool_refs, user_input)
         return
-    if ACTION_STATUS in turn.actions and conversation.job_id:
-        # 状态询问给实质回话（chat-e2e UX 缺口 1）：job.status 工具对 + 摘要，
-        # 不再只「已记录动作」。无任务绑定时走原回复路径，状态机不动。
-        _reply_job_status(root, cid, state, tool_refs, exec_map)
+    if _dispatch_chat_action(ctx, turn.actions, state):
         return
-    # briefing 态的 confirm 有两种（rule 后端约定）：带 BRIEF_KEY 是「重出简报」回合
-    # （走下方 _enter_briefing 重发卡片），不带才是「确认这张卡」→ 走确认编译。
     is_brief_confirm = (
         current == ChatState.BRIEFING
         and ACTION_CONFIRM_BRIEF in turn.actions
@@ -2354,22 +3366,7 @@ def handle_user_message(
     if is_brief_confirm:
         _confirm_brief(root, cid, conversation, turn, state, tool_refs, exec_map)
         return
-    if current == ChatState.RUNNING and ACTION_STOP in turn.actions:
-        # 08 §1 第 7 轮：停止是 L3——先出停止卡片，批准后下一回合执行
-        _request_stop(root, cid, conversation, state)
-        return
-    if current == ChatState.BRIEFING and turn.next_state == ChatState.CLARIFYING:
-        _reject_pending_brief(root, cid, state, "用户改需求，撤销当前简报卡片")
-    next_state = turn.next_state
-    if next_state == ChatState.BRIEFING and BRIEF_KEY not in turn.slot_updates:
-        next_state = None  # 防御：没有合成简报就不进 briefing（rule 后端不会走到）
-    if next_state is not None and next_state != current:
-        reason = f"planner 推进（intent={turn.intent}）"
-        chat.transition(root, cid, next_state.value, actor="planner", reason=reason)
-    message_refs = list(tool_refs)
-    if BRIEF_KEY in turn.slot_updates:
-        message_refs = _enter_briefing(root, cid, turn.slot_updates[BRIEF_KEY], state)
-    _append_assistant(root, cid, turn.intent, turn.reply, message_refs, state)
+    _finalize_turn_reply(ctx, turn, state)
 
 
 # ---------------------------------------------------------------------------
@@ -2451,6 +3448,148 @@ def backfill_job_terminal(
         return  # 会话域故障不阻塞读取路径
 
 
+def _run_approved_eval(
+    root: Path,
+    cid: str,
+    approval: chat.ApprovalRecord,
+    state: dict[str, Any],
+    exec_map: Mapping[str, Any],
+) -> None:
+    payload = approval.payload
+    project = str(payload.get("project") or "")
+    params: dict[str, Any] = {
+        "project": project,
+        "adapter": str(payload.get("adapter") or ""),
+        "max_new_tokens": int(payload.get("max_new_tokens") or DEFAULT_EVAL_MAX_NEW_TOKENS),
+        "idempotency_key": f"chat-{ACTION_EVAL}-{approval.approval_id}",
+    }
+    try:
+        result = _tool_pair(
+            root, cid, TOOL_EVAL_RUN, params,
+            lambda: run_tool(TOOL_EVAL_RUN, params, approval=approval, executors=exec_map),
+        )
+    except FtwError as exc:
+        _append_error(root, cid, exc, retryable=True)
+        return
+    job_id = str(result.get("job_id") or "")
+    link = DeepLink(
+        view="workspace", project=project or None, step="step-4", subview="eval",
+        job_id=job_id or None, report_ref=str(result.get("report_ref") or "") or None,
+        label="打开评测结果",
+    )
+    card = ChatCard(
+        kind="eval_summary",
+        title=f"评测已启动：{project}",
+        summary=f"任务 {job_id} 正在后台执行（不覆盖主训练 job_id）。",
+        payload={
+            "project": project, "job_id": job_id, "status": "running",
+            "max_new_tokens": params["max_new_tokens"],
+            "report_ref": str(result.get("report_ref") or ""),
+        },
+        actions=[CardAction(id="open-eval-run", label="查看评测页", kind="deep_link", link=link)],
+        links=[link],
+    )
+    _save_assistant(
+        root, cid,
+        _AssistantReply(
+            intent=INTENT_ACTION, text=f"已启动评测 {job_id}。", cards=[card], links=[link]
+        ),
+        state,
+    )
+
+
+def _run_approved_export(
+    root: Path,
+    cid: str,
+    approval: chat.ApprovalRecord,
+    state: dict[str, Any],
+    exec_map: Mapping[str, Any],
+) -> None:
+    payload = approval.payload
+    project = str(payload.get("project") or "")
+    params: dict[str, Any] = {
+        "project": project,
+        "fmt": str(payload.get("fmt") or DEFAULT_EXPORT_FMT),
+        "quant": str(payload.get("quant") or DEFAULT_EXPORT_QUANT),
+        "adapter": str(payload.get("adapter") or ""),
+        "dry_run": False,
+        "idempotency_key": f"chat-{ACTION_EXPORT}-{approval.approval_id}",
+    }
+    try:
+        result = _tool_pair(
+            root, cid, TOOL_MODEL_EXPORT, params,
+            lambda: run_tool(TOOL_MODEL_EXPORT, params, approval=approval, executors=exec_map),
+        )
+    except FtwError as exc:
+        _append_error(root, cid, exc, retryable=True)
+        return
+    job_id = str(result.get("job_id") or "")
+    link = DeepLink(
+        view="workspace", project=project or None, step="step-5", subview="export",
+        job_id=job_id or None, label="打开导出页",
+    )
+    card = ChatCard(
+        kind="export_summary",
+        title=f"导出已启动：{project}（{params['fmt']}/{params['quant']}）",
+        summary=f"任务 {job_id} 正在后台执行（不覆盖主训练 job_id）。",
+        payload={
+            "project": project, "fmt": params["fmt"], "quant": params["quant"],
+            "job_id": job_id, "dry_run": False,
+            "export_id": str(result.get("export_id") or ""),
+            "output_dir": str(result.get("output_dir") or ""),
+        },
+        actions=[CardAction(id="open-export-run", label="查看导出页", kind="deep_link", link=link)],
+        links=[link],
+    )
+    _save_assistant(
+        root, cid,
+        _AssistantReply(
+            intent=INTENT_ACTION, text=f"已启动导出 {job_id}。", cards=[card], links=[link]
+        ),
+        state,
+    )
+
+
+def _handle_brief_decision(
+    root: Path,
+    cid: str,
+    decision: str,
+    state: dict[str, Any],
+    exec_map: Mapping[str, Any],
+) -> None:
+    conversation = chat.get_conversation(root, cid)
+    if decision == "approve":
+        if conversation.state == ConversationState.BRIEFING.value:
+            chat.transition(
+                root, cid, ConversationState.APPROVED.value,
+                actor="human", reason="简报审批通过（09 §8 #5）",
+            )
+        _run_staging_chain(root, cid, state, exec_map)
+    elif conversation.state == ConversationState.BRIEFING.value:
+        chat.transition(
+            root, cid, ConversationState.CLARIFYING.value,
+            actor="human", reason="简报卡片被拒（09 §8 #4）",
+        )
+
+
+def _handle_deploy_decision(
+    root: Path,
+    cid: str,
+    approval: chat.ApprovalRecord,
+    state: dict[str, Any],
+    exec_map: Mapping[str, Any],
+) -> None:
+    payload_action = approval.payload.get("action")
+    if payload_action == ACTION_STOP:
+        _run_stop(root, cid, state, exec_map)
+    elif payload_action == ACTION_EVAL:
+        _run_approved_eval(root, cid, approval, state, exec_map)
+    elif payload_action == ACTION_EXPORT:
+        _run_approved_export(root, cid, approval, state, exec_map)
+    else:
+        _run_deploy(root, cid, state, exec_map)
+
+
 def run_decision_consequences(
     root: Path,
     cid: str,
@@ -2460,35 +3599,14 @@ def run_decision_consequences(
     executors: Mapping[str, Any] | Executors,
     scrub_fn: Callable[[str], str] | None = None,
 ) -> None:
-    """已批卡片的同回合执行（09 §8 #4/#5/#6 + 11c kind=code 落盘）：失败落 error 消息。"""
+    """已批卡片的同回合执行（09 §8 #4/#5/#6 + 11c kind=code + M2-C eval/export）：失败落 error。"""
     exec_map = executors.as_mapping() if isinstance(executors, Executors) else dict(executors)
     state = _load_planner_state(root, cid)
     try:
         if approval.kind == ApprovalKind.BRIEF:
-            conversation = chat.get_conversation(root, cid)
-            if decision == "approve":
-                if conversation.state == ConversationState.BRIEFING.value:
-                    chat.transition(
-                        root,
-                        cid,
-                        ConversationState.APPROVED.value,
-                        actor="human",
-                        reason="简报审批通过（09 §8 #5）",
-                    )
-                _run_staging_chain(root, cid, state, exec_map)
-            elif conversation.state == ConversationState.BRIEFING.value:
-                chat.transition(
-                    root,
-                    cid,
-                    ConversationState.CLARIFYING.value,
-                    actor="human",
-                    reason="简报卡片被拒（09 §8 #4）",
-                )
+            _handle_brief_decision(root, cid, decision, state, exec_map)
         elif approval.kind == ApprovalKind.DEPLOY and decision == "approve":
-            if approval.payload.get("action") == ACTION_STOP:
-                _run_stop(root, cid, state, exec_map)
-            else:
-                _run_deploy(root, cid, state, exec_map)
+            _handle_deploy_decision(root, cid, approval, state, exec_map)
         elif approval.kind == ApprovalKind.CODE and decision == "approve":
             _run_code_apply(root, cid, state)
     except FtwError as exc:
