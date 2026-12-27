@@ -1686,6 +1686,10 @@ def test_judge_cost_budget_cache_hit_and_fingerprint_rewrite(
     calls = _install(monkeypatch, _by_model(_teacher_payload(), _judge_payload(0.95, "good")))
     first = distill.run(project, limit=1)
     assert len(calls) == 2
+    cache_files = list((project / "distill" / "cache").glob("*.json"))
+    assert len(cache_files) == 1
+    orig_cache = json.loads(cache_files[0].read_text(encoding="utf-8"))
+    assert orig_cache["cost"] > 0 and orig_cache["created_at"]
     expected_judge_cost = round((50 * 10.0 + 20 * 20.0) / 1_000_000, 8)
     assert first["judge_tokens_in"] == 50
     assert first["judge_tokens_out"] == 20
@@ -1706,7 +1710,7 @@ def test_judge_cost_budget_cache_hit_and_fingerprint_rewrite(
     assert row2["judge"]["historical_cost"] == expected_judge_cost
     assert row2["judge"]["cache_hit"] is True
 
-    # 改变 judge_base_url：指纹变化触发重评委，且立即回写缓存，第四次不再重复调评委
+    # 改变 judge_base_url：指纹变化触发重评委，且立即回写缓存，保留原教师 cost/created_at
     t_path = project / "distill" / "teacher.yaml"
     t_data = yaml.safe_load(t_path.read_text(encoding="utf-8"))
     t_data["judge"]["base_url"] = "https://judge-v2.example.com/v1"
@@ -1716,11 +1720,22 @@ def test_judge_cost_budget_cache_hit_and_fingerprint_rewrite(
     assert len(calls) == 1  # 只调评委，不重调教师
     assert "judge-v2.example.com" in str(calls[0].url)
     assert third["judge_costs_by_currency"]["USD"] == expected_judge_cost
+    rewritten_cache = json.loads(cache_files[0].read_text(encoding="utf-8"))
+    assert rewritten_cache["cost"] == orig_cache["cost"]
+    assert rewritten_cache["created_at"] == orig_cache["created_at"]
 
     calls.clear()
     fourth = distill.run(project, limit=1)
     assert calls == []
     assert fourth["judge_costs_by_currency"]["USD"] == 0.0
+
+    # 等价 URL（大小写与尾斜杠差异）经 normalize_base_url 归一化后仍命中缓存
+    t_data["judge"]["base_url"] = "HTTPS://JUDGE-V2.EXAMPLE.COM/v1/"
+    t_path.write_text(yaml.safe_dump(t_data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    calls.clear()
+    fifth = distill.run(project, limit=1)
+    assert calls == []
+    assert fifth["judge_costs_by_currency"]["USD"] == 0.0
 
     # 验证 _judge_trace 传入 _response_from_payload 的是 judge_cfg 而非教师 ctx.cfg
     seen_cfgs: list[distill.TeacherConfig] = []
@@ -1769,11 +1784,13 @@ def test_judge_base_url_validated_and_trust_env_isolated(
     assert exc.value.code == distill.EXIT_CONFIG == 2
 
     created_clients: list[tuple[bool, bool, Any]] = []
+    spy_instances: list[Any] = []
     real_client = httpx.Client
 
     class _SpyClient(real_client):  # type: ignore[misc]
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             self.closed_spy = False
+            spy_instances.append(self)
             created_clients.append(
                 (
                     bool(kwargs.get("trust_env", True)),
@@ -1807,9 +1824,11 @@ def test_judge_base_url_validated_and_trust_env_isolated(
     assert created_clients[0][0] is True and created_clients[0][1] is False
     assert created_clients[1][0] is False and created_clients[1][1] is False
     assert created_clients[1][2] is distill.HTTP_TRANSPORT
+    assert len(spy_instances) == 2 and all(client.closed_spy is True for client in spy_instances)
 
     # 2) 本地教师 (trust_env=False) + 云评委 (trust_env=True)
     created_clients.clear()
+    spy_instances.clear()
     p_l2c = tmp_path / "l2c"
     p_l2c.mkdir()
     _project(
@@ -1831,6 +1850,7 @@ def test_judge_base_url_validated_and_trust_env_isolated(
     assert created_clients[0][0] is False and created_clients[0][1] is False
     assert created_clients[1][0] is True and created_clients[1][1] is False
     assert created_clients[1][2] is distill.HTTP_TRANSPORT
+    assert len(spy_instances) == 2 and all(client.closed_spy is True for client in spy_instances)
 
 
 @pytest.mark.parametrize(
@@ -1950,11 +1970,12 @@ def test_run_with_progress_distill_cli_worker_no_restart_retry_and_scopes(
     assert "sk-prog-secret" not in err
 
     def runtime_fail(_p: Path, _o: Any) -> dict[str, Any]:
-        raise FtwError("rt fail", code=EXIT_RUNTIME)
+        raise FtwError("rt fail sk-prog-secret", code=EXIT_RUNTIME, hint="hint sk-prog-secret")
 
     monkeypatch.setattr(distill, "run_with_progress", runtime_fail)
     assert distill_cli.main([str(project)]) == distill.EXIT_TEACHER == 15
-    capsys.readouterr()
+    ftw_err = capsys.readouterr().err
+    assert "sk-prog-secret" not in ftw_err
 
     # describe_distill / describe_for_kind (fail-closed approve=False)
     _, _, argv_ok = runner.describe_distill(project, limit=5, concurrency=2, approve=True)
@@ -2067,3 +2088,159 @@ def test_unpriced_anthropic_judge_records_warnings_without_usd_mismatch(
     assert row["judge"]["currency"] is None
     assert row["judge"]["price_unverified"] is True
     assert row["judge"]["cost"] == 0.0
+    report_md = distill.render_report(project)
+    assert "费用明细：教师" in report_md
+    assert "评委 未核价（评委 token 入 33 / 出 11）" in report_md
+
+
+def test_on_progress_error_disables_callback_and_completes_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """on_progress 抛出 BrokenPipeError 时仅警告一次并停用回调，不中断蒸馏与报告写入。"""
+    import logging
+
+    monkeypatch.setenv(KEY_ENV, "sk-pipe-secret")
+    _install(monkeypatch, _queue([_teacher_payload()]))
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(3))
+    seen_calls = 0
+
+    def broken_progress(_event: dict[str, Any]) -> None:
+        nonlocal seen_calls
+        seen_calls += 1
+        raise BrokenPipeError("broken sk-pipe-secret")
+
+    caplog.set_level(logging.WARNING, logger="ftflow.distill")
+    opts = distill.RunOptions(limit=3, concurrency=1, on_progress=broken_progress)
+    summary = distill.run_with_progress(project, opts)
+    assert seen_calls == 1
+    assert summary["samples"] == 3 and summary["done"] == 3
+    assert len(_rows(project)) == 3
+    report = json.loads((project / distill.REPORT_FILE).read_text(encoding="utf-8"))
+    assert report["done"] == 3
+    warnings = [r.message for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "BrokenPipeError" in warnings[0]
+    assert "sk-pipe-secret" not in warnings[0]
+
+
+def test_unpriced_overridden_judge_base_url_uses_single_default_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """覆盖 judge.base_url 且未设 provider/pricing 时，统一标 judge:default。"""
+    monkeypatch.setenv(KEY_ENV, "sk-judge-default")
+    project = _project(
+        tmp_path,
+        teacher=_teacher(
+            provider="deepseek",
+            judge={"base_url": "https://other-judge.example.com/v1"},
+        ),
+        distill_section={
+            "enabled": True,
+            "budget": {"usd": 100.0},
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    plan = distill.estimate(project, 100)
+    assert plan.unpriced_currencies == ("judge:default",)
+    _install(monkeypatch, _by_model(_teacher_payload(), _judge_payload(0.9, "ok")))
+    summary = distill.run(project, limit=1)
+    assert summary["unpriced_currencies"] == ["judge:default"]
+    row = _rows(project)[0]
+    assert row["judge"]["provider"] is None
+    assert row["judge"]["price_unverified"] is True
+
+
+@pytest.mark.parametrize("target", ["teacher", "judge"])
+@pytest.mark.parametrize(
+    "bad_pricing",
+    [
+        {"input_per_million": float("nan"), "output_per_million": 1.0, "currency": "USD"},
+        {"input_per_million": float("inf"), "output_per_million": 1.0, "currency": "USD"},
+        {"input_per_million": float("-inf"), "output_per_million": 1.0, "currency": "USD"},
+        {"input_per_million": -0.1, "output_per_million": 1.0, "currency": "USD"},
+        {"input_per_million": True, "output_per_million": 1.0, "currency": "USD"},
+        {"input_per_million": "1.5", "output_per_million": 1.0, "currency": "USD"},
+        {"input_per_million": None, "output_per_million": 1.0, "currency": "USD"},
+        {"input_per_million": 1.0, "output_per_million": float("nan"), "currency": "USD"},
+        {"input_per_million": 1.0, "output_per_million": float("inf"), "currency": "USD"},
+        {"input_per_million": 1.0, "output_per_million": -1.0, "currency": "USD"},
+        {"input_per_million": 1.0, "output_per_million": False, "currency": "USD"},
+        {"input_per_million": 1.0, "output_per_million": "2.0", "currency": "USD"},
+        {"input_per_million": 1.0, "output_per_million": None, "currency": "USD"},
+        {"input_per_million": 1.0, "output_per_million": 2.0, "currency": ""},
+        {"input_per_million": 1.0, "output_per_million": 2.0, "currency": "   "},
+        {"input_per_million": 1.0, "output_per_million": 2.0, "currency": "EUR"},
+        {"input_per_million": 1.0, "output_per_million": 2.0, "currency": None},
+        {"input_per_million": 1.0, "output_per_million": 2.0, "currency": 123},
+    ],
+)
+def test_price_from_mapping_rejects_invalid_numbers_and_currencies(
+    target: str, bad_pricing: dict[str, Any], tmp_path: Path
+) -> None:
+    """teacher.yaml:pricing 与 judge.pricing 均严格拒绝 NaN/Inf/负数/bool/字符串/空或非法币种。"""
+    teacher_kwargs = (
+        {"pricing": bad_pricing}
+        if target == "teacher"
+        else {"judge": {"provider": "openai", "pricing": bad_pricing}}
+    )
+    project = _project(
+        tmp_path,
+        teacher=_teacher(**teacher_kwargs),
+        distill_section={
+            "enabled": True,
+            "verify": {"judge": {"enabled": target == "judge", "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(1),
+    )
+    with pytest.raises(FtwError) as exc:
+        distill.load_teacher(project)
+    assert exc.value.code == distill.EXIT_CONFIG == 2
+
+
+def test_price_omitted_currency_defaults_usd_and_empty_verified_on_display(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """省略 currency 键默认 USD；空 price_verified_on 在 plan/assumptions/report 显示未标注。"""
+    import argparse
+
+    from ftflow.cli import main as cli_main
+
+    entry = distill._price_from_mapping(
+        {"input_per_million": 1.0, "output_per_million": 2.0}, "test"
+    )
+    assert entry.currency == "USD"
+    assert entry.verified_on == "未标注"
+
+    monkeypatch.setenv(KEY_ENV, "sk-empty-ver")
+    project = _project(
+        tmp_path,
+        teacher=_teacher(provider="anthropic", base_url="https://api.example.com"),
+        distill_section={"enabled": True, "budget": {"token_only": True, "tokens": 50_000}},
+        seeds=_seeds(1),
+    )
+    plan = distill.estimate(project, 100)
+    assert any("核对于 未标注" in item for item in plan.assumptions)
+    captured: list[str] = []
+    monkeypatch.setattr(cli_main, "_project_dir", lambda _name: project)
+    monkeypatch.setattr(cli_main, "_emit", lambda *_a, **kw: captured.extend(kw.get("lines", [])))
+    cli_main._cmd_distill(
+        argparse.Namespace(
+            distill_command="plan", name="demo", tokens_per_sample=100, as_json=False
+        )
+    )
+    assert any("核对于 未标注" in line for line in captured)
+    _install(
+        monkeypatch,
+        lambda _r, _i: httpx.Response(
+            200,
+            json={
+                "content": [{"type": "text", "text": "答"}],
+                "usage": {"input_tokens": 5, "output_tokens": 5},
+            },
+        ),
+    )
+    distill.run(project, limit=1, approve=True)
+    report_md = distill.render_report(project)
+    assert "核对于 未标注" in report_md
+

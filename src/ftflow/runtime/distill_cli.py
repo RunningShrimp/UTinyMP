@@ -48,15 +48,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         summary = distill.run_with_progress(project_dir, opts)
     except FtwError as exc:
-        print(f"蒸馏失败：{exc.message}", file=sys.stderr)
+        print(f"蒸馏失败：{_scrub_cli_error(project_dir, exc.message)}", file=sys.stderr)
         if exc.hint:
-            print(f"提示：{exc.hint}", file=sys.stderr)
+            print(f"提示：{_scrub_cli_error(project_dir, exc.hint)}", file=sys.stderr)
         return distill.EXIT_TEACHER if exc.code == EXIT_RUNTIME else exc.code
     except Exception as exc:
         safe = _scrub_cli_error(project_dir, f"{type(exc).__name__}: {exc}")
         print(f"蒸馏异常：{safe}", file=sys.stderr)
         return distill.EXIT_TEACHER
-    cost_text = distill._format_cost_display(
+    cost_text = distill.format_cost_display(
         summary["cost"], summary["currency"], summary.get("costs_by_currency")
     )
     print(

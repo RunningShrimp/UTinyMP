@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -80,6 +81,7 @@ ANTHROPIC_PROVIDER = "anthropic"
 ANTHROPIC_VERSION = "2023-06-01"
 MIXED_CURRENCY = "MIXED"
 UNPRICED_CURRENCY = "UNPRICED"
+SUPPORTED_CURRENCIES = frozenset({"USD", "CNY"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 REASONING_MODEL_RE = re.compile(
     r"(?:^|[^a-z0-9])(reasoner|r1|qwq|o1|o3|o4-mini|thinking)(?:$|[^a-z0-9])"
@@ -644,7 +646,7 @@ def _run_impl(project_dir: Path, opts: RunOptions) -> dict[str, Any]:
     summary = _summarize(ctx, records, elapsed_ms)
     summary["started_at"] = started_at
     _write_report(project_dir, summary)
-    cost_text = _format_cost_display(
+    cost_text = format_cost_display(
         summary["cost"], summary["currency"], summary["costs_by_currency"]
     )
     logger.info(
@@ -733,6 +735,31 @@ def traces(project_dir: Path, *, source: str = "", limit: int = 50) -> list[dict
     return rows[-limit:]
 
 
+def _bucket_cost_text(buckets: Any, *, unpriced: bool) -> str:
+    if isinstance(buckets, dict) and buckets:
+        return format_cost_display(None, None, buckets)
+    return "未核价" if unpriced else "0.0000"
+
+
+def _cost_breakdown_line(data: dict[str, Any], unpriced_list: list[Any]) -> str:
+    teacher_unpriced = any(str(item).startswith("teacher:") for item in unpriced_list)
+    judge_unpriced = bool(data.get("judge_price_unverified")) or any(
+        str(item).startswith("judge:") for item in unpriced_list
+    )
+    teacher_cost = _bucket_cost_text(
+        data.get("teacher_costs_by_currency"), unpriced=teacher_unpriced
+    )
+    judge_cost = _bucket_cost_text(
+        data.get("judge_costs_by_currency"), unpriced=judge_unpriced
+    )
+    j_in = int(data.get("judge_tokens_in") or 0)
+    j_out = int(data.get("judge_tokens_out") or 0)
+    return (
+        f"- 费用明细：教师 {teacher_cost}；评委 {judge_cost}"
+        f"（评委 token 入 {j_in} / 出 {j_out}）"
+    )
+
+
 def render_report(project_dir: Path) -> str:
     """把 reports/distill.json 渲染成一页 markdown。"""
     path = project_dir / REPORT_FILE
@@ -744,7 +771,7 @@ def render_report(project_dir: Path) -> str:
         )
     data = json.loads(path.read_text(encoding="utf-8"))
     rejected = data.get("rejected") or {}
-    cost_text = _format_cost_display(
+    cost_text = format_cost_display(
         data.get("cost"), data.get("currency"), data.get("costs_by_currency")
     )
     unpriced_list = data.get("unpriced_currencies") or []
@@ -757,11 +784,13 @@ def render_report(project_dir: Path) -> str:
         f"缓存命中 {data.get('cached')}）",
         f"- 花费：{cost_text}{unpriced_note}"
         f"（token 入 {data.get('tokens_in')} / 出 {data.get('tokens_out')}）",
+        _cost_breakdown_line(data, unpriced_list),
         f"- 通过率：{data.get('pass_rate')}",
         f"- 降级（无思考链）：{data.get('degraded')}；截断：{data.get('truncated')}；"
         f"重复率：{data.get('duplicate_rate')}",
         f"- params_hash：{data.get('params_hash')}；prompt_version：{data.get('prompt_version')}",
-        f"- 单价来源：{data.get('price_source')}（核对于 {data.get('price_verified_on')}）",
+        f"- 单价来源：{data.get('price_source')}"
+        f"（核对于 {data.get('price_verified_on') or '未标注'}）",
         "",
         "## 拒绝原因",
     ]
@@ -1033,13 +1062,50 @@ def _judge_base_url(override: dict[str, Any]) -> str | None:
     return None
 
 
+def _parse_price_number(data: dict[str, Any], field_name: str, label: str) -> float:
+    raw = data.get(field_name)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise FtwError(
+            f"{label} 的 {field_name} 必须是合法非负数字（当前为 {type(raw).__name__}）",
+            code=EXIT_CONFIG,
+            hint="填写 >= 0 的有限数值，例如 0.5",
+        )
+    value = float(raw)
+    if not math.isfinite(value) or value < 0:
+        raise FtwError(
+            f"{label} 的 {field_name} 必须是有限非负数（当前为 {value}）",
+            code=EXIT_CONFIG,
+            hint="填写 >= 0 且非 NaN/Inf 的数值",
+        )
+    return value
+
+
 def _price_from_mapping(data: dict[str, Any], default_source: str) -> PriceEntry:
-    raw_cur = str(data.get("currency") or "USD").strip().upper()
+    label = str(data.get("source") or default_source)
+    price_in = _parse_price_number(data, "input_per_million", label)
+    price_out = _parse_price_number(data, "output_per_million", label)
+    if "currency" not in data:
+        currency = "USD"
+    else:
+        raw_cur = data["currency"]
+        if not isinstance(raw_cur, str):
+            raise FtwError(
+                f"{label} 的 currency 必须是字符串（USD 或 CNY）",
+                code=EXIT_CONFIG,
+                hint="支持 USD 或 CNY；缺省表示 USD",
+            )
+        currency = raw_cur.strip().upper()
+        if currency not in SUPPORTED_CURRENCIES:
+            raise FtwError(
+                f"{label} 的 currency 非法：{raw_cur!r}",
+                code=EXIT_CONFIG,
+                hint="仅支持 USD 或 CNY",
+            )
     return PriceEntry(
-        input_per_million=float(data.get("input_per_million") or 0.0),
-        output_per_million=float(data.get("output_per_million") or 0.0),
-        currency=raw_cur or "USD",
-        source=str(data.get("source") or default_source),
+        input_per_million=price_in,
+        output_per_million=price_out,
+        currency=currency,
+        source=label,
         verified_on=str(data.get("verified_on") or "未标注"),
     )
 
@@ -1200,7 +1266,7 @@ def _effective_budget_cap(budget: BudgetConfig) -> tuple[float | None, str | Non
     return None, budget.currency
 
 
-def _format_cost_display(
+def format_cost_display(
     cost: float | None,
     currency: str | None,
     costs_by_currency: dict[str, float] | None = None,
@@ -1257,7 +1323,7 @@ def _check_budget(plan: DistillPlan, budget: BudgetConfig) -> None:
             )
         spent = plan.costs_by_currency.get(cap_currency, 0.0)
         if spent > cap:
-            cost_text = _format_cost_display(
+            cost_text = format_cost_display(
                 plan.total_cost, plan.currency, plan.costs_by_currency
             )
             _raise_budget(f"预估花费 {cost_text} 超过预算 {cap} {cap_currency}", plan, budget)
@@ -1280,7 +1346,7 @@ def _raise_budget(message: str, plan: DistillPlan, budget: BudgetConfig) -> None
         "3) 降 max_tokens（teacher.yaml 的 params.max_tokens）"
     )
     if budget.on_exceed == "ask":
-        cost_text = _format_cost_display(plan.total_cost, plan.currency, plan.costs_by_currency)
+        cost_text = format_cost_display(plan.total_cost, plan.currency, plan.costs_by_currency)
         raise FtwError(
             f"{message}；预算 on_exceed=ask，需要人工审批",
             code=EXIT_APPROVAL,
@@ -1300,7 +1366,7 @@ def _assumptions(cfg: TeacherConfig, tokens_in: int, tokens_out: int) -> tuple[s
         f"{INPUT_OVERHEAD_FACTOR} 的指令开销系数估算（本次 {tokens_in} token/条）",
         f"输出按 --tokens-per-sample 给定值 {tokens_out} token/条（教师侧 max_tokens）",
         "未计缓存命中、教师折扣与失败重试",
-        f"单价来源：{cfg.price_source}（核对于 {cfg.price_verified_on}），可能已过期，"
+        f"单价来源：{cfg.price_source}（核对于 {cfg.price_verified_on or '未标注'}），可能已过期，"
         "可用 teacher.yaml 的 pricing: 覆盖",
     ]
     if cfg.verify.judge_enabled:
@@ -1863,6 +1929,19 @@ def _record_progress(
     }
 
 
+def _notify_progress(ctx: RunContext, snapshot: dict[str, Any]) -> bool:
+    """安全发送进度事件；返回 True 表示回调出错、后续应停用。"""
+    if ctx.on_progress is None:
+        return True
+    try:
+        ctx.on_progress(snapshot)
+    except Exception as exc:  # noqa: BLE001 - 观测回调异常不得中断已派发的付费蒸馏
+        safe = _scrub_error(ctx, f"{type(exc).__name__}: {exc}")
+        logger.warning("distill progress callback failed, disabling further emission: %s", safe)
+        return True
+    return False
+
+
 def _execute(ctx: RunContext, seeds: list[dict[str, Any]], workers: int) -> list[dict[str, Any]]:
     """并发跑样本：按完成顺序追加写 trace，单条失败不拖垮整批。"""
     records: list[dict[str, Any]] = []
@@ -1876,6 +1955,7 @@ def _execute(ctx: RunContext, seeds: list[dict[str, Any]], workers: int) -> list
         "tokens_out": 0,
         "costs_by_currency": {},
     }
+    progress_disabled = ctx.on_progress is None
     pool = ThreadPoolExecutor(max_workers=max(1, workers))
     try:
         futures = [pool.submit(_process_seed, ctx, seed) for seed in seeds]
@@ -1885,8 +1965,8 @@ def _execute(ctx: RunContext, seeds: list[dict[str, Any]], workers: int) -> list
                 _append_trace(ctx.trace_path, record)
                 snapshot = _record_progress(state, record)
             records.append(record)
-            if ctx.on_progress is not None:
-                ctx.on_progress(snapshot)
+            if not progress_disabled:
+                progress_disabled = _notify_progress(ctx, snapshot)
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
     return records
@@ -1959,7 +2039,7 @@ def _eval_fingerprint(cfg: TeacherConfig) -> str:
             "timeout": cfg.verify.executable_timeout_s,
             "judge": cfg.verify.judge_enabled,
             "judge_provider": cfg.verify.judge_provider,
-            "judge_base_url": cfg.verify.judge_base_url,
+            "judge_base_url": ws_settings.normalize_base_url(cfg.verify.judge_base_url or ""),
             "judge_model": cfg.verify.judge_model,
             "rubric": cfg.verify.judge_rubric,
             "threshold": cfg.verify.judge_threshold,
@@ -2028,7 +2108,12 @@ def _restore_cached_eval(
             record["judge"] = orig_judge
         return
     _apply_verification(ctx, record, seed)
-    _write_cache(ctx, cache_key, _cache_payload(ctx, cache_key, str(record["input"]), record, True))
+    payload = _cache_payload(ctx, cache_key, str(record["input"]), record, True)
+    if "cost" in cached:
+        payload["cost"] = cached["cost"]
+    if cached.get("created_at"):
+        payload["created_at"] = cached["created_at"]
+    _write_cache(ctx, cache_key, payload)
 
 
 def _record_from_cache(
@@ -2221,9 +2306,10 @@ def _judge_result(
     tokens_out: int,
 ) -> dict[str, Any]:
     verify = ctx.cfg.verify
+    provider = verify.judge_provider or (None if verify.judge_base_url else ctx.cfg.provider)
     return {
         **base_result,
-        "provider": verify.judge_provider or ctx.cfg.provider,
+        "provider": provider,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
         "cost": _judge_cost(verify, tokens_in, tokens_out),
@@ -2830,14 +2916,6 @@ def _duplicate_rate(texts: list[str]) -> tuple[float, int]:
 
 
 # --- 杂项 ----------------------------------------------------------------------
-
-
-def _currency_of(records: list[dict[str, Any]]) -> str:
-    for row in records:
-        currency = row.get("currency")
-        if isinstance(currency, str) and currency:
-            return currency
-    return "USD"
 
 
 def _tail(text: str, size: int = BODY_TAIL_CHARS) -> str:
