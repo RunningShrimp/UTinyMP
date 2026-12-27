@@ -42,7 +42,7 @@ const PIPELINE_STEP_LABELS: Record<string, string> = {
 
 const ERROR_TEXT_RE = /(?:error|traceback|exception|out of memory|failed)|\boom\b/i;
 const BENIGN_ZERO_ERROR_RE =
-  /(?:\bno\s+(?:errors?|exceptions?|failures?)\b|\b0+(?:\.0+)?\s+(?:errors?|exceptions?|failed)\b|\b(?:num_)?(?:errors?|exceptions?|failed)(?:[_\s-]+(?:rate|count))?\s*(?:[=:]\s*|\s+)0+(?:\.0+)?%?(?![.\da-zA-Z_]))/gi;
+  /(?:\bno\s+(?:errors?|exceptions?|failures?)\b|(?<![.\da-zA-Z_])0+(?:\.0+)?\s+(?:errors?|exceptions?|failed)\b|\b(?:num_)?(?:errors?|exceptions?|failed)(?:[_\s-]+(?:rate|count))?\s*(?:[=:]\s*|\s+)0+(?:\.0+)?%?(?![.\da-zA-Z_]))/gi;
 const EXIT_CODE_PATTERN = /\bexit(?:[_\s-]+code)?\s*(?:[=:]\s*|\s+)(-?\d+)/gi;
 
 /** 任务状态 → 中文标签；未知状态原样透出便于排障。 */
