@@ -183,6 +183,7 @@ export function DataReports({
   const [note, setNote] = useState<string | null>(null);
   const [evalFeedback, setEvalFeedback] = useState<EvalFeedback | null>(null);
   const loadEpochRef = useRef(0);
+  const projectEpochRef = useRef(0);
   const onAuthErrorRef = useRef(onAuthError);
   onAuthErrorRef.current = onAuthError;
 
@@ -214,6 +215,7 @@ export function DataReports({
   }, [name, token, showData]);
 
   useEffect(() => {
+    projectEpochRef.current += 1;
     loadEpochRef.current += 1;
     setVersions([]);
     setCurrent(null);
@@ -221,9 +223,12 @@ export function DataReports({
     setEvaluation(null);
     setEvaluationSummary(null);
     setEvaluationJudge(null);
+    setAuditing(false);
+    setEvaluating(false);
     setNote(null);
     setEvalFeedback(null);
     return () => {
+      projectEpochRef.current += 1;
       loadEpochRef.current += 1;
     };
   }, [name]);
@@ -243,23 +248,23 @@ export function DataReports({
   }, [reload, tick]);
 
   const runAudit = useCallback(async () => {
-    const epoch = loadEpochRef.current;
+    const projectEpoch = projectEpochRef.current;
     setAuditing(true);
     setNote(null);
     try {
       await runLeakageAudit(name, token);
-      if (loadEpochRef.current !== epoch) return;
+      if (projectEpochRef.current !== projectEpoch) return;
       await reload();
+      if (projectEpochRef.current !== projectEpoch) return;
       setNote("审计完成：reports/leakage.json 已更新");
     } catch (cause) {
-      if (loadEpochRef.current !== epoch) return;
+      if (projectEpochRef.current !== projectEpoch) return;
       if (cause instanceof ApiError && cause.status === 401) {
         onAuthErrorRef.current?.(cause);
       }
-      const reloadEpoch = loadEpochRef.current + 1;
       await reload().catch((reloadErr: unknown) => {
         if (
-          loadEpochRef.current === reloadEpoch &&
+          projectEpochRef.current === projectEpoch &&
           reloadErr instanceof ApiError &&
           reloadErr.status === 401
         ) {
@@ -267,6 +272,7 @@ export function DataReports({
         }
         // 忽略非 401 二次拉取失败，优先保留主错误
       });
+      if (projectEpochRef.current !== projectEpoch) return;
       if (cause instanceof ApiError && cause.code === EXIT_CODE_LEAK) {
         const hintPart = cause.hint ? `（提示：${cause.hint}）` : "";
         setNote(`防泄漏审计未通过（码 11）：${cause.detail}${hintPart}`);
@@ -274,17 +280,17 @@ export function DataReports({
         setNote(`审计失败：${errorText(cause)}`);
       }
     } finally {
-      if (loadEpochRef.current === epoch) setAuditing(false);
+      if (projectEpochRef.current === projectEpoch) setAuditing(false);
     }
   }, [name, token, reload]);
 
   const handleRunEval = useCallback(async () => {
-    const epoch = loadEpochRef.current;
+    const projectEpoch = projectEpochRef.current;
     setEvaluating(true);
     setEvalFeedback(null);
     try {
       const result = await runEvaluation(name, token, newIdempotencyKey());
-      if (loadEpochRef.current !== epoch) return;
+      if (projectEpochRef.current !== projectEpoch) return;
       const cliPart = !simpleMode && result.cli ? ` · 等价 CLI：${result.cli}` : "";
       setEvalFeedback({
         kind: "ok",
@@ -292,7 +298,7 @@ export function DataReports({
       });
       onEvalStarted?.(result.job);
     } catch (cause) {
-      if (epoch !== loadEpochRef.current) return;
+      if (projectEpochRef.current !== projectEpoch) return;
       if (cause instanceof ApiError && cause.status === 401) {
         onAuthErrorRef.current?.(cause);
       }
@@ -301,7 +307,7 @@ export function DataReports({
         text: formatEvalError(cause),
       });
     } finally {
-      if (loadEpochRef.current === epoch) setEvaluating(false);
+      if (projectEpochRef.current === projectEpoch) setEvaluating(false);
     }
   }, [name, token, simpleMode, onEvalStarted]);
 
