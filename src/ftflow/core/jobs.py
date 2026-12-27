@@ -509,6 +509,9 @@ _EXACT_PROJECT_SCOPE_PREFIXES = (
     "collect:",
     "plan:create:",
     "data:search:",
+    "data:delete:",
+    "data:dedupe:",
+    "data:tutorial:",
     "playground:start:",
 )
 _PREFIX_PROJECT_SCOPES = (
@@ -517,6 +520,7 @@ _PREFIX_PROJECT_SCOPES = (
     "apply_code:",
     "apply:",
     "data:import:",
+    "data:edit:",
 )
 
 

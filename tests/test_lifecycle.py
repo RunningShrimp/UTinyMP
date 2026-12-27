@@ -381,9 +381,17 @@ def test_trash_restore_purge_rollback_and_exact_idempotency_clean(
         ("run:demo:train", "k3", "job-d1"),
         ("stop:job-d1", "k4", "job-d1"),
         ("heal:job-d1", "k5", "job-d1"),
+        ("data:delete:demo", "k9", None),
+        ("data:dedupe:demo", "k10", None),
+        ("data:tutorial:demo", "k11", None),
+        ("data:edit:demo:1", "k12", None),
         ("project:create:demo-2", "k6", "demo-2"),
         ("project:create:auto", "k7", "demo-2"),
         ("run:demo-2:train", "k8", "job-other"),
+        ("data:delete:demo-2", "k13", None),
+        ("data:dedupe:demo-2", "k14", None),
+        ("data:tutorial:demo-2", "k15", None),
+        ("data:edit:demo-2:1", "k16", None),
         ("trash:purge:active", "keep-me", None),
     ]
     for scope, key, jid in idem_entries:
@@ -398,7 +406,7 @@ def test_trash_restore_purge_rollback_and_exact_idempotency_clean(
         confirm=True,
         keep_idempotency_key=("trash:purge:active", "keep-me"),
     )
-    assert purge_res["cleared_idempotency"] == 5
+    assert purge_res["cleared_idempotency"] == 9
     conn = sqlite3.connect(jobs.store_path(root))
     remaining = {(r[0], r[1]) for r in conn.execute("SELECT scope, key FROM idempotency")}
     job_row = conn.execute(
@@ -412,6 +420,10 @@ def test_trash_restore_purge_rollback_and_exact_idempotency_clean(
         ("project:create:demo-2", "k6"),
         ("project:create:auto", "k7"),
         ("run:demo-2:train", "k8"),
+        ("data:delete:demo-2", "k13"),
+        ("data:dedupe:demo-2", "k14"),
+        ("data:tutorial:demo-2", "k15"),
+        ("data:edit:demo-2:1", "k16"),
         ("trash:purge:active", "keep-me"),
     }
     assert job_row[0] is not None and job_row[1] is None

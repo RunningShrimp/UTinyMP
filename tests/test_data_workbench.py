@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 import yaml
 
-from ftflow.core import data_workbench, importer, jobs, locks, runner
+from ftflow.core import audit, data_workbench, importer, jobs, locks, profile, runner
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -338,7 +338,9 @@ def test_symlink_chains_rejected_across_workbench_paths(tmp_path: Path) -> None:
     assert exc_leak.value.code == EXIT_CONFIG
     leak_link.unlink()
 
-    # 4. sources.lock 符号链接（确保未绕过）
+    # 4. sources.lock 符号链接：必须前置拒绝，raw.jsonl 不变且不创建 vNNN 快照。
+    raw_path = project_dir / "datasets" / "source" / "raw.jsonl"
+    raw_before = raw_path.read_bytes()
     lock_link = project_dir / "datasets" / "source" / "sources.lock"
     lock_link.symlink_to(outside)
     with pytest.raises(FtwError) as exc_lock:
@@ -348,4 +350,88 @@ def test_symlink_chains_rejected_across_workbench_paths(tmp_path: Path) -> None:
             data_workbench.SampleEdit(row_index=1, messages=edit_msgs, rebuild=False),
         )
     assert exc_lock.value.code == EXIT_CONFIG
+    assert raw_path.read_bytes() == raw_before
+    assert not list((project_dir / "datasets" / "source").glob("v*"))
     assert yaml.safe_load(outside.read_text(encoding="utf-8")) is not None
+    lock_link.unlink()
+
+    # 5. agent/audit/<name>.jsonl 符号链接：必须前置拒绝，raw.jsonl 不变且不创建 vNNN 快照。
+    audit_link = root / "agent" / "audit" / "demo.jsonl"
+    audit_link.parent.mkdir(parents=True, exist_ok=True)
+    audit_link.symlink_to(outside)
+    with pytest.raises(FtwError) as exc_audit:
+        data_workbench.delete_sample_rows(
+            root,
+            "demo",
+            [3],
+            options=data_workbench.MutationOptions(confirm=True, rebuild=False),
+        )
+    assert exc_audit.value.code == EXIT_CONFIG
+    assert raw_path.read_bytes() == raw_before
+    assert not list((project_dir / "datasets" / "source").glob("v*"))
+    audit_link.unlink()
+
+
+def test_profile_failure_is_non_fatal_and_unicode_errors_map_to_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """profile 生成失败不回滚已提交变更并返回 profile_warning；非 UTF-8 报错退 EXIT_PARSE。"""
+    root, project_dir = _setup_project(
+        tmp_path, [_chat_row("问题一"), _chat_row("问题二"), _chat_row("问题三")]
+    )
+
+    def boom_profile(_project_dir: Path) -> dict[str, Any]:
+        raise RuntimeError("mock profile write failure")
+
+    monkeypatch.setattr(profile, "generate_profile", boom_profile)
+    deleted = data_workbench.delete_sample_rows(
+        root,
+        "demo",
+        [3],
+        options=data_workbench.MutationOptions(confirm=True, rebuild=False),
+    )
+    assert deleted["ok"] is True
+    assert deleted["rows"] == 2
+    assert deleted["snapshot"] == "datasets/source/v001/raw.jsonl"
+    assert (project_dir / "datasets" / "source" / "v001" / "raw.jsonl").is_file()
+    assert "mock profile write failure" in str(deleted["profile_warning"])
+    audit_path = root / "agent" / "audit" / "demo.jsonl"
+    audit_entry = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert "mock profile write failure" in audit_entry["profile_warning"]
+
+    # 阶段 2 audit_overlaps 遇到 UnicodeDecodeError 时安全降级返回 rebuilt=False / leakage=None。
+    def ok_execute(*_args: Any, **_kwargs: Any) -> jobs.Job:
+        return jobs.Job(
+            id="job-ok",
+            project="demo",
+            kind="data.build",
+            command="build",
+            status="succeeded",
+            exit_code=0,
+            log_path="state/logs/job-ok.log",
+            created_at="2026-12-26T00:00:00+00:00",
+            started_at="2026-12-26T00:00:00+00:00",
+            finished_at="2026-12-26T00:00:01+00:00",
+        )
+
+    def bad_utf8_audit(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(runner, "execute", ok_execute)
+    monkeypatch.setattr(audit, "audit_overlaps", bad_utf8_audit)
+    phase2 = data_workbench._run_phase2_rebuild(root, project_dir, "demo", 3)
+    assert phase2["rebuilt"] is False
+    assert phase2["leakage"] is None
+    assert phase2["rebuild_error"]["code"] == EXIT_PARSE
+
+    # raw.jsonl 非 UTF-8 时 _read_jsonl_strict 抛出 EXIT_PARSE。
+    (project_dir / "datasets" / "source" / "raw.jsonl").write_bytes(b"\xff\xfe\x80")
+    ok_msgs = [{"role": "user", "content": "问"}, {"role": "assistant", "content": "答"}]
+    with pytest.raises(FtwError) as caught_utf8:
+        data_workbench.edit_sample_row(
+            root,
+            "demo",
+            data_workbench.SampleEdit(row_index=1, messages=ok_msgs, rebuild=False),
+        )
+    assert caught_utf8.value.code == EXIT_PARSE
+

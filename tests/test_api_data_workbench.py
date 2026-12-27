@@ -236,3 +236,39 @@ def test_workbench_edit_delete_dedupe_http_contracts_and_idempotency_release(
     assert replay.status_code == 200
     assert replay.json()["replayed"] is True
     assert replay.json()["snapshot"] == body["snapshot"]
+
+    # 复用 422 后的 edit-k1 做合法 PATCH，验证释放、落盘与重放。
+    updated_msgs = [
+        {"role": "user", "content": "已通过接口修改的第一条客服物流咨询"},
+        {"role": "assistant", "content": "已为您登记加急物流查询。"},
+    ]
+    edited = client.patch(
+        "/api/projects/demo/data/samples/1",
+        headers={"Idempotency-Key": "edit-k1"},
+        json={"messages": updated_msgs, "rebuild": False},
+    )
+    assert edited.status_code == 200
+    edited_body = edited.json()
+    assert edited_body["ok"] is True
+    assert edited_body["profile_warning"] is None
+    assert edited_body["snapshot"] == "datasets/source/v003/raw.jsonl"
+    edited_replay = client.patch(
+        "/api/projects/demo/data/samples/1",
+        headers={"Idempotency-Key": "edit-k1"},
+        json={"messages": updated_msgs, "rebuild": False},
+    )
+    assert edited_replay.status_code == 200
+    assert edited_replay.json()["replayed"] is True
+    row1 = client.get("/api/projects/demo/data/samples?offset=0&limit=1").json()["items"][0]
+    assert row1["messages"] == updated_msgs
+
+    # 复用 422 后的 del-bool 做合法删除，验证释放。
+    del_ok = client.post(
+        "/api/projects/demo/data/samples/delete",
+        headers={"Idempotency-Key": "del-bool"},
+        json={"row_indices": [3], "confirm": True, "rebuild": False},
+    )
+    assert del_ok.status_code == 200
+    assert del_ok.json()["removed_count"] == 1
+    assert del_ok.json()["rows"] == 2
+

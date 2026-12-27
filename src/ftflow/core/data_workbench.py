@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sys
@@ -33,6 +34,8 @@ from ftflow.core.errors import (
     EXIT_SOURCE,
     FtwError,
 )
+
+logger = logging.getLogger("ftflow.data_workbench")
 
 VALID_SPLITS = ("raw", "train", "valid", "test")
 VALID_ROLES = frozenset({"system", "user", "assistant"})
@@ -84,6 +87,7 @@ class _Phase1Result:
     rows: int
     readiness: dict[str, Any]
     audit_ref: str
+    profile_warning: str | None = None
 
 
 def _project_path(root: Path, name: str) -> Path:
@@ -196,20 +200,23 @@ def _read_jsonl_strict(path: Path, boundary: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         raise FtwError(f"缺少数据源：{RAW_REL_PATH}", code=EXIT_SOURCE)
     rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line_no, line in enumerate(handle, 1):
-            text = line.strip()
-            if not text:
-                continue
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError as exc:
-                raise FtwError(
-                    f"{path.name}:{line_no} JSON 解析失败：{exc.msg}", code=EXIT_PARSE
-                ) from exc
-            if not isinstance(parsed, dict):
-                raise FtwError(f"{path.name}:{line_no} 每行必须是 JSON 对象", code=EXIT_PARSE)
-            rows.append(parsed)
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line_no, line in enumerate(handle, 1):
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    parsed = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise FtwError(
+                        f"{path.name}:{line_no} JSON 解析失败：{exc.msg}", code=EXIT_PARSE
+                    ) from exc
+                if not isinstance(parsed, dict):
+                    raise FtwError(f"{path.name}:{line_no} 每行必须是 JSON 对象", code=EXIT_PARSE)
+                rows.append(parsed)
+    except UnicodeDecodeError as exc:
+        raise FtwError(f"{path.name} UTF-8 解码失败：{exc}", code=EXIT_PARSE) from exc
     return rows
 
 
@@ -247,7 +254,7 @@ def _snapshot_raw_safe(project_dir: Path, root: Path) -> str | None:
     highest = 0
     for entry in source_dir.glob(f"{importer.SNAPSHOT_PREFIX}*"):
         suffix = entry.name[len(importer.SNAPSHOT_PREFIX) :]
-        if suffix.isdigit():
+        if suffix.isascii() and suffix.isdigit():
             lifecycle.assert_no_symlink_chain(entry, root)
             if entry.is_dir():
                 highest = max(highest, int(suffix))
@@ -314,6 +321,25 @@ def _check_profile_paths(project_dir: Path, root: Path) -> None:
     lifecycle.assert_no_symlink_chain(project_dir / profile.GENERATION_PATH, root)
 
 
+def _precheck_phase1_paths(root: Path, project_dir: Path, name: str) -> Path:
+    raw_path = project_dir / RAW_REL_PATH
+    lifecycle.assert_no_symlink_chain(project_dir / importer.SOURCE_DIR, root)
+    lifecycle.assert_no_symlink_chain(raw_path, root)
+    lifecycle.assert_no_symlink_chain(project_dir / LOCK_REL_PATH, root)
+    lifecycle.assert_no_symlink_chain(root / "agent" / "audit" / f"{name}.jsonl", root)
+    _check_profile_paths(project_dir, root)
+    return raw_path
+
+
+def _refresh_profile_soft(project_dir: Path, name: str) -> str | None:
+    try:
+        profile.generate_profile(project_dir)
+    except Exception as exc:  # noqa: BLE001 - 画像失败不回滚已提交变更，避免重试双删
+        logger.warning("数据工作台刷新画像失败（%s）：%s", name, exc)
+        return f"数据画像刷新失败：{exc}"
+    return None
+
+
 def _check_validated_symlinks(project_dir: Path, boundary: Path) -> None:
     validated_dir = project_dir / audit.VALIDATED_DIR
     lifecycle.assert_no_symlink_chain(validated_dir, boundary)
@@ -324,21 +350,21 @@ def _check_validated_symlinks(project_dir: Path, boundary: Path) -> None:
 def _commit_phase1(
     root: Path, project_dir: Path, name: str, commit: _Phase1Commit
 ) -> _Phase1Result:
-    raw_path = project_dir / RAW_REL_PATH
-    lifecycle.assert_no_symlink_chain(raw_path, root)
-    _check_profile_paths(project_dir, root)
+    raw_path = _precheck_phase1_paths(root, project_dir, name)
     snapshot = _snapshot_raw_safe(project_dir, root)
     serialized = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in commit.new_rows)
     digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
     _atomic_write_text(raw_path, serialized, root)
     _update_sources_lock(project_dir, root, snapshot, digest, len(commit.new_rows))
-    profile.generate_profile(project_dir)
-    record = {
+    profile_warning = _refresh_profile_soft(project_dir, name)
+    record: dict[str, Any] = {
         **commit.audit_record,
         "snapshot": snapshot,
         "rows": len(commit.new_rows),
         "sha256": digest,
     }
+    if profile_warning is not None:
+        record["profile_warning"] = profile_warning
     audit_ref = lifecycle.append_project_audit(root, name, record)
     readiness = importer.assess_readiness(len(commit.new_rows))
     return _Phase1Result(
@@ -346,6 +372,7 @@ def _commit_phase1(
         rows=len(commit.new_rows),
         readiness=readiness,
         audit_ref=audit_ref,
+        profile_warning=profile_warning,
     )
 
 
@@ -396,6 +423,8 @@ def _run_phase2_rebuild(
         _write_leakage_report(project_dir, root, leakage)
     except FtwError as exc:
         return _rebuild_error(exc.code, exc.message, exc.hint)
+    except (OSError, UnicodeDecodeError) as exc:
+        return _rebuild_error(EXIT_PARSE, f"泄漏审计读取失败：{exc}")
     return {"rebuilt": True, "rebuild_error": None, "leakage": leakage}
 
 
@@ -553,7 +582,11 @@ def list_rejects(
 def list_overlap_conflicts(
     project_dir: Path, *, limit: int = DEFAULT_OVERLAP_LIMIT
 ) -> dict[str, Any]:
-    """返回无 MAX_OVERLAPS=50 截断的泄漏冲突列表，并反查 raw.jsonl 1-based 行号。"""
+    """返回无 MAX_OVERLAPS=50 截断的泄漏冲突列表，并反查 raw.jsonl 行号。
+
+    索引约定：`raw_rows` 与样本 API（`list_samples` / `edit` / `delete`）均为 1-based；
+    `overlaps[].row` 与 `overlaps[].test_row` 继承 `audit.py` 口径，保持 0-based。
+    """
     safe_limit = _validate_int_param(limit, field="limit", minimum=1, maximum=MAX_OVERLAP_LIMIT)
     _check_validated_symlinks(project_dir, project_dir)
     splits = {
@@ -613,6 +646,7 @@ def edit_sample_row(root: Path, name: str, edit: SampleEdit) -> dict[str, Any]:
         "snapshot": phase1.snapshot,
         "rows": phase1.rows,
         "readiness": phase1.readiness,
+        "profile_warning": phase1.profile_warning,
         **phase2,
         "audit_ref": phase1.audit_ref,
     }
@@ -673,6 +707,7 @@ def delete_sample_rows(
         "snapshot": phase1.snapshot,
         "rows": phase1.rows,
         "readiness": phase1.readiness,
+        "profile_warning": phase1.profile_warning,
         **phase2,
         "audit_ref": phase1.audit_ref,
     }
@@ -767,6 +802,7 @@ def _no_op_dedupe_result(
         "snapshot": None,
         "rows": row_count,
         "readiness": importer.assess_readiness(row_count),
+        "profile_warning": None,
         **_no_rebuild(),
         "audit_ref": audit_ref,
     }
@@ -835,6 +871,7 @@ def auto_dedupe_project(
         "snapshot": phase1.snapshot,
         "rows": phase1.rows,
         "readiness": phase1.readiness,
+        "profile_warning": phase1.profile_warning,
         **phase2,
         "audit_ref": phase1.audit_ref,
     }
