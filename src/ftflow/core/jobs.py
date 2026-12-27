@@ -566,6 +566,7 @@ _EXACT_PROJECT_SCOPE_PREFIXES = (
     "project:checkpoints:",
     "project:delete:",
     "eval:",
+    "eval_judge:",
     "distill:",
     "codegen:",
     "collect:",

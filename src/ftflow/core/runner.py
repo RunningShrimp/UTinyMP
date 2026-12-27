@@ -313,20 +313,39 @@ def eval_python(project_dir: Path) -> str:
 _eval_python = eval_python
 
 
-def describe_eval(project_dir: Path, adapter: str = "") -> tuple[str, str, list[str]]:
+MIN_EVAL_NEW_TOKENS = 16
+MAX_EVAL_NEW_TOKENS = 2048
+
+
+def describe_eval(
+    project_dir: Path, adapter: str = "", *, max_new_tokens: int | None = None
+) -> tuple[str, str, list[str]]:
     """评测脚本是生成物；优先 FTFLOW_PYTHON，其次探测工作区 .cache/train-venv/bin/python。
 
     adapter 是工程内的相对路径；不传就自动解析最新一次训练的
     artifacts/adapters/exp-NNN（newest_adapter），解析不到保持 eval.py 默认。
+    max_new_tokens 为 None 时保持既有 argv，不额外追加参数。
     """
     script = project_dir / "eval.py"
     if not script.is_file():
         raise FtwError(f"工程缺少 eval.py：{project_dir.name}", hint="先 ftflow regenerate")
+    if max_new_tokens is not None and (
+        isinstance(max_new_tokens, bool)
+        or not isinstance(max_new_tokens, int)
+        or not MIN_EVAL_NEW_TOKENS <= max_new_tokens <= MAX_EVAL_NEW_TOKENS
+    ):
+        raise FtwError(
+            f"max_new_tokens 必须在 {MIN_EVAL_NEW_TOKENS}..{MAX_EVAL_NEW_TOKENS} 之间："
+            f"{max_new_tokens}",
+            code=2,
+        )
     python = _eval_python(project_dir)
     resolved = adapter or newest_adapter(project_dir)
     argv = [python, "eval.py"]
     if resolved:
         argv += ["--adapter", resolved]
+    if max_new_tokens is not None:
+        argv += ["--max-new-tokens", str(max_new_tokens)]
     return KIND_EVAL, " ".join(argv), argv
 
 
@@ -452,6 +471,46 @@ def newest_adapter(project_dir: Path) -> str:
         if best is None or number > best[0]:
             best = (number, entry.name)
     return f"artifacts/adapters/{best[1]}" if best is not None else ""
+
+
+def list_adapters(project_dir: Path) -> list[dict[str, Any]]:
+    """按编号降序枚举有效 adapter 目录，校验普通 adapter_config.json 与无符号链接逃逸。"""
+    base = project_dir / "artifacts" / "adapters"
+    try:
+        assert_no_symlink_chain(project_dir / "artifacts", project_dir)
+        assert_no_symlink_chain(base, project_dir)
+    except FtwError:
+        return []
+    if not base.is_dir():
+        return []
+    found: list[tuple[int, dict[str, Any]]] = []
+    for entry in base.iterdir():
+        number = _exp_number(entry.name)
+        if number is None:
+            continue
+        cfg = entry / "adapter_config.json"
+        try:
+            assert_no_symlink_chain(entry, project_dir)
+            assert_no_symlink_chain(cfg, project_dir)
+        except FtwError:
+            continue
+        if not entry.is_dir() or not cfg.is_file():
+            continue
+        created_at = datetime.fromtimestamp(cfg.stat().st_mtime, UTC).isoformat(timespec="seconds")
+        found.append(
+            (
+                number,
+                {
+                    "name": entry.name,
+                    "exp_id": entry.name,
+                    "path": f"artifacts/adapters/{entry.name}",
+                    "has_config": True,
+                    "created_at": created_at,
+                },
+            )
+        )
+    found.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in found]
 
 
 def _apply_model_snapshot(

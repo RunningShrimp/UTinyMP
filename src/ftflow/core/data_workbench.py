@@ -23,7 +23,17 @@ from typing import Any
 
 import yaml
 
-from ftflow.core import audit, importer, jobs, lifecycle, locks, profile, runner, workspace
+from ftflow.core import (
+    audit,
+    eval_report,
+    importer,
+    jobs,
+    lifecycle,
+    locks,
+    profile,
+    runner,
+    workspace,
+)
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -46,6 +56,7 @@ REJECTS_REL_PATH = f"{importer.SOURCE_DIR}/rejects.jsonl"
 LEAKAGE_REL_PATH = "reports/leakage.json"
 DATA_QUALITY_REL_PATH = "reports/data_quality.json"
 EVALUATION_REL_PATH = "reports/evaluation.json"
+EVAL_JUDGE_REL_PATH = eval_report.EVAL_JUDGE_REL_PATH
 DEFAULT_SAMPLE_LIMIT = 20
 MAX_SAMPLE_LIMIT = 100
 DEFAULT_REJECT_LIMIT = 50
@@ -459,9 +470,16 @@ def read_workbench_reports(project_dir: Path) -> dict[str, Any]:
     )
     import_rej = _import_rejected_count(import_report)
     build_rej = _count_build_rejects(project_dir)
+    evaluation = _read_optional_json(project_dir / EVALUATION_REL_PATH, project_dir)
+    evaluation_summary = (
+        eval_report.build_evaluation_summary(evaluation) if isinstance(evaluation, dict) else None
+    )
+    evaluation_judge = _read_optional_json(project_dir / EVAL_JUDGE_REL_PATH, project_dir)
     return {
         "leakage": _read_optional_json(project_dir / LEAKAGE_REL_PATH, project_dir),
-        "evaluation": _read_optional_json(project_dir / EVALUATION_REL_PATH, project_dir),
+        "evaluation": evaluation,
+        "evaluation_summary": evaluation_summary,
+        "evaluation_judge": evaluation_judge,
         "profile": _read_optional_json(project_dir / profile.PROFILE_PATH, project_dir),
         "import_report": import_report,
         "data_quality": _read_optional_json(project_dir / DATA_QUALITY_REL_PATH, project_dir),

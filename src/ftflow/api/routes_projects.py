@@ -56,6 +56,7 @@ from ftflow.api.common import (
 from ftflow.core import (
     audit,
     drift,
+    eval_report,
     generator,
     hardware,
     importer,
@@ -63,6 +64,7 @@ from ftflow.core import (
     lifecycle,
     logs,
     models,
+    paths,
     runner,
     selector,
     settings,
@@ -96,9 +98,23 @@ class CreateProjectRequest(BaseModel):
 
 
 class EvalRequest(BaseModel):
-    """触发基座 vs adapter 对比评测（ADR-0022 §4）。"""
+    """触发基座 vs adapter 对比评测（ADR-0022 §4 / ADR-0028）。"""
 
     adapter: str = ""
+    max_new_tokens: int = Field(default=256, ge=16, le=2048)
+
+
+class EvalJudgeRequest(BaseModel):
+    """平台侧 LLM Judge 请求（dry_run 免幂等键，执行需 confirm=true）。"""
+
+    dry_run: bool = False
+    confirm: bool = False
+    max_samples: int = Field(
+        default=eval_report.DEFAULT_JUDGE_SAMPLES,
+        ge=1,
+        le=eval_report.MAX_JUDGE_SAMPLES,
+    )
+    blind: bool = True
 
 
 class RunRequest(BaseModel):
@@ -714,6 +730,145 @@ def _create_project_response(
     return _execute_create_project(ctx, request, payload, parsed)
 
 
+def _checked_eval_project_path(root: Path, name: str) -> Path:
+    project_dir(root, name)
+    proj_path = root / "projects" / name
+    paths.assert_no_symlink_chain(proj_path, root)
+    return proj_path
+
+
+def _validate_eval_adapter(proj_path: Path, adapter_arg: str) -> None:
+    if not adapter_arg:
+        return
+    adapter_rel = Path(adapter_arg)
+    if adapter_rel.is_absolute() or ".." in adapter_rel.parts:
+        raise FtwError(
+            f"adapter 路径越出工程目录：{adapter_arg}",
+            code=EXIT_CONFIG,
+            hint="adapter 必须是当前工程内的相对路径",
+        )
+    target = proj_path / adapter_rel
+    resolved = paths.assert_no_symlink_chain(target, proj_path)
+    cfg = target / "adapter_config.json"
+    paths.assert_no_symlink_chain(cfg, proj_path)
+    if not resolved.is_dir() or not cfg.is_file():
+        raise FtwError(
+            f"adapter 目录缺少有效 adapter_config.json：{adapter_arg}",
+            code=EXIT_CONFIG,
+            hint="请选择包含 adapter_config.json 的实验目录",
+        )
+
+
+def _start_eval_job(
+    root: Path, name: str, proj_path: Path, req: EvalRequest
+) -> jobs.Job:
+    report = audit.audit_overlaps(proj_path, require_splits=True)
+    leakage_path = proj_path / "reports" / "leakage.json"
+    paths.assert_no_symlink_chain(leakage_path.parent, root)
+    paths.assert_no_symlink_chain(leakage_path, root)
+    leakage_path.parent.mkdir(parents=True, exist_ok=True)
+    leakage_path.write_text(
+        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+    if not report["ok"]:
+        raise FtwError(
+            str(report["message"]),
+            code=int(report.get("exit_code", EXIT_LEAK)),
+            hint="先修复数据分片重叠或缺失再运行评测",
+        )
+    adapter_arg = req.adapter.strip()
+    _validate_eval_adapter(proj_path, adapter_arg)
+    kind, command, argv = runner.describe_eval(
+        proj_path, adapter=adapter_arg, max_new_tokens=req.max_new_tokens
+    )
+    return service.start_detached(root, name, kind, command, argv=argv)
+
+
+def _judge_compact_ref(report: dict[str, Any], audit_ref: str) -> dict[str, Any]:
+    return {
+        "ref": eval_report.EVAL_JUDGE_REL_PATH,
+        "status": report["status"],
+        "provider": report["provider"],
+        "model": report["model"],
+        "blind": report["blind"],
+        "seed": report["seed"],
+        "judged_count": report["judged_count"],
+        "failed_count": report["failed_count"],
+        "wins": report["wins"],
+        "stopped_reason": report["stopped_reason"],
+        "audit_ref": audit_ref,
+    }
+
+
+def _judge_response(
+    root: Path,
+    request: Request,
+    compact: dict[str, Any],
+    *,
+    replayed: bool,
+    report: dict[str, Any] | None = None,
+) -> JSONResponse:
+    if int(compact.get("judged_count", 0)) > 0:
+        content: dict[str, Any] = {**compact, "replayed": replayed}
+        if report is not None:
+            content["report"] = report
+        return JSONResponse(status_code=200, content=scrub_obj(root, content))
+    body = problem_body(
+        502,
+        f"LLM Judge 全部样本评测失败（{compact.get('failed_count', 0)} 条）",
+        request.url.path,
+    )
+    body.update({**compact, "replayed": replayed})
+    return JSONResponse(status_code=502, content=scrub_obj(root, body))
+
+
+def _replay_or_claim_judge(
+    root: Path, request: Request, scope: str, req: EvalJudgeRequest
+) -> tuple[str, JSONResponse | None]:
+    key = idempotency_key(request)
+    fingerprint = jobs.request_fingerprint(req.model_dump())
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+    if found and bound is not None:
+        try:
+            cached = json.loads(bound)
+        except ValueError:
+            cached = {"ref": eval_report.EVAL_JUDGE_REL_PATH, "status": "failed", "judged_count": 0}
+        if not isinstance(cached, dict):
+            cached = {"ref": eval_report.EVAL_JUDGE_REL_PATH, "status": "failed", "judged_count": 0}
+        return key, _judge_response(root, request, cached, replayed=True)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+        return key, problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    return key, None
+
+
+def _execute_eval_judge(
+    root: Path, name: str, proj_path: Path, req: EvalJudgeRequest
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    opts = eval_report.JudgeRunOptions(
+        confirm=req.confirm, max_samples=req.max_samples, blind=req.blind
+    )
+    report = eval_report.run_eval_judge(root, proj_path, opts=opts)
+    audit_record = scrub_obj(
+        root,
+        {
+            "action": "eval.judge",
+            "actor": "web",
+            "max_samples": req.max_samples,
+            "blind": req.blind,
+            "provider": report["provider"],
+            "model": report["model"],
+            "status": report["status"],
+            "judged_count": report["judged_count"],
+            "failed_count": report["failed_count"],
+            "stopped_reason": report["stopped_reason"],
+            "report_ref": eval_report.EVAL_JUDGE_REL_PATH,
+        },
+    )
+    audit_ref = lifecycle.append_project_audit(root, name, audit_record)
+    compact = scrub_obj(root, _judge_compact_ref(report, audit_ref))
+    return compact, scrub_obj(root, report)
+
+
 def build_router(ctx: AppContext) -> APIRouter:
     """装配健康检查、工程、任务、选型、启停与蒸馏路由。"""
     root = ctx.root
@@ -979,14 +1134,28 @@ def build_router(ctx: AppContext) -> APIRouter:
             },
         )
 
+    @router.get(f"{API_PREFIX}/projects/{{name}}/adapters")
+    def list_adapters(name: str, request: Request) -> JSONResponse:
+        """枚举工程下有效 adapter 目录（降序、校验 adapter_config.json 与无软链逃逸）。"""
+        try:
+            proj_path = _checked_eval_project_path(root, name)
+            adapters = runner.list_adapters(proj_path)
+            newest = runner.newest_adapter(proj_path) or None
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        return JSONResponse(status_code=200, content={"adapters": adapters, "newest": newest})
+
     @router.post(f"{API_PREFIX}/projects/{{name}}/eval", status_code=202)
     def start_eval(
         name: str,
         request: Request,
         payload: EvalRequest | None = None,
     ) -> JSONResponse:
-        """触发基座 vs adapter 评测（ADR-0022 §4）：强制前置 R2 泄漏审计（fail-closed）。"""
-        proj_dir = project_dir(root, name)
+        """触发基座 vs adapter 评测（ADR-0022 §4 / ADR-0028）：前置 R2 审计与 adapter 校验。"""
+        try:
+            proj_path = _checked_eval_project_path(root, name)
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
         req = payload or EvalRequest()
         key = idempotency_key(request)
         scope = f"eval:{name}"
@@ -1004,29 +1173,7 @@ def build_router(ctx: AppContext) -> APIRouter:
         if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
             return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
         try:
-            report = audit.audit_overlaps(proj_dir, require_splits=True)
-            leakage_path = proj_dir / "reports" / "leakage.json"
-            leakage_path.parent.mkdir(parents=True, exist_ok=True)
-            leakage_path.write_text(
-                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-            if not report["ok"]:
-                raise FtwError(
-                    str(report["message"]),
-                    code=int(report.get("exit_code", EXIT_LEAK)),
-                    hint="先修复数据分片重叠或缺失再运行评测",
-                )
-            adapter_arg = req.adapter.strip()
-            if adapter_arg:
-                resolved = (proj_dir / adapter_arg).resolve()
-                if not resolved.is_relative_to(proj_dir.resolve()):
-                    raise FtwError(
-                        f"adapter 路径越出工程目录：{adapter_arg}",
-                        code=EXIT_CONFIG,
-                        hint="adapter 必须是当前工程内的相对路径",
-                    )
-            kind, command, argv = runner.describe_eval(proj_dir, adapter=adapter_arg)
-            job = service.start_detached(root, name, kind, command, argv=argv)
+            job = _start_eval_job(root, name, proj_path, req)
         except FtwError as exc:
             jobs.idempotency_release(root, scope, key)
             return ftw_problem_response(root, request, exc)
@@ -1036,12 +1183,43 @@ def build_router(ctx: AppContext) -> APIRouter:
         jobs.idempotency_bind(root, scope, key, job.id)
         return JSONResponse(
             status_code=202,
-            content={
-                "job": job.to_dict(),
-                "replayed": False,
-                "cli": f"ftflow eval {name}",
-            },
+            content={"job": job.to_dict(), "replayed": False, "cli": f"ftflow eval {name}"},
         )
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/eval/judge")
+    def eval_judge(
+        name: str,
+        request: Request,
+        payload: EvalJudgeRequest | None = None,
+    ) -> JSONResponse:
+        """平台侧 LLM Judge：dry_run 免幂等键预估；执行需 confirm=true 并记 R4 审计。"""
+        try:
+            proj_path = _checked_eval_project_path(root, name)
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        req = payload or EvalJudgeRequest()
+        if req.dry_run:
+            try:
+                plan = eval_report.plan_eval_judge(
+                    root, proj_path, max_samples=req.max_samples, blind=req.blind
+                )
+            except FtwError as exc:
+                return ftw_problem_response(root, request, exc)
+            return JSONResponse(status_code=200, content=scrub_obj(root, plan))
+        scope = f"eval_judge:{name}"
+        key, replay = _replay_or_claim_judge(root, request, scope, req)
+        if replay is not None:
+            return replay
+        try:
+            compact, report = _execute_eval_judge(root, name, proj_path, req)
+        except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
+            return ftw_problem_response(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
+        jobs.idempotency_bind(root, scope, key, json.dumps(compact, ensure_ascii=False))
+        return _judge_response(root, request, compact, replayed=False, report=report)
 
     @router.post(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/stop")
     def stop_job(

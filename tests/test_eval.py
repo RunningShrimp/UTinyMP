@@ -719,3 +719,202 @@ def test_eval_skips_empty_adapter_dir(
     _invoke_mod_load(eval_mod, "eval", project, monkeypatch)
     assert peft_called == []
 
+
+def test_eval_template_multiturn_and_max_new_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-EVAL-101：eval.py 默认 256 token、多轮锚定末条 assistant、记录 turns 与参数校验。"""
+    import ast
+    import json
+
+    project = make(tmp_path)
+    code = (project / "eval.py").read_text(encoding="utf-8")
+    tree = ast.parse(code)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(
+                alias.name != "ftflow" and not alias.name.startswith("ftflow.")
+                for alias in node.names
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module != "ftflow" and not node.module.startswith("ftflow.")
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_m1e", monkeypatch)
+    assert eval_mod.MAX_NEW_TOKENS == 256
+
+    row = {
+        "messages": [
+            {"role": "system", "content": "你是客服"},
+            {"role": "user", "content": "第一问"},
+            {"role": "assistant", "content": "第一答"},
+            {"role": "user", "content": "第二问"},
+            {"role": "assistant", "content": "最终答"},
+        ]
+    }
+    msgs, last_user, gold = eval_mod.split_conversation(row)
+    assert [m["role"] for m in msgs] == ["system", "user", "assistant", "user"]
+    assert last_user == "第二问" and gold == "最终答"
+    assert eval_mod.split_messages(row) == ("第二问", "最终答")
+
+    trailing_user = {
+        "messages": [
+            {"role": "user", "content": "问1"},
+            {"role": "assistant", "content": "答1"},
+            {"role": "user", "content": "尾部未答问题"},
+        ]
+    }
+    t_msgs, t_user, t_gold = eval_mod.split_conversation(trailing_user)
+    assert [m["role"] for m in t_msgs] == ["user"]
+    assert t_user == "问1" and t_gold == "答1"
+
+    multi_user_mid_sys = {
+        "messages": [
+            {"role": "user", "content": "补充1"},
+            {"role": "system", "content": "中途指令"},
+            {"role": "user", "content": "补充2"},
+            {"role": "assistant", "content": "综合答"},
+        ]
+    }
+    c_msgs, c_user, c_gold = eval_mod.split_conversation(multi_user_mid_sys)
+    assert [m["role"] for m in c_msgs] == ["user", "system", "user"]
+    assert c_user == "补充2" and c_gold == "综合答"
+
+    assert eval_mod.split_conversation({"messages": [{"role": "user", "content": "x"}]}) == (
+        [],
+        "",
+        "",
+    )
+    assert eval_mod.split_conversation({"messages": [{"role": "assistant", "content": "a"}]}) == (
+        [],
+        "",
+        "",
+    )
+    assert eval_mod.split_conversation(
+        {"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "  "}]}
+    ) == ([], "", "")
+
+    captured_prompts: list[list[dict[str, str]]] = []
+    captured_max_tokens: list[int] = []
+
+    class _MultiTurnTokenizer:
+        eos_token_id = 0
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, Any]],
+            *,
+            tokenize: bool,
+            add_generation_prompt: bool,
+            return_dict: bool,
+        ) -> list[int]:
+            captured_prompts.append(list(messages))
+            return [1, 2, 3]
+
+        def __call__(self, text: str, *, add_special_tokens: bool) -> Any:
+            return types.SimpleNamespace(input_ids=[10, 11])
+
+        def decode(self, tokens: Any, *, skip_special_tokens: bool) -> str:
+            return "最终答"
+
+    class _MultiTurnModel:
+        def __call__(self, *, input_ids: Any, labels: Any) -> Any:
+            return types.SimpleNamespace(loss=0.5)
+
+        def generate(self, *, input_ids: Any, max_new_tokens: int, **kwargs: Any) -> _FakeTensor:
+            captured_max_tokens.append(max_new_tokens)
+            return _FakeTensor([[1, 2, 3, 10, 11]])
+
+    eval_mod.torch.tensor = lambda data, device=None: _FakeTensor(data)
+    report = eval_mod.evaluate(
+        _MultiTurnModel(), _MultiTurnTokenizer(), [row], "cpu", max_new_tokens=512
+    )
+    assert captured_max_tokens == [512]
+    assert len(captured_prompts) == 2
+    assert captured_prompts[0] == msgs and captured_prompts[1] == msgs
+    assert len(report["samples"]) == 1
+    sample = report["samples"][0]
+    assert set(sample.keys()) == {"prompt", "gold", "answer", "f1", "turns"}
+    assert "loss" not in sample
+    assert sample["turns"] == 2
+
+    for bad_val in ("4", "2049"):
+        monkeypatch.setattr(sys, "argv", ["eval.py", "--max-new-tokens", bad_val])
+        with pytest.raises(SystemExit) as caught:
+            eval_mod.parse_args()
+        assert caught.value.code == eval_mod.EXIT_CONFIG
+
+    monkeypatch.setattr(sys, "argv", ["eval.py", "--max-new-tokens", "512"])
+    assert eval_mod.parse_args().max_new_tokens == 512
+
+    # 验证 main() 将 max_new_tokens 写入报告根字段
+    _write_recipe(project, {"model_name_or_path": "Org/Name"})
+    test_file = project / "datasets" / "validated" / "test.jsonl"
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+    _configure_precision_stubs(
+        monkeypatch, eval_mod, _StubConfig(cuda=False, mps=False, bf16_supported=False)
+    )
+    seen_kw: list[int] = []
+
+    def _stub_eval(model: Any, tokenizer: Any, rows: Any, device: str, **kw: Any) -> dict[str, Any]:
+        seen_kw.append(int(kw["max_new_tokens"]))
+        return {"rows": 1, "loss": 1.0, "ppl": 2.7, "char_f1": 0.5, "samples": []}
+
+    monkeypatch.setattr(eval_mod, "evaluate", _stub_eval)
+    monkeypatch.setattr(sys, "argv", ["eval.py", "--max-new-tokens", "512"])
+    assert eval_mod.main() == 0
+    assert seen_kw == [512]
+    saved = json.loads((project / "reports" / "evaluation.json").read_text(encoding="utf-8"))
+    assert saved["max_new_tokens"] == 512
+
+
+def test_describe_eval_compat_and_max_new_tokens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """max_new_tokens=None 保持原 argv；指定时追加 --max-new-tokens 并校验边界。"""
+    project = make(tmp_path)
+    monkeypatch.setenv("FTFLOW_PYTHON", "/fake/python")
+    _, _, argv_default = runner.describe_eval(project)
+    assert argv_default == ["/fake/python", "eval.py"]
+
+    _, _, argv_custom = runner.describe_eval(project, max_new_tokens=512)
+    assert argv_custom == ["/fake/python", "eval.py", "--max-new-tokens", "512"]
+
+    for bad in (4, 4096, True):
+        with pytest.raises(FtwError) as caught:
+            runner.describe_eval(project, max_new_tokens=bad)  # type: ignore[arg-type]
+        assert caught.value.code == 2
+
+
+def test_list_adapters_filters_config_and_rejects_symlink(tmp_path: Path) -> None:
+    """list_adapters 按编号降序返回含普通 adapter_config.json 且无符号链接逃逸的目录。"""
+    project = make(tmp_path)
+    base = project / "artifacts" / "adapters"
+    (base / "exp-001").mkdir(parents=True)
+    (base / "exp-001" / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (base / "exp-002").mkdir(parents=True)  # 无 adapter_config.json
+    outside = tmp_path / "outside-adapter"
+    outside.mkdir()
+    (outside / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (base / "exp-003").symlink_to(outside)  # 逃逸符号链接
+    (base / "exp-004").mkdir(parents=True)
+    (base / "exp-004" / "adapter_config.json").symlink_to(outside / "adapter_config.json")
+    (base / "exp-010").mkdir(parents=True)
+    (base / "exp-010" / "adapter_config.json").write_text("{}", encoding="utf-8")
+
+    items = runner.list_adapters(project)
+    assert [item["exp_id"] for item in items] == ["exp-010", "exp-001"]
+    assert [item["path"] for item in items] == [
+        "artifacts/adapters/exp-010",
+        "artifacts/adapters/exp-001",
+    ]
+    assert all(item["has_config"] is True and item["created_at"] for item in items)
+
+    # 父目录为符号链接时安全返回空列表
+    linked_project = new_project(tmp_path, "linked", "测试", None)
+    linked_adapters = linked_project / "artifacts" / "adapters"
+    if linked_adapters.is_dir():
+        linked_adapters.rmdir()
+    linked_adapters.parent.mkdir(parents=True, exist_ok=True)
+    linked_adapters.symlink_to(outside)
+    assert runner.list_adapters(linked_project) == []
+

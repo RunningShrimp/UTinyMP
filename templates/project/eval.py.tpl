@@ -47,7 +47,9 @@ REPORT = ROOT / "reports" / "evaluation.json"
 EXIT_CONFIG = 2
 EXIT_DATA = 3
 EXIT_RUNTIME = 9
-MAX_NEW_TOKENS = 48
+MAX_NEW_TOKENS = 256
+MIN_NEW_TOKENS = 16
+MAX_ALLOWED_NEW_TOKENS = 2048
 QUANT_BITS_4BIT = 4
 PRIMARY_CUDA_DEVICE = 0
 
@@ -204,7 +206,19 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_ADAPTER,
         help="adapter 目录（相对工程根），默认 %(default)s",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--max-new-tokens",
+        type=int,
+        default=MAX_NEW_TOKENS,
+        help=f"单条回答最大生成 token 数（{MIN_NEW_TOKENS}..{MAX_ALLOWED_NEW_TOKENS}），默认 %(default)s",
+    )
+    args = parser.parse_args()
+    if not MIN_NEW_TOKENS <= args.max_new_tokens <= MAX_ALLOWED_NEW_TOKENS:
+        fail(
+            f"--max-new-tokens 必须在 {MIN_NEW_TOKENS}..{MAX_ALLOWED_NEW_TOKENS} 之间：{args.max_new_tokens}（退出码 {EXIT_CONFIG}）",
+            EXIT_CONFIG,
+        )
+    return args
 
 
 def resolve_adapter(value: str) -> Path:
@@ -250,15 +264,44 @@ def chat_template(tokenizer, messages: list[dict], add_generation_prompt: bool) 
     return [int(token) for token in ids]
 
 
-def split_messages(row: dict) -> tuple[str, str]:
-    messages = row.get("messages") or []
-    prompt, gold = "", ""
-    for message in messages:
-        if message.get("role") == "user":
-            prompt = message.get("content", "")
-        elif message.get("role") == "assistant":
-            gold = message.get("content", "")
-    return prompt, gold
+def split_conversation(row: dict[str, Any]) -> tuple[list[dict[str, str]], str, str]:
+    """锚定最后一条非空 assistant 消息，保留其前全部 system/多轮历史。"""
+    messages = row.get("messages")
+    if not isinstance(messages, list):
+        return [], "", ""
+    last_assistant_idx = -1
+    for idx, message in enumerate(messages):
+        if (
+            isinstance(message, dict)
+            and message.get("role") == "assistant"
+            and isinstance(message.get("content"), str)
+            and message["content"].strip()
+        ):
+            last_assistant_idx = idx
+    if last_assistant_idx < 0:
+        return [], "", ""
+    prompt_messages: list[dict[str, str]] = []
+    last_user = ""
+    for message in messages[:last_assistant_idx]:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if not isinstance(role, str) or not isinstance(content, str):
+            continue
+        prompt_messages.append({"role": role, "content": content})
+        if role == "user" and content.strip():
+            last_user = content
+    if not last_user:
+        return [], "", ""
+    gold = str(messages[last_assistant_idx]["content"])
+    return prompt_messages, last_user, gold
+
+
+def split_messages(row: dict[str, Any]) -> tuple[str, str]:
+    """兼容旧调用方：返回 (最后一个前置 user 文本, 末条 assistant 文本)。"""
+    _, last_user, gold = split_conversation(row)
+    return last_user, gold
 
 
 def char_f1(prediction: str, gold: str) -> float:
@@ -275,10 +318,10 @@ def char_f1(prediction: str, gold: str) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
-def answer_loss(model, tokenizer, prompt: str, gold: str, device: str) -> float:
-    prompt_ids = chat_template(
-        tokenizer, [{"role": "user", "content": prompt}], add_generation_prompt=True
-    )
+def answer_loss(
+    model: Any, tokenizer: Any, prompt_messages: list[dict[str, str]], gold: str, device: str
+) -> float:
+    prompt_ids = chat_template(tokenizer, prompt_messages, add_generation_prompt=True)
     answer_ids = tokenizer(gold, add_special_tokens=False).input_ids
     if not answer_ids:
         return 0.0
@@ -291,13 +334,20 @@ def answer_loss(model, tokenizer, prompt: str, gold: str, device: str) -> float:
     return float(output.loss)
 
 
-def generate(model, tokenizer, prompt: str, device: str) -> str:
-    prompt_ids = chat_template(tokenizer, [{"role": "user", "content": prompt}], True)
+def generate(
+    model: Any,
+    tokenizer: Any,
+    prompt_messages: list[dict[str, str]],
+    device: str,
+    *,
+    max_new_tokens: int = MAX_NEW_TOKENS,
+) -> str:
+    prompt_ids = chat_template(tokenizer, prompt_messages, True)
     input_ids = torch.tensor([prompt_ids], device=device)
     with torch.no_grad():
         generated = model.generate(
             input_ids=input_ids,
-            max_new_tokens=MAX_NEW_TOKENS,
+            max_new_tokens=max_new_tokens,
             do_sample=False,
             pad_token_id=tokenizer.eos_token_id,
         )
@@ -305,19 +355,33 @@ def generate(model, tokenizer, prompt: str, device: str) -> str:
     return text.strip()
 
 
-def evaluate(model, tokenizer, rows: list[dict], device: str) -> dict:
+def evaluate(
+    model: Any,
+    tokenizer: Any,
+    rows: list[dict[str, Any]],
+    device: str,
+    *,
+    max_new_tokens: int = MAX_NEW_TOKENS,
+) -> dict[str, Any]:
     losses, f1s, samples = [], [], []
     for row in rows:
-        prompt, gold = split_messages(row)
-        if not prompt or not gold:
+        prompt_messages, prompt, gold = split_conversation(row)
+        if not prompt_messages or not prompt or not gold:
             continue
-        loss = answer_loss(model, tokenizer, prompt, gold, device)
-        answer = generate(model, tokenizer, prompt, device)
+        loss = answer_loss(model, tokenizer, prompt_messages, gold, device)
+        answer = generate(model, tokenizer, prompt_messages, device, max_new_tokens=max_new_tokens)
         score = char_f1(answer, gold)
+        turns = sum(1 for msg in prompt_messages if msg.get("role") == "user")
         losses.append(loss)
         f1s.append(score)
         samples.append(
-            {"prompt": prompt, "gold": gold, "answer": answer, "f1": round(score, 4)}
+            {
+                "prompt": prompt,
+                "gold": gold,
+                "answer": answer,
+                "f1": round(score, 4),
+                "turns": turns,
+            }
         )
     mean_loss = sum(losses) / len(losses) if losses else 0.0
     return {
@@ -329,12 +393,63 @@ def evaluate(model, tokenizer, rows: list[dict], device: str) -> dict:
     }
 
 
+def _evaluate_section(
+    model: Any, tokenizer: Any, rows: list[dict[str, Any]], device: str, max_new_tokens: int
+) -> dict[str, Any]:
+    if max_new_tokens == MAX_NEW_TOKENS:
+        return evaluate(model, tokenizer, rows, device)
+    return evaluate(model, tokenizer, rows, device, max_new_tokens=max_new_tokens)
+
+
 def _write_report(result: dict[str, Any], row_count: int) -> None:
     result["rows"] = row_count
     result["created_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     REPORT.parent.mkdir(parents=True, exist_ok=True)
     REPORT.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"完成：{REPORT.relative_to(ROOT)}")
+
+
+def _run_eval_models(
+    model_id: str,
+    adapter: Path,
+    rows: list[dict[str, Any]],
+    recipe: dict[str, Any],
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    device = (
+        "cuda"
+        if torch.cuda.is_available()
+        else ("mps" if torch.backends.mps.is_available() else "cpu")
+    )
+    model_path = _resolve_model_path(model_id)
+    model_kwargs, quantized = _build_load_options(device, recipe)
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    base = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
+    if not quantized:
+        base = base.to(device)
+    result: dict[str, Any] = {
+        "model": model_id,
+        "device": device,
+        "adapter": str(adapter.relative_to(ROOT.resolve())),
+        "max_new_tokens": args.max_new_tokens,
+    }
+    print(f"评测基座 {model_id}（{len(rows)} 行，{device}）", flush=True)
+    result["base"] = _evaluate_section(base, tokenizer, rows, device, args.max_new_tokens)
+    if adapter.is_dir() and (adapter / "adapter_config.json").is_file():
+        tuned = PeftModel.from_pretrained(base, str(adapter))
+        if not quantized:
+            tuned = tuned.to(device)
+        print("评测 adapter", flush=True)
+        result["finetuned"] = _evaluate_section(tuned, tokenizer, rows, device, args.max_new_tokens)
+        result["delta"] = {
+            "loss": round(result["finetuned"]["loss"] - result["base"]["loss"], 4),
+            "char_f1": round(
+                result["finetuned"]["char_f1"] - result["base"]["char_f1"], 4
+            ),
+        }
+    else:
+        print(f"未找到 adapter（{args.adapter}），只评测基座", flush=True)
+    return result
 
 
 def main() -> int:
@@ -346,39 +461,8 @@ def main() -> int:
             adapter = newest
     recipe, model_id = _load_recipe()
     rows = read_jsonl(TEST)
-    device = (
-        "cuda"
-        if torch.cuda.is_available()
-        else ("mps" if torch.backends.mps.is_available() else "cpu")
-    )
-    model_path = _resolve_model_path(model_id)
-    model_kwargs, quantized = _build_load_options(device, recipe)
     try:
-        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-        base = AutoModelForCausalLM.from_pretrained(model_path, **model_kwargs)
-        if not quantized:
-            base = base.to(device)
-        result = {
-            "model": model_id,
-            "device": device,
-            "adapter": str(adapter.relative_to(ROOT.resolve())),
-        }
-        print(f"评测基座 {model_id}（{len(rows)} 行，{device}）", flush=True)
-        result["base"] = evaluate(base, tokenizer, rows, device)
-        if adapter.is_dir() and (adapter / "adapter_config.json").is_file():
-            tuned = PeftModel.from_pretrained(base, str(adapter))
-            if not quantized:
-                tuned = tuned.to(device)
-            print("评测 adapter", flush=True)
-            result["finetuned"] = evaluate(tuned, tokenizer, rows, device)
-            result["delta"] = {
-                "loss": round(result["finetuned"]["loss"] - result["base"]["loss"], 4),
-                "char_f1": round(
-                    result["finetuned"]["char_f1"] - result["base"]["char_f1"], 4
-                ),
-            }
-        else:
-            print(f"未找到 adapter（{args.adapter}），只评测基座", flush=True)
+        result = _run_eval_models(model_id, adapter, rows, recipe, args)
     except (OSError, ValueError, RuntimeError) as exc:
         fail(f"评测失败：{exc}（退出码 {EXIT_RUNTIME}）", EXIT_RUNTIME)
     _write_report(result, len(rows))
