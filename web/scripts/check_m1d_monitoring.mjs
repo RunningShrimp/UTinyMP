@@ -409,10 +409,13 @@ for (const file of allSrcFiles) {
   const rel = path.relative(WEB_DIR, file);
   const content = readFileSync(file, "utf8");
   if (file.endsWith(".ts") || file.endsWith(".tsx")) {
-    // chat.ts:287 为既有 T-M1-17 空令牌回退（非 M1-D 改动范围）；其余文件可执行代码严禁 new EventSource。
-    if (rel !== "src/lib/chat.ts") {
-      const codeOnly = stripJsComments(content);
-      assert.equal(/\bnew\s+EventSource\b/.test(codeOnly), false, `${rel} 不得在可执行代码中使用 new EventSource`);
+    // chat.ts:287 为既有 T-M1-17 空令牌回退（非 M1-D 改动范围），严格锁定仅 1 处；其余文件严禁 new EventSource。
+    const codeOnly = stripJsComments(content);
+    const eventSourceHits = codeOnly.match(/\bnew\s+EventSource\b/g) ?? [];
+    if (rel === "src/lib/chat.ts") {
+      assert.equal(eventSourceHits.length, 1, "src/lib/chat.ts 仅允许保留既有 1 处 EventSource 回退");
+    } else {
+      assert.equal(eventSourceHits.length, 0, `${rel} 不得在可执行代码中使用 new EventSource`);
     }
   }
   if (file.endsWith(".tsx")) {
@@ -451,6 +454,22 @@ for (const relPath of ZERO_DIALOG_FILES) {
 
 const cssClean = readWeb("src/styles.css").replace(/\/\*[\s\S]*?\*\//g, "");
 assert.ok(/\.pill\.lost\s*\{/.test(cssClean), "styles.css 必须保留 .pill.lost 样式");
+function readRuleZIndex(css, selector) {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(?:^|\\})\\s*${escaped}\\s*\\{([^}]*)\\}`, "m");
+  const block = css.match(re)?.[1] ?? "";
+  const hit = block.match(/\bz-index\s*:\s*(\d+)/);
+  assert.ok(hit, `styles.css 缺少 ${selector} 的 z-index 声明`);
+  return Number(hit[1]);
+}
+const topbarZ = readRuleZIndex(cssClean, ".topbar");
+const errorToastZ = readRuleZIndex(cssClean, ".error-toast");
+const modalBackdropZ = readRuleZIndex(cssClean, ".modal-backdrop");
+assert.ok(
+  topbarZ > errorToastZ && topbarZ < modalBackdropZ,
+  `.topbar z-index (${topbarZ}) 必须大于 .error-toast (${errorToastZ}) 且小于 .modal-backdrop (${modalBackdropZ})`,
+);
+
 const isThemeBlock = (sel) => {
   const parts = sel.trim().split(",").map((part) => part.trim()).filter(Boolean);
   return (
@@ -517,8 +536,105 @@ for (const [relPath, anchors] of anchorChecks) {
     assert.ok(src.includes(anchor), `${relPath} 缺少关键锚点：${anchor}`);
   }
 }
+
+const logsSrc = readWeb("src/components/LogsPanel.tsx");
+const streamStart = logsSrc.indexOf("function reportLogStreamError(");
+const streamEnd = logsSrc.indexOf("type DownloadRefs =", streamStart);
+assert.ok(streamStart !== -1 && streamEnd > streamStart, "LogsPanel.tsx 应拆分 reportLogStreamError 并保留 useJobLogStream");
+const streamSlice = logsSrc.slice(streamStart, streamEnd);
+assert.ok(
+  streamSlice.includes("ApiError") &&
+    streamSlice.includes("status === 401") &&
+    streamSlice.includes("onErrorObjectRef.current") &&
+    streamSlice.includes("onErrorObject?.(caught)") &&
+    streamSlice.includes("!isUnauthorized || !onErrorObject"),
+  "LogsPanel.tsx useJobLogStream 须通过 onErrorObjectRef 透传 401 并在提供 onErrorObject 时抑制重复字符串 onError",
+);
+const downloadStart = logsSrc.indexOf("async function runLogDownload(");
+const downloadEnd = logsSrc.indexOf("function useLogDownload(", downloadStart);
+assert.ok(downloadStart !== -1 && downloadEnd > downloadStart);
+const downloadSlice = logsSrc.slice(downloadStart, downloadEnd);
+assert.ok(
+  downloadSlice.includes("!isUnauthorized || !refs.onErrorObjectRef.current"),
+  "LogsPanel.tsx runLogDownload 须在提供 onErrorObject 时抑制 401 重复字符串 onError",
+);
+
 const appSrc = readWeb("src/App.tsx");
 assert.equal(/[✓✗]/.test(appSrc), false, "App.tsx 不得包含裸 ✓/✗");
+for (const deadSymbol of ["pollJobUntilTerminal", "autoAbortRef", "renderMonitoringDetails"]) {
+  assert.equal(appSrc.includes(deadSymbol), false, `App.tsx 不得残留死代码：${deadSymbol}`);
+}
+
+const selectedEffectMatch = appSrc.match(/useEffect\(\(\)\s*=>\s*\{([\s\S]*?)\},\s*\[selected\]\);/);
+assert.ok(selectedEffectMatch, "App.tsx 应存在切换工程的 useEffect([selected])");
+assert.ok(
+  selectedEffectMatch[1].includes("setJobs([])") &&
+    selectedEffectMatch[1].includes("selectedRef.current = selected") &&
+    selectedEffectMatch[1].includes("setConfirmStopJobId(null)") &&
+    selectedEffectMatch[1].includes("setLogTarget(null)") &&
+    selectedEffectMatch[1].includes("setSeriesTarget(null)"),
+  "App.tsx useEffect([selected]) 须同步 selectedRef 并清空 jobs/确认态/日志/曲线目标",
+);
+
+const retryFnStart = appSrc.indexOf("async function handleStopPlaygroundAndRetryPipeline(");
+const retryFnEnd = appSrc.indexOf("async function runAction(", retryFnStart);
+assert.ok(retryFnStart !== -1 && retryFnEnd > retryFnStart);
+const retryFnSlice = appSrc.slice(retryFnStart, retryFnEnd);
+assert.ok(
+  retryFnSlice.includes("selectedRef.current === projectName") &&
+    retryFnSlice.includes("setNotice(null)"),
+  "handleStopPlaygroundAndRetryPipeline 须用 selectedRef 守卫异步写状态并在 catch 中清空 notice",
+);
+
+const logDoneStart = appSrc.indexOf("const handleLogDone =");
+const logDoneEnd = appSrc.indexOf("const handleLogError =", logDoneStart);
+assert.ok(logDoneStart !== -1 && logDoneEnd > logDoneStart);
+const logDoneSlice = appSrc.slice(logDoneStart, logDoneEnd);
+assert.ok(
+  logDoneSlice.includes("jobStatusLabel(status)") && logDoneSlice.includes(".catch("),
+  "handleLogDone 须使用 jobStatusLabel(status) 并为 reloadJobs 添加 .catch()",
+);
+
+const confirmClearStart = appSrc.indexOf("if (!confirmStopJobId) return;");
+assert.ok(confirmClearStart !== -1, "App.tsx 须在任务离开 running/queued 时自动清理 confirmStopJobId");
+const conflictStart = appSrc.indexOf("function renderTrainConflictBanner()");
+const conflictEnd = appSrc.indexOf("function renderExportStepCard(", conflictStart);
+assert.ok(conflictStart !== -1 && conflictEnd > conflictStart);
+assert.ok(
+  appSrc.slice(conflictStart, conflictEnd).includes("pipelineActive"),
+  "renderTrainConflictBanner 须在 pipelineActive 为真时禁用重试按钮",
+);
+
+const simpleStart = appSrc.indexOf('className="simple-header"');
+const step1Idx = appSrc.indexOf('id="step-1"');
+const step3Idx = appSrc.indexOf('id="step-3"');
+const step4Idx = appSrc.indexOf('id="step-4"');
+const devStart = appSrc.indexOf("{/* 选型推荐（11a + UX-05）");
+const playgroundFnIdx = appSrc.indexOf("function renderPlaygroundView()");
+assert.ok(
+  simpleStart > 0 &&
+    step1Idx > simpleStart &&
+    step3Idx > step1Idx &&
+    step4Idx > step3Idx &&
+    devStart > step4Idx &&
+    playgroundFnIdx > devStart,
+);
+assert.ok(
+  appSrc.slice(simpleStart, step1Idx).includes("renderAutoPipelineSection("),
+  "简洁模式头部区须挂载 AutoPipelineBar",
+);
+assert.ok(
+  appSrc.slice(step3Idx, step4Idx).includes("renderJobMonitorSection(summary.name, true)"),
+  "简洁模式 #step-3 须挂载 JobMonitorSection",
+);
+const devFullStart = appSrc.indexOf("showInlineSlug ?", step4Idx);
+assert.ok(devFullStart > step4Idx && devFullStart < devStart, "应能精确定位开发者模式分支起点");
+const devFullSlice = appSrc.slice(devFullStart, playgroundFnIdx);
+assert.ok(
+  devFullSlice.includes("renderAutoPipelineSection(summary.name)") &&
+    devFullSlice.includes("renderJobMonitorSection(summary.name, false)"),
+  "开发者模式须同时挂载 AutoPipelineBar 与 JobMonitorSection",
+);
 
 console.log(
   "m1d_monitoring 自检通过：m1d_helpers/chart 纯函数、streamJobEvents/downloadJobLog 运行时契约、12 文件零弹窗与 M1-D 接线锚点均符合预期",

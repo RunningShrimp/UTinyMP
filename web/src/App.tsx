@@ -342,6 +342,7 @@ export default function App() {
     project: null,
     active: false,
   });
+  const selectedRef = useRef<string | null>(selected);
 
   const isSimple = uiMode === "simple";
   const showDevPanels = !isSimple || devToolsOpen;
@@ -364,6 +365,7 @@ export default function App() {
   const handleChildAuthError = useCallback((caught: unknown) => {
     if (caught instanceof ApiError && caught.status === 401) {
       setLastAuthStatus(401);
+      setError(caught);
     }
   }, []);
 
@@ -448,8 +450,10 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
-  // 切换工程时清掉旧工程的日志流、曲线、部署结果与确认状态。
+  // 切换工程时清掉旧工程的任务列表、日志流、曲线、部署结果与确认状态。
   useEffect(() => {
+    selectedRef.current = selected;
+    setJobs([]);
     setConfirmStopJobId(null);
     setPipelineActive(false);
     setTrainConflict(null);
@@ -460,6 +464,15 @@ export default function App() {
     setRecommendDetailsOpen(false);
     prevActiveRef.current = { project: selected, active: false };
   }, [selected]);
+
+  // 若待确认停止的任务已离开 running/queued，清掉确认态，避免失败任务重试后误弹确认行。
+  useEffect(() => {
+    if (!confirmStopJobId) return;
+    const target = jobs.find((job) => job.id === confirmStopJobId);
+    if (!target || (target.status !== "running" && target.status !== "queued")) {
+      setConfirmStopJobId(null);
+    }
+  }, [confirmStopJobId, jobs]);
 
   // 离开工程工作台时关闭当前日志流，切回时不静默重连。
   useEffect(() => {
@@ -566,10 +579,18 @@ export default function App() {
 
   const handleLogDone = useCallback(
     (jobId: string, status: string) => {
-      setNotice(`任务 ${jobId} 结束：${status}`);
-      if (selected) void reloadJobs(selected);
+      setNotice(`任务 ${jobId} 结束：${jobStatusLabel(status)}`);
+      if (selected) {
+        void reloadJobs(selected).catch((caught: unknown) => {
+          if (caught instanceof ApiError && caught.status === 401) {
+            recordError(caught);
+            return;
+          }
+          if (selectedRef.current === selected) recordError(caught);
+        });
+      }
     },
-    [selected, reloadJobs],
+    [selected, reloadJobs, recordError],
   );
 
   const handleLogError = useCallback((message: string) => setError(message), []);
@@ -817,18 +838,29 @@ export default function App() {
     setTrainConflict(null);
     try {
       await stopPlayground(projectName, token);
-      setNotice("已停止在线试聊释放显存，正在重新启动流水线…");
+      if (selectedRef.current === projectName) {
+        setNotice("已停止在线试聊释放显存，正在重新启动流水线…");
+      }
       const created = await startPipeline(
         projectName,
         { mode: "build", target: deployPick },
         token,
         newIdempotencyKey(),
       );
-      setJobsTick((tick) => tick + 1);
-      setDetailTick((tick) => tick + 1);
-      if (created.build_job_id) setSeriesTarget({ project: projectName, jobId: created.build_job_id });
-      if (created.train_job_id) setSeriesTarget({ project: projectName, jobId: created.train_job_id });
+      if (selectedRef.current === projectName) {
+        setJobsTick((tick) => tick + 1);
+        setDetailTick((tick) => tick + 1);
+        if (created.build_job_id) {
+          setSeriesTarget({ project: projectName, jobId: created.build_job_id });
+        }
+        if (created.train_job_id) {
+          setSeriesTarget({ project: projectName, jobId: created.train_job_id });
+        }
+      }
     } catch (caught) {
+      if (selectedRef.current === projectName) {
+        setNotice(null);
+      }
       handleChildAuthError(caught);
       throw caught;
     } finally {
@@ -1555,7 +1587,7 @@ export default function App() {
           <button
             type="button"
             className="primary-btn"
-            disabled={stoppingPlayground || busy !== null}
+            disabled={stoppingPlayground || busy !== null || pipelineActive}
             onClick={() => void handleStopPlaygroundAndRetryTrain()}
           >
             {stoppingPlayground ? "正在停止试聊…" : "停止在线试聊并重试训练"}

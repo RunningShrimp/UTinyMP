@@ -21,7 +21,22 @@ export type LogsPanelProps = {
   onClose: () => void;
 };
 
-type LogCallbacks = Pick<LogsPanelProps, "onDone" | "onError" | "onNote">;
+type LogCallbacks = Pick<LogsPanelProps, "onDone" | "onError" | "onErrorObject" | "onNote">;
+
+function reportLogStreamError(
+  caught: unknown,
+  aborted: boolean,
+  callbacks: LogCallbacks,
+  onErrorObject?: (error: unknown) => void,
+): void {
+  const isUnauthorized = caught instanceof ApiError && caught.status === 401;
+  if (isUnauthorized) onErrorObject?.(caught);
+  if (aborted) return;
+  if (!isUnauthorized || !onErrorObject) {
+    callbacks.onError(errorText(caught));
+  }
+  if (!isUnauthorized) onErrorObject?.(caught);
+}
 
 function useJobLogStream(
   projectName: string,
@@ -33,7 +48,9 @@ function useJobLogStream(
   const [logText, setLogText] = useState("");
   const [streaming, setStreaming] = useState(true);
   const callbacksRef = useRef(callbacks);
+  const onErrorObjectRef = useRef(callbacks.onErrorObject);
   callbacksRef.current = callbacks;
+  onErrorObjectRef.current = callbacks.onErrorObject;
   useEffect(() => {
     const controller = new AbortController();
     setLogText("");
@@ -61,7 +78,7 @@ function useJobLogStream(
           },
         }, controller.signal);
       } catch (caught) {
-        if (!controller.signal.aborted) callbacksRef.current.onError(errorText(caught));
+        reportLogStreamError(caught, controller.signal.aborted, callbacksRef.current, onErrorObjectRef.current);
       } finally {
         if (!controller.signal.aborted) setStreaming(false);
       }
@@ -97,7 +114,9 @@ async function runLogDownload(
     if (isUnauthorized) refs.onErrorObjectRef.current?.(caught);
     if (!refs.mountedRef.current || reqId !== refs.downloadReqRef.current) return;
     setters.setDownloadError(caught);
-    refs.onErrorRef.current(errorText(caught));
+    if (!isUnauthorized || !refs.onErrorObjectRef.current) {
+      refs.onErrorRef.current(errorText(caught));
+    }
     if (!isUnauthorized) refs.onErrorObjectRef.current?.(caught);
   } finally {
     if (refs.mountedRef.current && reqId === refs.downloadReqRef.current) {
@@ -253,7 +272,12 @@ function useAutoScroll(resetKey: string, textLength: number, linesLength: number
  */
 export function LogsPanel(props: LogsPanelProps) {
   const { projectName, jobId, token, streamEpoch, onDone, onError, onErrorObject, onNote, onClose } = props;
-  const { logText, streaming } = useJobLogStream(projectName, jobId, token, streamEpoch, { onDone, onError, onNote });
+  const { logText, streaming } = useJobLogStream(projectName, jobId, token, streamEpoch, {
+    onDone,
+    onError,
+    onErrorObject,
+    onNote,
+  });
   const dl = useLogDownload(projectName, jobId, token, onError, onErrorObject);
   const { clearError } = dl;
   const [keyword, setKeyword] = useState("");
