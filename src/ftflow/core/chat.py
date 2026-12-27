@@ -39,6 +39,7 @@ from pydantic import (
 from ftflow.core import runner
 from ftflow.core.errors import (
     EXIT_APPROVAL_DECIDED,
+    EXIT_CONFIG,
     EXIT_CONVERSATION_NOT_FOUND,
     EXIT_INVALID_STATE,
     FtwError,
@@ -54,6 +55,7 @@ _TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 CARD_PAYLOAD_MAX_KEYS = 32
 CARD_PAYLOAD_MAX_DEPTH = 4
 CARD_PAYLOAD_MAX_BYTES = 16_384
+CARD_PAYLOAD_MAX_NODES = 256
 
 
 class ConversationState(StrEnum):
@@ -225,23 +227,28 @@ ChatCardKind = Literal[
 ]
 
 
-def _validate_payload_node(value: Any, depth: int) -> None:
+def _validate_payload_node(value: Any, depth: int, counter: list[int]) -> None:
+    counter[0] += 1
+    if counter[0] > CARD_PAYLOAD_MAX_NODES:
+        raise ValueError(f"payload 节点总数超过上限 {CARD_PAYLOAD_MAX_NODES}")
     if isinstance(value, dict):
         if depth > CARD_PAYLOAD_MAX_DEPTH:
             raise ValueError(f"payload 嵌套深度超过上限 {CARD_PAYLOAD_MAX_DEPTH}")
         if len(value) > CARD_PAYLOAD_MAX_KEYS:
             raise ValueError(f"payload 键数量超过上限 {CARD_PAYLOAD_MAX_KEYS}")
-        for child in value.values():
-            _validate_payload_node(child, depth + 1)
+        for key, child in value.items():
+            if not isinstance(key, str):
+                raise ValueError("卡片 payload 字典键必须是字符串")
+            _validate_payload_node(child, depth + 1, counter)
     elif isinstance(value, (list, tuple)):
         if depth > CARD_PAYLOAD_MAX_DEPTH:
             raise ValueError(f"payload 嵌套深度超过上限 {CARD_PAYLOAD_MAX_DEPTH}")
         for child in value:
-            _validate_payload_node(child, depth + 1)
+            _validate_payload_node(child, depth + 1, counter)
 
 
 def _validate_card_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    _validate_payload_node(payload, 1)
+    _validate_payload_node(payload, 1, [0])
     try:
         encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError) as exc:
@@ -1261,10 +1268,17 @@ def _merge_approval_payload(
     """在写事务内合并 payload_updates，保护保留键 decision_note 并校验 JSON 序列化。"""
     payload: dict[str, Any] = _load_json(raw_json, f"审批 {approval_id} 的 payload")
     if payload_updates is not None:
+        if any(not isinstance(key, str) for key in payload_updates):
+            raise FtwError(
+                "payload_updates 的键必须是字符串",
+                code=EXIT_CONFIG,
+                hint="检查 payload_updates 字段键类型",
+            )
+        has_note = "decision_note" in payload
         existing_note = payload.get("decision_note")
         payload.update(payload_updates)
         if "decision_note" in payload_updates:
-            if existing_note is not None:
+            if has_note:
                 payload["decision_note"] = existing_note
             else:
                 payload.pop("decision_note", None)
@@ -1528,6 +1542,8 @@ def _deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
 
 def _read_project_target(root: Path, project: str) -> str:
     """安全读取 projects/<project>/project.yaml 的 training.target；异常/非法一律回退 local。"""
+    if not PROJECT_NAME_PATTERN.fullmatch(project):
+        return "local"
     manifest = root / "projects" / project / "project.yaml"
     try:
         assert_no_symlink_chain(manifest, root)
@@ -1559,7 +1575,8 @@ def _remote_deploy_preflight_payload(
     root: Path, project: str, target: str
 ) -> list[dict[str, Any]]:
     """远端 deploy 卡片预检：经单槽位回调执行；未注册或 FtwError 均不中断终态回填。"""
-    if _REMOTE_DEPLOY_PREFLIGHT is None:
+    hook = _REMOTE_DEPLOY_PREFLIGHT
+    if hook is None:
         return [
             {
                 "code": "REMOTE_PREFLIGHT",
@@ -1569,7 +1586,7 @@ def _remote_deploy_preflight_payload(
             }
         ]
     try:
-        return _REMOTE_DEPLOY_PREFLIGHT(root, project, target)
+        return hook(root, project, target)
     except FtwError as exc:
         return [
             {

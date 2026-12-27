@@ -16,6 +16,7 @@ from ftflow.core import chat
 from ftflow.core.chat import ApprovalKind, ConversationStage
 from ftflow.core.errors import (
     EXIT_APPROVAL_DECIDED,
+    EXIT_CONFIG,
     EXIT_CONVERSATION_NOT_FOUND,
     EXIT_INVALID_STATE,
     FtwError,
@@ -606,3 +607,51 @@ def test_workspace_new_project_target_option(workspace: Path) -> None:
     )
     default_spec = yaml.safe_load((default_proj / "project.yaml").read_text(encoding="utf-8"))
     assert "target" not in default_spec["training"]
+
+    none_proj = new_project(workspace, "none-demo", "缺省测试", None)
+    none_spec = yaml.safe_load((none_proj / "project.yaml").read_text(encoding="utf-8"))
+    assert "target" not in none_spec["training"]
+
+
+def test_decide_approval_preserves_none_note_and_rejects_non_string_keys(
+    workspace: Path,
+) -> None:
+    root = workspace
+    conv, _ = chat.create(root, "", "保留空备注与非字符串键")
+    initial_payload = {"project": "demo", "target": "local", "decision_note": None}
+    card = chat.create_approval(
+        root,
+        conv.id,
+        ApprovalKind.DEPLOY.value,
+        initial_payload,
+        summary="空备注保护",
+        expires_at=_future_iso(30),
+    )
+
+    with pytest.raises(FtwError) as bad_key_exc:
+        chat.decide_approval(
+            root,
+            conv.id,
+            card.approval_id,
+            "approve",
+            payload_updates={1: "bad"},  # type: ignore[dict-item]
+        )
+    assert bad_key_exc.value.code == EXIT_CONFIG
+    still_pending = chat.get_approval(root, conv.id, card.approval_id)
+    assert still_pending is not None and still_pending.status == "pending"
+    assert still_pending.payload == initial_payload
+
+    rejected = chat.decide_approval(
+        root,
+        conv.id,
+        card.approval_id,
+        "reject",
+        payload_updates={"decision_note": "spoof"},
+    )
+    assert rejected.status == "rejected"
+    assert "decision_note" in rejected.payload
+    assert rejected.payload["decision_note"] is None
+    reloaded = chat.get_approval(root, conv.id, card.approval_id)
+    assert reloaded is not None
+    assert "decision_note" in reloaded.payload
+    assert reloaded.payload["decision_note"] is None

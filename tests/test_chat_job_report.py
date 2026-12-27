@@ -362,3 +362,31 @@ def test_build_success_remote_target_uses_single_slot_hook_and_catches_ftw_error
         else:
             manifest.write_text(content, encoding="utf-8")
         assert chat._read_project_target(root, "demo") == "local"
+
+
+def test_read_project_target_rejects_traversal_symlink_and_bad_targets(tmp_path: Path) -> None:
+    import yaml
+
+    from ftflow.core.workspace import NewProjectOptions, new_project
+
+    init_workspace(tmp_path, "ws")
+    new_project(tmp_path, "demo", "常规", None)
+    new_project(
+        tmp_path, "target-proj", "远端", None, options=NewProjectOptions(target="gpu198")
+    )
+    assert chat._read_project_target(tmp_path, "target-proj") == "gpu198"
+    assert chat._read_project_target(tmp_path, "a/../target-proj") == "local"
+    assert chat._read_project_target(tmp_path, "a/../b") == "local"
+
+    manifest = tmp_path / "projects" / "demo" / "project.yaml"
+    for bad_target in ("..", "gpu\n198"):
+        manifest.write_text(
+            yaml.safe_dump({"training": {"target": bad_target}}), encoding="utf-8"
+        )
+        assert chat._read_project_target(tmp_path, "demo") == "local"
+
+    outside = tmp_path / "target.yaml"
+    outside.write_text(yaml.safe_dump({"training": {"target": "gpu198"}}), encoding="utf-8")
+    manifest.unlink()
+    manifest.symlink_to(outside)
+    assert chat._read_project_target(tmp_path, "demo") == "local"

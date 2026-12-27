@@ -610,3 +610,43 @@ def test_card_action_and_chat_card_bounds() -> None:
         TextContent(text="x", links=[link] * 13)
     with pytest.raises(ValidationError):
         TrainReportContent(status="succeeded", evidence=[], buttons=[], links=[link] * 13)
+
+
+def test_chat_card_payload_nested_keys_cycles_exact_bytes_and_dag_cap() -> None:
+    import json
+
+    for bad_keys in (
+        {"nested": {1: "int", "1": "str"}},
+        {"nested": {None: 1}},
+        {"nested": {True: 1}},
+        {"nested": {1.5: 1}},
+        {"nested": [{1: "in-list"}]},
+        {"nested": ({1: "in-tuple"},)},
+    ):
+        with pytest.raises(ValidationError, match="字符串"):
+            ChatCard(kind="post_train", title="t", payload=bad_keys)  # type: ignore[arg-type]
+
+    cyclic_dict: dict[str, object] = {}
+    cyclic_dict["self"] = cyclic_dict
+    cyclic_list: list[object] = []
+    cyclic_list.append(cyclic_list)
+    for cyclic in (cyclic_dict, {"c": cyclic_list}):
+        with pytest.raises(ValidationError):
+            ChatCard(kind="post_train", title="t", payload=cyclic)
+
+    overhead = len(json.dumps({"big": ""}, ensure_ascii=False).encode("utf-8"))
+    exact_ok = {"big": "a" * (chat.CARD_PAYLOAD_MAX_BYTES - overhead)}
+    assert len(json.dumps(exact_ok, ensure_ascii=False).encode("utf-8")) == 16_384
+    assert ChatCard(kind="post_train", title="t", payload=exact_ok).payload == exact_ok
+
+    exact_over = {"big": "a" * (chat.CARD_PAYLOAD_MAX_BYTES - overhead + 1)}
+    assert len(json.dumps(exact_over, ensure_ascii=False).encode("utf-8")) == 16_385
+    with pytest.raises(ValidationError):
+        ChatCard(kind="post_train", title="t", payload=exact_over)
+
+    # depth=4 共享引用 DAG：总节点数超 CARD_PAYLOAD_MAX_NODES 时在 json.dumps 前拒绝
+    leaf = [1, 2, 3, 4]
+    lvl3 = [leaf] * 10
+    lvl2 = [lvl3] * 10
+    with pytest.raises(ValidationError, match=str(chat.CARD_PAYLOAD_MAX_NODES)):
+        ChatCard(kind="post_train", title="t", payload={"dag": lvl2})
