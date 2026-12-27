@@ -3877,6 +3877,7 @@ button.danger:disabled:hover {
   position: sticky;
   top: 64px;
   z-index: 20;
+  background: linear-gradient(var(--bad-weak), var(--bad-weak)), var(--panel);
   box-shadow: var(--shadow-dialog);
 }
 

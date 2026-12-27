@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { AutoPipelineBar } from "./components/AutoPipelineBar";
 import { DataLabPanel } from "./components/DataLabPanel";
 import { DataReports } from "./components/DataReports";
 import { DoctorPanel } from "./components/DoctorPanel";
@@ -10,8 +11,7 @@ import {
   PlusIcon,
   XCircleIcon,
 } from "./components/Icons";
-import { LogsPanel } from "./components/LogsPanel";
-import { MetricChart } from "./components/MetricChart";
+import { JobMonitorSection } from "./components/JobMonitorSection";
 import { ModelConfigPanel } from "./components/ModelConfigPanel";
 import { NewProjectModal } from "./components/NewProjectModal";
 import { PlaygroundPanel } from "./components/PlaygroundPanel";
@@ -27,32 +27,29 @@ import { TopBar, type ActiveView, type UiMode } from "./components/TopBar";
 import ChatView from "./components/ChatView";
 import {
   ApiError,
-  EXIT_CODE_APPROVAL,
   EXIT_CODE_CONCURRENT,
   EXIT_CODE_LEAK,
   addTarget,
-  applyRecommend,
   deployProject,
   deployTarget,
   errorText,
   fetchDistill,
   fetchDistillTraces,
   fetchHealth,
-  fetchJobSeries,
   fetchJobs,
   fetchProject,
   fetchProjects,
   fetchTargetStatus,
   fetchTargets,
+  newIdempotencyKey,
   planDistill,
   removeTarget,
-  runLeakageAudit,
   startDistill,
+  startPipeline,
   startRun,
   stopJob,
   stopPlayground,
   testTarget,
-  type DeployCheck,
   type DistillPlan,
   type DistillStatus,
   type DistillTrace,
@@ -63,7 +60,6 @@ import {
   type ProjectDeployResult,
   type ProjectDetail,
   type ProjectSummary,
-  type Series,
   type Spec,
   type Target,
   type TargetProbe,
@@ -75,23 +71,9 @@ import {
   resolveTheme,
   type ThemeMode,
 } from "./lib/m1b_helpers";
+import { jobStatusLabel } from "./lib/m1d_helpers";
 
 type JobFilter = "all" | "running" | "succeeded" | "failed" | "other";
-type AutoStepKey = "recommend" | "build" | "audit" | "train";
-type AutoStepStatus = "idle" | "running" | "done" | "error" | "paused" | "cancelled";
-
-type AutoRunState = {
-  project: string;
-  running: boolean;
-  activeStep: AutoStepKey | null;
-  steps: Record<AutoStepKey, AutoStepStatus>;
-  statusMessage: string | null;
-  errorDetail: string | null;
-  errorHint: string | null;
-  errorCode: number | null;
-  failedStep: AutoStepKey | null;
-  deployChecks: DeployCheck[];
-};
 
 type ProjectModalState =
   | { open: false }
@@ -108,18 +90,27 @@ type TrainConflictState = {
   action: ProjectAction;
 };
 
+type ScopedJobTarget = { project: string; jobId: string };
+
+type TopErrorActionOptions = {
+  latestJobId: string | null;
+  onNavigate: (next: ActiveView) => void;
+  onJumpToLogs?: (jobId: string) => void;
+  onJumpDataFix?: () => void;
+};
+
+type TopErrorActions = {
+  actionLabel?: string;
+  onAction?: () => void;
+  secondaryActionLabel?: string;
+  onSecondaryAction?: () => void;
+};
+
 const TOKEN_KEY = "ftflow.token";
 const UI_MODE_KEY = "ftflow.ui_mode";
 const LOCAL_TARGET = "local";
 const JOB_POLL_INTERVAL_MS = 5000;
-const AUTO_POLL_INTERVAL_MS = 2000;
-
-const AUTO_STEPS: ReadonlyArray<{ key: AutoStepKey; index: number; label: string }> = [
-  { key: "recommend", index: 1, label: "应用推荐" },
-  { key: "build", index: 2, label: "构建数据" },
-  { key: "audit", index: 3, label: "泄漏审计" },
-  { key: "train", index: 4, label: "启动训练" },
-];
+const DATA_AUDIT_ERROR_RE = /数据|leak|audit|split|重叠/i;
 
 /** 动作 id → 按钮文案：文案是展示层的事，动作集合由后端给。 */
 const ACTION_LABELS: Record<string, string> = {
@@ -129,100 +120,34 @@ const ACTION_LABELS: Record<string, string> = {
   playground: "在线试聊",
 };
 
+const JOB_FILTER_OPTIONS: ReadonlyArray<readonly [JobFilter, string]> = [
+  ["all", "全部"],
+  ["running", "进行中"],
+  ["succeeded", "成功"],
+  ["failed", "失败"],
+  ["other", "其它"],
+];
+
 function assertNever(value: never): never {
   throw new Error(`未处理的分支状态：${String(value)}`);
 }
 
-function autoStepStatusLabel(status: AutoStepStatus): string {
-  switch (status) {
-    case "idle":
-      return "待执行";
-    case "running":
-      return "执行中…";
-    case "done":
-      return "已完成";
-    case "error":
-      return "已中断";
-    case "paused":
-      return "需审批";
-    case "cancelled":
-      return "已取消";
-    default:
-      return assertNever(status);
-  }
-}
-
-function createInitialAutoSteps(startAt: AutoStepKey): Record<AutoStepKey, AutoStepStatus> {
-  const order: AutoStepKey[] = ["recommend", "build", "audit", "train"];
-  const startIndex = order.indexOf(startAt);
-  return {
-    recommend: startIndex > 0 ? "done" : startIndex === 0 ? "running" : "idle",
-    build: startIndex > 1 ? "done" : startIndex === 1 ? "running" : "idle",
-    audit: startIndex > 2 ? "done" : startIndex === 2 ? "running" : "idle",
-    train: startIndex === 3 ? "running" : "idle",
-  };
-}
-
-function defaultHintForAutoError(code: number | null, step: AutoStepKey): string | null {
-  if (code === EXIT_CODE_LEAK) {
-    return "检测到数据分片缺失或训练集/评测集重叠（码 11）：请检查原始数据并重新构建数据后再试。";
-  }
-  if (code === EXIT_CODE_CONCURRENT) {
-    return "当前 GPU 或该工程正被其它任务（训练/评测/在线试聊）占用（码 17）：请等待完成或先停止试聊后再重试。";
-  }
-  if (code === EXIT_CODE_APPROVAL) {
-    return "此操作触发了审批门（码 6），请先确认风险或通过审批后再继续执行。";
-  }
-  if (step === "build") {
-    return "可点击下方任务列表中的「看日志」定位失败原因，或重新上传数据后再试。";
-  }
-  return null;
-}
-
-function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
-  return new Promise((resolve, reject) => {
-    const onAbort = (): void => {
-      window.clearTimeout(timer);
-      reject(new DOMException("Aborted", "AbortError"));
-    };
-    const timer = window.setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
+function scrollToElement(id: string): void {
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  window.requestAnimationFrame(() => {
+    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
   });
 }
 
-async function pollJobUntilTerminal(
-  projectName: string,
-  jobId: string,
-  initialStatus: string,
-  token: string,
-  signal: AbortSignal,
-  onJobs: (rows: Job[]) => void,
-): Promise<Job | null> {
-  if (initialStatus === "succeeded") return null;
-  if (initialStatus === "failed" || initialStatus === "cancelled" || initialStatus === "lost") {
-    throw new Error(`数据构建任务 ${jobId} 结束状态为 ${initialStatus}`);
+function findTargetJobId(rows: Job[]): string | null {
+  return rows.find((job) => job.status === "failed")?.id ?? rows.find(isActiveJob)?.id ?? null;
+}
+
+function isDataAuditError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    return err.code === EXIT_CODE_LEAK || DATA_AUDIT_ERROR_RE.test(`${err.detail} ${err.hint ?? ""}`);
   }
-  for (;;) {
-    await sleepAbortable(AUTO_POLL_INTERVAL_MS, signal);
-    const latest = await fetchJobs(projectName, token);
-    if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-    onJobs(latest);
-    const current = latest.find((item) => item.id === jobId);
-    if (!current) continue;
-    if (current.status === "succeeded") return current;
-    if (
-      current.status === "failed" ||
-      current.status === "cancelled" ||
-      current.status === "lost"
-    ) {
-      const exitPart = current.exit_code !== null ? `（退出码 ${current.exit_code}）` : "";
-      throw new Error(`数据构建任务 ${jobId} 未成功：${current.status}${exitPart}`);
-    }
-  }
+  return DATA_AUDIT_ERROR_RE.test(errorText(err));
 }
 
 function safeStorageGet(key: string): string | null {
@@ -275,6 +200,35 @@ function quickActionForError(
     return { actionLabel: "前往环境体检", onAction: () => onNavigate("doctor") };
   }
   return {};
+}
+
+function resolveTopErrorActions(err: unknown, opts: TopErrorActionOptions): TopErrorActions {
+  const base = quickActionForError(err, opts.onNavigate);
+  const dataFix =
+    isDataAuditError(err) && opts.onJumpDataFix
+      ? { label: "前往数据修复", run: opts.onJumpDataFix }
+      : null;
+  const logJump =
+    opts.latestJobId && opts.onJumpToLogs
+      ? { label: "直达日志", run: () => opts.onJumpToLogs?.(opts.latestJobId ?? "") }
+      : null;
+  const fallback = dataFix ?? logJump;
+  if (base.actionLabel) {
+    return fallback
+      ? { ...base, secondaryActionLabel: fallback.label, onSecondaryAction: fallback.run }
+      : base;
+  }
+  if (dataFix) {
+    return logJump
+      ? {
+          actionLabel: dataFix.label,
+          onAction: dataFix.run,
+          secondaryActionLabel: logJump.label,
+          onSecondaryAction: logJump.run,
+        }
+      : { actionLabel: dataFix.label, onAction: dataFix.run };
+  }
+  return logJump ? { actionLabel: logJump.label, onAction: logJump.run } : {};
 }
 
 function formatTime(iso: string | null): string {
@@ -352,13 +306,11 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [logTarget, setLogTarget] = useState<{ project: string; jobId: string } | null>(null);
+  const [logTarget, setLogTarget] = useState<ScopedJobTarget | null>(null);
   const [logEpoch, setLogEpoch] = useState(0);
-  const [seriesTarget, setSeriesTarget] = useState<{
-    project: string;
-    jobId: string;
-    data: Series;
-  } | null>(null);
+  const [seriesTarget, setSeriesTarget] = useState<ScopedJobTarget | null>(null);
+  const [confirmStopJobId, setConfirmStopJobId] = useState<string | null>(null);
+  const [pipelineActive, setPipelineActive] = useState(false);
   const [distill, setDistill] = useState<DistillStatus | null>(null);
   const [distillPlan, setDistillPlan] = useState<DistillPlan | null>(null);
   const [distillTraces, setDistillTraces] = useState<DistillTrace[]>([]);
@@ -379,16 +331,13 @@ export default function App() {
   const [deployPick, setDeployPick] = useState(LOCAL_TARGET);
   const [deployResult, setDeployResult] = useState<ProjectDeployResult | null>(null);
   const [deployBusy, setDeployBusy] = useState(false);
-  // ADR-0022：新建/上传向导弹窗、一键串联状态机、推荐刷新键与显存占用冲突引导。
+  // ADR-0022：新建/上传向导弹窗、推荐刷新键与显存占用冲突引导。
   const [projectModal, setProjectModal] = useState<ProjectModalState>({ open: false });
   const [manageModal, setManageModal] = useState<ManageModalState>({ open: false });
   const [recommendRefreshKey, setRecommendRefreshKey] = useState(0);
-  const [autoRun, setAutoRun] = useState<AutoRunState | null>(null);
-  const [autoConfirmOpen, setAutoConfirmOpen] = useState(false);
   const [trainConflict, setTrainConflict] = useState<TrainConflictState | null>(null);
   const [stoppingPlayground, setStoppingPlayground] = useState(false);
 
-  const autoAbortRef = useRef<AbortController | null>(null);
   const prevActiveRef = useRef<{ project: string | null; active: boolean }>({
     project: null,
     active: false,
@@ -499,12 +448,10 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
-  // 切换工程时清掉旧工程的日志流、曲线、部署结果与一键串联状态。
+  // 切换工程时清掉旧工程的日志流、曲线、部署结果与确认状态。
   useEffect(() => {
-    autoAbortRef.current?.abort();
-    autoAbortRef.current = null;
-    setAutoRun(null);
-    setAutoConfirmOpen(false);
+    setConfirmStopJobId(null);
+    setPipelineActive(false);
     setTrainConflict(null);
     setLogTarget(null);
     setSeriesTarget(null);
@@ -513,14 +460,6 @@ export default function App() {
     setRecommendDetailsOpen(false);
     prevActiveRef.current = { project: selected, active: false };
   }, [selected]);
-
-  // 组件卸载时中止任何正在等待的一键串联轮询。
-  useEffect(() => {
-    return () => {
-      autoAbortRef.current?.abort();
-      autoAbortRef.current = null;
-    };
-  }, []);
 
   // 离开工程工作台时关闭当前日志流，切回时不静默重连。
   useEffect(() => {
@@ -637,10 +576,70 @@ export default function App() {
   const handleLogNote = useCallback((message: string) => setNotice(message), []);
   const handleLogClose = useCallback(() => setLogTarget(null), []);
 
+  const handleOpenLog = useCallback(
+    (jobId: string) => {
+      if (!selected || !jobId) return;
+      setLogTarget({ project: selected, jobId });
+      setLogEpoch((epoch) => epoch + 1);
+      scrollToElement("job-monitor-section");
+    },
+    [selected],
+  );
+
+  const handleSelectSeriesJob = useCallback(
+    (jobId: string | null) => {
+      if (!selected || !jobId) {
+        setSeriesTarget(null);
+        return;
+      }
+      setSeriesTarget({ project: selected, jobId });
+    },
+    [selected],
+  );
+
+  const handleJumpToJobLogs = useCallback(
+    (jobId: string) => {
+      if (!selected || !jobId) return;
+      setView("workspace");
+      setSeriesTarget({ project: selected, jobId });
+      setLogTarget({ project: selected, jobId });
+      setLogEpoch((epoch) => epoch + 1);
+      scrollToElement("job-monitor-section");
+    },
+    [selected],
+  );
+
+  const handleJumpToDataFix = useCallback(() => {
+    setView("workspace");
+    scrollToElement(isSimple ? "step-1" : "dev-data-reports");
+  }, [isSimple]);
+
+  const handlePipelineJobCreated = useCallback(
+    (jobId?: string) => {
+      setJobsTick((tick) => tick + 1);
+      if (selected && jobId) {
+        setSeriesTarget({ project: selected, jobId });
+      }
+    },
+    [selected],
+  );
+
+  const handleRerunStarted = useCallback(
+    (job: Job) => {
+      setNotice(`已应用自愈方案并启动新任务 ${job.id}。`);
+      setJobsTick((tick) => tick + 1);
+      setDetailTick((tick) => tick + 1);
+      if (selected) {
+        setSeriesTarget({ project: selected, jobId: job.id });
+        setLogTarget({ project: selected, jobId: job.id });
+        setLogEpoch((epoch) => epoch + 1);
+      }
+    },
+    [selected],
+  );
+
   function openLog(job: Job): void {
-    if (!summary) return;
-    setLogTarget({ project: summary.name, jobId: job.id });
-    setLogEpoch((epoch) => epoch + 1);
+    handleOpenLog(job.id);
   }
 
   async function estimateDistill(): Promise<void> {
@@ -672,19 +671,10 @@ export default function App() {
     }
   }
 
-  async function showSeries(job: Job): Promise<void> {
-    if (!summary) return;
-    const projectName = summary.name;
-    setBusy(job.id);
+  function showSeries(projectName: string, job: Job): void {
     setError(null);
-    try {
-      const data = await fetchJobSeries(projectName, job.id, token);
-      setSeriesTarget({ project: projectName, jobId: job.id, data });
-    } catch (caught) {
-      recordError(caught);
-    } finally {
-      setBusy(null);
-    }
+    setSeriesTarget({ project: projectName, jobId: job.id });
+    scrollToElement("job-monitor-section");
   }
 
   const handleEvalStarted = useCallback(
@@ -821,217 +811,26 @@ export default function App() {
     }
   }, []);
 
-  function cancelAutoPipeline(): void {
-    autoAbortRef.current?.abort();
-  }
-
-  async function runAutoPipeline(
-    projectName: string,
-    startAt: AutoStepKey = "recommend",
-  ): Promise<void> {
-    autoAbortRef.current?.abort();
-    const controller = new AbortController();
-    autoAbortRef.current = controller;
-    const { signal } = controller;
-
-    setError(null);
-    setNotice(null);
-    setAutoConfirmOpen(false);
-    setTrainConflict(null);
-    setDeployResult(null);
-
-    const order: AutoStepKey[] = ["recommend", "build", "audit", "train"];
-    const startIdx = order.indexOf(startAt);
-    let currentStep: AutoStepKey = startAt;
-
-    const patchAuto = (updater: (prev: AutoRunState) => AutoRunState): void => {
-      setAutoRun((prev) => (prev && prev.project === projectName ? updater(prev) : prev));
-    };
-
-    setAutoRun({
-      project: projectName,
-      running: true,
-      activeStep: startAt,
-      steps: createInitialAutoSteps(startAt),
-      statusMessage: "正在按序执行推荐配置、数据构建、防泄漏审计与训练启动…",
-      errorDetail: null,
-      errorHint: null,
-      errorCode: null,
-      failedStep: null,
-      deployChecks: [],
-    });
-
-    try {
-      if (startIdx <= 0) {
-        currentStep = "recommend";
-        patchAuto((prev) => ({
-          ...prev,
-          activeStep: "recommend",
-          statusMessage: "第 1/4 步：正在按目标硬件写入推荐配置…",
-          steps: { ...prev.steps, recommend: "running" },
-        }));
-        await applyRecommend(token, projectName, recommendTarget);
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        setDetailTick((tick) => tick + 1);
-        setRecommendRefreshKey((key) => key + 1);
-        patchAuto((prev) => ({
-          ...prev,
-          steps: { ...prev.steps, recommend: "done" },
-        }));
-      }
-
-      if (startIdx <= 1) {
-        currentStep = "build";
-        patchAuto((prev) => ({
-          ...prev,
-          activeStep: "build",
-          statusMessage: "第 2/4 步：正在启动数据构建任务…",
-          steps: { ...prev.steps, build: "running" },
-        }));
-        const buildRun = await startRun(projectName, "data.build", token);
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        setJobsTick((tick) => tick + 1);
-        patchAuto((prev) => ({
-          ...prev,
-          statusMessage: `第 2/4 步：数据构建任务 ${buildRun.job.id} 进行中，正在等待终态…`,
-        }));
-        await pollJobUntilTerminal(
-          projectName,
-          buildRun.job.id,
-          buildRun.job.status,
-          token,
-          signal,
-          (rows) => setJobs(rows),
-        );
-        setDetailTick((tick) => tick + 1);
-        patchAuto((prev) => ({
-          ...prev,
-          steps: { ...prev.steps, build: "done" },
-        }));
-      }
-
-      if (startIdx <= 2) {
-        currentStep = "audit";
-        patchAuto((prev) => ({
-          ...prev,
-          activeStep: "audit",
-          statusMessage: "第 3/4 步：正在执行防泄漏审计（R2）…",
-          steps: { ...prev.steps, audit: "running" },
-        }));
-        await runLeakageAudit(projectName, token);
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        setDetailTick((tick) => tick + 1);
-        patchAuto((prev) => ({
-          ...prev,
-          steps: { ...prev.steps, audit: "done" },
-        }));
-      }
-
-      currentStep = "train";
-      patchAuto((prev) => ({
-        ...prev,
-        activeStep: "train",
-        statusMessage:
-          deployPick === LOCAL_TARGET
-            ? "第 4/4 步：正在启动本机微调训练…"
-            : `第 4/4 步：正在向 ${deployPick} 派发微调训练…`,
-        steps: { ...prev.steps, train: "running" },
-      }));
-
-      if (deployPick === LOCAL_TARGET) {
-        const trainRun = await startRun(projectName, "train", token);
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        setJobsTick((tick) => tick + 1);
-        await reloadJobs(projectName);
-        patchAuto((prev) => ({
-          ...prev,
-          running: false,
-          activeStep: null,
-          steps: { ...prev.steps, train: "done" },
-          statusMessage: `自动串联 4 步已完成！训练任务 ${trainRun.job.id} 已启动，可在下方第 3 步「训练监控」实时观察日志与 loss 曲线。`,
-        }));
-      } else {
-        const deployed = await deployProject(projectName, deployPick, token);
-        setDeployResult(deployed);
-        if (signal.aborted) throw new DOMException("Aborted", "AbortError");
-        if (!deployed.accepted) {
-          const isApproval = deployed.code === EXIT_CODE_APPROVAL;
-          patchAuto((prev) => ({
-            ...prev,
-            running: false,
-            activeStep: null,
-            failedStep: "train",
-            steps: { ...prev.steps, train: isApproval ? "paused" : "error" },
-            statusMessage: null,
-            errorDetail: deployed.detail,
-            errorHint:
-              deployed.hint ??
-              defaultHintForAutoError(deployed.code ?? null, "train") ??
-              "请按下方预检清单修复后再重试。",
-            errorCode: deployed.code ?? null,
-            deployChecks: deployed.checks,
-          }));
-          return;
-        }
-        setJobsTick((tick) => tick + 1);
-        patchAuto((prev) => ({
-          ...prev,
-          running: false,
-          activeStep: null,
-          steps: { ...prev.steps, train: "done" },
-          statusMessage: `自动串联 4 步已完成！远端训练任务 ${deployed.jobId} 已派发到 ${deployPick}，可在第 3 步「训练监控」查看状态。`,
-        }));
-      }
-    } catch (caught) {
-      if (signal.aborted) {
-        patchAuto((prev) => ({
-          ...prev,
-          running: false,
-          activeStep: null,
-          steps: { ...prev.steps, [currentStep]: "cancelled" },
-          statusMessage:
-            "已停止自动串联等待。已经启动的后台任务不会被强杀，可在第 3 步「训练监控」任务列表中继续观察或手动停止。",
-        }));
-        return;
-      }
-      if (currentStep === "audit") {
-        setDetailTick((tick) => tick + 1);
-      }
-      const apiErr = caught instanceof ApiError ? caught : null;
-      const isApproval =
-        apiErr !== null &&
-        (apiErr.code === EXIT_CODE_APPROVAL ||
-          apiErr.type === "urn:ftflow:error:approval-required");
-      const detailText = apiErr ? apiErr.detail : errorText(caught);
-      const hintText =
-        apiErr?.hint ?? defaultHintForAutoError(apiErr?.code ?? null, currentStep);
-      patchAuto((prev) => ({
-        ...prev,
-        running: false,
-        activeStep: null,
-        failedStep: currentStep,
-        steps: { ...prev.steps, [currentStep]: isApproval ? "paused" : "error" },
-        statusMessage: null,
-        errorDetail: detailText,
-        errorHint: hintText,
-        errorCode: apiErr?.code ?? null,
-      }));
-    } finally {
-      if (autoAbortRef.current === controller) {
-        autoAbortRef.current = null;
-      }
-    }
-  }
-
-  async function handleStopPlaygroundAndRetryAuto(projectName: string): Promise<void> {
+  async function handleStopPlaygroundAndRetryPipeline(projectName: string): Promise<void> {
     setStoppingPlayground(true);
     setError(null);
+    setTrainConflict(null);
     try {
       await stopPlayground(projectName, token);
-      setNotice("已停止在线试聊释放显存，正在重新启动训练…");
-      await runAutoPipeline(projectName, "train");
+      setNotice("已停止在线试聊释放显存，正在重新启动流水线…");
+      const created = await startPipeline(
+        projectName,
+        { mode: "build", target: deployPick },
+        token,
+        newIdempotencyKey(),
+      );
+      setJobsTick((tick) => tick + 1);
+      setDetailTick((tick) => tick + 1);
+      if (created.build_job_id) setSeriesTarget({ project: projectName, jobId: created.build_job_id });
+      if (created.train_job_id) setSeriesTarget({ project: projectName, jobId: created.train_job_id });
     } catch (caught) {
-      recordError(caught);
+      handleChildAuthError(caught);
+      throw caught;
     } finally {
       setStoppingPlayground(false);
     }
@@ -1087,7 +886,7 @@ export default function App() {
 
   async function stopRunning(job: Job): Promise<void> {
     if (!summary) return;
-    if (!window.confirm(`停止 ${job.id}？会向进程组发 SIGTERM，宽限期后强杀。`)) return;
+    setConfirmStopJobId(null);
     setBusy(job.id);
     setError(null);
     setNotice(null);
@@ -1570,21 +1369,89 @@ export default function App() {
     );
   }
 
+  function renderJobConfirmRow(job: Job, compact: boolean) {
+    return (
+      <tr className="inline-confirm-row">
+        <td colSpan={compact ? 7 : 10}>
+          <div className="inline-confirm" role="alertdialog" aria-label={`确认停止任务 ${job.id}`}>
+            <span className="inline-confirm-text">
+              确认停止任务 <span className="mono">{job.id}</span>？会向进程组发 SIGTERM，宽限期后强杀。
+            </span>
+            <div className="inline-confirm-actions">
+              <button
+                type="button"
+                className="danger"
+                disabled={busy !== null}
+                onClick={() => void stopRunning(job)}
+              >
+                确认停止
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => setConfirmStopJobId(null)}
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </td>
+      </tr>
+    );
+  }
+
+  function renderJobRow(projectName: string, job: Job, compact: boolean) {
+    const canStop = job.status === "running" || job.status === "queued";
+    const isConfirming = canStop && confirmStopJobId === job.id;
+    return (
+      <Fragment key={job.id}>
+        <tr>
+          <td className="mono">{formatTime(job.created_at)}</td>
+          <td className="mono">{ACTION_LABELS[job.kind] ?? job.kind}</td>
+          <td>
+            <span className={`pill ${job.status}`}>{jobStatusLabel(job.status)}</span>
+          </td>
+          <td className="mono">{job.metrics?.steps ?? "—"}</td>
+          <td className="mono">{formatNumber(job.metrics?.loss, 4)}</td>
+          {!compact ? <td className="mono">{job.metrics?.vram_mib ?? "—"}</td> : null}
+          <td className="mono">{formatDuration(job.metrics?.eta_s)}</td>
+          {!compact ? <td className="mono">{job.exit_code ?? "—"}</td> : null}
+          {!compact ? (
+            <td className="mono" title={job.command}>
+              {job.command.length > 72 ? `${job.command.slice(0, 72)}…` : job.command}
+            </td>
+          ) : null}
+          <td>
+            <div className="row-actions">
+              {canStop ? (
+                <button
+                  type="button"
+                  aria-expanded={isConfirming}
+                  disabled={busy !== null || isConfirming}
+                  onClick={() => setConfirmStopJobId(job.id)}
+                >
+                  停止
+                </button>
+              ) : null}
+              <button type="button" onClick={() => openLog(job)}>看日志</button>
+              <button type="button" onClick={() => showSeries(projectName, job)}>
+                看曲线
+              </button>
+            </div>
+          </td>
+        </tr>
+        {isConfirming ? renderJobConfirmRow(job, compact) : null}
+      </Fragment>
+    );
+  }
+
   function renderJobsCard(projectName: string, compact: boolean) {
     return (
       <section className="card">
         <h3>{compact ? `运行监控（${jobs.length} 条记录）` : `任务（${jobs.length} 条）`}</h3>
         {jobs.length > 0 ? (
           <div className="chips" role="group" aria-label="按状态过滤任务">
-            {(
-              [
-                ["all", "全部"],
-                ["running", "进行中"],
-                ["succeeded", "成功"],
-                ["failed", "失败"],
-                ["other", "其它"],
-              ] as const
-            ).map(([key, label]) => (
+            {JOB_FILTER_OPTIONS.map(([key, label]) => (
               <button
                 key={key}
                 className={`chip ${jobFilter === key ? "active" : ""}`}
@@ -1618,40 +1485,7 @@ export default function App() {
                   <th>操作</th>
                 </tr>
               </thead>
-              <tbody>
-                {shownJobs.map((job) => (
-                  <tr key={job.id}>
-                    <td className="mono">{formatTime(job.created_at)}</td>
-                    <td className="mono">{ACTION_LABELS[job.kind] ?? job.kind}</td>
-                    <td>
-                      <span className={`pill ${job.status}`}>{job.status}</span>
-                    </td>
-                    <td className="mono">{job.metrics?.steps ?? "—"}</td>
-                    <td className="mono">{formatNumber(job.metrics?.loss, 4)}</td>
-                    {!compact ? <td className="mono">{job.metrics?.vram_mib ?? "—"}</td> : null}
-                    <td className="mono">{formatDuration(job.metrics?.eta_s)}</td>
-                    {!compact ? <td className="mono">{job.exit_code ?? "—"}</td> : null}
-                    {!compact ? (
-                      <td className="mono" title={job.command}>
-                        {job.command.length > 72 ? `${job.command.slice(0, 72)}…` : job.command}
-                      </td>
-                    ) : null}
-                    <td>
-                      <div className="row-actions">
-                        {job.status === "running" || job.status === "queued" ? (
-                          <button onClick={() => void stopRunning(job)} disabled={busy !== null}>
-                            停止
-                          </button>
-                        ) : null}
-                        <button onClick={() => openLog(job)}>看日志</button>
-                        <button onClick={() => void showSeries(job)} disabled={busy !== null}>
-                          看曲线
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
+              <tbody>{shownJobs.map((job) => renderJobRow(projectName, job, compact))}</tbody>
             </table>
           </div>
         )}
@@ -1659,209 +1493,49 @@ export default function App() {
     );
   }
 
-  function renderMonitoringDetails(projectName: string) {
-    const activeSeries =
-      seriesTarget && seriesTarget.project === projectName ? seriesTarget : null;
-    const activeLog = logTarget && logTarget.project === projectName ? logTarget : null;
+  function renderAutoPipelineSection(projectName: string) {
     return (
-      <>
-        {activeSeries ? (
-          <section className="card">
-            <div className="panel-head">
-              <h3>曲线 · {activeSeries.jobId}</h3>
-              <span className="spacer" />
-              <button type="button" onClick={() => setSeriesTarget(null)}>
-                关闭
-              </button>
-            </div>
-            <div className="charts">
-              <MetricChart title="loss" unit="" xLabel="步" points={activeSeries.data.loss} />
-              <MetricChart
-                title="显存"
-                unit=" MiB"
-                xLabel="秒"
-                points={activeSeries.data.vram}
-              />
-            </div>
-          </section>
-        ) : null}
-
-        {activeLog ? (
-          <LogsPanel
-            projectName={activeLog.project}
-            jobId={activeLog.jobId}
-            token={token}
-            streamEpoch={logEpoch}
-            onDone={handleLogDone}
-            onError={handleLogError}
-            onNote={handleLogNote}
-            onClose={handleLogClose}
-          />
-        ) : null}
-      </>
+      <AutoPipelineBar
+        projectName={projectName}
+        token={token}
+        deployPick={deployPick}
+        disabled={busy !== null || deployBusy || stoppingPlayground}
+        onPipelineActiveChange={setPipelineActive}
+        onJobCreated={handlePipelineJobCreated}
+        onDataOrConfigChanged={handleDataOrConfigChanged}
+        onStopPlaygroundAndRetry={handleStopPlaygroundAndRetryPipeline}
+        onOpenLogs={handleJumpToJobLogs}
+        onJumpDataFix={handleJumpToDataFix}
+        onError={handleChildAuthError}
+      />
     );
   }
 
-  function renderAutoConfirmBar(projectName: string) {
-    const actionDisabled = busy !== null || deployBusy || stoppingPlayground;
+  function renderJobMonitorSection(projectName: string, simpleMode: boolean) {
+    const activeSeriesJobId =
+      seriesTarget && seriesTarget.project === projectName ? seriesTarget.jobId : null;
+    const activeLogJobId =
+      logTarget && logTarget.project === projectName ? logTarget.jobId : null;
     return (
-      <div className="banner" role="status" style={{ marginTop: 10 }}>
-        <p className="small" style={{ margin: "0 0 8px" }}>
-          注意：「按推荐执行」会覆盖当前已保存的选型与超参配置（且不自动按漂移保护重生成配方）。请选择执行方式：
-        </p>
-        <div className="row-actions">
-          <button
-            type="button"
-            className="primary-btn"
-            disabled={actionDisabled}
-            onClick={() => void runAutoPipeline(projectName, "build")}
-          >
-            按当前配置执行（保留已保存配置）
-          </button>
-          <button
-            type="button"
-            disabled={actionDisabled}
-            onClick={() => void runAutoPipeline(projectName, "recommend")}
-          >
-            按推荐覆盖并执行
-          </button>
-          <button
-            type="button"
-            onClick={() => setAutoConfirmOpen(false)}
-          >
-            取消
-          </button>
-        </div>
+      <div id="job-monitor-section">
+        <JobMonitorSection
+          projectName={projectName}
+          token={token}
+          jobs={jobs}
+          selectedJobId={activeSeriesJobId}
+          logTargetJobId={activeLogJobId}
+          logEpoch={logEpoch}
+          onSelectJob={handleSelectSeriesJob}
+          onOpenLog={handleOpenLog}
+          onCloseLog={handleLogClose}
+          onLogDone={handleLogDone}
+          onLogError={handleLogError}
+          onLogNote={handleLogNote}
+          onRerunStarted={handleRerunStarted}
+          onError={handleChildAuthError}
+          simpleMode={simpleMode}
+        />
       </div>
-    );
-  }
-
-  function renderAutoPipelineBar(projectName: string) {
-    const activeAuto = autoRun && autoRun.project === projectName ? autoRun : null;
-    const isRunning = activeAuto?.running === true;
-    const canRetryAfterPlayground =
-      activeAuto !== null &&
-      !activeAuto.running &&
-      activeAuto.failedStep === "train" &&
-      activeAuto.errorCode === EXIT_CODE_CONCURRENT;
-
-    return (
-      <section className="card auto-pipeline" aria-label="一键按推荐执行">
-        <div className="panel-head auto-pipeline-head">
-          <div>
-            <h3>一键按推荐执行（透明串联）</h3>
-            <p className="muted small auto-pipeline-desc">
-              按顺序自动调用既有确定性接口，任一步失败或需审批都会立即停在该步骤并展示原因；运行目标：
-              <span className="mono">{deployPick === LOCAL_TARGET ? "本机" : deployPick}</span>
-            </p>
-          </div>
-          <span className="spacer" />
-          <div className="row-actions">
-            {isRunning ? (
-              <button
-                type="button"
-                className="danger"
-                onClick={() => cancelAutoPipeline()}
-              >
-                停止等待/取消
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="primary-btn"
-                onClick={() => setAutoConfirmOpen(true)}
-                disabled={busy !== null || deployBusy || stoppingPlayground}
-              >
-                {activeAuto ? "重新一键执行" : "一键按推荐执行"}
-              </button>
-            )}
-          </div>
-        </div>
-
-        {!isRunning && autoConfirmOpen ? renderAutoConfirmBar(projectName) : null}
-
-        <ol className="auto-steps">
-          {AUTO_STEPS.map((item) => {
-            const status: AutoStepStatus = activeAuto?.steps[item.key] ?? "idle";
-            return (
-              <li key={item.key} className={`auto-step ${status}`}>
-                <span className="auto-step-index">{item.index}</span>
-                <span className="auto-step-label">{item.label}</span>
-                <span className={`auto-step-badge ${status}`}>{autoStepStatusLabel(status)}</span>
-              </li>
-            );
-          })}
-        </ol>
-
-        {activeAuto?.statusMessage ? (
-          <p className={`banner ${activeAuto.steps.train === "done" ? "ok-banner" : ""}`}>
-            {activeAuto.statusMessage}
-          </p>
-        ) : null}
-
-        {activeAuto?.errorDetail ? (
-          <div className="notice error auto-error">
-            <p className="small">
-              <strong>
-                停在第{" "}
-                {AUTO_STEPS.find((entry) => entry.key === activeAuto.failedStep)?.index ?? "?"}{" "}
-                步（
-                {AUTO_STEPS.find((entry) => entry.key === activeAuto.failedStep)?.label ?? "执行"}
-                ）{activeAuto.errorCode !== null ? ` · 码 ${activeAuto.errorCode}` : ""}：
-              </strong>
-              {activeAuto.errorDetail}
-            </p>
-            {activeAuto.errorHint ? (
-              <p className="small muted">提示：{activeAuto.errorHint}</p>
-            ) : null}
-            {activeAuto.deployChecks.length > 0 ? (
-              <ul className="errors">
-                {activeAuto.deployChecks.map((check) => (
-                  <li key={check.code}>
-                    <span className="mono">{check.code}</span>{" "}
-                    {check.ok === false ? (
-                      <XCircleIcon size={14} className="check-icon-bad" />
-                    ) : check.ok === true ? (
-                      <CheckCircleIcon size={14} className="check-icon-ok" />
-                    ) : (
-                      "—"
-                    )}{" "}
-                    {check.message}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            <div className="row-actions" style={{ marginTop: 8 }}>
-              {canRetryAfterPlayground ? (
-                <button
-                  type="button"
-                  className="primary-btn"
-                  disabled={stoppingPlayground}
-                  onClick={() => void handleStopPlaygroundAndRetryAuto(projectName)}
-                >
-                  {stoppingPlayground ? "正在停止试聊…" : "停止在线试聊并重试训练"}
-                </button>
-              ) : null}
-              {activeAuto.failedStep ? (
-                <button
-                  type="button"
-                  disabled={stoppingPlayground}
-                  onClick={() => void runAutoPipeline(projectName, activeAuto.failedStep ?? "recommend")}
-                >
-                  从当前步重试
-                </button>
-              ) : null}
-              <button
-                type="button"
-                disabled={stoppingPlayground}
-                onClick={() => setAutoRun(null)}
-              >
-                清除状态
-              </button>
-            </div>
-          </div>
-        ) : null}
-      </section>
     );
   }
 
@@ -1980,14 +1654,24 @@ export default function App() {
   }
 
   function renderTopFeedback() {
-    const errAction = quickActionForError(error, setView);
+    const latestJobId = view === "workspace" && selected ? findTargetJobId(jobs) : null;
+    const errActions = resolveTopErrorActions(error, {
+      latestJobId,
+      onNavigate: setView,
+      onJumpToLogs: selected ? handleJumpToJobLogs : undefined,
+      onJumpDataFix: selected ? handleJumpToDataFix : undefined,
+    });
     return (
       <>
         {error !== null ? (
           <FriendlyErrorBanner
             error={error}
-            actionLabel={errAction.actionLabel}
-            onAction={errAction.onAction}
+            className="error-toast"
+            actionLabel={errActions.actionLabel}
+            onAction={errActions.onAction}
+            secondaryActionLabel={errActions.secondaryActionLabel}
+            onSecondaryAction={errActions.onSecondaryAction}
+            onDismiss={() => setError(null)}
           />
         ) : null}
         {notice ? <p className="banner banner-ok">{notice}</p> : null}
@@ -2028,7 +1712,7 @@ export default function App() {
               ) : null}
             </div>
 
-            {renderAutoPipelineBar(summary.name)}
+            {renderAutoPipelineSection(summary.name)}
 
             <nav className="stepper step-rail" aria-label="5 步微调主线">
               {NATURAL_STEPS.map((item) => (
@@ -2058,13 +1742,16 @@ export default function App() {
                       type="button"
                       className="primary-btn"
                       onClick={() => void runAction(dataAction)}
-                      disabled={busy !== null}
+                      disabled={busy !== null || pipelineActive}
                     >
                       {busy === dataAction.id ? "启动中…" : "构建数据"}
                     </button>
                   ) : (
                     <span className="muted">当前工程没有可用的构建动作。</span>
                   )}
+                  {pipelineActive ? (
+                    <span className="muted small">自动流水线执行中，可在上方查看进度或取消</span>
+                  ) : null}
                 </div>
               </section>
               <DataReports
@@ -2131,7 +1818,7 @@ export default function App() {
                         type="button"
                         className="primary-btn"
                         onClick={() => void runAction(trainAction)}
-                        disabled={busy !== null}
+                        disabled={busy !== null || pipelineActive}
                       >
                         {busy === trainAction.id ? "启动中…" : "一键开始训练"}
                       </button>
@@ -2143,17 +1830,20 @@ export default function App() {
                       type="button"
                       className="primary-btn"
                       onClick={() => void handleDeploy()}
-                      disabled={deployBusy}
+                      disabled={deployBusy || pipelineActive}
                     >
                       {deployBusy ? "派发中…" : `在 ${deployPick} 上开始训练`}
                     </button>
                   )}
+                  {pipelineActive ? (
+                    <span className="muted small">自动流水线执行中，可在上方查看进度或取消</span>
+                  ) : null}
                 </div>
                 {renderTrainConflictBanner()}
                 {renderDeployFeedback()}
               </section>
               {renderJobsCard(summary.name, true)}
-              {renderMonitoringDetails(summary.name)}
+              {renderJobMonitorSection(summary.name, true)}
             </div>
 
             <div id="step-4" className="step-block">
@@ -2237,6 +1927,7 @@ export default function App() {
             </p>
 
             {renderBasicInfoCard(summary)}
+            {renderAutoPipelineSection(summary.name)}
 
             {/* 选型推荐（11a + UX-05）：随目标切换同步按目标硬件计算。 */}
             <ModelConfigPanel
@@ -2286,7 +1977,11 @@ export default function App() {
                     <div className="action" key={action.id}>
                       <button
                         onClick={() => void runAction(action)}
-                        disabled={busy !== null}
+                        disabled={
+                          busy !== null ||
+                          (pipelineActive &&
+                            (action.id === "data.build" || action.id === "train"))
+                        }
                       >
                         {ACTION_LABELS[action.id] ?? action.id}
                       </button>
@@ -2305,7 +2000,10 @@ export default function App() {
                   {renderTargetPicker()}
                   {deployPick !== LOCAL_TARGET ? (
                     <div className="action" style={{ marginTop: 8 }}>
-                      <button onClick={() => void handleDeploy()} disabled={deployBusy}>
+                      <button
+                        onClick={() => void handleDeploy()}
+                        disabled={deployBusy || pipelineActive}
+                      >
                         {deployBusy ? "派发中…" : "派发训练"}
                       </button>
                       <code className="cli">
@@ -2319,12 +2017,14 @@ export default function App() {
             </section>
 
             {renderPipelineCard()}
-            <DataReports
-              name={summary.name}
-              token={token}
-              tick={detailTick}
-              onEvalStarted={handleEvalStarted}
-            />
+            <div id="dev-data-reports">
+              <DataReports
+                name={summary.name}
+                token={token}
+                tick={detailTick}
+                onEvalStarted={handleEvalStarted}
+              />
+            </div>
             <PlaygroundPanel
               name={summary.name}
               token={token}
@@ -2335,7 +2035,7 @@ export default function App() {
             {renderDistillCard(summary.name)}
             {renderSpecValidationCard()}
             {renderJobsCard(summary.name, false)}
-            {renderMonitoringDetails(summary.name)}
+            {renderJobMonitorSection(summary.name, false)}
           </>
         )}
       </>
