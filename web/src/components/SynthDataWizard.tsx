@@ -111,6 +111,16 @@ type BannerNotice = {
   text: string;
 };
 
+type IdempotentActionOptions<T> = {
+  action: MutatingAction;
+  scope?: string;
+  payload: unknown;
+  errorPrefix: string;
+  setBusy: (busy: boolean) => void;
+  execute: (idempotencyKey: string) => Promise<T>;
+  onSuccess: (result: T, epoch: number) => void;
+};
+
 type ReportSummary = {
   cost: number | null;
   currency: string;
@@ -121,6 +131,8 @@ type ReportSummary = {
   judgeTokensOut: number | null;
   unpricedCurrencies: string[];
   warnings: string[];
+  hasUnpriced: boolean | undefined;
+  judgePriceUnverified: boolean | undefined;
   passRate: number | null;
   degraded: number | null;
   truncated: number | null;
@@ -171,28 +183,42 @@ function isAuthError(caught: unknown): boolean {
   return caught instanceof ApiError && caught.status === 401;
 }
 
+function sameFilters(a: SampleFilters, b: SampleFilters): boolean {
+  return a.status === b.status && a.source === b.source && a.verdict === b.verdict;
+}
+
+function needsPlanApproval(plan: DistillPlan | null): boolean {
+  if (!plan) return false;
+  return needsApprovalForRun({
+    unpriced: plan.unpriced,
+    judgePriceUnverified: plan.judgePriceUnverified,
+    hasBudget: plan.hasBudget,
+  });
+}
+
 function nextIdempotencyKey(
   store: Map<string, KeyEntry>,
+  scope: string,
   action: MutatingAction,
   payload: unknown,
 ): string {
   const fingerprint = buildPayloadKey(action, payload);
-  const existing = store.get(action);
+  const existing = store.get(scope);
   if (existing && existing.fingerprint === fingerprint) {
     return existing.key;
   }
   const key = newIdempotencyKey();
-  store.set(action, { fingerprint, key });
+  store.set(scope, { fingerprint, key });
   return key;
 }
 
 function releaseIdempotencyKey(
   store: Map<string, KeyEntry>,
-  action: MutatingAction,
+  scope: string,
   usedKey: string,
 ): void {
-  if (store.get(action)?.key === usedKey) {
-    store.delete(action);
+  if (store.get(scope)?.key === usedKey) {
+    store.delete(scope);
   }
 }
 
@@ -308,6 +334,12 @@ function readStrList(obj: JsonObject | null, key: string): string[] {
   );
 }
 
+function readBoolean(obj: JsonObject | null, key: string): boolean | undefined {
+  if (!obj) return undefined;
+  const val = obj[key];
+  return typeof val === "boolean" ? val : undefined;
+}
+
 function parseReportSummary(reportResp: DistillReportResponse | null): ReportSummary | null {
   const obj = reportResp?.present ? reportResp.report : null;
   if (!obj) return null;
@@ -321,6 +353,8 @@ function parseReportSummary(reportResp: DistillReportResponse | null): ReportSum
     judgeTokensOut: readNumber(obj, "judge_tokens_out"),
     unpricedCurrencies: readStrList(obj, "unpriced_currencies"),
     warnings: readStrList(obj, "warnings"),
+    hasUnpriced: readBoolean(obj, "has_unpriced"),
+    judgePriceUnverified: readBoolean(obj, "judge_price_unverified"),
     passRate: readNumber(obj, "pass_rate"),
     degraded: readNumber(obj, "degraded"),
     truncated: readNumber(obj, "truncated"),
@@ -382,7 +416,7 @@ function SeedGenPlanCard(props: {
         </span>
       </div>
       {plan.warnings.length > 0 ? (
-        <div className="synth-warning-banner">
+        <div className="synth-warning-banner" role="status">
           {plan.warnings.map((warning, idx) => (
             <div key={idx}>{warning}</div>
           ))}
@@ -447,16 +481,18 @@ function SeedBulkPasteBox(props: {
   uid: string;
   bulkText: string;
   bulkAppend: boolean;
+  disabled: boolean;
   onBulkTextChange: (next: string) => void;
   onBulkAppendChange: (next: boolean) => void;
   onApplyBulk: () => void;
 }) {
-  const { uid, bulkText, bulkAppend, onBulkTextChange, onBulkAppendChange, onApplyBulk } = props;
+  const { uid, bulkText, bulkAppend, disabled, onBulkTextChange, onBulkAppendChange, onApplyBulk } =
+    props;
   const preview = useMemo(
     () => (bulkText.trim() ? parseSeedLines(bulkText) : { seeds: [], errors: [] }),
     [bulkText],
   );
-  const canApply = preview.seeds.length > 0 && preview.errors.length === 0;
+  const canApply = !disabled && preview.seeds.length > 0 && preview.errors.length === 0;
   return (
     <div className="synth-seed-bulk">
       <div className="synth-section-head">
@@ -464,6 +500,7 @@ function SeedBulkPasteBox(props: {
         <label className="synth-checkbox-row">
           <input
             type="checkbox"
+            disabled={disabled}
             checked={bulkAppend}
             onChange={(event) => onBulkAppendChange(event.target.checked)}
           />
@@ -473,6 +510,7 @@ function SeedBulkPasteBox(props: {
       <textarea
         id={`synth-${uid}-bulk`}
         rows={4}
+        disabled={disabled}
         value={bulkText}
         onChange={(event) => onBulkTextChange(event.target.value)}
         placeholder={'示例：请解释 LoRA 的低秩分解原理\n{"id": "seed-001", "input": "对比 SFT 与 DPO 的适用场景"}'}
@@ -489,7 +527,7 @@ function SeedBulkPasteBox(props: {
           应用批量种子（{preview.seeds.length} 条）
         </button>
         {bulkText.trim() ? (
-          <button type="button" onClick={() => onBulkTextChange("")}>
+          <button type="button" disabled={disabled} onClick={() => onBulkTextChange("")}>
             清空粘贴区
           </button>
         ) : null}
@@ -534,6 +572,9 @@ function Stage1Section(props: Stage1SectionProps) {
     onGoStage2,
   } = props;
 
+  const seedGenBusy = estimatingSeeds || generatingSeeds;
+  const seedsBusy = loadingSeeds || savingSeeds || generatingSeeds;
+
   return (
     <section className="synth-section" aria-label="阶段 1：想法到可编辑种子">
       <div className="synth-section-head">
@@ -541,7 +582,7 @@ function Stage1Section(props: Stage1SectionProps) {
         <div className="synth-actions">
           <span className="synth-status-badge is-muted">当前 {seedRows.length} 条</span>
           <span className="synth-status-badge is-ok">历史快照 {snapshotsCount}</span>
-          <button type="button" disabled={loadingSeeds || savingSeeds} onClick={onReloadSeeds}>
+          <button type="button" disabled={seedsBusy} onClick={onReloadSeeds}>
             <RefreshIcon size={13} /> 刷新种子
           </button>
         </div>
@@ -554,6 +595,7 @@ function Stage1Section(props: Stage1SectionProps) {
             id={`synth-${uid}-goal`}
             rows={3}
             maxLength={GOAL_MAX_LENGTH}
+            disabled={seedGenBusy}
             value={goal}
             onChange={(event) => onGoalChange(event.target.value)}
             placeholder="例如：生成面向售后客服的退款 policy 问答种子，覆盖拒收、超时与部分退款边界。"
@@ -565,6 +607,7 @@ function Stage1Section(props: Stage1SectionProps) {
             id={`synth-${uid}-style`}
             rows={3}
             maxLength={STYLE_MAX_LENGTH}
+            disabled={seedGenBusy}
             value={styleHint}
             onChange={(event) => onStyleChange(event.target.value)}
             placeholder="例如：口语化提问，夹杂少量错别字与多约束条件。"
@@ -581,6 +624,7 @@ function Stage1Section(props: Stage1SectionProps) {
             min={MIN_SEED_GEN_COUNT}
             max={MAX_SEED_GEN_COUNT}
             step={1}
+            disabled={seedGenBusy}
             value={countText}
             onChange={(event) => onCountChange(event.target.value)}
           />
@@ -588,6 +632,7 @@ function Stage1Section(props: Stage1SectionProps) {
         <label className="synth-checkbox-row">
           <input
             type="checkbox"
+            disabled={seedGenBusy}
             checked={appendMode}
             onChange={(event) => onAppendModeChange(event.target.checked)}
           />
@@ -596,7 +641,7 @@ function Stage1Section(props: Stage1SectionProps) {
         <button
           type="button"
           className="primary-btn"
-          disabled={estimatingSeeds || generatingSeeds}
+          disabled={seedGenBusy}
           onClick={onEstimateSeeds}
         >
           <SparklesIcon size={14} /> {estimatingSeeds ? "预估中…" : "预估种子生成"}
@@ -615,13 +660,13 @@ function Stage1Section(props: Stage1SectionProps) {
       <div className="synth-section-head">
         <strong>可编辑种子列表</strong>
         <div className="synth-actions">
-          <button type="button" onClick={onAddSeedRow}>
+          <button type="button" disabled={seedsBusy} onClick={onAddSeedRow}>
             <PlusIcon size={13} /> 新增一行
           </button>
           <button
             type="button"
             className="primary-btn"
-            disabled={savingSeeds || loadingSeeds}
+            disabled={seedsBusy}
             onClick={onSaveSeeds}
           >
             {savingSeeds ? "保存中…" : "保存种子版本"}
@@ -646,16 +691,18 @@ function Stage1Section(props: Stage1SectionProps) {
         <ul className="synth-seed-list">
           {seedRows.map((row, idx) => (
             <li key={row.localKey} className="synth-seed-row">
-              <span className="synth-seed-id">{row.id || `seed-${idx + 1}`}</span>
+              <span className="synth-seed-id">{row.id || "自动编号"}</span>
               <input
                 type="text"
                 className="synth-seed-input"
+                disabled={seedsBusy}
                 aria-label={`种子 ${idx + 1} 输入`}
                 value={row.input}
                 onChange={(event) => onUpdateSeedInput(row.localKey, event.target.value)}
               />
               <button
                 type="button"
+                disabled={seedsBusy}
                 aria-label={`删除种子 ${idx + 1}`}
                 onClick={() => onDeleteSeedRow(row.localKey)}
               >
@@ -670,6 +717,7 @@ function Stage1Section(props: Stage1SectionProps) {
         uid={uid}
         bulkText={bulkText}
         bulkAppend={bulkAppend}
+        disabled={seedsBusy}
         onBulkTextChange={onBulkTextChange}
         onBulkAppendChange={onBulkAppendChange}
         onApplyBulk={onApplyBulk}
@@ -781,6 +829,7 @@ function DistillProgressBox(props: {
           <div
             className="synth-progress-bar"
             role="progressbar"
+            aria-label="合成任务进度"
             aria-valuenow={percent}
             aria-valuemin={PROGRESS_PERCENT_MIN}
             aria-valuemax={PROGRESS_PERCENT_MAX}
@@ -800,7 +849,11 @@ function DistillProgressBox(props: {
         <p className="synth-muted-note">任务运行中，等待日志输出进度…</p>
       ) : null}
 
-      {streamError ? <div className="synth-warning-banner">{streamError}</div> : null}
+      {streamError ? (
+        <div className="synth-warning-banner" role="alert">
+          {streamError}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -823,9 +876,11 @@ function DistillReportCard({
     : statusCostText;
   const judgeTokensIn = summary?.judgeTokensIn ?? status?.judgeTokensIn ?? 0;
   const judgeTokensOut = summary?.judgeTokensOut ?? status?.judgeTokensOut ?? 0;
+  const hasUnpriced = status?.hasUnpriced ?? summary?.hasUnpriced;
+  const judgePriceUnverified = status?.judgePriceUnverified ?? summary?.judgePriceUnverified;
   const warningText = detectUnpricedWarning({
-    unpriced: status?.hasUnpriced,
-    judgePriceUnverified: status?.judgePriceUnverified,
+    unpriced: hasUnpriced,
+    judgePriceUnverified,
     unpricedCurrencies: summary?.unpricedCurrencies.length
       ? summary.unpricedCurrencies
       : status?.unpricedCurrencies,
@@ -842,7 +897,7 @@ function DistillReportCard({
       </div>
 
       {warningText ? (
-        <div className="synth-warning-banner">
+        <div className="synth-warning-banner" role="status">
           <AlertTriangleIcon size={14} /> {warningText}
         </div>
       ) : null}
@@ -865,8 +920,8 @@ function DistillReportCard({
 
       {!simpleMode && summary ? (
         <div className="synth-muted-note">
-          教师分项：{formatBreakdownText(summary.teacherCostsByCurrency, status?.hasUnpriced === true)} ·
-          评委分项：{formatBreakdownText(summary.judgeCostsByCurrency, status?.judgePriceUnverified === true)}
+          教师分项：{formatBreakdownText(summary.teacherCostsByCurrency, hasUnpriced === true)} ·
+          评委分项：{formatBreakdownText(summary.judgeCostsByCurrency, judgePriceUnverified === true)}
           {summary.degraded !== null ? ` · 无思考链 ${summary.degraded}` : ""}
           {summary.truncated !== null ? ` · 截断 ${summary.truncated}` : ""}
         </div>
@@ -931,14 +986,9 @@ function Stage2RunSection(props: Stage2RunSectionProps) {
     onOpenLog,
   } = props;
 
-  const planNeedsApproval = plan
-    ? needsApprovalForRun({
-        unpriced: plan.unpriced,
-        judgePriceUnverified: plan.judgePriceUnverified,
-        hasBudget: plan.hasBudget,
-      })
-    : false;
+  const planNeedsApproval = needsPlanApproval(plan);
   const startBlockedByApproval = planNeedsApproval && !approve;
+  const stage2Busy = planning || starting;
 
   return (
     <section className="synth-section" aria-label="阶段 2：合成执行与报告">
@@ -959,6 +1009,7 @@ function Stage2RunSection(props: Stage2RunSectionProps) {
             type="number"
             min={1}
             step={1}
+            disabled={stage2Busy}
             value={limitText}
             onChange={(event) => onLimitChange(event.target.value)}
             placeholder="全部"
@@ -972,6 +1023,7 @@ function Stage2RunSection(props: Stage2RunSectionProps) {
             min={MIN_CONCURRENCY}
             max={MAX_CONCURRENCY}
             step={1}
+            disabled={stage2Busy}
             value={concurrencyText}
             onChange={(event) => onConcurrencyChange(event.target.value)}
           />
@@ -984,18 +1036,19 @@ function Stage2RunSection(props: Stage2RunSectionProps) {
               type="number"
               min={1}
               step={1}
+              disabled={stage2Busy}
               value={tokensText}
               onChange={(event) => onTokensChange(event.target.value)}
             />
           </div>
         ) : null}
-        <button type="button" disabled={planning || starting} onClick={onEstimateCost}>
+        <button type="button" disabled={stage2Busy} onClick={onEstimateCost}>
           {planning ? "预估中…" : "预估成本"}
         </button>
         <button
           type="button"
           className="primary-btn"
-          disabled={starting || startBlockedByApproval}
+          disabled={stage2Busy || startBlockedByApproval}
           onClick={onStartDistill}
         >
           <PlayIcon size={14} /> {starting ? "正在启动…" : "确认并开始合成"}
@@ -1007,6 +1060,7 @@ function Stage2RunSection(props: Stage2RunSectionProps) {
           <label className="synth-checkbox-row">
             <input
               type="checkbox"
+              disabled={stage2Busy}
               checked={approve}
               onChange={(event) => onApproveChange(event.target.checked)}
             />
@@ -1020,6 +1074,7 @@ function Stage2RunSection(props: Stage2RunSectionProps) {
         <label className="synth-checkbox-row">
           <input
             type="checkbox"
+            disabled={stage2Busy}
             checked={approve}
             onChange={(event) => onApproveChange(event.target.checked)}
           />
@@ -1077,7 +1132,9 @@ function SampleCardDetails({ sample }: { sample: DistillSample }) {
         <pre className="synth-sample-body">{sample.reasoningContent || "（无思考链）"}</pre>
       </div>
       {sample.error ? (
-        <div className="synth-error-banner">错误：{sample.error}</div>
+        <div className="synth-error-banner" role="alert">
+          错误：{sample.error}
+        </div>
       ) : null}
       {sample.judge ? (
         <div className="synth-field">
@@ -1133,7 +1190,7 @@ function SampleCard(props: SampleCardProps) {
           {sample.cacheHit ? <span className="synth-status-badge is-muted">缓存</span> : null}
         </div>
         <div className="synth-actions">
-          <button type="button" onClick={onToggleExpand}>
+          <button type="button" aria-expanded={expanded} onClick={onToggleExpand}>
             {expanded ? "收起详情" : "展开详情"}
           </button>
           <button type="button" disabled={mutating} onClick={onStartEdit}>
@@ -1159,6 +1216,7 @@ function SampleCard(props: SampleCardProps) {
             <textarea
               id={contentInputId}
               rows={4}
+              disabled={mutating}
               value={editDraft.content}
               onChange={(event) => onEditDraftChange({ content: event.target.value })}
             />
@@ -1168,6 +1226,7 @@ function SampleCard(props: SampleCardProps) {
             <textarea
               id={reasoningInputId}
               rows={3}
+              disabled={mutating}
               value={editDraft.reasoningContent}
               onChange={(event) => onEditDraftChange({ reasoningContent: event.target.value })}
             />
@@ -1177,6 +1236,7 @@ function SampleCard(props: SampleCardProps) {
               <label htmlFor={verdictInputId}>判定 (verdict)</label>
               <select
                 id={verdictInputId}
+                disabled={mutating}
                 value={editDraft.verdict}
                 onChange={(event) => {
                   const val = event.target.value;
@@ -1282,7 +1342,7 @@ function SampleWorkbenchSection(props: SampleWorkbenchProps) {
         <div className="synth-actions">
           {page?.traceFile ? <span className="synth-seed-id">{page.traceFile}</span> : null}
           <span className="synth-status-badge is-muted">共 {total} 条</span>
-          <button type="button" disabled={loading} onClick={onRefresh}>
+          <button type="button" disabled={loading || mutating} onClick={onRefresh}>
             <RefreshIcon size={13} /> 刷新样本
           </button>
         </div>
@@ -1293,6 +1353,7 @@ function SampleWorkbenchSection(props: SampleWorkbenchProps) {
           <label htmlFor={`synth-${uid}-filter-status`}>状态</label>
           <select
             id={`synth-${uid}-filter-status`}
+            disabled={mutating}
             value={filters.status}
             onChange={(event) =>
               onFilterChange({ status: event.target.value as SampleFilters["status"] })
@@ -1309,6 +1370,7 @@ function SampleWorkbenchSection(props: SampleWorkbenchProps) {
           <label htmlFor={`synth-${uid}-filter-source`}>思考链来源</label>
           <select
             id={`synth-${uid}-filter-source`}
+            disabled={mutating}
             value={filters.source}
             onChange={(event) =>
               onFilterChange({ source: event.target.value as SampleFilters["source"] })
@@ -1325,6 +1387,7 @@ function SampleWorkbenchSection(props: SampleWorkbenchProps) {
           <label htmlFor={`synth-${uid}-filter-verdict`}>判定</label>
           <select
             id={`synth-${uid}-filter-verdict`}
+            disabled={mutating}
             value={filters.verdict}
             onChange={(event) =>
               onFilterChange({ verdict: event.target.value as SampleFilters["verdict"] })
@@ -1376,14 +1439,14 @@ function SampleWorkbenchSection(props: SampleWorkbenchProps) {
           <div className="synth-actions">
             <button
               type="button"
-              disabled={!canPrev || loading}
+              disabled={!canPrev || loading || mutating}
               onClick={() => onPageChange(Math.max(0, offset - limit))}
             >
               上一页
             </button>
             <button
               type="button"
-              disabled={!canNext || loading}
+              disabled={!canNext || loading || mutating}
               onClick={() => onPageChange(offset + limit)}
             >
               下一页
@@ -1442,6 +1505,7 @@ function PackageSection(props: {
               <input
                 id={`synth-${uid}-pkg-version`}
                 type="text"
+                disabled={packaging}
                 value={versionText}
                 onChange={(event) => onVersionChange(event.target.value)}
                 placeholder="例如 v001（留空自动）"
@@ -1460,7 +1524,7 @@ function PackageSection(props: {
             </button>
           </div>
           {versionInvalid ? (
-            <div className="synth-error-banner">
+            <div className="synth-error-banner" role="alert">
               版本号格式须为 v001 或纯数字（1..6 位）。
             </div>
           ) : null}
@@ -1491,7 +1555,7 @@ function PackageSection(props: {
   );
 }
 
-export function SynthDataWizard(props: SynthDataWizardProps) {
+function SynthDataWizardInner(props: SynthDataWizardProps) {
   const { name, token, tick = 0, simpleMode = false, onPackaged, onOpenLog, onAuthError } = props;
   const uid = useId().replace(/:/g, "");
 
@@ -1501,13 +1565,13 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
   const sampleOffsetRef = useRef(0);
   const projectEpochRef = useRef(0);
   const seedSeqRef = useRef(0);
+  const seedEstimateReqRef = useRef(0);
   const seedsReqRef = useRef(0);
   const statusReqRef = useRef(0);
   const samplesReqRef = useRef(0);
   const logAbortRef = useRef<AbortController | null>(null);
   const keyStoreRef = useRef<Map<string, KeyEntry>>(new Map());
 
-  const [boundProject, setBoundProject] = useState(name);
   const [stage, setStage] = useState<WizardStage>("stage1");
   const [notice, setNotice] = useState<BannerNotice | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -1570,6 +1634,21 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
     sampleFiltersRef.current = sampleFilters;
     sampleOffsetRef.current = sampleOffset;
   }, [sampleFilters, sampleOffset]);
+
+  // 卸载（含 key 变化导致的跨项目切换）时递增 epoch 与请求序号并中断 SSE，防止在途响应串台。
+  useEffect(() => {
+    const keyStore = keyStoreRef.current;
+    return () => {
+      projectEpochRef.current += 1;
+      seedEstimateReqRef.current += 1;
+      seedsReqRef.current += 1;
+      statusReqRef.current += 1;
+      samplesReqRef.current += 1;
+      logAbortRef.current?.abort();
+      logAbortRef.current = null;
+      keyStore.clear();
+    };
+  }, []);
 
   const handleFailure = useCallback((caught: unknown, prefix: string): void => {
     if (isAuthError(caught)) {
@@ -1652,95 +1731,53 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
     [name, token, handleFailure],
   );
 
-  // 切换项目或卸载时递增 epoch，清空全部草稿、确认框与幂等键缓存，防止跨项目串台。
-  useEffect(() => {
-    projectEpochRef.current += 1;
-    seedsReqRef.current += 1;
-    statusReqRef.current += 1;
-    samplesReqRef.current += 1;
-    logAbortRef.current?.abort();
-    logAbortRef.current = null;
-    keyStoreRef.current.clear();
-
-    setBoundProject(name);
-    setStage("stage1");
-    setNotice(null);
+  async function runIdempotentAction<T>(opts: IdempotentActionOptions<T>): Promise<void> {
+    const scope = opts.scope ?? opts.action;
+    const epoch = projectEpochRef.current;
+    const idempotencyKey = nextIdempotencyKey(
+      keyStoreRef.current,
+      scope,
+      opts.action,
+      opts.payload,
+    );
+    opts.setBusy(true);
     setErrorMsg(null);
-    setGoal("");
-    setCountText(String(DEFAULT_SEED_GEN_COUNT));
-    setStyleHint("");
-    setAppendMode(true);
-    setSeedGenPlan(null);
-    setSeedGenSnapshot(null);
-    setEstimatingSeeds(false);
-    setGeneratingSeeds(false);
-    setSeedRows([]);
-    setSnapshotsCount(0);
-    setLoadingSeeds(false);
-    setSavingSeeds(false);
-    setBulkText("");
-    setBulkAppend(true);
-    setSeedValidationErrors([]);
-    setLimitText("");
-    setConcurrencyText(String(DEFAULT_CONCURRENCY));
-    setTokensText(String(DEFAULT_PLAN_TOKENS));
-    setApprove(false);
-    setDistillPlan(null);
-    setDistillStatus(null);
-    setReportResp(null);
-    setPlanning(false);
-    setStarting(false);
-    setRunningJob(null);
-    setLastJob(null);
-    setProgress(null);
-    setLogStreamError(null);
-    setSampleFilters(EMPTY_FILTERS);
-    setSampleOffset(0);
-    setSamplePage(null);
-    setLoadingSamples(false);
-    setExpandedId(null);
-    setEditDraft(null);
-    setDeleteTargetId(null);
-    setMutatingSample(false);
-    setPackageConfirmOpen(false);
-    setPackageVersionText("");
-    setPackaging(false);
-    setPackageResult(null);
-
-    return () => {
-      projectEpochRef.current += 1;
-      logAbortRef.current?.abort();
-      logAbortRef.current = null;
-    };
-  }, [name]);
+    setNotice(null);
+    try {
+      const result = await opts.execute(idempotencyKey);
+      if (projectEpochRef.current !== epoch) return;
+      releaseIdempotencyKey(keyStoreRef.current, scope, idempotencyKey);
+      opts.onSuccess(result, epoch);
+    } catch (caught) {
+      if (projectEpochRef.current !== epoch) return;
+      handleFailure(caught, opts.errorPrefix);
+    } finally {
+      if (projectEpochRef.current === epoch) opts.setBusy(false);
+    }
+  }
 
   useEffect(() => {
-    if (boundProject !== name) return;
-    const epoch = projectEpochRef.current;
-    void loadSeeds(epoch);
-  }, [boundProject, name, loadSeeds]);
+    void loadSeeds(projectEpochRef.current);
+  }, [loadSeeds]);
 
   useEffect(() => {
-    if (boundProject !== name) return;
-    const epoch = projectEpochRef.current;
-    void loadStatusAndJobs(epoch);
-  }, [boundProject, name, loadStatusAndJobs, tick]);
+    void loadStatusAndJobs(projectEpochRef.current);
+  }, [loadStatusAndJobs, tick]);
 
   useEffect(() => {
-    if (boundProject !== name) return;
-    const epoch = projectEpochRef.current;
-    void loadSamples(epoch, sampleFilters, sampleOffset);
-  }, [boundProject, name, loadSamples, sampleFilters, sampleOffset, tick]);
+    void loadSamples(projectEpochRef.current, sampleFilters, sampleOffset);
+  }, [loadSamples, sampleFilters, sampleOffset, tick]);
 
   const runningJobId = runningJob?.id ?? null;
 
   useEffect(() => {
-    if (!name || boundProject !== name || !runningJobId) return undefined;
+    if (!name || !runningJobId) return undefined;
     const epoch = projectEpochRef.current;
     const controller = new AbortController();
     logAbortRef.current?.abort();
     logAbortRef.current = controller;
     let tail = "";
+    let sawDone = false;
     setLogStreamError(null);
 
     void (async () => {
@@ -1757,10 +1794,12 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
               if (parsed) setProgress(parsed);
             },
             onNote: () => {
-              if (!controller.signal.aborted) tail = "";
+              if (controller.signal.aborted || projectEpochRef.current !== epoch) return;
+              tail = "";
             },
             onDone: () => {
               if (controller.signal.aborted || projectEpochRef.current !== epoch) return;
+              sawDone = true;
               void loadStatusAndJobs(epoch);
               void loadSamples(epoch, sampleFiltersRef.current, sampleOffsetRef.current);
             },
@@ -1771,6 +1810,9 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
           },
           controller.signal,
         );
+        if (!sawDone && !controller.signal.aborted && projectEpochRef.current === epoch) {
+          void loadStatusAndJobs(epoch);
+        }
       } catch (caught) {
         if (controller.signal.aborted || projectEpochRef.current !== epoch) return;
         if (isAuthError(caught)) {
@@ -1785,22 +1827,30 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
       controller.abort();
       if (logAbortRef.current === controller) logAbortRef.current = null;
     };
-  }, [boundProject, name, token, runningJobId, loadStatusAndJobs, loadSamples]);
+  }, [name, token, runningJobId, loadStatusAndJobs, loadSamples]);
 
   function clearSeedGenEstimate(): void {
+    seedEstimateReqRef.current += 1;
     setSeedGenPlan(null);
     setSeedGenSnapshot(null);
+  }
+
+  function clearDistillPlan(): void {
+    setDistillPlan(null);
+    setApprove(false);
   }
 
   async function handleEstimateSeeds(): Promise<void> {
     if (estimatingSeeds || generatingSeeds) return;
     const cleanGoal = goal.trim();
     if (!cleanGoal) {
+      clearSeedGenEstimate();
       setErrorMsg("请先填写目标描述。");
       return;
     }
     const count = parseBoundedInt(countText, MIN_SEED_GEN_COUNT, MAX_SEED_GEN_COUNT);
     if (count === null) {
+      clearSeedGenEstimate();
       setErrorMsg(`生成条数必须是 ${MIN_SEED_GEN_COUNT}..${MAX_SEED_GEN_COUNT} 的整数。`);
       return;
     }
@@ -1810,53 +1860,51 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
       style: styleHint.trim(),
       append: appendMode,
     };
+    clearSeedGenEstimate();
     const epoch = projectEpochRef.current;
+    const reqId = (seedEstimateReqRef.current += 1);
     setEstimatingSeeds(true);
     setErrorMsg(null);
     setNotice(null);
     try {
       const plan = await generateDistillSeeds(name, token, { ...snapshot, dryRun: true });
-      if (projectEpochRef.current !== epoch) return;
+      if (projectEpochRef.current !== epoch || seedEstimateReqRef.current !== reqId) return;
       setSeedGenPlan(plan);
       setSeedGenSnapshot(snapshot);
     } catch (caught) {
-      if (projectEpochRef.current !== epoch) return;
+      if (projectEpochRef.current !== epoch || seedEstimateReqRef.current !== reqId) return;
       handleFailure(caught, "预估种子生成失败");
     } finally {
-      if (projectEpochRef.current === epoch) setEstimatingSeeds(false);
+      if (projectEpochRef.current === epoch && seedEstimateReqRef.current === reqId) {
+        setEstimatingSeeds(false);
+      }
     }
   }
 
   async function handleConfirmGenerateSeeds(): Promise<void> {
     if (generatingSeeds || !seedGenPlan || !seedGenSnapshot) return;
-    const epoch = projectEpochRef.current;
-    const payload = { ...seedGenSnapshot, dryRun: false as const, confirm: true };
-    const idempotencyKey = nextIdempotencyKey(
-      keyStoreRef.current,
-      "generateDistillSeeds",
-      payload,
-    );
-    setGeneratingSeeds(true);
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      const result = await generateDistillSeeds(name, token, payload, idempotencyKey);
-      if (projectEpochRef.current !== epoch) return;
-      releaseIdempotencyKey(keyStoreRef.current, "generateDistillSeeds", idempotencyKey);
-      clearSeedGenEstimate();
-      setSeedRows(toSeedRowDrafts(result.seeds, seedSeqRef));
-      setSeedValidationErrors([]);
-      setNotice({
-        tone: "ok",
-        text: `已生成 ${result.generated} 条候选种子，当前共 ${result.count} 条${result.snapshot ? `（已保存快照）` : ""}。`,
-      });
-      void loadSeeds(epoch);
-    } catch (caught) {
-      if (projectEpochRef.current !== epoch) return;
-      handleFailure(caught, "生成种子失败");
-    } finally {
-      if (projectEpochRef.current === epoch) setGeneratingSeeds(false);
+    if (!seedGenPlan.configured || !seedGenPlan.hasApiKey) {
+      setErrorMsg("当前尚未完成模型或 API 密钥配置，无法生成种子。");
+      return;
     }
+    const payload = { ...seedGenSnapshot, dryRun: false as const, confirm: true };
+    await runIdempotentAction({
+      action: "generateDistillSeeds",
+      payload,
+      errorPrefix: "生成种子失败",
+      setBusy: setGeneratingSeeds,
+      execute: (idempotencyKey) => generateDistillSeeds(name, token, payload, idempotencyKey),
+      onSuccess: (result, epoch) => {
+        clearSeedGenEstimate();
+        setSeedRows(toSeedRowDrafts(result.seeds, seedSeqRef));
+        setSeedValidationErrors([]);
+        setNotice({
+          tone: "ok",
+          text: `已生成 ${result.generated} 条候选种子，当前共 ${result.count} 条${result.snapshot ? `（已保存快照）` : ""}。`,
+        });
+        void loadSeeds(epoch);
+      },
+    });
   }
 
   function handleAddSeedRow(): void {
@@ -1883,6 +1931,25 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
   function handleApplyBulk(): void {
     const parsed = parseSeedLines(bulkText);
     if (parsed.errors.length > 0 || parsed.seeds.length === 0) return;
+    if (bulkAppend) {
+      const existingIds = new Set(
+        seedRows.map((row) => row.id.trim()).filter((id) => id.length > 0),
+      );
+      const duplicates = Array.from(
+        new Set(
+          parsed.seeds
+            .map((item) => item.id?.trim() ?? "")
+            .filter((id) => id.length > 0 && existingIds.has(id)),
+        ),
+      );
+      if (duplicates.length > 0) {
+        setSeedValidationErrors([
+          `批量追加失败：以下种子 ID 与现有列表重复（${duplicates.join("、")}），请修改后重试。`,
+        ]);
+        setNotice(null);
+        return;
+      }
+    }
     const incoming = toSeedRowDrafts(
       parsed.seeds.map((item) => ({
         input: item.input,
@@ -1897,38 +1964,33 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
   }
 
   async function handleSaveSeeds(): Promise<void> {
-    if (savingSeeds) return;
+    if (savingSeeds || loadingSeeds || generatingSeeds) return;
     const { seeds, errors } = buildSeedsPayload(seedRows);
     if (errors.length > 0) {
       setSeedValidationErrors(errors);
       return;
     }
-    const epoch = projectEpochRef.current;
-    const idempotencyKey = nextIdempotencyKey(keyStoreRef.current, "saveDistillSeeds", { seeds });
-    setSavingSeeds(true);
-    setErrorMsg(null);
-    setNotice(null);
     setSeedValidationErrors([]);
-    try {
-      const result = await saveDistillSeeds(name, token, seeds, idempotencyKey);
-      if (projectEpochRef.current !== epoch) return;
-      releaseIdempotencyKey(keyStoreRef.current, "saveDistillSeeds", idempotencyKey);
-      setNotice({
-        tone: "ok",
-        text: `已保存 ${result.count} 条种子${result.snapshot ? `（快照：${result.snapshot}）` : ""}。`,
-      });
-      void loadSeeds(epoch);
-    } catch (caught) {
-      if (projectEpochRef.current !== epoch) return;
-      handleFailure(caught, "保存种子版本失败");
-    } finally {
-      if (projectEpochRef.current === epoch) setSavingSeeds(false);
-    }
+    await runIdempotentAction({
+      action: "saveDistillSeeds",
+      payload: { seeds },
+      errorPrefix: "保存种子版本失败",
+      setBusy: setSavingSeeds,
+      execute: (idempotencyKey) => saveDistillSeeds(name, token, seeds, idempotencyKey),
+      onSuccess: (result, epoch) => {
+        setNotice({
+          tone: "ok",
+          text: `已保存 ${result.count} 条种子${result.snapshot ? `（快照：${result.snapshot}）` : ""}。`,
+        });
+        void loadSeeds(epoch);
+      },
+    });
   }
 
   async function handleEstimateCost(): Promise<void> {
     if (planning || starting) return;
     const tokensPerSample = parsePositiveInt(tokensText);
+    clearDistillPlan();
     if (tokensPerSample === null) {
       setErrorMsg("预估单条 Token 必须是正整数。");
       return;
@@ -1941,6 +2003,7 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
       const nextPlan = await planDistill(name, token, tokensPerSample);
       if (projectEpochRef.current !== epoch) return;
       setDistillPlan(nextPlan);
+      setApprove(false);
     } catch (caught) {
       if (projectEpochRef.current !== epoch) return;
       handleFailure(caught, "预估成本失败");
@@ -1951,6 +2014,10 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
 
   async function handleStartDistill(): Promise<void> {
     if (starting) return;
+    if (needsPlanApproval(distillPlan) && !approve) {
+      setErrorMsg("当前预估存在费用或预算风险，请先勾选 R4 显式批准。");
+      return;
+    }
     const parsedLimit = limitText.trim() ? parsePositiveInt(limitText) : null;
     if (limitText.trim() && parsedLimit === null) {
       setErrorMsg("目标条数留空或填正整数。");
@@ -1961,38 +2028,29 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
       setErrorMsg(`并发数必须是 ${MIN_CONCURRENCY}..${MAX_CONCURRENCY} 的整数。`);
       return;
     }
-    const epoch = projectEpochRef.current;
     const payload = { limit: parsedLimit, concurrency, approve };
-    const idempotencyKey = nextIdempotencyKey(keyStoreRef.current, "startDistill", payload);
-    setStarting(true);
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      const result = await startDistill(name, token, parsedLimit, {
-        concurrency,
-        approve,
-        idempotencyKey,
-      });
-      if (projectEpochRef.current !== epoch) return;
-      releaseIdempotencyKey(keyStoreRef.current, "startDistill", idempotencyKey);
-      setApprove(false);
-      setProgress(null);
-      setLogStreamError(null);
-      setLastJob(result.job);
-      if (ACTIVE_JOB_STATUSES.has(result.job.status)) {
-        setRunningJob(result.job);
-      }
-      setNotice({
-        tone: "ok",
-        text: `${result.replayed ? "已复用合成任务" : "已启动合成任务"} ${result.job.id}（${result.job.status}）。`,
-      });
-      void loadStatusAndJobs(epoch);
-    } catch (caught) {
-      if (projectEpochRef.current !== epoch) return;
-      handleFailure(caught, "启动合成任务失败");
-    } finally {
-      if (projectEpochRef.current === epoch) setStarting(false);
-    }
+    await runIdempotentAction({
+      action: "startDistill",
+      payload,
+      errorPrefix: "启动合成任务失败",
+      setBusy: setStarting,
+      execute: (idempotencyKey) =>
+        startDistill(name, token, parsedLimit, { concurrency, approve, idempotencyKey }),
+      onSuccess: (result, epoch) => {
+        setApprove(false);
+        setProgress(null);
+        setLogStreamError(null);
+        setLastJob(result.job);
+        if (ACTIVE_JOB_STATUSES.has(result.job.status)) {
+          setRunningJob(result.job);
+        }
+        setNotice({
+          tone: "ok",
+          text: `${result.replayed ? "已复用合成任务" : "已启动合成任务"} ${result.job.id}（${result.job.status}）。`,
+        });
+        void loadStatusAndJobs(epoch);
+      },
+    });
   }
 
   function handleStartEditSample(sample: DistillSample): void {
@@ -2008,6 +2066,7 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
 
   async function handleSaveSampleEdit(): Promise<void> {
     if (!editDraft || mutatingSample) return;
+    const targetSampleId = editDraft.sampleId;
     const patch: DistillSampleEditPatch = {
       content: editDraft.content,
       reasoningContent: editDraft.reasoningContent,
@@ -2015,69 +2074,63 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
     if (editDraft.verdict && VERDICT_VALUES.has(editDraft.verdict)) {
       patch.verdict = editDraft.verdict;
     }
-    const epoch = projectEpochRef.current;
-    const payload = { sampleId: editDraft.sampleId, patch };
-    const idempotencyKey = nextIdempotencyKey(keyStoreRef.current, "editDistillSample", payload);
-    setMutatingSample(true);
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      const result = await editDistillSample(
-        name,
-        token,
-        editDraft.sampleId,
-        patch,
-        idempotencyKey,
-      );
-      if (projectEpochRef.current !== epoch) return;
-      releaseIdempotencyKey(keyStoreRef.current, "editDistillSample", idempotencyKey);
-      setEditDraft(null);
-      setNotice({
-        tone: "ok",
-        text: `样本 ${result.sampleId} 已保存至新版本 ${result.traceFile}（原版本 ${result.editedFrom} 未覆盖）。`,
-      });
-      void loadSamples(epoch, sampleFilters, sampleOffset);
-      void loadStatusAndJobs(epoch);
-    } catch (caught) {
-      if (projectEpochRef.current !== epoch) return;
-      handleFailure(caught, "保存样本修改失败");
-    } finally {
-      if (projectEpochRef.current === epoch) setMutatingSample(false);
-    }
+    await runIdempotentAction({
+      action: "editDistillSample",
+      scope: `editDistillSample:${targetSampleId}`,
+      payload: { sampleId: targetSampleId, patch },
+      errorPrefix: "保存样本修改失败",
+      setBusy: setMutatingSample,
+      execute: (idempotencyKey) =>
+        editDistillSample(name, token, targetSampleId, patch, idempotencyKey),
+      onSuccess: (result, epoch) => {
+        setEditDraft((prev) => (prev?.sampleId === targetSampleId ? null : prev));
+        setNotice({
+          tone: "ok",
+          text: `样本 ${result.sampleId} 已保存至新版本 ${result.traceFile}（原版本 ${result.editedFrom} 未覆盖）。`,
+        });
+        void loadSamples(epoch, sampleFiltersRef.current, sampleOffsetRef.current);
+        void loadStatusAndJobs(epoch);
+      },
+    });
   }
 
   async function handleConfirmDeleteSample(sampleId: string): Promise<void> {
     if (mutatingSample) return;
-    const epoch = projectEpochRef.current;
-    const payload = { sampleId };
-    const idempotencyKey = nextIdempotencyKey(keyStoreRef.current, "deleteDistillSample", payload);
-    setMutatingSample(true);
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      const result = await deleteDistillSample(name, token, sampleId, idempotencyKey);
-      if (projectEpochRef.current !== epoch) return;
-      releaseIdempotencyKey(keyStoreRef.current, "deleteDistillSample", idempotencyKey);
-      setDeleteTargetId(null);
-      if (expandedId === sampleId) setExpandedId(null);
-      if (editDraft?.sampleId === sampleId) setEditDraft(null);
-      const nextOffset =
-        samplePage && samplePage.samples.length <= 1 && sampleOffset > 0
-          ? Math.max(0, sampleOffset - samplePage.limit)
-          : sampleOffset;
-      setSampleOffset(nextOffset);
-      setNotice({
-        tone: "ok",
-        text: `已删除样本 ${result.sampleId} 并生成新版本 ${result.traceFile}（剩余 ${result.remaining} 条）。`,
-      });
-      void loadSamples(epoch, sampleFilters, nextOffset);
-      void loadStatusAndJobs(epoch);
-    } catch (caught) {
-      if (projectEpochRef.current !== epoch) return;
-      handleFailure(caught, "删除样本失败");
-    } finally {
-      if (projectEpochRef.current === epoch) setMutatingSample(false);
-    }
+    const deletedFilters = sampleFiltersRef.current;
+    const deletedOffset = sampleOffsetRef.current;
+    const deletedPageCount = samplePage?.samples.length ?? 0;
+    const deletedPageLimit = samplePage?.limit ?? SAMPLES_PAGE_LIMIT;
+    await runIdempotentAction({
+      action: "deleteDistillSample",
+      scope: `deleteDistillSample:${sampleId}`,
+      payload: { sampleId },
+      errorPrefix: "删除样本失败",
+      setBusy: setMutatingSample,
+      execute: (idempotencyKey) => deleteDistillSample(name, token, sampleId, idempotencyKey),
+      onSuccess: (result, epoch) => {
+        setDeleteTargetId((prev) => (prev === sampleId ? null : prev));
+        setExpandedId((prev) => (prev === sampleId ? null : prev));
+        setEditDraft((prev) => (prev?.sampleId === sampleId ? null : prev));
+        const curFilters = sampleFiltersRef.current;
+        const curOffset = sampleOffsetRef.current;
+        const onDeletedPage =
+          curOffset === deletedOffset && sameFilters(curFilters, deletedFilters);
+        const nextOffset =
+          onDeletedPage && deletedPageCount <= 1 && deletedOffset > 0
+            ? Math.max(0, deletedOffset - deletedPageLimit)
+            : curOffset;
+        if (nextOffset !== curOffset) {
+          sampleOffsetRef.current = nextOffset;
+          setSampleOffset(nextOffset);
+        }
+        setNotice({
+          tone: "ok",
+          text: `已删除样本 ${result.sampleId} 并生成新版本 ${result.traceFile}（剩余 ${result.remaining} 条）。`,
+        });
+        void loadSamples(epoch, curFilters, nextOffset);
+        void loadStatusAndJobs(epoch);
+      },
+    });
   }
 
   async function handleConfirmPackage(): Promise<void> {
@@ -2092,33 +2145,24 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
       toTraining: true,
       confirm: true,
     };
-    const epoch = projectEpochRef.current;
-    const idempotencyKey = nextIdempotencyKey(
-      keyStoreRef.current,
-      "packageDistillDataset",
-      requestPayload,
-    );
-    setPackaging(true);
-    setErrorMsg(null);
-    setNotice(null);
-    try {
-      const result = await packageDistillDataset(name, token, requestPayload, idempotencyKey);
-      if (projectEpochRef.current !== epoch) return;
-      releaseIdempotencyKey(keyStoreRef.current, "packageDistillDataset", idempotencyKey);
-      setPackageConfirmOpen(false);
-      setPackageVersionText("");
-      setPackageResult(result);
-      setNotice({
-        tone: result.warnings.length > 0 ? "warn" : "ok",
-        text: `已打包版本 ${result.version}（${result.rows} 条）并同步至训练目录。`,
-      });
-      onPackagedRef.current?.();
-    } catch (caught) {
-      if (projectEpochRef.current !== epoch) return;
-      handleFailure(caught, "打包蒸馏数据失败");
-    } finally {
-      if (projectEpochRef.current === epoch) setPackaging(false);
-    }
+    await runIdempotentAction({
+      action: "packageDistillDataset",
+      payload: requestPayload,
+      errorPrefix: "打包蒸馏数据失败",
+      setBusy: setPackaging,
+      execute: (idempotencyKey) =>
+        packageDistillDataset(name, token, requestPayload, idempotencyKey),
+      onSuccess: (result) => {
+        setPackageConfirmOpen(false);
+        setPackageVersionText("");
+        setPackageResult(result);
+        setNotice({
+          tone: result.warnings.length > 0 ? "warn" : "ok",
+          text: `已打包版本 ${result.version}（${result.rows} 条）并同步至训练目录。`,
+        });
+        onPackagedRef.current?.();
+      },
+    });
   }
 
   const displayJob = runningJob ?? lastJob;
@@ -2228,7 +2272,10 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
             logStreamError={logStreamError}
             onLimitChange={setLimitText}
             onConcurrencyChange={setConcurrencyText}
-            onTokensChange={setTokensText}
+            onTokensChange={(next) => {
+              setTokensText(next);
+              clearDistillPlan();
+            }}
             onApproveChange={setApprove}
             onEstimateCost={() => void handleEstimateCost()}
             onStartDistill={() => void handleStartDistill()}
@@ -2244,20 +2291,32 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
             editDraft={editDraft}
             deleteTargetId={deleteTargetId}
             onFilterChange={(patch) => {
-              setSampleFilters((prev) => ({ ...prev, ...patch }));
+              const next = { ...sampleFiltersRef.current, ...patch };
+              sampleFiltersRef.current = next;
+              sampleOffsetRef.current = 0;
+              setSampleFilters(next);
               setSampleOffset(0);
               setExpandedId(null);
               setEditDraft(null);
               setDeleteTargetId(null);
             }}
-            onRefresh={() => void loadSamples(projectEpochRef.current, sampleFilters, sampleOffset)}
+            onRefresh={() =>
+              void loadSamples(
+                projectEpochRef.current,
+                sampleFiltersRef.current,
+                sampleOffsetRef.current,
+              )
+            }
             onPageChange={(nextOffset) => {
+              sampleOffsetRef.current = nextOffset;
               setSampleOffset(nextOffset);
               setExpandedId(null);
               setEditDraft(null);
               setDeleteTargetId(null);
             }}
-            onToggleExpand={(sampleId) => setExpandedId((prev) => (prev === sampleId ? null : sampleId))}
+            onToggleExpand={(sampleId) =>
+              setExpandedId((prev) => (prev === sampleId ? null : sampleId))
+            }
             onStartEdit={handleStartEditSample}
             onEditDraftChange={(patch) =>
               setEditDraft((prev) => (prev ? { ...prev, ...patch } : prev))
@@ -2287,4 +2346,8 @@ export function SynthDataWizard(props: SynthDataWizardProps) {
       )}
     </div>
   );
+}
+
+export function SynthDataWizard(props: SynthDataWizardProps) {
+  return <SynthDataWizardInner key={props.name} {...props} />;
 }
