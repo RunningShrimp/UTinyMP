@@ -6,12 +6,17 @@ import inspect
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
+import yaml
 from fastapi.testclient import TestClient
 
-from ftflow.api.app import create_app
-from ftflow.core import jobs, locks, pipelines, runner, workspace
+from ftflow.agent import planner
+from ftflow.api.app import _build_pipeline_executors, create_app
+from ftflow.core import generator, hardware, jobs, locks, pipelines, runner, workspace
 from ftflow.core.errors import EXIT_CONCURRENT
+from ftflow.supervisor import daemon
 
 
 def _ws(tmp_path: Path, project: str = "demo") -> Path:
@@ -229,3 +234,70 @@ def test_lifespan_worker_polls_when_enabled_and_exits_cleanly_r1(
     assert calls
     assert all(owner == "web" for owner in calls)
     assert jobs.get_job(root, job_id).status == "running"
+
+
+def test_api_create_pipeline_canonicalizes_local_casing(tmp_path: Path) -> None:
+    root = _ws(tmp_path)
+    with _make_client(root) as client:
+        created = client.post(
+            "/api/projects/demo/pipelines",
+            json={"mode": "build", "target": "  Local  "},
+            headers={"Idempotency-Key": "k-local-case"},
+        )
+        assert created.status_code == 202
+        pipe = created.json()["pipeline"]
+        assert pipe["target"] == "local"
+
+        replay = client.post(
+            "/api/projects/demo/pipelines",
+            json={"mode": "build", "target": "LOCAL"},
+            headers={"Idempotency-Key": "k-local-case"},
+        )
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+        assert replay.json()["pipeline"]["id"] == pipe["id"]
+        assert replay.json()["pipeline"]["target"] == "local"
+
+        stored = pipelines.get_pipeline(root, "demo", pipe["id"])
+        assert stored is not None
+        assert stored.target == "local"
+
+
+def test_api_pipeline_executors_use_public_daemon_helpers_and_target(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    root = _ws(tmp_path)
+    manifest = root / "projects" / "demo" / "project.yaml"
+    seen_targets: list[str] = []
+
+    monkeypatch.setattr(hardware, "profile", lambda target, ws: {"target": target})
+    monkeypatch.setattr(
+        generator,
+        "project_recommendation",
+        lambda proj_dir, prof: SimpleNamespace(
+            choices=["primary"], model_dump=lambda mode="json": {"choices": []}
+        ),
+    )
+
+    def fake_apply(proj_dir: Path, choice: Any, target: str) -> dict[str, Any]:
+        seen_targets.append(target)
+        return {"changes": []}
+
+    monkeypatch.setattr(generator, "apply_recommendation", fake_apply)
+    monkeypatch.setattr(generator, "save_recommend_card", lambda ws, name, payload: None)
+
+    pipe_exec = _build_pipeline_executors(planner.Executors(root=root))
+    assert pipe_exec.apply_recommend is daemon.apply_recommend_for_pipeline
+    assert pipe_exec.run_audit is daemon.run_audit_for_pipeline
+
+    raw = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    raw["training"]["target"] = "local"
+    manifest.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    remote_res = pipe_exec.apply_recommend(root, "demo", "gpu1")
+    assert remote_res["target"] == "gpu1"
+
+    raw["training"]["target"] = "gpu1"
+    manifest.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    local_res = pipe_exec.apply_recommend(root, "demo", "local")
+    assert local_res["target"] == "local"
+    assert seen_targets == ["gpu1", "local"]

@@ -8,6 +8,7 @@ api/supervisor/runtime/agent/deploy/cli，也不出现训练引擎字面量；
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import uuid
 from collections.abc import Callable
@@ -26,6 +27,8 @@ from ftflow.core.errors import (
     EXIT_LEAK,
     FtwError,
 )
+
+logger = logging.getLogger(__name__)
 
 STATUSES = ("queued", "running", "paused", "succeeded", "failed", "cancelled")
 ACTIVE_STATUSES = ("queued", "running")
@@ -69,7 +72,7 @@ DispatchTrainFn = Callable[[Path, str, str], tuple[bool, jobs.Job | None, dict[s
 class PipelineExecutors:
     """注入给推进器的执行体集合；dispatch_train 为 None 时跳过远端流水线。"""
 
-    apply_recommend: Callable[[Path, str], dict[str, Any]]
+    apply_recommend: Callable[[Path, str, str], dict[str, Any]]
     start_build: Callable[[Path, str], jobs.Job]
     run_audit: Callable[[Path, str], dict[str, Any]]
     start_train: Callable[[Path, str], jobs.Job]
@@ -212,6 +215,8 @@ def create_pipeline(
     clean_target = target.strip()
     if not clean_target or len(clean_target) > MAX_TARGET_LEN:
         raise FtwError(f"非法的目标名称：{target!r}", code=EXIT_CONFIG)
+    if clean_target.lower() == "local":
+        clean_target = "local"
     current_step, steps = _initial_steps(mode)
     pipeline_id = next_id()
     now = _now()
@@ -551,7 +556,7 @@ def _step_recommend(
     root: Path, record: PipelineRecord, owner: str, executors: PipelineExecutors
 ) -> None:
     with _LeaseHeartbeat(root, record.id, owner):
-        executors.apply_recommend(root, record.project)
+        executors.apply_recommend(root, record.project, record.target)
     steps = _parse_steps(record.steps_json)
     steps["recommend"] = "done"
     _update_claimed(
@@ -712,29 +717,32 @@ def _step_train(
     if record.train_job_id is not None:
         _finish_train_succeeded(root, record, owner, record.train_job_id)
         return
+    if record.target == "local":
+        if not _mark_step_dispatching(root, record, owner, "train"):
+            return
+        with _LeaseHeartbeat(root, record.id, owner):
+            job = executors.start_train(root, record.project)
+        _finish_train_succeeded(root, record, owner, job.id)
+        return
+    dispatch_train = executors.dispatch_train
+    if dispatch_train is None:
+        _update_claimed(
+            root,
+            record.id,
+            owner,
+            {"step_state": "idle", "claim_owner": None, "claim_until": None},
+        )
+        return
     if not _mark_step_dispatching(root, record, owner, "train"):
         return
     with _LeaseHeartbeat(root, record.id, owner):
-        if record.target == "local":
-            job = executors.start_train(root, record.project)
-        else:
-            if executors.dispatch_train is None:
-                _update_claimed(
-                    root,
-                    record.id,
-                    owner,
-                    {"step_state": "idle", "claim_owner": None, "claim_until": None},
-                )
-                return
-            accepted, maybe_job, meta = executors.dispatch_train(
-                root, record.project, record.target
-            )
-            if not accepted:
-                _handle_remote_rejection(root, record, owner, meta)
-                return
-            if maybe_job is None:
-                raise FtwError("远端派发未返回任务 ID", code=EXIT_INTERNAL)
-            job = maybe_job
+        accepted, maybe_job, meta = dispatch_train(root, record.project, record.target)
+        if not accepted:
+            _handle_remote_rejection(root, record, owner, meta)
+            return
+        if maybe_job is None:
+            raise FtwError("远端派发未返回任务 ID", code=EXIT_INTERNAL)
+        job = maybe_job
     _finish_train_succeeded(root, record, owner, job.id)
 
 
@@ -784,10 +792,13 @@ def advance_pipelines(
     candidates = _list_candidates(root, include_remote=include_remote)
     processed = 0
     for candidate_id in candidates:
-        lease_owner = f"{owner}:{uuid.uuid4().hex[:8]}"
-        record = _claim_next(root, candidate_id, lease_owner)
-        if record is None:
-            continue
-        processed += 1
-        _run_claimed_step(root, record, lease_owner, executors)
+        try:
+            lease_owner = f"{owner}:{uuid.uuid4().hex[:8]}"
+            record = _claim_next(root, candidate_id, lease_owner)
+            if record is None:
+                continue
+            processed += 1
+            _run_claimed_step(root, record, lease_owner, executors)
+        except Exception as exc:  # 单条候选故障不得阻塞后续流水线推进
+            logger.warning("pipeline candidate %s advance failed: %s", candidate_id, exc)
     return processed

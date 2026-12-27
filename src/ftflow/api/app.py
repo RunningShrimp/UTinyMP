@@ -238,9 +238,9 @@ def _build_pipeline_executors(executors: planner.Executors) -> pipelines.Pipelin
         return True, jobs.get_job(root, str(result["job_id"])), result
 
     return pipelines.PipelineExecutors(
-        apply_recommend=daemon._apply_recommend_for_pipeline,
+        apply_recommend=daemon.apply_recommend_for_pipeline,
         start_build=_start_build,
-        run_audit=daemon._run_audit_for_pipeline,
+        run_audit=daemon.run_audit_for_pipeline,
         start_train=_start_train,
         dispatch_train=_dispatch_train if executors.dispatch_train is not None else None,
     )

@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 
-from ftflow.core import jobs, lifecycle, pipelines, workspace
+from ftflow.core import audit, generator, hardware, jobs, lifecycle, pipelines, workspace
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -70,7 +73,8 @@ def _make_executors(
     dispatch_train: Any = None,
 ) -> pipelines.PipelineExecutors:
     return pipelines.PipelineExecutors(
-        apply_recommend=apply_recommend or (lambda root, name: {"applied": True}),
+        apply_recommend=apply_recommend
+        or (lambda root, name, target: {"applied": True, "target": target}),
         start_build=start_build or (lambda root, name: _fake_job(root, name, "data.build")),
         run_audit=run_audit or (lambda root, name: {"ok": True, "exit_code": 0}),
         start_train=start_train or (lambda root, name: _fake_job(root, name, "train")),
@@ -249,10 +253,10 @@ def test_cancel_mid_step_is_never_overwritten(tmp_path: Path) -> None:
     entered = threading.Event()
     release = threading.Event()
 
-    def slow_recommend(ws: Path, name: str) -> dict[str, Any]:
+    def slow_recommend(ws: Path, name: str, target: str) -> dict[str, Any]:
         entered.set()
         release.wait(timeout=5)
-        return {"applied": True}
+        return {"applied": True, "target": target}
 
     executors = _make_executors(apply_recommend=slow_recommend)
     thread = threading.Thread(target=pipelines.advance_pipelines, args=(root, executors))
@@ -401,7 +405,7 @@ def test_advance_pipelines_r2_r4_r6_duck_typed_checks_and_remote_skip(tmp_path: 
     (root / "projects" / "demo" / "project.yaml").unlink()
     rec_called = False
 
-    def fail_if_called(ws: Path, name: str) -> dict[str, Any]:
+    def fail_if_called(ws: Path, name: str, target: str) -> dict[str, Any]:
         nonlocal rec_called
         rec_called = True
         return {}
@@ -498,4 +502,156 @@ def test_pipeline_lifecycle_rollback_parity(tmp_path: Path, monkeypatch: Any) ->
     with pytest.raises(OSError, match="rm failed"):
         lifecycle.restore_project(root, trash_id)
     assert pipelines.get_pipeline(root, "demo", pipe.id) is None
+
+
+def test_recommend_step_passes_pipeline_target_both_directions(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    root = _ws(tmp_path)
+    manifest = root / "projects" / "demo" / "project.yaml"
+    seen_targets: list[str] = []
+
+    monkeypatch.setattr(hardware, "profile", lambda target, ws: {"target": target})
+    monkeypatch.setattr(
+        generator,
+        "project_recommendation",
+        lambda proj_dir, prof: SimpleNamespace(
+            choices=["primary"], model_dump=lambda mode="json": {"choices": []}
+        ),
+    )
+    monkeypatch.setattr(generator, "save_recommend_card", lambda ws, name, payload: None)
+
+    def fake_apply_rec(proj_dir: Path, choice: Any, target: str) -> dict[str, Any]:
+        seen_targets.append(target)
+        return {"changes": []}
+
+    monkeypatch.setattr(generator, "apply_recommendation", fake_apply_rec)
+    executors = _make_executors(
+        apply_recommend=daemon.apply_recommend_for_pipeline,
+        dispatch_train=lambda ws, name, target: (True, _fake_job(ws, name, "train"), {}),
+    )
+
+    raw = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    raw["training"]["target"] = "local"
+    manifest.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    p_remote = pipelines.create_pipeline(root, "demo", mode="recommend", target="gpu1")
+    pipelines.advance_pipelines(root, executors, owner="web")
+    assert seen_targets == ["gpu1"]
+    pipelines.cancel_pipeline(root, "demo", p_remote.id)
+
+    raw["training"]["target"] = "gpu1"
+    manifest.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
+    p_local = pipelines.create_pipeline(root, "demo", mode="recommend", target="local")
+    pipelines.advance_pipelines(root, executors, owner="web")
+    assert seen_targets == ["gpu1", "local"]
+    assert p_local.target == "local"
+
+
+def test_create_pipeline_canonicalizes_local_casing(tmp_path: Path) -> None:
+    root = _ws(tmp_path)
+    p1 = pipelines.create_pipeline(root, "demo", mode="build", target="Local")
+    assert p1.target == "local"
+    pipelines.cancel_pipeline(root, "demo", p1.id)
+
+    p2 = pipelines.create_pipeline(root, "demo", mode="build", target="  LOCAL  ")
+    assert p2.target == "local"
+    conn = jobs._connect(root)
+    conn.execute("UPDATE pipelines SET current_step='train' WHERE id=?", (p2.id,))
+    conn.close()
+    started: list[str] = []
+
+    def fake_train(ws: Path, name: str) -> jobs.Job:
+        started.append(name)
+        return _fake_job(ws, name, "train")
+
+    executors = _make_executors(start_train=fake_train, dispatch_train=None)
+    assert pipelines.advance_pipelines(root, executors, owner="daemon") == 1
+    assert started == ["demo"]
+    done = pipelines.get_pipeline(root, "demo", p2.id)
+    assert done is not None
+    assert done.status == "succeeded"
+
+
+def test_step_train_remote_without_dispatcher_skips_mark_dispatching(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    root = _ws(tmp_path)
+    pipe = pipelines.create_pipeline(root, "demo", mode="build", target="gpu1")
+    conn = jobs._connect(root)
+    conn.execute("UPDATE pipelines SET current_step='train' WHERE id=?", (pipe.id,))
+    conn.close()
+    claimed = pipelines._claim_next(root, pipe.id, "owner-1")
+    assert claimed is not None
+    marked = False
+    orig_mark = pipelines._mark_step_dispatching
+
+    def spy_mark(ws: Path, record: pipelines.PipelineRecord, owner: str, step: str) -> bool:
+        nonlocal marked
+        marked = True
+        return orig_mark(ws, record, owner, step)
+
+    monkeypatch.setattr(pipelines, "_mark_step_dispatching", spy_mark)
+    pipelines._step_train(root, claimed, "owner-1", _make_executors(dispatch_train=None))
+    assert marked is False
+    after = pipelines.get_pipeline(root, "demo", pipe.id)
+    assert after is not None
+    assert after.step_state == "idle"
+    assert after.to_dict()["steps"]["train"] == "idle"
+    assert after.claim_owner is None
+    assert after.claim_until is None
+
+
+def test_advance_pipelines_isolates_candidate_error(
+    tmp_path: Path, monkeypatch: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    root = _ws(tmp_path, project="alpha")
+    workspace.new_project(root, "beta", "示例", None)
+    p1 = pipelines.create_pipeline(root, "alpha", mode="build")
+    p2 = pipelines.create_pipeline(root, "beta", mode="build")
+    orig_claim = pipelines._claim_next
+
+    def flaky_claim(ws: Path, candidate_id: str, owner: str) -> pipelines.PipelineRecord | None:
+        if candidate_id == p1.id:
+            raise RuntimeError("corrupt candidate")
+        return orig_claim(ws, candidate_id, owner)
+
+    monkeypatch.setattr(pipelines, "_claim_next", flaky_claim)
+    with caplog.at_level("WARNING"):
+        processed = pipelines.advance_pipelines(root, _make_executors())
+    assert processed == 1
+    assert p1.id in caplog.text
+    after_p1 = pipelines.get_pipeline(root, "alpha", p1.id)
+    after_p2 = pipelines.get_pipeline(root, "beta", p2.id)
+    assert after_p1 is not None and after_p1.status == "queued"
+    assert after_p2 is not None and after_p2.build_job_id is not None
+
+
+def test_run_audit_for_pipeline_uses_unique_temp_file(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    root = _ws(tmp_path)
+    monkeypatch.setattr(audit, "audit_overlaps", lambda proj_dir, require_splits=True: {"ok": True})
+    tmp_names: list[str] = []
+    orig_replace = os.replace
+
+    def spy_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        tmp_names.append(Path(src).name)
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", spy_replace)
+    daemon.run_audit_for_pipeline(root, "demo")
+    daemon.run_audit_for_pipeline(root, "demo")
+    assert len(tmp_names) == 2
+    assert tmp_names[0] != tmp_names[1]
+    prefix = f".leakage.{os.getpid()}."
+    assert all(name.startswith(prefix) and name.endswith(".tmp") for name in tmp_names)
+
+    def boom_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", boom_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        daemon.run_audit_for_pipeline(root, "demo")
+    reports_dir = root / "projects" / "demo" / "reports"
+    assert list(reports_dir.glob(".leakage.*.tmp")) == []
 

@@ -72,6 +72,8 @@ class PipelineCreateRequest(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("target 不能为空白")
+        if cleaned.lower() == "local":
+            return "local"
         return cleaned
 
 

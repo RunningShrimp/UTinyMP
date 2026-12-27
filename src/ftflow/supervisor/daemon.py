@@ -17,6 +17,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -301,9 +302,9 @@ def _wait_or_stop(seconds: float) -> None:
         time.sleep(TICK_S)
 
 
-def _apply_recommend_for_pipeline(root: Path, project: str) -> dict[str, Any]:
+def apply_recommend_for_pipeline(root: Path, project: str, target: str) -> dict[str, Any]:
     proj_dir = root / "projects" / project
-    chosen = generator.recommend_target(proj_dir, None)
+    chosen = generator.recommend_target(proj_dir, target)
     profile = hardware.profile(chosen, root)
     recommendation = generator.project_recommendation(proj_dir, profile)
     if not recommendation.choices:
@@ -340,14 +341,18 @@ def _start_build_for_pipeline(root: Path, project: str) -> jobs.Job:
     return service.start_detached(root, project, kind, command, argv=argv)
 
 
-def _run_audit_for_pipeline(root: Path, project: str) -> dict[str, Any]:
+def run_audit_for_pipeline(root: Path, project: str) -> dict[str, Any]:
     proj_dir = root / "projects" / project
     report = audit.audit_overlaps(proj_dir, require_splits=True)
     leakage_path = proj_dir / "reports" / "leakage.json"
     leakage_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = leakage_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_path, leakage_path)
+    tmp_path = leakage_path.parent / f".leakage.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, leakage_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return report
 
 
@@ -360,9 +365,9 @@ def _start_train_for_pipeline(root: Path, project: str) -> jobs.Job:
 def _local_pipeline_executors() -> pipelines.PipelineExecutors:
     """daemon 仅注入本地执行体（dispatch_train=None），远端流水线留给 ftflow web。"""
     return pipelines.PipelineExecutors(
-        apply_recommend=_apply_recommend_for_pipeline,
+        apply_recommend=apply_recommend_for_pipeline,
         start_build=_start_build_for_pipeline,
-        run_audit=_run_audit_for_pipeline,
+        run_audit=run_audit_for_pipeline,
         start_train=_start_train_for_pipeline,
         dispatch_train=None,
     )
