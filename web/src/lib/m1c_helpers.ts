@@ -215,7 +215,8 @@ function checkFloatRange(
   return null;
 }
 
-function hasControlChar(value: string): boolean {
+/** 检查字符串是否包含 ASCII 控制字符（< 0x20 或 0x7f）。 */
+export function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) return true;
@@ -223,12 +224,24 @@ function hasControlChar(value: string): boolean {
   return false;
 }
 
+function isSafeHubId(modelId: string): boolean {
+  if (!modelId || hasControlChars(modelId) || /\s/.test(modelId)) return false;
+  if (modelId.includes("\\") || modelId.startsWith("/") || modelId.startsWith("~")) return false;
+  return !modelId.split("/").includes("..");
+}
+
 function checkModelFields(draft: ConfigDraftInput): string | null {
   if (draft.model_id !== undefined && draft.model_id !== null) {
-    if (hasControlChar(draft.model_id)) return "model_id 不能包含控制字符";
-    const trimmed = draft.model_id.trim();
-    if (!trimmed || trimmed.length > MAX_MODEL_ID_LEN) {
+    if (hasControlChars(draft.model_id)) return "model_id 不能包含控制字符";
+    if (draft.model_id.length > MAX_MODEL_ID_LEN) {
       return `model_id 长度必须在 1 到 ${MAX_MODEL_ID_LEN} 个字符之间`;
+    }
+    const trimmed = draft.model_id.trim();
+    if (trimmed.length < 1) {
+      return `model_id 长度必须在 1 到 ${MAX_MODEL_ID_LEN} 个字符之间`;
+    }
+    if (draft.model_source !== "local" && !isSafeHubId(trimmed)) {
+      return `非法的 Hub model_id：${trimmed}`;
     }
   }
   if (

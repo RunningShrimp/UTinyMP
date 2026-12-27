@@ -1,4 +1,5 @@
 import type { Point } from "./chart";
+import type { DataTemplateFormat } from "./m1c_helpers";
 
 export const BASE = "/api";
 
@@ -2515,25 +2516,56 @@ export async function previewUploadedSheet(
   return parseUploadPreview(body, uploadId, 0);
 }
 
-export type DataTemplateFormat = "csv" | "jsonl" | "xlsx";
+export type { DataTemplateFormat };
+
+const BLOB_REVOKE_DELAY_MS = 1000;
+
+function isSafeDownloadFilename(name: string): boolean {
+  if (!name || name === "." || name === "..") return false;
+  if (
+    name.includes("/") ||
+    name.includes("\\") ||
+    name.includes('"') ||
+    name.includes("'") ||
+    name.includes("..")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < name.length; i += 1) {
+    const code = name.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+function parsePlainFilename(header: string): string | null {
+  const match = header.match(/(?:^|;)[ \t]*filename[ \t]*=[ \t]*/i);
+  if (!match || match.index === undefined) return null;
+  const rest = header.slice(match.index + match[0].length);
+  if (rest.startsWith('"')) {
+    const quoted = rest.match(/^"([^"]*)"[ \t]*(?:;|$)/);
+    if (!quoted) return null;
+    return isSafeDownloadFilename(quoted[1]) ? quoted[1] : null;
+  }
+  const semi = rest.indexOf(";");
+  const raw = (semi === -1 ? rest : rest.slice(0, semi)).replace(/[ \t]+$/, "");
+  if (raw.includes('"') || raw.includes("'")) return null;
+  return isSafeDownloadFilename(raw) ? raw : null;
+}
 
 function parseContentDispositionFilename(header: string | null, fallback: string): string {
   if (!header) return fallback;
-  const utf8Match = header.match(/filename\*=UTF-8''([^;\s]+)/i);
-  if (utf8Match?.[1]) {
+  const utf8Match = header.match(/(?:^|;)[ \t]*filename\*[ \t]*=[ \t]*UTF-8''([^;]*)/i);
+  if (utf8Match) {
+    const encoded = utf8Match[1].replace(/[ \t]+$/, "");
     try {
-      const decoded = decodeURIComponent(utf8Match[1]).trim();
-      if (decoded && !decoded.includes("/") && !decoded.includes("\\") && !decoded.includes("..")) {
-        return decoded;
-      }
+      const decoded = decodeURIComponent(encoded);
+      return isSafeDownloadFilename(decoded) ? decoded : fallback;
     } catch {
       return fallback;
     }
   }
-  const plainMatch = header.match(/filename="?([^";\r\n]+)"?/i);
-  const raw = plainMatch?.[1]?.trim();
-  if (!raw || raw.includes("/") || raw.includes("\\") || raw.includes("..")) return fallback;
-  return raw;
+  return parsePlainFilename(header) ?? fallback;
 }
 
 /** 鉴权下载数据模板（GET /api/data/templates/{fmt}）：fetch → Blob URL → 触发下载 → 释放 URL。 */
@@ -2557,12 +2589,12 @@ export async function downloadDataTemplate(
   anchor.href = objectUrl;
   anchor.download = filename;
   anchor.rel = "noopener";
-  document.body.appendChild(anchor);
   try {
+    document.body.appendChild(anchor);
     anchor.click();
   } finally {
-    anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    if (anchor.parentNode) anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), BLOB_REVOKE_DELAY_MS);
   }
   return filename;
 }

@@ -9,6 +9,7 @@ import {
   previewUploadedSheet,
   uploadDataFile,
   type CreateProjectMethod,
+  type DataReadiness,
   type DataTemplateFormat,
   type ImportUploadedDataResult,
   type UploadDataResult,
@@ -18,6 +19,7 @@ import { formatBytes, suggestSlugFromDisplayName } from "../lib/m1b_helpers";
 import {
   asImportFormat,
   hasAllowedUploadExtension,
+  hasControlChars,
   readinessBadge,
   templateFormats,
 } from "../lib/m1c_helpers";
@@ -50,12 +52,25 @@ function assertNever(value: never): never {
   throw new Error(`未处理的向导步骤：${String(value)}`);
 }
 
-function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
+function renderReadinessBanner(
+  readiness: DataReadiness | null,
+  context: "preview" | "done",
+) {
+  if (!readiness) return null;
+  const badge = readinessBadge(readiness);
+  return (
+    <div
+      className={`m1c-readiness-banner ${badge.cssClass}`}
+      role="status"
+      aria-label={context === "preview" ? "预览数据就绪度" : "导入数据就绪度"}
+    >
+      <span className={`badge ${badge.cssClass}`}>{badge.label}</span>
+      <div className="m1c-readiness-text">
+        <strong>{readiness.message}</strong>
+        {readiness.advice ? <span className="muted small">{readiness.advice}</span> : null}
+      </div>
+    </div>
+  );
 }
 
 function formatPreviewCell(value: unknown): string {
@@ -240,6 +255,7 @@ export function NewProjectModal({
     }
     sheetEpochRef.current += 1;
     const uploadEpoch = sheetEpochRef.current;
+    setSheetLoading(false);
     setUploading(true);
     try {
       const result = await uploadDataFile(activeProject, token, file);
@@ -292,7 +308,6 @@ export function NewProjectModal({
   async function handleDownloadTemplate(fmt: DataTemplateFormat): Promise<void> {
     if (downloadingFmt !== null) return;
     setDownloadingFmt(fmt);
-    setUploadError(null);
     try {
       await downloadDataTemplate(fmt, token);
     } catch (caught) {
@@ -606,8 +621,6 @@ export function NewProjectModal({
       preview !== null &&
       !uploadBusy &&
       (isChat || (promptCol.trim() !== "" && responseCol.trim() !== ""));
-    const previewReadiness = preview?.readiness ?? null;
-    const previewBadge = previewReadiness ? readinessBadge(previewReadiness) : null;
 
     return (
       <>
@@ -745,17 +758,7 @@ export function NewProjectModal({
                 </div>
               ) : null}
 
-              {previewReadiness && previewBadge ? (
-                <div className={`m1c-readiness-banner ${previewBadge.cssClass}`}>
-                  <span className={`badge ${previewBadge.cssClass}`}>{previewBadge.label}</span>
-                  <div className="m1c-readiness-text">
-                    <strong>{previewReadiness.message}</strong>
-                    {previewReadiness.advice ? (
-                      <span className="muted small">{previewReadiness.advice}</span>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
+              {renderReadinessBanner(preview.readiness, "preview")}
 
               {preview.warnings.length > 0 ? (
                 <div className="notice">
@@ -928,8 +931,6 @@ export function NewProjectModal({
   }
 
   function renderDoneStep() {
-    const readiness = importResult?.readiness ?? null;
-    const badge = readiness ? readinessBadge(readiness) : null;
     return (
       <>
         <div className="modal-body">
@@ -947,15 +948,7 @@ export function NewProjectModal({
               成功导入{" "}
               {importResult?.rows ?? 0} 条训练样本
             </h4>
-            {readiness && badge ? (
-              <div className={`m1c-readiness-banner ${badge.cssClass}`}>
-                <span className={`badge ${badge.cssClass}`}>{badge.label}</span>
-                <div className="m1c-readiness-text">
-                  <strong>{readiness.message}</strong>
-                  {readiness.advice ? <span className="muted small">{readiness.advice}</span> : null}
-                </div>
-              </div>
-            ) : null}
+            {renderReadinessBanner(importResult?.readiness ?? null, "done")}
             <dl className="kv">
               <dt>导入条数</dt>
               <dd className="mono">{importResult?.rows ?? 0} 条</dd>
