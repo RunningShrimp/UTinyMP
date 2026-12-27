@@ -529,3 +529,375 @@ def test_stop_job_triggers_podman_stop_for_named_container(
     monkeypatch.setattr(service.subprocess, "run", fake_run)
     service.stop_job(tmp_path, "job-podman")
     assert any(cmd[:2] == ["podman", "stop"] and "ftflow-job-podman" in cmd for cmd in seen)
+
+
+# ---------------------------------------------------------------------------
+# M3-A Task 1：vram 指纹、只读 /health、GPU 互斥锁、run_dir 与增量遥测
+# ---------------------------------------------------------------------------
+
+
+def test_build_hash_tracks_sibling_vram_module(tmp_path: Path) -> None:
+    """build_hash 覆盖同级 core/vram.py；缺失时仍保持确定性。"""
+    agent_dir = tmp_path / "pkg" / "agent"
+    agent_dir.mkdir(parents=True)
+    (agent_dir / "service.py").write_text("x = 1\n", encoding="utf-8")
+    without_vram = service.build_hash(agent_dir)
+    assert without_vram == service.build_hash(agent_dir)
+
+    core_dir = tmp_path / "pkg" / "core"
+    core_dir.mkdir(parents=True)
+    vram_file = core_dir / "vram.py"
+    vram_file.write_text("SAMPLE = 1\n", encoding="utf-8")
+    with_vram_1 = service.build_hash(agent_dir)
+    assert with_vram_1 != without_vram
+
+    vram_file.write_text("SAMPLE = 2\n", encoding="utf-8")
+    with_vram_2 = service.build_hash(agent_dir)
+    assert with_vram_2 != with_vram_1
+
+
+def test_health_includes_build_and_readonly_running_jobs(
+    agent_server: tuple[int, str], tmp_path: Path
+) -> None:
+    """GET /health 含 build 与只读 running_jobs，绝不改写 jobs/*.json。"""
+    port, token = agent_server
+    expected_build = service.build_hash(Path(service.__file__).resolve().parents[0])
+    jobs_dir = tmp_path / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    stale_job = jobs_dir / "job-stale.json"
+    stale_content = json.dumps({
+        "id": "job-stale",
+        "kind": "train",
+        "workdir": str(tmp_path),
+        "command": ["true"],
+        "artifacts": [],
+        "pid": 999999,
+        "status": "running",
+        "exit_code": None,
+        "started_at": "2026-12-27T00:00:00+0000",
+        "finished_at": None,
+    })
+    stale_job.write_text(stale_content, encoding="utf-8")
+    (jobs_dir / "job-corrupt.json").write_text("{not-json", encoding="utf-8")
+    old_mtime = stale_job.stat().st_mtime - 60
+    os.utime(stale_job, (old_mtime, old_mtime))
+    before_mtime_ns = stale_job.stat().st_mtime_ns
+
+    code, health = _call(port, "/health")
+    assert code == 200
+    assert health["build"] == expected_build
+    assert health["running_jobs"] == 0
+    assert service.status_payload(tmp_path)["running_jobs"] == 0
+    assert stale_job.stat().st_mtime_ns == before_mtime_ns
+    assert stale_job.read_text(encoding="utf-8") == stale_content
+
+    code, _ = _call(port, "/jobs", {
+        "id": "job-live",
+        "command": [sys.executable, "-c", "import time; time.sleep(30)"],
+        "workdir": str(tmp_path),
+    }, token=token)
+    assert code == 202
+    assert _call(port, "/health")[1]["running_jobs"] == 1
+    assert service.status_payload(tmp_path)["running_jobs"] == 1
+    assert _call(port, "/jobs/job-live/stop", {}, token=token)[0] == 200
+    assert _call(port, "/health")[1]["running_jobs"] == 0
+    assert service.status_payload(tmp_path)["running_jobs"] == 0
+    assert stale_job.stat().st_mtime_ns == before_mtime_ns
+
+
+def test_start_job_gpu_lock_conflict_preserves_log_and_survives_restart(tmp_path: Path) -> None:
+    """gpu.lock 在截断日志前抢占，409/code=17，且经 pass_fds 跨越 agent 退出。"""
+    import fcntl
+    import signal
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(ftflow.__file__).resolve().parents[1])
+    agent = subprocess.Popen(
+        [sys.executable, "-m", "ftflow.agent.service", "--state", str(tmp_path),
+         "--serve", "--port", "0"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
+    )
+    state_file = tmp_path / "agent.json"
+    token_file = tmp_path / "agent.token"
+    child_pid = 0
+    try:
+        assert _wait_for(lambda: state_file.is_file() and token_file.is_file())
+        port = int(json.loads(state_file.read_text(encoding="utf-8"))["port"])
+        token = token_file.read_text(encoding="utf-8").strip()
+        existing_log = tmp_path / "jobs" / "job-b.log"
+        existing_log.parent.mkdir(parents=True, exist_ok=True)
+        existing_log.write_bytes(b"KEEP_ME")
+
+        code, job_a = _call(port, "/jobs", {
+            "id": "job-a",
+            "command": [sys.executable, "-c", "import time; time.sleep(60)"],
+            "workdir": str(tmp_path),
+        }, token=token)
+        assert code == 202
+        child_pid = int(job_a["pid"])
+
+        # 冲突返回 409 / code=17 / blocking_job_id 且不截断既有日志文件。
+        code, conflict = _call(port, "/jobs", {
+            "id": "job-b",
+            "command": [sys.executable, "-c", "print('should-not-run')"],
+            "workdir": str(tmp_path),
+        }, token=token)
+        assert code == 409
+        assert conflict["code"] == 17
+        assert conflict["blocking_job_id"] == "job-a"
+        assert existing_log.read_bytes() == b"KEEP_ME"
+
+        # gpu.owner 不可读时 blocking_job_id 默认为 ""。
+        owner_file = tmp_path / "locks" / "gpu.owner"
+        assert owner_file.is_file()
+        saved_owner = owner_file.read_text(encoding="utf-8")
+        owner_file.write_text("{corrupt", encoding="utf-8")
+        with pytest.raises(service.GpuBusyError) as exc_info:
+            service.start_job(tmp_path, {
+                "id": "job-c",
+                "command": [sys.executable, "-c", "pass"],
+                "workdir": str(tmp_path),
+            })
+        assert exc_info.value.blocking_job_id == ""
+        assert existing_log.read_bytes() == b"KEEP_ME"
+        owner_file.write_text(saved_owner, encoding="utf-8")
+
+        # exclusive_gpu=False 可绕过锁。
+        code, job_no_gpu = _call(port, "/jobs", {
+            "id": "job-cpu",
+            "command": [sys.executable, "-c", "print('ok')"],
+            "workdir": str(tmp_path),
+            "exclusive_gpu": False,
+        }, token=token)
+        assert code == 202 and job_no_gpu["id"] == "job-cpu"
+        assert _wait_for(
+            lambda: _call(port, "/jobs/job-cpu", token=token)[1].get("status") == "succeeded"
+        )
+
+        # agent 收到 SIGTERM 退出后，子进程仍经 pass_fds 持有 gpu.lock 且 gpu.owner 保留。
+        agent.terminate()
+        agent.wait(timeout=10)
+        assert owner_file.is_file()
+        assert json.loads(owner_file.read_text(encoding="utf-8"))["job_id"] == "job-a"
+        lock_file = tmp_path / "locks" / "gpu.lock"
+        fd = os.open(lock_file, os.O_RDWR)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+        assert service._JOB_LOCK_FDS == {}
+    finally:
+        if agent.poll() is None:
+            agent.terminate()
+            agent.wait(timeout=10)
+        if child_pid > 0:
+            try:
+                os.killpg(child_pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def test_start_job_persists_validated_run_dir_and_rejects_segment_symlink(tmp_path: Path) -> None:
+    """start_job 持久化校验后的相对 run_dir，拒绝绝对路径/越界/中间或叶子 symlink。"""
+    workdir = tmp_path / "run"
+    workdir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "vram.json").write_text(json.dumps({"peak_mib": 9999}), encoding="utf-8")
+    (workdir / "sym_exp").symlink_to(outside)
+
+    valid = service.start_job(tmp_path, {
+        "id": "job-rd-ok",
+        "command": [sys.executable, "-c", "pass"],
+        "workdir": str(workdir),
+        "run_dir": "experiments/exp-001",
+        "exclusive_gpu": False,
+    })
+    assert valid["run_dir"] == "experiments/exp-001"
+    assert service.read_job(tmp_path, "job-rd-ok")["run_dir"] == "experiments/exp-001"
+
+    for idx, bad_run in enumerate([
+        "",
+        str(outside),
+        "../outside",
+        "sym_exp",
+        "sym_exp/nested",
+    ]):
+        job = service.start_job(tmp_path, {
+            "id": f"job-rd-bad-{idx}",
+            "command": [sys.executable, "-c", "pass"],
+            "workdir": str(workdir),
+            "run_dir": bad_run,
+            "exclusive_gpu": False,
+        })
+        assert job["run_dir"] == ""
+        assert service.read_job(tmp_path, f"job-rd-bad-{idx}")["run_dir"] == ""
+
+    # 运行后将 run_dir 中间段替换为 symlink：遥测不得泄漏外部文件。
+    exp_dir = workdir / "experiments"
+    exp_dir.mkdir(parents=True, exist_ok=True)
+    # 先确保之前没有残留内容，替换为 symlink。
+    import shutil
+    shutil.rmtree(exp_dir)
+    exp_dir.symlink_to(outside)
+    telemetry = service.job_telemetry(tmp_path, "job-rd-ok")
+    assert telemetry["vram"] is None
+    assert telemetry["vram_samples"]["text"] == ""
+
+    # log_path 本身为 symlink 时拒绝启动写入，且 read_log_chunk 返回空。
+    secret_log = outside / "secret.log"
+    secret_log.write_text("secret", encoding="utf-8")
+    log_link = tmp_path / "jobs" / "job-log-sym.log"
+    log_link.parent.mkdir(parents=True, exist_ok=True)
+    log_link.symlink_to(secret_log)
+    with pytest.raises(ValueError):
+        service.start_job(tmp_path, {
+            "id": "job-log-sym",
+            "command": [sys.executable, "-c", "pass"],
+            "workdir": str(workdir),
+            "exclusive_gpu": False,
+        })
+    assert service.read_log_chunk(tmp_path, "job-log-sym")["text"] == ""
+
+
+def test_log_offset_utf8_trim_min_clamp_and_truncation_reset(
+    agent_server: tuple[int, str], tmp_path: Path
+) -> None:
+    """/log?offset=&max_bytes= 遵守 UTF-8 字符边界、1..LOG_TAIL_LIMIT 限幅与截断重置。"""
+    port, token = agent_server
+    code, _ = _call(port, "/jobs", {
+        "id": "job-utf8",
+        "command": [sys.executable, "-c", "pass"],
+        "workdir": str(tmp_path),
+        "exclusive_gpu": False,
+    }, token=token)
+    assert code == 202
+    assert _wait_for(
+        lambda: _call(port, "/jobs/job-utf8", token=token)[1].get("status") == "succeeded"
+    )
+    log_path = tmp_path / "jobs" / "job-utf8.log"
+    log_path.write_bytes("你好世界".encode())  # 12 bytes
+
+    code, chunk = _call(port, "/jobs/job-utf8/log?offset=0&max_bytes=4", token=token)
+    assert code == 200
+    assert chunk["text"] == "你"
+    assert chunk["log"] == "你"
+    assert chunk["next_offset"] == 3
+    assert chunk["size"] == 12
+    assert chunk["truncated"] is False
+
+    code, rest = _call(port, "/jobs/job-utf8/log?offset=3&max_bytes=10", token=token)
+    assert code == 200
+    assert rest["text"] == "好世界"
+    assert rest["next_offset"] == 12
+
+    # 兼容旧协议：不带 offset 时仅返回 {"log": str}。
+    code, legacy = _call(port, "/jobs/job-utf8/log?tail=6", token=token)
+    assert code == 200
+    assert set(legacy.keys()) == {"log"}
+
+    # max_bytes=0 被钳制到 >=1（ASCII 单字节推进不死循环）。
+    log_path.write_bytes(b"abcd")
+    clamped = service.read_log_chunk(tmp_path, "job-utf8", offset=0, max_bytes=0)
+    assert clamped["text"] == "a" and clamped["next_offset"] == 1
+    code, clamped_http = _call(port, "/jobs/job-utf8/log?offset=0&max_bytes=0", token=token)
+    assert code == 200 and clamped_http["text"] == "a" and clamped_http["next_offset"] == 1
+
+    # 文件被截断后（size < offset），返回 truncated=True 并从 0 重读。
+    log_path.write_bytes(b"ok")
+    reset = service.read_log_chunk(tmp_path, "job-utf8", offset=10, max_bytes=100)
+    assert reset["truncated"] is True
+    assert reset["text"] == "ok"
+    assert reset["next_offset"] == 2
+    assert reset["size"] == 2
+
+
+def test_telemetry_jsonl_line_trim_oversized_line_and_bad_vram_json(
+    agent_server: tuple[int, str], tmp_path: Path
+) -> None:
+    """/telemetry 按行裁剪 JSONL、标记超长单行、容错坏/超大 vram.json 并防 symlink。"""
+    port, token = agent_server
+    workdir = tmp_path / "work"
+    run_rel = "experiments/exp-001"
+    run_dir = workdir / run_rel
+    run_dir.mkdir(parents=True)
+    code, _ = _call(port, "/jobs", {
+        "id": "job-tel",
+        "command": [sys.executable, "-c", "pass"],
+        "workdir": str(workdir),
+        "run_dir": run_rel,
+        "exclusive_gpu": False,
+    }, token=token)
+    assert code == 202
+    assert _wait_for(
+        lambda: _call(port, "/jobs/job-tel", token=token)[1].get("status") == "succeeded"
+    )
+
+    assert _call(port, "/jobs/job-tel/telemetry")[0] == 401
+    assert _call(port, "/jobs/missing/telemetry", token=token)[0] == 404
+
+    line1 = json.dumps({"t": 1.0, "mib": 100}) + "\n"
+    line2 = json.dumps({"t": 2.0, "mib": 200000}) + "\n"
+    samples_path = run_dir / "vram_samples.jsonl"
+    samples_path.write_text(line1 + line2, encoding="utf-8")
+    vram_path = run_dir / "vram.json"
+    vram_path.write_text(json.dumps({"peak_mib": 200000}), encoding="utf-8")
+
+    # 切在 line2 中间：只返 line1，绝不输出半行 JSON。
+    cut = len(line1.encode("utf-8")) + 5
+    code, tel = _call(
+        port,
+        f"/jobs/job-tel/telemetry?log_offset=0&vram_offset=0&max_bytes={cut}",
+        token=token,
+    )
+    assert code == 200
+    assert tel["vram"]["peak_mib"] == 200000
+    assert tel["vram_samples"]["text"] == line1
+    assert tel["vram_samples"]["next_offset"] == len(line1.encode("utf-8"))
+
+    # 单行超出 max_bytes（块内无换行）：空 text、游标不动、line_too_long=True。
+    start_l2 = len(line1.encode("utf-8"))
+    code, tel_long = _call(
+        port,
+        f"/jobs/job-tel/telemetry?vram_offset={start_l2}&max_bytes=5",
+        token=token,
+    )
+    assert code == 200
+    assert tel_long["vram_samples"]["text"] == ""
+    assert tel_long["vram_samples"]["next_offset"] == start_l2
+    assert tel_long["vram_samples"].get("line_too_long") is True
+
+    # vram.json 损坏或超 65536 字节 -> vram=None（容忍非原子写入）。
+    vram_path.write_text("{truncated", encoding="utf-8")
+    assert _call(port, "/jobs/job-tel/telemetry", token=token)[1]["vram"] is None
+    vram_path.write_bytes(b"{" + b"a" * (service.VRAM_JSON_MAX_BYTES + 10) + b"}")
+    assert _call(port, "/jobs/job-tel/telemetry", token=token)[1]["vram"] is None
+
+    # 叶子文件被替换为 symlink 指向外部秘密 -> 不泄漏。
+    outside_secret = tmp_path / "outside_secret.json"
+    outside_secret.write_text(json.dumps({"peak_mib": 7777}), encoding="utf-8")
+    vram_path.unlink()
+    vram_path.symlink_to(outside_secret)
+    samples_path.unlink()
+    samples_path.symlink_to(outside_secret)
+    code, tel_sym = _call(port, "/jobs/job-tel/telemetry", token=token)
+    assert code == 200
+    assert tel_sym["vram"] is None
+    assert tel_sym["vram_samples"]["text"] == ""
+
+    # max_bytes=0 在 /telemetry 同样被限幅 >= 1。
+    samples_path.unlink()
+    samples_path.write_bytes(b'{"t":1,"mib":1}\n')
+    code, tel_zero = _call(port, "/jobs/job-tel/telemetry?max_bytes=0", token=token)
+    assert code == 200
+    assert tel_zero["vram_samples"]["next_offset"] == 0
+    assert tel_zero["vram_samples"].get("line_too_long") is True
+
+    # 文件尾半行（无换行且小于 max_bytes）：不输出残缺 JSON 且游标不动。
+    samples_path.write_bytes(b'{"t":1,"mib":')
+    code, tel_eof_partial = _call(port, "/jobs/job-tel/telemetry?max_bytes=100", token=token)
+    assert code == 200
+    assert tel_eof_partial["vram_samples"]["text"] == ""
+    assert tel_eof_partial["vram_samples"]["next_offset"] == 0
+    assert tel_eof_partial["vram_samples"].get("line_too_long") is not True
