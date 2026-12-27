@@ -144,16 +144,23 @@ function emptyBootstrap(alias: string | null = null): BootstrapState {
 
 function suggestAliasFromHost(host: string): string {
   const firstLabel = host.trim().split(".")[0] ?? "";
-  const cleaned = firstLabel.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+/, "");
+  const cleaned = firstLabel.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[._-]+/, "");
   const candidate = cleaned.slice(0, 32);
   return validateAlias(candidate) ?? "gpu-node";
+}
+
+function omitAliasKey<T>(map: Record<string, T>, alias: string): Record<string, T> {
+  if (!Object.prototype.hasOwnProperty.call(map, alias)) return map;
+  const next = { ...map };
+  delete next[alias];
+  return next;
 }
 
 function buildAddPayload(
   form: TargetFormState,
 ): { alias: string; host: string; user: string; port: number; key?: string } | { error: string } {
   const alias = validateAlias(form.alias);
-  if (!alias) return { error: "别名仅支持字母、数字、下划线开头，长度 1-64，可含 ._-。" };
+  if (!alias) return { error: "别名仅支持字母或数字开头，长度 1-32，可含 ._-。" };
   const host = form.host.trim();
   if (!host) return { error: "请填写主机地址或 IP。" };
   const user = form.user.trim();
@@ -228,13 +235,15 @@ function handleTargetError(
   ctx.core.setBanner({ kind: "error", text });
 }
 
-async function runLoadOverview(ctx: ActionCtx, silent = false): Promise<void> {
+async function runLoadOverview(ctx: ActionCtx, silent = false): Promise<boolean> {
   if (!silent) ctx.core.setLoading(true);
   try {
     const overview = await fetchTargetsOverview(ctx.token);
     ctx.core.setOverview(overview);
+    return true;
   } catch (caught) {
     handleTargetError(ctx, caught, null, null);
+    return false;
   } finally {
     if (!silent) ctx.core.setLoading(false);
   }
@@ -282,14 +291,16 @@ async function runAddTarget(ctx: ActionCtx): Promise<void> {
     if (!added.hasKey) {
       ctx.wizard.setBootstrap(emptyBootstrap(added.alias));
     }
-    await runLoadOverview(ctx, true);
+    const refreshed = await runLoadOverview(ctx, true);
     await ctx.onTargetsChanged();
-    ctx.core.setBanner({
-      kind: "ok",
-      text: added.hasKey
-        ? `已登记 ${added.alias}，可点击测试确认连通与硬件。`
-        : `已登记 ${added.alias}，下一步可填写一次性密码完成免密引导。`,
-    });
+    if (refreshed) {
+      ctx.core.setBanner({
+        kind: "ok",
+        text: added.hasKey
+          ? `已登记 ${added.alias}，可点击测试确认连通与硬件。`
+          : `已登记 ${added.alias}，下一步可填写一次性密码完成免密引导。`,
+      });
+    }
   } catch (caught) {
     handleTargetError(ctx, caught, payload.alias, null);
   } finally {
@@ -307,9 +318,11 @@ async function runTestTarget(ctx: ActionCtx, alias: string, acceptNew: boolean):
     if (acceptNew) {
       ctx.wizard.setConfirmedAliases((prev) => ({ ...prev, [alias]: true }));
     }
-    await runLoadOverview(ctx, true);
+    const refreshed = await runLoadOverview(ctx, true);
     await ctx.onTargetsChanged();
-    ctx.core.setBanner({ kind: "ok", text: `${alias} 探测完成，硬件与容器状态已刷新。` });
+    if (refreshed) {
+      ctx.core.setBanner({ kind: "ok", text: `${alias} 探测完成，硬件与容器状态已刷新。` });
+    }
   } catch (caught) {
     handleTargetError(ctx, caught, alias, "test");
   } finally {
@@ -351,6 +364,7 @@ async function runDeployTarget(
   ctx.core.setBusy(`deploy:${alias}`);
   ctx.core.setBanner(null);
   ctx.wizard.setHostKeyAlert(null);
+  ctx.wizard.setDeployConfirm(null);
   try {
     const result = await deployTarget(ctx.token, alias, {
       python: null,
@@ -358,10 +372,11 @@ async function runDeployTarget(
       force: false,
       confirmWithRunningJobs: confirmRunning,
     });
-    ctx.wizard.setDeployConfirm(null);
-    await runLoadOverview(ctx, true);
+    const refreshed = await runLoadOverview(ctx, true);
     await ctx.onTargetsChanged();
-    ctx.core.setBanner({ kind: "ok", text: formatDeployMessage(alias, result) });
+    if (refreshed) {
+      ctx.core.setBanner({ kind: "ok", text: formatDeployMessage(alias, result) });
+    }
   } catch (caught) {
     handleTargetError(ctx, caught, alias, "deploy");
   } finally {
@@ -375,14 +390,20 @@ async function runRemoveTarget(ctx: ActionCtx, alias: string): Promise<void> {
   try {
     await removeTarget(ctx.token, alias);
     ctx.wizard.setConfirmRemoveAlias(null);
+    ctx.wizard.setConfirmedAliases((prev) => omitAliasKey(prev, alias));
+    ctx.core.setStatusByAlias((prev) => omitAliasKey(prev, alias));
+    ctx.wizard.setHostKeyAlert((prev) => (prev?.alias === alias ? null : prev));
+    ctx.wizard.setDeployConfirm((prev) => (prev?.alias === alias ? null : prev));
     if (ctx.wizard.bootstrap.alias === alias) {
       ctx.wizard.setBootstrap(emptyBootstrap(null));
     }
     if (ctx.core.selectedStatusAlias === alias) ctx.core.setSelectedStatusAlias(null);
     if (ctx.core.probe?.alias === alias) ctx.core.setProbe(null);
-    await runLoadOverview(ctx, true);
+    const refreshed = await runLoadOverview(ctx, true);
     await ctx.onTargetsChanged();
-    ctx.core.setBanner({ kind: "info", text: `已移除 ${alias}（远端 agent 不会被自动停止）。` });
+    if (refreshed) {
+      ctx.core.setBanner({ kind: "info", text: `已移除 ${alias}（远端 agent 不会被自动停止）。` });
+    }
   } catch (caught) {
     handleTargetError(ctx, caught, alias, null);
   } finally {
@@ -413,10 +434,12 @@ async function runBootstrapKey(ctx: ActionCtx, target: Target): Promise<void> {
     });
     ctx.wizard.setConfirmedAliases((prev) => ({ ...prev, [target.alias]: true }));
     ctx.wizard.setBootstrap(emptyBootstrap(null));
-    await runLoadOverview(ctx, true);
+    const refreshed = await runLoadOverview(ctx, true);
     await ctx.onTargetsChanged();
-    const fpText = result.fingerprint ? `（指纹已钉住：${result.fingerprint}）` : "";
-    ctx.core.setBanner({ kind: "ok", text: `${target.alias} 已完成免密公钥引导${fpText}。` });
+    if (refreshed) {
+      const fpText = result.fingerprint ? `（指纹已钉住：${result.fingerprint}）` : "";
+      ctx.core.setBanner({ kind: "ok", text: `${target.alias} 已完成免密公钥引导${fpText}。` });
+    }
   } catch (caught) {
     handleTargetError(ctx, caught, target.alias, "bootstrap");
   } finally {
@@ -694,6 +717,8 @@ function HostKeyAlert({
       </section>
     );
   }
+  const confirmLabel =
+    alert.source === "status" || alert.source === "deploy" ? "确认指纹并验证" : "确认指纹并重试";
   return (
     <section className="cloud-m3a-alert-warn notice" role="alert">
       <div className="cloud-m3a-title">
@@ -706,7 +731,7 @@ function HostKeyAlert({
       </p>
       <div className="cloud-m3a-actions">
         <button type="button" onClick={onConfirm} disabled={busy}>
-          确认指纹并重试
+          {confirmLabel}
         </button>
       </div>
     </section>
@@ -857,9 +882,9 @@ function BootstrapKeyCard(props: BootstrapKeyCardProps) {
         <BootstrapPasswordForm {...props} />
       ) : (
         <p className="small muted">
-          请在登记表单展开“本地私钥路径（可选）”填写本机私钥后重新登记，或使用 CLI：
+          删除后重新登记时展开“本地私钥路径”填写本机私钥，或使用 CLI：
           <code className="mono">
-            ftflow target add {target.alias} --host {target.host} --key ~/.ssh/id_ed25519
+            ftflow target remove {target.alias} &amp;&amp; ftflow target add {target.alias} --host {target.host} --user {target.user} --port {target.port} --key ~/.ssh/id_ed25519
           </code>
         </p>
       )}
@@ -1059,7 +1084,7 @@ function TargetsFeedback({ ctx }: { ctx: ActionCtx }) {
   return (
     <>
       {banner ? (
-        <p className={banner.kind === "ok" ? "banner banner-ok" : "banner"}>{banner.text}</p>
+        <p className={banner.kind === "error" ? "notice error" : "banner"}>{banner.text}</p>
       ) : null}
       {hostKeyAlert ? (
         <HostKeyAlert
@@ -1080,11 +1105,23 @@ function TargetsFeedback({ ctx }: { ctx: ActionCtx }) {
   );
 }
 
+function resetTokenScopedState(ctx: ActionCtx): void {
+  ctx.core.setProbe(null);
+  ctx.core.setStatusByAlias({});
+  ctx.core.setSelectedStatusAlias(null);
+  ctx.wizard.setConfirmedAliases({});
+  ctx.wizard.setHostKeyAlert(null);
+  ctx.wizard.setDeployConfirm(null);
+  ctx.wizard.setBootstrap(emptyBootstrap(null));
+  ctx.wizard.setConfirmRemoveAlias(null);
+}
+
 function useInitialTargetsLoad(ctx: ActionCtx): void {
   const ctxRef = useRef(ctx);
   ctxRef.current = ctx;
   useEffect(() => {
     let cancelled = false;
+    resetTokenScopedState(ctxRef.current);
     ctxRef.current.core.setLoading(true);
     void fetchTargetsOverview(ctx.token)
       .then((overview) => {

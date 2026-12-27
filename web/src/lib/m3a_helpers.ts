@@ -9,6 +9,8 @@ export type TargetHardwareLike = {
   stale?: boolean | null;
   cpu_count?: number | null;
   ram_total_gb?: number | null;
+  memory_gb?: number | null;
+  gpu_count?: number | null;
 };
 
 export type TargetFailureKind =
@@ -25,7 +27,7 @@ export type TargetFailureClassification = {
   runningJobs: number | null;
 };
 
-const ALIAS_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$/;
+const ALIAS_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/;
 const PORT_RE = /^[0-9]{1,5}$/;
 const SSH_PREFIX_RE = /^\s*ssh\s+/i;
 const SSH_PORT_FLAG_RE = /(?:^|\s)-p\s+\d+(?:\s|$)/;
@@ -116,7 +118,7 @@ export function classifyTargetFailure(error: unknown): TargetFailureClassificati
   }
   if (
     code === EXIT_APPROVAL_REQUIRED ||
-    (type === TYPE_APPROVAL_REQUIRED && rawRunningJobs !== null)
+    (type === TYPE_APPROVAL_REQUIRED && runningJobs !== null)
   ) {
     return { kind: "running_jobs_confirm", detail, hint, runningJobs };
   }
@@ -129,16 +131,16 @@ export function classifyTargetFailure(error: unknown): TargetFailureClassificati
 function formatCpuFallback(hw: TargetHardwareLike): string {
   const parts: string[] = [];
   const hasCpu = typeof hw.cpu_count === "number" && Number.isFinite(hw.cpu_count) && hw.cpu_count > 0;
-  const hasRam =
-    typeof hw.ram_total_gb === "number" && Number.isFinite(hw.ram_total_gb) && hw.ram_total_gb > 0;
+  const rawRam = hw.ram_total_gb ?? hw.memory_gb;
+  const ramGb = typeof rawRam === "number" && Number.isFinite(rawRam) && rawRam > 0 ? rawRam : null;
   const accel = typeof hw.accelerator === "string" ? hw.accelerator.trim().toLowerCase() : "";
   if (accel === "mps") {
     parts.push("Apple MPS");
-  } else if (accel === "cpu" || hasCpu || hasRam) {
+  } else if (accel === "cpu" || hasCpu || ramGb !== null) {
     parts.push("CPU");
   }
   if (hasCpu) parts.push(`${hw.cpu_count} 核`);
-  if (hasRam) parts.push(`${formatRounded(hw.ram_total_gb as number)} GB 内存`);
+  if (ramGb !== null) parts.push(`${formatRounded(ramGb)} GB 内存`);
   if (parts.length > 0) return parts.join(" · ");
   if (accel === "cpu" && typeof hw.arch === "string" && hw.arch && hw.arch !== "unknown") {
     return `CPU · ${hw.arch}`;
@@ -152,7 +154,11 @@ export function formatTargetHardwareSummary(hw: TargetHardwareLike | null | unde
   const gpuName = typeof hw.gpu_name === "string" ? hw.gpu_name.trim() : "";
   if (!gpuName && hw.arch === "unknown") return "暂无硬件信息";
   if (!gpuName) return formatCpuFallback(hw);
-  const parts: string[] = [gpuName];
+  const gpuCount =
+    typeof hw.gpu_count === "number" && Number.isInteger(hw.gpu_count) && hw.gpu_count > 1
+      ? hw.gpu_count
+      : null;
+  const parts: string[] = [gpuCount !== null ? `${gpuCount}x ${gpuName}` : gpuName];
   if (
     typeof hw.vram_total_mib === "number" &&
     Number.isFinite(hw.vram_total_mib) &&
