@@ -1318,3 +1318,48 @@ def test_eval_and_serve_read_workspace_cache_root_safety(
     ws_link.symlink_to(ws_real)
     for mod in (eval_mod, serve_mod):
         assert mod._read_workspace_cache_root(ws_link) is None
+
+
+def test_eval_and_serve_direct_subdir_traversal_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """direct subdir 缓存查找拒绝 ..、前导 /、盘符、反斜杠与越界软链，且保持零 ABSOLUTE_PATH。"""
+    project, _ = _prepare_eval_project(tmp_path)
+    _assert_eval_serve_static_checks(project)
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_trav", monkeypatch)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_trav", monkeypatch
+    )
+
+    ms_cache = tmp_path / "ms-cache"
+    outside_model = tmp_path / "outside-model"
+    outside_model.mkdir(parents=True)
+    (outside_model / "config.json").write_text("{}", encoding="utf-8")
+    inside_escape = ms_cache / "escape"
+    inside_escape.mkdir(parents=True)
+    (inside_escape / "config.json").write_text("{}", encoding="utf-8")
+    sym_parent = ms_cache / "models" / "Org"
+    sym_parent.mkdir(parents=True)
+    (sym_parent / "SymEscape").symlink_to(outside_model)
+    valid = sym_parent / "Valid"
+    valid.mkdir()
+    (valid / "config.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(ms_cache))
+
+    bad_ids = (
+        "",
+        ".",
+        "../outside-model",
+        "hub/../escape",
+        str(outside_model),
+        "C:/foo",
+        "a\\b",
+        "Org/SymEscape",
+    )
+    for mod in (eval_mod, serve_mod):
+        for bad_id in bad_ids:
+            slug = bad_id.replace("/", "--")
+            assert mod._find_model_in_root(ms_cache, bad_id, slug, require_config=True) is None
+        assert mod._resolve_model_path("hub/../escape") == "hub/../escape"
+        assert mod._resolve_model_path("Org/SymEscape") == "Org/SymEscape"
+        assert mod._resolve_model_path("Org/Valid") == str(valid)

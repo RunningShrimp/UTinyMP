@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -33,6 +34,7 @@ LOGGER = logging.getLogger(__name__)
 
 HTTP_TRANSPORT: httpx.BaseTransport | None = None
 CHUNK_BYTES = 65536
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 MAX_REDIRECT_HOPS = 5
 DISK_MARGIN_BYTES = 64 * 1024 * 1024
 DEFAULT_TIMEOUT_S = 60.0
@@ -41,9 +43,13 @@ DEFAULT_MODELSCOPE_ENDPOINT = "https://modelscope.cn"
 SUPPORTED_SOURCES = frozenset({"modelscope", "hf"})
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 DEFAULT_PORTS: dict[str, int] = {"http": 80, "https": 443}
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+MIN_PORT = 1
+MAX_PORT = 65535
 STRICT_HUB_SEG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 REVISION_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 STAGING_PREFIX = ".staging-"
 BACKUP_PREFIX = ".backup-"
 MAX_ERROR_DETAIL = 200
@@ -120,10 +126,12 @@ class _ProgressTracker:
         callback: Callable[[PullProgress], None] | None,
         bytes_total: int | None,
         files_total: int,
+        secret_values: tuple[str, ...] = (),
     ) -> None:
         self._callback = callback
         self.bytes_total = bytes_total
         self.files_total = files_total
+        self._secret_values = secret_values
         self.bytes_done = 0
         self.files_done = 0
         self._started = time.monotonic()
@@ -159,7 +167,10 @@ class _ProgressTracker:
         except Exception as exc:
             if not self._warned:
                 self._warned = True
-                LOGGER.warning("model_pull progress callback failed: %s", exc)
+                LOGGER.warning(
+                    "model_pull progress callback failed: %s",
+                    settings.scrub_secrets(str(exc), self._secret_values),
+                )
 
 
 def validate_strict_hub_id(hub_id: str) -> str:
@@ -175,8 +186,8 @@ def validate_strict_hub_id(hub_id: str) -> str:
 
 
 def quote_hub_id(hub_id: str) -> str:
-    """逐段 URL 编码 Hub ID（斜杠分隔符也按段编码）。"""
-    return quote(hub_id, safe="")
+    """逐段 URL 编码 Hub ID（保留 / 分隔符）。"""
+    return "/".join(quote(seg, safe="") for seg in hub_id.split("/"))
 
 
 def validate_revision(revision: str) -> str:
@@ -191,12 +202,17 @@ def validate_revision(revision: str) -> str:
 
 
 def validate_rel_file_path(rel_path: str) -> Path:
-    """校验远端清单中的相对文件路径，拒绝绝对路径、~、反斜杠、控制字符与 .. 段。"""
+    """校验远端清单中的相对文件路径，拒绝绝对路径、~、盘符前缀、反斜杠、控制字符与 .. 段。"""
     if not isinstance(rel_path, str) or not rel_path:
         raise FtwError(f"非法文件路径：{str(rel_path)[:MAX_LABEL_CHARS]}", code=EXIT_SOURCE)
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in rel_path):
         raise FtwError("非法文件路径：包含控制字符", code=EXIT_SOURCE)
-    if "\\" in rel_path or rel_path.startswith("/") or rel_path.startswith("~"):
+    if (
+        "\\" in rel_path
+        or rel_path.startswith("/")
+        or rel_path.startswith("~")
+        or WINDOWS_DRIVE_RE.match(rel_path)
+    ):
         raise FtwError(f"非法文件路径：{rel_path[:MAX_LABEL_CHARS]}", code=EXIT_SOURCE)
     parts = rel_path.split("/")
     if any(part in ("", ".", "..") for part in parts):
@@ -215,7 +231,13 @@ def normalize_origin(url: str) -> tuple[str, str, int]:
         port = parsed.port if parsed.port is not None else DEFAULT_PORTS[scheme]
     except ValueError as exc:
         raise FtwError(f"非法 URL 端口：{url[:MAX_LABEL_CHARS]}", code=EXIT_CONFIG) from exc
+    if not MIN_PORT <= port <= MAX_PORT:
+        raise FtwError(f"非法 URL 端口：{url[:MAX_LABEL_CHARS]}", code=EXIT_CONFIG)
     return (scheme, host, port)
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host.lower().split("%", 1)[0] in LOOPBACK_HOSTS
 
 
 def normalize_mirror_url(raw: str, label: str) -> str:
@@ -394,6 +416,12 @@ def _valid_sha256(raw: Any) -> str:
     return ""
 
 
+def _require_revision(raw_rev: Any) -> str:
+    if not isinstance(raw_rev, str):
+        raise FtwError(f"非法 revision：{str(raw_rev)[:MAX_LABEL_CHARS]}", code=EXIT_CONFIG)
+    return validate_revision(raw_rev)
+
+
 def _parse_hf_manifest(data: Any, fallback_rev: str | None) -> tuple[str, list[RemoteFile]]:
     if not isinstance(data, dict):
         raise FtwError("HuggingFace 清单响应格式非法", code=EXIT_SOURCE)
@@ -401,15 +429,19 @@ def _parse_hf_manifest(data: Any, fallback_rev: str | None) -> tuple[str, list[R
         raw_rev: Any = data["sha"]
     else:
         raw_rev = fallback_rev if fallback_rev is not None else "main"
-    revision = validate_revision(str(raw_rev))
+    revision = _require_revision(raw_rev)
     siblings = data.get("siblings")
     if not isinstance(siblings, list):
         raise FtwError("HuggingFace 清单缺少 siblings", code=EXIT_SOURCE)
     files: list[RemoteFile] = []
+    seen: set[str] = set()
     for item in siblings:
         if not isinstance(item, dict):
             continue
         rel = validate_rel_file_path(item.get("rfilename", "")).as_posix()
+        if rel in seen:
+            raise FtwError(f"模型清单存在重复文件路径：{rel}", code=EXIT_SOURCE)
+        seen.add(rel)
         raw_lfs = item.get("lfs")
         lfs: dict[str, Any] = raw_lfs if isinstance(raw_lfs, dict) else {}
         size = _valid_size(item.get("size"))
@@ -434,19 +466,46 @@ def _parse_ms_manifest(data: Any, fallback_rev: str | None) -> tuple[str, list[R
         raw_rev = inner["Revision"]
     else:
         raw_rev = fallback_rev if fallback_rev is not None else "master"
-    revision = validate_revision(str(raw_rev))
+    revision = _require_revision(raw_rev)
     raw_files = inner.get("Files")
     if not isinstance(raw_files, list):
         raise FtwError("ModelScope 清单缺少 Files", code=EXIT_SOURCE)
     files: list[RemoteFile] = []
+    seen: set[str] = set()
     for item in raw_files:
         if not isinstance(item, dict) or item.get("Type") == "tree":
             continue
         rel = validate_rel_file_path(item.get("Path") or item.get("Name") or "").as_posix()
+        if rel in seen:
+            raise FtwError(f"模型清单存在重复文件路径：{rel}", code=EXIT_SOURCE)
+        seen.add(rel)
         size = _valid_size(item.get("Size"))
         sha = _valid_sha256(item.get("Sha256") or item.get("LfsOid") or item.get("sha256"))
         files.append(RemoteFile(rel_path=rel, size=size, sha256=sha))
     return revision, files
+
+
+def _read_manifest_body(resp: httpx.Response, ctx: _PullContext) -> str:
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        for chunk in resp.iter_bytes(chunk_size=CHUNK_BYTES):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > MAX_MANIFEST_BYTES:
+                raise FtwError(
+                    f"模型清单超过大小上限（{MAX_MANIFEST_BYTES} 字节）：{ctx.req.model_id}",
+                    code=EXIT_SOURCE,
+                )
+            chunks.append(chunk)
+    except httpx.HTTPError as exc:
+        raise FtwError(
+            f"读取模型清单中断：{ctx.req.model_id}",
+            code=EXIT_SOURCE,
+            hint=_scrub(str(exc), ctx.secret_values),
+        ) from exc
+    return b"".join(chunks).decode("utf-8", errors="replace")
 
 
 def _fetch_manifest(client: httpx.Client, ctx: _PullContext) -> tuple[str, list[RemoteFile]]:
@@ -468,14 +527,7 @@ def _fetch_manifest(client: httpx.Client, ctx: _PullContext) -> tuple[str, list[
         secret_values=ctx.secret_values,
     )
     with open_safe_stream(safe_req) as resp:
-        try:
-            raw_body = resp.read().decode("utf-8", errors="replace")
-        except httpx.HTTPError as exc:
-            raise FtwError(
-                f"读取模型清单中断：{ctx.req.model_id}",
-                code=EXIT_SOURCE,
-                hint=_scrub(str(exc), ctx.secret_values),
-            ) from exc
+        raw_body = _read_manifest_body(resp, ctx)
         if resp.status_code >= 400:
             raise FtwError(
                 f"获取模型清单失败（HTTP {resp.status_code}）：{ctx.req.model_id}",
@@ -483,7 +535,7 @@ def _fetch_manifest(client: httpx.Client, ctx: _PullContext) -> tuple[str, list[
                 hint=_scrub(raw_body, ctx.secret_values),
             )
     try:
-        payload = httpx.Response(200, text=raw_body).json()
+        payload = json.loads(raw_body)
     except ValueError as exc:
         raise FtwError("模型清单响应不是合法 JSON", code=EXIT_SOURCE) from exc
     if ctx.req.source == "hf":
@@ -520,6 +572,13 @@ def _check_disk_space(cache_root: Path, files: list[RemoteFile]) -> None:
         )
 
 
+def _read_error_detail(resp: httpx.Response, secret_values: tuple[str, ...]) -> str:
+    try:
+        return _scrub(resp.read().decode("utf-8", errors="replace"), secret_values)
+    except httpx.HTTPError as exc:
+        return _scrub(str(exc), secret_values)
+
+
 def _download_one_file(
     client: httpx.Client,
     ctx: _PullContext,
@@ -538,17 +597,20 @@ def _download_one_file(
     written = 0
     with open_safe_stream(safe_req) as resp:
         if resp.status_code >= 400:
-            detail = _scrub(resp.read().decode("utf-8", errors="replace"), ctx.secret_values)
             raise FtwError(
                 f"下载文件失败（HTTP {resp.status_code}）：{item.rel_path}",
                 code=EXIT_SOURCE,
-                hint=detail,
+                hint=_read_error_detail(resp, ctx.secret_values),
             )
         try:
             with target.dest.open("wb") as handle:
                 for chunk in resp.iter_bytes(chunk_size=CHUNK_BYTES):
                     if not chunk:
                         continue
+                    if item.size is not None and written + len(chunk) > item.size:
+                        raise FtwError(
+                            f"文件大小超过清单声明：{item.rel_path}", code=EXIT_SOURCE
+                        )
                     handle.write(chunk)
                     digest.update(chunk)
                     written += len(chunk)
@@ -608,7 +670,9 @@ def _download_and_swap(
     staging_dir.mkdir(parents=True, exist_ok=False)
     all_sized = all(item.size is not None for item in files)
     bytes_total = sum(item.size or 0 for item in files) if all_sized else None
-    tracker = _ProgressTracker(ctx.req.on_progress, bytes_total, len(files))
+    tracker = _ProgressTracker(
+        ctx.req.on_progress, bytes_total, len(files), ctx.secret_values
+    )
     total_written = 0
     try:
         for item in files:
@@ -644,9 +708,11 @@ def pull_model(req: PullRequest) -> dict[str, Any]:
     if req.cache_root.is_symlink():
         raise FtwError(f"拒绝符号链接缓存目录：{req.cache_root}", code=EXIT_CONFIG)
     ctx = _resolve_hub_context(req)
+    start_origin = normalize_origin(ctx.endpoint)
     client_kwargs: dict[str, Any] = {
         "timeout": DEFAULT_TIMEOUT_S,
         "follow_redirects": False,
+        "trust_env": not _is_loopback_host(start_origin[1]),
     }
     if HTTP_TRANSPORT is not None:
         client_kwargs["transport"] = HTTP_TRANSPORT

@@ -459,6 +459,17 @@ def _candidate_cache_roots() -> list[tuple[Path, str]]:
     return items
 
 
+def _safe_direct_candidate(
+    cache_root: Path, root_resolved: Path, sub: tuple[str, ...], model_id: str
+) -> Path | None:
+    candidate = cache_root.joinpath(*sub, model_id)
+    try:
+        candidate.resolve().relative_to(root_resolved)
+    except (OSError, ValueError):
+        return None
+    return candidate if (candidate / "config.json").is_file() else None
+
+
 def _find_model_in_root(
     cache_root: Path, model_id: str, slug: str, *, require_config: bool, kind: str = "workspace"
 ) -> Path | None:
@@ -478,11 +489,17 @@ def _find_model_in_root(
         )
         if hf_snap is not None:
             return hf_snap
-    if not require_config:
+    if not require_config or not model_id or model_id.startswith("/") or "\\" in model_id:
         return None
+    if len(model_id) >= 2 and model_id[0].isalpha() and model_id[1] == ":":
+        return None
+    parts = Path(model_id).parts
+    if not parts or ".." in parts:
+        return None
+    root_resolved = cache_root.resolve()
     for sub in (("hub", "models"), ("hub",), ("models",), ()):
-        candidate = cache_root.joinpath(*sub, model_id)
-        if (candidate / "config.json").is_file():
+        candidate = _safe_direct_candidate(cache_root, root_resolved, sub, model_id)
+        if candidate is not None:
             return candidate
     return None
 

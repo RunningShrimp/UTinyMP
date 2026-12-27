@@ -114,7 +114,8 @@ def test_pull_hf_happy_path_and_progress(tmp_path: Path) -> None:
     assert events and events[-1].percent == 100.0
     assert events[-1].files_done == 2
     assert not list(cache_root.glob(".staging-*"))
-    assert any("Qwen%2FQwen2.5-0.5B-Instruct" in u for u in seen_urls)
+    assert any("Qwen/Qwen2.5-0.5B-Instruct" in u for u in seen_urls)
+    assert not any("%2F" in u or "%2f" in u for u in seen_urls)
 
 
 def test_pull_modelscope_happy_path_and_progress(tmp_path: Path) -> None:
@@ -170,7 +171,8 @@ def test_pull_modelscope_happy_path_and_progress(tmp_path: Path) -> None:
     assert (snap / "model.bin").read_bytes() == weights
     assert events and events[-1].percent == 100.0
     assert not list(cache_root.glob(".staging-*"))
-    assert any("Qwen%2FQwen2.5-0.5B-Instruct" in u for u in seen_urls)
+    assert any("Qwen/Qwen2.5-0.5B-Instruct" in u for u in seen_urls)
+    assert not any("%2F" in u or "%2f" in u for u in seen_urls)
 
 
 @pytest.mark.parametrize(
@@ -209,6 +211,9 @@ def test_validate_strict_hub_id_accepts_valid() -> None:
         "Qwen/Qwen2.5-0.5B-Instruct"
     )
     assert model_pull.validate_strict_hub_id("single-model.v1") == "single-model.v1"
+    quoted = model_pull.quote_hub_id("Org_1/Model-2.5")
+    assert quoted == "Org_1/Model-2.5"
+    assert "%2F" not in quoted and "%2f" not in quoted
 
 
 @pytest.mark.parametrize("bad_rev", ["", ".", "..", "a/b", "rev?x=1", "rev\n", "x" * 129])
@@ -417,7 +422,10 @@ def test_redirect_exceeding_max_hops_rejected(tmp_path: Path) -> None:
     assert caught.value.code == EXIT_SOURCE
 
 
-@pytest.mark.parametrize("bad_rel", ["", "../evil", "/etc/passwd", "a\\b", "a\x00b", "~/x"])
+@pytest.mark.parametrize(
+    "bad_rel",
+    ["", "../evil", "/etc/passwd", "a\\b", "a\x00b", "~/x", "C:foo", "C:/foo"],
+)
 def test_path_traversal_and_symlink_target_rejected(tmp_path: Path, bad_rel: str) -> None:
     with pytest.raises(FtwError):
         model_pull.validate_rel_file_path(bad_rel)
@@ -513,3 +521,221 @@ def test_models_pull_and_validators_reexported(tmp_path: Path) -> None:
     result = models.pull(HF_MODEL, "hf", tmp_path / "cache")
     assert result["source"] == "hf"
     assert (Path(result["path"]) / "config.json").is_file()
+
+
+class _CountingStream(httpx.SyncByteStream):
+    def __init__(self, chunks: list[bytes]) -> None:
+        self._chunks = chunks
+        self.yielded = 0
+
+    def __iter__(self) -> Any:
+        for chunk in self._chunks:
+            self.yielded += 1
+            yield chunk
+
+
+class _ErrorReadStream(httpx.SyncByteStream):
+    def __init__(self, exc: Exception) -> None:
+        self._exc = exc
+
+    def __iter__(self) -> Any:
+        if False:
+            yield b""
+        raise self._exc
+
+
+def test_download_overshoot_aborts_and_cleans_staging(tmp_path: Path) -> None:
+    cache_root = tmp_path / "cache"
+    snap = (
+        cache_root
+        / "hf"
+        / "hub"
+        / "models--Qwen--Qwen2.5-0.5B-Instruct"
+        / "snapshots"
+        / "abc123def"
+    )
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text('{"old": true}', encoding="utf-8")
+    chunk_size = model_pull.CHUNK_BYTES
+    stream = _CountingStream([b"a" * chunk_size, b"b" * chunk_size, b"c" * chunk_size])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/models/"):
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "abc123def",
+                    "siblings": [
+                        {"rfilename": "config.json", "size": 2},
+                        {"rfilename": "model.bin", "size": chunk_size + 10},
+                    ],
+                },
+            )
+        if request.url.path.endswith("/config.json"):
+            return httpx.Response(200, content=b"{}")
+        return httpx.Response(200, stream=stream)
+
+    model_pull.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    with pytest.raises(FtwError) as caught:
+        model_pull.pull_model(model_pull.PullRequest(HF_MODEL, "hf", cache_root))
+    assert caught.value.code == EXIT_SOURCE
+    assert stream.yielded == 2
+    assert json.loads((snap / "config.json").read_text(encoding="utf-8")) == {"old": True}
+    assert not list(cache_root.glob(".staging-*"))
+
+
+@pytest.mark.parametrize(
+    ("mirror", "expected_trust_env"),
+    [
+        ("http://127.0.0.1:8080", False),
+        ("http://localhost:8080", False),
+        ("http://[::1]:8080", False),
+        ("https://mirror.example.cn", True),
+    ],
+)
+def test_loopback_mirror_disables_trust_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mirror: str,
+    expected_trust_env: bool,
+) -> None:
+    ws = _make_workspace(tmp_path)
+    settings.update_settings(
+        ws, settings.SettingsPatch(hub=settings.HubPatch(hf_mirror=mirror))
+    )
+    seen_trust_env: list[Any] = []
+    real_client = httpx.Client
+
+    def spy_client(**kwargs: Any) -> httpx.Client:
+        seen_trust_env.append(kwargs.get("trust_env"))
+        return real_client(**kwargs)
+
+    monkeypatch.setattr(model_pull.httpx, "Client", spy_client)
+    model_pull.HTTP_TRANSPORT = httpx.MockTransport(_hf_handler())
+    model_pull.pull_model(model_pull.PullRequest(HF_MODEL, "hf", ws / "cache", root=ws))
+    assert seen_trust_env == [expected_trust_env]
+
+
+def test_manifest_size_limit_and_error_read_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert model_pull.MAX_MANIFEST_BYTES == 16 * 1024 * 1024
+    ws = _make_workspace(tmp_path)
+    settings.update_settings(
+        ws, settings.SettingsPatch(hub=settings.HubPatch(hf_token=HF_SECRET))
+    )
+    chunk_size = model_pull.CHUNK_BYTES
+    monkeypatch.setattr(model_pull, "MAX_MANIFEST_BYTES", chunk_size)
+    oversized = _CountingStream([b"x" * chunk_size, b"y" * chunk_size, b"z" * chunk_size])
+    model_pull.HTTP_TRANSPORT = httpx.MockTransport(
+        lambda _req: httpx.Response(200, stream=oversized)
+    )
+    with pytest.raises(FtwError) as cap_err:
+        model_pull.pull_model(model_pull.PullRequest(HF_MODEL, "hf", ws / "cache", root=ws))
+    assert cap_err.value.code == EXIT_SOURCE
+    assert oversized.yielded == 2
+
+    monkeypatch.setattr(model_pull, "MAX_MANIFEST_BYTES", 16 * 1024 * 1024)
+
+    def err_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/models/"):
+            return httpx.Response(
+                200,
+                json={"sha": "main", "siblings": [{"rfilename": "config.json", "size": 2}]},
+            )
+        return httpx.Response(
+            500, stream=_ErrorReadStream(httpx.ReadError(f"boom {HF_SECRET}"))
+        )
+
+    model_pull.HTTP_TRANSPORT = httpx.MockTransport(err_handler)
+    with pytest.raises(FtwError) as read_err:
+        model_pull.pull_model(model_pull.PullRequest(HF_MODEL, "hf", ws / "cache", root=ws))
+    assert read_err.value.code == EXIT_SOURCE
+    assert HF_SECRET not in read_err.value.message
+    assert HF_SECRET not in (read_err.value.hint or "")
+
+
+@pytest.mark.parametrize("bad_rev", [123, True, False, ["main"]])
+def test_manifest_rejects_non_string_revision(tmp_path: Path, bad_rev: Any) -> None:
+    model_pull.HTTP_TRANSPORT = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200, json={"sha": bad_rev, "siblings": [{"rfilename": "config.json"}]}
+        )
+    )
+    with pytest.raises(FtwError) as hf_err:
+        model_pull.pull_model(model_pull.PullRequest(HF_MODEL, "hf", tmp_path / "hf-cache"))
+    assert hf_err.value.code == EXIT_CONFIG
+
+    for key in ("LatestRevision", "Revision"):
+        model_pull.HTTP_TRANSPORT = httpx.MockTransport(
+            lambda _req, k=key: httpx.Response(
+                200, json={"Data": {k: bad_rev, "Files": [{"Path": "config.json"}]}}
+            )
+        )
+        with pytest.raises(FtwError) as ms_err:
+            model_pull.pull_model(
+                model_pull.PullRequest(MS_MODEL, "modelscope", tmp_path / "ms-cache")
+            )
+        assert ms_err.value.code == EXIT_CONFIG
+
+
+def test_manifest_rejects_duplicate_rel_path(tmp_path: Path) -> None:
+    model_pull.HTTP_TRANSPORT = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "sha": "main",
+                "siblings": [{"rfilename": "config.json"}, {"rfilename": "config.json"}],
+            },
+        )
+    )
+    with pytest.raises(FtwError) as hf_err:
+        model_pull.pull_model(model_pull.PullRequest(HF_MODEL, "hf", tmp_path / "hf-cache"))
+    assert hf_err.value.code == EXIT_SOURCE
+
+    model_pull.HTTP_TRANSPORT = httpx.MockTransport(
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "Data": {
+                    "LatestRevision": "main",
+                    "Files": [
+                        {"Path": "config.json", "Type": "blob"},
+                        {"Name": "config.json", "Type": "blob"},
+                    ],
+                }
+            },
+        )
+    )
+    with pytest.raises(FtwError) as ms_err:
+        model_pull.pull_model(
+            model_pull.PullRequest(MS_MODEL, "modelscope", tmp_path / "ms-cache")
+        )
+    assert ms_err.value.code == EXIT_SOURCE
+
+
+def test_normalize_origin_rejects_port_zero() -> None:
+    with pytest.raises(FtwError) as caught:
+        model_pull.normalize_origin("http://example.com:0/x")
+    assert caught.value.code == EXIT_CONFIG
+
+
+def test_on_progress_exception_scrubs_secrets(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    ws = _make_workspace(tmp_path)
+    settings.update_settings(
+        ws, settings.SettingsPatch(hub=settings.HubPatch(hf_token=HF_SECRET))
+    )
+
+    def broken(_progress: model_pull.PullProgress) -> None:
+        raise RuntimeError(f"observer failed with {HF_SECRET}")
+
+    model_pull.HTTP_TRANSPORT = httpx.MockTransport(_hf_handler())
+    with caplog.at_level("WARNING", logger=model_pull.LOGGER.name):
+        result = model_pull.pull_model(
+            model_pull.PullRequest(HF_MODEL, "hf", ws / "cache", root=ws, on_progress=broken)
+        )
+    assert (Path(result["path"]) / "config.json").is_file()
+    assert "observer failed" in caplog.text
+    assert HF_SECRET not in caplog.text
