@@ -579,3 +579,156 @@ def test_api_pipeline_loop_invokes_sync_remote_jobs_safely(
         ("sync", service.notify_job_terminal),
         ("advance", "web"),
     ]
+
+
+def test_sync_remote_jobs_propagates_non_unreachable_ftw_errors(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_paths: list[tuple[str, Path]] = []
+    for idx, code in enumerate((remote.EXIT_REMOTE_VERIFY, EXIT_CONFIG), start=1):
+        project_dir, job = _make_remote_job(
+            workspace, job_id=f"job-err-{idx}", run_dir=f"experiments/exp-err-{idx}"
+        )
+        run_path = project_dir / str(job.run_dir)
+        run_paths.append((job.id, run_path))
+        monkeypatch.setattr(remote, "get_remote", lambda root, alias: _target_stub())
+
+        def _raise(*args: Any, _code: int = code, **kwargs: Any) -> dict[str, Any]:
+            raise FtwError("non-unreachable error", code=_code)
+
+        monkeypatch.setattr(remote, "job_telemetry", _raise)
+        with pytest.raises(FtwError) as caught:
+            dispatch.sync_remote_job(workspace, job)
+        assert caught.value.code == code
+        assert not (run_path / "first_offline").exists()
+        assert jobs.get_job(workspace, job.id).status == "running"
+
+    # 通过 sync_remote_jobs 聚合：进入 errors 且不写 first_offline、保持 running
+    counts = dispatch.sync_remote_jobs(workspace)
+    assert counts["errors"] == 2
+    assert counts["offline"] == 0
+    assert counts["lost"] == 0
+    for jid, run_path in run_paths:
+        assert jobs.get_job(workspace, jid).status == "running"
+        assert not (run_path / "first_offline").exists()
+
+
+def test_sync_locked_rereads_job_status_from_store(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # (a) DB 已终态 succeeded：跳过 RPC 与文件写入
+    project_dir, stale_done = _make_remote_job(workspace, job_id="job-stale-done")
+    jobs.mark_finished(workspace, stale_done.id, 0)
+    monkeypatch.setattr(remote, "get_remote", lambda root, alias: pytest.fail("终态不得读 target"))
+    monkeypatch.setattr(
+        remote, "job_telemetry", lambda *a, **k: pytest.fail("终态不得调用 job_telemetry")
+    )
+    terminals: list[str] = []
+    res_done = dispatch.sync_remote_job(
+        workspace, stale_done, on_terminal=lambda root, jid: terminals.append(jid)
+    )
+    assert res_done == {"job_id": stale_done.id, "status": "skipped_terminal"}
+    assert terminals == []
+
+    # (b) 调用方持旧 running 快照，但 DB 已为 lost：失联 >= 60s 不得重复触发 on_terminal
+    project_dir, stale_lost = _make_remote_job(
+        workspace, job_id="job-stale-lost", run_dir="experiments/exp-lost"
+    )
+    assert stale_lost.status == "running"
+    jobs.mark_lost(workspace, stale_lost.id, "并发先标 lost")
+    marker = project_dir / str(stale_lost.run_dir) / "first_offline"
+    marker.write_text("2026-01-01T00:00:00+00:00", encoding="utf-8")
+    old_time = time.time() - dispatch.LOST_AFTER_S - 5.0
+    os.utime(marker, (old_time, old_time))
+    monkeypatch.setattr(remote, "get_remote", lambda root, alias: _target_stub())
+
+    def _unreachable(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise FtwError("ssh down", code=remote.EXIT_REMOTE_UNREACHABLE)
+
+    monkeypatch.setattr(remote, "job_telemetry", _unreachable)
+    res_lost = dispatch.sync_remote_job(
+        workspace, stale_lost, on_terminal=lambda root, jid: terminals.append(jid)
+    )
+    assert res_lost == {"job_id": stale_lost.id, "status": "lost"}
+    assert terminals == []
+
+
+def test_refresh_live_telemetry_rejects_non_ascii_sha_and_scopes_paths(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, job = _make_remote_job(workspace)
+    run_path = project_dir / str(job.run_dir)
+    (run_path / "vram.json").write_bytes(b'{"peak_mib": 1}')
+    other_dir = project_dir / "other"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    other_vram = other_dir / "vram.json"
+    other_vram.write_bytes(b'{"keep": true}')
+    logs_dir = project_dir / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    logs_vram = logs_dir / "vram.json"
+    logs_vram.write_bytes(b'{"logs": true}')
+
+    def _fake_scp(argv: list[str], timeout: int = 0) -> subprocess.CompletedProcess[str]:
+        local_dst = Path(argv[-1])
+        local_dst.write_bytes(b'{"peak_mib": 2}')
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote, "_run", _fake_scp)
+    with pytest.raises(FtwError) as caught:
+        dispatch._refresh_live_telemetry_artifacts(
+            _target_stub(),
+            job.id,
+            project_dir,
+            [{"path": "experiments/exp-001/vram.json", "sha256": "你好", "size": 15}],
+            run_path,
+        )
+    assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+    assert (run_path / "vram.json").read_bytes() == b'{"peak_mib": 1}'
+    assert not list(run_path.glob("*.part"))
+
+    # logs/ 与 run_dir 外同名文件均被跳过，不得覆盖
+    new_bytes = b'{"peak_mib": 99}'
+    new_sha, new_size = _sha_and_size(new_bytes)
+    monkeypatch.setattr(
+        remote, "_run", lambda *a, **k: pytest.fail("不得刷新 logs/ 或 run_dir 外文件")
+    )
+    dispatch._refresh_live_telemetry_artifacts(
+        _target_stub(),
+        job.id,
+        project_dir,
+        [
+            {"path": "logs/vram.json", "sha256": new_sha, "size": new_size},
+            {"path": "other/vram.json", "sha256": new_sha, "size": new_size},
+        ],
+        run_path,
+    )
+    assert other_vram.read_bytes() == b'{"keep": true}'
+    assert logs_vram.read_bytes() == b'{"logs": true}'
+
+    # 若远端 scp 将 .part 写成目录，校验失败退 18 并 rmtree 清理
+    def _dir_scp(argv: list[str], timeout: int = 0) -> subprocess.CompletedProcess[str]:
+        local_dst = Path(argv[-1])
+        local_dst.unlink(missing_ok=True)
+        local_dst.mkdir()
+        (local_dst / "nested").write_text("x", encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(remote, "_run", _dir_scp)
+    with pytest.raises(FtwError) as caught:
+        dispatch._refresh_live_telemetry_artifacts(
+            _target_stub(),
+            job.id,
+            project_dir,
+            [{"path": "experiments/exp-001/vram.json", "sha256": new_sha, "size": new_size}],
+            run_path,
+        )
+    assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+    assert not list(run_path.glob("*.part"))
+
+    # telemetry_cursor.json symlink 逃逸在读取前被拒绝
+    outside = tmp_path / "ext_cursor.json"
+    outside.write_text('{"log_offset": 12}', encoding="utf-8")
+    (run_path / dispatch.TELEMETRY_CURSOR_FILE).symlink_to(outside)
+    with pytest.raises(FtwError) as caught:
+        dispatch._load_telemetry_cursor(run_path)
+    assert caught.value.code == EXIT_CONFIG

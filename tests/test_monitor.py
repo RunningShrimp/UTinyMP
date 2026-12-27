@@ -667,7 +667,9 @@ def test_vram_pair_uses_remote_alias_and_never_falls_back_to_local(
         ("job-vram-badjson", "{broken"),
         ("job-vram-list", '["gpu198"]'),
         ("job-vram-empty", '{"alias": ""}'),
+        ("job-vram-dot", '{"alias": "."}'),
         ("job-vram-dotdot", '{"alias": ".."}'),
+        ("job-vram-dash", '{"alias": "-foo"}'),
         ("job-vram-trav", '{"alias": "a..b"}'),
         ("job-vram-slash", '{"alias": "a/b"}'),
     ]
@@ -678,6 +680,18 @@ def test_vram_pair_uses_remote_alias_and_never_falls_back_to_local(
         )
         assert evaluator._vram_pair(workspace, bad_job) == (9500, None), jid
         assert calls == [], jid
+
+    # vram_total_mib=0 返回 None
+    calls.clear()
+
+    def _fake_load_zero(alias: str) -> HardwareProfile | None:
+        calls.append(alias)
+        return HardwareProfile(accelerator="cuda", arch="x86_64", vram_total_mib=0)
+
+    monkeypatch.setattr(evaluator, "load_cached", _fake_load_zero)
+    assert evaluator._vram_pair(workspace, remote_ok) == (9500, None)
+    assert calls == ["gpu198"]
+    monkeypatch.setattr(evaluator, "load_cached", _fake_load_cached)
 
     # 远端无 run_dir
     calls.clear()

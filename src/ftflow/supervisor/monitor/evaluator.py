@@ -433,7 +433,7 @@ def _spec_epochs(root: Path, project: str) -> float | None:
     return None
 
 
-_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 
 
 def _job_target_alias(root: Path, job: jobs.Job) -> str | None:
@@ -488,7 +488,12 @@ def _vram_pair(root: Path, job: jobs.Job) -> tuple[float | None, float | None]:
     total: float | None = None
     try:
         profile = load_cached(alias)
-        if profile is not None and profile.accelerator == "cuda":
+        if (
+            profile is not None
+            and profile.accelerator == "cuda"
+            and profile.vram_total_mib is not None
+            and profile.vram_total_mib > 0
+        ):
             total = profile.vram_total_mib
     except (FtwError, OSError):
         total = None

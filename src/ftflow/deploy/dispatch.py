@@ -16,11 +16,12 @@ import hashlib
 import hmac
 import json
 import os
+import shutil
 import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import ftflow
@@ -199,7 +200,7 @@ def _collect(
 ) -> list[dict[str, Any]]:
     """回收：按 manifest 拉产物并校验 sha256，落 summary 与状态。"""
     files = remote.job_manifest(target, job_id)
-    _refresh_live_telemetry_artifacts(target, job_id, project_dir, files)
+    _refresh_live_telemetry_artifacts(target, job_id, project_dir, files, run.run_dir)
     fetched = remote.fetch_artifacts(target, job_id, project_dir, files)
     bad = [row for row in fetched if row.get("status") in ("mismatch", "conflict")]
     if bad:
@@ -575,7 +576,7 @@ def _load_telemetry_cursor(run_dir: Path | None) -> dict[str, int]:
     default = {"log_offset": 0, "vram_offset": 0}
     if run_dir is None:
         return default
-    path = run_dir / TELEMETRY_CURSOR_FILE
+    path = paths.assert_no_symlink_chain(run_dir / TELEMETRY_CURSOR_FILE, run_dir)
     if not path.is_file():
         return default
     try:
@@ -605,7 +606,9 @@ def _safe_manifest_local_path(project_dir: Path, relative: str) -> Path:
     return paths.assert_no_symlink_chain(project_dir / candidate, project_dir)
 
 
-def _matches_manifest(path: Path, expected_sha: str, expected_size: int | None) -> bool:
+def _matches_manifest(path: Path, expected_sha: object, expected_size: int | None) -> bool:
+    if not isinstance(expected_sha, str) or not expected_sha.isascii():
+        return False
     if not path.is_file():
         return False
     actual_sha, actual_size = _file_sha256_and_size(path)
@@ -614,11 +617,18 @@ def _matches_manifest(path: Path, expected_sha: str, expected_size: int | None) 
     return hmac.compare_digest(actual_sha, expected_sha)
 
 
+def _remove_part(part: Path) -> None:
+    if part.is_dir() and not part.is_symlink():
+        shutil.rmtree(part, ignore_errors=True)
+    else:
+        part.unlink(missing_ok=True)
+
+
 def _refresh_one_live_artifact(
     target: dict[str, Any], job_id: str, local: Path, row: dict[str, Any]
 ) -> None:
     relative = str(row.get("path") or "")
-    expected_sha = str(row.get("sha256") or "")
+    expected_sha = row.get("sha256")
     raw_size = row.get("size")
     expected_size: int | None = None
     if raw_size is not None:
@@ -631,8 +641,9 @@ def _refresh_one_live_artifact(
     if _matches_manifest(local, expected_sha, expected_size):
         return
     local.parent.mkdir(parents=True, exist_ok=True)
-    part = local.with_name(f".{local.name}.{os.getpid()}.part")
-    part.unlink(missing_ok=True)
+    fd, part_name = tempfile.mkstemp(dir=local.parent, prefix=f".{local.name}.", suffix=".part")
+    os.close(fd)
+    part = Path(part_name)
     try:
         completed = remote._run(
             remote.scp_from_argv(target, f"{remote.remote_run_dir_sftp(job_id)}/{relative}", part),
@@ -646,22 +657,38 @@ def _refresh_one_live_artifact(
             )
         os.replace(part, local)
     except BaseException:
-        part.unlink(missing_ok=True)
+        _remove_part(part)
         raise
 
 
+def _in_run_dir(local: Path, project_dir: Path, run_dir: Path | None) -> bool:
+    if run_dir is None:
+        return True
+    expected_dir = (run_dir if run_dir.is_absolute() else project_dir / run_dir).resolve()
+    return local.parent.resolve() == expected_dir
+
+
 def _refresh_live_telemetry_artifacts(
-    target: dict[str, Any], job_id: str, project_dir: Path, files: list[dict[str, Any]]
+    target: dict[str, Any],
+    job_id: str,
+    project_dir: Path,
+    files: list[dict[str, Any]],
+    run_dir: Path | None = None,
 ) -> None:
     """在 fetch_artifacts 前仅刷新实时缓存文件，保留其他产物的严格 conflict 拦截。"""
     for row in files:
         relative = str(row.get("path") or "")
-        expected_sha = str(row.get("sha256") or "")
+        expected_sha = row.get("sha256")
         if not relative or not expected_sha:
             continue
-        if Path(relative).name not in LIVE_TELEMETRY_FILES:
+        rel_posix = PurePosixPath(relative)
+        if relative.startswith("logs/") or rel_posix.parts[:1] == ("logs",):
+            continue
+        if rel_posix.name not in LIVE_TELEMETRY_FILES:
             continue
         local = _safe_manifest_local_path(project_dir, relative)
+        if not _in_run_dir(local, project_dir, run_dir):
+            continue
         _refresh_one_live_artifact(target, job_id, local, row)
 
 
@@ -795,37 +822,48 @@ def _finalize_remote_job(
 
 
 def _sync_locked(root: Path, job: jobs.Job) -> tuple[dict[str, Any], bool]:
+    current = jobs.get_job(root, job.id)
+    if current.status not in ("running", "lost"):
+        return {"job_id": job.id, "status": "skipped_terminal"}, False
     log_path, run_path = _validate_job_paths(root, job)
-    project_dir = root / "projects" / job.project
-    run = runner.run_context(project_dir, job) if run_path is not None else None
-    alias = alias_of(project_dir, job)
+    if (current.project, current.log_path, current.run_dir) != (
+        job.project,
+        job.log_path,
+        job.run_dir,
+    ):
+        log_path, run_path = _validate_job_paths(root, current)
+    project_dir = root / "projects" / current.project
+    run = runner.run_context(project_dir, current) if run_path is not None else None
+    alias = alias_of(project_dir, current)
     target = remote.get_remote(root, alias)
     cursor = _load_telemetry_cursor(run_path)
     try:
         payload = remote.job_telemetry(
             target,
-            job.id,
+            current.id,
             log_offset=cursor["log_offset"],
             vram_offset=cursor["vram_offset"],
             max_bytes=TELEMETRY_MAX_BYTES,
         )
-    except FtwError:
-        offline_s = _record_offline_safe(root, job.id, run)
+    except FtwError as exc:
+        if exc.code != remote.EXIT_REMOTE_UNREACHABLE:
+            raise
+        offline_s = _record_offline_safe(root, current.id, run)
         if offline_s >= LOST_AFTER_S:
-            was_running = job.status == "running"
-            _mark_lost_safe(root, job.id, run, offline_s)
-            return {"job_id": job.id, "status": "lost"}, was_running
-        return {"job_id": job.id, "status": "offline"}, False
-    _touch_contact_safe(root, job.id, run)
+            was_running = current.status == "running"
+            _mark_lost_safe(root, current.id, run, offline_s)
+            return {"job_id": current.id, "status": "lost"}, was_running
+        return {"job_id": current.id, "status": "offline"}, False
+    _touch_contact_safe(root, current.id, run)
     remote_job, needs_drain = _apply_telemetry_payload(log_path, run_path, payload, cursor)
     if str(remote_job.get("status") or "running") == "running":
-        return {"job_id": job.id, "status": "synced"}, False
+        return {"job_id": current.id, "status": "synced"}, False
     if needs_drain:
-        _drain_trailing_log(root, target, job, cursor)
+        _drain_trailing_log(root, target, current, cursor)
         if run_path is not None:
             cursor_path = paths.assert_no_symlink_chain(run_path / TELEMETRY_CURSOR_FILE, run_path)
             _write_json_atomic(cursor_path, cursor)
-    return _finalize_remote_job(root, target, job, run, remote_job)
+    return _finalize_remote_job(root, target, current, run, remote_job)
 
 
 def sync_remote_job(
