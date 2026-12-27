@@ -2,22 +2,30 @@ import { useEffect, useRef, useState } from "react";
 import type { DragEvent, FormEvent } from "react";
 import {
   createProject,
+  downloadDataTemplate,
   importUploadedData,
+  loadTutorialIntoProject,
   newIdempotencyKey,
+  previewUploadedSheet,
   uploadDataFile,
   type CreateProjectMethod,
-  type ImportDataFormat,
+  type DataTemplateFormat,
   type ImportUploadedDataResult,
   type UploadDataResult,
 } from "../lib/api";
 import { toApiProjectMethod } from "../lib/m1a_fixes";
 import { formatBytes, suggestSlugFromDisplayName } from "../lib/m1b_helpers";
+import {
+  asImportFormat,
+  hasAllowedUploadExtension,
+  readinessBadge,
+  templateFormats,
+} from "../lib/m1c_helpers";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 
 const PROJECT_NAME_RE = /^[a-z][a-z0-9-]{1,38}$/;
 const MAX_DISPLAY_NAME_LEN = 80;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
-const ALLOWED_EXTENSIONS = [".jsonl", ".json", ".csv"] as const;
 const MAX_PREVIEW_ROWS = 20;
 const PREVIEW_CELL_MAX_CHARS = 140;
 const DEFAULT_BASE_MODEL_LABEL = "Qwen2.5-0.5B";
@@ -42,22 +50,12 @@ function assertNever(value: never): never {
   throw new Error(`未处理的向导步骤：${String(value)}`);
 }
 
-function hasAllowedExtension(filename: string): boolean {
-  const lower = filename.toLowerCase();
-  return ALLOWED_EXTENSIONS.some((ext) => lower.endsWith(ext));
-}
-
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) return true;
   }
   return false;
-}
-
-function asImportFormat(raw: string): ImportDataFormat | null {
-  if (raw === "jsonl" || raw === "json" || raw === "csv") return raw;
-  return null;
 }
 
 function formatPreviewCell(value: unknown): string {
@@ -118,9 +116,12 @@ export function NewProjectModal({
   const [createdCli, setCreatedCli] = useState<string | null>(null);
   const createKeyRef = useRef<{ signature: string; key: string } | null>(null);
 
-  // 步骤 2：上传预览 & 列映射
+  // 步骤 2：上传预览 & 列映射 & 多 Sheet / 模板 / 内置样例
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [sheetLoading, setSheetLoading] = useState(false);
+  const [downloadingFmt, setDownloadingFmt] = useState<DataTemplateFormat | null>(null);
+  const [tutorialBusy, setTutorialBusy] = useState(false);
   const [uploadError, setUploadError] = useState<unknown>(null);
   const [preview, setPreview] = useState<UploadDataResult | null>(null);
   const [promptCol, setPromptCol] = useState("");
@@ -129,12 +130,16 @@ export function NewProjectModal({
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<unknown>(null);
   const importKeyRef = useRef<{ signature: string; key: string } | null>(null);
+  const tutorialKeyRef = useRef<{ project: string; key: string } | null>(null);
+  const tutorialBusyRef = useRef(false);
+  const sheetEpochRef = useRef(0);
+  const mountedRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // 步骤 3：导入结果
   const [importResult, setImportResult] = useState<ImportUploadedDataResult | null>(null);
 
-  const anyBusy = createBusy || uploading || importing;
+  const anyBusy = createBusy || uploading || sheetLoading || importing || tutorialBusy;
   const trimmedDisplay = displayNameInput.trim();
   const trimmedName = nameInput.trim();
   const displayTooLong = displayNameInput.length > MAX_DISPLAY_NAME_LEN;
@@ -143,6 +148,14 @@ export function NewProjectModal({
   const hasIdentity = trimmedDisplay.length > 0 || trimmedName.length > 0;
   const canCreate = hasIdentity && !displayTooLong && !displayHasCtrl && isNameValid;
   const suggestedSlug = suggestSlugFromDisplayName(trimmedDisplay);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      sheetEpochRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
@@ -211,8 +224,8 @@ export function NewProjectModal({
     if (!file || !activeProject) return;
     setUploadError(null);
     setImportError(null);
-    if (!hasAllowedExtension(file.name)) {
-      setUploadError(new Error("仅支持 .jsonl、.json 或 .csv 格式的数据文件。"));
+    if (!hasAllowedUploadExtension(file.name)) {
+      setUploadError(new Error("仅支持 .jsonl、.json、.csv 或 .xlsx 格式的数据文件。"));
       return;
     }
     if (file.size === 0) {
@@ -225,18 +238,95 @@ export function NewProjectModal({
       );
       return;
     }
+    sheetEpochRef.current += 1;
+    const uploadEpoch = sheetEpochRef.current;
     setUploading(true);
     try {
       const result = await uploadDataFile(activeProject, token, file);
+      if (!mountedRef.current || sheetEpochRef.current !== uploadEpoch) return;
       setPreview(result);
       setPromptCol(result.suggested_mapping.prompt ?? "");
       setResponseCol(result.suggested_mapping.response ?? "");
       setSystemCol(result.suggested_mapping.system ?? "");
       importKeyRef.current = null;
     } catch (caught) {
+      if (!mountedRef.current || sheetEpochRef.current !== uploadEpoch) return;
       setUploadError(caught);
     } finally {
-      setUploading(false);
+      if (mountedRef.current && sheetEpochRef.current === uploadEpoch) {
+        setUploading(false);
+      }
+    }
+  }
+
+  async function handleSheetChange(nextSheet: string): Promise<void> {
+    if (!preview || !activeProject || nextSheet === preview.selected_sheet) return;
+    sheetEpochRef.current += 1;
+    const epoch = sheetEpochRef.current;
+    setSheetLoading(true);
+    setUploadError(null);
+    setImportError(null);
+    try {
+      const refreshed = await previewUploadedSheet(
+        activeProject,
+        token,
+        preview.upload_id,
+        nextSheet,
+      );
+      if (!mountedRef.current || sheetEpochRef.current !== epoch) return;
+      setPreview(refreshed);
+      setPromptCol(refreshed.suggested_mapping.prompt ?? "");
+      setResponseCol(refreshed.suggested_mapping.response ?? "");
+      setSystemCol(refreshed.suggested_mapping.system ?? "");
+      importKeyRef.current = null;
+    } catch (caught) {
+      if (!mountedRef.current || sheetEpochRef.current !== epoch) return;
+      setUploadError(caught);
+    } finally {
+      if (mountedRef.current && sheetEpochRef.current === epoch) {
+        setSheetLoading(false);
+      }
+    }
+  }
+
+  async function handleDownloadTemplate(fmt: DataTemplateFormat): Promise<void> {
+    if (downloadingFmt !== null) return;
+    setDownloadingFmt(fmt);
+    setUploadError(null);
+    try {
+      await downloadDataTemplate(fmt, token);
+    } catch (caught) {
+      if (mountedRef.current) setUploadError(caught);
+    } finally {
+      if (mountedRef.current) setDownloadingFmt(null);
+    }
+  }
+
+  async function handleLoadTutorial(): Promise<void> {
+    if (!activeProject || tutorialBusyRef.current || anyBusy) return;
+    tutorialBusyRef.current = true;
+    setTutorialBusy(true);
+    setUploadError(null);
+    setImportError(null);
+    if (!tutorialKeyRef.current || tutorialKeyRef.current.project !== activeProject) {
+      tutorialKeyRef.current = { project: activeProject, key: newIdempotencyKey() };
+    }
+    try {
+      const result = await loadTutorialIntoProject(
+        activeProject,
+        token,
+        tutorialKeyRef.current.key,
+      );
+      tutorialKeyRef.current = null;
+      if (!mountedRef.current) return;
+      setImportResult(result);
+      onDataImported?.(activeProject);
+      setStep("done");
+    } catch (caught) {
+      if (mountedRef.current) setImportError(caught);
+    } finally {
+      tutorialBusyRef.current = false;
+      if (mountedRef.current) setTutorialBusy(false);
     }
   }
 
@@ -244,7 +334,7 @@ export function NewProjectModal({
     event.preventDefault();
     event.stopPropagation();
     setDragging(false);
-    if (uploading || importing) return;
+    if (uploading || sheetLoading || importing || tutorialBusy) return;
     const dropped = event.dataTransfer.files[0] ?? null;
     void handleSelectedFile(dropped);
   }
@@ -277,6 +367,7 @@ export function NewProjectModal({
     const payload = {
       upload_id: preview.upload_id,
       format: asImportFormat(preview.format),
+      sheet: preview.selected_sheet ?? null,
       mapping: isChat
         ? null
         : {
@@ -298,18 +389,21 @@ export function NewProjectModal({
         payload,
         importKeyRef.current.key,
       );
+      if (!mountedRef.current) return;
       setImportResult(result);
       onDataImported?.(activeProject);
       setStep("done");
     } catch (caught) {
-      setImportError(caught);
+      if (mountedRef.current) setImportError(caught);
     } finally {
-      setImporting(false);
+      if (mountedRef.current) setImporting(false);
     }
   }
 
   function resetUpload(): void {
+    sheetEpochRef.current += 1;
     setPreview(null);
+    setSheetLoading(false);
     setPromptCol("");
     setResponseCol("");
     setSystemCol("");
@@ -507,11 +601,13 @@ export function NewProjectModal({
     const isChat = preview?.detected_format === "chat";
     const sameColumnWarning =
       !isChat && promptCol !== "" && responseCol !== "" && promptCol === responseCol;
+    const uploadBusy = uploading || sheetLoading || importing || tutorialBusy;
     const canConfirmImport =
       preview !== null &&
-      !uploading &&
-      !importing &&
+      !uploadBusy &&
       (isChat || (promptCol.trim() !== "" && responseCol.trim() !== ""));
+    const previewReadiness = preview?.readiness ?? null;
+    const previewBadge = previewReadiness ? readinessBadge(previewReadiness) : null;
 
     return (
       <>
@@ -533,10 +629,33 @@ export function NewProjectModal({
             ) : null}
           </p>
 
+          <div className="m1c-template-bar">
+            <div className="m1c-template-actions">
+              <span className="muted small">没有现成文件？先下载模板或加载示例：</span>
+              {templateFormats().map((item) => (
+                <button
+                  key={item.fmt}
+                  type="button"
+                  disabled={downloadingFmt !== null || tutorialBusy}
+                  onClick={() => void handleDownloadTemplate(item.fmt)}
+                >
+                  {downloadingFmt === item.fmt ? "正在下载…" : item.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              disabled={uploadBusy || !activeProject}
+              onClick={() => void handleLoadTutorial()}
+            >
+              {tutorialBusy ? "正在加载示例…" : "加载内置示例数据"}
+            </button>
+          </div>
+
           <input
             ref={fileInputRef}
             type="file"
-            accept=".jsonl,.json,.csv"
+            accept=".jsonl,.json,.csv,.xlsx"
             className="visually-hidden"
             onChange={(event) => {
               const picked = event.target.files?.[0] ?? null;
@@ -556,10 +675,10 @@ export function NewProjectModal({
               onDragLeave={handleDragLeave}
               onDrop={handleDrop}
               onClick={() => {
-                if (!uploading) fileInputRef.current?.click();
+                if (!uploadBusy) fileInputRef.current?.click();
               }}
               onKeyDown={(event) => {
-                if ((event.key === "Enter" || event.key === " ") && !uploading) {
+                if ((event.key === "Enter" || event.key === " ") && !uploadBusy) {
                   event.preventDefault();
                   fileInputRef.current?.click();
                 }
@@ -570,12 +689,13 @@ export function NewProjectModal({
               </p>
               <p className="muted small">
                 支持 <code className="mono">.jsonl</code> / <code className="mono">.json</code> /{" "}
-                <code className="mono">.csv</code>，单文件上限 <strong>100 MiB</strong>。上传预览不会修改现有训练数据，确认后才会安全归档导入。
+                <code className="mono">.csv</code> / <code className="mono">.xlsx</code>，单文件上限{" "}
+                <strong>100 MiB</strong>。上传预览不会修改现有训练数据，确认后才会安全归档导入。
               </p>
               <button
                 type="button"
                 className="primary-btn"
-                disabled={uploading}
+                disabled={uploadBusy}
                 onClick={(event) => {
                   event.stopPropagation();
                   fileInputRef.current?.click();
@@ -597,10 +717,45 @@ export function NewProjectModal({
                   </span>
                   <span className="chip">预览样例：{preview.sample_count} 行</span>
                 </div>
-                <button type="button" onClick={resetUpload} disabled={importing}>
+                <button type="button" onClick={resetUpload} disabled={uploadBusy}>
                   重选文件
                 </button>
               </div>
+
+              {preview.sheets.length > 0 ? (
+                <div className="m1c-sheet-bar">
+                  <label htmlFor="ftflow-xlsx-sheet" className="small">
+                    <strong>Excel 工作表（Sheet）</strong>
+                  </label>
+                  <select
+                    id="ftflow-xlsx-sheet"
+                    value={preview.selected_sheet ?? preview.sheets[0]?.name ?? ""}
+                    disabled={uploadBusy}
+                    onChange={(event) => void handleSheetChange(event.target.value)}
+                  >
+                    {preview.sheets.map((sheet) => (
+                      <option key={sheet.name} value={sheet.name}>
+                        {sheet.is_empty
+                          ? `${sheet.name}（空表）`
+                          : `${sheet.name}（约 ${sheet.estimated_rows} 行）`}
+                      </option>
+                    ))}
+                  </select>
+                  {sheetLoading ? <span className="muted small">正在切换工作表预览…</span> : null}
+                </div>
+              ) : null}
+
+              {previewReadiness && previewBadge ? (
+                <div className={`m1c-readiness-banner ${previewBadge.cssClass}`}>
+                  <span className={`badge ${previewBadge.cssClass}`}>{previewBadge.label}</span>
+                  <div className="m1c-readiness-text">
+                    <strong>{previewReadiness.message}</strong>
+                    {previewReadiness.advice ? (
+                      <span className="muted small">{previewReadiness.advice}</span>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
 
               {preview.warnings.length > 0 ? (
                 <div className="notice">
@@ -632,7 +787,7 @@ export function NewProjectModal({
                           id="ftflow-map-prompt"
                           value={promptCol}
                           onChange={(event) => setPromptCol(event.target.value)}
-                          disabled={importing}
+                          disabled={uploadBusy}
                         >
                           <option value="">请选择提问列…</option>
                           {columns.map((col) => (
@@ -651,7 +806,7 @@ export function NewProjectModal({
                           id="ftflow-map-response"
                           value={responseCol}
                           onChange={(event) => setResponseCol(event.target.value)}
-                          disabled={importing}
+                          disabled={uploadBusy}
                         >
                           <option value="">请选择回答列…</option>
                           {columns.map((col) => (
@@ -668,7 +823,7 @@ export function NewProjectModal({
                           id="ftflow-map-system"
                           value={systemCol}
                           onChange={(event) => setSystemCol(event.target.value)}
-                          disabled={importing}
+                          disabled={uploadBusy}
                         >
                           <option value="">不使用系统设定列</option>
                           {columns.map((col) => (
@@ -745,7 +900,7 @@ export function NewProjectModal({
             <button
               type="button"
               onClick={() => onClose(activeProject || undefined)}
-              disabled={uploading || importing}
+              disabled={uploadBusy}
             >
               暂不上传，直接进入工作台
             </button>
@@ -753,7 +908,7 @@ export function NewProjectModal({
             <button
               type="button"
               onClick={() => onClose()}
-              disabled={uploading || importing}
+              disabled={uploadBusy}
             >
               取消
             </button>
@@ -773,6 +928,8 @@ export function NewProjectModal({
   }
 
   function renderDoneStep() {
+    const readiness = importResult?.readiness ?? null;
+    const badge = readiness ? readinessBadge(readiness) : null;
     return (
       <>
         <div className="modal-body">
@@ -790,6 +947,15 @@ export function NewProjectModal({
               成功导入{" "}
               {importResult?.rows ?? 0} 条训练样本
             </h4>
+            {readiness && badge ? (
+              <div className={`m1c-readiness-banner ${badge.cssClass}`}>
+                <span className={`badge ${badge.cssClass}`}>{badge.label}</span>
+                <div className="m1c-readiness-text">
+                  <strong>{readiness.message}</strong>
+                  {readiness.advice ? <span className="muted small">{readiness.advice}</span> : null}
+                </div>
+              </div>
+            ) : null}
             <dl className="kv">
               <dt>导入条数</dt>
               <dd className="mono">{importResult?.rows ?? 0} 条</dd>
@@ -800,6 +966,12 @@ export function NewProjectModal({
               </dd>
               <dt>数据格式</dt>
               <dd className="mono">{importResult?.format || "—"}</dd>
+              {importResult?.sheet ? (
+                <>
+                  <dt>来源工作表</dt>
+                  <dd className="mono">{importResult.sheet}</dd>
+                </>
+              ) : null}
               <dt>内容校验</dt>
               <dd className="mono">
                 {importResult?.sha256 ? `${importResult.sha256.slice(0, 16)}…` : "—"}

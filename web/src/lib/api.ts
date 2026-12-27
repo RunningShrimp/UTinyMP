@@ -20,6 +20,8 @@ export class ApiError extends Error {
   readonly hint: string | null;
   /** 服务端领域退出码（ADR-0021/0022，如 11=数据泄漏、17=并发占卡）；缺失时为 null。 */
   readonly code: number | null;
+  /** Problem Details 扩展字段（如 409 漂移冲突中的 hand_edited_files / drifts）。 */
+  readonly extra: JsonObject | null;
 
   constructor(
     status: number,
@@ -27,6 +29,7 @@ export class ApiError extends Error {
     type: string | null = null,
     hint: string | null = null,
     code: number | null = null,
+    extra: JsonObject | null = null,
   ) {
     super(detail);
     this.status = status;
@@ -34,6 +37,7 @@ export class ApiError extends Error {
     this.type = type;
     this.hint = hint;
     this.code = code;
+    this.extra = extra;
     this.name = "ApiError";
   }
 }
@@ -443,27 +447,32 @@ export function authHeaders(token: string): Record<string, string> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
+async function throwFromResponse(response: Response): Promise<never> {
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  const problem = parseProblem(body);
+  const fallbackDetail =
+    response.status === 413
+      ? "文件体积超过上限（最大 100 MiB）"
+      : response.statusText || "请求失败";
+  const detail = problem?.detail ?? problem?.title ?? fallbackDetail;
+  throw new ApiError(
+    response.status,
+    detail || "请求失败",
+    problem?.type ?? null,
+    problem?.hint ?? null,
+    problem?.code ?? null,
+    asObject(body),
+  );
+}
+
 async function readJson(response: Response): Promise<unknown> {
   if (!response.ok) {
-    let body: unknown = null;
-    try {
-      body = await response.json();
-    } catch {
-      body = null;
-    }
-    const problem = parseProblem(body);
-    const fallbackDetail =
-      response.status === 413
-        ? "文件体积超过上限（最大 100 MiB）"
-        : response.statusText || "请求失败";
-    const detail = problem?.detail ?? problem?.title ?? fallbackDetail;
-    throw new ApiError(
-      response.status,
-      detail || "请求失败",
-      problem?.type ?? null,
-      problem?.hint ?? null,
-      problem?.code ?? null,
-    );
+    await throwFromResponse(response);
   }
   return (await response.json()) as unknown;
 }
@@ -706,18 +715,57 @@ function parseEvaluation(value: unknown): EvaluationReport | null {
   };
 }
 
-/** 面板聚合（GET /projects/{name}/reports）：leakage + evaluation，缺失 null。
+export type DataReadiness = {
+  status: "blocked" | "low" | "ready";
+  rows: number;
+  min_required: number;
+  recommended_min: number;
+  message: string;
+  advice: string;
+};
+
+function parseReadiness(value: unknown): DataReadiness | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const rawStatus = readString(obj, "status");
+  const status: DataReadiness["status"] =
+    rawStatus === "ready" || rawStatus === "low" || rawStatus === "blocked"
+      ? rawStatus
+      : "blocked";
+  return {
+    status,
+    rows: readNumber(obj, "rows") ?? 0,
+    min_required: readNumber(obj, "min_required") ?? 3,
+    recommended_min: readNumber(obj, "recommended_min") ?? 20,
+    message: readString(obj, "message") ?? "",
+    advice: readString(obj, "advice") ?? "",
+  };
+}
+
+export type Reports = {
+  leakage: LeakageReport | null;
+  evaluation: EvaluationReport | null;
+  profile: JsonObject | null;
+  import_report: JsonObject | null;
+  data_quality: JsonObject | null;
+  rejects_count: number;
+  readiness: DataReadiness | null;
+};
+
+/** 面板聚合（GET /projects/{name}/reports）：leakage + evaluation + M1-C 工作台画像与实时就绪度。
  *  reports/ 在 FORBIDDEN_FILES（禁改不可读写），不走 /files 读口——专用端点
- *  点名读这两个文件（GUI 数据与报告面板的数据源）。 */
-export async function fetchReports(
-  name: string,
-  token: string,
-): Promise<{ leakage: LeakageReport | null; evaluation: EvaluationReport | null }> {
+ *  点名读这些报告文件（GUI 数据与报告面板的数据源）。 */
+export async function fetchReports(name: string, token: string): Promise<Reports> {
   const body = await getJson(`/projects/${encodeURIComponent(name)}/reports`, token);
   const obj = asObject(body);
   return {
     leakage: obj ? parseLeakage(obj.leakage) : null,
     evaluation: obj ? parseEvaluation(obj.evaluation) : null,
+    profile: obj ? readObject(obj, "profile") : null,
+    import_report: obj ? readObject(obj, "import_report") : null,
+    data_quality: obj ? readObject(obj, "data_quality") : null,
+    rejects_count: obj ? (readNumber(obj, "rejects_count") ?? 0) : 0,
+    readiness: obj ? parseReadiness(obj.readiness) : null,
   };
 }
 
@@ -948,6 +996,34 @@ export type SpecDiff = {
   changes: SpecDiffChange[];
 };
 
+export type HardwareProfile = {
+  target: string;
+  accelerator: "cuda" | "mps" | "cpu";
+  gpu_name: string | null;
+  gpu_count: number;
+  vram_total_mib: number | null;
+  compute_capability: number | null;
+  bf16_supported: boolean;
+  driver_version: string | null;
+  cuda_version: string | null;
+  memory_gb: number | null;
+  disk_free_gb: number | null;
+  arch: "x86_64" | "arm64" | "unknown";
+  collected_at: string;
+  stale: boolean;
+};
+
+export type RecommendPreset = {
+  id: string;
+  label: string;
+  description: string;
+  model: string;
+  method: string;
+  precision: string;
+  estimated_minutes: number;
+  patch: JsonObject;
+};
+
 export type RecommendResult = {
   project: string;
   target: string;
@@ -955,6 +1031,13 @@ export type RecommendResult = {
   warnings: RecommendNote[];
   alternatives: RecommendNote[];
   unsupported: RecommendNote[];
+  hardware?: HardwareProfile | null;
+  budget_gb?: number | null;
+  sample_count?: number | null;
+  explanation?: string | null;
+  estimated_minutes?: number | null;
+  presets?: RecommendPreset[];
+  cached_models?: string[];
 } & (
   | { applied: false; spec_diff: null }
   | { applied: true; spec_diff: SpecDiff | null }
@@ -1049,6 +1132,49 @@ function parseSpecDiff(value: unknown): SpecDiff | null {
   return { path: readString(obj, "path") ?? "", changes };
 }
 
+function parseHardwareProfile(value: unknown): HardwareProfile | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const accelRaw = readString(obj, "accelerator");
+  const accelerator: HardwareProfile["accelerator"] =
+    accelRaw === "cuda" || accelRaw === "mps" || accelRaw === "cpu" ? accelRaw : "cpu";
+  const archRaw = readString(obj, "arch");
+  const arch: HardwareProfile["arch"] =
+    archRaw === "x86_64" || archRaw === "arm64" ? archRaw : "unknown";
+  return {
+    target: readString(obj, "target") ?? "local",
+    accelerator,
+    gpu_name: readString(obj, "gpu_name"),
+    gpu_count: readNumber(obj, "gpu_count") ?? 1,
+    vram_total_mib: readNumber(obj, "vram_total_mib"),
+    compute_capability: readNumber(obj, "compute_capability"),
+    bf16_supported: obj.bf16_supported === true,
+    driver_version: readString(obj, "driver_version"),
+    cuda_version: readString(obj, "cuda_version"),
+    memory_gb: readNumber(obj, "memory_gb"),
+    disk_free_gb: readNumber(obj, "disk_free_gb"),
+    arch,
+    collected_at: readString(obj, "collected_at") ?? "",
+    stale: obj.stale === true,
+  };
+}
+
+function parseRecommendPreset(value: unknown): RecommendPreset | null {
+  const obj = asObject(value);
+  const id = obj ? readString(obj, "id") : null;
+  if (!obj || id === null) return null;
+  return {
+    id,
+    label: readString(obj, "label") ?? id,
+    description: readString(obj, "description") ?? "",
+    model: readString(obj, "model") ?? "",
+    method: readString(obj, "method") ?? "",
+    precision: readString(obj, "precision") ?? "",
+    estimated_minutes: readNumber(obj, "estimated_minutes") ?? 0,
+    patch: readObject(obj, "patch") ?? {},
+  };
+}
+
 function parseRecommend(value: unknown, apply: boolean): RecommendResult | null {
   const obj = asObject(value);
   const project = obj ? readString(obj, "project") : null;
@@ -1056,6 +1182,12 @@ function parseRecommend(value: unknown, apply: boolean): RecommendResult | null 
   const choices = readArray(obj, "choices")
     .map(parseRecommendChoice)
     .filter((choice): choice is RecommendChoice => choice !== null);
+  const presets = Array.isArray(obj.presets)
+    ? obj.presets
+        .map(parseRecommendPreset)
+        .filter((item): item is RecommendPreset => item !== null)
+    : undefined;
+  const cachedModels = Array.isArray(obj.cached_models) ? stringRows(obj, "cached_models") : undefined;
   const base = {
     project,
     target: readString(obj, "target") ?? "local",
@@ -1063,6 +1195,13 @@ function parseRecommend(value: unknown, apply: boolean): RecommendResult | null 
     warnings: parseNotes(obj.warnings),
     alternatives: parseNotes(obj.alternatives),
     unsupported: parseNotes(obj.unsupported),
+    ...("hardware" in obj ? { hardware: parseHardwareProfile(obj.hardware) } : {}),
+    ...("budget_gb" in obj ? { budget_gb: readNumber(obj, "budget_gb") } : {}),
+    ...("sample_count" in obj ? { sample_count: readNumber(obj, "sample_count") } : {}),
+    ...("explanation" in obj ? { explanation: readString(obj, "explanation") } : {}),
+    ...("estimated_minutes" in obj ? { estimated_minutes: readNumber(obj, "estimated_minutes") } : {}),
+    ...(presets !== undefined ? { presets } : {}),
+    ...(cachedModels !== undefined ? { cached_models: cachedModels } : {}),
   };
   // 判别 union 收窄：dry-run 恒无 diff；apply 的 diff 可为 null（无变化）。
   return apply
@@ -2244,6 +2383,18 @@ export type UploadSuggestedMapping = {
   system: string | null;
 };
 
+export type SheetInfo = {
+  name: string;
+  estimated_rows: number;
+  is_empty: boolean;
+};
+
+export type ImportRejectedSample = {
+  line: number;
+  reason: string;
+  raw?: string;
+};
+
 export type UploadDataResult = {
   upload_id: string;
   filename: string;
@@ -2255,6 +2406,9 @@ export type UploadDataResult = {
   preview_rows: Record<string, unknown>[];
   warnings: string[];
   sample_count: number;
+  sheets: SheetInfo[];
+  selected_sheet: string | null;
+  readiness: DataReadiness | null;
 };
 
 function parseSuggestedMapping(value: unknown): UploadSuggestedMapping {
@@ -2266,7 +2420,63 @@ function parseSuggestedMapping(value: unknown): UploadSuggestedMapping {
   };
 }
 
-/** 阶段 A：原始二进制流上传数据文件并获取前 20 行预览与建议列映射（ADR-0022 §2）。 */
+function parseSheetList(value: unknown): SheetInfo[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const obj = asObject(item);
+    const name = obj ? readString(obj, "name") : null;
+    if (!obj || name === null) return [];
+    return [
+      {
+        name,
+        estimated_rows: readNumber(obj, "estimated_rows") ?? 0,
+        is_empty: obj.is_empty === true,
+      },
+    ];
+  });
+}
+
+function parseRejectedSamples(value: unknown): ImportRejectedSample[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const obj = asObject(item);
+    if (!obj) return [];
+    const line = readNumber(obj, "line") ?? 0;
+    const reason = readString(obj, "reason") ?? "";
+    const raw = readString(obj, "raw");
+    return raw !== null ? [{ line, reason, raw }] : [{ line, reason }];
+  });
+}
+
+function parseUploadPreview(
+  body: unknown,
+  fallbackFilename: string,
+  fallbackSize: number,
+): UploadDataResult {
+  const obj = asObject(body);
+  const uploadId = obj ? readString(obj, "upload_id") : null;
+  if (!obj || uploadId === null) throw new Error("上传预览响应不合法");
+  const previewRows = readArray(obj, "preview_rows")
+    .map(asObject)
+    .filter((row): row is Record<string, unknown> => row !== null);
+  return {
+    upload_id: uploadId,
+    filename: readString(obj, "filename") ?? fallbackFilename,
+    format: readString(obj, "format") ?? "",
+    detected_format: readString(obj, "detected_format") ?? "tabular",
+    size_bytes: readNumber(obj, "size_bytes") ?? fallbackSize,
+    columns: stringRows(obj, "columns"),
+    suggested_mapping: parseSuggestedMapping(obj.suggested_mapping),
+    preview_rows: previewRows,
+    warnings: stringRows(obj, "warnings"),
+    sample_count: readNumber(obj, "sample_count") ?? previewRows.length,
+    sheets: parseSheetList(obj.sheets),
+    selected_sheet: readString(obj, "selected_sheet"),
+    readiness: parseReadiness(obj.readiness),
+  };
+}
+
+/** 阶段 A：原始二进制流上传数据文件并获取前 20 行预览与建议列映射（ADR-0022 §2 / ADR-0026）。 */
 export async function uploadDataFile(
   name: string,
   token: string,
@@ -2285,27 +2495,79 @@ export async function uploadDataFile(
     },
   );
   const body = await readJson(response);
-  const obj = asObject(body);
-  const uploadId = obj ? readString(obj, "upload_id") : null;
-  if (!obj || uploadId === null) throw new Error("上传预览响应不合法");
-  const previewRows = readArray(obj, "preview_rows")
-    .map(asObject)
-    .filter((row): row is Record<string, unknown> => row !== null);
-  return {
-    upload_id: uploadId,
-    filename: readString(obj, "filename") ?? file.name,
-    format: readString(obj, "format") ?? "",
-    detected_format: readString(obj, "detected_format") ?? "tabular",
-    size_bytes: readNumber(obj, "size_bytes") ?? file.size,
-    columns: stringRows(obj, "columns"),
-    suggested_mapping: parseSuggestedMapping(obj.suggested_mapping),
-    preview_rows: previewRows,
-    warnings: stringRows(obj, "warnings"),
-    sample_count: readNumber(obj, "sample_count") ?? previewRows.length,
-  };
+  return parseUploadPreview(body, file.name, file.size);
 }
 
-export type ImportDataFormat = "jsonl" | "json" | "csv";
+/** 切换 .xlsx 工作表后重新采样已暂存的上传文件（GET .../uploads/{upload_id}/preview?sheet=）。 */
+export async function previewUploadedSheet(
+  name: string,
+  token: string,
+  uploadId: string,
+  sheet?: string | null,
+): Promise<UploadDataResult> {
+  const params = new URLSearchParams();
+  if (sheet) params.set("sheet", sheet);
+  const query = params.toString();
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/data/uploads/${encodeURIComponent(uploadId)}/preview${query ? `?${query}` : ""}`,
+    token,
+  );
+  return parseUploadPreview(body, uploadId, 0);
+}
+
+export type DataTemplateFormat = "csv" | "jsonl" | "xlsx";
+
+function parseContentDispositionFilename(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const utf8Match = header.match(/filename\*=UTF-8''([^;\s]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1]).trim();
+      if (decoded && !decoded.includes("/") && !decoded.includes("\\") && !decoded.includes("..")) {
+        return decoded;
+      }
+    } catch {
+      return fallback;
+    }
+  }
+  const plainMatch = header.match(/filename="?([^";\r\n]+)"?/i);
+  const raw = plainMatch?.[1]?.trim();
+  if (!raw || raw.includes("/") || raw.includes("\\") || raw.includes("..")) return fallback;
+  return raw;
+}
+
+/** 鉴权下载数据模板（GET /api/data/templates/{fmt}）：fetch → Blob URL → 触发下载 → 释放 URL。 */
+export async function downloadDataTemplate(
+  fmt: DataTemplateFormat,
+  token: string,
+): Promise<string> {
+  const response = await fetch(`${BASE}/data/templates/${encodeURIComponent(fmt)}`, {
+    headers: authHeaders(token),
+  });
+  if (!response.ok) {
+    await throwFromResponse(response);
+  }
+  const blob = await response.blob();
+  const filename = parseContentDispositionFilename(
+    response.headers.get("content-disposition"),
+    `ftflow-template.${fmt}`,
+  );
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  anchor.rel = "noopener";
+  document.body.appendChild(anchor);
+  try {
+    anchor.click();
+  } finally {
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+  }
+  return filename;
+}
+
+export type ImportDataFormat = "jsonl" | "json" | "csv" | "xlsx";
 
 export type ImportColumnMapping = {
   prompt: string;
@@ -2317,20 +2579,48 @@ export type ImportUploadedDataPayload = {
   upload_id: string;
   format?: ImportDataFormat | null;
   mapping?: ImportColumnMapping | null;
+  sheet?: string | null;
 };
 
 export type ImportUploadedDataResult = {
   ok: boolean;
   rows: number;
   bad_rows: number;
+  rejected_samples: ImportRejectedSample[];
   format: string;
   sha256: string;
   snapshot: string | null;
+  sheet: string | null;
+  status: string;
+  readiness: DataReadiness | null;
   replayed: boolean;
   cli: string;
 };
 
-/** 阶段 B：按用户确认的列映射落盘到 datasets/source/raw.jsonl 并归档快照。 */
+export type LoadTutorialResult = ImportUploadedDataResult & {
+  origin: string;
+};
+
+function parseImportResult(body: unknown, errorMessage: string): ImportUploadedDataResult {
+  const obj = asObject(body);
+  if (!obj) throw new Error(errorMessage);
+  return {
+    ok: obj.ok === true,
+    rows: readNumber(obj, "rows") ?? 0,
+    bad_rows: readNumber(obj, "bad_rows") ?? 0,
+    rejected_samples: parseRejectedSamples(obj.rejected_samples),
+    format: readString(obj, "format") ?? "",
+    sha256: readString(obj, "sha256") ?? "",
+    snapshot: readString(obj, "snapshot"),
+    sheet: readString(obj, "sheet"),
+    status: readString(obj, "status") ?? "",
+    readiness: parseReadiness(obj.readiness),
+    replayed: obj.replayed === true,
+    cli: readString(obj, "cli") ?? "",
+  };
+}
+
+/** 阶段 B：按用户确认的列映射与工作表落盘到 datasets/source/raw.jsonl 并归档快照。 */
 export async function importUploadedData(
   name: string,
   token: string,
@@ -2343,17 +2633,26 @@ export async function importUploadedData(
     payload,
     idempotencyKey,
   );
+  return parseImportResult(body, "导入数据响应不合法");
+}
+
+/** 一键将内置客服问答样例加载到已有工程（POST /api/projects/{name}/data/sample/tutorial）。 */
+export async function loadTutorialIntoProject(
+  name: string,
+  token: string,
+  idempotencyKey?: string,
+): Promise<LoadTutorialResult> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/data/sample/tutorial`,
+    token,
+    {},
+    idempotencyKey,
+  );
   const obj = asObject(body);
-  if (!obj) throw new Error("导入数据响应不合法");
+  const parsed = parseImportResult(body, "加载示例数据响应不合法");
   return {
-    ok: obj.ok === true,
-    rows: readNumber(obj, "rows") ?? 0,
-    bad_rows: readNumber(obj, "bad_rows") ?? 0,
-    format: readString(obj, "format") ?? "",
-    sha256: readString(obj, "sha256") ?? "",
-    snapshot: readString(obj, "snapshot"),
-    replayed: obj.replayed === true,
-    cli: readString(obj, "cli") ?? "",
+    ...parsed,
+    origin: obj ? (readString(obj, "origin") ?? "") : "",
   };
 }
 
@@ -3194,3 +3493,534 @@ export async function createTutorialProject(
     replayed: obj.replayed === true,
   };
 }
+
+// ---------------------------------------------------------------- 数据工作台 / 五系列模型目录 / 配置写回（M1-C / ADR-0026）
+
+export type DataSampleSplit = "raw" | "train" | "valid" | "test";
+
+export type DataSampleMessage = {
+  role: string;
+  content: string;
+};
+
+export type DataSampleItem = {
+  row_index: number;
+  messages: DataSampleMessage[];
+  prompt: string;
+  row: JsonObject;
+};
+
+export type DataSamplesPage = {
+  split: DataSampleSplit;
+  readonly: boolean;
+  total: number;
+  offset: number;
+  limit: number;
+  query: string;
+  items: DataSampleItem[];
+};
+
+export type FetchDataSamplesParams = {
+  offset?: number;
+  limit?: number;
+  query?: string;
+  split?: DataSampleSplit;
+};
+
+export type DataRejectsReport = {
+  import_rejected_count: number;
+  import_rejected_samples: ImportRejectedSample[];
+  build_rejects_count: number;
+  build_rejects: JsonObject[];
+};
+
+export type DataOverlapItem = {
+  split: string;
+  other_split: string;
+  row: number;
+  test_row: number;
+  kind: string;
+  score: number;
+  prompt: string;
+  raw_rows: number[];
+};
+
+export type DataOverlapsReport = {
+  total: number;
+  truncated: boolean;
+  overlaps: DataOverlapItem[];
+};
+
+export type RebuildError = {
+  code: number;
+  message: string;
+  hint: string;
+};
+
+export type DataMutationBaseResult = {
+  ok: boolean;
+  snapshot: string | null;
+  rows: number;
+  readiness: DataReadiness | null;
+  profile_warning: string | null;
+  rebuilt: boolean;
+  rebuild_error: RebuildError | null;
+  leakage: LeakageReport | null;
+  audit_ref: string;
+  replayed: boolean;
+};
+
+export type DataDeleteResult = DataMutationBaseResult & {
+  removed_count: number;
+  deleted_rows: number[];
+};
+
+export type DataDedupeResult = DataMutationBaseResult & {
+  removed_count: number;
+  cluster_count: number;
+  kept_rows: number[];
+};
+
+function numberRows(source: JsonObject, key: string): number[] {
+  return readArray(source, key).filter(
+    (item): item is number => typeof item === "number" && Number.isFinite(item),
+  );
+}
+
+function parseSampleMessages(value: unknown): DataSampleMessage[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    const obj = asObject(item);
+    if (!obj) return [];
+    const role = readString(obj, "role") ?? "";
+    const content = readString(obj, "content") ?? "";
+    return [{ role, content }];
+  });
+}
+
+function parseRebuildError(value: unknown): RebuildError | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  return {
+    code: readNumber(obj, "code") ?? 0,
+    message: readString(obj, "message") ?? "",
+    hint: readString(obj, "hint") ?? "",
+  };
+}
+
+function parseMutationBase(obj: JsonObject): DataMutationBaseResult {
+  return {
+    ok: obj.ok === true,
+    snapshot: readString(obj, "snapshot"),
+    rows: readNumber(obj, "rows") ?? 0,
+    readiness: parseReadiness(obj.readiness),
+    profile_warning: readString(obj, "profile_warning"),
+    rebuilt: obj.rebuilt === true,
+    rebuild_error: parseRebuildError(obj.rebuild_error),
+    leakage: parseLeakage(obj.leakage),
+    audit_ref: readString(obj, "audit_ref") ?? "",
+    replayed: obj.replayed === true,
+  };
+}
+
+/** 分页检索 raw 或 validated 分片样本（GET /api/projects/{name}/data/samples）。 */
+export async function fetchDataSamples(
+  name: string,
+  token: string,
+  params: FetchDataSamplesParams = {},
+): Promise<DataSamplesPage> {
+  const query = new URLSearchParams();
+  if (params.offset !== undefined) query.set("offset", String(params.offset));
+  if (params.limit !== undefined) query.set("limit", String(params.limit));
+  if (params.query !== undefined && params.query !== "") query.set("query", params.query);
+  if (params.split !== undefined) query.set("split", params.split);
+  const qs = query.toString();
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/data/samples${qs ? `?${qs}` : ""}`,
+    token,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("样本列表响应不合法");
+  const rawSplit = readString(obj, "split");
+  const split: DataSampleSplit =
+    rawSplit === "train" || rawSplit === "valid" || rawSplit === "test" ? rawSplit : "raw";
+  const items: DataSampleItem[] = readArray(obj, "items").flatMap((entry) => {
+    const rowObj = asObject(entry);
+    const rowIndex = rowObj ? readNumber(rowObj, "row_index") : null;
+    if (!rowObj || rowIndex === null) return [];
+    return [
+      {
+        row_index: rowIndex,
+        messages: parseSampleMessages(rowObj.messages),
+        prompt: readString(rowObj, "prompt") ?? "",
+        row: readObject(rowObj, "row") ?? {},
+      },
+    ];
+  });
+  return {
+    split,
+    readonly: obj.readonly === true,
+    total: readNumber(obj, "total") ?? items.length,
+    offset: readNumber(obj, "offset") ?? (params.offset ?? 0),
+    limit: readNumber(obj, "limit") ?? (params.limit ?? 20),
+    query: readString(obj, "query") ?? (params.query ?? ""),
+    items,
+  };
+}
+
+/** 汇总导入与构建阶段坏行（GET /api/projects/{name}/data/rejects）。 */
+export async function fetchDataRejects(
+  name: string,
+  token: string,
+  limit?: number,
+): Promise<DataRejectsReport> {
+  const query = new URLSearchParams();
+  if (limit !== undefined) query.set("limit", String(limit));
+  const qs = query.toString();
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/data/rejects${qs ? `?${qs}` : ""}`,
+    token,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("坏行报告响应不合法");
+  return {
+    import_rejected_count: readNumber(obj, "import_rejected_count") ?? 0,
+    import_rejected_samples: parseRejectedSamples(obj.import_rejected_samples),
+    build_rejects_count: readNumber(obj, "build_rejects_count") ?? 0,
+    build_rejects: readArray(obj, "build_rejects")
+      .map(asObject)
+      .filter((item): item is JsonObject => item !== null),
+  };
+}
+
+/** 获取无截断的泄漏冲突列表与 raw_rows 反查（GET /api/projects/{name}/data/overlaps）。 */
+export async function fetchDataOverlaps(
+  name: string,
+  token: string,
+  limit?: number,
+): Promise<DataOverlapsReport> {
+  const query = new URLSearchParams();
+  if (limit !== undefined) query.set("limit", String(limit));
+  const qs = query.toString();
+  const body = await getJson(
+    `/projects/${encodeURIComponent(name)}/data/overlaps${qs ? `?${qs}` : ""}`,
+    token,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("泄漏冲突响应不合法");
+  const overlaps: DataOverlapItem[] = readArray(obj, "overlaps").flatMap((entry) => {
+    const item = asObject(entry);
+    if (!item) return [];
+    return [
+      {
+        split: readString(item, "split") ?? "",
+        other_split: readString(item, "other_split") ?? "",
+        row: readNumber(item, "row") ?? 0,
+        test_row: readNumber(item, "test_row") ?? 0,
+        kind: readString(item, "kind") ?? "",
+        score: readNumber(item, "score") ?? 0,
+        prompt: readString(item, "prompt") ?? "",
+        raw_rows: numberRows(item, "raw_rows"),
+      },
+    ];
+  });
+  return {
+    total: readNumber(obj, "total") ?? overlaps.length,
+    truncated: obj.truncated === true,
+    overlaps,
+  };
+}
+
+/** 在线编辑 raw.jsonl 单条样本（PATCH /api/projects/{name}/data/samples/{row_index}）。 */
+export async function editDataSample(
+  name: string,
+  token: string,
+  rowIndex: number,
+  payload: { messages: DataSampleMessage[]; rebuild?: boolean },
+  idempotencyKey?: string,
+): Promise<DataMutationBaseResult> {
+  const body = await patchJson(
+    `/projects/${encodeURIComponent(name)}/data/samples/${encodeURIComponent(String(rowIndex))}`,
+    token,
+    { messages: payload.messages, rebuild: payload.rebuild ?? true },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("编辑样本响应不合法");
+  return parseMutationBase(obj);
+}
+
+/** 批量删除 raw.jsonl 指定样本行（POST /api/projects/{name}/data/samples/delete，R4 confirm=true）。 */
+export async function deleteDataSamples(
+  name: string,
+  token: string,
+  payload: { row_indices: number[]; confirm: boolean; rebuild?: boolean },
+  idempotencyKey?: string,
+): Promise<DataDeleteResult> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/data/samples/delete`,
+    token,
+    {
+      row_indices: payload.row_indices,
+      confirm: payload.confirm,
+      rebuild: payload.rebuild ?? true,
+    },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("删除样本响应不合法");
+  return {
+    ...parseMutationBase(obj),
+    removed_count: readNumber(obj, "removed_count") ?? 0,
+    deleted_rows: numberRows(obj, "deleted_rows"),
+  };
+}
+
+/** 全局 R2 聚类自动去重（POST /api/projects/{name}/data/dedupe，R4 confirm=true）。 */
+export async function dedupeData(
+  name: string,
+  token: string,
+  payload: { confirm: boolean; rebuild?: boolean },
+  idempotencyKey?: string,
+): Promise<DataDedupeResult> {
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/data/dedupe`,
+    token,
+    { confirm: payload.confirm, rebuild: payload.rebuild ?? true },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("自动去重响应不合法");
+  return {
+    ...parseMutationBase(obj),
+    removed_count: readNumber(obj, "removed_count") ?? 0,
+    cluster_count: readNumber(obj, "cluster_count") ?? 0,
+    kept_rows: numberRows(obj, "kept_rows"),
+  };
+}
+
+export type CatalogModelItem = {
+  id: string;
+  hf_id: string | null;
+  series: string;
+  family: string;
+  params_b: number;
+  tier: string;
+  download_gb: number;
+  chinese_score: number;
+  summary: string;
+  vram_lora_gb: number;
+  vram_qlora_gb: number;
+  vram_full_gb: number;
+  feasible: boolean;
+  recommended_method: string | null;
+  liger_supported: boolean;
+  cached: boolean;
+};
+
+export type ModelCatalogResponse = {
+  models: CatalogModelItem[];
+  series: string[];
+  budget_gb: number | null;
+  accelerator: string;
+  target: string;
+};
+
+export type ModelCatalogQuery = {
+  series?: string;
+  tier?: string;
+  q?: string;
+  target?: string;
+};
+
+function parseCatalogModel(value: unknown): CatalogModelItem | null {
+  const obj = asObject(value);
+  const id = obj ? readString(obj, "id") : null;
+  if (!obj || id === null) return null;
+  return {
+    id,
+    hf_id: readString(obj, "hf_id"),
+    series: readString(obj, "series") ?? "",
+    family: readString(obj, "family") ?? "",
+    params_b: readNumber(obj, "params_b") ?? 0,
+    tier: readString(obj, "tier") ?? "",
+    download_gb: readNumber(obj, "download_gb") ?? 0,
+    chinese_score: readNumber(obj, "chinese_score") ?? 0,
+    summary: readString(obj, "summary") ?? "",
+    vram_lora_gb: readNumber(obj, "vram_lora_gb") ?? 0,
+    vram_qlora_gb: readNumber(obj, "vram_qlora_gb") ?? 0,
+    vram_full_gb: readNumber(obj, "vram_full_gb") ?? 0,
+    feasible: obj.feasible === true,
+    recommended_method: readString(obj, "recommended_method"),
+    liger_supported: obj.liger_supported === true,
+    cached: obj.cached === true,
+  };
+}
+
+/** 读取五系列模型目录与当前硬件可行性/缓存状态（GET /api/models/catalog）。 */
+export async function fetchModelCatalog(
+  token: string,
+  query: ModelCatalogQuery = {},
+): Promise<ModelCatalogResponse> {
+  const params = new URLSearchParams();
+  if (query.series) params.set("series", query.series);
+  if (query.tier) params.set("tier", query.tier);
+  if (query.q) params.set("q", query.q);
+  if (query.target) params.set("target", query.target);
+  const qs = params.toString();
+  const body = await getJson(`/models/catalog${qs ? `?${qs}` : ""}`, token);
+  const obj = asObject(body);
+  if (!obj) throw new Error("模型目录响应不合法");
+  return {
+    models: readArray(obj, "models")
+      .map(parseCatalogModel)
+      .filter((item): item is CatalogModelItem => item !== null),
+    series: stringRows(obj, "series"),
+    budget_gb: readNumber(obj, "budget_gb"),
+    accelerator: readString(obj, "accelerator") ?? "cpu",
+    target: readString(obj, "target") ?? (query.target ?? "local"),
+  };
+}
+
+export type SchedulerKind =
+  | "linear"
+  | "cosine"
+  | "cosine_with_restarts"
+  | "polynomial"
+  | "constant"
+  | "constant_with_warmup";
+
+export type EfficiencyPatch = {
+  liger?: boolean | null;
+  flash_attn?: boolean | null;
+  packing?: boolean | null;
+  offload_optimizer?: boolean | null;
+};
+
+export type ProjectConfigPatch = {
+  epochs?: number | null;
+  lr?: number | null;
+  batch_size?: number | null;
+  grad_accum?: number | null;
+  cutoff_len?: number | null;
+  lora_rank?: number | null;
+  lora_alpha?: number | null;
+  warmup_ratio?: number | null;
+  scheduler?: SchedulerKind | null;
+  efficiency?: EfficiencyPatch | null;
+  method?: "full" | "lora" | "qlora" | null;
+  precision?: "bf16" | "fp16" | null;
+  model_id?: string | null;
+  model_source?: "modelscope" | "hf" | "local" | "http" | null;
+  force_overwrite?: boolean;
+};
+
+export type DriftAfterSummary = {
+  has_drift: boolean;
+  count: number;
+  drifts: DriftEntry[];
+};
+
+export type ConfigDriftConflict = {
+  detail: string;
+  hint: string | null;
+  hand_edited_files: string[];
+  adopted_files: string[];
+  drifts: DriftEntry[];
+};
+
+export type SaveProjectConfigResult = {
+  ok: boolean;
+  changes: SpecDiffChange[];
+  warnings: string[];
+  edit_id: string | null;
+  overwritten: string[];
+  drift_after: DriftAfterSummary;
+  spec: JsonObject;
+  replayed: boolean;
+};
+
+function parseDriftEntries(value: unknown): DriftEntry[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    const obj = asObject(entry);
+    const file = obj ? readString(obj, "file") : null;
+    if (!obj || file === null) return [];
+    return [
+      {
+        file,
+        pointer: readString(obj, "pointer") ?? "",
+        key: readString(obj, "key") ?? "",
+        spec_value: obj.spec_value ?? null,
+        code_value: obj.code_value ?? null,
+      },
+    ];
+  });
+}
+
+/** 从 PUT /api/projects/{name}/config 的 409 ApiError 中提取结构化漂移冲突载荷。 */
+export function parseDriftConflict(error: unknown): ConfigDriftConflict | null {
+  if (!(error instanceof ApiError) || error.status !== 409 || !error.extra) return null;
+  const hasConflictFields =
+    "hand_edited_files" in error.extra ||
+    "adopted_files" in error.extra ||
+    "drifts" in error.extra;
+  if (!hasConflictFields) return null;
+  return {
+    detail: error.detail,
+    hint: error.hint,
+    hand_edited_files: stringRows(error.extra, "hand_edited_files"),
+    adopted_files: stringRows(error.extra, "adopted_files"),
+    drifts: parseDriftEntries(error.extra.drifts),
+  };
+}
+
+/** 漂移安全地写回可视化配置（PUT /api/projects/{name}/config）。 */
+export async function saveProjectConfig(
+  name: string,
+  token: string,
+  payload: ProjectConfigPatch,
+  idempotencyKey?: string,
+  target?: string,
+): Promise<SaveProjectConfigResult> {
+  const params = new URLSearchParams();
+  if (target) params.set("target", target);
+  const qs = params.toString();
+  const body = await putJson(
+    `/projects/${encodeURIComponent(name)}/config${qs ? `?${qs}` : ""}`,
+    token,
+    payload,
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("保存配置响应不合法");
+  const changes: SpecDiffChange[] = readArray(obj, "changes").flatMap((item) => {
+    const change = asObject(item);
+    const loc = change ? readString(change, "loc") : null;
+    if (!change || loc === null) return [];
+    return [
+      {
+        loc,
+        old: change.old ?? null,
+        new: change.new ?? null,
+        changed: change.changed === true,
+      },
+    ];
+  });
+  const driftAfterObj = readObject(obj, "drift_after");
+  return {
+    ok: obj.ok === true,
+    changes,
+    warnings: stringRows(obj, "warnings"),
+    edit_id: readString(obj, "edit_id"),
+    overwritten: stringRows(obj, "overwritten"),
+    drift_after: {
+      has_drift: driftAfterObj ? driftAfterObj.has_drift === true : false,
+      count: driftAfterObj ? (readNumber(driftAfterObj, "count") ?? 0) : 0,
+      drifts: driftAfterObj ? parseDriftEntries(driftAfterObj.drifts) : [],
+    },
+    spec: readObject(obj, "spec") ?? {},
+    replayed: obj.replayed === true,
+  };
+}
+
