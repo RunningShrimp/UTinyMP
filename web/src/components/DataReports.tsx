@@ -256,8 +256,16 @@ export function DataReports({
       if (cause instanceof ApiError && cause.status === 401) {
         onAuthErrorRef.current?.(cause);
       }
-      await reload().catch(() => {
-        // 忽略二次拉取失败，优先保留主错误
+      const reloadEpoch = loadEpochRef.current + 1;
+      await reload().catch((reloadErr: unknown) => {
+        if (
+          loadEpochRef.current === reloadEpoch &&
+          reloadErr instanceof ApiError &&
+          reloadErr.status === 401
+        ) {
+          onAuthErrorRef.current?.(reloadErr);
+        }
+        // 忽略非 401 二次拉取失败，优先保留主错误
       });
       if (cause instanceof ApiError && cause.code === EXIT_CODE_LEAK) {
         const hintPart = cause.hint ? `（提示：${cause.hint}）` : "";

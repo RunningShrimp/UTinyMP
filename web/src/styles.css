@@ -3868,11 +3868,16 @@ button.danger:disabled:hover {
   margin-bottom: 10px;
 }
 
-/* 视口可见可关闭错误横幅 */
+/* 视口可见可关闭错误浮层 */
 .error-toast {
-  position: sticky;
-  top: 64px;
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  width: min(460px, calc(100vw - 32px));
+  max-height: min(45vh, 360px);
+  overflow-y: auto;
   z-index: 20;
+  margin: 0;
   background: linear-gradient(var(--bad-weak), var(--bad-weak)), var(--panel);
   box-shadow: var(--shadow-dialog);
 }
@@ -4809,6 +4814,13 @@ button.danger:disabled:hover {
   .playground-turn-lanes,
   .llama-modal-status-grid {
     grid-template-columns: 1fr;
+  }
+
+  .error-toast {
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    width: auto;
   }
 }
 

@@ -40,6 +40,14 @@ const CHECK_LABELS: Record<string, string> = {
   model_cache: "模型下载与缓存目录",
   podman: "容器运行时（Podman）",
   ssh: "SSH 客户端",
+  tool_uv: "uv 包管理工具",
+  tool_git: "Git 版本控制",
+  container_runtime: "容器运行时",
+  remote_target: "远程目标登记",
+  remote_host_key: "远程主机指纹",
+  remote_ssh: "远程 SSH 连通性",
+  remote_gpu: "远程 GPU 环境",
+  remote_agent: "远程 Agent 服务",
 };
 
 function classifyCheck(check: DoctorCheck): CheckGroupKey {

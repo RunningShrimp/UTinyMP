@@ -66,6 +66,7 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
   // 暂存内容绑定文件路径：A 的 sidecar 晚到不能盖到已切到的 B 上。
   const [sidecar, setSidecar] = useState<{ path: string; content: string } | null>(null);
   const openSeq = useRef(0);
+  const loadEpochRef = useRef(0);
   const [editing, setEditing] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<EditOutcome | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -73,6 +74,7 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
   const [busy, setBusy] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
+    const epoch = (loadEpochRef.current += 1);
     setBusy("load");
     setError(null);
     try {
@@ -81,15 +83,28 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
         getDrift(name, token),
         fetchProject(name, token),
       ]);
+      if (loadEpochRef.current !== epoch) return;
       setTree(nextTree);
       setDrift(nextDrift);
       setDetail(nextDetail);
     } catch (caught) {
+      if (loadEpochRef.current !== epoch) return;
       setError(errorText(caught));
     } finally {
-      setBusy(null);
+      if (loadEpochRef.current === epoch) setBusy(null);
     }
   }, [name, token]);
+
+  useEffect(() => {
+    loadEpochRef.current += 1;
+    setTree(null);
+    setDrift(null);
+    setDetail(null);
+    setError(null);
+    return () => {
+      loadEpochRef.current += 1;
+    };
+  }, [name]);
 
   useEffect(() => {
     void reload();
@@ -517,7 +532,15 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
         project.yaml；本页 v1 只展示当前生效值。
       </p>
       {spec === null ? (
-        <p className="muted">Spec 校验不过，无法展示配置。</p>
+        <p className="muted">
+          {detail === null
+            ? busy === "load"
+              ? "正在读取工程配置…"
+              : error !== null
+                ? "读取工程配置失败，请检查控制面连接或稍后重试。"
+                : "暂未获取到工程配置。"
+            : "Spec 校验不过，无法展示配置。"}
+        </p>
       ) : (
         <>
           <dl className="kv">

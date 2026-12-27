@@ -305,9 +305,40 @@ assert.ok(
     exportPanelSrc.includes("if (starting || previewing || !preview) return;"),
   "ExportDeployPanel.tsx 须在 previewing 期间禁用并拦截开始后台导出",
 );
+const startExportIdx = exportPanelSrc.indexOf("async function handleStartExport()");
+assert.ok(startExportIdx !== -1, "ExportDeployPanel.tsx 须定义 handleStartExport");
+const nextHandlerMatch = exportPanelSrc
+  .slice(startExportIdx + 1)
+  .search(/\n  (?:async )?function\s+/);
+const startExportBody =
+  nextHandlerMatch === -1
+    ? exportPanelSrc.slice(startExportIdx)
+    : exportPanelSrc.slice(startExportIdx, startExportIdx + 1 + nextHandlerMatch);
 assert.ok(
-  /const result = await startModelExport\([\s\S]*?clearPreview\(\);/.test(exportPanelSrc),
+  /const result = await startModelExport\([\s\S]*?clearPreview\(\);/.test(startExportBody),
   "ExportDeployPanel.tsx 启动导出后须调用 clearPreview() 防止旧预检竞态回填",
+);
+
+const doctorPanelSrc = readWeb("src/components/DoctorPanel.tsx");
+for (const id of [
+  "tool_uv",
+  "tool_git",
+  "container_runtime",
+  "remote_ssh",
+  "remote_gpu",
+  "remote_agent",
+]) {
+  assert.ok(
+    new RegExp(`\\b${id}\\s*:\\s*"[^"]+"`).test(doctorPanelSrc),
+    `DoctorPanel.tsx CHECK_LABELS 须定义 ${id} 中文标签`,
+  );
+}
+
+const projectCodeSrc = readWeb("src/components/ProjectCodePage.tsx");
+assert.ok(
+  projectCodeSrc.includes("读取工程配置失败") &&
+    projectCodeSrc.includes("Spec 校验不过，无法展示配置。"),
+  "ProjectCodePage.tsx 须区分读取工程配置失败与 Spec 校验不过两种状态",
 );
 assert.ok(
   exportPanelSrc.includes('item.format === "ollama"') &&
