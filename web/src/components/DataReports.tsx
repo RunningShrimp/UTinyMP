@@ -2,7 +2,7 @@
  *  设计依据 docs/design-system/ftflow-console/pages/reports.md——
  *  结论字先行，报告缺失显示「未评测/未审计」不造数字。 */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
   EXIT_CODE_CONCURRENT,
@@ -14,12 +14,15 @@ import {
   runEvaluation,
   runLeakageAudit,
   type DatasetVersion,
+  type EvaluationJudgeReport,
   type EvaluationReport,
   type EvaluationSample,
   type EvaluationSide,
+  type EvaluationSummary,
   type Job,
   type LeakageReport,
 } from "../lib/api";
+import { EvalComparePanel } from "./EvalComparePanel";
 
 const MAX_COMPARE_SAMPLES = 5;
 
@@ -33,6 +36,8 @@ type DataReportsProps = {
   view?: "all" | "data" | "eval";
   /** 评测任务（202）提交后通知父级立即刷新任务列表并启动终态轮询。 */
   onEvalStarted?: (job: Job) => void;
+  /** 401 鉴权失败时向上通知控制面更新令牌提示。 */
+  onAuthError?: (error: unknown) => void;
 };
 
 type EvalFeedback = {
@@ -165,59 +170,90 @@ export function DataReports({
   simpleMode = false,
   view = "all",
   onEvalStarted,
+  onAuthError,
 }: DataReportsProps) {
   const [versions, setVersions] = useState<DatasetVersion[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
   const [leakage, setLeakage] = useState<LeakageReport | null>(null);
   const [evaluation, setEvaluation] = useState<EvaluationReport | null>(null);
+  const [evaluationSummary, setEvaluationSummary] = useState<EvaluationSummary | null>(null);
+  const [evaluationJudge, setEvaluationJudge] = useState<EvaluationJudgeReport | null>(null);
   const [auditing, setAuditing] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [evalFeedback, setEvalFeedback] = useState<EvalFeedback | null>(null);
+  const loadEpochRef = useRef(0);
 
   const showData = view === "all" || view === "data";
   const showEval = view === "all" || view === "eval";
 
   const reload = useCallback(async () => {
+    const epoch = (loadEpochRef.current += 1);
     if (showData) {
       const [versionData, reports] = await Promise.all([
         fetchDatasetVersions(name, token),
         fetchReports(name, token),
       ]);
+      if (loadEpochRef.current !== epoch) return;
       setVersions(versionData.versions);
       setCurrent(versionData.current);
       setLeakage(reports.leakage);
       setEvaluation(reports.evaluation);
+      setEvaluationSummary(reports.evaluation_summary ?? null);
+      setEvaluationJudge(reports.evaluation_judge ?? null);
       return;
     }
     const reports = await fetchReports(name, token);
+    if (loadEpochRef.current !== epoch) return;
     setLeakage(reports.leakage);
     setEvaluation(reports.evaluation);
+    setEvaluationSummary(reports.evaluation_summary ?? null);
+    setEvaluationJudge(reports.evaluation_judge ?? null);
   }, [name, token, showData]);
 
   useEffect(() => {
+    loadEpochRef.current += 1;
+    setVersions([]);
+    setCurrent(null);
+    setLeakage(null);
+    setEvaluation(null);
+    setEvaluationSummary(null);
+    setEvaluationJudge(null);
     setNote(null);
     setEvalFeedback(null);
+    return () => {
+      loadEpochRef.current += 1;
+    };
   }, [name]);
 
   useEffect(() => {
     let alive = true;
-    void reload().catch(() => {
-      if (alive) setNote("数据与报告读取失败，稍后重试");
+    void reload().catch((cause: unknown) => {
+      if (!alive) return;
+      if (cause instanceof ApiError && cause.status === 401) {
+        onAuthError?.(cause);
+      }
+      setNote("数据与报告读取失败，稍后重试");
     });
     return () => {
       alive = false;
     };
-  }, [reload, tick]);
+  }, [reload, tick, onAuthError]);
 
   const runAudit = useCallback(async () => {
+    const epoch = loadEpochRef.current;
     setAuditing(true);
     setNote(null);
     try {
       await runLeakageAudit(name, token);
+      if (loadEpochRef.current !== epoch) return;
       await reload();
       setNote("审计完成：reports/leakage.json 已更新");
     } catch (cause) {
+      if (loadEpochRef.current !== epoch) return;
+      if (cause instanceof ApiError && cause.status === 401) {
+        onAuthError?.(cause);
+      }
       await reload().catch(() => {
         // 忽略二次拉取失败，优先保留主错误
       });
@@ -228,15 +264,17 @@ export function DataReports({
         setNote(`审计失败：${errorText(cause)}`);
       }
     } finally {
-      setAuditing(false);
+      if (loadEpochRef.current === epoch) setAuditing(false);
     }
-  }, [name, token, reload]);
+  }, [name, token, reload, onAuthError]);
 
   const handleRunEval = useCallback(async () => {
+    const epoch = loadEpochRef.current;
     setEvaluating(true);
     setEvalFeedback(null);
     try {
       const result = await runEvaluation(name, token, newIdempotencyKey());
+      if (loadEpochRef.current !== epoch) return;
       const cliPart = !simpleMode && result.cli ? ` · 等价 CLI：${result.cli}` : "";
       setEvalFeedback({
         kind: "ok",
@@ -244,14 +282,18 @@ export function DataReports({
       });
       onEvalStarted?.(result.job);
     } catch (cause) {
+      if (loadEpochRef.current !== epoch) return;
+      if (cause instanceof ApiError && cause.status === 401) {
+        onAuthError?.(cause);
+      }
       setEvalFeedback({
         kind: "error",
         text: formatEvalError(cause),
       });
     } finally {
-      setEvaluating(false);
+      if (loadEpochRef.current === epoch) setEvaluating(false);
     }
-  }, [name, token, simpleMode, onEvalStarted]);
+  }, [name, token, simpleMode, onEvalStarted, onAuthError]);
 
   const title =
     view === "data" ? "数据版本与防泄漏体检" : view === "eval" ? "评测对比与结论" : "数据与报告";
@@ -261,7 +303,7 @@ export function DataReports({
       <div className="panel-head">
         <h3>{title}</h3>
         <span className="spacer" />
-        {showEval ? (
+        {view === "all" ? (
           <button
             type="button"
             className="primary-btn"
@@ -406,6 +448,18 @@ export function DataReports({
 
       {showEval && evaluation !== null && evaluation.finetuned !== null ? (
         <SampleComparisonTable base={evaluation.base} finetuned={evaluation.finetuned} />
+      ) : null}
+
+      {showEval ? (
+        <EvalComparePanel
+          name={name}
+          token={token}
+          simpleMode={simpleMode}
+          evaluationSummary={evaluationSummary}
+          evaluationJudge={evaluationJudge}
+          onEvalStarted={onEvalStarted}
+          onAuthError={onAuthError}
+        />
       ) : null}
 
       {note ? <p className="banner">{note}</p> : null}
