@@ -939,3 +939,141 @@ def test_hub_import_decompresses_jsonl_gz_and_rejects_unsupported(
         json={"source": "hf", "dataset_id": "owner/pq-ds", "confirm": True},
     )
     assert bad.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "rel_target", ["datasets/source/raw.jsonl", "project.yaml", "reports/profile.json"]
+)
+def test_hub_import_rejects_project_target_symlinks_and_releases_key(
+    demo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rel_target: str
+) -> None:
+    """工程目标文件为软链时拒 422、不穿透写入外部文件，且释放幂等键允许修复后重试。"""
+    root = demo.parent.parent
+    client = _client(root)
+    _make_fake_hub_adapter(monkeypatch, license_value="MIT", content=_jsonl_rows(10))
+
+    target = demo / rel_target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup = target.read_bytes() if target.is_file() else None
+    outside = tmp_path / f"outside-{target.name}"
+    outside.write_bytes(backup if backup is not None else b"SENTINEL")
+    target.unlink(missing_ok=True)
+    target.symlink_to(outside)
+    before_outside = outside.read_bytes()
+
+    url = "/api/projects/demo/datasets/hub/import"
+    headers = {"Idempotency-Key": f"hub-sym-{target.name}"}
+    body = {"source": "hf", "dataset_id": "owner/sym-ds", "confirm": True}
+    rejected = client.post(url, headers=headers, json=body)
+    assert rejected.status_code == 422
+    assert outside.read_bytes() == before_outside
+
+    target.unlink()
+    if backup is not None:
+        target.write_bytes(backup)
+    retried = client.post(url, headers=headers, json=body)
+    assert retried.status_code == 200
+    assert retried.json()["replayed"] is False
+
+
+def test_hub_import_normalizes_mapping_before_idempotency_and_rejects_invalid(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mapping=None/{}/{"system": ""} 同指纹重放命中 200；非法 mapping 在下载和认领前 422。"""
+    root = demo.parent.parent
+    client = _client(root)
+    calls: list[str] = []
+    _make_fake_hub_adapter(monkeypatch, license_value="MIT", content=_jsonl_rows(5), calls=calls)
+    url = "/api/projects/demo/datasets/hub/import"
+    base_body: dict[str, Any] = {"source": "hf", "dataset_id": "owner/ds", "confirm": True}
+
+    for bad_mapping in ({"extra": "x"}, {"prompt": "q"}):
+        bad = client.post(
+            url,
+            headers={"Idempotency-Key": "hub-map-bad"},
+            json={**base_body, "mapping": bad_mapping},
+        )
+        assert bad.status_code == 422
+        assert calls == []
+
+    headers = {"Idempotency-Key": "hub-map-norm"}
+    first = client.post(url, headers=headers, json=base_body)
+    assert first.status_code == 200
+    assert first.json()["replayed"] is False
+
+    for mapping_val in ({}, {"system": ""}):
+        replay = client.post(url, headers=headers, json={**base_body, "mapping": mapping_val})
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+
+
+def test_hub_import_rejects_gzip_ratio_bomb(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """高压缩比 .jsonl.gz 超过 100:1（且解压超过 4096 字节）被拒绝且不改动 raw.jsonl。"""
+    import gzip
+
+    root = demo.parent.parent
+    client = _client(root)
+    before_raw = (demo / "datasets" / "source" / "raw.jsonl").read_bytes()
+    bomb = gzip.compress(b"0" * 50_000)
+    assert 50_000 > max(len(bomb), 1) * 100
+    _make_fake_hub_adapter(
+        monkeypatch, license_value="MIT", primary_file="bomb.jsonl.gz", content=bomb
+    )
+    resp = client.post(
+        "/api/projects/demo/datasets/hub/import",
+        headers={"Idempotency-Key": "hub-gz-bomb"},
+        json={"source": "hf", "dataset_id": "owner/bomb-ds", "confirm": True},
+    )
+    assert resp.status_code == 502
+    assert "压缩比" in resp.json()["detail"]
+    assert (demo / "datasets" / "source" / "raw.jsonl").read_bytes() == before_raw
+
+
+def test_hub_import_multifile_warning_and_audit_fields(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """多文件下载时 warnings 含中文提示，响应与审计均记录 license 与 imported_file。"""
+    from ftflow.agent import dataset_hub
+
+    root = demo.parent.parent
+    client = _client(root)
+    payload = _jsonl_rows(4)
+
+    class _MultiFileAdapter:
+        id, display_name, available, requires_token, note = "hf", "HuggingFace", True, False, "fake"
+
+        def preview(self, dataset_id: str, options: Any) -> dict[str, Any]:
+            return {"source": "hf", "dataset_id": dataset_id, "license": "MIT", "rows": []}
+
+        def download(self, dataset_id: str, dest_dir: Path, options: Any) -> dict[str, Any]:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            (dest_dir / "train.jsonl").write_bytes(payload)
+            (dest_dir / "extra.jsonl").write_bytes(payload)
+            return {
+                "source": "hf",
+                "dataset_id": dataset_id,
+                "revision": "rev-multi",
+                "files": ["train.jsonl", "extra.jsonl"],
+                "primary_file": "train.jsonl",
+                "bytes": len(payload) * 2,
+                "format": "jsonl",
+                "mode": "raw",
+                "truncated": False,
+                "license": "MIT",
+            }
+
+    monkeypatch.setattr(dataset_hub, "get_adapter", lambda sid: _MultiFileAdapter())
+    resp = client.post(
+        "/api/projects/demo/datasets/hub/import",
+        headers={"Idempotency-Key": "hub-multi"},
+        json={"source": "hf", "dataset_id": "owner/multi-ds", "confirm": True},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["license"] == "MIT" and body["imported_file"] == "train.jsonl"
+    assert any("其余 1 个文件未导入" in item for item in body["warnings"])
+    audit_row = _audit_lines(root, "demo")[-1]
+    assert audit_row["action"] == "data.hub_import"
+    assert audit_row["license"] == "MIT" and audit_row["imported_file"] == "train.jsonl"

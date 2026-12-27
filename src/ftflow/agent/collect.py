@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import logging
 import os
 import re
 import shutil
@@ -43,6 +44,8 @@ from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_SOURCE, FtwError
 from ftflow.core.importer import write_sources_lock
 from ftflow.core.paths import WORKSPACE_CACHE_DIR
 from ftflow.core.workspace import agent_audit_path, workspace_root
+
+logger = logging.getLogger(__name__)
 
 SOURCE_DIR = "datasets/source"
 INPUT_MANIFEST = "collect.yaml"
@@ -123,8 +126,7 @@ def _human_bytes(size: int) -> str:
     return f"{size / 1024**3:.2f} GiB"
 
 
-def _spec_from_entry(entry: dict[str, Any]) -> SourceSpec:
-    """清单条目 → SourceSpec；字段缺失或类型不对直接报配置错误。"""
+def _validate_source_id(entry: dict[str, Any]) -> str:
     source_id = str(entry.get("id", ""))
     if not SOURCE_ID_PATTERN.match(source_id):
         raise FtwError(
@@ -138,6 +140,12 @@ def _spec_from_entry(entry: dict[str, Any]) -> SourceSpec:
             code=EXIT_CONFIG,
             hint="raw 是导入数据的保留 id",
         )
+    return source_id
+
+
+def _spec_from_entry(entry: dict[str, Any]) -> SourceSpec:
+    """清单条目 → SourceSpec；字段缺失或类型不对直接报配置错误。"""
+    source_id = _validate_source_id(entry)
     kind = str(entry.get("type", ""))
     if kind not in SOURCE_TYPES:
         raise FtwError(
@@ -147,15 +155,18 @@ def _spec_from_entry(entry: dict[str, Any]) -> SourceSpec:
         )
     path = str(entry.get("path", "") or "")
     url = str(entry.get("url", "") or "")
-    dataset_id = str(entry.get("dataset_id", "") or "")
+    raw_dataset_id = entry.get("dataset_id")
     if kind == "local" and not path:
         raise FtwError(f"来源 {source_id} 缺 path", code=EXIT_CONFIG)
     if kind == "http" and not url:
         raise FtwError(f"来源 {source_id} 缺 url", code=EXIT_CONFIG)
     if kind in ("modelscope", "hf"):
-        if not dataset_id:
-            raise FtwError(f"来源 {source_id} 缺 dataset_id", code=EXIT_CONFIG)
+        if not isinstance(raw_dataset_id, str) or not raw_dataset_id:
+            raise FtwError(f"来源 {source_id} 缺 dataset_id 或类型非字符串", code=EXIT_CONFIG)
+        dataset_id = raw_dataset_id
         models.validate_strict_hub_id(dataset_id)
+    else:
+        dataset_id = str(raw_dataset_id or "")
     origin = {"local": path, "http": url, "modelscope": dataset_id, "hf": dataset_id}[kind]
     return SourceSpec(
         id=source_id,
@@ -533,19 +544,35 @@ def _collect_http(spec: SourceSpec, target: Path, limit: int) -> None:
         )
 
 
+def _remove_target(target: Path) -> None:
+    if target.is_symlink() or target.is_file():
+        target.unlink(missing_ok=True)
+    elif target.exists():
+        shutil.rmtree(target, ignore_errors=True)
+
+
 def _check_downloaded_size(target: Path, limit: int, dataset_id: str) -> None:
     try:
-        total = _local_size(target) if target.exists() else 0
+        total = _local_size(target) if (target.exists() or target.is_symlink()) else 0
     except FtwError:
-        shutil.rmtree(target, ignore_errors=True)
+        _remove_target(target)
         raise
     if total > limit:
-        shutil.rmtree(target, ignore_errors=True)
+        _remove_target(target)
         raise FtwError(
             f"下载超过 {_human_bytes(limit)}：{dataset_id}",
             code=EXIT_APPROVAL,
             hint="加 --approve 继续",
         )
+
+
+def _modelscope_error(message: str, detail: str, secret_values: tuple[str, ...]) -> FtwError:
+    cleaned = settings.scrub_secrets(detail.strip(), secret_values)[-200:]
+    return FtwError(
+        message,
+        code=EXIT_SOURCE,
+        hint=cleaned or "看 modelscope download 的输出",
+    )
 
 
 def _collect_modelscope(
@@ -555,7 +582,7 @@ def _collect_modelscope(
     limit: int = SIZE_LIMIT_BYTES,
     root: Path | None = None,
 ) -> None:
-    """ModelScope 来源：调官方 CLI 拉数据集（带超时、凭据合并、脱敏与体积上限）。"""
+    """ModelScope 来源：调官方 CLI 拉数据集（清理旧目录、超时、凭据脱敏、OSError 转 4、限体积）。"""
     binary = shutil.which("modelscope")
     if binary is None:
         raise FtwError(
@@ -564,49 +591,54 @@ def _collect_modelscope(
             hint="pip install modelscope 后重试",
         )
     env, secret_values = settings.merged_hub_env(root)
+    _remove_target(target)
     target.mkdir(parents=True, exist_ok=True)
+    cmd = [binary, "download", "--dataset", spec.dataset_id, "--local_dir", str(target)]
     try:
         result = subprocess.run(
-            [binary, "download", "--dataset", spec.dataset_id, "--local_dir", str(target)],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=MODELSCOPE_TIMEOUT_S,
-            env=env,
+            cmd, capture_output=True, text=True, check=False, timeout=MODELSCOPE_TIMEOUT_S, env=env
         )
     except subprocess.TimeoutExpired as exc:
-        shutil.rmtree(target, ignore_errors=True)
+        _remove_target(target)
         raise FtwError(
             f"ModelScope 拉取超时（{MODELSCOPE_TIMEOUT_S}s）：{spec.dataset_id}",
             code=EXIT_SOURCE,
             hint="检查网络或缩小数据集范围后重试",
         ) from exc
+    except OSError as exc:
+        _remove_target(target)
+        raise _modelscope_error(
+            f"ModelScope 拉取启动失败：{spec.dataset_id}", str(exc), secret_values
+        ) from exc
     if result.returncode != 0:
-        shutil.rmtree(target, ignore_errors=True)
-        raw_detail = (result.stderr or result.stdout or "").strip()
-        detail = settings.scrub_secrets(raw_detail, secret_values)[-200:]
-        raise FtwError(
+        _remove_target(target)
+        raise _modelscope_error(
             f"ModelScope 拉取失败：{spec.dataset_id}",
-            code=EXIT_SOURCE,
-            hint=detail or "看 modelscope download 的输出",
+            result.stderr or result.stdout or "",
+            secret_values,
         )
     _check_downloaded_size(target, limit, spec.dataset_id)
 
 
 def _file_entries(target: Path, project_dir: Path) -> list[dict[str, Any]]:
-    """收集到的文件清单：工程内相对路径 + 大小 + sha256。"""
-    entries = []
-    for path in sorted(target.rglob("*")):
-        if not path.is_file():
-            continue
-        entries.append(
-            {
-                "path": path.relative_to(project_dir).as_posix(),
-                "bytes": path.stat().st_size,
-                "sha256": _sha256_file(path),
-            }
+    """收集到的文件清单：工程内相对路径 + 大小 + sha256（拒绝符号链接）。"""
+    if target.is_symlink():
+        raise FtwError(
+            f"收集目录含符号链接，拒绝读取：{target}",
+            code=EXIT_CONFIG,
+            hint="请移除目录中的符号链接后重试",
         )
-    return entries
+    if not target.exists():
+        return []
+    files = [target] if target.is_file() else _iter_local_files(target)
+    return [
+        {
+            "path": path.relative_to(project_dir).as_posix(),
+            "bytes": path.stat().st_size,
+            "sha256": _sha256_file(path),
+        }
+        for path in sorted(files)
+    ]
 
 
 def _digest(files: list[dict[str, Any]]) -> str:
@@ -690,24 +722,51 @@ def _read_cache(cache_dir: Path | None) -> list[str] | None:
     return [str(name) for name in files]
 
 
+def _validate_cache_destinations(
+    cache_dir: Path, target: Path, source_files: list[Path]
+) -> list[tuple[Path, str, Path]] | None:
+    """校验 cache_dir、父目录链、index 与每个目标路径均无符号链接；失败则跳过写缓存。"""
+    if cache_dir.is_symlink():
+        logger.warning("缓存目录为符号链接，跳过回填：%s", cache_dir)
+        return None
+    try:
+        paths.assert_no_symlink_chain(cache_dir, cache_dir.parent)
+        paths.assert_no_symlink_chain(cache_dir / CACHE_INDEX, cache_dir)
+        planned: list[tuple[Path, str, Path]] = []
+        for path in sorted(source_files):
+            relative = path.relative_to(target).as_posix()
+            destination = cache_dir / relative
+            paths.assert_no_symlink_chain(destination, cache_dir)
+            planned.append((path, relative, destination))
+    except FtwError as exc:
+        logger.warning("缓存路径含符号链接或越界，跳过回填：%s", exc.message)
+        return None
+    return planned
+
+
 def _write_cache(cache_dir: Path | None, target: Path) -> None:
-    """收集成功后回填缓存：文件按 target 内相对名存放 + cache.json 记摘要。"""
+    """回填缓存：target 含软链则清理并抛 EXIT_CONFIG；缓存侧含软链则记告警跳过且不跟随。"""
     if cache_dir is None:
         return
+    try:
+        source_files = _iter_local_files(target)
+    except FtwError:
+        _remove_target(target)
+        raise
+    if not source_files:
+        return
+    planned = _validate_cache_destinations(cache_dir, target, source_files)
+    if planned is None:
+        return
     files: dict[str, str] = {}
-    for path in sorted(target.rglob("*")):
-        if not path.is_file():
-            continue
-        relative = path.relative_to(target).as_posix()
-        destination = cache_dir / relative
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for path, relative, destination in planned:
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, destination)
         files[relative] = _sha256_file(path)
-    if files:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        (cache_dir / CACHE_INDEX).write_text(
-            json.dumps({"files": files}, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+    (cache_dir / CACHE_INDEX).write_text(
+        json.dumps({"files": files}, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
 
 def _copy_from_cache(cache_dir: Path, target: Path, cached: list[str], spec: SourceSpec) -> None:
@@ -727,6 +786,27 @@ def _copy_from_cache(cache_dir: Path, target: Path, cached: list[str], spec: Sou
                 )
 
 
+def _collect_hf(spec: SourceSpec, target: Path, limit: int, project_dir: Path) -> None:
+    """HuggingFace 来源：下载后复核上游许可证、符号链接与体积上限。"""
+    adapter = dataset_hub.get_adapter("hf")
+    dl_meta = adapter.download(
+        spec.dataset_id,
+        target,
+        HubDownloadOptions(max_bytes=limit, root=workspace_root(project_dir)),
+    )
+    raw_license = dl_meta.get("license") if isinstance(dl_meta, dict) else None
+    denied, reasons = is_denied_license(raw_license)
+    if denied:
+        _remove_target(target)
+        joined = "、".join(reasons)
+        raise FtwError(
+            f"来源 {spec.id} 上游许可证命中禁止清单（{joined}）：{raw_license}",
+            code=EXIT_CONFIG,
+            hint="移除或替换该数据集来源（LICENSE_DENY 不可绕过）",
+        )
+    _check_downloaded_size(target, limit, spec.dataset_id)
+
+
 def _collect_one(
     project_dir: Path, spec: SourceSpec, *, limit: int = SIZE_LIMIT_BYTES
 ) -> tuple[dict[str, Any], bool]:
@@ -742,12 +822,7 @@ def _collect_one(
     elif spec.type == "http":
         _collect_http(spec, target, limit)
     elif spec.type == "hf":
-        adapter = dataset_hub.get_adapter("hf")
-        adapter.download(
-            spec.dataset_id,
-            target,
-            HubDownloadOptions(max_bytes=limit, root=workspace_root(project_dir)),
-        )
+        _collect_hf(spec, target, limit, project_dir)
     elif spec.type == "modelscope":
         _collect_modelscope(spec, target, limit=limit, root=workspace_root(project_dir))
     else:

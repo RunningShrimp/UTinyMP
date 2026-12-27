@@ -13,7 +13,7 @@ import time
 import uuid
 import zlib
 from collections.abc import Callable, Mapping
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import unquote
 
@@ -50,6 +50,7 @@ from ftflow.core import (
     jobs,
     lifecycle,
     locks,
+    model_pull,
     models,
     paths,
     profile,
@@ -73,7 +74,8 @@ UPLOAD_TTL_SECONDS = 24 * 3600
 ALLOWED_UPLOAD_EXTENSIONS = frozenset({".jsonl", ".json", ".csv", ".xlsx"})
 ALLOWED_HUB_SOURCES = frozenset({"modelscope", "hf"})
 GZIP_SUFFIXES = (".jsonl.gz", ".ndjson.gz")
-_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+GZIP_RATIO_FLOOR_BYTES = 4096
+GZIP_MAX_COMPRESSION_RATIO = 100
 UPLOAD_ID_PATTERN = re.compile(r"^upl-[0-9a-f]{12}$")
 UPLOAD_META_FILE = "meta.json"
 
@@ -340,10 +342,26 @@ def _ensure_project_idle(root: Path, name: str) -> None:
 def _clean_import_mapping(mapping: Mapping[str, str | None] | None) -> dict[str, str] | None:
     if mapping is None:
         return None
+    unknown = sorted(key for key in mapping if key not in importer.MAPPING_KEYS)
+    if unknown:
+        raise FtwError(
+            f"列映射包含不支持的目标字段：{', '.join(unknown)}",
+            code=EXIT_PARSE,
+            hint="只允许指定 prompt、response 与可选的 system",
+        )
     filtered = {
         field: col for field, col in mapping.items() if isinstance(col, str) and col.strip()
     }
-    return filtered or None
+    if not filtered:
+        return None
+    for required in ("prompt", "response"):
+        if required not in filtered:
+            raise FtwError(
+                f"列映射缺少必填字段：{required}",
+                code=EXIT_PARSE,
+                hint="请同时指定非空的 prompt 与 response 列名",
+            )
+    return filtered
 
 
 def _import_under_dual_lock(
@@ -366,11 +384,16 @@ def _import_under_dual_lock(
 
 
 def _replay_or_claim_json(
-    root: Path, request: Request, scope: str, payload_obj: Mapping[str, Any]
+    root: Path,
+    request: Request,
+    scope: str,
+    payload_obj: Mapping[str, Any],
+    *,
+    key: str | None = None,
 ) -> tuple[str, JSONResponse | None]:
-    key = idempotency_key(request)
+    resolved_key = key if key is not None else idempotency_key(request)
     fingerprint = jobs.request_fingerprint(dict(payload_obj))
-    found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+    found, bound = idempotent_lookup(root, scope, resolved_key, fingerprint=fingerprint)
     if found and bound is not None:
         try:
             cached = json.loads(bound)
@@ -378,10 +401,12 @@ def _replay_or_claim_json(
             cached = None
         if isinstance(cached, dict):
             cached["replayed"] = True
-            return key, JSONResponse(status_code=200, content=cached)
-    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
-        return key, problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
-    return key, None
+            return resolved_key, JSONResponse(status_code=200, content=cached)
+    if found or not jobs.idempotency_claim(root, scope, resolved_key, fingerprint=fingerprint):
+        return resolved_key, problem_response(
+            request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试"
+        )
+    return resolved_key, None
 
 
 def _build_import_body(name: str, origin_name: str, report: Mapping[str, Any]) -> dict[str, Any]:
@@ -931,20 +956,8 @@ def _assert_hub_license_allowed(meta: Mapping[str, Any], stage: str) -> None:
         )
 
 
-def _validate_hub_rel_path(primary_rel: Any) -> str:
-    if not isinstance(primary_rel, str) or not primary_rel:
-        raise FtwError("下载结果缺少 primary_file", code=EXIT_SOURCE)
-    if "\x00" in primary_rel or "\\" in primary_rel or primary_rel.startswith("/"):
-        raise FtwError(f"下载文件路径不安全：{primary_rel}", code=EXIT_SOURCE)
-    if _DRIVE_PREFIX_RE.match(primary_rel):
-        raise FtwError(f"下载文件路径不安全：{primary_rel}", code=EXIT_SOURCE)
-    posix = PurePosixPath(primary_rel)
-    if posix.is_absolute() or any(seg in ("", ".", "..") for seg in primary_rel.split("/")):
-        raise FtwError(f"下载文件路径不安全：{primary_rel}", code=EXIT_SOURCE)
-    return primary_rel
-
-
 def _decompress_gzip_bounded(src: Path, dst: Path, max_bytes: int) -> None:
+    compressed_size = max(src.stat().st_size, 1)
     total = 0
     try:
         with gzip.open(src, "rb") as reader, dst.open("wb") as writer:
@@ -959,6 +972,15 @@ def _decompress_gzip_bounded(src: Path, dst: Path, max_bytes: int) -> None:
                         code=EXIT_SOURCE,
                         hint="请选择更小的数据集或指定 split",
                     )
+                if (
+                    total > GZIP_RATIO_FLOOR_BYTES
+                    and total > compressed_size * GZIP_MAX_COMPRESSION_RATIO
+                ):
+                    raise FtwError(
+                        f"gzip 压缩比异常（超过 {GZIP_MAX_COMPRESSION_RATIO}:1 上限）",
+                        code=EXIT_SOURCE,
+                        hint="疑似压缩炸弹或异常文件，已拒绝解压导入",
+                    )
                 writer.write(chunk)
     except (OSError, EOFError, zlib.error) as exc:
         dst.unlink(missing_ok=True)
@@ -971,11 +993,14 @@ def _decompress_gzip_bounded(src: Path, dst: Path, max_bytes: int) -> None:
 def _stage_hub_import_file(
     dl_dir: Path, dl_meta: Mapping[str, Any], tmp_dir: Path
 ) -> tuple[Path, str]:
-    rel = _validate_hub_rel_path(dl_meta.get("primary_file"))
+    raw_primary = dl_meta.get("primary_file")
+    if not isinstance(raw_primary, str) or not raw_primary:
+        raise FtwError("下载结果缺少 primary_file", code=EXIT_SOURCE)
+    rel = model_pull.validate_rel_file_path(raw_primary)
     primary = dl_dir / rel
     paths.assert_no_symlink_chain(primary, dl_dir)
     if not primary.is_file():
-        raise FtwError(f"下载主文件不存在：{rel}", code=EXIT_SOURCE)
+        raise FtwError(f"下载主文件不存在：{rel.as_posix()}", code=EXIT_SOURCE)
     lower = primary.name.lower()
     if lower.endswith(GZIP_SUFFIXES):
         out = tmp_dir / "decompressed.jsonl"
@@ -1006,6 +1031,26 @@ def _get_available_hub_adapter(source: str) -> dataset_hub.DatasetHubAdapter:
     return adapter
 
 
+def _precheck_hub_phase1_paths(root: Path, proj_dir: Path, name: str) -> None:
+    source_dir = proj_dir / importer.SOURCE_DIR
+    targets = (
+        proj_dir,
+        proj_dir / "datasets",
+        source_dir,
+        source_dir / importer.TARGET,
+        source_dir / f"{importer.TARGET}.tmp",
+        source_dir / importer.LOCK_FILE,
+        source_dir / importer.REPORT,
+        proj_dir / importer.PROJECT_YAML,
+        proj_dir / "reports",
+        proj_dir / profile.PROFILE_PATH,
+        proj_dir / profile.GENERATION_PATH,
+        root / "agent" / "audit" / f"{name}.jsonl",
+    )
+    for target in targets:
+        lifecycle.assert_no_symlink_chain(target, root)
+
+
 def _run_hub_phase1(
     root: Path,
     name: str,
@@ -1017,6 +1062,7 @@ def _run_hub_phase1(
     warnings: list[str] = []
     with locks.acquire(root, (runner.project_lock(name), f"edit:{name}")):
         _ensure_project_idle(root, name)
+        _precheck_hub_phase1_paths(root, proj_dir, name)
         report = importer.run_import(proj_dir, staged_file, fmt=fmt, options=options)
         try:
             profile.generate_profile(proj_dir)
@@ -1027,7 +1073,10 @@ def _run_hub_phase1(
 
 
 def _download_and_import_hub(
-    root: Path, name: str, payload: DatasetHubImportRequest
+    root: Path,
+    name: str,
+    payload: DatasetHubImportRequest,
+    clean_mapping: dict[str, str] | None,
 ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
     adapter = _get_available_hub_adapter(payload.source)
     preview_opts = dataset_hub.HubPreviewOptions(
@@ -1035,7 +1084,7 @@ def _download_and_import_hub(
     )
     _assert_hub_license_allowed(adapter.preview(payload.dataset_id, preview_opts), "预览")
     options = importer.ImportOptions(
-        mapping=_clean_import_mapping(payload.mapping),
+        mapping=clean_mapping,
         origin=f"{payload.source}:{payload.dataset_id}",
     )
     with tempfile.TemporaryDirectory(prefix="ftflow-hub-import-") as tmp_raw:
@@ -1054,6 +1103,13 @@ def _download_and_import_hub(
         report, warnings = _run_hub_phase1(root, name, staged_file, fmt, options)
     if dl_meta.get("truncated"):
         warnings.append("数据集已按行数上限截断，仅导入前段样本")
+    files = dl_meta.get("files") or []
+    if isinstance(files, list) and len(files) > 1:
+        extra_count = len(files) - 1
+        warnings.append(
+            f"下载共含 {len(files)} 个文件，仅导入主文件 {dl_meta.get('primary_file')}，"
+            f"其余 {extra_count} 个文件未导入"
+        )
     return report, dl_meta, warnings
 
 
@@ -1077,6 +1133,8 @@ def _finalize_hub_import(
             "source": payload.source,
             "dataset_id": payload.dataset_id,
             "revision": dl_meta.get("revision"),
+            "license": dl_meta.get("license"),
+            "imported_file": dl_meta.get("primary_file"),
             "rows": rows,
             "snapshot": report.get("snapshot"),
             "confirmed": True,
@@ -1091,6 +1149,7 @@ def _finalize_hub_import(
             "dataset_id": payload.dataset_id,
             "revision": dl_meta.get("revision"),
             "license": dl_meta.get("license"),
+            "imported_file": dl_meta.get("primary_file"),
             "rows": rows,
             "bad_rows": int(report.get("rejected", 0)),
             "snapshot": report.get("snapshot"),
@@ -1113,7 +1172,7 @@ def _handle_hub_import(
         _safe_hub_project_dir(root, name)
     except FtwError as exc:
         return ftw_problem_response(root, request, exc)
-    idempotency_key(request)
+    key = idempotency_key(request)
     if not payload.confirm:
         return ftw_problem_response(
             root,
@@ -1128,16 +1187,18 @@ def _handle_hub_import(
         models.validate_strict_hub_id(payload.dataset_id)
         if payload.revision is not None:
             models.validate_revision(payload.revision)
+        clean_mapping = _clean_import_mapping(payload.mapping)
     except FtwError as exc:
         return ftw_problem_response(root, request, exc)
     scope = f"data:hub_import:{name}"
-    key, replay = _replay_or_claim_json(root, request, scope, payload.model_dump())
+    normalized_payload = {**payload.model_dump(), "mapping": clean_mapping}
+    key, replay = _replay_or_claim_json(root, request, scope, normalized_payload, key=key)
     if replay is not None:
         return replay
     try:
         # 下载前快速失败：忙碌工程直接返 409，避免先拉取高达 2 GB 的暂存文件。
         _ensure_project_idle(root, name)
-        outcome = _download_and_import_hub(root, name, payload)
+        outcome = _download_and_import_hub(root, name, payload, clean_mapping)
         body = _finalize_hub_import(root, name, payload, outcome)
     except FtwError as exc:
         jobs.idempotency_release(root, scope, key)

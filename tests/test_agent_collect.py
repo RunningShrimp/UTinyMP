@@ -808,3 +808,160 @@ def test_collect_hf_source_via_mock_transport_and_cache(
     second = collect.collect_sources(demo, manifest, approve=True)
     assert second["cache_hits"] == ["hf_demo"]
     assert calls == []
+
+
+def test_write_cache_skips_symlinked_cache_paths_without_writing_through(tmp_path: Path) -> None:
+    """cache_dir/父目录/index/条目为软链时跳过回填，不跟随且不修改外部目标。"""
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "data.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    cache_link = tmp_path / "cache_link"
+    cache_link.symlink_to(outside, target_is_directory=True)
+    collect._write_cache(cache_link, target)
+    assert cache_link.is_symlink()
+    assert list(outside.iterdir()) == []
+
+    parent_link = tmp_path / "parent_link"
+    parent_link.symlink_to(outside, target_is_directory=True)
+    collect._write_cache(parent_link / "nested", target)
+    assert parent_link.is_symlink()
+    assert list(outside.iterdir()) == []
+
+    victim = outside / "victim.jsonl"
+    victim.write_text("KEEP", encoding="utf-8")
+    real_cache = tmp_path / "real_cache"
+    real_cache.mkdir()
+    (real_cache / "data.jsonl").symlink_to(victim)
+    collect._write_cache(real_cache, target)
+    assert victim.read_text(encoding="utf-8") == "KEEP"
+    assert not (real_cache / collect.CACHE_INDEX).exists()
+
+    victim_index = outside / "victim.json"
+    victim_index.write_text("KEEP_INDEX", encoding="utf-8")
+    idx_cache = tmp_path / "idx_cache"
+    idx_cache.mkdir()
+    (idx_cache / collect.CACHE_INDEX).symlink_to(victim_index)
+    collect._write_cache(idx_cache, target)
+    assert victim_index.read_text(encoding="utf-8") == "KEEP_INDEX"
+    assert not (idx_cache / "data.jsonl").exists()
+
+
+def test_file_entries_and_write_cache_reject_symlinks_in_target(
+    demo: Path, tmp_path: Path
+) -> None:
+    """target 本身或内部含软链时，_file_entries 与 _write_cache 拒读并清理 target。"""
+    outside = tmp_path / "secret.jsonl"
+    outside.write_text('{"secret": true}\n', encoding="utf-8")
+    target = demo / collect.SOURCE_DIR / "sym_src"
+    target.mkdir(parents=True)
+    (target / "leak.jsonl").symlink_to(outside)
+
+    with pytest.raises(FtwError) as entry_err:
+        collect._file_entries(target, demo)
+    assert entry_err.value.code == EXIT_CONFIG
+
+    cache_dir = tmp_path / "cache_entry"
+    with pytest.raises(FtwError) as write_err:
+        collect._write_cache(cache_dir, target)
+    assert write_err.value.code == EXIT_CONFIG
+    assert not target.exists()
+    assert not cache_dir.exists()
+
+    dangling = demo / collect.SOURCE_DIR / "dangling"
+    dangling.symlink_to(tmp_path / "missing.jsonl")
+    with pytest.raises(FtwError) as dangling_err:
+        collect._file_entries(dangling, demo)
+    assert dangling_err.value.code == EXIT_CONFIG
+
+
+def test_collect_hf_rejects_symlink_in_target_and_denied_upstream_license(
+    demo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """hf 下载产物含软链或上游许可命中 LICENSE_DENY 时清理 target、不写缓存并抛 EXIT_CONFIG。"""
+    from ftflow.agent import dataset_hub
+
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text('{"secret": 1}\n', encoding="utf-8")
+
+    class _SymlinkHfAdapter:
+        def download(self, dataset_id: str, dest: Path, options: Any) -> dict[str, Any]:
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "evil.jsonl").symlink_to(outside)
+            return {"license": "MIT"}
+
+    monkeypatch.setattr(dataset_hub, "get_adapter", lambda sid: _SymlinkHfAdapter())
+    sym_spec = collect.SourceSpec(
+        id="hf_sym", type="hf", origin="owner/sym", dataset_id="owner/sym", license="MIT"
+    )
+    sym_target = demo / collect.SOURCE_DIR / "hf_sym"
+    with pytest.raises(FtwError) as sym_err:
+        collect._collect_one(demo, sym_spec)
+    assert sym_err.value.code == EXIT_CONFIG
+    assert not sym_target.exists()
+    cache_dir = collect._cache_dir(demo, sym_spec)
+    assert cache_dir is not None and not cache_dir.exists()
+
+    class _DeniedLicHfAdapter:
+        def download(self, dataset_id: str, dest: Path, options: Any) -> dict[str, Any]:
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "train.jsonl").write_text('{"a": 1}\n', encoding="utf-8")
+            return {"license": "CC BY-NC 4.0"}
+
+    monkeypatch.setattr(dataset_hub, "get_adapter", lambda sid: _DeniedLicHfAdapter())
+    lic_spec = collect.SourceSpec(
+        id="hf_lic", type="hf", origin="owner/nc", dataset_id="owner/nc", license="MIT"
+    )
+    lic_target = demo / collect.SOURCE_DIR / "hf_lic"
+    with pytest.raises(FtwError) as lic_err:
+        collect._collect_one(demo, lic_spec)
+    assert lic_err.value.code == EXIT_CONFIG
+    assert not lic_target.exists()
+    lic_cache = collect._cache_dir(demo, lic_spec)
+    assert lic_cache is not None and not lic_cache.exists()
+
+
+def test_collect_modelscope_clears_stale_target_and_wraps_oserror(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_collect_modelscope 下载前清空旧文件，subprocess OSError 清理目录并抛 EXIT_SOURCE。"""
+    import subprocess
+
+    spec = collect.SourceSpec(
+        id="ms_clean", type="modelscope", origin="owner/name", dataset_id="owner/name"
+    )
+    target = demo / collect.SOURCE_DIR / "ms_clean"
+    target.mkdir(parents=True)
+    stale = target / "stale.jsonl"
+    stale.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(collect.shutil, "which", lambda name: "/usr/bin/modelscope")
+
+    def _ok_run(cmd: list[str], **kwargs: Any) -> Any:
+        dest = Path(cmd[cmd.index("--local_dir") + 1])
+        assert not (dest / "stale.jsonl").exists()
+        (dest / "fresh.jsonl").write_text('{"ok": true}\n', encoding="utf-8")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(collect.subprocess, "run", _ok_run)
+    collect._collect_modelscope(spec, target, limit=1024, root=demo.parent.parent)
+    assert not stale.exists()
+    assert (target / "fresh.jsonl").is_file()
+
+    def _oserror_run(*args: Any, **kwargs: Any) -> Any:
+        raise OSError("exec format error")
+
+    monkeypatch.setattr(collect.subprocess, "run", _oserror_run)
+    with pytest.raises(FtwError) as os_err:
+        collect._collect_modelscope(spec, target, limit=1024, root=demo.parent.parent)
+    assert os_err.value.code == EXIT_SOURCE
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("kind", ["hf", "modelscope"])
+def test_spec_from_entry_rejects_non_string_dataset_id(kind: str) -> None:
+    """hf/modelscope 的 dataset_id 为整数等非字符串类型时必须拒绝（EXIT_CONFIG）。"""
+    with pytest.raises(FtwError) as caught:
+        collect._spec_from_entry({"id": "bad_type", "type": kind, "dataset_id": 123})
+    assert caught.value.code == EXIT_CONFIG
