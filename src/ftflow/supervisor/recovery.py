@@ -327,12 +327,20 @@ def _model_vram_fits(
     return selector.vram_est_gb(candidate.params_b, min_method) <= budget
 
 
+def _lookup_catalog_entry(model_id: str) -> selector.CatalogModel | None:
+    """按 id 或 hf_id 查五系列目录条目；未收录返回 None。"""
+    for item in selector.MODEL_CATALOG:
+        if item.id == model_id or item.hf_id == model_id:
+            return item
+    return None
+
+
 def _switch_model_fixes(
     current_id: str, current_source: str, candidate: selector.CatalogModel
 ) -> tuple[Fix, ...] | None:
-    reason = f"人工审批后切换更小基座 {candidate.id}（{candidate.params_b:g}B）以降低显存"
+    target_id = (candidate.hf_id or candidate.id) if current_source == "hf" else candidate.id
+    reason = f"人工审批后切换更小基座 {target_id}（{candidate.params_b:g}B）以降低显存"
     if current_source == "hf":
-        target_id = candidate.hf_id or candidate.id
         return (Fix("model.id", current_id, target_id, reason),)
     if current_source == "local":
         return (
@@ -373,8 +381,12 @@ def _switch_model_option(
         return None
     ctx = context or PlanContext()
     source = (ctx.model_source or "modelscope").strip() or "modelscope"
-    current_entry = selector.lookup_catalog_model(current_model_id)
-    current_params = selector.params_b_of(current_model_id)
+    current_entry = _lookup_catalog_entry(current_model_id)
+    current_params = (
+        current_entry.params_b
+        if current_entry is not None
+        else selector.params_b_of(current_model_id)
+    )
     current_series = current_entry.series if current_entry is not None else None
     candidates = [
         item
@@ -394,6 +406,7 @@ def _switch_model_option(
     fixes = _switch_model_fixes(current_model_id, source, candidate)
     if fixes is None:
         return None
+    display_id = (candidate.hf_id or candidate.id) if source == "hf" else candidate.id
     cached, download_gb, cache_note = _switch_cache_info(candidate, ctx.root)
     baseline_note = (
         ""
@@ -403,7 +416,7 @@ def _switch_model_option(
     desc = f"降低模型参数规模，{cache_note}；须新建 exp-NNN+1 运行（R8/R9）{baseline_note}"
     return RecoveryOption(
         id="switch_model",
-        label=f"切换更小基座（{candidate.id}，{candidate.params_b:g}B）",
+        label=f"切换更小基座（{display_id}，{candidate.params_b:g}B）",
         description=desc,
         fixes=fixes,
         requires_new_run=True,
@@ -932,6 +945,13 @@ def _apply_to_spec(raw: dict[str, Any], plan: Plan) -> list[dict[str, Any]]:
     if not isinstance(training, dict):
         raise FtwError(f"{SPEC_PATH} 缺 training 段", code=EXIT_CONFIG)
     allow_local_before = _switching_from_local(plan.fixes)
+    if allow_local_before:
+        model = raw.get("model")
+        if not isinstance(model, dict) or model.get("source") != "local":
+            raise FtwError(
+                "仅当 project.yaml 的 model.source 为 local 时才允许切换来源并使用本地路径 before",
+                code=EXIT_CONFIG,
+            )
     applied: list[dict[str, Any]] = []
     for fix in plan.fixes:
         if fix.field in ("model.id", "model.source"):

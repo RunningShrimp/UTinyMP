@@ -876,3 +876,97 @@ def test_heal_decision_rerun_guards_local_remote_and_r6_error_keeps_applied(
     assert res_mps_ban.status_code == 422
 
 
+def test_remote_job_blocks_remote_json_traversal_and_symlink_escape(
+    demo: Path, monkeypatch: Any
+) -> None:
+    """远端任务 run_dir 越界与 remote.json 叶子软链在 GET /recovery 与 heal/decision 均被拦截。"""
+    import os
+
+    from ftflow.agent import planner
+    from ftflow.core import hardware, runner
+    from ftflow.core.workspace import new_project
+
+    root = demo.parent.parent
+    fake_home = root.parent / "fake-home-rem-sec"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    hardware.save_cache(
+        hardware.HardwareProfile(target="gpu-secret", accelerator="cuda", vram_total_mib=24576)
+    )
+    hardware.save_cache(
+        hardware.HardwareProfile(target="gpu-out", accelerator="cuda", vram_total_mib=24576)
+    )
+
+    proj_b = new_project(root, "proj-b", "他工程", None)
+    run_b = proj_b / "experiments" / "exp-001"
+    run_b.mkdir(parents=True, exist_ok=True)
+    (run_b / "remote.json").write_text(json.dumps({"alias": "gpu-secret"}), encoding="utf-8")
+
+    outside_remote = root.parent / "outside-remote.json"
+    outside_remote.write_text(json.dumps({"alias": "gpu-out"}), encoding="utf-8")
+
+    esc_id = "job-rem-esc"
+    (root / "state" / "logs").mkdir(parents=True, exist_ok=True)
+    (root / "state" / "logs" / f"{esc_id}.log").write_text("", encoding="utf-8")
+    jobs.create_job(
+        root, esc_id, "demo", runner.KIND_TRAIN_REMOTE, "cmd",
+        f"state/logs/{esc_id}.log", run_dir="../proj-b/experiments/exp-001",
+    )
+
+    sym_id = "job-rem-sym"
+    (root / "state" / "logs" / f"{sym_id}.log").write_text("", encoding="utf-8")
+    jobs.create_job(
+        root, sym_id, "demo", runner.KIND_TRAIN_REMOTE, "cmd",
+        f"state/logs/{sym_id}.log", run_dir="experiments/exp-rem-sym",
+    )
+    sym_dir = demo / "experiments" / "exp-rem-sym"
+    sym_dir.mkdir(parents=True, exist_ok=True)
+    (sym_dir / "recovery.json").write_text(
+        json.dumps(
+            {
+                "attempts": [
+                    {
+                        "action": "requires_approval",
+                        "reason": "白名单用尽",
+                        "evidence": ["oom"],
+                        "plan": [
+                            {"field": "batch_size", "before": 8, "after": 4, "reason": "r"}
+                        ],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.symlink(outside_remote, sym_dir / "remote.json")
+
+    dispatched: list[str] = []
+
+    def _dispatch(*args: Any, **kwargs: Any) -> jobs.Job:
+        dispatched.append(str(args[3]))
+        raise AssertionError("unsafe remote.json must never dispatch")
+
+    client = _make_ops_client(
+        root, executors=planner.Executors(root=root, dispatch_train=_dispatch)
+    )
+
+    # 1) 越界 run_dir：GET /recovery 不得泄露 proj-b 的 accelerator
+    res_esc = client.get(f"/api/projects/demo/jobs/{esc_id}/recovery")
+    assert res_esc.status_code == 200
+    assert res_esc.json()["accelerator"] is None
+
+    # 2) 软链 remote.json：GET /recovery 返回 accelerator=None
+    res_sym_get = client.get(f"/api/projects/demo/jobs/{sym_id}/recovery")
+    assert res_sym_get.status_code == 200
+    assert res_sym_get.json()["accelerator"] is None
+
+    # 3) 软链 remote.json：POST /heal/decision (rerun=True) 退 422、释放幂等键、不触发派发
+    res_sym_post = client.post(
+        f"/api/projects/demo/jobs/{sym_id}/heal/decision",
+        headers={"Idempotency-Key": "heal-rem-sym"},
+        json={"approved": True, "rerun": True},
+    )
+    assert res_sym_post.status_code == 422
+    found, _ = jobs.idempotency_lookup(root, f"heal:{sym_id}", "heal-rem-sym")
+    assert found is False
+    assert dispatched == []

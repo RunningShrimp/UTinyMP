@@ -316,6 +316,9 @@ def _handle_cancel_pipeline(
     )
 
 
+REMOTE_METADATA_FILE = "remote.json"
+
+
 def _resolve_job_accelerator(proj_dir: Path, job: jobs.Job) -> str | None:
     """解析任务真实目标硬件 accelerator；远端解析失败返回 None（绝不回退 local）。"""
     alias = resolve_job_target_alias(proj_dir, job)
@@ -326,6 +329,19 @@ def _resolve_job_accelerator(proj_dir: Path, job: jobs.Job) -> str | None:
     except (FtwError, OSError):
         return None
     return profile.accelerator if profile is not None else None
+
+
+def _resolve_safe_job_accelerator(
+    root: Path, proj_dir: Path, job: jobs.Job, safe_dir: Path | None
+) -> str | None:
+    """仅在 run_dir 与 remote.json 均通过工程边界/符号链接校验后解析目标 accelerator。"""
+    if service.is_remote_job(job):
+        if (
+            safe_dir is None
+            or _safe_run_file(safe_dir, REMOTE_METADATA_FILE, root, proj_dir) is None
+        ):
+            return None
+    return _resolve_job_accelerator(proj_dir, job)
 
 
 def _safe_recovery_paths(
@@ -346,9 +362,9 @@ def _handle_get_recovery(
     job = jobs.get_project_job(root, name, job_id)
     if job is None:
         return problem_response(request, 404, f"任务不存在：{job_id}")
-    accel = _resolve_job_accelerator(proj_dir, job)
     safe_dir, safe_file = _safe_recovery_paths(root, name, proj_dir, job.run_dir)
     safe_job = job if (safe_dir is not None and safe_file is not None) else replace(job, run_dir="")
+    accel = _resolve_safe_job_accelerator(root, proj_dir, safe_job, safe_dir)
     state = recovery.read_recovery_state(root, proj_dir, safe_job, accelerator=accel)
     return JSONResponse(status_code=200, content=scrub_obj(root, _sanitize_json_value(state)))
 
@@ -358,7 +374,11 @@ def _rerun_error(code: int, message: str, hint: str = "") -> dict[str, Any]:
 
 
 def _trigger_heal_rerun(
-    ctx: AppContext, name: str, proj_dir: Path, job: jobs.Job
+    ctx: AppContext,
+    name: str,
+    proj_dir: Path,
+    job: jobs.Job,
+    safe_remote_file: Path | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """按任务类型触发本地或远端新 run；缺失执行体或 FtwError 均降级返回 rerun_error。"""
     executors = getattr(ctx, "executors", None)
@@ -370,7 +390,19 @@ def _trigger_heal_rerun(
                     "未接线远端派发执行体 dispatch_train",
                     "请重启完整 Web 服务或手动执行 ftflow train --target",
                 )
-            alias = dispatch.alias_of(proj_dir, job)
+            validated = (
+                _safe_run_file(safe_remote_file.parent, REMOTE_METADATA_FILE, ctx.root, proj_dir)
+                if safe_remote_file is not None
+                else None
+            )
+            if validated is None:
+                return None, _rerun_error(
+                    EXIT_CONFIG,
+                    "远端元数据路径不安全或缺失",
+                    "请检查 run_dir/remote.json 是否为工程内普通文件",
+                )
+            safe_rel = validated.resolve().parent.relative_to(proj_dir.resolve()).as_posix()
+            alias = dispatch.alias_of(proj_dir, replace(job, run_dir=safe_rel))
             new_job = executors.dispatch_train(ctx.root, proj_dir, name, alias, detach=True)
         else:
             if executors is None or executors.start_detached is None:
@@ -387,10 +419,10 @@ def _trigger_heal_rerun(
 
 
 def _execute_heal_decision(
-    ctx: AppContext, name: str, job_id: str, payload: HealDecisionRequest, request: Request
+    ctx: AppContext, proj_dir: Path, job_id: str, payload: HealDecisionRequest, request: Request
 ) -> JSONResponse:
     root = ctx.root
-    proj_dir = root / "projects" / name
+    name = proj_dir.name
     key = idempotency_key(request)
     scope = f"heal:{job_id}"
     try:
@@ -399,6 +431,7 @@ def _execute_heal_decision(
             jobs.idempotency_release(root, scope, key)
             return problem_response(request, 404, f"任务不存在：{job_id}")
         run_dir: Path | None = None
+        safe_remote_file: Path | None = None
         if job.run_dir:
             safe_dir, safe_file = _safe_recovery_paths(root, name, proj_dir, job.run_dir)
             if safe_dir is None or safe_file is None:
@@ -407,7 +440,14 @@ def _execute_heal_decision(
                     request, 422, "运行目录或自愈记录路径不安全", code=EXIT_CONFIG
                 )
             run_dir = safe_dir
-        accel = _resolve_job_accelerator(proj_dir, job)
+            if service.is_remote_job(job):
+                safe_remote_file = _safe_run_file(run_dir, REMOTE_METADATA_FILE, root, proj_dir)
+                if safe_remote_file is None:
+                    jobs.idempotency_release(root, scope, key)
+                    return problem_response(
+                        request, 422, "远端元数据路径不安全", code=EXIT_CONFIG
+                    )
+        accel = _resolve_safe_job_accelerator(root, proj_dir, job, run_dir)
         decision = recovery.ApprovalDecision(
             approved=payload.approved, actor="human", option_id=payload.option_id
         )
@@ -422,7 +462,7 @@ def _execute_heal_decision(
         raise
     jobs.idempotency_bind(root, scope, key, job_id)
     if payload.approved and payload.rerun:
-        rerun_job, rerun_err = _trigger_heal_rerun(ctx, name, proj_dir, job)
+        rerun_job, rerun_err = _trigger_heal_rerun(ctx, name, proj_dir, job, safe_remote_file)
         result["rerun_job"] = rerun_job
         result["rerun_error"] = rerun_err
     result["cli"] = f"ftflow status {job_id}"
@@ -433,7 +473,7 @@ def _handle_heal_decision(
     ctx: AppContext, name: str, job_id: str, payload: HealDecisionRequest, request: Request
 ) -> JSONResponse:
     root = ctx.root
-    project_dir(root, name)
+    proj_dir = project_dir(root, name)
     # 拒绝非法组合必须在幂等认领与任何磁盘副作用之前执行。
     if not payload.approved and payload.rerun:
         return problem_response(
@@ -455,5 +495,5 @@ def _handle_heal_decision(
         )
     if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
         return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
-    return _execute_heal_decision(ctx, name, job_id, payload, request)
+    return _execute_heal_decision(ctx, proj_dir, job_id, payload, request)
 

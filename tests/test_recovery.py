@@ -1446,4 +1446,95 @@ def test_decide_approval_writes_audit_job_events_and_applied_signal(tmp_path: Pa
     assert len(monitor.ALL_SIGNAL_EVENTS) == 9
 
 
+def test_switch_model_option_matches_hf_id_and_uses_hf_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source=hf 按 hf_id 反查目录参数量，1B/2B 不得误升级到 3B，label 显示 hf_id。"""
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "empty-ms"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "empty-hf"))
+    root, _ = prepare(tmp_path)
+    step = {"method": "lora", "precision": "bf16"}
 
+    def _pick(model_id: str) -> recovery.RecoveryOption | None:
+        plan = recovery.exhausted_plan(
+            {"batch_size": 1, "grad_accum": 8},
+            {"cutoff_len": 256},
+            ["oom"],
+            step_context=step,
+            context=recovery.PlanContext(model_id=model_id, model_source="hf", root=root),
+        )
+        return next((opt for opt in plan.options if opt.id == "switch_model"), None)
+
+    sw_9b = _pick("google/gemma-2-9b-it")
+    assert sw_9b is not None
+    assert "未收录自定义模型" not in sw_9b.description
+    entry_9b = recovery._lookup_catalog_entry(str(sw_9b.fixes[0].after))
+    assert entry_9b is not None and entry_9b.params_b < 9.0
+    assert str(sw_9b.fixes[0].after) in sw_9b.label
+
+    sw_2b = _pick("google/gemma-2-2b-it")
+    assert sw_2b is not None
+    assert "未收录自定义模型" not in sw_2b.description
+    entry_2b = recovery._lookup_catalog_entry(str(sw_2b.fixes[0].after))
+    assert entry_2b is not None and entry_2b.params_b < 2.0
+    assert str(sw_2b.fixes[0].after) in sw_2b.label
+
+    sw_1b = _pick("meta-llama/Llama-3.2-1B-Instruct")
+    if sw_1b is not None:
+        assert "未收录自定义模型" not in sw_1b.description
+        entry_1b = recovery._lookup_catalog_entry(str(sw_1b.fixes[0].after))
+        assert entry_1b is not None and entry_1b.params_b < 1.0
+        assert str(sw_1b.fixes[0].after) in sw_1b.label
+
+    # 3B -> google/gemma-2-2b-it：label 与 reason 均展示 hf_id
+    sw_3b = _pick("LLM-Research/Llama-3.2-3B-Instruct")
+    assert sw_3b is not None
+    assert sw_3b.fixes[0].after == "google/gemma-2-2b-it"
+    assert "google/gemma-2-2b-it" in sw_3b.label
+    assert "LLM-Research/gemma-2-2b-it" not in sw_3b.label
+    assert "google/gemma-2-2b-it" in sw_3b.fixes[0].reason
+
+
+def test_decide_approval_rejects_crafted_local_switch_on_non_local_spec(tmp_path: Path) -> None:
+    """伪造 model.source local->modelscope 不能绕过非 local 工程的路径型 before 校验。"""
+    from ftflow.core.errors import EXIT_CONFIG
+
+    _, project = prepare(tmp_path)
+    write_spec(
+        project,
+        model={"id": "Qwen/Qwen3-8B", "source": "modelscope"},
+        training={
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 1, "grad_accum": 8, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 256},
+        },
+    )
+    run_dir = project / "experiments" / "exp-crafted-local"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    recovery.record_attempt(
+        run_dir,
+        "job-crafted-local",
+        {
+            "exit_code": 6,
+            "action": "requires_approval",
+            "reason": "crafted",
+            "evidence": ["oom"],
+            "plan": [
+                {"field": "model.source", "before": "local", "after": "modelscope", "reason": "x"},
+                {
+                    "field": "model.id",
+                    "before": "/evil/path",
+                    "after": "Qwen/Qwen2.5-3B-Instruct",
+                    "reason": "x",
+                },
+            ],
+        },
+    )
+    with pytest.raises(FtwError) as caught:
+        recovery.decide_approval(
+            run_dir, project, "job-crafted-local", recovery.ApprovalDecision(approved=True)
+        )
+    assert caught.value.code == EXIT_CONFIG
+    assert recovery.pending_approval(run_dir) is not None
+    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
+    assert spec["model"] == {"id": "Qwen/Qwen3-8B", "source": "modelscope"}
