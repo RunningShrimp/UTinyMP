@@ -774,7 +774,7 @@ def _job_status(
     return result
 
 
-def _scrub_workspace_text(root: Path, text: str) -> str:
+def scrub_workspace_text(root: Path, text: str) -> str:
     """抹除工作区绝对路径与已知机密，避免日志回执泄露本机目录或密钥。"""
     for candidate in (str(root.resolve()), str(root)):
         if len(candidate) > 1:
@@ -801,7 +801,7 @@ def _job_logs(
         if len(lines) > params.tail_lines:
             text = "\n".join(lines[-params.tail_lines :]) + "\n"
     return {
-        "text": _scrub_workspace_text(workspace_root, text),
+        "text": scrub_workspace_text(workspace_root, text),
         "position": position,
         "status": job.status,
     }

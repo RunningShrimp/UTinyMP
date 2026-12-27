@@ -81,6 +81,7 @@ from ftflow.agent.tools import (
     TOOL_TRAIN_DIAGNOSE,
     TOOL_TRAIN_STOP,
     run_tool,
+    scrub_workspace_text,
 )
 from ftflow.core import (
     audit,
@@ -2304,34 +2305,41 @@ def _retire_approval_id(state: dict[str, Any], approval_id: str) -> None:
     state["retired_approvals"] = retired
 
 
+@dataclass(frozen=True)
+class _CardScope:
+    """审批卡筛选边界：按工程、任务与排除集隔离跨轮次卡片。"""
+
+    project: str | None = None
+    job_id: str | None = None
+    exclude_ids: frozenset[str] = frozenset()
+
+
 def _approved_card(
     root: Path,
     cid: str,
     *,
     action: str | None,
-    project: str | None = None,
-    job_id: str | None = None,
-    exclude_ids: set[str] | frozenset[str] | None = None,
+    scope: _CardScope | None = None,
 ) -> chat.ApprovalRecord | None:
     """最新一张 approved 的 kind=deploy 卡，严格按 payload.action、绑定与排除集匹配。"""
-    skipped = exclude_ids or frozenset()
+    bound = scope or _CardScope()
     for record in reversed(
         chat.list_approvals(root, cid, kind=ApprovalKind.DEPLOY.value, status="approved")
     ):
-        if record.approval_id in skipped:
+        if record.approval_id in bound.exclude_ids:
             continue
         payload_action = record.payload.get("action")
         if action is None:
             if payload_action not in (None, "", "train"):
                 continue
-            if project is not None and record.payload.get("project") != project:
+            if bound.project is not None and record.payload.get("project") != bound.project:
                 continue
             return record
         if payload_action == action:
             if (
                 action == ACTION_STOP
-                and job_id is not None
-                and record.payload.get("job_id") != job_id
+                and bound.job_id is not None
+                and record.payload.get("job_id") != bound.job_id
             ):
                 continue
             return record
@@ -3017,14 +3025,6 @@ def _sanitize_target_row(row: Mapping[str, Any]) -> dict[str, Any]:
     return clean
 
 
-def _scrub_workspace_text(root: Path, text: str) -> str:
-    """抹除工作区绝对路径与已知机密，避免卡片落库泄露敏感信息。"""
-    for candidate in (str(root.resolve()), str(root)):
-        if len(candidate) > 1:
-            text = text.replace(candidate, "")
-    return settings.scrub_secrets(text, settings.secret_values_for_scrub(root))
-
-
 def _action_reopen(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
     if ctx.current != ChatState.DONE:
         raise FtwError(
@@ -3087,7 +3087,7 @@ def _action_logs(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
             ctx.root, ctx.cid, INTENT_ACTION, f"读取日志失败：{exc}", ctx.tool_refs, state
         )
         return
-    excerpt = _scrub_workspace_text(ctx.root, str(result.get("text") or ""))[-2000:]
+    excerpt = scrub_workspace_text(ctx.root, str(result.get("text") or ""))[-2000:]
     link = DeepLink(
         view="workspace", project=ctx.conversation.project, step="step-3",
         subview="logs", job_id=job_id, label="打开完整日志",
@@ -3263,6 +3263,29 @@ def _action_eval(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
     )
 
 
+def _build_export_preview_card(
+    project: str, fmt: str, quant: str, preview: Mapping[str, Any]
+) -> tuple[ChatCard, DeepLink]:
+    link = DeepLink(
+        view="workspace", project=project, step="step-5", subview="export", label="打开导出页"
+    )
+    card = ChatCard(
+        kind="export_summary",
+        title=f"导出预览：{project}（{fmt}/{quant}）",
+        summary=(
+            f"输出目录：{preview.get('output_dir') or '待生成'}；批准后后台执行 model.export。"
+        )[:CARD_SUMMARY_MAX],
+        payload={
+            "project": project, "fmt": fmt, "quant": quant, "dry_run": True,
+            "export_id": str(preview.get("export_id") or ""),
+            "output_dir": str(preview.get("output_dir") or ""),
+        },
+        actions=[CardAction(id="open-export", label="打开导出页", kind="deep_link", link=link)],
+        links=[link],
+    )
+    return card, link
+
+
 def _action_export(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
     project = ctx.conversation.project
     if not project:
@@ -3285,23 +3308,7 @@ def _action_export(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
     }
     summary = f"导出工程 {project}（{fmt}/{quant}）：批准后执行 model.export"
     created = _ensure_pending_deploy_card(ctx.root, ctx.cid, payload, summary)
-    link = DeepLink(
-        view="workspace", project=project, step="step-5", subview="export", label="打开导出页"
-    )
-    card = ChatCard(
-        kind="export_summary",
-        title=f"导出预览：{project}（{fmt}/{quant}）",
-        summary=(
-            f"输出目录：{preview.get('output_dir') or '待生成'}；批准后后台执行 model.export。"
-        )[:CARD_SUMMARY_MAX],
-        payload={
-            "project": project, "fmt": fmt, "quant": quant, "dry_run": True,
-            "export_id": str(preview.get("export_id") or ""),
-            "output_dir": str(preview.get("output_dir") or ""),
-        },
-        actions=[CardAction(id="open-export", label="打开导出页", kind="deep_link", link=link)],
-        links=[link],
-    )
+    card, link = _build_export_preview_card(project, fmt, quant, preview)
     msg = (
         "已生成导出预览并发出审批卡片，批准后执行 model.export。"
         if created
@@ -3406,14 +3413,20 @@ def _run_approved_prechecks(
     skip_ids = set(state.get("deploy_failed") or []) | set(state.get("retired_approvals") or [])
     if current == ChatState.STAGING:
         deploy_card = _approved_card(
-            root, cid, action=None, project=conversation.project, exclude_ids=skip_ids
+            root,
+            cid,
+            action=None,
+            scope=_CardScope(project=conversation.project, exclude_ids=frozenset(skip_ids)),
         )
         if deploy_card is not None:
             _run_deploy(root, cid, state, exec_map, card=deploy_card)
             return True
     if current == ChatState.RUNNING:
         stop_card = _approved_card(
-            root, cid, action=ACTION_STOP, job_id=conversation.job_id, exclude_ids=skip_ids
+            root,
+            cid,
+            action=ACTION_STOP,
+            scope=_CardScope(job_id=conversation.job_id, exclude_ids=frozenset(skip_ids)),
         )
         if stop_card is not None:
             _run_stop(root, cid, state, exec_map, card=stop_card)
