@@ -291,7 +291,7 @@ def test_req_ux_003_missing_gguf_tools_exits_10(
     monkeypatch.setattr(llamafactory, "has_gpu", lambda: False)
     monkeypatch.setattr(model_export.shutil, "which", lambda _name: None)
 
-    out_dir = project / "artifacts" / "exports" / "exp-001-gguf"
+    out_dir = project / "artifacts" / "exports" / "exp-001-gguf-q4_k_m"
     with pytest.raises(FtwError) as caught:
         model_export.export_model(root, "demo", fmt="gguf", quant="q4_k_m")
     assert caught.value.code == EXIT_PREFLIGHT
@@ -378,3 +378,238 @@ def test_ollama_register_requires_cli_and_invokes_create_when_present(
     assert result["ok"] is True
     assert result["registered"] is True
     assert marker.read_text(encoding="utf-8").strip() == "create demo-f16 -f Modelfile"
+
+
+def test_five_family_templates_match_deepseek_before_qwen_and_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """五系列模板自动匹配（DeepSeek 优先于 Qwen）、未知回退警告与 backend_options 覆写。"""
+    ds = model_export.match_export_template("deepseek-ai/DeepSeek-R1-Distill-Qwen-7B")
+    assert ds.recipe_template == "deepseekr1"
+    assert "<｜end▁of▁sentence｜>" in ds.stop_tokens
+    assert ds.warning is False
+
+    llama = model_export.match_export_template("meta-llama/Llama-3.1-8B-Instruct")
+    assert llama.recipe_template == "llama3"
+    assert "<|eot_id|>" in llama.stop_tokens
+
+    gemma = model_export.match_export_template("google/gemma-2-2b-it")
+    assert gemma.recipe_template == "gemma"
+    assert "<end_of_turn>" in gemma.stop_tokens
+
+    glm = model_export.match_export_template("THUDM/glm-4-9b-chat")
+    assert glm.recipe_template == "glm4"
+    assert "<|endoftext|>" in glm.stop_tokens
+
+    qwen = model_export.match_export_template("Qwen/Qwen2.5-7B-Instruct")
+    assert qwen.recipe_template == "qwen"
+    assert "<|im_end|>" in qwen.stop_tokens
+
+    unknown = model_export.match_export_template("unknown/custom-model")
+    assert unknown.recipe_template == "qwen"
+    assert unknown.warning is True
+
+    # 空 model_id/template_name 保持 ChatML 默认（向后兼容）
+    default_mf = model_export.render_ollama_modelfile("model-q4_k_m.gguf")
+    assert "<|im_end|>" in default_mf
+
+    # 指定 model_id 渲染对应架构 stop token
+    ds_mf = model_export.render_ollama_modelfile(
+        "model-q4_k_m.gguf", model_id="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+    )
+    assert "<｜end▁of▁sentence｜>" in ds_mf
+
+    # backend_options.template 优先于自动匹配
+    root, project = _make_project(tmp_path)
+    spec_path = project / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["model"]["id"] = "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+    spec["training"]["backend_options"] = {"template": "llama3"}
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    monkeypatch.delenv("FTFLOW_LLAMAFACTORY", raising=False)
+    plan = model_export.export_model(root, "demo", fmt="ollama", dry_run=True)
+    assert plan["template"] == "llama3"
+
+
+def test_export_dir_naming_includes_quant_for_gguf_and_ollama(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """merged 保持 exp-001-merged；gguf/ollama 带量化后缀防止 q4_k_m 与 q8_0 撞车。"""
+    root, project = _make_project(tmp_path)
+    monkeypatch.delenv("FTFLOW_LLAMAFACTORY", raising=False)
+
+    merged = model_export.export_model(root, "demo", fmt="merged", dry_run=True)
+    q4 = model_export.export_model(root, "demo", fmt="gguf", quant="q4_k_m", dry_run=True)
+    q8 = model_export.export_model(root, "demo", fmt="gguf", quant="q8_0", dry_run=True)
+    ol = model_export.export_model(root, "demo", fmt="ollama", quant="q8_0", dry_run=True)
+
+    assert Path(merged["output_dir"]) == (project / "artifacts/exports/exp-001-merged").resolve()
+    assert Path(q4["output_dir"]) == (project / "artifacts/exports/exp-001-gguf-q4_k_m").resolve()
+    assert Path(q8["output_dir"]) == (project / "artifacts/exports/exp-001-gguf-q8_0").resolve()
+    assert Path(ol["output_dir"]) == (project / "artifacts/exports/exp-001-ollama-q8_0").resolve()
+
+
+def test_gguf_quant_auto_cleans_f16_and_manifest_has_no_stale_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """q4_k_m/q8_0 成功后自动删除 model-f16.gguf 且不留过期哈希；f16 保留。"""
+    root, _project = _make_project(tmp_path)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(_write_fake_engine(tmp_path)))
+    monkeypatch.setenv("FTFLOW_LLAMA_CPP_DIR", str(_write_fake_llama_cpp(tmp_path)))
+    monkeypatch.setattr(llamafactory, "has_gpu", lambda: False)
+
+    for quant in ("q4_k_m", "q8_0"):
+        res = model_export.export_model(root, "demo", fmt="gguf", quant=quant)
+        out_dir = Path(res["output_dir"])
+        assert not (out_dir / "model-f16.gguf").exists()
+        final_file = out_dir / f"model-{quant}.gguf"
+        assert final_file.is_file()
+        manifest = json.loads(Path(res["manifest_path"]).read_text(encoding="utf-8"))
+        assert manifest["cleaned_intermediate"] == ["model-f16.gguf"]
+        paths_map = {item["path"]: item for item in manifest["files"]}
+        assert "model-f16.gguf" not in paths_map
+        expected_sha = hashlib.sha256(final_file.read_bytes()).hexdigest()
+        assert paths_map[f"model-{quant}.gguf"]["sha256"] == expected_sha
+
+    res_f16 = model_export.export_model(root, "demo", fmt="gguf", quant="f16")
+    out_f16 = Path(res_f16["output_dir"])
+    assert (out_f16 / "model-f16.gguf").is_file()
+    manifest_f16 = json.loads(Path(res_f16["manifest_path"]).read_text(encoding="utf-8"))
+    assert manifest_f16["cleaned_intermediate"] == []
+    assert any(item["path"] == "model-f16.gguf" for item in manifest_f16["files"])
+
+
+def test_run_export_with_held_lock_streams_stdout_no_relock_no_retry_no_orphan_exp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """后台导出复用已持锁与已建 Job（无孤儿 exp-NNN、单写 stdout、禁误重试与 OOM 自愈）。"""
+    from ftflow.runtime import model_export_cli
+    from ftflow.supervisor import service, worker
+
+    root, project = _make_project(tmp_path)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(_write_fake_engine(tmp_path)))
+    monkeypatch.setattr(llamafactory, "has_gpu", lambda: False)
+
+    # 1) 外部持有 project_lock 且预建 running job（run_dir=None）
+    job_id = jobs.next_id()
+    log_rel = f"state/logs/{job_id}.log"
+    jobs.create_job(root, job_id, "demo", "model.export", "export", log_rel, run_dir=None)
+    jobs.mark_running(root, job_id)
+    with locks.acquire(root, ("project-demo",)):
+        rc = model_export_cli.main(
+            [str(root), "demo", "--job-id", job_id, "--format", "merged"]
+        )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "export" in captured.out
+    assert not (root / log_rel).exists()
+    assert len(jobs.list_jobs(root, limit=10)) == 1
+    assert not list((project / "experiments").glob("exp-*"))
+
+    # 2) EXIT_RUNTIME / 未预期异常映射为非重试 EXIT_EXPORT (8)
+    def _boom_runtime(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise FtwError("runtime boom", code=9)
+
+    monkeypatch.setattr(model_export, "run_export_with_held_lock", _boom_runtime)
+    cli_args = [str(root), "demo", "--job-id", job_id, "--format", "merged"]
+    assert model_export_cli.main(cli_args) == EXIT_EXPORT
+
+    def _boom_exc(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(model_export, "run_export_with_held_lock", _boom_exc)
+    assert model_export_cli.main(cli_args) == EXIT_EXPORT
+
+    # 3) service.start_detached(kind="model.export") 跳过 prepare_run，run_dir=None，无孤儿 exp-NNN
+    class _DummyChild:
+        pid = 12345
+
+    monkeypatch.setattr(service, "_spawn_worker", lambda *_a, **_kw: _DummyChild())
+    monkeypatch.setattr(service, "_child_pgid", lambda _c: 12345)
+    jobs.mark_finished(root, job_id, 0)
+    started = service.start_detached(
+        root,
+        "demo",
+        model_export.KIND_MODEL_EXPORT,
+        "ftflow model export demo",
+        argv=[sys.executable, "-m", "ftflow.runtime.model_export_cli", str(root), "demo"],
+    )
+    assert started.run_dir is None
+    assert "--job-id" in (started.argv or [])
+    assert not list((project / "experiments").glob("exp-*"))
+
+    # 4) worker._run_with_restart 对 model.export 跳过 _heal_plan 与自动重启
+    heal_calls = 0
+
+    def _spy_heal(*_a: Any, **_kw: Any) -> tuple[None, None]:
+        nonlocal heal_calls
+        heal_calls += 1
+        return None, None
+
+    child_calls = 0
+
+    def _fail_child(*_a: Any, **_kw: Any) -> int:
+        nonlocal child_calls
+        child_calls += 1
+        return 9
+
+    monkeypatch.setattr(worker, "_heal_plan", _spy_heal)
+    monkeypatch.setattr(worker, "_run_child", _fail_child)
+    import io
+
+    buf = io.StringIO()
+    hb = worker._Heartbeat(root, started.id, 1, 1)
+    exit_code, restarts = worker._run_with_restart(root, started, ["false"], buf, hb)
+    assert exit_code == 9
+    assert restarts == 0
+    assert child_calls == 1
+    assert heal_calls == 0
+
+
+def test_resolve_adapter_requires_adapter_config_and_no_symlink(tmp_path: Path) -> None:
+    """resolve_adapter 必须拒绝缺 adapter_config.json、软链、NUL、反斜杠与越界路径。"""
+    root, project = _make_project(tmp_path, with_adapter=False)
+    bare = project / "artifacts" / "adapters" / "exp-002"
+    bare.mkdir(parents=True)
+    with pytest.raises(FtwError) as missing_cfg:
+        model_export.resolve_adapter(project, "exp-002")
+    assert missing_cfg.value.code == EXIT_CONFIG
+
+    outside = tmp_path / "ext_adapter"
+    outside.mkdir()
+    (outside / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (project / "artifacts" / "adapters" / "exp-003").symlink_to(outside)
+    with pytest.raises(FtwError) as symlink_err:
+        model_export.resolve_adapter(project, "exp-003")
+    assert symlink_err.value.code == EXIT_CONFIG
+
+    for bad in ("bad\x00name", "a\\b", "/abs/path"):
+        with pytest.raises(FtwError) as bad_err:
+            model_export.resolve_adapter(project, bad)
+        assert bad_err.value.code == EXIT_CONFIG
+
+
+def test_darwin_mps_export_lock_omits_gpu_lock_without_changing_train(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Darwin MPS 下仅 model.export 省略 gpu 锁；train.*/eval.*/export.*/容器保持不变。"""
+    from ftflow.core import runner
+
+    _root, project = _make_project(tmp_path)
+    monkeypatch.setattr(runner.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(llamafactory, "has_gpu", lambda: True)
+
+    assert runner.lock_resources("model.export", "demo", "all") == ("project-demo",)
+    assert model_export._export_lock_names(project, "demo") == ("project-demo",)
+    assert runner.lock_resources("train.sft", "demo", "all") == ("project-demo", "gpu-all")
+    assert runner.lock_resources("eval.compare", "demo", "all") == ("project-demo", "gpu-all")
+    assert runner.lock_resources("export.package", "demo", "all") == ("project-demo", "gpu-all")
+    assert runner.lock_resources("model.export.container", "demo", "all") == (
+        "project-demo",
+        "gpu-all",
+    )
+    monkeypatch.setattr(runner.platform, "system", lambda: "Linux")
+    assert runner.lock_resources("model.export", "demo", "all") == ("project-demo", "gpu-all")
+

@@ -576,6 +576,7 @@ _EXACT_PROJECT_SCOPE_PREFIXES = (
     "data:dedupe:",
     "data:tutorial:",
     "playground:start:",
+    "model_export:",
     "pipeline:start:",
     "config:update:",
 )

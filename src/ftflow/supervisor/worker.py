@@ -622,11 +622,15 @@ def _handle_post_loop_exit(
     state: tuple[int, bool, runner.RuntimeSettings],
 ) -> int:
     restarts, group_still_alive, settings = state
-    if exit_code == 0 or group_still_alive:
+    if exit_code == 0 or group_still_alive or job.kind == runner.KIND_MODEL_EXPORT:
         return exit_code
     project_dir = root / "projects" / job.project
     run_dir = project_dir / job.run_dir if job.run_dir else None
-    if settings.restart_max > 0 and _oom_heal_count(root, job.id, run_dir) >= OOM_HEAL_MAX_RETRIES:
+    if (
+        job.kind.startswith("train.")
+        and settings.restart_max > 0
+        and _oom_heal_count(root, job.id, run_dir) >= OOM_HEAL_MAX_RETRIES
+    ):
         plan, _ = _heal_plan(root, job, project_dir)
         if plan is not None:
             escalated = _escalate_oom_plan(root, job, project_dir, list(plan.evidence))
@@ -649,6 +653,8 @@ def _run_with_restart(
     restarts = jobs.count_events(root, job.id, actor=jobs.ACTOR_SUPERVISOR, to_status="running")
     group_still_alive = False
     exit_code = _run_child(argv, project_dir, log, root=root)
+    if job.kind == runner.KIND_MODEL_EXPORT:
+        return exit_code, restarts
     while exit_code != 0 and restarts < settings.restart_max:
         alive = _others_in_group()
         if alive:
@@ -657,7 +663,7 @@ def _run_with_restart(
             log.write(f"\n[restart] 进程组里还有活进程 {alive}，不重启，等它们退出\n")
             log.flush()
             break
-        plan, _ = _heal_plan(root, job, project_dir)
+        plan = _heal_plan(root, job, project_dir)[0] if job.kind.startswith("train.") else None
         if plan is None and not _should_retry(exit_code):
             log.write(f"\n[no-retry] 退出码 {exit_code} 不在可重试白名单内，按策略不重启\n")
             log.flush()
@@ -670,13 +676,10 @@ def _run_with_restart(
         if reason is not None:
             _write_diagnosis(root, job, recovery.EXIT_APPROVAL, restarts, extra=[reason])
             return recovery.EXIT_APPROVAL, restarts
-        delay = (
-            _oom_backoff_s(settings, oom_heals)
-            if plan is not None
-            else settings.backoff_at(restarts)
+        delay = _oom_backoff_s(settings, oom_heals) if plan else settings.backoff_at(restarts)
+        backoff = _note_retry_scheduled(
+            root, job, _RetryNote(restarts, exit_code, settings.restart_max, delay)
         )
-        note = _RetryNote(restarts, exit_code, settings.restart_max, delay)
-        backoff = _note_retry_scheduled(root, job, note)
         log.write(f"\n[restart] 第 {restarts + 1} 次重启，退避 {backoff}s，退出码 {exit_code}\n")
         log.flush()
         heartbeat.phase("backoff")

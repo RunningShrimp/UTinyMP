@@ -221,21 +221,36 @@ def start_detached(
         port_value = port if port is not None else runner.port_from_command(command)
         if kind == runner.KIND_SERVE and argv is None and port_value is not None:
             base_argv = runner.serve_argv(project_dir, port_value)
-        run_opts = replace(options or runner.RunOptions(), job_id=job_id)
-        run = runner.prepare_run(project_dir, kind, base_argv, settings, options=run_opts)
-        jobs.create_job(
-            root,
-            job_id,
-            name,
-            kind,
-            f"{command}（detached）",
-            log_relative,
-            argv=run.argv,
-            port=port_value if port_value is not None else runner.port_from_argv(run.argv),
-            run_dir=runner.relative_path(run.run_dir, project_dir),
-        )
-        runner.write_credentials(project_dir, run, job_id, log_relative, attempt=1)
-        runner.write_run_state(run.run_dir, job_id, "running", "starting")
+        if kind == runner.KIND_MODEL_EXPORT:
+            if "ftflow.runtime.model_export_cli" in base_argv and "--job-id" not in base_argv:
+                base_argv = [*base_argv, "--job-id", job_id]
+            jobs.create_job(
+                root,
+                job_id,
+                name,
+                kind,
+                f"{command}（detached）",
+                log_relative,
+                argv=base_argv,
+                port=port_value,
+                run_dir=None,
+            )
+        else:
+            run_opts = replace(options or runner.RunOptions(), job_id=job_id)
+            run = runner.prepare_run(project_dir, kind, base_argv, settings, options=run_opts)
+            jobs.create_job(
+                root,
+                job_id,
+                name,
+                kind,
+                f"{command}（detached）",
+                log_relative,
+                argv=run.argv,
+                port=port_value if port_value is not None else runner.port_from_argv(run.argv),
+                run_dir=runner.relative_path(run.run_dir, project_dir),
+            )
+            runner.write_credentials(project_dir, run, job_id, log_relative, attempt=1)
+            runner.write_run_state(run.run_dir, job_id, "running", "starting")
         jobs.mark_running(root, job_id)
         child = _spawn_worker(root, job_id, held.fds())
         try:

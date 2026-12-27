@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -29,8 +30,8 @@ from typing import Any
 import yaml
 
 from ftflow.adapters import llamafactory
-from ftflow.core import jobs, locks, runner, vram
-from ftflow.core.errors import FtwError
+from ftflow.core import jobs, locks, paths, runner, vram
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.models import platform_cache, resolve_snapshot
 from ftflow.core.spec import load_project
 
@@ -38,6 +39,7 @@ SWEEPS_DIR = "experiments/sweeps"
 RESULT_FILE = "result.json"
 REPORT_FILE = "report.md"
 COMMANDS_FILE = "cmd.json"
+SWEEP_KEY_RE = re.compile(r"^[0-9a-f]{8}$")
 
 
 @dataclass(frozen=True)
@@ -428,8 +430,56 @@ def run(
     return summary
 
 
+def _sweep_dir(project_dir: Path, key: str) -> Path:
+    if not SWEEP_KEY_RE.fullmatch(key):
+        raise FtwError(
+            f"非法的 sweep 键：{key!r}",
+            code=EXIT_CONFIG,
+            hint="sweep 键为 8 位小写十六进制",
+        )
+    target = project_dir / SWEEPS_DIR / key
+    paths.assert_no_symlink_chain(target, project_dir)
+    return target
+
+
 def load_summary(project_dir: Path, key: str) -> dict[str, Any]:
-    path = project_dir / SWEEPS_DIR / key / "sweep.json"
+    path = _sweep_dir(project_dir, key) / "sweep.json"
+    paths.assert_no_symlink_chain(path, project_dir)
     if not path.is_file():
         raise FtwError(f"sweep 不存在：{key}", hint="先跑 ftflow sweep <name>")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def load_report(project_dir: Path, key: str) -> str:
+    path = _sweep_dir(project_dir, key) / REPORT_FILE
+    paths.assert_no_symlink_chain(path, project_dir)
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def list_sweeps(project_dir: Path) -> list[dict[str, Any]]:
+    """只读枚举工程下有效 sweep 摘要（过滤非法键与软链）。"""
+    sweeps_root = project_dir / SWEEPS_DIR
+    if not sweeps_root.is_dir() or sweeps_root.is_symlink():
+        return []
+    try:
+        paths.assert_no_symlink_chain(sweeps_root, project_dir)
+    except FtwError:
+        return []
+    items: list[dict[str, Any]] = []
+    for entry in sorted(sweeps_root.iterdir()):
+        if not SWEEP_KEY_RE.fullmatch(entry.name) or entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            summary = load_summary(project_dir, entry.name)
+        except (FtwError, OSError, json.JSONDecodeError):
+            continue
+        if isinstance(summary, dict):
+            summary.setdefault("key", entry.name)
+            items.append(summary)
+    items.sort(
+        key=lambda item: (str(item.get("finished_at") or ""), str(item.get("key") or "")),
+        reverse=True,
+    )
+    return items

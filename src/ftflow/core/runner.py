@@ -190,6 +190,9 @@ def timeout_for_kind(kind: str) -> int | None:
     return DEFAULT_TIMEOUT
 
 
+KIND_MODEL_EXPORT = "model.export"
+
+
 def is_gpu_kind(kind: str) -> bool:
     """GPU 类任务：训练、评测、导出与任何容器任务（AGENTS R6）。"""
     if kind.endswith(".container"):
@@ -208,7 +211,10 @@ def lock_resources(kind: str, project: str, gpu: str) -> tuple[str, ...]:
     顺序固定（先工程后 GPU），避免两个任务互相等锁。
     """
     resources = [project_lock(project)]
-    if is_gpu_kind(kind):
+    if kind == KIND_MODEL_EXPORT:
+        if gpu != "none" and platform.system() != "Darwin" and llamafactory.has_gpu() is not False:
+            resources.append(f"gpu-{gpu}")
+    elif is_gpu_kind(kind):
         resources.append(f"gpu-{gpu}")
     elif (
         kind == KIND_SERVE
