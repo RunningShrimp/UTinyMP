@@ -980,3 +980,194 @@ def test_eval_template_skips_symlinked_adapter_config(
     )
     monkeypatch.setattr(sys, "argv", ["eval.py", "--adapter", "artifacts/adapters/exp-002"])
     assert eval_mod.main() == 0
+
+
+def _prepare_stream_serve_mod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, module_name: str
+) -> tuple[Any, list[dict[str, Any]], list[bool]]:
+    import queue as std_queue
+
+    project = make(tmp_path)
+    serve_mod = _load_generated_module(project / "serve" / "app.py", module_name, monkeypatch)
+    serve_mod.torch.tensor = lambda data, device=None: _FakeTensor(data)
+    streamer_calls: list[dict[str, Any]] = []
+    lock_at_start: list[bool] = []
+
+    class _FakeStreamer:
+        def __init__(self, tokenizer: Any, **kwargs: Any) -> None:
+            streamer_calls.append(dict(kwargs))
+            self._queue: std_queue.Queue[Any] = std_queue.Queue()
+            self._mode = kwargs.get("timeout")
+
+        def put(self, value: Any) -> None:
+            self._queue.put(value)
+
+        def end(self) -> None:
+            self._queue.put(None)
+
+        def __iter__(self) -> Any:
+            return self
+
+        def __next__(self) -> str:
+            item = self._queue.get(timeout=0.5)
+            if item is None:
+                raise StopIteration
+            return str(item)
+
+    monkeypatch.setattr(
+        sys.modules["transformers"], "TextIteratorStreamer", _FakeStreamer, raising=False
+    )
+
+    class _StreamingModel(_FakePeftModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_with: Exception | None = None
+            self.hang = False
+
+        def generate(self, *, input_ids: Any, streamer: Any = None, **kwargs: Any) -> _FakeTensor:
+            lock_at_start.append(serve_mod.INFER_LOCK.locked())
+            self.seen_disabled_states.append(self.adapter_disabled)
+            if self.fail_with is not None:
+                raise self.fail_with
+            if streamer is not None:
+                if self.hang:
+                    return _FakeTensor([[1, 2, 3]])
+                prefix = "base-" if self.adapter_disabled else "tuned-"
+                streamer.put(prefix)
+                streamer.put("chunk")
+                streamer.end()
+            suffix = [100] if self.adapter_disabled else [200]
+            return _FakeTensor([list(input_ids.data[0]) + suffix])
+
+    serve_mod.STATE.update(
+        model=_StreamingModel(),
+        tokenizer=_FakeTokenizer(),
+        model_id="Qwen/Qwen2.5-0.5B-Instruct",
+        adapter=True,
+        adapter_path="artifacts/adapters/exp-001",
+        device="cpu",
+        idle_timeout_s=900,
+    )
+    return serve_mod, streamer_calls, lock_at_start
+
+
+def _parse_sse_lines(raw_text: str) -> list[str]:
+    return [line[5:].strip() for line in raw_text.splitlines() if line.startswith("data:")]
+
+
+def test_serve_streaming_sse_and_non_stream_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-EVAL-102：serve/app.py 支持 stream SSE、预加 INFER_LOCK、超时与异常收流。"""
+    import inspect
+    import json
+    import queue as std_queue
+    import threading
+
+    serve_mod, streamer_calls, lock_at_start = _prepare_stream_serve_mod(
+        tmp_path, monkeypatch, "ftflow_gen_serve_stream"
+    )
+    assert inspect.signature(serve_mod.chat_completions).return_annotation is Any or (
+        str(inspect.signature(serve_mod.chat_completions).return_annotation) == "Any"
+    )
+    client = TestClient(serve_mod.app)
+    payload = {"messages": [{"role": "user", "content": "怎么退货"}]}
+
+    # 1. stream=False 保持旧版 JSON 字段完全兼容
+    legacy = client.post("/v1/chat/completions", json=payload)
+    assert legacy.status_code == 200
+    assert set(legacy.json().keys()) == {"model", "mode", "choices", "usage"}
+    assert legacy.json()["mode"] == "finetuned"
+
+    # 2. stream=True 返回 OpenAI SSE chunks + finish_reason="stop" + [DONE]
+    touch_calls = 0
+    real_touch = serve_mod.touch_activity
+
+    def _counting_touch() -> None:
+        nonlocal touch_calls
+        touch_calls += 1
+        real_touch()
+
+    monkeypatch.setattr(serve_mod, "touch_activity", _counting_touch)
+    real_start = threading.Thread.start
+    thread_start_locks: list[bool] = []
+
+    def _recording_start(self: threading.Thread) -> None:
+        if self.name == "ftflow-serve-stream":
+            thread_start_locks.append(serve_mod.INFER_LOCK.locked())
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _recording_start)
+    stream_resp = client.post("/v1/chat/completions", json={**payload, "stream": True})
+    assert stream_resp.status_code == 200
+    assert "text/event-stream" in stream_resp.headers["content-type"]
+    assert stream_resp.headers.get("cache-control") == "no-cache"
+    assert stream_resp.headers.get("x-accel-buffering") == "no"
+    events = _parse_sse_lines(stream_resp.text)
+    assert events[-1] == "[DONE]"
+    parsed = [json.loads(item) for item in events[:-1]]
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in parsed) == "tuned-chunk"
+    assert all(c["object"] == "chat.completion.chunk" and c["mode"] == "finetuned" for c in parsed)
+    assert parsed[-1]["choices"][0]["finish_reason"] == "stop"
+    assert streamer_calls[-1]["timeout"] == serve_mod.STREAM_TOKEN_TIMEOUT_SECONDS
+    assert thread_start_locks == [True]
+    assert lock_at_start[-1] is True
+    assert touch_calls >= 4
+    assert not serve_mod.INFER_LOCK.locked()
+
+    # 3. use_adapter=False 在流式下同样切换 base 模式
+    base_stream = client.post(
+        "/v1/chat/completions", json={**payload, "stream": True, "use_adapter": False}
+    )
+    base_parsed = [json.loads(item) for item in _parse_sse_lines(base_stream.text)[:-1]]
+    assert "".join(c["choices"][0]["delta"].get("content", "") for c in base_parsed) == "base-chunk"
+    assert all(c["mode"] == "base" for c in base_parsed)
+    assert not serve_mod.INFER_LOCK.locked()
+
+    # 4. generation 异常：发 error SSE + [DONE] 且释放 INFER_LOCK
+    serve_mod.STATE["model"].fail_with = RuntimeError("cuda boom")
+    err_resp = client.post("/v1/chat/completions", json={**payload, "stream": True})
+    err_events = _parse_sse_lines(err_resp.text)
+    assert err_events[-1] == "[DONE]"
+    assert "error" in json.loads(err_events[0])
+    assert "cuda boom" in json.loads(err_events[0])["error"]["message"]
+    assert not serve_mod.INFER_LOCK.locked()
+    serve_mod.STATE["model"].fail_with = None
+
+    # 5. queue.Empty 超时：发 error SSE + [DONE] 且释放 INFER_LOCK
+    class _TimeoutStreamer:
+        def __init__(self, tokenizer: Any, **kwargs: Any) -> None:
+            streamer_calls.append(dict(kwargs))
+
+        def end(self) -> None:
+            return None
+
+        def __iter__(self) -> Any:
+            return self
+
+        def __next__(self) -> str:
+            raise std_queue.Empty()
+
+    monkeypatch.setattr(
+        sys.modules["transformers"], "TextIteratorStreamer", _TimeoutStreamer, raising=False
+    )
+    timeout_resp = client.post("/v1/chat/completions", json={**payload, "stream": True})
+    timeout_events = _parse_sse_lines(timeout_resp.text)
+    assert timeout_events[-1] == "[DONE]"
+    assert "error" in json.loads(timeout_events[0])
+    assert not serve_mod.INFER_LOCK.locked()
+
+    # 6. thread.start() 抛异常时立即释放 INFER_LOCK
+    def _boom_start(self: threading.Thread) -> None:
+        raise RuntimeError("cannot spawn thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _boom_start)
+    with pytest.raises(RuntimeError, match="cannot spawn thread"):
+        serve_mod._stream_chat_response(
+            serve_mod.STATE["model"],
+            serve_mod.STATE["tokenizer"],
+            [1, 2, 3],
+            serve_mod.ChatRequest(messages=[{"role": "user", "content": "hi"}], stream=True),
+        )
+    assert not serve_mod.INFER_LOCK.locked()
+

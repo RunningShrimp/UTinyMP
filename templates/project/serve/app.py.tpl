@@ -9,13 +9,16 @@ from __future__ import annotations
 import argparse
 import contextlib
 import importlib.util
+import json
 import os
+import queue
 import re
 import signal
 import sys
 import threading
 import time
-from collections.abc import Callable
+import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, Literal
 
@@ -23,7 +26,7 @@ try:
     import torch
     import yaml
     from fastapi import FastAPI, HTTPException, Request
-    from fastapi.responses import JSONResponse
+    from fastapi.responses import JSONResponse, StreamingResponse
     from peft import PeftModel
     from pydantic import BaseModel, Field
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -55,6 +58,7 @@ MAX_TEMPERATURE = 2.0
 MAX_MESSAGES = 64
 MAX_CONTENT_CHARS = 8192
 IDLE_CHECK_INTERVAL_S = 5.0
+STREAM_TOKEN_TIMEOUT_SECONDS = 60.0
 QUANT_BITS_4BIT = 4
 PRIMARY_CUDA_DEVICE = 0
 
@@ -76,6 +80,7 @@ class ChatRequest(BaseModel):
     max_tokens: int = Field(128, ge=MIN_TOKENS, le=MAX_TOKENS)
     temperature: float = Field(0.0, ge=0.0, le=MAX_TEMPERATURE)
     use_adapter: bool = True
+    stream: bool = False
 
 
 def touch_activity() -> None:
@@ -151,6 +156,133 @@ def chat_template(tokenizer: Any, messages: list[dict], add_generation_prompt: b
     return [int(token) for token in ids]
 
 
+def _resolve_adapter_ctx(model: Any, request: ChatRequest) -> tuple[Any, str]:
+    """返回 (adapter_ctx, mode)；use_adapter=False 且支持 disable_adapter() 时切回基座。"""
+    has_adapter = bool(STATE.get("adapter"))
+    disable_fn = getattr(model, "disable_adapter", None)
+    if (not request.use_adapter) and has_adapter and callable(disable_fn):
+        return disable_fn(), "base"
+    return contextlib.nullcontext(), ("finetuned" if has_adapter else "base")
+
+
+def _build_generate_kwargs(
+    tokenizer: Any, prompt_ids: list[int], request: ChatRequest
+) -> dict[str, Any]:
+    return {
+        "input_ids": torch.tensor([prompt_ids], device=STATE["device"]),
+        "max_new_tokens": request.max_tokens,
+        "do_sample": request.temperature > 0,
+        "temperature": max(request.temperature, 1e-5),
+        "pad_token_id": tokenizer.eos_token_id,
+    }
+
+
+def _sse_chunk(
+    chunk_id: str, mode: str, content: str, finish_reason: str | None = None
+) -> str:
+    delta: dict[str, str] = {"content": content} if content else {}
+    payload = {
+        "id": chunk_id,
+        "object": "chat.completion.chunk",
+        "model": "ftflow-serve",
+        "mode": mode,
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _sse_error(message: str) -> str:
+    return f"data: {json.dumps({'error': {'message': message}}, ensure_ascii=False)}\n\n"
+
+
+def _iter_sse_events(
+    streamer: Any, stream_errors: list[str], mode: str, chunk_id: str
+) -> Iterator[str]:
+    try:
+        for chunk in streamer:
+            if chunk:
+                touch_activity()
+                yield _sse_chunk(chunk_id, mode, str(chunk))
+        if stream_errors:
+            yield _sse_error(f"推理失败：{stream_errors[0]}")
+        else:
+            yield _sse_chunk(chunk_id, mode, "", finish_reason="stop")
+        yield "data: [DONE]\n\n"
+    except queue.Empty:
+        yield _sse_error("推理超时，请稍后重试")
+        yield "data: [DONE]\n\n"
+    except Exception as exc:
+        yield _sse_error(f"推理流中断：{exc}")
+        yield "data: [DONE]\n\n"
+    finally:
+        touch_activity()
+
+
+def _run_stream_worker(
+    model: Any,
+    adapter_ctx: Any,
+    gen_kwargs: dict[str, Any],
+    stream_errors: list[str],
+) -> None:
+    streamer = gen_kwargs["streamer"]
+    try:
+        with torch.no_grad(), adapter_ctx:
+            model.generate(**gen_kwargs)
+    except Exception as exc:
+        stream_errors.append(str(exc) or type(exc).__name__)
+        end_fn = getattr(streamer, "end", None)
+        if callable(end_fn):
+            end_fn()
+    finally:
+        touch_activity()
+        INFER_LOCK.release()
+
+
+def _stream_chat_response(
+    model: Any,
+    tokenizer: Any,
+    prompt_ids: list[int],
+    request: ChatRequest,
+) -> StreamingResponse:
+    """流式 SSE 推理：线程启动前预加 INFER_LOCK，配超时与异常收流。"""
+    try:
+        from transformers import TextIteratorStreamer
+    except ImportError as exc:
+        raise HTTPException(status_code=501, detail="当前推理环境不支持流式输出") from exc
+
+    touch_activity()
+    adapter_ctx, mode = _resolve_adapter_ctx(model, request)
+    chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+    stream_errors: list[str] = []
+    INFER_LOCK.acquire()
+    started = False
+    try:
+        streamer = TextIteratorStreamer(
+            tokenizer,
+            skip_prompt=True,
+            skip_special_tokens=True,
+            timeout=STREAM_TOKEN_TIMEOUT_SECONDS,
+        )
+        gen_kwargs = {**_build_generate_kwargs(tokenizer, prompt_ids, request), "streamer": streamer}
+        thread = threading.Thread(
+            target=_run_stream_worker,
+            args=(model, adapter_ctx, gen_kwargs, stream_errors),
+            name="ftflow-serve-stream",
+            daemon=True,
+        )
+        thread.start()
+        started = True
+    except BaseException:
+        if not started:
+            INFER_LOCK.release()
+        raise
+    return StreamingResponse(
+        _iter_sse_events(streamer, stream_errors, mode, chunk_id),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 def _generate_tokens(
     model: Any,
     tokenizer: Any,
@@ -158,38 +290,27 @@ def _generate_tokens(
     request: ChatRequest,
 ) -> tuple[Any, str]:
     """执行前向生成；use_adapter=False 且支持 disable_adapter() 时临时切回基座。"""
-    has_adapter = bool(STATE.get("adapter"))
-    disable_fn = getattr(model, "disable_adapter", None)
-    if (not request.use_adapter) and has_adapter and callable(disable_fn):
-        adapter_ctx: Any = disable_fn()
-        mode = "base"
-    else:
-        adapter_ctx = contextlib.nullcontext()
-        mode = "finetuned" if has_adapter else "base"
-
+    adapter_ctx, mode = _resolve_adapter_ctx(model, request)
+    gen_kwargs = _build_generate_kwargs(tokenizer, prompt_ids, request)
     with INFER_LOCK:
         try:
             with torch.no_grad(), adapter_ctx:
-                output = model.generate(
-                    input_ids=torch.tensor([prompt_ids], device=STATE["device"]),
-                    max_new_tokens=request.max_tokens,
-                    do_sample=request.temperature > 0,
-                    temperature=max(request.temperature, 1e-5),
-                    pad_token_id=tokenizer.eos_token_id,
-                )
+                output = model.generate(**gen_kwargs)
         finally:
             touch_activity()
     return output, mode
 
 
 @app.post("/v1/chat/completions")
-def chat_completions(request: ChatRequest) -> dict[str, Any]:
+def chat_completions(request: ChatRequest) -> Any:
     touch_activity()
     tokenizer = STATE["tokenizer"]
     model = STATE["model"]
     prompt_ids = chat_template(
         tokenizer, [message.model_dump() for message in request.messages], True
     )
+    if request.stream:
+        return _stream_chat_response(model, tokenizer, prompt_ids, request)
     try:
         output, mode = _generate_tokens(model, tokenizer, prompt_ids, request)
     except ValueError as exc:
