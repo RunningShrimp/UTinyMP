@@ -628,7 +628,7 @@ function FormField({
 function TargetFieldsGrid({ form, showAdvancedKey, onChange, onToggleKey }: TargetFieldsGridProps) {
   const aliasError =
     form.alias.trim().length > 0 && validateAlias(form.alias) === null
-      ? "仅限字母数字开头及 ._-"
+      ? "仅限字母数字开头及 ._-，长度 1-32"
       : null;
   const portError =
     form.port.trim().length > 0 && validatePort(form.port) === null ? "端口范围 1-65535" : null;
@@ -1084,7 +1084,7 @@ function TargetsFeedback({ ctx }: { ctx: ActionCtx }) {
   return (
     <>
       {banner ? (
-        <p className={banner.kind === "error" ? "notice error" : "banner"}>{banner.text}</p>
+        <p className={banner.kind === "error" ? "notice error" : banner.kind === "ok" ? "banner banner-ok" : "banner"}>{banner.text}</p>
       ) : null}
       {hostKeyAlert ? (
         <HostKeyAlert
@@ -1106,6 +1106,8 @@ function TargetsFeedback({ ctx }: { ctx: ActionCtx }) {
 }
 
 function resetTokenScopedState(ctx: ActionCtx): void {
+  ctx.core.setOverview(EMPTY_OVERVIEW);
+  ctx.core.setBanner(null);
   ctx.core.setProbe(null);
   ctx.core.setStatusByAlias({});
   ctx.core.setSelectedStatusAlias(null);
