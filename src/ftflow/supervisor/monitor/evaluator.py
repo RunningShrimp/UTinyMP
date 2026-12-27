@@ -13,10 +13,14 @@ tests/test_monitor.py（REQ-OPS-001）。
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
+import os
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -24,7 +28,7 @@ from typing import Any, Final, Literal
 from pydantic import Field
 
 from ftflow.adapters import llamafactory
-from ftflow.core import jobs, runner, vram
+from ftflow.core import jobs, locks, logs, runner, vram
 from ftflow.core.chat import Finding, FindingEvidence
 from ftflow.core.errors import FtwError
 from ftflow.core.hardware import load_cached
@@ -249,6 +253,56 @@ def _is_suppressed(
     return False
 
 
+@dataclass(frozen=True)
+class SignalMeta:
+    """信号元数据（保持公开函数参数 <= 5，AGENTS §4 #2）。"""
+
+    project: str = ""
+    dedup_key: str | None = None
+    now: datetime | None = None
+
+
+@contextmanager
+def _signal_lock(root: Path, job_id: str) -> Iterator[None]:
+    """阻塞式叶子 flock：仅串行化单任务信号文件读写，严禁锁内获取 DB 或 project_lock。"""
+    lock_file = locks.lock_path(root, f"signal:{job_id}")
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _append_signal_unlocked(
+    root: Path,
+    job_id: str,
+    event: str,
+    data: dict[str, Any],
+    meta: SignalMeta,
+) -> bool:
+    """无锁内部追加逻辑：调用方必须已持有 _signal_lock(root, job_id)。"""
+    path = signals_path(root, job_id)
+    rows = _read_rows(path)
+    moment = meta.now or datetime.now(UTC)
+    raw_project: Any = meta.project if meta.project else data.get("project", "")
+    if raw_project is None:
+        raw_project = ""
+    effective_dedup = meta.dedup_key if meta.dedup_key is not None else data.get("dedup_key")
+    payload: dict[str, Any] = {**data, "job_id": job_id, "project": raw_project}
+    if effective_dedup is not None:
+        payload["dedup_key"] = effective_dedup
+    seq = max((int(row.get("seq", 0)) for row in rows), default=0) + 1
+    validated = validate_signal({"seq": seq, "event": event, "at": _iso(moment), **payload})
+    if meta.dedup_key is not None and _is_suppressed(rows, event, meta.dedup_key, moment):
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(validated, ensure_ascii=False, allow_nan=False) + "\n")
+    return True
+
+
 def append_signal(
     root: Path,
     job_id: str,
@@ -262,24 +316,26 @@ def append_signal(
     """追加一条信号；写盘前按 ADR-0021 §2 校验载荷，同类告警抑制窗口内返回 False。"""
     if event not in SIGNAL_MODELS:
         raise ValueError(f"未知执行域事件：{event!r}")
-    path = signals_path(root, job_id)
-    rows = _read_rows(path)
-    moment = now or datetime.now(UTC)
-    raw_project: Any = project if project else data.get("project", "")
-    if raw_project is None:
-        raw_project = ""
-    effective_dedup = dedup_key if dedup_key is not None else data.get("dedup_key")
-    payload: dict[str, Any] = {**data, "job_id": job_id, "project": raw_project}
-    if effective_dedup is not None:
-        payload["dedup_key"] = effective_dedup
-    seq = max((int(row.get("seq", 0)) for row in rows), default=0) + 1
-    validated = validate_signal({"seq": seq, "event": event, "at": _iso(moment), **payload})
-    if dedup_key is not None and _is_suppressed(rows, event, dedup_key, moment):
-        return False
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(validated, ensure_ascii=False, allow_nan=False) + "\n")
-    return True
+    meta = SignalMeta(project=project, dedup_key=dedup_key, now=now)
+    with _signal_lock(root, job_id):
+        return _append_signal_unlocked(root, job_id, event, data, meta)
+
+
+def append_terminal_signal_once(
+    root: Path,
+    job_id: str,
+    event: str,
+    data: dict[str, Any],
+    meta: SignalMeta | None = None,
+) -> bool:
+    """叶子锁内去重追加终态信号：信号表中已存在任一终态事件则跳过并返回 False。"""
+    if event not in JOB_TERMINAL_EVENTS:
+        raise ValueError(f"非终态执行域事件：{event!r}")
+    with _signal_lock(root, job_id):
+        rows = _read_rows(signals_path(root, job_id))
+        if any(row.get("event") in JOB_TERMINAL_EVENTS for row in rows):
+            return False
+        return _append_signal_unlocked(root, job_id, event, data, meta or SignalMeta())
 
 
 def _load_tracked(root: Path) -> list[str]:
@@ -366,15 +422,6 @@ def _latest_metric(points: list[dict[str, Any]], key: str) -> float | None:
             if math.isfinite(numeric):
                 return numeric
     return None
-
-
-def _read_log_lines(log_path: Path | None) -> list[str]:
-    if log_path is None or not log_path.is_file():
-        return []
-    try:
-        return log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return []
 
 
 def _alert_source_location(
@@ -464,8 +511,9 @@ def evaluate_job(
 
     source = runner.MetricSource.of(job)
     log_path = root / source.log_path if source.log_path else None
-    points = llamafactory.parse_metric_rows(log_path) if (log_path and log_path.is_file()) else []
-    log_lines = _read_log_lines(log_path)
+    tail_text, truncated = logs.read_tail_text(log_path) if log_path is not None else ("", False)
+    points = llamafactory.parse_metric_rows_text(tail_text) if tail_text else []
+    log_lines = tail_text.splitlines() if tail_text else []
     peak, cached_total = _vram_pair(root, job)
     alerts = rules.evaluate(
         points,
@@ -474,6 +522,9 @@ def evaluate_job(
     )
     for alert in alerts:
         ev_path, ev_line = _alert_source_location(job, source.log_path, log_lines, alert.rule_id)
+        evidence = rules.format_evidence(alert, path=ev_path, line=ev_line)
+        if truncated and ev_path == source.log_path and evidence:
+            evidence[0]["text"] = f"{evidence[0]['text']}; window=tail_64kib_relative"
         _emit(
             EVENT_ALERT,
             {
@@ -483,7 +534,7 @@ def evaluate_job(
                 "message": alert.message,
                 "suggestion": alert.suggestion,
                 "dedup_key": alert.dedup_key,
-                "evidence": rules.format_evidence(alert, path=ev_path, line=ev_line),
+                "evidence": evidence,
             },
             dedup_key=alert.dedup_key,
         )
@@ -494,39 +545,34 @@ def evaluate_job(
 def _emit_terminal_signal(
     root: Path, job: jobs.Job, *, now: datetime | None = None
 ) -> bool:
-    """按任务真实终态补发一次终态信号；cancelled/queued 不补信号返回 False。"""
+    """按任务真实终态补发一次终态信号（叶子锁去重）；cancelled/queued 返回 False。"""
+    meta = SignalMeta(project=job.project, now=now)
     summary_ref = f"{job.run_dir}/summary.json" if job.run_dir else ""
     error_ref = f"{job.run_dir}/error.json" if job.run_dir else ""
     if job.status == "succeeded":
-        append_signal(
+        return append_terminal_signal_once(
             root,
             job.id,
             EVENT_JOB_FINISHED,
             {"status": "succeeded", "exit_code": 0, "summary_ref": summary_ref},
-            project=job.project,
-            now=now,
+            meta,
         )
-        return True
     if job.status == "failed":
-        append_signal(
+        return append_terminal_signal_once(
             root,
             job.id,
             EVENT_JOB_FAILED,
             {"status": "failed", "exit_code": job.exit_code, "error_ref": error_ref},
-            project=job.project,
-            now=now,
+            meta,
         )
-        return True
     if job.status == "lost":
-        append_signal(
+        return append_terminal_signal_once(
             root,
             job.id,
             EVENT_JOB_LOST,
             {"status": "lost", "reason": "远端失联（60s 无心跳）"},
-            project=job.project,
-            now=now,
+            meta,
         )
-        return True
     return False
 
 
@@ -536,7 +582,7 @@ def poll(root: Path, *, now: datetime | None = None) -> dict[str, Any]:
     单个 Job 的评估异常不影响其他 Job，也不影响 daemon 循环（调用方还有
     try/except 兜底）。返回本轮统计（评估数/告警数/终态补发数）。
     """
-    running = [job for job in jobs.list_jobs(root, limit=200) if job.status == "running"]
+    running = [job for job in jobs.active_jobs(root) if job.status == "running"]
     tracked = _load_tracked(root)
     evaluated = 0
     alerts = 0

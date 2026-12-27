@@ -347,6 +347,78 @@ def _note_orphan(root: Path, job: jobs.Job, info: PidInfo, pgid: int) -> None:
     )
 
 
+def _mark_reaped_failed(root: Path, job: jobs.Job, pid_file: Path) -> jobs.Job | None:
+    log_path = root / job.log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as log:
+        log.write("\n[reap] worker 失联且进程组已结束：终态 failed，退出码未知（不能确认成功）\n")
+    reason = "worker 已失联，进程组自行结束，退出码未知（不能确认成功）"
+    try:
+        # 9 只是 mark_finished 必填的占位值，语义以事件文案为准：退出码未知。
+        jobs.mark_finished(root, job.id, INTERNAL_EXIT, reason=reason)
+    except FtwError:
+        return None  # worker 刚好自己收尾了，状态已经落地
+    pid_file.unlink(missing_ok=True)
+    finished = jobs.get_job(root, job.id)
+    notify_job_terminal(
+        root,
+        job.id,
+        finished.status,
+        summary=reason,
+        refs=terminal_refs(finished, finished.status),
+    )
+    return finished
+
+
+def _reap_one(root: Path, job: jobs.Job) -> jobs.Job | None:
+    """检查单个 running 本地任务；若 worker 与进程组均已消失则判 failed。"""
+    path = pid_path(root, job.id)
+    if not path.is_file():
+        # mark_running 之后、写 pid 之前崩溃会留下「running 但无 pid」；
+        # 超过宽限仍无 pid 就判失败，否则同工程会一直被并发锁挡在 17。
+        if runner.elapsed_seconds(job.started_at) > NO_PID_GRACE_S:
+            jobs.mark_finished(
+                root,
+                job.id,
+                runner.INTERNAL_EXIT,
+                reason="running 但 pid 文件缺失，超过宽限判失败",
+            )
+            return jobs.get_job(root, job.id)
+        return None
+    info = read_pid_file(root, job.id)
+    if info is None:
+        return None
+    # 旧格式 pid 文件只有 pid：worker 是组长（start_new_session），按 pgid=pid 探测。
+    pgid = info.pgid if info.pgid is not None else info.pid
+    worker_alive = alive(info.pid) and not _heartbeat_says_dead(root, job.id, info)
+    group_alive_flag = group_alive(pgid)
+    if group_alive_flag and not worker_alive:
+        _note_orphan(root, job, info, pgid)
+        return None
+    if worker_alive or group_alive_flag:
+        return None
+    return _mark_reaped_failed(root, job, path)
+
+
+def _sweep_stale_pids(root: Path, active_ids: set[str]) -> None:
+    """清理已终态或记录已不存在的残留 .pid；绝不误删仍在跑的新任务 pid。"""
+    pid_dir = root / PID_DIR
+    if not pid_dir.is_dir() or not jobs.store_path(root).is_file():
+        return
+    for path in pid_dir.glob("*.pid"):
+        job_id = path.stem
+        if job_id in active_ids:
+            continue
+        try:
+            job = jobs.get_job(root, job_id)
+        except FtwError as exc:
+            if "不存在" in exc.message:
+                path.unlink(missing_ok=True)
+            continue
+        if job.status in jobs.TERMINAL_STATUSES:
+            path.unlink(missing_ok=True)
+
+
 def reap(root: Path) -> list[jobs.Job]:
     """把「进程已消失但仍是 running」的任务标 failed；顺带清理已结束任务的 pid 文件。
 
@@ -354,66 +426,17 @@ def reap(root: Path) -> list[jobs.Job]:
     训练还活着就不能说它失败，更不能杀它（AGENTS R1）。
     拿不到真实退出码就不许说成功：终态 failed，但事件如实写「退出码未知」。
     """
+    active = jobs.active_jobs(root)
+    active_ids = {job.id for job in active}
     reaped: list[jobs.Job] = []
-    for job in jobs.list_jobs(root, limit=100):
-        path = pid_path(root, job.id)
-        if job.status != "running":
-            path.unlink(missing_ok=True)
+    for job in active:
+        if job.status != "running" or is_remote_job(job):
+            # lost 或远端任务本地无 pid 文件属设计：reap 不越权（R1 同理）。
             continue
-        if is_remote_job(job):
-            # 远端任务本地没有 pid 文件属设计（进程在远端容器里）：
-            # 存活由 dispatch 的 last_contact 判定，reap 不越权（R1 同理）。
-            continue
-        if not path.is_file():
-            # mark_running 之后、写 pid 之前崩溃会留下「running 但无 pid」；
-            # 超过宽限仍无 pid 就判失败，否则同工程会一直被并发锁挡在 17。
-            if runner.elapsed_seconds(job.started_at) > NO_PID_GRACE_S:
-                jobs.mark_finished(
-                    root,
-                    job.id,
-                    runner.INTERNAL_EXIT,
-                    reason="running 但 pid 文件缺失，超过宽限判失败",
-                )
-                reaped.append(jobs.get_job(root, job.id))
-            continue
-        info = read_pid_file(root, job.id)
-        if info is None:
-            continue
-        # 旧格式 pid 文件只有 pid：worker 是组长（start_new_session），按 pgid=pid 探测。
-        pgid = info.pgid if info.pgid is not None else info.pid
-        worker_alive = alive(info.pid) and not _heartbeat_says_dead(root, job.id, info)
-        group_alive_flag = group_alive(pgid)
-        if group_alive_flag and not worker_alive:
-            _note_orphan(root, job, info, pgid)
-            continue
-        if worker_alive or group_alive_flag:
-            continue
-        log_path = root / job.log_path
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a", encoding="utf-8") as log:
-            log.write(
-                "\n[reap] worker 失联且进程组已结束：终态 failed，退出码未知（不能确认成功）\n"
-            )
-        try:
-            # 9 只是 mark_finished 必填的占位值，语义以事件文案为准：退出码未知。
-            jobs.mark_finished(
-                root,
-                job.id,
-                INTERNAL_EXIT,
-                reason="worker 已失联，进程组自行结束，退出码未知（不能确认成功）",
-            )
-        except FtwError:
-            continue  # worker 刚好自己收尾了，状态已经落地
-        path.unlink(missing_ok=True)
-        finished = jobs.get_job(root, job.id)
-        notify_job_terminal(
-            root,
-            job.id,
-            finished.status,
-            summary="worker 已失联，进程组自行结束，退出码未知（不能确认成功）",
-            refs=terminal_refs(finished, finished.status),
-        )
-        reaped.append(finished)
+        finished = _reap_one(root, job)
+        if finished is not None:
+            reaped.append(finished)
+    _sweep_stale_pids(root, active_ids)
     return reaped
 
 

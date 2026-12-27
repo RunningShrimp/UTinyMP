@@ -674,3 +674,50 @@ def test_worker_does_not_overwrite_cancelled_summary(tmp_path: Path) -> None:
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     assert summary["status"] == "cancelled"
     assert jobs.get_job(root, job_id).status == "cancelled"
+
+
+def test_reap_uses_active_jobs_and_sweeps_only_terminal_or_missing_pids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """reap() 走 active_jobs 无截断，扫 pid 文件时绝不误删仍在跑任务的 pid。"""
+    root, _ = prepare(tmp_path)
+    dead_id = "job-dead-old"
+    jobs.create_job(root, dead_id, "demo", "data.build", "cmd", f"state/logs/{dead_id}.log")
+    jobs.mark_running(root, dead_id)
+    service.write_pid_file(root, dead_id, 999999, 999999)
+
+    race_live_id = "job-race-live"
+    jobs.create_job(
+        root, race_live_id, "demo", "data.build", "cmd", f"state/logs/{race_live_id}.log"
+    )
+    jobs.mark_running(root, race_live_id)
+    service.write_pid_file(root, race_live_id, os.getpid(), os.getpgrp())
+
+    stale_term_id = "job-term-000"
+    for idx in range(105):
+        jid = f"job-term-{idx:03d}"
+        jobs.create_job(root, jid, "demo", "data.build", "cmd", f"state/logs/{jid}.log")
+        jobs.mark_running(root, jid)
+        jobs.mark_finished(root, jid, 0)
+    service.write_pid_file(root, stale_term_id, 888888, 888888)
+    orphan_pid = service.pid_path(root, "job-missing-row")
+    orphan_pid.parent.mkdir(parents=True, exist_ok=True)
+    orphan_pid.write_text("777777\n", encoding="utf-8")
+
+    # 模拟竞态：active_jobs 返回列表尚未包含刚变成 running 的 race_live_id。
+    real_active = jobs.active_jobs
+    monkeypatch.setattr(
+        jobs,
+        "active_jobs",
+        lambda ws: [j for j in real_active(ws) if j.id != race_live_id],
+    )
+    monkeypatch.setattr(service, "alive", lambda pid: False)
+    monkeypatch.setattr(service, "group_alive", lambda pgid: False)
+
+    reaped = service.reap(root)
+    assert [j.id for j in reaped] == [dead_id]
+    assert jobs.get_job(root, dead_id).status == "failed"
+    assert not service.pid_path(root, stale_term_id).exists()
+    assert not orphan_pid.exists()
+    assert service.pid_path(root, race_live_id).exists()
+

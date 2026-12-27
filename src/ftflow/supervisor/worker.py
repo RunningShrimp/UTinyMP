@@ -658,11 +658,36 @@ def main(args: list[str]) -> int:
                         _log_tail(log_path, ERROR_REPORT_TAIL_LINES),
                         exit_code,
                     )
+                _emit_worker_terminal_signal(root, job, exit_code)
             with contextlib.suppress(Exception):
                 service.notify_job_terminal(root, job_id)
             heartbeat.stop()
             service.pid_path(root, job_id).unlink(missing_ok=True)
     return exit_code
+
+
+def _emit_worker_terminal_signal(root: Path, job: jobs.Job, exit_code: int) -> None:
+    """终态直写信号（叶子 flock 去重）：不依赖 daemon 轮询也能及时收流。"""
+    meta = monitor.SignalMeta(project=job.project)
+    with contextlib.suppress(Exception):
+        if exit_code == 0:
+            summary_ref = f"{job.run_dir}/summary.json" if job.run_dir else ""
+            monitor.append_terminal_signal_once(
+                root,
+                job.id,
+                monitor.EVENT_JOB_FINISHED,
+                {"status": "succeeded", "exit_code": 0, "summary_ref": summary_ref},
+                meta,
+            )
+        else:
+            error_ref = f"{job.run_dir}/error.json" if job.run_dir else ""
+            monitor.append_terminal_signal_once(
+                root,
+                job.id,
+                monitor.EVENT_JOB_FAILED,
+                {"status": "failed", "exit_code": exit_code, "error_ref": error_ref},
+                meta,
+            )
 
 
 if __name__ == "__main__":

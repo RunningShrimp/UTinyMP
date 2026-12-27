@@ -319,3 +319,66 @@ def test_web_chart_self_check_passes() -> None:
         ["node", str(script)], capture_output=True, text=True, check=False
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_job_series_returns_eval_loss_lr_grad_norm_epoch_and_skips_nan(tmp_path: Path) -> None:
+    """job_series 基于 parse_metric_rows 返回扩展序列、对齐 eval_loss 并剔除 NaN/Inf。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    log = root / "state" / "logs" / "job-ext.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(
+        "{'eval_loss': '2.0', 'epoch': '0.0'}\n"
+        "{'loss': '1.6', 'grad_norm': '4.0', 'learning_rate': '5e-5', 'epoch': '0.25'}\n"
+        "{'loss': '1.2', 'grad_norm': '2.5', 'learning_rate': '4e-5', 'epoch': '0.50'}\n"
+        "{'eval_loss': '1.1', 'epoch': '0.50'}\n"
+        "{'loss': 'nan', 'grad_norm': 'inf', 'learning_rate': '3e-5', 'epoch': '0.75'}\n"
+        "{'eval_loss': 'inf', 'epoch': '0.75'}\n"
+        "{'loss': '0.9', 'grad_norm': '1.5', 'learning_rate': '2e-5', 'epoch': '1.00'}\n"
+        "{'eval_loss': '0.8', 'epoch': '1.00'}\n",
+        encoding="utf-8",
+    )
+
+    series = runner.job_series(
+        root,
+        runner.MetricSource(
+            log_path="state/logs/job-ext.log",
+            status="running",
+            started_at=None,
+            project="demo",
+        ),
+    )
+
+    assert [p["x"] for p in series["loss"]] == [1, 2, 4]
+    assert [p["y"] for p in series["loss"]] == [
+        pytest.approx(1.6),
+        pytest.approx(1.2),
+        pytest.approx(0.9),
+    ]
+    assert series["eval_loss"] == [
+        {"x": 1, "y": pytest.approx(2.0), "epoch": pytest.approx(0.0)},
+        {"x": 2, "y": pytest.approx(1.1), "epoch": pytest.approx(0.5)},
+        {"x": 4, "y": pytest.approx(0.8), "epoch": pytest.approx(1.0)},
+    ]
+    assert series["lr"] == [
+        {"x": 1, "y": pytest.approx(5e-5)},
+        {"x": 2, "y": pytest.approx(4e-5)},
+        {"x": 3, "y": pytest.approx(3e-5)},
+        {"x": 4, "y": pytest.approx(2e-5)},
+    ]
+    assert series["grad_norm"] == [
+        {"x": 1, "y": pytest.approx(4.0)},
+        {"x": 2, "y": pytest.approx(2.5)},
+        {"x": 4, "y": pytest.approx(1.5)},
+    ]
+    assert series["epoch"] == [
+        {"x": 1, "y": pytest.approx(0.25)},
+        {"x": 2, "y": pytest.approx(0.50)},
+        {"x": 3, "y": pytest.approx(0.75)},
+        {"x": 4, "y": pytest.approx(1.00)},
+    ]
+    # 锁定向后兼容契约：parse_metric_series 仍是纯训练点（不含 eval_loss）。
+    train_only = llamafactory.parse_metric_series(log)
+    assert len(train_only) == 4
+    assert all("eval_loss" not in item for item in train_only)
+

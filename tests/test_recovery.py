@@ -432,15 +432,16 @@ def test_worker_heals_oom_inside_whitelist(
     events = jobs.list_events(root, job.id)
     assert any("白名单自愈" in (event["reason"] or "") for event in events)
 
-    # ADR-0021 §2：worker 在自愈与重试退避点真实落盘 signals 且通过载荷校验
+    # ADR-0021 §2 / ADR-0027：worker 落盘自愈、重试与终态 job.failed 信号且均通过载荷校验
     signals = monitor.read_signals(root, job.id)
     assert [row["event"] for row in signals] == [
         monitor.EVENT_HEAL_APPLIED,
         monitor.EVENT_RETRY,
+        monitor.EVENT_JOB_FAILED,
     ]
     for row in signals:
         monitor.validate_signal(row)
-    heal_sig, retry_sig = signals
+    heal_sig, retry_sig, failed_sig = signals
     assert heal_sig["project"] == "demo"
     assert heal_sig["recovery_ref"] == f"{job.run_dir}/recovery.json"
     assert {item["field"] for item in heal_sig["plan"]} == {"batch_size", "grad_accum"}
@@ -449,6 +450,7 @@ def test_worker_heals_oom_inside_whitelist(
     assert retry_sig["attempt"] == 1
     assert retry_sig["delay_s"] == 0
     assert "重启" in retry_sig["reason"]
+    assert failed_sig["status"] == "failed"
 
 
 def test_worker_stops_for_approval_when_whitelist_exhausted(
@@ -494,9 +496,12 @@ def test_worker_stops_for_approval_when_whitelist_exhausted(
     assert hyper["batch_size"] == 1
     assert options["cutoff_len"] == recovery.MIN_CUTOFF_LEN
 
-    # ADR-0021 §2：停下等审批发射 train.heal.approval_required 且不发射 retry
+    # ADR-0021 §2 / ADR-0027：停下等审批发射 approval_required + 终态 job.failed，不发射 retry
     signals = monitor.read_signals(root, job.id)
-    assert [row["event"] for row in signals] == [monitor.EVENT_HEAL_APPROVAL]
+    assert [row["event"] for row in signals] == [
+        monitor.EVENT_HEAL_APPROVAL,
+        monitor.EVENT_JOB_FAILED,
+    ]
     sig = monitor.validate_signal(signals[0])
     assert sig["project"] == "demo"
     assert sig["recovery_ref"] == f"{job.run_dir}/recovery.json"

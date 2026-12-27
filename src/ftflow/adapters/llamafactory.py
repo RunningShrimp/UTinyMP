@@ -564,15 +564,11 @@ def _epoch_index(points: list[dict[str, Any]]) -> int:
     return index
 
 
-def parse_metrics(log_path: Path) -> dict[str, Any]:
-    """从引擎日志里读出训练指标（PRD US-RUN-002）。
-
-    没有指标行就返回空 dict 或只带 error，不猜。
-    """
-    text = _read_log(log_path)
+def parse_metrics_text(text: str) -> dict[str, Any]:
+    """从日志文本解析训练指标与错误摘要；空文本返回空字典。"""
     if not text:
         return {}
-    rows = _metric_rows(text)
+    rows = parse_metric_rows_text(text)
     error = _error_line(text)
     if not rows:
         return {"error": error} if error else {}
@@ -588,9 +584,22 @@ def parse_metrics(log_path: Path) -> dict[str, Any]:
     }
 
 
+def parse_metrics(log_path: Path) -> dict[str, Any]:
+    """从引擎日志里读出训练指标（PRD US-RUN-002）。
+
+    没有指标行就返回空 dict 或只带 error，不猜。
+    """
+    return parse_metrics_text(_read_log(log_path))
+
+
+def parse_metric_rows_text(text: str) -> list[dict[str, Any]]:
+    """从日志文本解析全部指标行（含 loss 与 eval_loss，保留 NaN/Inf 供规则检测）。"""
+    return _metric_rows(text)
+
+
 def parse_metric_rows(log_path: Path) -> list[dict[str, Any]]:
     """日志里的全部指标行（含训练 loss 行与 eval_loss 行），供监控规则评估使用。"""
-    return _metric_rows(_read_log(log_path))
+    return parse_metric_rows_text(_read_log(log_path))
 
 
 def parse_metric_series(log_path: Path) -> list[dict[str, Any]]:

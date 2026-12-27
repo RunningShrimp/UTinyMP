@@ -506,3 +506,125 @@ def test_append_signal_rejects_unknown_event_and_invalid_payload(tmp_path: Path)
         )
 
     assert not monitor.signals_path(tmp_path, "job-bad").exists()
+
+
+def test_poll_reads_bounded_64kib_tail_window_and_giant_single_line(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """150 KiB 日志仅解析 64 KiB 尾窗并报尾窗相对行号；超长单行不丢空。"""
+    from ftflow.adapters import llamafactory
+    from ftflow.core import logs
+
+    job = _make_running_job(workspace, "job-tail-150k")
+    log_path = workspace / job.log_path
+    filler = ("junk log line padding " * 5) + "\n"
+    filler_count = (150 * 1024) // len(filler)
+    late_lines = "".join(
+        f"{row}\n"
+        for row in [
+            {"loss": 1.0, "epoch": 0.1},
+            {"loss": 0.9, "epoch": 0.2},
+            {"loss": 0.8, "epoch": 0.3},
+            {"loss": 0.7, "epoch": 0.4},
+            {"loss": "nan", "epoch": 0.5},
+        ]
+    )
+    log_path.write_text(filler * filler_count + late_lines, encoding="utf-8")
+    total_lines = filler_count + 5
+
+    tail_text, truncated = logs.read_tail_text(log_path)
+    assert truncated is True
+    assert len(tail_text.encode("utf-8")) <= logs.TAIL_BYTES
+
+    def _forbid_full_read(*args: object, **kwargs: object) -> list[dict]:
+        raise AssertionError("monitor 不得全量调用 parse_metric_rows")
+
+    monkeypatch.setattr(llamafactory, "parse_metric_rows", _forbid_full_read)
+    written = monitor.evaluate_job(workspace, job)
+    nan_alerts = [row for row in written if row.get("rule_id") == "R-NAN-LOSS"]
+    assert nan_alerts
+    ev = nan_alerts[0]["evidence"][0]
+    assert ev["path"] == job.log_path
+    assert 1 <= ev["line"] < total_lines
+    assert ev["line"] <= len(tail_text.splitlines())
+
+    giant = tmp_path / "giant.log"
+    giant.write_text("X" * (logs.TAIL_BYTES + 2048), encoding="utf-8")
+    giant_tail, giant_truncated = logs.read_tail_text(giant)
+    assert giant_truncated is True
+    assert len(giant_tail) == logs.TAIL_BYTES
+    assert giant_tail.endswith("XXXX")
+
+
+def test_poll_uses_active_jobs_beyond_200_history(workspace: Path) -> None:
+    """存在 205 条较新的终态任务时，poll() 仍能评估更早的 running 任务。"""
+    old_running = _make_running_job(workspace, "job-000-old-running")
+    _write_metrics(workspace, old_running.id, [{"loss": 1.0}] * 4 + [{"loss": "nan"}])
+    for idx in range(205):
+        jid = f"job-hist-{idx:03d}"
+        jobs.create_job(workspace, jid, "demo", "train", "cmd", f"state/logs/{jid}.log")
+        jobs.mark_running(workspace, jid)
+        jobs.mark_finished(workspace, jid, 0)
+
+    result = monitor.poll(workspace)
+    assert result["evaluated"] == 1
+    assert any(r.get("rule_id") == "R-NAN-LOSS" for r in _signals(workspace, old_running.id))
+
+
+def test_emit_terminal_signal_deduplicates_under_concurrent_leaf_lock(workspace: Path) -> None:
+    """叶子 flock 下并发写终态信号与 poll 仅落一条终态帧且 seq 唯一单调。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    job = _make_running_job(workspace, "job-conc-term")
+    monitor.poll(workspace)
+    jobs.mark_finished(workspace, job.id, 0)
+    assert monitor.append_terminal_signal_once(
+        workspace,
+        job.id,
+        monitor.EVENT_JOB_FINISHED,
+        {"status": "succeeded", "exit_code": 0, "summary_ref": "experiments/exp-001/summary.json"},
+        monitor.SignalMeta(project="demo"),
+    ) is True
+    assert monitor.append_terminal_signal_once(
+        workspace,
+        job.id,
+        monitor.EVENT_JOB_FAILED,
+        {"status": "failed", "exit_code": 9, "error_ref": "experiments/exp-001/error.json"},
+        monitor.SignalMeta(project="demo"),
+    ) is False
+
+    job2 = _make_running_job(workspace, "job-conc-race")
+    monitor.poll(workspace)
+    jobs.mark_finished(workspace, job2.id, 0)
+
+    def _emit_term(idx: int) -> bool:
+        return monitor.append_terminal_signal_once(
+            workspace,
+            job2.id,
+            monitor.EVENT_JOB_FINISHED,
+            {"status": "succeeded", "exit_code": 0, "summary_ref": f"s-{idx}"},
+            monitor.SignalMeta(project="demo"),
+        )
+
+    def _emit_prog(idx: int) -> bool:
+        return monitor.append_signal(
+            workspace,
+            job2.id,
+            monitor.EVENT_MILESTONE_EPOCH,
+            {"epoch": idx, "epoch_float": float(idx)},
+            project="demo",
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(_emit_term, i) for i in range(6)]
+        futures.extend(pool.submit(_emit_prog, i + 1) for i in range(6))
+        futures.append(pool.submit(monitor.poll, workspace))
+        results = [f.result() for f in futures]
+
+    assert results[:6].count(True) <= 1
+    rows = _signals(workspace, job2.id)
+    term_rows = [r for r in rows if r["event"] in monitor.JOB_TERMINAL_EVENTS]
+    assert len(term_rows) == 1
+    seqs = [r["seq"] for r in rows]
+    assert seqs == list(range(1, len(rows) + 1))
+

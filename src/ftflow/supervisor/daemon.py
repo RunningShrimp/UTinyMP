@@ -73,7 +73,7 @@ def write_state(root: Path, payload: dict[str, Any]) -> Path:
 def managed_jobs(root: Path) -> list[dict[str, Any]]:
     """扫任务库与 pid 文件，列出还在跑的任务（只看，不碰它们）。"""
     managed: list[dict[str, Any]] = []
-    for job in jobs.list_jobs(root, limit=100):
+    for job in jobs.active_jobs(root):
         if job.status != "running":
             continue
         info = service.read_pid_file(root, job.id)

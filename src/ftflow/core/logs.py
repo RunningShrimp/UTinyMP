@@ -90,3 +90,28 @@ def tail_lines(path: Path, count: int) -> list[str]:
             newlines += chunk.count(b"\n")
     raw = b"".join(reversed(chunks))
     return raw.decode("utf-8", errors="replace").splitlines()[-count:]
+
+
+def read_tail_text(path: Path, limit: int = TAIL_BYTES) -> tuple[str, bool]:
+    """读取至多 limit 字节的文件尾部文本，返回 (text, truncated)。
+
+    文件不存在、读失败或 limit <= 0 时返回 ("", False)。
+    超过 limit 且尾窗含换行符时丢弃首条半截行；
+    若尾窗内无换行符（超 limit 的单行），保留解码后的尾窗内容避免丢空。
+    """
+    if limit <= 0 or not path.is_file():
+        return "", False
+    try:
+        size = path.stat().st_size
+        if size <= limit:
+            return path.read_bytes().decode("utf-8", errors="replace"), False
+        with path.open("rb") as handle:
+            handle.seek(size - limit)
+            raw = handle.read(limit)
+    except OSError:
+        return "", False
+    newline = raw.find(b"\n")
+    if newline != -1:
+        raw = raw[newline + 1 :]
+    return raw.decode("utf-8", errors="replace"), True
+

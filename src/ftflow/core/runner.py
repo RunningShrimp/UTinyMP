@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -1050,29 +1051,69 @@ def job_metrics(root: Path, source: MetricSource) -> dict[str, Any]:
     return metrics
 
 
-def job_series(root: Path, source: MetricSource) -> dict[str, Any]:
-    """任务的指标序列：loss 与显存折线（PRD US-UI-004）。
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
 
-    x 是步数（loss）或秒（显存）。点太多就等距抽样——折线看的是趋势；
-    查不到的序列就缺，不补 0。
-    """
+
+def _sample_points(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [point for _, point in _sample_indices(items, SERIES_MAX_POINTS)]
+
+
+def _extract_metric_series(rows: list[dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+    """从 parse_metric_rows 抽出有限数值曲线；eval_loss 的 x 对齐已见训练步数。"""
+    loss_pts: list[dict[str, Any]] = []
+    eval_pts: list[dict[str, Any]] = []
+    lr_pts: list[dict[str, Any]] = []
+    grad_pts: list[dict[str, Any]] = []
+    epoch_pts: list[dict[str, Any]] = []
+    train_step = 0
+    eval_index = 0
+    for row in rows:
+        if "loss" in row:
+            train_step += 1
+            if (loss_val := _finite_float(row.get("loss"))) is not None:
+                loss_pts.append({"x": train_step, "y": loss_val})
+            if (lr_val := _finite_float(row.get("learning_rate"))) is not None:
+                lr_pts.append({"x": train_step, "y": lr_val})
+            if (grad_val := _finite_float(row.get("grad_norm"))) is not None:
+                grad_pts.append({"x": train_step, "y": grad_val})
+            if (epoch_val := _finite_float(row.get("epoch"))) is not None:
+                epoch_pts.append({"x": train_step, "y": epoch_val})
+        if "eval_loss" in row:
+            eval_index += 1
+            if (eval_val := _finite_float(row.get("eval_loss"))) is not None:
+                aligned_x = train_step if train_step > 0 else eval_index
+                eval_pts.append(
+                    {"x": aligned_x, "y": eval_val, "epoch": _finite_float(row.get("epoch"))}
+                )
     return {
-        "loss": _loss_series(root, source),
-        "vram": _vram_series(root, source),
+        "loss": _sample_points(loss_pts),
+        "eval_loss": _sample_points(eval_pts),
+        "lr": _sample_points(lr_pts),
+        "grad_norm": _sample_points(grad_pts),
+        "epoch": _sample_points(epoch_pts),
     }
 
 
-def _loss_series(root: Path, source: MetricSource) -> list[dict[str, Any]]:
-    """loss 折线：日志里的每个 logging step 一点。"""
-    if not source.log_path:
-        return []
-    points = llamafactory.parse_metric_series(root / source.log_path)
-    series: list[dict[str, Any]] = []
-    for index, point in _sample_indices(points, SERIES_MAX_POINTS):
-        value = point.get("loss")
-        if isinstance(value, (int, float)):
-            series.append({"x": index + 1, "y": float(value)})
-    return series
+def job_series(root: Path, source: MetricSource) -> dict[str, Any]:
+    """任务的指标序列：loss/eval_loss/lr/grad_norm/epoch 与显存折线（PRD US-UI-004）。
+
+    驱动源为 parse_metric_rows（parse_metric_series 保持纯训练点契约）；
+    x 是步数（训练/评估）或秒（显存），非有限值剔除以防 JSON 序列化报错。
+    """
+    rows = llamafactory.parse_metric_rows(root / source.log_path) if source.log_path else []
+    extracted = _extract_metric_series(rows)
+    return {
+        "loss": extracted["loss"],
+        "vram": _vram_series(root, source),
+        "eval_loss": extracted["eval_loss"],
+        "lr": extracted["lr"],
+        "grad_norm": extracted["grad_norm"],
+        "epoch": extracted["epoch"],
+    }
 
 
 def _vram_series(root: Path, source: MetricSource) -> list[dict[str, Any]]:

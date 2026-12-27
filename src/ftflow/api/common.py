@@ -7,6 +7,7 @@ import binascii
 import contextvars
 import json
 import logging
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from fastapi.responses import JSONResponse
 
 from ftflow.adapters import llamafactory
 from ftflow.agent import planner, tools
-from ftflow.core import chat, jobs, runner, settings, vram
+from ftflow.core import chat, hardware, jobs, logs, runner, settings, vram
 from ftflow.core.errors import (
     ERROR_APPROVAL_DECIDED,
     ERROR_APPROVAL_REQUIRED,
@@ -52,7 +53,7 @@ from ftflow.core.errors import (
     IdempotencyConflictError,
 )
 from ftflow.core.spec import load_project
-from ftflow.deploy import remote
+from ftflow.deploy import dispatch, remote
 from ftflow.supervisor import service
 
 API_PREFIX = "/api"
@@ -513,44 +514,89 @@ def metric_source(project: str, data: Mapping[str, Any]) -> runner.MetricSource:
     )
 
 
-def job_metrics_fast(
-    root: Path, project: str, job: jobs.Job, *, total_epochs: int
-) -> dict[str, Any]:
-    """按预解析 total_epochs 组装任务指标，避免列表重复解析 200 次 project.yaml。
+def resolve_job_target_alias(proj_dir: Path, job: jobs.Job) -> str | None:
+    """解析任务真实目标别名；远端解析失败返回 None（绝不回退到 local）。"""
+    if service.is_remote_job(job):
+        try:
+            return dispatch.alias_of(proj_dir, job)
+        except (FtwError, OSError):
+            return None
+    return "local"
 
-    终态任务优先读 summary.json 拿 duration_s；非训练终态任务不扫描引擎日志；
-    训练任务仍经 llamafactory.parse_metrics 保留 loss/lr/epoch 口径。
-    """
-    metrics: dict[str, Any] = {"phase": job.status}
-    run_dir = root / "projects" / project / job.run_dir if job.run_dir else None
-    is_terminal = job.status in jobs.TERMINAL_STATUSES
-    summary = tools.read_json_file(run_dir / "summary.json") if (is_terminal and run_dir) else None
-    if summary and isinstance(summary.get("duration_s"), (int, float)):
-        metrics["elapsed_s"] = round(float(summary["duration_s"]), 1)
-    if run_dir is not None:
-        peak = vram.read_peak(run_dir / vram.FILE_NAME)
-        if peak is not None:
-            metrics["vram_mib"] = peak
-    is_train = job.kind.startswith("train")
-    if is_terminal and not is_train:
-        return metrics
-    log_path = root / job.log_path if job.log_path else None
-    if log_path is not None and log_path.is_file():
-        metrics.update(llamafactory.parse_metrics(log_path))
+
+def job_vram_total_mib(proj_dir: Path, job: jobs.Job) -> float | None:
+    """按任务目标别名读取缓存 CUDA 显存总量（MiB）；无缓存或失败返回 None。"""
+    alias = resolve_job_target_alias(proj_dir, job)
+    if alias is None:
+        return None
+    try:
+        profile = hardware.load_cached(alias)
+    except (FtwError, OSError):
+        return None
+    if (
+        profile is not None
+        and profile.accelerator == "cuda"
+        and profile.vram_total_mib is not None
+        and profile.vram_total_mib > 0
+    ):
+        return float(profile.vram_total_mib)
+    return None
+
+
+def _sanitize_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        key: (None if isinstance(value, float) and not math.isfinite(value) else value)
+        for key, value in metrics.items()
+    }
+
+
+def _update_eta(
+    metrics: dict[str, Any], job: jobs.Job, total_epochs: int, is_terminal: bool
+) -> None:
     epoch = metrics.get("epoch")
-    if not isinstance(epoch, (int, float)):
-        return metrics
+    if isinstance(epoch, bool) or not isinstance(epoch, (int, float)) or not math.isfinite(epoch):
+        return
     if is_terminal:
         metrics.setdefault("elapsed_s", round(runner.elapsed_seconds(job.started_at), 1))
         metrics["eta_s"] = 0.0
-        return metrics
+        return
     elapsed = runner.elapsed_seconds(job.started_at)
     done = float(metrics.get("epoch_index") or 0) + float(epoch)
     progress = min(1.0, done / max(1, total_epochs))
     eta = elapsed * (1 - progress) / progress if progress > 0 else None
     metrics["elapsed_s"] = round(elapsed, 1)
     metrics["eta_s"] = round(eta, 1) if eta is not None else None
-    return metrics
+
+
+def job_metrics_fast(
+    root: Path, project: str, job: jobs.Job, *, total_epochs: int
+) -> dict[str, Any]:
+    """按预解析 total_epochs 与 64 KiB 尾窗组装任务指标，清洗 NaN/Inf 防止 HTTP 500。"""
+    proj_dir = root / "projects" / project
+    safe_epochs = max(1, total_epochs)
+    metrics: dict[str, Any] = {"phase": job.status, "total_epochs": safe_epochs}
+    vram_total = job_vram_total_mib(proj_dir, job)
+    if vram_total is not None:
+        metrics["vram_total_mib"] = vram_total
+    run_dir = proj_dir / job.run_dir if job.run_dir else None
+    is_terminal = job.status in jobs.TERMINAL_STATUSES
+    summary = tools.read_json_file(run_dir / "summary.json") if (is_terminal and run_dir) else None
+    if summary and isinstance(summary.get("duration_s"), (int, float)):
+        dur = float(summary["duration_s"])
+        if not isinstance(summary["duration_s"], bool) and math.isfinite(dur):
+            metrics["elapsed_s"] = round(dur, 1)
+    if run_dir is not None and (peak := vram.read_peak(run_dir / vram.FILE_NAME)) is not None:
+        metrics["vram_mib"] = peak
+    if is_terminal and not job.kind.startswith("train"):
+        return _sanitize_metrics(metrics)
+    log_path = root / job.log_path if job.log_path else None
+    if log_path is not None and log_path.is_file():
+        tail_text, _ = logs.read_tail_text(log_path)
+        if tail_text:
+            metrics.update(llamafactory.parse_metrics_text(tail_text))
+    metrics = _sanitize_metrics(metrics)
+    _update_eta(metrics, job, safe_epochs, is_terminal)
+    return _sanitize_metrics(metrics)
 
 
 def job_row_dict(

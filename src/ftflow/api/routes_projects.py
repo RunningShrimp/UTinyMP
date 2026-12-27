@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -16,6 +17,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ftflow import __version__
+from ftflow.adapters import llamafactory
+from ftflow.agent import tools
 from ftflow.api.common import (
     API_PREFIX,
     DEFAULT_PAGE_SIZE,
@@ -26,6 +29,7 @@ from ftflow.api.common import (
     RUN_KINDS,
     SORT_FIELDS,
     AppContext,
+    _scrub_with_secrets,
     cap_bytes,
     decode_cursor,
     encode_cursor,
@@ -33,6 +37,7 @@ from ftflow.api.common import (
     idempotency_key,
     idempotent_lookup,
     job_payload,
+    job_vram_total_mib,
     metric_source,
     problem_body,
     problem_response,
@@ -60,6 +65,8 @@ from ftflow.core import (
     models,
     runner,
     selector,
+    settings,
+    vram,
     workspace,
 )
 from ftflow.core.errors import (
@@ -73,7 +80,8 @@ from ftflow.core.errors import (
 )
 from ftflow.deploy import dispatch
 from ftflow.runtime import distill
-from ftflow.supervisor import service
+from ftflow.supervisor import recovery, service
+from ftflow.supervisor.monitor import rules
 
 
 class CreateProjectRequest(BaseModel):
@@ -365,6 +373,10 @@ def _update_project_config_response(
     return JSONResponse(status_code=200, content=body)
 
 
+MAX_LOG_LINE_BYTES = 1024 * 1024
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
 def _safe_log_path(root: Path, raw: object) -> Path:
     """日志路径来自任务库，是外部数据：确认落在工作区内才给读。"""
     text = str(raw or "")
@@ -374,6 +386,123 @@ def _safe_log_path(root: Path, raw: object) -> Path:
     if not resolved.is_relative_to(root.resolve()):
         raise HTTPException(status_code=404, detail="日志不存在")
     return resolved
+
+
+def _validated_download_log_path(root: Path, raw: object) -> Path:
+    """下载前先拒空/绝对路径，再在 .resolve() 前检查软链链，最后校验存在。"""
+    raw_text = str(raw or "")
+    if not raw_text or Path(raw_text).is_absolute():
+        raise HTTPException(status_code=404, detail="任务还没有日志")
+    try:
+        lifecycle.assert_no_symlink_chain(root / raw_text, root)
+    except FtwError as exc:
+        raise HTTPException(status_code=404, detail="日志路径非法") from exc
+    log_path = _safe_log_path(root, raw_text)
+    if not log_path.is_file():
+        raise HTTPException(status_code=404, detail="日志不存在")
+    return log_path
+
+
+def _safe_download_filename(job_id: str) -> str:
+    cleaned = _SAFE_FILENAME_RE.sub("_", job_id).strip("._-")
+    if not cleaned:
+        return "job.log"
+    return cleaned if cleaned.endswith(".log") else f"{cleaned}.log"
+
+
+def _iter_scrubbed_log(root: Path, log_path: Path) -> Iterator[bytes]:
+    """流式脱敏日志输出：循环外只取一次密钥，句柄在生成器内关闭。
+
+    注意：单行无换行且超过 MAX_LOG_LINE_BYTES 时会被分段读取，
+    跨分段边界的密钥脱敏属尽力而为。
+    """
+    extra = settings.secret_values_for_scrub(root)
+    with log_path.open("r", encoding="utf-8", errors="replace") as handle:
+        while True:
+            line = handle.readline(MAX_LOG_LINE_BYTES)
+            if not line:
+                break
+            yield _scrub_with_secrets(root, line, extra).encode("utf-8")
+
+
+def _safe_run_dir(root: Path, name: str, raw_run_dir: object) -> Path | None:
+    rel_text = str(raw_run_dir or "")
+    if not rel_text or Path(rel_text).is_absolute():
+        return None
+    candidate = root / "projects" / name / rel_text
+    try:
+        lifecycle.assert_no_symlink_chain(candidate, root)
+    except FtwError:
+        return None
+    return candidate
+
+
+def _health_status_summary(
+    points: list[dict[str, Any]], alerts: list[rules.RuleAlert]
+) -> tuple[str, str]:
+    if alerts:
+        errors = [item for item in alerts if item.severity == "error"]
+        if errors:
+            return "error", errors[0].message
+        return "warn", alerts[0].message
+    finite_losses = [
+        float(item["loss"])
+        for item in points
+        if not isinstance(item.get("loss"), bool)
+        and isinstance(item.get("loss"), (int, float))
+        and math.isfinite(float(item["loss"]))
+    ]
+    if len(finite_losses) >= 2 and finite_losses[-1] < finite_losses[0]:
+        return "ok", "损失稳步下降，训练正常"
+    if finite_losses or points:
+        return "ok", "训练正常运行中"
+    return "unknown", "暂无指标采样"
+
+
+def compute_job_health(root: Path, name: str, job_row: Mapping[str, Any]) -> dict[str, Any]:
+    """基于 64 KiB 日志尾、显存峰值与目标硬件总量运行 rules.evaluate 生成健康解读。"""
+    raw_log = str(job_row.get("log_path") or "")
+    tail_text = ""
+    if raw_log and not Path(raw_log).is_absolute():
+        try:
+            lifecycle.assert_no_symlink_chain(root / raw_log, root)
+            tail_text, _ = logs.read_tail_text(root / raw_log)
+        except FtwError:
+            tail_text = ""
+    points = llamafactory.parse_metric_rows_text(tail_text) if tail_text else []
+    run_dir = _safe_run_dir(root, name, job_row.get("run_dir"))
+    peak = vram.read_peak(run_dir / vram.FILE_NAME) if run_dir is not None else None
+    job_obj = jobs.get_project_job(root, name, str(job_row.get("id") or ""))
+    total = job_vram_total_mib(root / "projects" / name, job_obj) if job_obj is not None else None
+    alerts = rules.evaluate(points, vram_peak_mib=peak, vram_total_mib=total)
+    status, summary = _health_status_summary(points, alerts)
+    alert_dicts = [
+        {
+            "rule_id": item.rule_id,
+            "signal": item.signal,
+            "severity": item.severity,
+            "message": item.message,
+            "suggestion": item.suggestion,
+        }
+        for item in alerts
+    ]
+    return {"status": status, "summary": summary, "alerts": alert_dicts}
+
+
+def _read_job_error_report(root: Path, name: str, job_row: Mapping[str, Any]) -> Any:
+    run_dir = _safe_run_dir(root, name, job_row.get("run_dir"))
+    if run_dir is None:
+        return None
+    report = tools.read_json_file(run_dir / "error.json")
+    return scrub_obj(root, report) if isinstance(report, dict) else None
+
+
+def _read_job_pending_approval(root: Path, name: str, job_row: Mapping[str, Any]) -> Any:
+    run_dir = _safe_run_dir(root, name, job_row.get("run_dir"))
+    if run_dir is None:
+        return None
+    pending = recovery.pending_approval(run_dir)
+    return scrub_obj(root, pending) if pending is not None else None
 
 
 def _job_status(root: Path, job_id: str) -> str | None:
@@ -607,12 +736,15 @@ def build_router(ctx: AppContext) -> APIRouter:
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}")
     def project_job(name: str, job_id: str) -> dict[str, Any]:
-        """单个任务详情：进度指标 + 折线序列（US-UI-004）。"""
+        """单个任务详情：进度指标、扩展曲线、健康解读、报错与待审批记录。"""
         project_dir(root, name)
         row = read_job(root, name, job_id)
         if row is None:
             raise HTTPException(status_code=404, detail=f"job 不存在：{job_id}")
         row["series"] = runner.job_series(root, metric_source(name, row))
+        row["health"] = compute_job_health(root, name, row)
+        row["error_report"] = _read_job_error_report(root, name, row)
+        row["pending_approval"] = _read_job_pending_approval(root, name, row)
         return row
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/logs")
@@ -625,6 +757,22 @@ def build_router(ctx: AppContext) -> APIRouter:
             stream_log(root, job_id, log_path),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/logs/download")
+    def project_job_logs_download(name: str, job_id: str) -> StreamingResponse:
+        """鉴权流式下载脱敏日志：先拒绝对路径与软链逃逸，再逐行擦除路径与密钥。"""
+        project_dir(root, name)
+        row = job_payload(root, name, job_id)
+        log_path = _validated_download_log_path(root, row.get("log_path"))
+        filename = _safe_download_filename(job_id)
+        return StreamingResponse(
+            _iter_scrubbed_log(root, log_path),
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
         )
 
     @router.get(f"{API_PREFIX}/models/catalog")
