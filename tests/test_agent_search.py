@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -428,3 +429,43 @@ def test_search_reexports_dataset_hub_license_symbols() -> None:
     assert search.LICENSE_DENY is dataset_hub.LICENSE_DENY
     assert search.normalize_license is dataset_hub.normalize_license
     assert search.is_denied_license is dataset_hub.is_denied_license
+
+
+@pytest.mark.parametrize(
+    ("raw_license", "license_allow", "expected_score"),
+    [
+        ("MIT AND unknown", None, 1.0),
+        (["unknown", "mit"], None, 1.0),
+        (["unknown", "custom-lic"], None, 0.6),
+        (["unknown", "mit"], ["apache-2.0"], 0.3),
+    ],
+)
+def test_score_license_preserves_confirm_when_unknown_cooccurs(
+    raw_license: Any, license_allow: list[str] | None, expected_score: float
+) -> None:
+    score, requires_confirm = search._score_license(raw_license, license_allow)
+    assert score == expected_score
+    assert requires_confirm is True
+
+
+def test_score_license_still_denies_when_unknown_cooccurs_with_deny() -> None:
+    score, requires_confirm = search._score_license(["unknown", "cc-by-nc-4.0"], None)
+    assert score == 0.0
+    assert requires_confirm is False
+
+
+def test_search_workspace_formats_list_and_empty_license(demo: Path) -> None:
+    source = _source_dir(
+        demo, "ws_list_lic", ['{"messages": [{"role": "user", "content": "x"}]}\n']
+    )
+    _collect_local(demo, source, "combo", "MIT")
+    manifest = demo / "datasets" / "source" / "manifest.yaml"
+    payload = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    payload["sources"][0]["license"] = ["MIT", "Apache-2.0"]
+    payload["sources"].append(
+        {"id": "empty_lic", "path": payload["sources"][0]["path"], "license": [], "bytes": 10}
+    )
+    manifest.write_text(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), "utf-8")
+    cards = {card["id"]: card for card in search.search_workspace(demo.parent.parent)}
+    assert cards["ws-demo-combo"]["license"] == "MIT, Apache-2.0"
+    assert cards["ws-demo-empty_lic"]["license"] == "unknown"

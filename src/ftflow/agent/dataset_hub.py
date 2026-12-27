@@ -6,19 +6,24 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import json
 import logging
+import posixpath
 import re
+import zipfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import IO, Any, Protocol
 from urllib.parse import quote, urlencode
+from xml.etree import ElementTree as ET
 
 import httpx
 import openpyxl
+from openpyxl.utils.exceptions import InvalidFileException
 
 from ftflow.core import model_pull, models, paths, settings
 from ftflow.core.errors import EXIT_CONFIG, EXIT_SOURCE, FtwError
@@ -45,6 +50,32 @@ PARQUET_PAGE_LENGTH = 100
 MAX_PARQUET_ROWS = 50_000
 MAX_LABEL_CHARS = 80
 HTTP_RATE_LIMIT = 429
+XLSX_MAX_MEMBERS = 256
+XLSX_MAX_UNCOMPRESSED_BYTES = 16 * 1024 * 1024
+XLSX_MAX_MEMBER_BYTES = 16 * 1024 * 1024
+XLSX_RATIO_FLOOR_BYTES = 4096
+XLSX_MAX_COMPRESSION_RATIO = 100
+XLSX_XML_OVERLAP_BYTES = 32
+XLSX_XML_PREFIX_BYTES = 128
+XLSX_FILE_TYPE_MASK = 0o170000
+XLSX_SYMLINK_MODE = 0o120000
+XLSX_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+XLSX_WIDE_ENCODING_RE = re.compile(rb"encoding\s*=\s*['\"]\s*utf-?(?:16|32)", re.IGNORECASE)
+XLSX_BINARY_EXTENSIONS = frozenset(
+    {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".bin"}
+)
+XLSX_PARSE_ERRORS = (
+    zipfile.BadZipFile,
+    zipfile.LargeZipFile,
+    InvalidFileException,
+    ET.ParseError,
+    zlib.error,
+    KeyError,
+    ValueError,
+    RuntimeError,
+    EOFError,
+    OSError,
+)
 
 SUPPORTED_RAW_SUFFIXES: tuple[str, ...] = (
     ".jsonl.gz",
@@ -63,12 +94,15 @@ LICENSE_ALLOW = frozenset({
     "cc-by-sa-4.0", "cdla-permissive-1.0", "cc0-1.0", "wtfpl", "opl-1.0",
 })
 LICENSE_DENY = frozenset({
+    "cc-by-nc",
     "cc-by-nc-1.0", "cc-by-nc-2.0", "cc-by-nc-3.0", "cc-by-nc-4.0",
-    "cc-by-nc-sa-4.0", "cc-by-nc-nd-4.0", "research-only", "non-commercial",
+    "cc-by-nc-sa-1.0", "cc-by-nc-sa-2.0", "cc-by-nc-sa-3.0", "cc-by-nc-sa-4.0",
+    "cc-by-nc-nd-1.0", "cc-by-nc-nd-2.0", "cc-by-nc-nd-3.0", "cc-by-nc-nd-4.0",
+    "research-only", "non-commercial",
     "gpl-3.0", "agpl-3.0", "lgpl-3.0", "proprietary",
 })
 
-_COMPOSITE_SPLIT_RE = re.compile(r"[,;]|\s+(?:and|or)\s+", re.IGNORECASE)
+_COMPOSITE_SPLIT_RE = re.compile(r"[,;/+|]|\s+(?:and|or)\s+", re.IGNORECASE)
 _GPL3_RE = re.compile(r"^(?:gnu-)?(a|l)?gpl-?v?3(?:\.0)?(?:-(?:only|or-later)|\+)?$")
 _CC_BY_NC_SHORT_RE = re.compile(r"^(cc-by-nc-(?:(?:sa|nd)-)?[1-4])$")
 _LICENSE_ALIASES: dict[str, str] = {
@@ -166,6 +200,13 @@ class _ParquetTarget:
     revision: str
     config: str
     split: str
+    license_raw: Any
+
+
+@dataclass(frozen=True)
+class _HfRepoMeta:
+    dataset_id: str
+    revision: str
     license_raw: Any
 
 
@@ -606,15 +647,38 @@ def _parse_jsonl_line(text: str) -> dict[str, Any]:
         raise FtwError("预览数据含非法 JSONL 行", code=EXIT_SOURCE) from exc
 
 
+@dataclass
+class _GzipStreamState:
+    decomp: Any = field(default_factory=lambda: zlib.decompressobj(16 + zlib.MAX_WBITS))
+    raw_total: int = 0
+
+
+def _decompress_gzip_chunk(chunk: bytes, state: _GzipStreamState) -> bytes:
+    out: list[bytes] = []
+    pending = chunk
+    while pending:
+        budget = MAX_PREVIEW_BYTES - state.raw_total + 1
+        data = state.decomp.decompress(pending, budget)
+        state.raw_total += len(data)
+        if state.raw_total > MAX_PREVIEW_BYTES or state.decomp.unconsumed_tail:
+            raise FtwError(f"预览数据超过大小上限（{MAX_PREVIEW_BYTES} 字节）", code=EXIT_SOURCE)
+        if data:
+            out.append(data)
+        if not state.decomp.eof:
+            break
+        pending = state.decomp.unused_data
+        state.decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    return b"".join(out)
+
+
 def _stream_jsonl_preview(
     resp: httpx.Response, limit: int, secret_values: tuple[str, ...], *, gzipped: bool
 ) -> _PreviewResult:
     rows: list[dict[str, Any]] = []
     buf = b""
     compressed_total = 0
-    raw_total = 0
     truncated = False
-    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS) if gzipped else None
+    gz = _GzipStreamState() if gzipped else None
     try:
         for chunk in resp.iter_bytes(chunk_size=CHUNK_BYTES):
             if not chunk:
@@ -624,15 +688,19 @@ def _stream_jsonl_preview(
                 raise FtwError(
                     f"预览响应超过大小上限（{MAX_PREVIEW_BYTES} 字节）", code=EXIT_SOURCE
                 )
-            data = decomp.decompress(chunk, MAX_PREVIEW_BYTES - raw_total + 1) if decomp else chunk
-            raw_total += len(data)
-            if raw_total > MAX_PREVIEW_BYTES:
-                raise FtwError(
-                    f"预览数据超过大小上限（{MAX_PREVIEW_BYTES} 字节）", code=EXIT_SOURCE
-                )
+            data = _decompress_gzip_chunk(chunk, gz) if gz is not None else chunk
             buf, truncated = _consume_jsonl_buffer(buf + data, rows, limit)
             if truncated:
                 break
+        if not truncated and gz is not None:
+            tail = gz.decomp.flush(max(1, MAX_PREVIEW_BYTES - gz.raw_total + 1))
+            gz.raw_total += len(tail)
+            if gz.raw_total > MAX_PREVIEW_BYTES:
+                raise FtwError(
+                    f"预览数据超过大小上限（{MAX_PREVIEW_BYTES} 字节）", code=EXIT_SOURCE
+                )
+            if tail:
+                buf, truncated = _consume_jsonl_buffer(buf + tail, rows, limit)
     except (httpx.HTTPError, zlib.error) as exc:
         raise FtwError(
             "读取预览数据流失败", code=EXIT_SOURCE, hint=_scrub(str(exc), secret_values)
@@ -671,12 +739,17 @@ def _parse_csv_preview(
     reader = csv.DictReader(io.StringIO(text))
     rows: list[dict[str, Any]] = []
     truncated = capped
-    for item in reader:
-        if len(rows) >= limit:
-            truncated = True
-            break
-        rows.append(dict(item))
-    cols = [str(name) for name in (reader.fieldnames or [])] or _collect_columns(rows)
+    try:
+        for item in reader:
+            if len(rows) >= limit:
+                truncated = True
+                break
+            rows.append(dict(item))
+        cols = [str(name) for name in (reader.fieldnames or [])] or _collect_columns(rows)
+    except csv.Error as exc:
+        raise FtwError(
+            "预览 CSV 解析失败", code=EXIT_SOURCE, hint=_scrub(str(exc), secret_values)
+        ) from exc
     return _PreviewResult(columns=cols, rows=rows, truncated=truncated)
 
 
@@ -700,9 +773,160 @@ def _parse_json_preview(raw: bytes, limit: int) -> _PreviewResult:
     return _PreviewResult(columns=_collect_columns(rows), rows=rows, truncated=len(items) > limit)
 
 
-def _parse_xlsx_preview(raw: bytes, limit: int) -> _PreviewResult:
-    wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+@dataclass
+class _XmlScanState:
+    prefix: bytearray
+    byte_tail: bytes
+    text_tail: str
+    decoder: codecs.IncrementalDecoder
+    header_checked: bool = False
+
+
+@dataclass
+class _XlsxScanState:
+    archive_size: int
+    total_bytes: int = 0
+
+
+def _reject_wide_xml_prefix(name: str, prefix: bytes) -> None:
+    if prefix.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")):
+        raise FtwError(f"不支持宽字节编码的 xlsx XML 成员：{name}", code=EXIT_SOURCE)
+    if b"\x00" in prefix or XLSX_WIDE_ENCODING_RE.search(prefix):
+        raise FtwError(f"不支持含空字节或宽字节声明的 xlsx XML 成员：{name}", code=EXIT_SOURCE)
+
+
+def _scan_xml_bytes(name: str, chunk: bytes, state: _XmlScanState) -> None:
+    if not state.header_checked:
+        need = XLSX_XML_PREFIX_BYTES - len(state.prefix)
+        if need > 0:
+            state.prefix.extend(chunk[:need])
+        _reject_wide_xml_prefix(name, bytes(state.prefix))
+        if len(state.prefix) >= XLSX_XML_PREFIX_BYTES:
+            state.header_checked = True
+    combined_bytes = (state.byte_tail + chunk).lower()
+    if b"<!doctype" in combined_bytes or b"<!entity" in combined_bytes:
+        raise FtwError(f"xlsx 包含不安全 XML 声明（DTD/实体）：{name}", code=EXIT_SOURCE)
+    state.byte_tail = combined_bytes[-XLSX_XML_OVERLAP_BYTES:]
     try:
+        decoded = state.decoder.decode(chunk, final=False)
+    except UnicodeDecodeError as exc:
+        raise FtwError(f"xlsx XML 成员不是合法 UTF-8：{name}", code=EXIT_SOURCE) from exc
+    combined_text = (state.text_tail + decoded).casefold()
+    if "<!doctype" in combined_text or "<!entity" in combined_text:
+        raise FtwError(f"xlsx 包含不安全 XML 声明（DTD/实体）：{name}", code=EXIT_SOURCE)
+    state.text_tail = combined_text[-XLSX_XML_OVERLAP_BYTES:]
+
+
+def _flush_xml_scan(name: str, state: _XmlScanState) -> None:
+    if not state.header_checked:
+        _reject_wide_xml_prefix(name, bytes(state.prefix))
+    try:
+        decoded = state.decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise FtwError(f"xlsx XML 成员 UTF-8 结尾截断：{name}", code=EXIT_SOURCE) from exc
+    combined_text = (state.text_tail + decoded).casefold()
+    if "<!doctype" in combined_text or "<!entity" in combined_text:
+        raise FtwError(f"xlsx 包含不安全 XML 声明（DTD/实体）：{name}", code=EXIT_SOURCE)
+
+
+def _check_xlsx_member_info(info: zipfile.ZipInfo, seen: set[str]) -> str:
+    name = info.filename
+    raw_parts = name.split("/")
+    parts = raw_parts[:-1] if name.endswith("/") else raw_parts
+    if (
+        "\x00" in name
+        or "\\" in name
+        or name.startswith("/")
+        or XLSX_DRIVE_PREFIX_RE.match(name)
+        or any(part in ("..", ".", "") for part in parts)
+    ):
+        raise FtwError(f"xlsx 包含非法成员路径：{name}", code=EXIT_SOURCE)
+    norm_key = posixpath.normpath(name).casefold()
+    if norm_key in seen:
+        raise FtwError(f"xlsx 包含重复成员名：{name}", code=EXIT_SOURCE)
+    seen.add(norm_key)
+    if info.flag_bits & 0x1:
+        raise FtwError("不支持加密的 xlsx 文件", code=EXIT_SOURCE)
+    if ((info.external_attr >> 16) & XLSX_FILE_TYPE_MASK) == XLSX_SYMLINK_MODE:
+        raise FtwError(f"xlsx 包含符号链接成员：{name}", code=EXIT_SOURCE)
+    base = norm_key.rsplit("/", 1)[-1]
+    norm_parts = norm_key.split("/")
+    if (
+        ("vbaproject" in base and base.endswith(".bin"))
+        or norm_parts[:2] == ["xl", "macrosheets"]
+        or base.endswith(".xlm")
+    ):
+        raise FtwError(f"不支持包含宏的 xlsx 文件：{name}", code=EXIT_SOURCE)
+    if info.file_size < 0 or info.file_size > XLSX_MAX_MEMBER_BYTES:
+        raise FtwError(f"xlsx 成员声明体积超过上限：{name}", code=EXIT_SOURCE)
+    return norm_key
+
+
+def _stream_validate_xlsx_member(
+    zf: zipfile.ZipFile, info: zipfile.ZipInfo, state: _XlsxScanState
+) -> None:
+    name = info.filename
+    norm_key = posixpath.normpath(name).casefold()
+    ext = posixpath.splitext(norm_key)[1].casefold()
+    scan_xml = not info.is_dir() and ext not in XLSX_BINARY_EXTENSIONS
+    xml_state = (
+        _XmlScanState(bytearray(), b"", "", codecs.getincrementaldecoder("utf-8")())
+        if scan_xml
+        else None
+    )
+    ratio_denom = max(min(info.compress_size, state.archive_size), 1)
+    member_bytes = 0
+    with zf.open(info, "r") as member:
+        while True:
+            chunk = member.read(CHUNK_BYTES)
+            if not chunk:
+                break
+            member_bytes += len(chunk)
+            state.total_bytes += len(chunk)
+            if (
+                member_bytes > XLSX_MAX_MEMBER_BYTES
+                or state.total_bytes > XLSX_MAX_UNCOMPRESSED_BYTES
+            ):
+                raise FtwError(f"xlsx 解压体积超过上限：{name}", code=EXIT_SOURCE)
+            if (
+                member_bytes > XLSX_RATIO_FLOOR_BYTES
+                and member_bytes > ratio_denom * XLSX_MAX_COMPRESSION_RATIO
+            ):
+                raise FtwError(f"xlsx 成员压缩比异常（疑似炸弹）：{name}", code=EXIT_SOURCE)
+            if xml_state is not None:
+                _scan_xml_bytes(name, chunk, xml_state)
+    if xml_state is not None:
+        _flush_xml_scan(name, xml_state)
+
+
+def _validate_xlsx_bytes(raw: bytes) -> None:
+    if not zipfile.is_zipfile(io.BytesIO(raw)):
+        raise FtwError("预览 XLSX 不是合法的 ZIP 文件", code=EXIT_SOURCE)
+    state = _XlsxScanState(archive_size=max(len(raw), 1))
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            infos = zf.infolist()
+            if len(infos) > XLSX_MAX_MEMBERS:
+                raise FtwError(f"xlsx 成员数超过上限（{XLSX_MAX_MEMBERS}）", code=EXIT_SOURCE)
+            seen: set[str] = set()
+            declared_total = 0
+            for info in infos:
+                _check_xlsx_member_info(info, seen)
+                declared_total += max(info.file_size, 0)
+                if declared_total > XLSX_MAX_UNCOMPRESSED_BYTES:
+                    raise FtwError("xlsx 成员声明总体积超过上限", code=EXIT_SOURCE)
+                _stream_validate_xlsx_member(zf, info, state)
+    except FtwError:
+        raise
+    except XLSX_PARSE_ERRORS as exc:
+        raise FtwError(f"预览 XLSX 容器损坏或不受支持：{exc}", code=EXIT_SOURCE) from exc
+
+
+def _parse_xlsx_preview(raw: bytes, limit: int) -> _PreviewResult:
+    _validate_xlsx_bytes(raw)
+    wb: Any = None
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
         ws = wb.active
         if ws is None:
             return _PreviewResult(columns=[], rows=[], truncated=False)
@@ -723,8 +947,13 @@ def _parse_xlsx_preview(raw: bytes, limit: int) -> _PreviewResult:
                 {headers[i]: (vals[i] if i < len(vals) else None) for i in range(len(headers))}
             )
         return _PreviewResult(columns=headers, rows=rows, truncated=truncated)
+    except FtwError:
+        raise
+    except XLSX_PARSE_ERRORS as exc:
+        raise FtwError(f"预览 XLSX 解析失败：{exc}", code=EXIT_SOURCE) from exc
     finally:
-        wb.close()
+        if wb is not None:
+            wb.close()
 
 
 def _stream_preview_file(
@@ -744,7 +973,11 @@ def _stream_preview_file(
     )
     with model_pull.open_safe_stream(req) as resp:
         if resp.status_code == HTTP_RATE_LIMIT:
-            raise FtwError("预览接口限流（HTTP 429），请稍后重试", code=EXIT_SOURCE)
+            raise FtwError(
+                "预览接口限流（HTTP 429），请稍后重试",
+                code=EXIT_SOURCE,
+                hint=_read_error_detail(resp, ctx.secret_values) or "触发平台限流，未挂起重试",
+            )
         if resp.status_code >= 400:
             raise FtwError(
                 f"预览文件读取失败（HTTP {resp.status_code}）：{rel_path}",
@@ -876,17 +1109,27 @@ def _ms_fetch_manifest(
         raise FtwError(f"ModelScope 文件清单返回错误码：{code}", code=EXIT_SOURCE)
     raw_inner = payload.get("Data")
     inner: dict[str, Any] = raw_inner if isinstance(raw_inner, dict) else payload
-    raw_rev = inner.get("LatestRevision") or inner.get("Revision") or revision or "master"
+    if "LatestRevision" in inner and inner["LatestRevision"] is not None:
+        raw_rev: Any = inner["LatestRevision"]
+    elif "Revision" in inner and inner["Revision"] is not None:
+        raw_rev = inner["Revision"]
+    else:
+        raw_rev = revision if revision is not None else "master"
     rev = _require_revision(raw_rev)
     raw_files = inner.get("Files")
     if not isinstance(raw_files, list):
         raise FtwError("ModelScope 文件清单缺少 Files", code=EXIT_SOURCE)
     files: list[tuple[str, int | None]] = []
+    seen: set[str] = set()
     for item in raw_files:
         if not isinstance(item, dict) or item.get("Type") == "tree":
             continue
         rel = model_pull.validate_rel_file_path(item.get("Path") or item.get("Name") or "")
-        files.append((rel.as_posix(), _valid_nonneg_int(item.get("Size"))))
+        rel_str = rel.as_posix()
+        if rel_str in seen:
+            raise FtwError(f"ModelScope 文件清单存在重复文件路径：{rel_str}", code=EXIT_SOURCE)
+        seen.add(rel_str)
+        files.append((rel_str, _valid_nonneg_int(item.get("Size"))))
     return rev, files, inner.get("License") or inner.get("license")
 
 
@@ -1086,16 +1329,21 @@ def _hf_fetch_meta(
     if not isinstance(siblings, list):
         raise FtwError("HuggingFace 元数据缺少 siblings 列表", code=EXIT_SOURCE)
     files: list[tuple[str, int | None]] = []
+    seen: set[str] = set()
     for item in siblings:
         if not isinstance(item, dict):
             continue
         rel = model_pull.validate_rel_file_path(item.get("rfilename") or "")
+        rel_str = rel.as_posix()
+        if rel_str in seen:
+            raise FtwError(f"HuggingFace 文件清单存在重复文件路径：{rel_str}", code=EXIT_SOURCE)
+        seen.add(rel_str)
         raw_lfs = item.get("lfs")
         lfs: dict[str, Any] = raw_lfs if isinstance(raw_lfs, dict) else {}
         size = _valid_nonneg_int(item.get("size"))
         if size is None:
             size = _valid_nonneg_int(lfs.get("size"))
-        files.append((rel.as_posix(), size))
+        files.append((rel_str, size))
     return rev, files, _hf_extract_license(payload)
 
 
@@ -1118,28 +1366,38 @@ def _hf_file_url(ctx: _HubContext, dataset_id: str, revision: str, rel_path: str
     return f"{ctx.endpoint}/{quoted_id}/resolve/{quote(revision, safe='')}/{quoted_file}"
 
 
+def _ds_server_get(client: httpx.Client, ctx: _HubContext, url: str) -> dict[str, Any] | None:
+    status, payload, detail = _fetch_json_status(client, ctx, url, send_auth=False)
+    if status == HTTP_RATE_LIMIT:
+        raise FtwError(
+            "HuggingFace datasets-server 限流（HTTP 429），请稍后重试",
+            code=EXIT_SOURCE,
+            hint=detail or "触发平台限流，未挂起重试",
+        )
+    if status >= 400 or not isinstance(payload, dict):
+        return None
+    return payload
+
+
 def _hf_ds_server_preview(
     client: httpx.Client, ctx: _HubContext, dataset_id: str, options: HubPreviewOptions
 ) -> dict[str, Any] | None:
     if ctx.endpoint != DEFAULT_HF_ENDPOINT or options.revision is not None:
         return None
     splits_url = f"{DEFAULT_HF_DATASETS_SERVER}/splits?{urlencode({'dataset': dataset_id})}"
-    status, splits_payload, _ = _fetch_json_status(client, ctx, splits_url, send_auth=False)
-    if status == HTTP_RATE_LIMIT:
-        raise FtwError("HuggingFace datasets-server 限流（HTTP 429），请稍后重试", code=EXIT_SOURCE)
-    if status >= 400 or not isinstance(splits_payload, dict):
+    splits_payload = _ds_server_get(client, ctx, splits_url)
+    if splits_payload is None:
         return None
-    chosen = _select_split(splits_payload.get("splits") or [], options.config, options.split)
+    splits_raw = splits_payload.get("splits")
+    if not isinstance(splits_raw, list):
+        raise FtwError("HuggingFace datasets-server /splits 响应缺少 splits 列表", code=EXIT_SOURCE)
+    chosen = _select_split(splits_raw, options.config, options.split)
     if chosen is None:
         return None
     cfg, spl = str(chosen.get("config") or "default"), str(chosen["split"])
     params = urlencode({"dataset": dataset_id, "config": cfg, "split": spl})
-    fr_status, fr_payload, _ = _fetch_json_status(
-        client, ctx, f"{DEFAULT_HF_DATASETS_SERVER}/first-rows?{params}", send_auth=False
-    )
-    if fr_status == HTTP_RATE_LIMIT:
-        raise FtwError("HuggingFace datasets-server 限流（HTTP 429），请稍后重试", code=EXIT_SOURCE)
-    if fr_status >= 400 or not isinstance(fr_payload, dict):
+    fr_payload = _ds_server_get(client, ctx, f"{DEFAULT_HF_DATASETS_SERVER}/first-rows?{params}")
+    if fr_payload is None:
         return None
     limit = max(1, min(options.limit, MAX_PREVIEW_LIMIT))
     raw_rows = fr_payload.get("rows")
@@ -1191,6 +1449,38 @@ def _fetch_parquet_page(
     return batch, total, bool(payload.get("truncated"))
 
 
+@dataclass
+class _ParquetWriteState:
+    rows_written: int = 0
+    bytes_written: int = 0
+    truncated: bool = False
+
+
+def _write_parquet_batch(
+    handle: IO[bytes],
+    batch: list[Any],
+    target: _ParquetTarget,
+    state: _ParquetWriteState,
+    max_bytes: int,
+) -> None:
+    for item in batch:
+        if state.rows_written >= MAX_PARQUET_ROWS:
+            state.truncated = True
+            LOGGER.warning(
+                "hf parquet reached MAX_PARQUET_ROWS=%d for %s",
+                MAX_PARQUET_ROWS,
+                target.dataset_id,
+            )
+            return
+        row = item["row"] if isinstance(item, dict) and "row" in item else item
+        line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+        if state.bytes_written + len(line) > max_bytes:
+            raise FtwError(f"Parquet 分页导出超过大小上限（{max_bytes} 字节）", code=EXIT_SOURCE)
+        handle.write(line)
+        state.bytes_written += len(line)
+        state.rows_written += 1
+
+
 def _write_parquet_pages(
     client: httpx.Client,
     ctx: _HubContext,
@@ -1199,14 +1489,12 @@ def _write_parquet_pages(
     max_bytes: int,
 ) -> tuple[int, int, bool]:
     offset = 0
-    rows_written = 0
-    bytes_written = 0
-    truncated = False
+    state = _ParquetWriteState()
     with out_path.open("wb") as handle:
         while True:
             batch, total, page_truncated = _fetch_parquet_page(client, ctx, target, offset)
             if page_truncated:
-                truncated = True
+                state.truncated = True
                 LOGGER.warning(
                     "hf parquet /rows truncated for %s (%s/%s)",
                     target.dataset_id,
@@ -1215,30 +1503,20 @@ def _write_parquet_pages(
                 )
             if not batch:
                 break
-            for item in batch:
-                if rows_written >= MAX_PARQUET_ROWS:
-                    truncated = True
+            _write_parquet_batch(handle, batch, target, state, max_bytes)
+            offset += len(batch)
+            if state.rows_written >= MAX_PARQUET_ROWS:
+                if not state.truncated and (total is None or offset < total):
+                    state.truncated = True
                     LOGGER.warning(
                         "hf parquet reached MAX_PARQUET_ROWS=%d for %s",
                         MAX_PARQUET_ROWS,
                         target.dataset_id,
                     )
-                    break
-                row = item["row"] if isinstance(item, dict) and "row" in item else item
-                line = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
-                if bytes_written + len(line) > max_bytes:
-                    raise FtwError(
-                        f"Parquet 分页导出超过大小上限（{max_bytes} 字节）", code=EXIT_SOURCE
-                    )
-                handle.write(line)
-                bytes_written += len(line)
-                rows_written += 1
-            offset += len(batch)
-            if rows_written >= MAX_PARQUET_ROWS:
                 break
             if (total is not None and offset >= total) or len(batch) < PARQUET_PAGE_LENGTH:
                 break
-    return rows_written, bytes_written, truncated
+    return state.rows_written, state.bytes_written, state.truncated
 
 
 def _parquet_result_payload(
@@ -1265,7 +1543,7 @@ def _parquet_result_payload(
 def _download_hf_parquet(
     client: httpx.Client,
     ctx: _HubContext,
-    dataset_id: str,
+    repo_meta: _HfRepoMeta,
     dest_dir: Path,
     options: HubDownloadOptions,
 ) -> dict[str, Any]:
@@ -1274,19 +1552,28 @@ def _download_hf_parquet(
             "当前镜像不支持 datasets-server Parquet 分页回退，请使用默认 HuggingFace 源",
             code=EXIT_SOURCE,
         )
-    rev, _files, raw_lic = _hf_fetch_meta(client, ctx, dataset_id, options.revision)
-    splits_url = f"{DEFAULT_HF_DATASETS_SERVER}/splits?{urlencode({'dataset': dataset_id})}"
+    if options.revision is not None:
+        raise FtwError(
+            "datasets-server Parquet 分页回退不支持指定 revision，"
+            "请省略 revision 或选择含原始文件的版本",
+            code=EXIT_SOURCE,
+        )
+    splits_url = (
+        f"{DEFAULT_HF_DATASETS_SERVER}/splits?{urlencode({'dataset': repo_meta.dataset_id})}"
+    )
     splits_payload = _require_json(client, ctx, splits_url, send_auth=False)
-    splits = splits_payload.get("splits") if isinstance(splits_payload, dict) else None
-    chosen = _select_split(splits or [], options.config, options.split)
+    splits_raw = splits_payload.get("splits") if isinstance(splits_payload, dict) else None
+    if not isinstance(splits_raw, list):
+        raise FtwError("HuggingFace datasets-server /splits 响应缺少 splits 列表", code=EXIT_SOURCE)
+    chosen = _select_split(splits_raw, options.config, options.split)
     if chosen is None:
         raise FtwError("Parquet 数据集没有可用 split", code=EXIT_SOURCE)
     target = _ParquetTarget(
-        dataset_id=dataset_id,
-        revision=rev,
+        dataset_id=repo_meta.dataset_id,
+        revision=repo_meta.revision,
         config=str(chosen.get("config") or "default"),
         split=str(chosen["split"]),
-        license_raw=raw_lic,
+        license_raw=repo_meta.license_raw,
     )
     rel_out = _safe_split_filename(target.config, target.split)
     out_path = _safe_dest_path(dest_dir, rel_out)
@@ -1373,7 +1660,10 @@ class HuggingFaceDatasetAdapter:
             if not selected:
                 has_parquet = any(rel.lower().endswith(".parquet") for rel, _ in files)
                 if has_parquet:
-                    return _download_hf_parquet(client, ctx, dataset_id, dest_dir, options)
+                    repo_meta = _HfRepoMeta(
+                        dataset_id=dataset_id, revision=rev, license_raw=raw_lic
+                    )
+                    return _download_hf_parquet(client, ctx, repo_meta, dest_dir, options)
                 raise FtwError(
                     "仓库中未找到可下载的数据文件（支持 JSONL/JSONL.GZ/JSON/CSV/XLSX/Parquet）",
                     code=EXIT_SOURCE,

@@ -7,6 +7,7 @@ import gzip
 import io
 import json
 import socket
+import zipfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -750,3 +751,392 @@ def test_modelscope_rejects_traversal_in_repo_files(tmp_path: Path) -> None:
             "qwen/evil", tmp_path / "ms_evil", dataset_hub.HubDownloadOptions()
         )
     assert err.value.code == EXIT_SOURCE
+
+
+# --- M2-B Task 3 Fix Brief 回归单测 -------------------------------------------
+
+
+def _build_zip(entries: list[tuple[str, bytes, dict[str, Any]]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data, meta in entries:
+            info = zipfile.ZipInfo(name)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.flag_bits = int(meta.get("flag_bits", 0))
+            info.external_attr = int(meta.get("external_attr", 0))
+            zf.writestr(info, data)
+    return buf.getvalue()
+
+
+def test_xlsx_preview_valid_and_closes_workbook(monkeypatch: pytest.MonkeyPatch) -> None:
+    closed = False
+    real_load = openpyxl.load_workbook
+
+    def spy_load(*args: Any, **kwargs: Any) -> Any:
+        wb = real_load(*args, **kwargs)
+        orig_close = wb.close
+
+        def tracked_close() -> None:
+            nonlocal closed
+            closed = True
+            orig_close()
+
+        wb.close = tracked_close
+        return wb
+
+    monkeypatch.setattr(openpyxl, "load_workbook", spy_load)
+    payload = _xlsx_bytes([["q", "a"], ["1", "2"], ["3", "4"]])
+    parsed = dataset_hub._parse_xlsx_preview(payload, limit=1)
+    assert parsed.columns == ["q", "a"]
+    assert parsed.rows == [{"q": "1", "a": "2"}]
+    assert parsed.truncated is True
+    assert closed is True
+
+
+@pytest.mark.parametrize(
+    ("label", "payload"),
+    [
+        ("corrupt_zip", b"not-a-zip-file"),
+        ("zip_ratio_bomb", _build_zip([("xl/worksheets/sheet1.xml", b"a" * 200_000, {})])),
+        (
+            "dtd_entity_bomb",
+            _build_zip(
+                [
+                    (
+                        "xl/workbook.xml",
+                        b'<!DOCTYPE x [<!ENTITY a "boom">]><workbook>&a;</workbook>',
+                        {},
+                    )
+                ]
+            ),
+        ),
+        ("macro_vbaproject", _build_zip([("xl/vbaProject.bin", b"macro", {})])),
+        (
+            "encrypted_member",
+            _build_zip([("xl/workbook.xml", b"<workbook/>", {"flag_bits": 0x1})]),
+        ),
+        (
+            "symlink_member",
+            _build_zip([("xl/link.xml", b"x", {"external_attr": 0o120777 << 16})]),
+        ),
+        ("corrupt_xml", _build_zip([("xl/workbook.xml", b"<broken", {})])),
+    ],
+)
+def test_xlsx_preview_rejects_unsafe_or_corrupt_archives(label: str, payload: bytes) -> None:
+    with pytest.raises(FtwError) as err:
+        dataset_hub._parse_xlsx_preview(payload, limit=20)
+    assert err.value.code == EXIT_SOURCE, label
+
+
+def test_xlsx_preview_enforces_member_count_and_declared_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    valid = _xlsx_bytes([["q"], ["1"]])
+    monkeypatch.setattr(dataset_hub, "XLSX_MAX_MEMBERS", 1)
+    with pytest.raises(FtwError) as err:
+        dataset_hub._parse_xlsx_preview(valid, limit=20)
+    assert err.value.code == EXIT_SOURCE
+
+    monkeypatch.setattr(dataset_hub, "XLSX_MAX_MEMBERS", 256)
+    monkeypatch.setattr(dataset_hub, "XLSX_MAX_MEMBER_BYTES", 10)
+    with pytest.raises(FtwError) as err2:
+        dataset_hub._parse_xlsx_preview(valid, limit=20)
+    assert err2.value.code == EXIT_SOURCE
+
+
+@pytest.mark.parametrize(
+    ("num_rows_total", "expected_truncated"),
+    [(250, True), (None, True), (200, False)],
+)
+def test_parquet_max_rows_exact_page_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    num_rows_total: int | None,
+    expected_truncated: bool,
+) -> None:
+    monkeypatch.setattr(dataset_hub, "MAX_PARQUET_ROWS", 200)
+    meta_calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal meta_calls
+        if req.url.path.startswith("/api/datasets/"):
+            meta_calls += 1
+            return httpx.Response(
+                200, json={"sha": "p1", "siblings": [{"rfilename": "train.parquet"}]}
+            )
+        if req.url.path == "/splits":
+            return httpx.Response(
+                200,
+                json={"splits": [{"dataset": "acme/pq", "config": "default", "split": "train"}]},
+            )
+        if req.url.path == "/rows":
+            q = parse_qs(req.url.query.decode())
+            offset = int(q["offset"][0])
+            rows = [{"row_idx": offset + i, "row": {"i": offset + i}} for i in range(100)]
+            return httpx.Response(
+                200,
+                json={"rows": rows, "num_rows_total": num_rows_total, "truncated": False},
+            )
+        return httpx.Response(404)
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    with caplog.at_level("WARNING", logger=dataset_hub.__name__):
+        res = dataset_hub.get_adapter("hf").download(
+            "acme/pq", tmp_path / f"pq_{num_rows_total}", dataset_hub.HubDownloadOptions()
+        )
+    assert meta_calls == 1
+    assert res["rows"] == 200
+    assert res["truncated"] is expected_truncated
+    if expected_truncated:
+        assert any("MAX_PARQUET_ROWS=200" in rec.message for rec in caplog.records)
+
+
+def test_parquet_download_rejects_explicit_revision_without_refetch(tmp_path: Path) -> None:
+    meta_calls = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal meta_calls
+        if req.url.path.startswith("/api/datasets/"):
+            meta_calls += 1
+            return httpx.Response(
+                200, json={"sha": "rev1", "siblings": [{"rfilename": "train.parquet"}]}
+            )
+        raise AssertionError(f"should not call {req.url}")
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    with pytest.raises(FtwError) as err:
+        dataset_hub.get_adapter("hf").download(
+            "acme/pq", tmp_path / "pq_rev", dataset_hub.HubDownloadOptions(revision="rev1")
+        )
+    assert err.value.code == EXIT_SOURCE
+    assert "revision" in err.value.message
+    assert meta_calls == 1
+
+
+def test_manifest_rejects_duplicate_rel_paths_for_both_sources(tmp_path: Path) -> None:
+    def ms_dup(req: httpx.Request) -> httpx.Response:
+        if req.url.path.endswith("/repo/files"):
+            return httpx.Response(
+                200,
+                json={
+                    "Code": 200,
+                    "Data": {
+                        "LatestRevision": "master",
+                        "Files": [{"Path": "data/a.jsonl"}, {"Path": "data/a.jsonl"}],
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(ms_dup)
+    with pytest.raises(FtwError) as ms_err:
+        dataset_hub.get_adapter("modelscope").download(
+            "qwen/dup", tmp_path / "ms_dup", dataset_hub.HubDownloadOptions()
+        )
+    assert ms_err.value.code == EXIT_SOURCE
+    assert "重复" in ms_err.value.message
+
+    def hf_dup(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/api/datasets/"):
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "rev1",
+                    "siblings": [{"rfilename": "a.jsonl"}, {"rfilename": "a.jsonl"}],
+                },
+            )
+        return httpx.Response(404)
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(hf_dup)
+    with pytest.raises(FtwError) as hf_err:
+        dataset_hub.get_adapter("hf").download(
+            "acme/dup", tmp_path / "hf_dup", dataset_hub.HubDownloadOptions()
+        )
+    assert hf_err.value.code == EXIT_SOURCE
+    assert "重复" in hf_err.value.message
+
+
+@pytest.mark.parametrize("bad_rev", [0, False, [], {}])
+def test_ms_manifest_rejects_falsy_non_string_revision(tmp_path: Path, bad_rev: Any) -> None:
+    def handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "Code": 200,
+                "Data": {"LatestRevision": bad_rev, "Files": [{"Path": "train.jsonl"}]},
+            },
+        )
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    with pytest.raises(FtwError) as err:
+        dataset_hub.get_adapter("modelscope").download(
+            "qwen/falsy", tmp_path / "ms_falsy", dataset_hub.HubDownloadOptions()
+        )
+    assert err.value.code == EXIT_CONFIG
+
+    def fallback_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "Code": 200,
+                "Data": {
+                    "LatestRevision": None,
+                    "Revision": bad_rev,
+                    "Files": [{"Path": "train.jsonl"}],
+                },
+            },
+        )
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(fallback_handler)
+    with pytest.raises(FtwError) as err2:
+        dataset_hub.get_adapter("modelscope").download(
+            "qwen/falsy2", tmp_path / "ms_falsy2", dataset_hub.HubDownloadOptions()
+        )
+    assert err2.value.code == EXIT_CONFIG
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_match"),
+    [
+        ("cc-by-nc", "cc-by-nc"),
+        ("cc-by-nc-sa-1.0", "cc-by-nc-sa-1.0"),
+        ("cc-by-nc-sa-2.0", "cc-by-nc-sa-2.0"),
+        ("cc-by-nc-sa-3.0", "cc-by-nc-sa-3.0"),
+        ("cc-by-nc-nd-1.0", "cc-by-nc-nd-1.0"),
+        ("cc-by-nc-nd-2.0", "cc-by-nc-nd-2.0"),
+        ("cc-by-nc-nd-3.0", "cc-by-nc-nd-3.0"),
+        ("MIT/CC-BY-NC", "cc-by-nc"),
+        ("MIT+CC-BY-NC-4.0", "cc-by-nc-4.0"),
+        ("MIT | GPL-3.0", "gpl-3.0"),
+        ("GPL-3.0+", "gpl-3.0"),
+    ],
+)
+def test_license_deny_completeness_and_extra_splitters(raw: str, expected_match: str) -> None:
+    denied, matches = dataset_hub.is_denied_license(raw)
+    assert denied is True
+    assert expected_match in matches
+
+
+def test_normalize_license_keeps_hyphenated_spdx_intact() -> None:
+    for raw, expected in (
+        ("BSD-3-Clause", ["bsd-3-clause"]),
+        ("Apache-2.0", ["apache-2.0"]),
+        ("CC-BY-4.0", ["cc-by-4.0"]),
+    ):
+        assert dataset_hub.normalize_license(raw) == expected
+        assert dataset_hub.is_denied_license(raw) == (False, [])
+
+
+@pytest.mark.parametrize("bad_splits", [{"bad": 1}, "train", 123, None])
+def test_hf_splits_non_list_raises_exit_source(tmp_path: Path, bad_splits: Any) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path.startswith("/api/datasets/"):
+            return httpx.Response(
+                200, json={"sha": "p1", "siblings": [{"rfilename": "train.parquet"}]}
+            )
+        if req.url.path == "/splits":
+            return httpx.Response(200, json={"splits": bad_splits})
+        return httpx.Response(404)
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    with pytest.raises(FtwError) as prev_err:
+        dataset_hub.get_adapter("hf").preview("acme/pq", dataset_hub.HubPreviewOptions())
+    assert prev_err.value.code == EXIT_SOURCE
+
+    with pytest.raises(FtwError) as dl_err:
+        dataset_hub.get_adapter("hf").download(
+            "acme/pq", tmp_path / "pq_bad_splits", dataset_hub.HubDownloadOptions()
+        )
+    assert dl_err.value.code == EXIT_SOURCE
+
+
+def test_csv_preview_wraps_csv_error_into_exit_source() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "datasets-server.huggingface.co":
+            return httpx.Response(404)
+        if req.url.path.startswith("/api/datasets/"):
+            return httpx.Response(
+                200, json={"sha": "r1", "siblings": [{"rfilename": "bad.csv"}]}
+            )
+        return httpx.Response(200, content=b"a,b\n" + b"x" * 200_000 + b",3\n")
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    with pytest.raises(FtwError) as err:
+        dataset_hub.get_adapter("hf").preview("acme/badcsv", dataset_hub.HubPreviewOptions())
+    assert err.value.code == EXIT_SOURCE
+    assert "CSV" in err.value.message
+
+
+def test_preview_rate_limit_attaches_scrubbed_detail_hint(tmp_path: Path) -> None:
+    ws = _make_workspace(tmp_path)
+    settings.update_settings(ws, settings.SettingsPatch(hub=settings.HubPatch(hf_token=HF_SECRET)))
+
+    def ds_429(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/splits":
+            return httpx.Response(429, text=f"slow down {HF_SECRET}")
+        return httpx.Response(404)
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(ds_429)
+    with pytest.raises(FtwError) as err1:
+        dataset_hub.get_adapter("hf").preview("acme/rl", dataset_hub.HubPreviewOptions(root=ws))
+    assert err1.value.code == EXIT_SOURCE
+    assert err1.value.hint and "slow down" in err1.value.hint
+    assert HF_SECRET not in err1.value.hint
+
+    def fr_429(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/splits":
+            return httpx.Response(
+                200,
+                json={"splits": [{"dataset": "acme/rl", "config": "default", "split": "train"}]},
+            )
+        return httpx.Response(429, text=f"quota hit {HF_SECRET}")
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(fr_429)
+    with pytest.raises(FtwError) as err2:
+        dataset_hub.get_adapter("hf").preview("acme/rl", dataset_hub.HubPreviewOptions(root=ws))
+    assert err2.value.code == EXIT_SOURCE
+    assert err2.value.hint and "quota hit" in err2.value.hint
+    assert HF_SECRET not in err2.value.hint
+
+    def raw_429(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "datasets-server.huggingface.co":
+            return httpx.Response(404)
+        if req.url.path.startswith("/api/datasets/"):
+            return httpx.Response(
+                200, json={"sha": "r1", "siblings": [{"rfilename": "data.jsonl"}]}
+            )
+        return httpx.Response(429, text=f"retry later {HF_SECRET}")
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(raw_429)
+    with pytest.raises(FtwError) as err3:
+        dataset_hub.get_adapter("hf").preview("acme/rl", dataset_hub.HubPreviewOptions(root=ws))
+    assert err3.value.code == EXIT_SOURCE
+    assert err3.value.hint and "retry later" in err3.value.hint
+    assert HF_SECRET not in err3.value.hint
+
+
+def test_stream_jsonl_preview_reads_multi_member_gzip() -> None:
+    part1 = gzip.compress(b'{"q":"m1","a":"1"}\n')
+    part2 = gzip.compress(b'{"q":"m2","a":"2"}\n{"q":"m3","a":"3"}')
+    payload = part1 + part2
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "datasets-server.huggingface.co":
+            return httpx.Response(404)
+        if req.url.path.startswith("/api/datasets/"):
+            return httpx.Response(
+                200, json={"sha": "r1", "siblings": [{"rfilename": "data.jsonl.gz"}]}
+            )
+        return httpx.Response(200, content=payload)
+
+    dataset_hub.HTTP_TRANSPORT = httpx.MockTransport(handler)
+    preview = dataset_hub.get_adapter("hf").preview(
+        "acme/gz", dataset_hub.HubPreviewOptions(limit=10)
+    )
+    assert preview["rows"] == [
+        {"q": "m1", "a": "1"},
+        {"q": "m2", "a": "2"},
+        {"q": "m3", "a": "3"},
+    ]
+    assert preview["truncated"] is False

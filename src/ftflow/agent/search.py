@@ -10,11 +10,13 @@
 - local：查询串即路径，体积本地可算（构造 collect.SourceSpec(type=local)）；
 - workspace：扫描各工程的 `datasets/source/manifest.yaml` + `sources.lock` +
   `reports/profile.json`（行数、许可现成）；
-- modelscope：经 `collect._collect_modelscope` 同款 CLI 通路检索。元数据
-  license/行数拿不到时候选标 `unknown` 并 `requires_confirm=true`——开放问题 #6
-  的裁决是「unknown 强确认，不过滤」（ADR-0018 附带裁决）。
-- HuggingFace：只留接口位，未验证（目标机连不上 huggingface.co）；下载通路
-  以 ModelScope 镜像优先，本模块不发起任何 HF 请求。
+- modelscope：经 `dataset_hub.ModelScopeDatasetAdapter`（REST 通路）检索
+  （支持 `modelscope_resolver` 测试注入）。元数据 license/行数拿不到时候选标
+  `unknown` 并 `requires_confirm=true`——开放问题 #6 的裁决是「unknown 强确认，
+  不过滤」（ADR-0018 附带裁决）。
+- hf：经 `dataset_hub.HuggingFaceDatasetAdapter`（REST 通路）检索；统一复用
+  `dataset_hub` 归一化许可证守卫，deny 排除并计数，unknown 保留并强确认。
+  `SEARCH_SOURCES` 仅接受 `hf`（不接受 `huggingface`）。
 
 评分四维加权（02-data §3）：任务匹配度（关键词重合）> 许可证 > 规模 > 质量信号；
 deny 清单直接排除（并计数），unknown 保留但要求确认。
@@ -136,6 +138,7 @@ def _score_license(license_name: Any, license_allow: list[str] | None) -> tuple[
     denied, _matched = is_denied_license(license_name)
     if denied:
         return 0.0, False
+    has_unknown = LICENSE_UNKNOWN in tokens
     known = [token for token in tokens if token != LICENSE_UNKNOWN]
     if not known:
         return 0.5, True
@@ -144,10 +147,10 @@ def _score_license(license_name: Any, license_allow: list[str] | None) -> tuple[
         for item in license_allow:
             allowed.update(normalize_license(item))
         if not all(token in allowed for token in known):
-            return 0.3, False
+            return 0.3, has_unknown
     if all(token in LICENSE_ALLOW for token in known):
-        return 1.0, False
-    return 0.6, False
+        return 1.0, has_unknown
+    return 0.6, has_unknown
 
 
 def _score_scale(candidate: dict[str, Any]) -> float:
@@ -291,7 +294,7 @@ def search_workspace(root: Path) -> list[dict[str, Any]]:
                     f"_{_sanitize_collect_id(source_id, 's')}",
                     "path": str(source_path),
                     "external": not source_path.is_relative_to(workspace),
-                    "license": str(entry.get("license") or LICENSE_UNKNOWN),
+                    "license": format_license(entry.get("license")),
                     "est_bytes": (
                         entry["bytes"] if isinstance(entry.get("bytes"), int) else None
                     ),
