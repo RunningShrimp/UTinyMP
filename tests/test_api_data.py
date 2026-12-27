@@ -942,7 +942,8 @@ def test_hub_import_decompresses_jsonl_gz_and_rejects_unsupported(
 
 
 @pytest.mark.parametrize(
-    "rel_target", ["datasets/source/raw.jsonl", "project.yaml", "reports/profile.json"]
+    "rel_target",
+    ["datasets/source/raw.jsonl", "project.yaml", "project.yaml.tmp", "reports/profile.json"],
 )
 def test_hub_import_rejects_project_target_symlinks_and_releases_key(
     demo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rel_target: str
@@ -967,6 +968,8 @@ def test_hub_import_rejects_project_target_symlinks_and_releases_key(
     rejected = client.post(url, headers=headers, json=body)
     assert rejected.status_code == 422
     assert outside.read_bytes() == before_outside
+    if rel_target != "project.yaml":
+        assert not (demo / "project.yaml").is_symlink()
 
     target.unlink()
     if backup is not None:

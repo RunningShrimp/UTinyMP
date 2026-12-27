@@ -965,3 +965,70 @@ def test_spec_from_entry_rejects_non_string_dataset_id(kind: str) -> None:
     with pytest.raises(FtwError) as caught:
         collect._spec_from_entry({"id": "bad_type", "type": kind, "dataset_id": 123})
     assert caught.value.code == EXIT_CONFIG
+
+
+@pytest.mark.parametrize("with_datasets_subdir", [False, True])
+def test_cache_rejects_symlinked_workspace_cache_ancestor(
+    tmp_path: Path, with_datasets_subdir: bool
+) -> None:
+    """<workspace>/cache 为指向外部目录的软链时，读写均跳过且不创建/读取/删除外部文件。"""
+    import hashlib
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    key = "abcdef0123456789"
+    cache_dir = workspace / "cache" / "datasets" / key
+    outside_entry = outside / "datasets" / key
+    existing_data = b'{"cached": true}\n'
+    if with_datasets_subdir:
+        outside_entry.mkdir(parents=True)
+        (outside_entry / "data.jsonl").write_bytes(existing_data)
+        digest = hashlib.sha256(existing_data).hexdigest()
+        (outside_entry / collect.CACHE_INDEX).write_text(
+            json.dumps({"files": {"data.jsonl": digest}}), encoding="utf-8"
+        )
+    (workspace / "cache").symlink_to(outside, target_is_directory=True)
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "fresh.jsonl").write_text('{"new": 1}\n', encoding="utf-8")
+
+    collect._write_cache(cache_dir, target, boundary=workspace)
+    assert collect._read_cache(cache_dir, boundary=workspace) is None
+    if with_datasets_subdir:
+        assert not (outside_entry / "fresh.jsonl").exists()
+        assert (outside_entry / "data.jsonl").read_bytes() == existing_data
+        (outside_entry / collect.CACHE_INDEX).write_text("{corrupt", encoding="utf-8")
+        assert collect._read_cache(cache_dir, boundary=workspace) is None
+        assert (outside_entry / "data.jsonl").read_bytes() == existing_data
+        assert (outside_entry / collect.CACHE_INDEX).read_text(encoding="utf-8") == "{corrupt"
+    else:
+        assert list(outside.iterdir()) == []
+
+
+def test_collect_hf_clears_stale_target_before_download(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_collect_hf 调用 adapter.download 前清空旧 target，防止遗留过期文件。"""
+    from ftflow.agent import dataset_hub
+
+    spec = collect.SourceSpec(
+        id="hf_clean", type="hf", origin="owner/clean", dataset_id="owner/clean", license="MIT"
+    )
+    target = demo / collect.SOURCE_DIR / "hf_clean"
+    target.mkdir(parents=True)
+    stale = target / "stale.jsonl"
+    stale.write_text("old", encoding="utf-8")
+
+    class _CleanHfAdapter:
+        def download(self, dataset_id: str, dest: Path, options: Any) -> dict[str, Any]:
+            assert not (dest / "stale.jsonl").exists()
+            dest.mkdir(parents=True, exist_ok=True)
+            (dest / "fresh.jsonl").write_text('{"ok": true}\n', encoding="utf-8")
+            return {"license": "MIT"}
+
+    monkeypatch.setattr(dataset_hub, "get_adapter", lambda sid: _CleanHfAdapter())
+    collect._collect_hf(spec, target, 1024, demo)
+    assert not stale.exists()
+    assert (target / "fresh.jsonl").is_file()

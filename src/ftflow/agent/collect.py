@@ -685,9 +685,23 @@ def _drop_corrupt_cache(cache_dir: Path) -> None:
         shutil.rmtree(cache_dir, ignore_errors=True)
 
 
-def _read_cache(cache_dir: Path | None) -> list[str] | None:
+def _check_cache_root(cache_dir: Path, boundary: Path | None) -> bool:
+    """校验 cache_dir 到 boundary（或父目录）的路径链无符号链接且不越界。"""
+    if cache_dir.is_symlink():
+        return False
+    root = cache_dir.parent if boundary is None else boundary
+    if boundary is None and root.is_symlink():
+        return False
+    try:
+        paths.assert_no_symlink_chain(cache_dir, root)
+    except FtwError:
+        return False
+    return True
+
+
+def _read_cache(cache_dir: Path | None, *, boundary: Path | None = None) -> list[str] | None:
     """读缓存清单：拒符号链接与穿越路径，摘要全过才命中；损坏则清缓存按未命中处理。"""
-    if cache_dir is None or cache_dir.is_symlink():
+    if cache_dir is None or not _check_cache_root(cache_dir, boundary):
         return None
     index_path = cache_dir / CACHE_INDEX
     try:
@@ -723,14 +737,17 @@ def _read_cache(cache_dir: Path | None) -> list[str] | None:
 
 
 def _validate_cache_destinations(
-    cache_dir: Path, target: Path, source_files: list[Path]
+    cache_dir: Path,
+    target: Path,
+    source_files: list[Path],
+    *,
+    boundary: Path | None = None,
 ) -> list[tuple[Path, str, Path]] | None:
-    """校验 cache_dir、父目录链、index 与每个目标路径均无符号链接；失败则跳过写缓存。"""
-    if cache_dir.is_symlink():
-        logger.warning("缓存目录为符号链接，跳过回填：%s", cache_dir)
+    """校验 cache_dir、祖先链、index 与每个目标路径均无符号链接；失败则跳过写缓存。"""
+    if not _check_cache_root(cache_dir, boundary):
+        logger.warning("缓存目录含符号链接或越界，跳过回填：%s", cache_dir)
         return None
     try:
-        paths.assert_no_symlink_chain(cache_dir, cache_dir.parent)
         paths.assert_no_symlink_chain(cache_dir / CACHE_INDEX, cache_dir)
         planned: list[tuple[Path, str, Path]] = []
         for path in sorted(source_files):
@@ -744,7 +761,9 @@ def _validate_cache_destinations(
     return planned
 
 
-def _write_cache(cache_dir: Path | None, target: Path) -> None:
+def _write_cache(
+    cache_dir: Path | None, target: Path, *, boundary: Path | None = None
+) -> None:
     """回填缓存：target 含软链则清理并抛 EXIT_CONFIG；缓存侧含软链则记告警跳过且不跟随。"""
     if cache_dir is None:
         return
@@ -755,7 +774,7 @@ def _write_cache(cache_dir: Path | None, target: Path) -> None:
         raise
     if not source_files:
         return
-    planned = _validate_cache_destinations(cache_dir, target, source_files)
+    planned = _validate_cache_destinations(cache_dir, target, source_files, boundary=boundary)
     if planned is None:
         return
     files: dict[str, str] = {}
@@ -787,8 +806,9 @@ def _copy_from_cache(cache_dir: Path, target: Path, cached: list[str], spec: Sou
 
 
 def _collect_hf(spec: SourceSpec, target: Path, limit: int, project_dir: Path) -> None:
-    """HuggingFace 来源：下载后复核上游许可证、符号链接与体积上限。"""
+    """HuggingFace 来源：下载前清旧目录，下载后复核上游许可证、符号链接与体积上限。"""
     adapter = dataset_hub.get_adapter("hf")
+    _remove_target(target)
     dl_meta = adapter.download(
         spec.dataset_id,
         target,
@@ -811,9 +831,10 @@ def _collect_one(
     project_dir: Path, spec: SourceSpec, *, limit: int = SIZE_LIMIT_BYTES
 ) -> tuple[dict[str, Any], bool]:
     """收一个来源并登记：落到 datasets/source/<id>/，回 (锁表条目, cache_hit)。"""
+    ws_root = workspace_root(project_dir)
     target = project_dir / SOURCE_DIR / spec.id
     cache_dir = _cache_dir(project_dir, spec)
-    cached = _read_cache(cache_dir)
+    cached = _read_cache(cache_dir, boundary=ws_root)
     cache_hit = cached is not None
     if cached is not None and cache_dir is not None:
         _copy_from_cache(cache_dir, target, cached, spec)
@@ -824,11 +845,12 @@ def _collect_one(
     elif spec.type == "hf":
         _collect_hf(spec, target, limit, project_dir)
     elif spec.type == "modelscope":
-        _collect_modelscope(spec, target, limit=limit, root=workspace_root(project_dir))
+        _collect_modelscope(spec, target, limit=limit, root=ws_root)
     else:
         raise FtwError(f"来源类型不支持：{spec.type}", code=EXIT_CONFIG)
     if not cache_hit and spec.type != "local":
-        _write_cache(cache_dir, target)  # 下载型来源成功后回填缓存；本地来源不缓存
+        # 下载型来源成功后回填缓存；本地来源不缓存
+        _write_cache(cache_dir, target, boundary=ws_root)
     files = _file_entries(target, project_dir)
     if not files:
         raise FtwError(f"来源 {spec.id} 没收集到任何文件", code=EXIT_SOURCE)

@@ -1042,6 +1042,7 @@ def _precheck_hub_phase1_paths(root: Path, proj_dir: Path, name: str) -> None:
         source_dir / importer.LOCK_FILE,
         source_dir / importer.REPORT,
         proj_dir / importer.PROJECT_YAML,
+        proj_dir / f"{importer.PROJECT_YAML}.tmp",
         proj_dir / "reports",
         proj_dir / profile.PROFILE_PATH,
         proj_dir / profile.GENERATION_PATH,
