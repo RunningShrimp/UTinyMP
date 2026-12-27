@@ -145,12 +145,14 @@ function collectCssClasses(cssClean, prefix) {
   return new Set([...cssClean.matchAll(new RegExp(`\\.(${prefix}-[a-z0-9-]+)`, "g"))].map((m) => m[1]));
 }
 
+const NON_CLASS_TOKENS = new Set(["hub-import-modal-title"]);
+
 function collectUsedClasses(strippedSrc, prefix) {
   const re = new RegExp(`\\b${prefix}-[a-z0-9-]+`, "g");
   return new Set(
-    [...strippedSrc.matchAll(/\bclassName=(?:"([^"]+)"|\{[^}]*\})/g)]
-      .flatMap((m) => (m[1] ?? m[0]).match(re) ?? [])
-      .filter((name) => !name.endsWith("-")),
+    (strippedSrc.match(re) ?? []).filter(
+      (name) => !name.endsWith("-") && !NON_CLASS_TOKENS.has(name),
+    ),
   );
 }
 
@@ -349,6 +351,8 @@ for (const anchor of [
   "rebuilt",
   "leakage",
   "rebuild_error",
+  "shouldResetIdempotencyKey",
+  "hasOwnProperty.call",
 ]) {
   assert.ok(hubStripped.includes(anchor), `PublicDatasetPanel.tsx 缺少关键锚点：${anchor}`);
 }

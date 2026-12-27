@@ -14,7 +14,12 @@ import {
   type DatasetSearchSource,
   type LeakageReport,
 } from "../lib/api";
-import { formatBytes, hubSourceLabel, isLicenseDeniedClient } from "../lib/m2b_helpers";
+import {
+  formatBytes,
+  hubSourceLabel,
+  isLicenseDeniedClient,
+  normalizeLicenseClient,
+} from "../lib/m2b_helpers";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import {
   AlertTriangleIcon,
@@ -91,7 +96,7 @@ type CandidateCardProps = {
   importing: boolean;
   copyFeedback: CopyFeedback | null;
   onCopy: (key: string, text: string) => void;
-  onPreview: (source: DatasetSearchSource, datasetId: string) => void;
+  onPreview: (source: DatasetSearchSource, datasetId: string, cardKey: string) => void;
   onOpenImport: (target: ImportModalTarget) => void;
 };
 
@@ -104,7 +109,7 @@ type SearchResultsProps = {
   importing: boolean;
   copyFeedback: CopyFeedback | null;
   onCopy: (key: string, text: string) => void;
-  onPreview: (source: DatasetSearchSource, datasetId: string) => void;
+  onPreview: (source: DatasetSearchSource, datasetId: string, cardKey: string) => void;
   onOpenImport: (target: ImportModalTarget) => void;
 };
 
@@ -122,6 +127,7 @@ type ImportModalProps = {
 const DEFAULT_HUB_SOURCE: DatasetSearchSource = "modelscope";
 const PREVIEW_ROW_LIMIT = 20;
 const CELL_MAX_CHARS = 160;
+const CELL_TITLE_MAX_CHARS = 500;
 const COPY_FEEDBACK_MS = 2000;
 const EMPTY_IMPORT_OPTIONS: ImportOptionsDraft = { config: "", split: "", revision: "" };
 
@@ -165,9 +171,26 @@ function pickDefaultSource(adapters: DatasetHubAdapterInfo[]): DatasetSearchSour
   return fallback && isSearchSource(fallback.id) ? fallback.id : null;
 }
 
+function resolveActiveSource(
+  prev: DatasetSearchSource | null,
+  list: DatasetHubAdapterInfo[],
+  next: DatasetSearchSource | null,
+): DatasetSearchSource | null {
+  if (prev && list.some((item) => item.id === prev && isSelectableAdapter(item))) return prev;
+  return next;
+}
+
 function getCandidateDatasetId(candidate: DatasetSearchCandidate): string {
   const preferred = candidate.dataset_id?.trim();
   return preferred || candidate.name.trim() || candidate.id;
+}
+
+function getCandidateCardKey(
+  source: DatasetSearchSource,
+  candidate: DatasetSearchCandidate,
+  datasetId: string,
+): string {
+  return `${source}:${candidate.id.trim() || datasetId}`;
 }
 
 function resolveCandidateSource(
@@ -181,7 +204,17 @@ function formatLicense(license: string): string {
   return license.trim() || "unknown";
 }
 
-function formatCell(value: unknown): { display: string; full: string } {
+function licenseBadgeTone(license: string, denied: boolean): string {
+  if (denied) return "bad";
+  if (normalizeLicenseClient(license).includes("unknown")) return "";
+  return "ok-soft";
+}
+
+function normalizeLicenses(licenses: string[]): string[] {
+  return [...new Set(licenses)].sort();
+}
+
+function formatCell(value: unknown): { display: string; title: string } {
   let full = "-";
   if (typeof value === "string") full = value;
   else if (value !== null && value !== undefined) {
@@ -196,7 +229,9 @@ function formatCell(value: unknown): { display: string; full: string } {
     }
   }
   const display = full.length > CELL_MAX_CHARS ? `${full.slice(0, CELL_MAX_CHARS)}…` : full;
-  return { display, full };
+  const title =
+    full.length > CELL_TITLE_MAX_CHARS ? `${full.slice(0, CELL_TITLE_MAX_CHARS - 1)}…` : full;
+  return { display, title };
 }
 
 function resolveScopedKey(ref: RefObject<ScopedKey | null>, fingerprint: string): string {
@@ -211,7 +246,7 @@ function buildSearchFingerprint(
   query: string,
   licenses: string[],
 ): string {
-  return JSON.stringify({ source, query: query.trim(), license_allow: [...new Set(licenses)].sort() });
+  return JSON.stringify({ source, query: query.trim(), license_allow: normalizeLicenses(licenses) });
 }
 
 function buildImportFingerprint(target: ImportModalTarget, options: ImportOptionsDraft): string {
@@ -317,7 +352,7 @@ function useClipboardFeedback(mountedRef: RefObject<boolean>) {
 function useAdapterLoader(
   token: string,
   refs: PanelRefs,
-  onDefaultSource: (next: DatasetSearchSource | null) => void,
+  onDefaultSource: (next: DatasetSearchSource | null, list: DatasetHubAdapterInfo[]) => void,
 ) {
   const onDefaultRef = useRef(onDefaultSource);
   const [adapters, setAdapters] = useState<DatasetHubAdapterInfo[]>([]);
@@ -334,7 +369,7 @@ function useAdapterLoader(
       const list = await fetchDatasetHubAdapters(token);
       if (!refs.mountedRef.current || refs.adapterEpochRef.current !== epoch) return;
       setAdapters(list);
-      onDefaultRef.current(pickDefaultSource(list));
+      onDefaultRef.current(pickDefaultSource(list), list);
     } catch (caught) {
       if (refs.adapterEpochRef.current === epoch) {
         forwardAuthError(caught, refs.onAuthErrorRef.current);
@@ -374,14 +409,18 @@ function useSearchAction(params: SearchParams) {
     if (!activeSource || !trimmed || refs.busyRef.current.search) return;
     refs.busyRef.current.search = true;
     const epoch = (refs.searchEpochRef.current += 1);
-    const key = resolveScopedKey(refs.searchKeyRef, buildSearchFingerprint(activeSource, trimmed, selectedLicenses));
+    const normalizedLicenses = normalizeLicenses(selectedLicenses);
+    const key = resolveScopedKey(
+      refs.searchKeyRef,
+      buildSearchFingerprint(activeSource, trimmed, normalizedLicenses),
+    );
     setSearching(true);
     setSearchError(null);
     try {
       const next = await searchDatasets(name, token, {
         query: trimmed,
         source: activeSource,
-        license_allow: selectedLicenses.length > 0 ? selectedLicenses : undefined,
+        license_allow: normalizedLicenses.length > 0 ? normalizedLicenses : undefined,
         idempotencyKey: key,
       });
       if (!refs.mountedRef.current || refs.searchEpochRef.current !== epoch) return;
@@ -415,9 +454,9 @@ function usePreviewAction(name: string, token: string, refs: PanelRefs) {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<unknown>(null);
 
-  const loadPreview = useCallback(async (source: DatasetSearchSource, datasetId: string) => {
+  const loadPreview = useCallback(async (source: DatasetSearchSource, datasetId: string, cardKey?: string) => {
     const epoch = (refs.previewEpochRef.current += 1);
-    setPreviewKey(`${source}:${datasetId}`);
+    setPreviewKey(cardKey ?? `${source}:${datasetId}`);
     setPreviewLoading(true);
     setPreviewError(null);
     setPreview(null);
@@ -593,7 +632,7 @@ function SearchFormSection(props: SearchFormProps) {
           aria-label="公开数据集检索关键词"
           onChange={(ev) => props.onQueryChange(ev.target.value)}
           onKeyDown={(ev) => {
-            if (ev.key === "Enter" && !disabled) {
+            if (ev.key === "Enter" && !ev.nativeEvent.isComposing && !disabled) {
               ev.preventDefault();
               props.onSearch();
             }
@@ -650,6 +689,7 @@ function CandidateHeader(props: {
   copyFeedback: CopyFeedback | null;
   onCopy: (key: string, text: string) => void;
 }) {
+  const tone = licenseBadgeTone(props.license, props.denied);
   return (
     <div className="hub-candidate-head">
       <div className="hub-candidate-id-row">
@@ -660,7 +700,7 @@ function CandidateHeader(props: {
         <CopyFeedbackText feedback={props.copyFeedback} targetKey={props.idCopyKey} />
       </div>
       <div className="hub-candidate-badges">
-        <span className={`badge${props.denied ? " bad" : " ok-soft"}`}>{props.license}</span>
+        <span className={tone ? `badge ${tone}` : "badge"}>{props.license}</span>
         {props.requiresConfirm ? <span className="badge warn">需确认</span> : null}
         <span className="chip">{hubSourceLabel(props.source)}</span>
       </div>
@@ -693,7 +733,7 @@ function CandidateCard(props: CandidateCardProps) {
   const clientDenied = isLicenseDeniedClient(candidate.license);
   const previewMatch = preview !== null && preview.source === source && preview.dataset_id === datasetId;
   const previewDenied = isDeniedByPreview(preview, source, datasetId);
-  const cardKey = `${source}:${datasetId}`;
+  const cardKey = getCandidateCardKey(source, candidate, datasetId);
   const modalLicense = previewMatch && preview ? formatLicense(preview.license) : license;
 
   return (
@@ -725,7 +765,7 @@ function CandidateCard(props: CandidateCardProps) {
       <CandidateActions
         previewBusy={previewLoadingKey === cardKey}
         importDisabled={clientDenied || previewDenied || importing}
-        onPreview={() => props.onPreview(source, datasetId)}
+        onPreview={() => props.onPreview(source, datasetId, cardKey)}
         onOpenImport={() => props.onOpenImport({ source, datasetId, license: modalLicense })}
       />
     </article>
@@ -747,8 +787,9 @@ function PreviewTable(props: { preview: DatasetHubPreviewResult }) {
           {preview.rows.slice(0, PREVIEW_ROW_LIMIT).map((row, rowIdx) => (
             <tr key={rowIdx}>
               {preview.columns.map((col) => {
-                const cell = formatCell(row[col]);
-                return <td key={col} title={cell.full}>{cell.display}</td>;
+                const value = Object.prototype.hasOwnProperty.call(row, col) ? row[col] : undefined;
+                const cell = formatCell(value);
+                return <td key={col} title={cell.title}>{cell.display}</td>;
               })}
             </tr>
           ))}
@@ -768,6 +809,7 @@ function PreviewSection(props: {
   const reasons = preview?.denied_reasons.length
     ? preview.denied_reasons.join("；")
     : "命中禁止许可证策略";
+  const licenseTone = preview ? licenseBadgeTone(preview.license, preview.license_denied) : "";
   return (
     <div className="hub-preview-card" aria-label="公开数据集预览">
       <div className="hub-section-head">
@@ -775,7 +817,7 @@ function PreviewSection(props: {
         {preview ? (
           <div className="hub-candidate-badges">
             <code className="hub-inline-code">{preview.dataset_id}</code>
-            <span className={`badge${preview.license_denied ? " bad" : " ok-soft"}`}>
+            <span className={licenseTone ? `badge ${licenseTone}` : "badge"}>
               {formatLicense(preview.license)}
             </span>
             <span className="chip">{preview.row_count} 行</span>
@@ -831,13 +873,15 @@ function ImportSummaryNotices(props: { result: DatasetHubImportResult }) {
 
 function ImportSummaryCard(props: { result: DatasetHubImportResult }) {
   const { result } = props;
+  const license = formatLicense(result.license);
+  const licenseTone = licenseBadgeTone(license, isLicenseDeniedClient(result.license));
   return (
     <div className="hub-summary-card" role="status">
       <div className="hub-section-head">
         <div className="hub-title">
           <CheckCircleIcon size={14} />
           <strong>导入完成：{result.dataset_id}</strong>
-          <span className="badge ok-soft">{formatLicense(result.license)}</span>
+          <span className={licenseTone ? `badge ${licenseTone}` : "badge"}>{license}</span>
           {result.replayed ? <span className="chip">幂等重放</span> : null}
         </div>
         <span className="chip">{hubSourceLabel(result.source)}</span>
@@ -961,9 +1005,10 @@ function SearchResultsSection(props: SearchResultsProps) {
         <div className="hub-candidate-list">
           {result.candidates.map((candidate) => {
             const source = resolveCandidateSource(candidate, fallbackSource ?? DEFAULT_HUB_SOURCE);
+            const cardKey = getCandidateCardKey(source, candidate, getCandidateDatasetId(candidate));
             return (
               <CandidateCard
-                key={`${source}:${candidate.id}`}
+                key={cardKey}
                 candidate={candidate}
                 source={source}
                 preview={props.preview}
@@ -990,8 +1035,8 @@ function useHubController(props: PublicDatasetPanelProps) {
   const [modalTarget, setModalTarget] = useState<ImportModalTarget | null>(null);
   const [importOptions, setImportOptions] = useState<ImportOptionsDraft>(EMPTY_IMPORT_OPTIONS);
   const clipboard = useClipboardFeedback(refs.mountedRef);
-  const handleDefaultSource = useCallback((next: DatasetSearchSource | null) => {
-    setActiveSource((prev) => prev ?? next);
+  const handleDefaultSource = useCallback((next: DatasetSearchSource | null, list: DatasetHubAdapterInfo[]) => {
+    setActiveSource((prev) => resolveActiveSource(prev, list, next));
   }, []);
   const adapterState = useAdapterLoader(props.token, refs, handleDefaultSource);
   const searchState = useSearchAction({
@@ -1007,7 +1052,9 @@ function useHubController(props: PublicDatasetPanelProps) {
   }, [searchState.resetSearch, previewState.resetPreview]);
 
   const toggleLicense = useCallback((lic: string) => {
-    setSelectedLicenses((prev) => (prev.includes(lic) ? prev.filter((item) => item !== lic) : [...prev, lic]));
+    setSelectedLicenses((prev) =>
+      normalizeLicenses(prev.includes(lic) ? prev.filter((item) => item !== lic) : [...prev, lic]),
+    );
   }, []);
 
   const openImportModal = useCallback((target: ImportModalTarget) => {
@@ -1063,7 +1110,7 @@ function HubPanelBody(props: { ctrl: ReturnType<typeof useHubController> }) {
         importing={ctrl.importState.importing}
         copyFeedback={ctrl.clipboard.feedback}
         onCopy={(key, text) => void ctrl.clipboard.copyText(key, text)}
-        onPreview={(source, id) => void ctrl.previewState.loadPreview(source, id)}
+        onPreview={(source, id, cardKey) => void ctrl.previewState.loadPreview(source, id, cardKey)}
         onOpenImport={ctrl.openImportModal}
       />
       <PreviewSection
