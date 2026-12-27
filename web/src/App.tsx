@@ -2,12 +2,13 @@ import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { AutoPipelineBar } from "./components/AutoPipelineBar";
 import { DataLabPanel } from "./components/DataLabPanel";
 import { DataReports } from "./components/DataReports";
+import { DevExportCard } from "./components/DevExportCard";
 import { DoctorPanel } from "./components/DoctorPanel";
+import { ExportDeployPanel } from "./components/ExportDeployPanel";
 import { FriendlyErrorBanner } from "./components/FriendlyErrorBanner";
 import { HomeView } from "./components/HomeView";
 import {
   CheckCircleIcon,
-  DownloadIcon,
   PlusIcon,
   XCircleIcon,
 } from "./components/Icons";
@@ -741,6 +742,25 @@ export default function App() {
       }
     },
     [selected, token],
+  );
+
+  const handleExportJobStarted = useCallback(
+    (job: Job) => {
+      const name = selectedRef.current;
+      if (!name || (job.project && job.project !== name)) return;
+      setNotice(`模型导出任务已提交后台执行（${job.id}，${jobStatusLabel(job.status)}）。`);
+      setJobsTick((tick) => tick + 1);
+      if (!isActiveJob(job)) {
+        setDetailTick((tick) => tick + 1);
+      }
+      void reloadJobs(name).catch((caught: unknown) => {
+        if (caught instanceof ApiError && caught.status === 401) {
+          recordError(caught);
+        }
+        // 常规轮询会接管后续刷新
+      });
+    },
+    [reloadJobs, recordError],
   );
 
   const handlePlaygroundStatusChange = useCallback(
@@ -1630,34 +1650,14 @@ export default function App() {
 
   function renderExportStepCard(projectName: string, simpleMode: boolean) {
     return (
-      <section className="card">
-        <div className="export-card-head">
-          <DownloadIcon size={16} />
-          <h3>导出独立工程与可用模型</h3>
-        </div>
-        <p className="muted">
-          当前版本（M1-B）已支持通过命令行校验独立训练工程与导出模型权重；Web 一键 GGUF / Ollama 导出将在后续版本（M1-E）开放。
-        </p>
-        <div className="export-cli-list">
-          <div className="export-cli-item">
-            <span className="small muted">1. 验收工程可脱离平台独立运行（G1–G5）</span>
-            <code className="cli">ftflow verify {projectName} --standalone</code>
-          </div>
-          <div className="export-cli-item">
-            <span className="small muted">2. 导出精简训练工程代码包（不含大体积数据与权重）</span>
-            <code className="cli">ftflow export {projectName} --to &lt;dir&gt;</code>
-          </div>
-          <div className="export-cli-item">
-            <span className="small muted">3. 导出合并权重 / GGUF / Ollama 模型</span>
-            <code className="cli">ftflow model export {projectName} --format merged</code>
-          </div>
-        </div>
-        <p className="banner export-note small">
-          {simpleMode
-            ? "提示：导出前可先在侧栏工程管理（滑块图标）中查看磁盘分布或清理多余历史 checkpoint；如需在浏览器中立即试聊对比，请回到第 4 步「评测验证」。"
-            : "提示：导出前可先在侧栏工程管理（滑块图标）中查看磁盘分布或清理多余历史 checkpoint；如需在浏览器中立即试聊对比，请使用上方「在线试聊」面板。"}
-        </p>
-      </section>
+      <ExportDeployPanel
+        name={projectName}
+        token={token}
+        simpleMode={simpleMode}
+        onExportJobStarted={handleExportJobStarted}
+        onOpenLog={handleOpenLog}
+        onAuthError={handleChildAuthError}
+      />
     );
   }
 
@@ -1816,6 +1816,7 @@ export default function App() {
                 tick={detailTick}
                 simpleMode={true}
                 view="data"
+                onAuthError={handleChildAuthError}
               />
               <DataLabPanel
                 name={summary.name}
@@ -1911,12 +1912,15 @@ export default function App() {
                 simpleMode={true}
                 view="eval"
                 onEvalStarted={handleEvalStarted}
+                onAuthError={handleChildAuthError}
               />
               <PlaygroundPanel
                 name={summary.name}
                 token={token}
                 simpleMode={true}
                 onStatusChange={handlePlaygroundStatusChange}
+                onOpenLog={handleOpenLog}
+                onAuthError={handleChildAuthError}
               />
             </div>
 
@@ -1960,6 +1964,11 @@ export default function App() {
                   {renderRemoteTargetsCard()}
                   {renderPipelineCard()}
                   {renderDistillCard(summary.name)}
+                  <DevExportCard
+                    name={summary.name}
+                    token={token}
+                    onAuthError={handleChildAuthError}
+                  />
                   <ProjectCodePage
                     token={token}
                     name={summary.name}
@@ -2079,6 +2088,7 @@ export default function App() {
                 token={token}
                 tick={detailTick}
                 onEvalStarted={handleEvalStarted}
+                onAuthError={handleChildAuthError}
               />
             </div>
             <PlaygroundPanel
@@ -2086,8 +2096,15 @@ export default function App() {
               token={token}
               simpleMode={false}
               onStatusChange={handlePlaygroundStatusChange}
+              onOpenLog={handleOpenLog}
+              onAuthError={handleChildAuthError}
             />
             {renderExportStepCard(summary.name, false)}
+            <DevExportCard
+              name={summary.name}
+              token={token}
+              onAuthError={handleChildAuthError}
+            />
             {renderDistillCard(summary.name)}
             {renderSpecValidationCard()}
             {renderJobsCard(summary.name, false)}
@@ -2119,6 +2136,8 @@ export default function App() {
           token={token}
           simpleMode={isSimple}
           onStatusChange={handlePlaygroundStatusChange}
+          onOpenLog={handleOpenLog}
+          onAuthError={handleChildAuthError}
         />
       </>
     );

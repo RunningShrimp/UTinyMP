@@ -374,7 +374,7 @@ const appSrc = readWeb("src/App.tsx");
 assert.ok(appSrc.includes('useState<ActiveView>("home")'), "App.tsx 默认初始视图应为 home");
 assert.ok(appSrc.includes("Promise.allSettled(["), "App.tsx refresh 应独立处理 /api/health 避免 401 误标未连接");
 assert.ok(appSrc.includes("runningJobsCount={runningJobsCount}"), "App.tsx 应向 DoctorPanel 传入 runningJobsCount");
-assert.ok(appSrc.includes("M1-E"), "App.tsx 第 5 步应如实标注 M1-E 后续开放一键导出");
+assert.ok(appSrc.includes("<ExportDeployPanel"), "App.tsx 第 5 步应挂载 ExportDeployPanel");
 assert.equal(/[✓✗]/.test(appSrc), false, "App.tsx 不得保留裸 ✓/✗ 字符");
 
 const stepPositions = [
