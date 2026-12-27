@@ -202,7 +202,7 @@ export type TaskBrief = {
 export type Spec = {
   apiVersion: string;
   metadata: { name: string; display_name?: string | null; version: string; goal: string | null };
-  model: { id: string };
+  model: { id: string; source?: string };
   training: TrainingSpec;
   data: { pipeline: PipelineStep[] };
   evaluation: { metrics: string[] } | null;
@@ -328,7 +328,10 @@ function parseSpec(value: unknown): Spec | null {
       version: readString(metadata, "version") ?? "",
       goal: readString(metadata, "goal"),
     },
-    model: { id: readString(model, "id") ?? "" },
+    model: {
+      id: readString(model, "id") ?? "",
+      ...(readString(model, "source") ? { source: readString(model, "source") ?? undefined } : {}),
+    },
     training: {
       steps,
       hyperparameters: readObject(training, "hyperparameters"),

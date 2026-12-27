@@ -107,7 +107,7 @@ export function HomeView({
           </span>
           <span className="home-card-title">我有数据，直接微调</span>
           <span className="home-card-desc">
-            拖入本地 CSV、JSON 或 JSONL 数据文件，可视化映射提问与回答列，自动生成工程骨架并衔接防泄漏体检与推荐配置。
+            拖入本地 Excel（.xlsx）、CSV、JSON 或 JSONL 数据文件，可视化映射提问与回答列，自动生成工程骨架并衔接防泄漏体检与推荐配置。
           </span>
           <span className="home-card-cta">
             新建任务并上传数据 <ArrowRightIcon size={14} />

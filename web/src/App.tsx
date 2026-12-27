@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { DataLabPanel } from "./components/DataLabPanel";
 import { DataReports } from "./components/DataReports";
 import { DoctorPanel } from "./components/DoctorPanel";
 import { FriendlyErrorBanner } from "./components/FriendlyErrorBanner";
@@ -11,6 +12,7 @@ import {
 } from "./components/Icons";
 import { LogsPanel } from "./components/LogsPanel";
 import { MetricChart } from "./components/MetricChart";
+import { ModelConfigPanel } from "./components/ModelConfigPanel";
 import { NewProjectModal } from "./components/NewProjectModal";
 import { PlaygroundPanel } from "./components/PlaygroundPanel";
 import { ProjectCodePage } from "./components/ProjectCodePage";
@@ -406,6 +408,17 @@ export default function App() {
       setLastAuthStatus(401);
     }
     setError(caught);
+  }, []);
+
+  const handleChildAuthError = useCallback((caught: unknown) => {
+    if (caught instanceof ApiError && caught.status === 401) {
+      setLastAuthStatus(401);
+    }
+  }, []);
+
+  const handleDataOrConfigChanged = useCallback(() => {
+    setDetailTick((tick) => tick + 1);
+    setRecommendRefreshKey((key) => key + 1);
   }, []);
 
   function updateUiMode(next: UiMode): void {
@@ -1988,7 +2001,7 @@ export default function App() {
               <section className="card">
                 <h3>准备与构建训练数据</h3>
                 <p className="muted">
-                  可直接拖入本地 CSV / JSON / JSONL 并指定提问列与回答列，再执行清洗、切分与防泄漏体检。
+                  可直接拖入本地 Excel（.xlsx）/ CSV / JSON / JSONL 并指定提问列与回答列，再执行清洗、切分与防泄漏体检。
                 </p>
                 <div className="row-actions">
                   <button
@@ -2019,17 +2032,38 @@ export default function App() {
                 simpleMode={true}
                 view="data"
               />
+              <DataLabPanel
+                name={summary.name}
+                token={token}
+                tick={detailTick}
+                simpleMode={true}
+                onDataChanged={handleDataOrConfigChanged}
+                onError={handleChildAuthError}
+              />
             </div>
 
             <div id="step-2" className="step-block">
               <h2 className="step-title">第 2 步 · 选型配置</h2>
-              <RecommendCard
-                key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
-                token={token}
+              <ModelConfigPanel
                 name={summary.name}
+                token={token}
+                refreshKey={recommendRefreshKey}
+                projectSpec={spec}
                 target={recommendTarget}
-                onApplied={() => setDetailTick((tick) => tick + 1)}
+                simpleMode={true}
+                onConfigSaved={handleDataOrConfigChanged}
+                onError={handleChildAuthError}
               />
+              <details className="card">
+                <summary>高级：硬件原始推荐明细</summary>
+                <RecommendCard
+                  key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
+                  token={token}
+                  name={summary.name}
+                  target={recommendTarget}
+                  onApplied={handleDataOrConfigChanged}
+                />
+              </details>
             </div>
 
             <div id="step-3" className="step-block">
@@ -2157,12 +2191,22 @@ export default function App() {
             {renderBasicInfoCard(summary)}
 
             {/* 选型推荐（11a + UX-05）：随目标切换同步按目标硬件计算。 */}
+            <ModelConfigPanel
+              name={summary.name}
+              token={token}
+              refreshKey={recommendRefreshKey}
+              projectSpec={spec}
+              target={recommendTarget}
+              simpleMode={false}
+              onConfigSaved={handleDataOrConfigChanged}
+              onError={handleChildAuthError}
+            />
             <RecommendCard
               key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
               token={token}
               name={summary.name}
               target={recommendTarget}
-              onApplied={() => setDetailTick((tick) => tick + 1)}
+              onApplied={handleDataOrConfigChanged}
             />
 
             {/* 工程代码（11c）：文件树/受控编辑/漂移/再生成裁决；Spec 变了刷新详情。 */}

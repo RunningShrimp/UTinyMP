@@ -3538,6 +3538,116 @@ button.danger:disabled:hover {
   color: var(--text);
 }
 
+.config-hw-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.config-choice-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.config-alt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.config-alt-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  text-align: left;
+  cursor: pointer;
+}
+
+.config-alt-item:hover {
+  border-color: var(--accent);
+  background: var(--row-hover);
+}
+
+.config-alt-item.active {
+  border-color: var(--accent);
+  background: var(--accent-weak);
+}
+
+.config-preset-note {
+  margin: 4px 0 0;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.config-save-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: var(--text-sm);
+  color: var(--muted);
+}
+
+.config-field-note {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--warn);
+}
+
+.catalog-custom-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+}
+
+.catalog-custom-box h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.catalog-custom-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.catalog-custom-row input {
+  flex: 1 1 220px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+}
+
+.catalog-custom-row select {
+  padding: 6px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+}
+
 /* ---- 响应式（375/768 两档断点）---- */
 
 @media (max-width: 768px) {
