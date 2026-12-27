@@ -111,12 +111,18 @@ def _has_snapshot(snapshots: Path) -> bool:
         return False
 
 
-def _is_safe_hub_id(model_id: str) -> bool:
-    if not model_id or "\x00" in model_id or "\\" in model_id:
+def is_safe_hub_id(model_id: str) -> bool:
+    """校验 Hub 模型 ID：禁空、控制字符、空白、反斜杠、前导 / 或 ~ 及 .. 路径段。"""
+    if not model_id:
         return False
-    if model_id.startswith("/") or model_id.startswith("~"):
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in model_id):
         return False
-    return ".." not in Path(model_id).parts
+    if "\\" in model_id or model_id.startswith("/") or model_id.startswith("~"):
+        return False
+    return ".." not in model_id.split("/")
+
+
+_is_safe_hub_id = is_safe_hub_id
 
 
 def is_model_cached(root: Path, model_id: str, *, hf_id: str | None = None) -> bool:
@@ -125,7 +131,7 @@ def is_model_cached(root: Path, model_id: str, *, hf_id: str | None = None) -> b
     读取工作区 settings.json 或缓存目录遇到 (FtwError, OSError) 时兜底返回 False，
     绝不因损坏配置弄崩只读模型目录接口。HF 快照要求存在 config.json。
     """
-    if not _is_safe_hub_id(model_id):
+    if not is_safe_hub_id(model_id):
         return False
     try:
         pull_cache = settings.effective_cache_root(root)
@@ -139,7 +145,7 @@ def is_model_cached(root: Path, model_id: str, *, hf_id: str | None = None) -> b
     if any(_has_snapshot(base / ms_slug / "snapshots") for base in ms_roots):
         return True
     hf_target = hf_id if hf_id is not None else model_id
-    if not _is_safe_hub_id(hf_target):
+    if not is_safe_hub_id(hf_target):
         return False
     hf_slug = hf_target.replace("/", "--")
     return _has_snapshot(_hf_cache() / f"models--{hf_slug}" / "snapshots")

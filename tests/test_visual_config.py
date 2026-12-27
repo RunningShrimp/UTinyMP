@@ -221,7 +221,7 @@ def test_put_config_conflict_409_release_and_force_overwrite_cleanup(
     assert states["train/recipe.yaml"] == edits.FileState.GENERATED_CLEAN
     assert states["recipes/llamafactory_sft.yaml"] == edits.FileState.GENERATED_CLEAN
 
-    # 释放验证：先前 cfg-conflict 用同体再次请求仍得 409 而非处理中锁冲突
+    # 释放验证：先前因 409 冲突而释放的 cfg-conflict 键现可携带新请求体直接成功返回 200
     retry_conflict = client.put(
         "/api/projects/demo/config",
         json={"epochs": 2, "force_overwrite": True},
@@ -360,4 +360,118 @@ def test_put_config_active_job_409_and_drift_checker_inside_dual_lock(
         headers={"Idempotency-Key": "busy-key"},
     )
     assert retry.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "\t",
+        "\x1b",
+        "Qwen/Qwen3-4B\t",
+        "Qwen/Qwen3-4B --flag",
+        "/etc/passwd",
+        "~/foo",
+        "..\\..\\secret",
+    ],
+)
+def test_put_config_rejects_unsafe_model_id_and_local_to_hub_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_id: str
+) -> None:
+    """非 local 来源拒绝控制字符/空白/绝对路径/穿越；local→modelscope 时复校原 model.id。"""
+    root, proj_dir = _setup_workspace(tmp_path, monkeypatch)
+    client = TestClient(create_app(root))
+    res = client.put(
+        "/api/projects/demo/config",
+        json={"model_id": bad_id, "model_source": "modelscope"},
+        headers={"Idempotency-Key": f"bad-model-{hash(bad_id)}"},
+    )
+    assert res.status_code == 422, f"{bad_id!r} should fail 422, got {res.status_code}: {res.text}"
+
+    # local 来源允许本地路径，但仍拒控制字符
+    ctrl = client.put(
+        "/api/projects/demo/config",
+        json={"model_id": "/models/qwen\x1b", "model_source": "local"},
+        headers={"Idempotency-Key": f"bad-local-{hash(bad_id)}"},
+    )
+    assert ctrl.status_code == 422
+
+    # 先设为 local + /models/qwen，再只切 model_source -> modelscope（model_id=None）须拦截
+    ok_local = client.put(
+        "/api/projects/demo/config",
+        json={"model_id": "/models/qwen", "model_source": "local"},
+        headers={"Idempotency-Key": f"ok-local-{hash(bad_id)}"},
+    )
+    assert ok_local.status_code == 200
+    switch = client.put(
+        "/api/projects/demo/config",
+        json={"model_source": "modelscope"},
+        headers={"Idempotency-Key": f"bad-switch-{hash(bad_id)}"},
+    )
+    assert switch.status_code == 422
+    assert load_project(proj_dir / "project.yaml")[0].model.source == "local"
+
+
+def test_put_config_scrubs_drift_after_on_immediate_and_replay_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PUT /config 200 路径与幂等重放均必须脱敏 drift_after.drifts 内的工作区绝对路径。"""
+    root, _proj = _setup_workspace(tmp_path, monkeypatch)
+    secret_path = str(root.resolve() / "projects" / "demo" / "train" / "recipe.yaml")
+    monkeypatch.setattr(
+        drift,
+        "detect_drift",
+        lambda _p: drift.DriftReport(
+            drifts=(
+                drift.DriftEntry(
+                    file="train/recipe.yaml",
+                    pointer="/training/hyperparameters/epochs",
+                    key="num_train_epochs",
+                    spec_value=2,
+                    code_value=f"leaked:{secret_path}",
+                ),
+            )
+        ),
+    )
+    # force_overwrite=True 放行前置检查，让 drift_after 返回带路径的伪造漂移条目
+    client = TestClient(create_app(root))
+    first = client.put(
+        "/api/projects/demo/config",
+        json={"epochs": 2, "force_overwrite": True},
+        headers={"Idempotency-Key": "scrub-1"},
+    )
+    assert first.status_code == 200
+    assert str(root.resolve()) not in first.text
+    assert "/projects/demo/train/recipe.yaml" in first.text
+
+    second = client.put(
+        "/api/projects/demo/config",
+        json={"epochs": 2, "force_overwrite": True},
+        headers={"Idempotency-Key": "scrub-1"},
+    )
+    assert second.status_code == 200
+    assert second.json()["replayed"] is True
+    assert str(root.resolve()) not in second.text
+
+
+def test_catalog_q_max_length_422_and_symlink_sidecar_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /api/models/catalog?q=超长返 422；_clear_sidecars_and_adopted 拒符号链接 sidecar。"""
+    from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+    root, proj_dir = _setup_workspace(tmp_path, monkeypatch)
+    client = TestClient(create_app(root))
+    res = client.get(f"/api/models/catalog?q={'a' * 129}")
+    assert res.status_code == 422
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do not delete", encoding="utf-8")
+    sidecar = proj_dir / f"train/recipe.yaml{edits.FTFLOW_NEW_SUFFIX}"
+    sidecar.symlink_to(outside)
+    with pytest.raises(FtwError) as caught:
+        generator._clear_sidecars_and_adopted(proj_dir, ["train/recipe.yaml"], {})
+    assert caught.value.code == EXIT_CONFIG
+    assert outside.is_file()
+    assert sidecar.is_symlink()
+
 

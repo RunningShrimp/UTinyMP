@@ -26,7 +26,7 @@ from typing import Any
 import yaml
 
 from ftflow import __version__
-from ftflow.core import edits, jobs, locks
+from ftflow.core import edits, jobs, locks, models
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -956,11 +956,13 @@ class ApplyConfigOptions:
 
 
 def _validate_model_id_value(model_id: str, source: str) -> str:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in model_id):
+        raise FtwError("model_id 不能包含控制字符", code=EXIT_CONFIG)
     cleaned = model_id.strip()
-    if not cleaned or any(ch in cleaned for ch in ("\x00", "\r", "\n")):
-        raise FtwError("model_id 不能为空或含控制字符", code=EXIT_CONFIG)
-    if source != "local" and ".." in Path(cleaned).parts:
-        raise FtwError(f"非法的 model_id：{cleaned}", code=EXIT_CONFIG)
+    if not cleaned:
+        raise FtwError("model_id 不能为空", code=EXIT_CONFIG)
+    if source != "local" and not models.is_safe_hub_id(cleaned):
+        raise FtwError(f"非法的 Hub model_id：{cleaned}", code=EXIT_CONFIG)
     return cleaned
 
 
@@ -979,6 +981,8 @@ def _apply_model_and_step_patch(
         clean_id = _validate_model_id_value(patch.model_id, effective_source)
         changes.append(_change("/model/id", project.model.id, clean_id))
         model_raw["id"] = clean_id
+    elif patch.model_source is not None and effective_source != "local":
+        _validate_model_id_value(project.model.id, effective_source)
     step = _single_step(project)
     step_raw = updated_raw.setdefault("training", {}).setdefault("steps", [{}])[0]
     if patch.method is not None:
@@ -1083,11 +1087,10 @@ def _clear_sidecars_and_adopted(
     clear_adopted_files(project_dir, targets)
     refresh_hashes: dict[str, str] = {}
     for rel in targets:
-        sidecar = project_dir / f"{rel}{edits.FTFLOW_NEW_SUFFIX}"
-        if not (project_dir / rel).parent.is_symlink():
-            sidecar.unlink(missing_ok=True)
+        sidecar = edits.resolve_inside(project_dir, f"{rel}{edits.FTFLOW_NEW_SUFFIX}")
+        sidecar.unlink(missing_ok=True)
         body = fresh_rendered.get(rel)
-        dest = project_dir / rel
+        dest = edits.resolve_inside(project_dir, rel)
         if body is not None and dest.is_file() and dest.read_text(encoding="utf-8") == body:
             refresh_hashes[rel] = hashlib.sha256(body.encode("utf-8")).hexdigest()
     if refresh_hashes:

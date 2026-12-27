@@ -282,6 +282,9 @@ def test_mps_budget_lifts_1b_cap_forbids_qlora_and_full() -> None:
     big_rec = recommend(brief(sample_count=60_000), mps_64g, candidates=[QWEN25_05B])
     assert big_rec.choices[0].method == "lora"
     assert not [note for note in big_rec.alternatives if note.method == "qlora"]
+    r2_lines = [line for line in big_rec.choices[0].reasons if line.startswith("R2 ")]
+    assert r2_lines and "MPS 禁全参" in r2_lines[0]
+    assert "全参不可行" not in r2_lines[0]
 
     # 8GB MPS（预算 4.8GB）放不下 7B bf16 LoRA，绝不回退 QLoRA
     mps_8g = HardwareProfile(
@@ -306,6 +309,10 @@ def test_catalog_five_series_glm_not_liger_and_presets_keep_model() -> None:
     eta_zero = selector.estimate_duration_minutes(4.0, "lora", 0, 3, "cuda")
     assert eta_zero == 0.0
     assert 0.0 < eta_cuda < eta_mps
+    with pytest.raises(ValueError):
+        selector.estimate_duration_minutes(float("nan"), "lora", 500, 3, "cuda")
+    with pytest.raises(ValueError):
+        selector.estimate_duration_minutes(float("inf"), "lora", 500, 3, "cuda")
 
     explanation = selector.plain_explanation(choice, cuda_12g(), 500)
     assert choice.model in explanation

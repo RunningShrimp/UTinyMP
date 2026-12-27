@@ -576,6 +576,11 @@ def _method_reason(brief: SelectorBrief, profile: HardwareProfile, pick: ModelCa
                 f"{FULL_MIN_SAMPLES} 且非 code_heavy → full（R2①）")
     lora_est = _fmt2(_est_gb(pick.params_b, "lora"))
     if method == "lora":
+        if profile.accelerator == "mps" and _est_gb(pick.params_b, "full") <= budget:
+            return (
+                f"MPS 禁全参（R2④，即便 {full_est}GB ≤ {label}）；"
+                f"bf16 LoRA 可行（{lora_est}GB）→ lora（R2②）"
+            )
         return f"全参不可行（{full_est}GB > {label}）；bf16 LoRA 可行（{lora_est}GB）→ lora（R2②）"
     return (f"全参不可行（{full_est}GB > {label}）；bf16 LoRA 不可行（{lora_est}GB）"
             f"→ QLoRA（R2③）")
@@ -767,6 +772,8 @@ def estimate_duration_minutes(
     accelerator: str,
 ) -> float:
     """纯函数训练耗时估算（分钟）：随参数量、样本数、epochs 与硬件单调变化。"""
+    if not math.isfinite(params_b):
+        raise ValueError("params_b 必须为有限数字")
     if sample_count is not None and sample_count <= 0:
         return 0.0
     samples = sample_count if sample_count is not None else ESTIMATE_DEFAULT_SAMPLES

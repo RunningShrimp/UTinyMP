@@ -86,3 +86,31 @@ def test_is_model_cached_resilient_and_no_local_collision(
         with_config=True,
     )
     assert models.is_model_cached(ws_ok, "Qwen/Qwen3-8B") is True
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "",
+        "\t",
+        "\x1b",
+        "Qwen/Qwen3-4B\t",
+        "Qwen/Qwen3-4B\n",
+        "Qwen/Qwen3-4B --flag",
+        " Qwen/Qwen3-4B",
+        "/etc/passwd",
+        "~/foo",
+        "..\\..\\secret",
+        "org/../secret",
+        "Qwen/Qwen3\x7f-4B",
+    ],
+)
+def test_is_safe_hub_id_rejects_control_whitespace_and_traversal(bad_id: str) -> None:
+    assert models.is_safe_hub_id(bad_id) is False
+
+
+def test_is_safe_hub_id_accepts_normal_ids() -> None:
+    assert models.is_safe_hub_id("Qwen/Qwen3-4B") is True
+    assert models.is_safe_hub_id("deepseek-ai/DeepSeek-R1-Distill-Qwen-7B") is True
+    assert models.is_safe_hub_id("ZhipuAI/GLM-4-9B-0414") is True
+

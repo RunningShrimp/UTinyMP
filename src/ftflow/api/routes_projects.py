@@ -355,7 +355,13 @@ def _update_project_config_response(
     except BaseException:
         jobs.idempotency_release(root, scope, key)
         raise
-    jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
+    if isinstance(body.get("drift_after"), dict) and "drifts" in body["drift_after"]:
+        body["drift_after"]["drifts"] = scrub_obj(root, body["drift_after"]["drifts"])
+    try:
+        jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
     return JSONResponse(status_code=200, content=body)
 
 
@@ -626,7 +632,7 @@ def build_router(ctx: AppContext) -> APIRouter:
         request: Request,
         series: str | None = None,
         tier: str | None = None,
-        q: str = "",
+        q: Annotated[str, Query(max_length=128)] = "",
         target: str = "local",
     ) -> JSONResponse:
         """五系列模型目录：按硬件预算与本地缓存状态实时装配。"""
