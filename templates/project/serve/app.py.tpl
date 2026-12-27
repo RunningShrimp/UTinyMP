@@ -396,14 +396,88 @@ def _newest_snapshot(snapshots: Path, require_config: bool = False) -> Path | No
     return max(with_config or candidates, key=_snapshot_mtime)
 
 
+def _read_workspace_cache_root(ws_dir: Path) -> Path | None:
+    """只读工作区 state 下 settings.json 的 cache_root，拒绝软链与越界路径。"""
+    state_dir = ws_dir / "state"
+    settings_path = state_dir / "settings.json"
+    if ws_dir.is_symlink() or state_dir.is_symlink() or settings_path.is_symlink():
+        return None
+    if not settings_path.is_file():
+        return None
+    try:
+        raw = json.loads(settings_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    configured = raw.get("cache_root", "") if isinstance(raw, dict) else ""
+    if not isinstance(configured, str):
+        return None
+    configured = configured.strip()
+    if not configured or ".." in Path(configured).parts:
+        return None
+    candidate = Path(configured).expanduser()
+    try:
+        if candidate.is_absolute():
+            return candidate.resolve()
+        ws_resolved = ws_dir.resolve()
+        resolved = (ws_dir / candidate).resolve()
+        return resolved if resolved.is_relative_to(ws_resolved) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _append_unique(items: list[tuple[Path, str]], seen: set[str], path: Path, kind: str) -> None:
+    try:
+        key = f"{kind}:{path.resolve()}"
+    except OSError:
+        key = f"{kind}:{path}"
+    if key in seen:
+        return
+    seen.add(key)
+    items.append((path, kind))
+
+
+def _candidate_cache_roots() -> list[tuple[Path, str]]:
+    items: list[tuple[Path, str]] = []
+    seen: set[str] = set()
+    if ROOT.parent.name == "projects":
+        ws_dir = ROOT.parent.parent
+        configured = _read_workspace_cache_root(ws_dir)
+        if configured is not None:
+            _append_unique(items, seen, configured, "workspace")
+        _append_unique(items, seen, ws_dir / "cache", "workspace")
+    ms_env = os.environ.get("MODELSCOPE_CACHE", "").strip()
+    if ms_env:
+        _append_unique(items, seen, Path(ms_env).expanduser(), "ms")
+    _append_unique(items, seen, Path.home() / ".cache" / "modelscope", "ms")
+    hf_hub_env = os.environ.get("HF_HUB_CACHE", "").strip()
+    if hf_hub_env:
+        _append_unique(items, seen, Path(hf_hub_env).expanduser(), "hf")
+    hf_home_env = os.environ.get("HF_HOME", "").strip()
+    if hf_home_env:
+        _append_unique(items, seen, Path(hf_home_env).expanduser() / "hub", "hf")
+    _append_unique(items, seen, Path.home() / ".cache" / "huggingface" / "hub", "hf")
+    return items
+
+
 def _find_model_in_root(
-    cache_root: Path, model_id: str, slug: str, *, require_config: bool
+    cache_root: Path, model_id: str, slug: str, *, require_config: bool, kind: str = "workspace"
 ) -> Path | None:
+    if kind == "hf":
+        return _newest_snapshot(
+            cache_root / f"models--{slug}" / "snapshots", require_config=require_config
+        )
     snapshot = _newest_snapshot(
         cache_root / "models" / slug / "snapshots", require_config=require_config
     )
     if snapshot is not None:
         return snapshot
+    if kind == "workspace":
+        hf_snap = _newest_snapshot(
+            cache_root / "hf" / "hub" / f"models--{slug}" / "snapshots",
+            require_config=require_config,
+        )
+        if hf_snap is not None:
+            return hf_snap
     if not require_config:
         return None
     for sub in (("hub", "models"), ("hub",), ("models",), ()):
@@ -414,22 +488,16 @@ def _find_model_in_root(
 
 
 def _resolve_model_path(model_id: str) -> str:
-    """优先解析工作区缓存与本地 ModelScope 缓存，不依赖平台包（G1）。"""
+    """优先解析工作区缓存与本地双源缓存，不依赖平台包（G1）。"""
     local = Path(model_id)
     if local.is_dir():
         return str(local)
-    roots: list[Path] = []
-    if ROOT.parent.name == "projects":
-        roots.append(ROOT.parent.parent / "cache")
-    env_cache = os.environ.get("MODELSCOPE_CACHE", "").strip()
-    if env_cache:
-        roots.append(Path(env_cache).expanduser())
-    roots.append(Path.home() / ".cache" / "modelscope")
+    roots = _candidate_cache_roots()
     slug = model_id.replace("/", "--")
     for require_config in (True, False):
-        for cache_root in roots:
+        for cache_root, kind in roots:
             found = _find_model_in_root(
-                cache_root, model_id, slug, require_config=require_config
+                cache_root, model_id, slug, require_config=require_config, kind=kind
             )
             if found is not None:
                 return str(found)

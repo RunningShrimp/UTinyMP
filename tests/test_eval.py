@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import signal
 import sys
@@ -1193,3 +1194,127 @@ def test_serve_streaming_sse_and_non_stream_compat(
         )
     assert not serve_mod.INFER_LOCK.locked()
 
+
+def test_eval_and_serve_hf_and_custom_cache_root_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """REQ-ECO-002：支持 HF_HUB_CACHE/HF_HOME/ws hf/hub 与 settings.json cache_root 安全优先级。"""
+    project, _ = _prepare_eval_project(tmp_path)
+    _assert_eval_serve_static_checks(project)
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_hf", monkeypatch)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_hf", monkeypatch
+    )
+
+    custom_cache = tmp_path / "custom-cache"
+    ws_cache = tmp_path / "cache"
+    ms_cache = tmp_path / "ms-cache"
+    hf_hub_cache = tmp_path / "hf-hub-cache"
+    hf_home = tmp_path / "hf-home"
+    fake_home = tmp_path / "fake-home"
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(ms_cache))
+    monkeypatch.setenv("HF_HUB_CACHE", str(hf_hub_cache))
+    monkeypatch.setenv("HF_HOME", str(hf_home))
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "settings.json").write_text(
+        json.dumps({"cache_root": str(custom_cache)}), encoding="utf-8"
+    )
+
+    custom_hf = custom_cache / "hf" / "hub" / "models--Org--Prio" / "snapshots" / "c1"
+    ws_hf = ws_cache / "hf" / "hub" / "models--Org--Prio" / "snapshots" / "w1"
+    hub_hf = hf_hub_cache / "models--Org--Prio" / "snapshots" / "h1"
+    home_hf = hf_home / "hub" / "models--Org--Prio" / "snapshots" / "e1"
+    default_hf = (
+        fake_home / ".cache" / "huggingface" / "hub" / "models--Org--Prio" / "snapshots" / "d1"
+    )
+    for snap in (custom_hf, ws_hf, hub_hf, home_hf, default_hf):
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / "config.json").write_text("{}", encoding="utf-8")
+
+    # HF_HUB_CACHE / HF_HOME / default home 独立命中
+    hub_only = hf_hub_cache / "models--Org--HubOnly" / "snapshots" / "r1"
+    home_only = hf_home / "hub" / "models--Org--HomeOnly" / "snapshots" / "r2"
+    default_only = (
+        fake_home
+        / ".cache"
+        / "huggingface"
+        / "hub"
+        / "models--Org--DefaultOnly"
+        / "snapshots"
+        / "r3"
+    )
+    for snap in (hub_only, home_only, default_only):
+        snap.mkdir(parents=True, exist_ok=True)
+        (snap / "config.json").write_text("{}", encoding="utf-8")
+
+    for mod in (eval_mod, serve_mod):
+        assert mod._resolve_model_path("Org/Prio") == str(custom_hf)
+        assert mod._resolve_model_path("Org/HubOnly") == str(hub_only)
+        assert mod._resolve_model_path("Org/HomeOnly") == str(home_only)
+        assert mod._resolve_model_path("Org/DefaultOnly") == str(default_only)
+
+    # 移除 custom_hf 后回退到 ws_hf，再移除回退到 HF_HUB_CACHE
+    (custom_hf / "config.json").unlink()
+    for mod in (eval_mod, serve_mod):
+        assert mod._resolve_model_path("Org/Prio") == str(ws_hf)
+    (ws_hf / "config.json").unlink()
+    for mod in (eval_mod, serve_mod):
+        assert mod._resolve_model_path("Org/Prio") == str(hub_hf)
+
+
+def test_eval_and_serve_read_workspace_cache_root_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_read_workspace_cache_root 拒绝 ~/../escape、越界相对路径与 ws/state/settings 软链。"""
+    project, _ = _prepare_eval_project(tmp_path)
+    eval_mod = _load_generated_module(project / "eval.py", "ftflow_gen_eval_safe", monkeypatch)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_safe", monkeypatch
+    )
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    settings_file = state_dir / "settings.json"
+
+    for bad_val in ("~/../escape", "../outside", "sub/../../outside"):
+        settings_file.write_text(json.dumps({"cache_root": bad_val}), encoding="utf-8")
+        for mod in (eval_mod, serve_mod):
+            assert mod._read_workspace_cache_root(tmp_path) is None
+
+    settings_file.write_text(json.dumps({"cache_root": "custom-rel"}), encoding="utf-8")
+    for mod in (eval_mod, serve_mod):
+        assert mod._read_workspace_cache_root(tmp_path) == (tmp_path / "custom-rel").resolve()
+
+    # settings.json symlink
+    real_settings = tmp_path / "real-settings.json"
+    real_settings.write_text(json.dumps({"cache_root": "custom-rel"}), encoding="utf-8")
+    settings_file.unlink()
+    settings_file.symlink_to(real_settings)
+    for mod in (eval_mod, serve_mod):
+        assert mod._read_workspace_cache_root(tmp_path) is None
+
+    # state symlink
+    ws_state_link = tmp_path / "ws-state-link"
+    ws_state_link.mkdir()
+    real_state = tmp_path / "real-state"
+    real_state.mkdir()
+    (real_state / "settings.json").write_text(
+        json.dumps({"cache_root": "custom-rel"}), encoding="utf-8"
+    )
+    (ws_state_link / "state").symlink_to(real_state)
+    for mod in (eval_mod, serve_mod):
+        assert mod._read_workspace_cache_root(ws_state_link) is None
+
+    # ws_dir symlink
+    ws_real = tmp_path / "ws-real"
+    (ws_real / "state").mkdir(parents=True)
+    (ws_real / "state" / "settings.json").write_text(
+        json.dumps({"cache_root": "custom-rel"}), encoding="utf-8"
+    )
+    ws_link = tmp_path / "ws-link"
+    ws_link.symlink_to(ws_real)
+    for mod in (eval_mod, serve_mod):
+        assert mod._read_workspace_cache_root(ws_link) is None

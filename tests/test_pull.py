@@ -93,14 +93,49 @@ def test_pull_without_model_flag_is_rejected(workspace: Path) -> None:
     assert main(["pull", "demo"]) != 0
 
 
-def test_pull_without_modelscope_cli_fails(
+def test_pull_without_modelscope_cli_falls_back_to_http_and_fails_offline(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """本机没装 modelscope 就退 4，并说清怎么装。"""
+    """无 modelscope CLI 时回退 HTTP 流式通路；离线 503 退 4，mock 正常时可成功。"""
+    import socket
+
+    import httpx
+
+    from ftflow.core import model_pull
+
     make_project(workspace)
     monkeypatch.setattr(models.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        model_pull.socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setattr(
+        model_pull,
+        "HTTP_TRANSPORT",
+        httpx.MockTransport(lambda _req: httpx.Response(503, text="offline")),
+    )
 
     assert main(["pull", "demo", "--model"]) == 4
+
+    def _ok_ms(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/repo/files"):
+            return httpx.Response(
+                200,
+                json={
+                    "Code": 200,
+                    "Data": {
+                        "LatestRevision": "master",
+                        "Files": [{"Path": "config.json", "Type": "blob", "Size": 2}],
+                    },
+                },
+            )
+        return httpx.Response(200, content=b"{}")
+
+    monkeypatch.setattr(model_pull, "HTTP_TRANSPORT", httpx.MockTransport(_ok_ms))
+    assert main(["pull", "demo", "--model"]) == 0
+    snap_cfg = workspace / "cache" / "models" / SLUG / "snapshots" / "master" / "config.json"
+    assert snap_cfg.is_file()
 
 
 def test_pull_reports_download_failure(
@@ -115,19 +150,41 @@ def test_pull_reports_download_failure(
     assert main(["pull", "demo", "--model"]) == 4
 
 
-def test_pull_supports_only_modelscope_source(
-    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_pull_supports_hf_source_via_mock_transport(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """hf 源还没接：说清楚，不装成下过了。"""
+    """hf 源通过离线 MockTransport 原子落盘到 <ws>/cache/hf/hub/...。"""
+    import socket
+
+    import httpx
+
+    from ftflow.core import model_pull
+
     project = make_project(workspace)
     spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
     spec["model"]["source"] = "hf"
     (project / "project.yaml").write_text(
         yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
-    monkeypatch.setattr(models.shutil, "which", lambda name: str(fake_modelscope(tmp_path)))
+    monkeypatch.setattr(
+        model_pull.socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
 
-    assert main(["pull", "demo", "--model"]) == 4
+    def _ok_hf(request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/api/models/"):
+            return httpx.Response(
+                200,
+                json={"sha": "rev-hf", "siblings": [{"rfilename": "config.json", "size": 2}]},
+            )
+        return httpx.Response(200, content=b"{}")
+
+    monkeypatch.setattr(model_pull, "HTTP_TRANSPORT", httpx.MockTransport(_ok_hf))
+
+    assert main(["pull", "demo", "--model"]) == 0
+    snapshot = workspace / "cache" / "hf" / "hub" / f"models--{SLUG}" / "snapshots" / "rev-hf"
+    assert (snapshot / "config.json").is_file()
 
 
 def test_training_uses_the_pulled_model(
