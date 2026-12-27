@@ -368,3 +368,54 @@ def test_report_missing_evaluation_is_config_error(tmp_path: Path) -> None:
     with pytest.raises(FtwError) as caught:
         report.render_report(project)
     assert "evaluation.json" in caught.value.message
+
+
+def test_match_all_no_exact_short_circuit_and_find_all_overlaps_gt_50(tmp_path: Path) -> None:
+    """match_all 必须返回全部精确 + 近重复索引且不短路；find_all_overlaps 不截断于 50。"""
+    base = "订单显示已发货但三天没到，请帮我查一下物流并给出预计送达时间"
+    rows = [
+        {"messages": [{"role": "user", "content": base}]},
+        {"messages": [{"role": "user", "content": base + "，谢谢"}]},
+        {"messages": [{"role": "user", "content": base}]},
+        {"messages": [{"role": "user", "content": "完全无关的发票开具问题说明"}]},
+        {"messages": [{"role": "user", "content": "???"}]},
+        {"messages": [{"role": "user", "content": "???"}]},
+        {"messages": [{"role": "user", "content": "Yes."}]},
+        {"messages": [{"role": "user", "content": "yes"}]},
+    ]
+    prompts = [audit.build_prompt(row) for row in rows]
+    index = audit.PromptIndex(prompts)
+    # 索引 0 同时有近重复 1 和精确重复 2，match_all 不能命中 exact 就提前返回。
+    assert index.match_all(prompts[0], exclude_index=0) == [1, 2]
+    assert index.match_all(prompts[0]) == [0, 1, 2]
+    assert index.match_all(prompts[4], exclude_index=4) == [5]
+    assert index.match_all(prompts[6], exclude_index=6) == [7]
+    assert index.match_all(prompts[3], exclude_index=3) == []
+
+    project = make(tmp_path)
+    shared = [f"关于编号 {i:03d} 的商品退货退款流程怎么办理" for i in range(60)]
+    write_all(project, shared, ["发货大概需要多久时间"], shared)
+    capped = audit.audit_overlaps(project)
+    assert capped["ok"] is False
+    assert len(capped["overlaps"]) == audit.MAX_OVERLAPS == 50
+
+    splits = {
+        "train": [
+            {"messages": [{"role": "user", "content": p}, {"role": "assistant", "content": "a"}]}
+            for p in shared
+        ],
+        "valid": [
+            {
+                "messages": [
+                    {"role": "user", "content": "发货大概需要多久时间"},
+                    {"role": "assistant", "content": "b"},
+                ]
+            }
+        ],
+        "test": [
+            {"messages": [{"role": "user", "content": p}, {"role": "assistant", "content": "c"}]}
+            for p in shared
+        ],
+    }
+    full = audit.find_all_overlaps(splits)
+    assert len(full) == 60

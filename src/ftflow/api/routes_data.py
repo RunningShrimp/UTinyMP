@@ -9,7 +9,7 @@ import re
 import shutil
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import unquote
@@ -17,7 +17,7 @@ from urllib.parse import unquote
 import yaml
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ftflow.agent import collect as agent_collect
 from ftflow.agent import planner, proposals, search, tools
@@ -39,8 +39,19 @@ from ftflow.api.common import (
     problem_body,
     problem_response,
     project_dir,
+    scrub_obj,
 )
-from ftflow.core import importer, jobs, lifecycle, locks, profile, runner, tutorial, workspace
+from ftflow.core import (
+    data_workbench,
+    importer,
+    jobs,
+    lifecycle,
+    locks,
+    profile,
+    runner,
+    tutorial,
+    workspace,
+)
 from ftflow.core.errors import (
     ERROR_APPROVAL_REQUIRED,
     EXIT_APPROVAL,
@@ -110,6 +121,62 @@ class DataImportRequest(BaseModel):
     format: Literal["jsonl", "json", "csv", "xlsx"] | None = None
     mapping: dict[str, str | None] | None = None
     sheet: str | None = None
+
+
+class SampleEditRequest(BaseModel):
+    """在线编辑单条样本消息（由领域核心显式逐条校验，ADR-0026）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    messages: Any
+    rebuild: bool = True
+
+
+class SampleDeleteRequest(BaseModel):
+    """批量删除样本（用 list[Any] 防止 Pydantic 把布尔值静默转成整数 1）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    row_indices: list[Any]
+    confirm: bool = False
+    rebuild: bool = True
+
+
+class DataDedupeRequest(BaseModel):
+    """全局 R2 聚类自动去重请求（需 R4 confirm=true）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: bool = False
+    rebuild: bool = True
+
+
+def _checked_project_dir(root: Path, name: str) -> Path:
+    proj_dir = project_dir(root, name)
+    lifecycle.assert_no_symlink_chain(root / "projects" / name, root)
+    return proj_dir
+
+
+def _run_workbench_mutation(
+    root: Path,
+    request: Request,
+    scope: str,
+    payload_obj: Mapping[str, Any],
+    action: Callable[[], dict[str, Any]],
+) -> JSONResponse:
+    key, replay = _replay_or_claim_json(root, request, scope, payload_obj)
+    if replay is not None:
+        return replay
+    try:
+        body = scrub_obj(root, action())
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return ftw_problem_response(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
+    return JSONResponse(status_code=200, content=body)
 
 
 def _effective_max_upload_bytes(request: Request) -> int:
@@ -599,12 +666,13 @@ def build_router(ctx: AppContext) -> APIRouter:
         return {"versions": rows, "current": workspace.data_version(proj_dir) or None}
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/reports")
-    def project_reports(name: str) -> dict[str, Any]:
-        proj_dir = project_dir(root, name)
-        return {
-            "leakage": _read_optional_json(proj_dir / "reports" / "leakage.json"),
-            "evaluation": _read_optional_json(proj_dir / "reports" / "evaluation.json"),
-        }
+    def project_reports(name: str, request: Request) -> JSONResponse:
+        try:
+            proj_dir = _checked_project_dir(root, name)
+            body = data_workbench.read_workbench_reports(proj_dir)
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        return JSONResponse(status_code=200, content=scrub_obj(root, body))
 
     @router.post(f"{API_PREFIX}/projects/{{name}}/data/upload")
     async def upload_data(name: str, request: Request) -> JSONResponse:
@@ -762,4 +830,103 @@ def build_router(ctx: AppContext) -> APIRouter:
             return data_problem(root, request, exc)
         return JSONResponse(status_code=202, content=result)
 
+    _register_workbench_routes(router, root)
     return router
+
+
+def _register_workbench_read_routes(router: APIRouter, root: Path) -> None:
+    """挂载数据工作台只读路由。"""
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/data/samples")
+    def list_data_samples(
+        name: str,
+        offset: int = 0,
+        limit: int = data_workbench.DEFAULT_SAMPLE_LIMIT,
+        query: str = "",
+        split: str = "raw",
+    ) -> JSONResponse:
+        proj_dir = _checked_project_dir(root, name)
+        body = data_workbench.list_samples(
+            proj_dir, offset=offset, limit=limit, query=query, split=split
+        )
+        return JSONResponse(status_code=200, content=scrub_obj(root, body))
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/data/rejects")
+    def list_data_rejects(
+        name: str, request: Request, limit: int = data_workbench.DEFAULT_REJECT_LIMIT
+    ) -> JSONResponse:
+        try:
+            proj_dir = _checked_project_dir(root, name)
+            body = data_workbench.list_rejects(proj_dir, limit=limit)
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        return JSONResponse(status_code=200, content=scrub_obj(root, body))
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/data/overlaps")
+    def list_data_overlaps(
+        name: str, request: Request, limit: int = data_workbench.DEFAULT_OVERLAP_LIMIT
+    ) -> JSONResponse:
+        try:
+            proj_dir = _checked_project_dir(root, name)
+            body = data_workbench.list_overlap_conflicts(proj_dir, limit=limit)
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        return JSONResponse(status_code=200, content=scrub_obj(root, body))
+
+
+def _register_workbench_write_routes(router: APIRouter, root: Path) -> None:
+    """挂载数据工作台写路由（全部持幂等键，异常释放认领并脱敏）。"""
+
+    @router.patch(f"{API_PREFIX}/projects/{{name}}/data/samples/{{row_index}}")
+    def edit_data_sample(
+        name: str, row_index: int, payload: SampleEditRequest, request: Request
+    ) -> JSONResponse:
+        _checked_project_dir(root, name)
+        edit = data_workbench.SampleEdit(
+            row_index=row_index, messages=payload.messages, actor="web", rebuild=payload.rebuild
+        )
+        return _run_workbench_mutation(
+            root,
+            request,
+            f"data:edit:{name}:{row_index}",
+            payload.model_dump(),
+            lambda: data_workbench.edit_sample_row(root, name, edit),
+        )
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/data/samples/delete")
+    def delete_data_samples(
+        name: str, payload: SampleDeleteRequest, request: Request
+    ) -> JSONResponse:
+        _checked_project_dir(root, name)
+        idx, opts = payload.row_indices, data_workbench.MutationOptions(
+            confirm=payload.confirm, rebuild=payload.rebuild
+        )
+        return _run_workbench_mutation(
+            root,
+            request,
+            f"data:delete:{name}",
+            payload.model_dump(),
+            lambda: data_workbench.delete_sample_rows(root, name, idx, options=opts),
+        )
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/data/dedupe")
+    def dedupe_project_data(
+        name: str, payload: DataDedupeRequest, request: Request
+    ) -> JSONResponse:
+        _checked_project_dir(root, name)
+        opts = data_workbench.MutationOptions(confirm=payload.confirm, rebuild=payload.rebuild)
+        return _run_workbench_mutation(
+            root,
+            request,
+            f"data:dedupe:{name}",
+            payload.model_dump(),
+            lambda: data_workbench.auto_dedupe_project(root, name, options=opts),
+        )
+
+
+def _register_workbench_routes(router: APIRouter, root: Path) -> None:
+    """挂载数据工作台读写路由（REQ-DATA-202, REQ-DATA-203 / ADR-0026）。"""
+    _register_workbench_read_routes(router, root)
+    _register_workbench_write_routes(router, root)
+
+

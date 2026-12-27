@@ -161,14 +161,18 @@ def _sidecar_map(slug: str) -> dict[str, Path]:
     }
 
 
-def _append_project_audit(root: Path, slug: str, record: dict[str, Any]) -> str:
+def append_project_audit(root: Path, slug: str, record: dict[str, Any]) -> str:
+    """向工程只增审计日志追加一条记录（拒绝路径链符号链接）。"""
     audit_path = root / "agent" / "audit" / f"{slug}.jsonl"
-    _assert_no_symlink_chain(audit_path, root)
+    assert_no_symlink_chain(audit_path, root)
     audit_path.parent.mkdir(parents=True, exist_ok=True)
     entry = {"at": _now_iso(), "project": slug, **record}
     with audit_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
     return f"agent/audit/{slug}.jsonl"
+
+
+_append_project_audit = append_project_audit
 
 
 def _ensure_no_active_jobs(root: Path, slug: str, action: str) -> None:

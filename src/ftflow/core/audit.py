@@ -131,7 +131,8 @@ def _variants(text: str) -> tuple[tuple[str, frozenset[str]], ...]:
     return tuple(out)
 
 
-def _prompt(row: dict) -> Prompt:
+def build_prompt(row: dict[str, Any]) -> Prompt:
+    """将单条样本提取并归一为 Prompt 结构（供审计与数据工作台复用）。"""
     text = prompt_of(row)
     variants = _variants(text)
     tokens = frozenset(variants[0][0].split()) if variants else frozenset()
@@ -143,7 +144,7 @@ def _prompt(row: dict) -> Prompt:
     )
 
 
-def _compare(left: Prompt, right: Prompt) -> tuple[str, float] | None:
+def compare_prompts(left: Prompt, right: Prompt) -> tuple[str, float] | None:
     """两条 prompt 是否重复：返回 (kind, score)，不重复返回 None。"""
     if left.norm and left.norm == right.norm:
         return "exact", 1.0
@@ -162,6 +163,10 @@ def _compare(left: Prompt, right: Prompt) -> tuple[str, float] | None:
     return "near", round(best, 3)
 
 
+_prompt = build_prompt
+_compare = compare_prompts
+
+
 class _PromptIndex:
     """右侧分片的索引：O(1) 精确匹配 + shingle 倒排 + 短文本词集兜底。"""
 
@@ -169,6 +174,8 @@ class _PromptIndex:
         self.prompts = prompts
         self.exact: dict[str, int] = {}
         self.variant_exact: dict[str, int] = {}
+        self._exact_all: dict[str, list[int]] = {}
+        self._variant_exact_all: dict[str, list[int]] = {}
         self.shingles: dict[str, list[int]] = {}
         self.tokens: dict[str, list[int]] = {}
         self.short_tokens: dict[str, list[int]] = {}
@@ -176,9 +183,11 @@ class _PromptIndex:
             if not prompt.norm:
                 continue
             self.exact.setdefault(prompt.norm, index)
+            self._exact_all.setdefault(prompt.norm, []).append(index)
             seen_shingles: set[str] = set()
             for text, shingles in prompt.variants:
                 self.variant_exact.setdefault(text, index)
+                self._variant_exact_all.setdefault(text, []).append(index)
                 for shingle in shingles:
                     if shingle not in seen_shingles:
                         seen_shingles.add(shingle)
@@ -215,6 +224,36 @@ class _PromptIndex:
             if found is not None:
                 return index, found[0], found[1]
         return None
+
+    def match_all(self, left: Prompt, *, exclude_index: int | None = None) -> list[int]:
+        """返回全部精确 + 近重复索引（绝不在 exact 命中时提前短路）。"""
+        if not left.norm:
+            return []
+        candidates: set[int] = set(self._exact_all.get(left.norm) or ())
+        for text, shingles in left.variants:
+            variant_hits = self._variant_exact_all.get(text)
+            if variant_hits:
+                candidates.update(variant_hits)
+            for shingle in shingles:
+                shingle_hits = self.shingles.get(shingle)
+                if shingle_hits:
+                    candidates.update(shingle_hits)
+        token_table = self.tokens if left.short else self.short_tokens
+        if token_table:
+            for token in left.tokens:
+                token_hits = token_table.get(token)
+                if token_hits:
+                    candidates.update(token_hits)
+        if exclude_index is not None:
+            candidates.discard(exclude_index)
+        return [
+            index
+            for index in sorted(candidates)
+            if compare_prompts(left, self.prompts[index]) is not None
+        ]
+
+
+PromptIndex = _PromptIndex
 
 
 def _read(path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -269,20 +308,22 @@ def _unextractable_reasons(splits: dict[str, list[dict[str, Any]]]) -> list[str]
     return reasons
 
 
-def _find_overlaps(splits: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    """两两分片重叠：(train, test)、(valid, test)、(train, valid)。"""
-    prompts_by_split = {name: [_prompt(row) for row in splits[name]] for name in SPLITS}
-    indices: dict[str, _PromptIndex] = {}
+def _collect_overlaps(
+    splits: dict[str, list[dict[str, Any]]], *, max_items: int | None
+) -> list[dict[str, Any]]:
+    """两两分片重叠：(train, test)、(valid, test)、(train, valid)；max_items=None 不截断。"""
+    prompts_by_split = {name: [build_prompt(row) for row in splits[name]] for name in SPLITS}
+    indices: dict[str, PromptIndex] = {}
     overlaps: list[dict[str, Any]] = []
     for left_name, right_name in SPLIT_PAIRS:
-        if len(overlaps) >= MAX_OVERLAPS:
+        if max_items is not None and len(overlaps) >= max_items:
             break
         right_prompts = prompts_by_split[right_name]
         if not right_prompts:
             continue
         index = indices.get(right_name)
         if index is None:
-            index = _PromptIndex(right_prompts)
+            index = PromptIndex(right_prompts)
             indices[right_name] = index
         for row_index, prompt in enumerate(prompts_by_split[left_name]):
             found = index.match(prompt)
@@ -300,9 +341,18 @@ def _find_overlaps(splits: dict[str, list[dict[str, Any]]]) -> list[dict[str, An
                     "prompt": prompt.norm[:120],
                 }
             )
-            if len(overlaps) >= MAX_OVERLAPS:
+            if max_items is not None and len(overlaps) >= max_items:
                 break
     return overlaps
+
+
+def _find_overlaps(splits: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    return _collect_overlaps(splits, max_items=MAX_OVERLAPS)
+
+
+def find_all_overlaps(splits: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """返回全量分片重叠结果（无 MAX_OVERLAPS=50 截断，供数据工作台展示）。"""
+    return _collect_overlaps(splits, max_items=None)
 
 
 def _exit_code(
