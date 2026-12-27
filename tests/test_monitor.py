@@ -628,3 +628,88 @@ def test_emit_terminal_signal_deduplicates_under_concurrent_leaf_lock(workspace:
     seqs = [r["seq"] for r in rows]
     assert seqs == list(range(1, len(rows) + 1))
 
+
+def test_vram_pair_uses_remote_alias_and_never_falls_back_to_local(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """远端任务读 remote.json alias 显存缓存；缺失/损坏/非法时返回 (peak, None)，绝不读 local。"""
+    from ftflow.core.hardware import HardwareProfile
+    from ftflow.supervisor.monitor import evaluator
+
+    calls: list[str] = []
+
+    def _fake_load_cached(alias: str) -> HardwareProfile | None:
+        calls.append(alias)
+        if alias == "gpu198":
+            return HardwareProfile(accelerator="cuda", arch="x86_64", vram_total_mib=24576)
+        if alias == "local":
+            return HardwareProfile(accelerator="cuda", arch="arm64", vram_total_mib=8192)
+        return None
+
+    monkeypatch.setattr(evaluator, "load_cached", _fake_load_cached)
+
+    # 非远端任务使用 "local"
+    local_job = _make_remote_vram_fixture(workspace, "job-vram-local", "train", "exp-local")
+    assert evaluator._vram_pair(workspace, local_job) == (9500, 8192)
+    assert calls == ["local"]
+
+    # 远端合法 alias 使用 "gpu198"
+    calls.clear()
+    remote_ok = _make_remote_vram_fixture(
+        workspace, "job-vram-ok", "train.remote", "exp-ok", remote_content='{"alias": "gpu198"}'
+    )
+    assert evaluator._vram_pair(workspace, remote_ok) == (9500, 24576)
+    assert calls == ["gpu198"]
+
+    # 远端缺失/损坏/非法 alias 均返回 (peak, None)，绝不回退 "local"
+    bad_cases = [
+        ("job-vram-missing", None),
+        ("job-vram-badjson", "{broken"),
+        ("job-vram-list", '["gpu198"]'),
+        ("job-vram-empty", '{"alias": ""}'),
+        ("job-vram-dotdot", '{"alias": ".."}'),
+        ("job-vram-trav", '{"alias": "a..b"}'),
+        ("job-vram-slash", '{"alias": "a/b"}'),
+    ]
+    for jid, content in bad_cases:
+        calls.clear()
+        bad_job = _make_remote_vram_fixture(
+            workspace, jid, "train.remote", f"exp-{jid}", remote_content=content
+        )
+        assert evaluator._vram_pair(workspace, bad_job) == (9500, None), jid
+        assert calls == [], jid
+
+    # 远端无 run_dir
+    calls.clear()
+    no_run = jobs.Job(**{**remote_ok.__dict__, "run_dir": None})
+    assert evaluator._vram_pair(workspace, no_run) == (None, None)
+    assert calls == []
+
+    # 远端 symlink remote.json 拒绝
+    calls.clear()
+    outside = tmp_path / "ext_remote.json"
+    outside.write_text('{"alias": "gpu198"}', encoding="utf-8")
+    sym_job = _make_remote_vram_fixture(workspace, "job-vram-sym", "train.remote", "exp-sym")
+    sym_file = workspace / "projects" / "demo" / str(sym_job.run_dir) / "remote.json"
+    sym_file.symlink_to(outside)
+    assert evaluator._vram_pair(workspace, sym_job) == (9500, None)
+    assert calls == []
+
+
+def _make_remote_vram_fixture(
+    workspace: Path,
+    job_id: str,
+    kind: str,
+    exp_name: str,
+    *,
+    remote_content: str | None = None,
+) -> jobs.Job:
+    run_rel = f"experiments/{exp_name}"
+    run_abs = workspace / "projects" / "demo" / run_rel
+    run_abs.mkdir(parents=True, exist_ok=True)
+    (run_abs / "vram.json").write_text(json.dumps({"peak_mib": 9500}), encoding="utf-8")
+    if remote_content is not None:
+        (run_abs / "remote.json").write_text(remote_content, encoding="utf-8")
+    return jobs.create_job(
+        workspace, job_id, "demo", kind, "cmd", f"state/logs/{job_id}.log", run_dir=run_rel
+    )

@@ -185,3 +185,47 @@ def test_container_run_gets_deterministic_name() -> None:
         "python",
         "build_data.py",
     ]
+
+
+def test_daemon_main_invokes_sync_remote_jobs_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """daemon.main 在 reap 与 monitor.poll 间调用 sync_remote_jobs，异常不拖垮主循环。"""
+    from ftflow.core import pipelines
+    from ftflow.deploy import dispatch
+    from ftflow.supervisor import monitor
+
+    root = prepare(tmp_path)
+    calls: list[tuple[str, object]] = []
+
+    monkeypatch.setattr(daemon.signal, "signal", lambda *a, **k: None)
+    monkeypatch.setattr(daemon, "_STOP", False)
+    monkeypatch.setattr(daemon, "refresh", lambda r: None)
+    monkeypatch.setattr(service, "reap", lambda r: calls.append(("reap", None)))
+
+    def _fake_sync(r: Path, *, on_terminal: object = None) -> dict[str, int]:
+        calls.append(("sync", on_terminal))
+        raise RuntimeError("remote boom")
+
+    monkeypatch.setattr(dispatch, "sync_remote_jobs", _fake_sync)
+    monkeypatch.setattr(monitor, "poll", lambda r: calls.append(("poll", None)))
+    monkeypatch.setattr(
+        pipelines,
+        "advance_pipelines",
+        lambda *a, **k: calls.append(("advance", None)),
+    )
+
+    def _stop_after_one(seconds: float) -> None:
+        daemon._STOP = True
+
+    monkeypatch.setattr(daemon, "_wait_or_stop", _stop_after_one)
+
+    code = daemon.main([str(root)])
+    assert code == 0
+    assert calls == [
+        ("reap", None),
+        ("sync", service.notify_job_terminal),
+        ("poll", None),
+        ("advance", None),
+    ]
+    assert "remote boom" in capsys.readouterr().err

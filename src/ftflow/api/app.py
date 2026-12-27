@@ -300,6 +300,14 @@ async def _pipeline_loop(
         if not jobs.store_path(root).is_file():
             continue
         try:
+            await asyncio.to_thread(
+                dispatch.sync_remote_jobs, root, on_terminal=service.notify_job_terminal
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 远端遥测同步异常不得拖垮 web 进程
+            logger.warning("remote sync tick failed: %s", scrub(root, str(exc)))
+        try:
             await asyncio.to_thread(pipelines.advance_pipelines, root, pipe_exec, owner="web")
         except asyncio.CancelledError:
             raise

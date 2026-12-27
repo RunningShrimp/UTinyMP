@@ -24,6 +24,7 @@ from typing import Any
 
 from ftflow.core import audit, generator, hardware, importer, jobs, pipelines, runner
 from ftflow.core.errors import EXIT_CONFIG, EXIT_QUALITY_GATE, FtwError
+from ftflow.deploy import dispatch
 from ftflow.supervisor import monitor, service
 
 STATE_PATH = "state/daemon.json"
@@ -402,6 +403,11 @@ def main(args: list[str]) -> int:
         while not _STOP:
             # reap 只把「进程已消失」的任务标失败，不碰活着的（R1）。
             service.reap(root)
+            # 远端 detached 任务增量遥测同步与终态回收（ADR-0032 D3）。
+            try:
+                dispatch.sync_remote_jobs(root, on_terminal=service.notify_job_terminal)
+            except Exception as exc:  # 远端同步故障不能拖垮 daemon 主循环
+                print(f"remote sync 轮询失败：{exc}", file=sys.stderr)
             # 监控评估（05-ops §3）：只产 findings/告警信号，不碰进程（REQ-OPS-001）。
             try:
                 monitor.poll(root)

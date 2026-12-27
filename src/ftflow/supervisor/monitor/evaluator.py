@@ -17,6 +17,7 @@ import fcntl
 import json
 import math
 import os
+import re
 import sys
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -28,7 +29,7 @@ from typing import Any, Final, Literal
 from pydantic import Field
 
 from ftflow.adapters import llamafactory
-from ftflow.core import jobs, locks, logs, runner, vram
+from ftflow.core import jobs, locks, logs, paths, runner, vram
 from ftflow.core.chat import Finding, FindingEvidence
 from ftflow.core.errors import FtwError
 from ftflow.core.hardware import load_cached
@@ -432,16 +433,61 @@ def _spec_epochs(root: Path, project: str) -> float | None:
     return None
 
 
+_ALIAS_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _job_target_alias(root: Path, job: jobs.Job) -> str | None:
+    """解析任务真实目标别名；远端缺失/损坏/非法时返回 None（绝不回退 local）。"""
+    if not job.kind.endswith(".remote"):
+        return "local"
+    if not job.run_dir:
+        return None
+    try:
+        project_rel = Path(job.project)
+        run_rel = Path(job.run_dir)
+        if (
+            len(project_rel.parts) != 1
+            or project_rel.is_absolute()
+            or ".." in project_rel.parts
+            or run_rel.is_absolute()
+            or ".." in run_rel.parts
+            or run_rel == Path(".")
+        ):
+            return None
+        project_dir = paths.assert_no_symlink_chain(root / "projects" / project_rel, root)
+        remote_file = paths.assert_no_symlink_chain(
+            project_dir / run_rel / "remote.json", project_dir
+        )
+        payload = json.loads(remote_file.read_text(encoding="utf-8"))
+    except (FtwError, OSError, json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    alias = payload.get("alias")
+    if (
+        not isinstance(alias, str)
+        or not alias
+        or alias in {".", ".."}
+        or ".." in alias
+        or not _ALIAS_RE.fullmatch(alias)
+    ):
+        return None
+    return alias
+
+
 def _vram_pair(root: Path, job: jobs.Job) -> tuple[float | None, float | None]:
-    """(峰值, 总量)：峰值读 run 目录采样文件，总量读本地硬件缓存（无则 None）。"""
+    """(峰值, 总量)：峰值读采样文件，总量按目标别名读缓存（远端无效不回退 local）。"""
     peak: float | None = None
     if job.run_dir:
         peak = vram.read_peak(
             root / "projects" / job.project / job.run_dir / vram.FILE_NAME
         )
+    alias = _job_target_alias(root, job)
+    if alias is None:
+        return peak, None
     total: float | None = None
     try:
-        profile = load_cached("local")
+        profile = load_cached(alias)
         if profile is not None and profile.accelerator == "cuda":
             total = profile.vram_total_mib
     except (FtwError, OSError):
