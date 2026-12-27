@@ -543,3 +543,268 @@ def test_collect_accepts_absolute_path_inside_project(demo: Path) -> None:
 
     assert main(["agent", "data", "demo", "--collect"]) == EXIT_OK
     assert (demo / collect.SOURCE_DIR / "abs_ok" / "s.jsonl").is_file()
+
+
+# --- M2-B Task 4：hf 来源、LICENSE_DENY、缓存防穿越与 ModelScope 加固 ------------
+
+
+def test_collect_imports_license_guard_from_dataset_hub_not_search() -> None:
+    """collect 必须直接从 dataset_hub 导入 is_denied_license，严禁反向依赖 search。"""
+    import ast
+
+    source = Path(collect.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+    imports = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            imports.append(node.module)
+        elif isinstance(node, ast.Import):
+            imports.extend(alias.name for alias in node.names)
+    assert not any(name == "ftflow.agent.search" or name.endswith(".search") for name in imports)
+    assert any("dataset_hub" in name for name in imports)
+
+
+@pytest.mark.parametrize(
+    "license_value",
+    [
+        "CC BY-NC 4.0",
+        "gplv3",
+        "mit, cc-by-nc-4.0",
+        "MIT AND GPL-3.0",
+        ["mit", "cc-by-nc-4.0"],
+    ],
+)
+def test_collect_denies_normalized_and_composite_licenses_before_writing(
+    demo: Path, license_value: Any
+) -> None:
+    """LICENSE_DENY 变体、复合 SPDX 与列表型许可均在预检与收集时退 2 且零落盘。"""
+    source = _source_dir(demo, "denied_lic", ['{"messages": [{"role": "user", "content": "a"}]}\n'])
+    manifest = _write_manifest(
+        demo,
+        [{"id": "denied_src", "type": "local", "path": source, "license": license_value}],
+    )
+    specs = collect.load_manifest(manifest)
+
+    with pytest.raises(FtwError) as plan_err:
+        collect.plan_collect(specs, demo)
+    assert plan_err.value.code == EXIT_CONFIG
+
+    with pytest.raises(FtwError) as collect_err:
+        collect.collect_sources(demo, manifest, approve=True)
+    assert collect_err.value.code == EXIT_CONFIG
+    assert not (demo / collect.SOURCE_DIR / "denied_src").exists()
+
+
+@pytest.mark.parametrize("kind", ["hf", "modelscope"])
+@pytest.mark.parametrize("bad_id", ["../bad", "a?b", "a/b/c"])
+def test_spec_from_entry_rejects_invalid_hub_id(kind: str, bad_id: str) -> None:
+    """hf/modelscope 的 dataset_id 必须通过 validate_strict_hub_id。"""
+    with pytest.raises(FtwError) as caught:
+        collect._spec_from_entry({"id": "bad_hub", "type": kind, "dataset_id": bad_id})
+    assert caught.value.code == EXIT_CONFIG
+
+
+def test_spec_from_entry_accepts_hf_and_modelscope_owner_name() -> None:
+    """hf 与 modelscope 均接受 owner/name；hf 缺 dataset_id 报 EXIT_CONFIG。"""
+    hf_spec = collect._spec_from_entry({"id": "hf_ok", "type": "hf", "dataset_id": "owner/name"})
+    ms_spec = collect._spec_from_entry(
+        {"id": "ms_ok", "type": "modelscope", "dataset_id": "owner/name"}
+    )
+    assert hf_spec.type == "hf" and hf_spec.origin == "owner/name"
+    assert ms_spec.type == "modelscope" and ms_spec.origin == "owner/name"
+    assert "hf" in collect.SOURCE_TYPES
+    with pytest.raises(FtwError) as missing:
+        collect._spec_from_entry({"id": "hf_miss", "type": "hf"})
+    assert missing.value.code == EXIT_CONFIG
+
+
+def test_read_cache_rejects_symlinked_index_json(tmp_path: Path) -> None:
+    """cache.json 本身是符号链接时，读取前即拦截、清理缓存并返回 None。"""
+    import hashlib
+
+    cache_dir = tmp_path / "cache_entry"
+    cache_dir.mkdir()
+    content = b'{"ok": true}\n'
+    (cache_dir / "a.jsonl").write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"files": {"a.jsonl": digest}}), encoding="utf-8")
+    (cache_dir / collect.CACHE_INDEX).symlink_to(outside)
+
+    assert collect._read_cache(cache_dir) is None
+    assert not cache_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "bad_rel",
+    [
+        "/etc/passwd",
+        "/abs.jsonl",
+        "../escape.jsonl",
+        "sub\\evil.jsonl",
+        "",
+        "C:foo.jsonl",
+        "a\x00b",
+    ],
+)
+def test_read_cache_rejects_unsafe_relative_paths_before_join(
+    tmp_path: Path, bad_rel: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """cache.json 内含绝对路径、前导斜杠、..、反斜杠、空串、盘符或 NUL 时拒读并清缓存。"""
+    import hashlib
+
+    escape = tmp_path / "escape.jsonl"
+    content = b'{"escape": true}\n'
+    escape.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    cache_dir = tmp_path / "cache_entry"
+    cache_dir.mkdir()
+    rel = str(escape) if bad_rel == "/abs.jsonl" else bad_rel
+    (cache_dir / collect.CACHE_INDEX).write_text(
+        json.dumps({"files": {rel: digest}}), encoding="utf-8"
+    )
+    hashed_paths: list[Path] = []
+    real_sha = collect._sha256_file
+
+    def _spy_sha(path: Path) -> str:
+        hashed_paths.append(path)
+        return real_sha(path)
+
+    monkeypatch.setattr(collect, "_sha256_file", _spy_sha)
+    assert collect._read_cache(cache_dir) is None
+    assert not cache_dir.exists()
+    assert hashed_paths == []
+
+
+def test_read_cache_rejects_symlinked_cached_file(tmp_path: Path) -> None:
+    """缓存目录内的条目为符号链接时拒读、清缓存并返回 None。"""
+    import hashlib
+
+    outside = tmp_path / "secret.jsonl"
+    content = b'{"secret": true}\n'
+    outside.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    cache_dir = tmp_path / "cache_entry"
+    cache_dir.mkdir()
+    (cache_dir / "leak.jsonl").symlink_to(outside)
+    (cache_dir / collect.CACHE_INDEX).write_text(
+        json.dumps({"files": {"leak.jsonl": digest}}), encoding="utf-8"
+    )
+
+    assert collect._read_cache(cache_dir) is None
+    assert not cache_dir.exists()
+
+
+def test_collect_modelscope_timeout_env_scrub_and_size_limit(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_collect_modelscope 校验签名、超时转 4、注入 hub env、脱敏错误、超限删目录退 6。"""
+    import subprocess
+
+    from ftflow.core import settings
+
+    root = demo.parent.parent
+    token = "ms_secret_token_12345678"
+    settings.update_settings(
+        root,
+        settings.SettingsPatch(hub=settings.HubPatch(modelscope_token=token)),
+    )
+    spec = collect.SourceSpec(
+        id="ms_item", type="modelscope", origin="owner/name", dataset_id="owner/name"
+    )
+    target = demo / collect.SOURCE_DIR / "ms_item"
+    monkeypatch.setattr(collect.shutil, "which", lambda name: "/usr/bin/modelscope")
+
+    captured: dict[str, Any] = {}
+
+    def _timeout_run(*args: Any, **kwargs: Any) -> Any:
+        captured["kwargs"] = kwargs
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(collect.subprocess, "run", _timeout_run)
+    with pytest.raises(FtwError) as timeout_err:
+        collect._collect_modelscope(spec, target, limit=1024, root=root)
+    assert timeout_err.value.code == EXIT_SOURCE
+    assert captured["kwargs"]["timeout"] == collect.MODELSCOPE_TIMEOUT_S
+    assert captured["kwargs"]["env"][settings.MODELSCOPE_TOKEN_ENV] == token
+    assert not target.exists()
+
+    def _fail_run(*args: Any, **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(
+            args=args[0], returncode=1, stdout="", stderr=f"auth failed with Bearer {token}"
+        )
+
+    monkeypatch.setattr(collect.subprocess, "run", _fail_run)
+    with pytest.raises(FtwError) as fail_err:
+        collect._collect_modelscope(spec, target, limit=1024, root=root)
+    assert fail_err.value.code == EXIT_SOURCE
+    assert token not in (fail_err.value.hint or "")
+    assert not target.exists()
+
+    def _big_run(cmd: list[str], **kwargs: Any) -> Any:
+        dest = Path(cmd[cmd.index("--local_dir") + 1])
+        dest.mkdir(parents=True, exist_ok=True)
+        (dest / "big.jsonl").write_bytes(b"x" * 200)
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(collect.subprocess, "run", _big_run)
+    with pytest.raises(FtwError) as size_err:
+        collect._collect_modelscope(spec, target, limit=50, root=root)
+    assert size_err.value.code == EXIT_APPROVAL
+    assert not target.exists()
+
+
+def test_collect_one_rejects_unknown_source_type(demo: Path) -> None:
+    """_collect_one 显式 elif 分发，未知类型抛 EXIT_CONFIG 而非静默落入 ModelScope。"""
+    spec = collect.SourceSpec(id="weird", type="ftp", origin="ftp://example.com/a")
+    with pytest.raises(FtwError) as caught:
+        collect._collect_one(demo, spec)
+    assert caught.value.code == EXIT_CONFIG
+
+
+def test_collect_hf_source_via_mock_transport_and_cache(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """hf 来源经 dataset_hub.HTTP_TRANSPORT 下载落盘并写入可命中缓存。"""
+    import httpx
+
+    from ftflow.agent import dataset_hub
+
+    body = (
+        b'{"messages": [{"role": "user", "content": "hi"}, '
+        b'{"role": "assistant", "content": "yo"}]}\n'
+    )
+    calls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        if "/api/datasets/owner/demo-ds" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "owner/demo-ds",
+                    "sha": "abc123",
+                    "cardData": {"license": "mit"},
+                    "siblings": [{"rfilename": "train.jsonl", "size": len(body)}],
+                },
+            )
+        if "/resolve/abc123/train.jsonl" in request.url.path:
+            return httpx.Response(200, content=body)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(dataset_hub, "HTTP_TRANSPORT", httpx.MockTransport(_handler))
+    manifest = _write_manifest(
+        demo,
+        [{"id": "hf_demo", "type": "hf", "dataset_id": "owner/demo-ds", "license": "MIT"}],
+    )
+
+    payload = collect.collect_sources(demo, manifest, approve=True)
+    saved = demo / collect.SOURCE_DIR / "hf_demo" / "train.jsonl"
+    assert saved.is_file()
+    assert saved.read_bytes() == body
+    assert payload["cache_hits"] == []
+
+    calls.clear()
+    second = collect.collect_sources(demo, manifest, approve=True)
+    assert second["cache_hits"] == ["hf_demo"]
+    assert calls == []

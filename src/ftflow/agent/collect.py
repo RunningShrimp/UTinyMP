@@ -30,13 +30,15 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import yaml
 
-from ftflow.core import edits
+from ftflow.agent import dataset_hub
+from ftflow.agent.dataset_hub import HubDownloadOptions, is_denied_license
+from ftflow.core import edits, models, paths, settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_SOURCE, FtwError
 from ftflow.core.importer import write_sources_lock
 from ftflow.core.paths import WORKSPACE_CACHE_DIR
@@ -53,13 +55,15 @@ CHUNK_BYTES = 65536
 # 重复率保留 4 位小数：够看趋势，又不假装精确。
 RATE_DECIMALS = 4
 HTTP_TIMEOUT_S = 60
-SOURCE_TYPES = ("local", "http", "modelscope")
+MODELSCOPE_TIMEOUT_S = models.DOWNLOAD_TIMEOUT_S
+SOURCE_TYPES = ("local", "http", "modelscope", "hf")
 # 工程外本地来源的拒绝提示：明确拒绝，不静默拷进工程（AGENTS §2.4 #4）。
 LOCAL_PATH_HINT = (
     f"把数据放进 {SOURCE_DIR}/ 后用工程内相对路径引用；"
     "工程外数据请先登记为已声明来源并经审批导入"
 )
 SOURCE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 # raw 是导入数据的保留 id，收集来源不能占用。
 RESERVED_IDS = frozenset({"raw"})
 # 下载缓存的落点与清单文件名（cache/ 已在 WORKSPACE_DIRS，ADR-0018）。
@@ -148,14 +152,16 @@ def _spec_from_entry(entry: dict[str, Any]) -> SourceSpec:
         raise FtwError(f"来源 {source_id} 缺 path", code=EXIT_CONFIG)
     if kind == "http" and not url:
         raise FtwError(f"来源 {source_id} 缺 url", code=EXIT_CONFIG)
-    if kind == "modelscope" and not dataset_id:
-        raise FtwError(f"来源 {source_id} 缺 dataset_id", code=EXIT_CONFIG)
-    origin = {"local": path, "http": url, "modelscope": dataset_id}[kind]
+    if kind in ("modelscope", "hf"):
+        if not dataset_id:
+            raise FtwError(f"来源 {source_id} 缺 dataset_id", code=EXIT_CONFIG)
+        models.validate_strict_hub_id(dataset_id)
+    origin = {"local": path, "http": url, "modelscope": dataset_id, "hf": dataset_id}[kind]
     return SourceSpec(
         id=source_id,
         type=kind,
         origin=origin,
-        license=str(entry.get("license", "") or "unknown"),
+        license=dataset_hub.format_license(entry.get("license")),
         paid=bool(entry.get("paid", False)),
         path=path,
         url=url,
@@ -414,6 +420,18 @@ def estimate_size(spec: SourceSpec, base: Path) -> int | None:
     return None
 
 
+def _check_license_allowed(spec: SourceSpec) -> None:
+    """命中 LICENSE_DENY 时 fail-closed 拦截（在估算/联网/落盘之前）。"""
+    denied, reasons = is_denied_license(spec.license)
+    if denied:
+        joined = "、".join(reasons)
+        raise FtwError(
+            f"来源 {spec.id} 许可证命中禁止清单（{joined}）：{spec.license}",
+            code=EXIT_CONFIG,
+            hint="移除或替换该数据集来源（LICENSE_DENY 不可绕过）",
+        )
+
+
 def plan_collect(
     specs: list[SourceSpec], base: Path, *, limit: int = SIZE_LIMIT_BYTES
 ) -> CollectPlan:
@@ -425,6 +443,7 @@ def plan_collect(
     sizes: dict[str, int | None] = {}
     approvals: list[tuple[str, str]] = []
     for spec in specs:
+        _check_license_allowed(spec)
         size = estimate_size(spec, base)
         sizes[spec.id] = size
         reasons: list[str] = []
@@ -514,8 +533,29 @@ def _collect_http(spec: SourceSpec, target: Path, limit: int) -> None:
         )
 
 
-def _collect_modelscope(spec: SourceSpec, target: Path) -> None:
-    """ModelScope 来源：调官方 CLI 拉数据集；本机没装就报不可达。"""
+def _check_downloaded_size(target: Path, limit: int, dataset_id: str) -> None:
+    try:
+        total = _local_size(target) if target.exists() else 0
+    except FtwError:
+        shutil.rmtree(target, ignore_errors=True)
+        raise
+    if total > limit:
+        shutil.rmtree(target, ignore_errors=True)
+        raise FtwError(
+            f"下载超过 {_human_bytes(limit)}：{dataset_id}",
+            code=EXIT_APPROVAL,
+            hint="加 --approve 继续",
+        )
+
+
+def _collect_modelscope(
+    spec: SourceSpec,
+    target: Path,
+    *,
+    limit: int = SIZE_LIMIT_BYTES,
+    root: Path | None = None,
+) -> None:
+    """ModelScope 来源：调官方 CLI 拉数据集（带超时、凭据合并、脱敏与体积上限）。"""
     binary = shutil.which("modelscope")
     if binary is None:
         raise FtwError(
@@ -523,20 +563,34 @@ def _collect_modelscope(spec: SourceSpec, target: Path) -> None:
             code=EXIT_SOURCE,
             hint="pip install modelscope 后重试",
         )
+    env, secret_values = settings.merged_hub_env(root)
     target.mkdir(parents=True, exist_ok=True)
-    result = subprocess.run(
-        [binary, "download", "--dataset", spec.dataset_id, "--local_dir", str(target)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            [binary, "download", "--dataset", spec.dataset_id, "--local_dir", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=MODELSCOPE_TIMEOUT_S,
+            env=env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        shutil.rmtree(target, ignore_errors=True)
+        raise FtwError(
+            f"ModelScope 拉取超时（{MODELSCOPE_TIMEOUT_S}s）：{spec.dataset_id}",
+            code=EXIT_SOURCE,
+            hint="检查网络或缩小数据集范围后重试",
+        ) from exc
     if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "").strip()[-200:]
+        shutil.rmtree(target, ignore_errors=True)
+        raw_detail = (result.stderr or result.stdout or "").strip()
+        detail = settings.scrub_secrets(raw_detail, secret_values)[-200:]
         raise FtwError(
             f"ModelScope 拉取失败：{spec.dataset_id}",
             code=EXIT_SOURCE,
             hint=detail or "看 modelscope download 的输出",
         )
+    _check_downloaded_size(target, limit, spec.dataset_id)
 
 
 def _file_entries(target: Path, project_dir: Path) -> list[dict[str, Any]]:
@@ -572,33 +626,66 @@ def _cache_dir(project_dir: Path, spec: SourceSpec) -> Path | None:
         key = f"http:{spec.url}"
     elif spec.type == "modelscope":
         key = f"modelscope:{spec.dataset_id}"
+    elif spec.type == "hf":
+        key = f"hf:{spec.dataset_id}"
     else:
         return None
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:CACHE_KEY_CHARS]
     return workspace_root(project_dir) / CACHE_SUBDIR / digest
 
 
-def _read_cache(cache_dir: Path | None) -> list[str] | None:
-    """读缓存清单：文件齐且摘要都对才算命中；损坏按未命中处理（清掉重下）。
+def _is_safe_cache_rel(relative: Any) -> bool:
+    """在拼接 cache_dir / relative 前拒绝空串、绝对路径、盘符、..、反斜杠与 NUL。"""
+    if not isinstance(relative, str) or not relative:
+        return False
+    if "\x00" in relative or "\\" in relative or relative.startswith("/"):
+        return False
+    if _DRIVE_PREFIX_RE.match(relative):
+        return False
+    posix = PurePosixPath(relative)
+    if posix.is_absolute() or ".." in posix.parts:
+        return False
+    return bool(posix.parts) and all(seg not in ("", ".", "..") for seg in relative.split("/"))
 
-    清掉的只是本函数拼出来的、workspace/cache/datasets 下的可再生缓存目录。
-    """
-    if cache_dir is None:
+
+def _drop_corrupt_cache(cache_dir: Path) -> None:
+    if not cache_dir.is_symlink():
+        shutil.rmtree(cache_dir, ignore_errors=True)
+
+
+def _read_cache(cache_dir: Path | None) -> list[str] | None:
+    """读缓存清单：拒符号链接与穿越路径，摘要全过才命中；损坏则清缓存按未命中处理。"""
+    if cache_dir is None or cache_dir.is_symlink():
         return None
     index_path = cache_dir / CACHE_INDEX
+    try:
+        paths.assert_no_symlink_chain(index_path, cache_dir)
+    except FtwError:
+        _drop_corrupt_cache(cache_dir)
+        return None
     if not index_path.is_file():
         return None
     try:
         payload = json.loads(index_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
+        _drop_corrupt_cache(cache_dir)
         return None
     files = payload.get("files") if isinstance(payload, dict) else None
     if not isinstance(files, dict) or not files:
+        _drop_corrupt_cache(cache_dir)
         return None
     for relative, digest in files.items():
-        path = cache_dir / str(relative)
+        if not _is_safe_cache_rel(relative):
+            _drop_corrupt_cache(cache_dir)
+            return None
+        path = cache_dir / relative
+        try:
+            paths.assert_no_symlink_chain(path, cache_dir)
+        except FtwError:
+            _drop_corrupt_cache(cache_dir)
+            return None
         if not path.is_file() or _sha256_file(path) != str(digest):
-            shutil.rmtree(cache_dir)  # 可再生缓存：损坏即弃，下次重新下载
+            _drop_corrupt_cache(cache_dir)
             return None
     return [str(name) for name in files]
 
@@ -623,6 +710,23 @@ def _write_cache(cache_dir: Path | None, target: Path) -> None:
         )
 
 
+def _copy_from_cache(cache_dir: Path, target: Path, cached: list[str], spec: SourceSpec) -> None:
+    """命中：整份拷进工程（不引用不软链，G3/G5 不破），按清单核对 sha256。"""
+    for relative in cached:
+        destination = target / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(cache_dir / relative, destination)
+    if spec.sha256:
+        for relative in cached:
+            path = target / relative
+            if path.is_file() and _sha256_file(path) != spec.sha256:
+                raise FtwError(
+                    f"缓存内容与清单里的 sha256 不一致：{spec.origin}",
+                    code=EXIT_SOURCE,
+                    hint="源站可能换了内容：清掉 workspace 缓存后重试",
+                )
+
+
 def _collect_one(
     project_dir: Path, spec: SourceSpec, *, limit: int = SIZE_LIMIT_BYTES
 ) -> tuple[dict[str, Any], bool]:
@@ -632,26 +736,22 @@ def _collect_one(
     cached = _read_cache(cache_dir)
     cache_hit = cached is not None
     if cached is not None and cache_dir is not None:
-        # 命中：整份拷进工程（工程内仍是完整拷贝，不引用不软链，G3/G5 不破）
-        for relative in cached:
-            destination = target / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(cache_dir / relative, destination)
-        if spec.sha256:
-            for relative in cached:
-                path = target / relative
-                if path.is_file() and _sha256_file(path) != spec.sha256:
-                    raise FtwError(
-                        f"缓存内容与清单里的 sha256 不一致：{spec.origin}",
-                        code=EXIT_SOURCE,
-                        hint="源站可能换了内容：清掉 workspace 缓存后重试",
-                    )
+        _copy_from_cache(cache_dir, target, cached, spec)
     elif spec.type == "local":
         _collect_local(spec, target, project_dir)
     elif spec.type == "http":
         _collect_http(spec, target, limit)
+    elif spec.type == "hf":
+        adapter = dataset_hub.get_adapter("hf")
+        adapter.download(
+            spec.dataset_id,
+            target,
+            HubDownloadOptions(max_bytes=limit, root=workspace_root(project_dir)),
+        )
+    elif spec.type == "modelscope":
+        _collect_modelscope(spec, target, limit=limit, root=workspace_root(project_dir))
     else:
-        _collect_modelscope(spec, target)
+        raise FtwError(f"来源类型不支持：{spec.type}", code=EXIT_CONFIG)
     if not cache_hit and spec.type != "local":
         _write_cache(cache_dir, target)  # 下载型来源成功后回填缓存；本地来源不缓存
     files = _file_entries(target, project_dir)
@@ -777,6 +877,15 @@ def _append_audit(project_dir: Path, payload: dict[str, Any]) -> None:
         handle.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def _resolve_limit(max_bytes: int | None) -> int:
+    if max_bytes is None:
+        return SIZE_LIMIT_BYTES
+    if int(max_bytes) <= 0:
+        raise FtwError("max_bytes 必须是正整数", code=EXIT_CONFIG)
+    # 只许收紧不许放宽：2 GB 是审批红线，不是可调参数（02-data §3）
+    return min(int(max_bytes), SIZE_LIMIT_BYTES)
+
+
 def collect_sources(
     project_dir: Path,
     manifest_path: Path,
@@ -785,19 +894,11 @@ def collect_sources(
     command: list[str] | None = None,
     max_bytes: int | None = None,
 ) -> dict[str, Any]:
-    """按清单收集来源：预检 → 收集 → 登记 → 报重复率。
-
-    审批没过就抛 FtwError(code=6)，此时一个字节都还没落地。
-    max_bytes 只允许收紧阈值（不能放宽 2 GB 红线）；下载命中 workspace 缓存时
-    不重复下载，审计行记 cache_hit（ADR-0018 附带裁决 #8）。
-    """
-    limit = SIZE_LIMIT_BYTES
-    if max_bytes is not None:
-        if int(max_bytes) <= 0:
-            raise FtwError("max_bytes 必须是正整数", code=EXIT_CONFIG)
-        # 只许收紧不许放宽：2 GB 是审批红线，不是可调参数（02-data §3）
-        limit = min(int(max_bytes), SIZE_LIMIT_BYTES)
+    """按清单收集来源：许可证校验 → 预检 → 收集 → 登记 → 报重复率。"""
+    limit = _resolve_limit(max_bytes)
     specs = load_manifest(manifest_path)
+    for spec in specs:
+        _check_license_allowed(spec)
     plan = plan_collect(specs, project_dir, limit=limit)
     if plan.approvals and not approve:
         reasons = "；".join(f"{source_id}：{reason}" for source_id, reason in plan.approvals)
@@ -815,7 +916,6 @@ def collect_sources(
             cache_hits.append(spec.id)
     write_sources_lock(project_dir, entries)
     _write_manifest(project_dir, entries)
-    duplicates = analyze_duplicates(project_dir, entries)
     payload = {
         "apiVersion": "ftflow.dev/v1",
         "kind": "CollectReport",
@@ -826,7 +926,7 @@ def collect_sources(
         "sizes": plan.sizes,
         "cache_hits": cache_hits,
         "sources": entries,
-        "duplicates": duplicates,
+        "duplicates": analyze_duplicates(project_dir, entries),
         "manifest": f"{SOURCE_DIR}/{OUTPUT_MANIFEST}",
         "sources_lock": LOCK_PATH,
         "command": list(command or []),

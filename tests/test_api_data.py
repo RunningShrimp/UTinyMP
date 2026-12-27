@@ -612,3 +612,330 @@ def test_g_chat_004_overlap_injection_fails_closed(demo: Path) -> None:
     assert record["leakage"]["suggestions"]  # 去重/换 seed/调 ratios 建议回填
     snapshot = Path(record["snapshot"])
     assert (snapshot / "project.yaml").is_file()  # 旧 Spec 可回退
+
+
+# --- M2-B Task 4：公开数据集适配器列表、预览与防死锁一键导入 API --------------------
+
+
+def _jsonl_rows(count: int = 10) -> bytes:
+    rows = [
+        {
+            "messages": [
+                {"role": "user", "content": f"如何处理工单编号 {idx}？"},
+                {"role": "assistant", "content": f"请前往订单页核查工单 {idx} 状态。"},
+            ]
+        }
+        for idx in range(1, count + 1)
+    ]
+    return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
+
+
+def _make_fake_hub_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    license_value: str = "MIT",
+    dl_license: str | None = None,
+    primary_file: str = "train.jsonl",
+    content: bytes | None = None,
+    calls: list[str] | None = None,
+) -> Any:
+    from ftflow.agent import dataset_hub
+
+    payload = content if content is not None else _jsonl_rows(10)
+    log = calls if calls is not None else []
+
+    class _FakeAdapter:
+        id = "hf"
+        display_name = "HuggingFace"
+        available = True
+        requires_token = False
+        note = "fake"
+
+        def search(self, query: str, options: Any) -> list[dict[str, Any]]:
+            return []
+
+        def preview(self, dataset_id: str, options: Any) -> dict[str, Any]:
+            log.append(f"preview:{dataset_id}")
+            rows = [{"messages": [{"role": "user", "content": f"q{i}"}]} for i in range(25)]
+            limit = max(1, min(options.limit, 20))
+            return {
+                "source": "hf",
+                "dataset_id": dataset_id,
+                "revision": options.revision or "rev1",
+                "columns": ["messages"],
+                "rows": rows[:limit],
+                "row_count": len(rows[:limit]),
+                "truncated": True,
+                "license": license_value,
+            }
+
+        def download(self, dataset_id: str, dest_dir: Path, options: Any) -> dict[str, Any]:
+            log.append(f"download:{dataset_id}:{dest_dir}")
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            out = dest_dir / primary_file
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(payload)
+            return {
+                "source": "hf",
+                "dataset_id": dataset_id,
+                "revision": options.revision or "rev1",
+                "files": [primary_file],
+                "primary_file": primary_file,
+                "bytes": len(payload),
+                "format": "jsonl",
+                "mode": "raw",
+                "truncated": False,
+                "license": dl_license if dl_license is not None else license_value,
+            }
+
+    adapter = _FakeAdapter()
+    monkeypatch.setattr(dataset_hub, "get_adapter", lambda sid: adapter)
+    return adapter
+
+
+def test_hub_adapters_lists_four_entries(demo: Path) -> None:
+    """GET /api/datasets/hub/adapters 返回 4 项（opendatalab/kaggle available=False）。"""
+    client = _client(demo.parent.parent)
+    resp = client.get("/api/datasets/hub/adapters")
+    assert resp.status_code == 200
+    adapters = resp.json()["adapters"]
+    assert len(adapters) == 4
+    by_id = {item["id"]: item for item in adapters}
+    assert by_id["modelscope"]["available"] is True
+    assert by_id["hf"]["available"] is True
+    assert by_id["opendatalab"]["available"] is False
+    assert by_id["kaggle"]["available"] is False
+
+
+def test_hub_preview_validations_and_license_denied(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """预览校验 limit/source/dataset_id/revision，限 20 行并标 license_denied/denied_reasons。"""
+    client = _client(demo.parent.parent)
+    _make_fake_hub_adapter(monkeypatch, license_value="CC BY-NC 4.0")
+
+    assert (
+        client.get(
+            "/api/projects/demo/datasets/hub/preview",
+            params={"source": "hf", "dataset_id": "owner/ds", "limit": 21},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.get(
+            "/api/projects/demo/datasets/hub/preview",
+            params={"source": "huggingface", "dataset_id": "owner/ds"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.get(
+            "/api/projects/demo/datasets/hub/preview",
+            params={"source": "opendatalab", "dataset_id": "owner/ds"},
+        ).status_code
+        == 422
+    )
+    for bad_id in ("../bad", "a?b", "a/b/c"):
+        assert (
+            client.get(
+                "/api/projects/demo/datasets/hub/preview",
+                params={"source": "hf", "dataset_id": bad_id},
+            ).status_code
+            == 422
+        )
+    assert (
+        client.get(
+            "/api/projects/demo/datasets/hub/preview",
+            params={"source": "hf", "dataset_id": "owner/ds", "revision": "../main"},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.get(
+            "/api/projects/nope/datasets/hub/preview",
+            params={"source": "hf", "dataset_id": "owner/ds"},
+        ).status_code
+        == 404
+    )
+
+    ok = client.get(
+        "/api/projects/demo/datasets/hub/preview",
+        params={"source": "hf", "dataset_id": "owner/ds", "limit": 20},
+    )
+    assert ok.status_code == 200
+    body = ok.json()
+    assert len(body["rows"]) <= 20
+    assert body["license_denied"] is True
+    assert "cc-by-nc-4.0" in body["denied_reasons"]
+
+
+def test_hub_import_guards_missing_key_confirm_license_and_busy_before_download(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """导入守卫：缺键 400、confirm=False 409、非法源/id/rev 422、禁许 422、忙碌先拒不下载。"""
+    from ftflow.core import jobs
+
+    root = demo.parent.parent
+    client = _client(root)
+    url = "/api/projects/demo/datasets/hub/import"
+
+    assert (
+        client.post(url, json={"source": "hf", "dataset_id": "owner/ds", "confirm": True})
+        .status_code
+        == 400
+    )
+    unconfirmed = client.post(
+        url,
+        headers={"Idempotency-Key": "hub-unconf"},
+        json={"source": "hf", "dataset_id": "owner/ds", "confirm": False},
+    )
+    assert unconfirmed.status_code == 409
+    assert unconfirmed.json()["type"] == "urn:ftflow:error:approval-required"
+
+    assert (
+        client.post(
+            url,
+            headers={"Idempotency-Key": "hub-bad-src"},
+            json={"source": "huggingface", "dataset_id": "owner/ds", "confirm": True},
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            url,
+            headers={"Idempotency-Key": "hub-bad-rev"},
+            json={
+                "source": "hf",
+                "dataset_id": "owner/ds",
+                "revision": "../main",
+                "confirm": True,
+            },
+        ).status_code
+        == 422
+    )
+
+    calls: list[str] = []
+    _make_fake_hub_adapter(monkeypatch, license_value="MIT AND GPL-3.0", calls=calls)
+    before_raw = (demo / "datasets" / "source" / "raw.jsonl").read_bytes()
+    denied = client.post(
+        url,
+        headers={"Idempotency-Key": "hub-deny"},
+        json={"source": "hf", "dataset_id": "owner/ds", "confirm": True},
+    )
+    assert denied.status_code == 422
+    assert not any(entry.startswith("download:") for entry in calls)
+    assert (demo / "datasets" / "source" / "raw.jsonl").read_bytes() == before_raw
+
+    calls.clear()
+    _make_fake_hub_adapter(
+        monkeypatch, license_value="MIT", dl_license="AGPL-3.0-only", calls=calls
+    )
+    post_denied = client.post(
+        url,
+        headers={"Idempotency-Key": "hub-deny-dl"},
+        json={"source": "hf", "dataset_id": "owner/ds", "confirm": True},
+    )
+    assert post_denied.status_code == 422
+    assert (demo / "datasets" / "source" / "raw.jsonl").read_bytes() == before_raw
+
+    calls.clear()
+    _make_fake_hub_adapter(monkeypatch, license_value="MIT", calls=calls)
+    busy_job = jobs.create_job(
+        root, "job-busy-1", "demo", "train", "fake", str(root / "logs" / "busy.log")
+    )
+    jobs.mark_running(root, busy_job.id)
+    busy = client.post(
+        url,
+        headers={"Idempotency-Key": "hub-busy"},
+        json={"source": "hf", "dataset_id": "owner/ds", "confirm": True},
+    )
+    assert busy.status_code == 409
+    assert busy.json()["code"] == 17
+    assert calls == []
+
+
+def test_hub_import_success_releases_lock_before_phase2_and_audits(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """confirm=true 完成导入、快照、画像、锁外 Phase 2 重建、删临时目录、R4 审计与幂等重放。"""
+    from ftflow.core import data_workbench, locks, runner
+
+    root = demo.parent.parent
+    client = _client(root)
+    calls: list[str] = []
+    _make_fake_hub_adapter(monkeypatch, license_value="MIT", content=_jsonl_rows(12), calls=calls)
+
+    phase2_state: dict[str, Any] = {}
+    real_phase2 = data_workbench._run_phase2_rebuild
+
+    def _spy_phase2(ws_root: Path, proj_dir: Path, name: str, row_count: int) -> dict[str, Any]:
+        dl_entries = [entry for entry in calls if entry.startswith("download:")]
+        dl_path = Path(dl_entries[0].split(":", 2)[2])
+        phase2_state["staging_exists"] = dl_path.exists()
+        with locks.acquire(ws_root, (runner.project_lock(name), f"edit:{name}")):
+            phase2_state["lock_free"] = True
+        return real_phase2(ws_root, proj_dir, name, row_count)
+
+    monkeypatch.setattr(data_workbench, "_run_phase2_rebuild", _spy_phase2)
+    req_body = {"source": "hf", "dataset_id": "owner/ds", "confirm": True}
+    resp = client.post(
+        "/api/projects/demo/datasets/hub/import",
+        headers={"Idempotency-Key": "hub-ok-1"},
+        json=req_body,
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["rows"] == 12
+    assert body["snapshot"]
+    assert body["rebuilt"] is True
+    assert body["leakage"] is not None
+    assert body["rebuild_error"] is None
+    assert body["audit_ref"] == "agent/audit/demo.jsonl"
+    assert body["replayed"] is False
+    assert phase2_state == {"staging_exists": False, "lock_free": True}
+
+    audit_rows = _audit_lines(root, "demo")
+    assert audit_rows[-1]["action"] == "data.hub_import"
+    assert audit_rows[-1]["confirmed"] is True
+    assert audit_rows[-1]["source"] == "hf"
+    assert audit_rows[-1]["dataset_id"] == "owner/ds"
+
+    replay = client.post(
+        "/api/projects/demo/datasets/hub/import",
+        headers={"Idempotency-Key": "hub-ok-1"},
+        json=req_body,
+    )
+    assert replay.status_code == 200
+    assert replay.json()["replayed"] is True
+    assert replay.json()["rows"] == 12
+
+
+def test_hub_import_decompresses_jsonl_gz_and_rejects_unsupported(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """支持有界解压 .jsonl.gz 并拒不支持的扩展名（如 .parquet）。"""
+    import gzip
+
+    root = demo.parent.parent
+    client = _client(root)
+    gz_content = gzip.compress(_jsonl_rows(4))
+    _make_fake_hub_adapter(
+        monkeypatch, license_value="MIT", primary_file="train.jsonl.gz", content=gz_content
+    )
+    ok = client.post(
+        "/api/projects/demo/datasets/hub/import",
+        headers={"Idempotency-Key": "hub-gz"},
+        json={"source": "hf", "dataset_id": "owner/gz-ds", "confirm": True},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["rows"] == 4
+
+    _make_fake_hub_adapter(
+        monkeypatch, license_value="MIT", primary_file="train.parquet", content=b"PAR1"
+    )
+    bad = client.post(
+        "/api/projects/demo/datasets/hub/import",
+        headers={"Idempotency-Key": "hub-pq"},
+        json={"source": "hf", "dataset_id": "owner/pq-ds", "confirm": True},
+    )
+    assert bad.status_code == 422
