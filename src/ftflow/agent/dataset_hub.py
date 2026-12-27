@@ -16,7 +16,7 @@ import re
 import zipfile
 import zlib
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import IO, Any, Protocol
 from urllib.parse import quote, unquote, urlencode, urlsplit
 from xml.etree import ElementTree as ET
@@ -64,6 +64,11 @@ XLSX_WIDE_ENCODING_RE = re.compile(
     rb"encoding\s*=\s*['\"]\s*(?:utf-?(?:16|32)|ucs-?[24])", re.IGNORECASE
 )
 XLSX_XML_EXTENSIONS = frozenset({".xml", ".rels"})
+XLSX_EXTERNAL_REL_TYPES = frozenset({"hyperlink", "externallinkpath"})
+XLSX_EXTERNAL_SCHEMES: tuple[str, ...] = ("http://", "https://", "mailto:")
+XLSX_IMAGE_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff",
+})
 XLSX_CONTENT_TYPES_KEY = "[content_types].xml"
 XLSX_WIDE_BOMS: tuple[bytes, ...] = (
     b"\xff\xfe\x00\x00",
@@ -1040,13 +1045,24 @@ def _validate_rels_xml(rels_path: str, data: bytes) -> None:
             raise FtwError(
                 f"xlsx 关系文件 {rels_path} 含非法 TargetMode：{raw_mode!r}", code=EXIT_SOURCE
             )
-        if mode == "external":
-            continue
         rel_type = (elem.attrib.get("Type") or "").strip().rstrip("/").rsplit("/", 1)[-1].casefold()
         raw_target = (elem.attrib.get("Target") or "").strip()
+        if mode == "external":
+            if rel_type not in XLSX_EXTERNAL_REL_TYPES or not raw_target.casefold().startswith(
+                XLSX_EXTERNAL_SCHEMES
+            ):
+                raise FtwError(
+                    f"xlsx 关系文件 {rels_path} 含非法外部关系：{rel_type!r} -> {raw_target!r}",
+                    code=EXIT_SOURCE,
+                )
+            continue
         resolved = _resolve_rels_target(rels_path, raw_target).casefold()
         is_xml_target = posixpath.splitext(resolved)[1] in XLSX_XML_EXTENSIONS
-        is_media_image = rel_type == "image" and resolved.startswith("xl/media/")
+        is_media_image = (
+            rel_type == "image"
+            and resolved.startswith("xl/media/")
+            and PurePosixPath(resolved).suffix.lower() in XLSX_IMAGE_EXTENSIONS
+        )
         if not is_xml_target and not is_media_image:
             raise FtwError(
                 f"xlsx 关系文件 {rels_path} 指向非预期目标：{raw_target!r}", code=EXIT_SOURCE

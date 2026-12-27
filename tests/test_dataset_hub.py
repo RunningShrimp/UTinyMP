@@ -1332,6 +1332,15 @@ def test_xlsx_validates_content_types_xml() -> None:
         ("xl/_rels/workbook.xml.rels", "worksheet", "/C:/evil.xml", None),
         ("xl/_rels/workbook.xml.rels", "hyperlink", "https://example.com", " External"),
         ("xl/_rels/workbook.xml.rels", "worksheet", "worksheets/sheet1.png%23.xml", None),
+        ("xl/_rels/workbook.xml.rels", "worksheet", "xl/worksheets/sheet1.png", "External"),
+        ("xl/_rels/workbook.xml.rels", "worksheet", "xl/media/fake.png", "External"),
+        (
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            "hyperlink",
+            "xl/worksheets/sheet1.png",
+            "External",
+        ),
+        ("xl/drawings/_rels/drawing1.xml.rels", "image", "../media/fake.txt", None),
     ],
 )
 def test_xlsx_validates_rels_xml(
@@ -1345,7 +1354,13 @@ def test_xlsx_validates_rels_xml(
         f'{mode_attr} Target="{target}"/></Relationships>'
     ).encode()
     payload = _patch_xlsx_entries(
-        base, {rels_path: rels_xml, "xl/worksheets/sheet1.png": _TINY_PNG}
+        base,
+        {
+            rels_path: rels_xml,
+            "xl/worksheets/sheet1.png": _TINY_PNG,
+            "xl/media/fake.png": _TINY_PNG,
+            "xl/media/fake.txt": b"not an image",
+        },
     )
     with pytest.raises(FtwError) as err:
         dataset_hub._parse_xlsx_preview(payload, limit=20)
@@ -1385,6 +1400,20 @@ def test_xlsx_rejects_malformed_rels_and_ucs_ebcdic_and_prechecks_total(
 
 def test_xlsx_benign_media_logo_png_previews_cleanly() -> None:
     payload = _build_media_xlsx()
+    parsed = dataset_hub._parse_xlsx_preview(payload, limit=20)
+    assert parsed.columns == ["q", "a"]
+    assert parsed.rows == [{"q": "1", "a": "2"}]
+    assert parsed.truncated is False
+
+
+def test_xlsx_benign_external_hyperlink_previews_cleanly() -> None:
+    base = _xlsx_bytes([["q", "a"], ["1", "2"]])
+    sheet_rels = (
+        f'<Relationships xmlns="{_SHEET_RELS_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_REL_TYPE}/hyperlink" '
+        'TargetMode="External" Target="https://example.com"/></Relationships>'
+    ).encode()
+    payload = _patch_xlsx_entries(base, {"xl/worksheets/_rels/sheet1.xml.rels": sheet_rels})
     parsed = dataset_hub._parse_xlsx_preview(payload, limit=20)
     assert parsed.columns == ["q", "a"]
     assert parsed.rows == [{"q": "1", "a": "2"}]
