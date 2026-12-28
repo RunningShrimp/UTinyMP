@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from ftflow.agent import tools
@@ -967,6 +968,22 @@ def test_local_runtime_plan_and_app_adapter_wiring(
     assert old_cuda.json()["code"] == EXIT_PREFLIGHT
 
 
+def _assert_runtime_plan_project_rejected(
+    client: TestClient, app: FastAPI, root: Path, bad_proj: str
+) -> None:
+    expected_detail = f"工程不存在：{bad_proj}"
+    for url in (
+        f"/api/targets/lab/runtime-plan?project={bad_proj}",
+        f"/api/runtime/plan?project={bad_proj}",
+    ):
+        resp = client.get(url)
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == expected_detail
+    with pytest.raises(FtwError) as adapter_err:
+        app.state.ctx.executors_map[tools.EXEC_RUNTIME_PLAN](root, "local", bad_proj)
+    assert adapter_err.value.code == EXIT_CONFIG
+
+
 def test_runtime_plan_rejects_symlink_chains_and_newline_alias(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -979,6 +996,11 @@ def test_runtime_plan_rejects_symlink_chains_and_newline_alias(
         encoding="utf-8",
     )
     (sym_yaml_dir / "project.yaml").symlink_to(outside_yaml)
+    dangling_yaml_dir = workspace / "projects" / "sym-dangling"
+    dangling_yaml_dir.mkdir(parents=True)
+    (dangling_yaml_dir / "project.yaml").symlink_to(
+        tmp_path.parent / f"{workspace.name}-missing.yaml"
+    )
     (workspace / "projects" / "sym-dir").symlink_to(workspace / "projects" / "other-proj")
 
     app = create_app(workspace)
@@ -989,12 +1011,8 @@ def test_runtime_plan_rejects_symlink_chains_and_newline_alias(
     )
 
     assert client.get("/api/targets/lab%0A/runtime-plan").status_code == 422
-    for bad_proj in ("sym-yaml", "sym-dir"):
-        assert client.get(f"/api/targets/lab/runtime-plan?project={bad_proj}").status_code == 404
-        assert client.get(f"/api/runtime/plan?project={bad_proj}").status_code == 404
-        with pytest.raises(FtwError) as adapter_err:
-            app.state.ctx.executors_map[tools.EXEC_RUNTIME_PLAN](workspace, "local", bad_proj)
-        assert adapter_err.value.code == EXIT_CONFIG
+    for bad_proj in ("sym-yaml", "sym-dangling", "sym-dir"):
+        _assert_runtime_plan_project_rejected(client, app, workspace, bad_proj)
 
     sym_ws = tmp_path / "sym-ws"
     init_workspace(sym_ws, "sym-ws")
@@ -1009,11 +1027,7 @@ def test_runtime_plan_rejects_symlink_chains_and_newline_alias(
     sym_app = create_app(sym_ws)
     sym_client = TestClient(sym_app)
     sym_client.post("/api/targets", json={"alias": "lab", "host": "10.0.0.5"})
-    assert sym_client.get("/api/targets/lab/runtime-plan?project=ext-proj").status_code == 404
-    assert sym_client.get("/api/runtime/plan?project=ext-proj").status_code == 404
-    with pytest.raises(FtwError) as ws_err:
-        sym_app.state.ctx.executors_map[tools.EXEC_RUNTIME_PLAN](sym_ws, "local", "ext-proj")
-    assert ws_err.value.code == EXIT_CONFIG
+    _assert_runtime_plan_project_rejected(sym_client, sym_app, sym_ws, "ext-proj")
 
 
 def test_runtime_plan_tool_end_to_end_via_app_executors_map(

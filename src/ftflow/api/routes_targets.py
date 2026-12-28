@@ -389,13 +389,11 @@ def _plan_options_for_project(root: Path, project: str | None) -> runtime_plan.P
     """解析可选工程的运行规划选项；image 保持 Spec 原值以免遮蔽默认 GPU 镜像。"""
     if project is None:
         return runtime_plan.PlanOptions(requested_mode="auto")
-    proj_dir = project_dir(root, project)
     try:
         paths.assert_no_symlink_chain(root / "projects" / project / "project.yaml", root)
     except FtwError as exc:
-        raise HTTPException(
-            status_code=404, detail=f"项目不存在或路径非法: {project}"
-        ) from exc
+        raise HTTPException(status_code=404, detail=f"工程不存在：{project}") from exc
+    proj_dir = project_dir(root, project)
     rt_settings = runner.runtime_settings(proj_dir)
     return runtime_plan.PlanOptions(
         requested_mode=dispatch.requested_mode(rt_settings),
