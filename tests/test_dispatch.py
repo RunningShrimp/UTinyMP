@@ -827,6 +827,8 @@ def test_dispatch_docker_container_forwards_remote_uid_gid(
 
     dispatch.dispatch_train(workspace, project, "demo", "dk")
 
+    assert fake.image == "ftflow-train-gpu:0.1"
+    assert fake.gpu_checked == ("ftflow-train-gpu:0.1", "all")
     assert fake.engine == "docker"
     assert fake.gpu_engine == "docker"
     assert fake.build_args is not None
@@ -841,6 +843,24 @@ def test_dispatch_docker_container_forwards_remote_uid_gid(
     )
     assert note["execution_plan"]["mode"] == "container"
     assert note["execution_plan"]["engine"] == "docker"
+
+
+def test_dispatch_auto_honors_explicit_runtime_image(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_path = project / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["runtime"] = {"image": "ftflow-runtime:0.1"}
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+
+    dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    assert fake.image == "ftflow-runtime:0.1"
+    assert fake.gpu_checked == ("ftflow-runtime:0.1", "all")
 
 
 def test_dispatch_managed_venv_bootstrap_and_reuse(

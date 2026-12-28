@@ -460,10 +460,12 @@ def test_preflight_remote_docker_forwards_engine_and_build_args(
 
     def fake_gpu_plan(_t, image, gpu, *, engine="podman"):
         seen["gpu_engine"] = engine
+        seen["gpu_image"] = image
         return ["--gpus", "all"]
 
     def fake_ensure_image(_t, image, digest="", *, engine="podman", build_args=None):
         seen["img_engine"] = engine
+        seen["image"] = image
         seen["build_args"] = build_args
         return "sha256:abcd"
 
@@ -477,6 +479,8 @@ def test_preflight_remote_docker_forwards_engine_and_build_args(
 
     checks = orchestrate.preflight_deploy(workspace, "demo", "dk")
     assert all(c.ok for c in checks if c.code in {"METHOD", "ENGINE", "HARDWARE", "IMAGE_DIGEST"})
+    assert seen["image"] == "ftflow-train-gpu:0.1"
+    assert seen["gpu_image"] == "ftflow-train-gpu:0.1"
     assert seen["gpu_engine"] == "docker"
     assert seen["img_engine"] == "docker"
     assert seen["build_args"]["TORCH_INDEX_URL"] == "https://download.pytorch.org/whl/cu124"

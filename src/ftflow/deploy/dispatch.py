@@ -27,6 +27,7 @@ import ftflow
 from ftflow.adapters import container
 from ftflow.core import jobs, locks, paths, runner, runtime_plan
 from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.spec import load_project
 from ftflow.deploy import remote
 
 # 本地任务类型：与本地训练区分开，`ftflow retry` 不会误在本机重跑远端任务。
@@ -95,6 +96,12 @@ def requested_mode(settings: runner.RuntimeSettings) -> Literal["auto", "contain
     if settings.mode == "host":
         return "host"
     return "auto"
+
+
+def explicit_image(project_dir: Path) -> str | None:
+    """仅当 project.yaml 显式配置了 runtime.image 时返回镜像名，否则返回 None。"""
+    spec, _ = load_project(project_dir / "project.yaml")
+    return spec.runtime.image
 
 
 def _require_ready(root: Path, alias: str) -> dict[str, Any]:
@@ -473,13 +480,13 @@ def _record_dispatch_failure(
 
 
 def _plan_remote_dispatch(
-    root: Path, alias: str, settings: runner.RuntimeSettings
+    root: Path, project_dir: Path, alias: str, settings: runner.RuntimeSettings
 ) -> tuple[runtime_plan.TargetEnvironment, runtime_plan.ExecutionPlan]:
     env = remote.probe_environment(root, alias)
     plan_opts = runtime_plan.PlanOptions(
         requested_mode=requested_mode(settings),
         preferred_engine=settings.engine,
-        image=settings.image,
+        image=explicit_image(project_dir),
         gpu=settings.gpu,
     )
     return env, runtime_plan.decide_execution_plan(env, plan_opts)
@@ -528,7 +535,7 @@ def dispatch_train(
     with locks.acquire(root, (runner.project_lock(name), f"remote:{alias}")):
         runner.reject_concurrent(root, name)
         _reject_busy_alias(root, alias)
-        env, plan = _plan_remote_dispatch(root, alias, settings)
+        env, plan = _plan_remote_dispatch(root, project_dir, alias, settings)
         device_args, venv_python = _prepare_remote_runtime(target, settings, plan, env)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"

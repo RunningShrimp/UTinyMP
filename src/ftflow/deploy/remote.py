@@ -52,6 +52,7 @@ CONNECT_TIMEOUT = 8
 DEFAULT_PORT = 22
 DEFAULT_USER = "root"
 PROBE_TIMEOUT = 20
+ENV_PROBE_TIMEOUT = 40
 MIN_PORT = 1
 MAX_PORT = 65535
 PTY_READ_BYTES = 4096
@@ -147,21 +148,32 @@ ENV_PROBE_SCRIPT = (
     'py="$(command -v python3 2>/dev/null || true)"; '
     'os_s="$(uname -s 2>/dev/null | tr \'\\r\\n|\' \'   \' | tr -d \' \')"; '
     'arch_s="$(uname -m 2>/dev/null | tr \'\\r\\n|\' \'   \' | tr -d \' \')"; '
-    'gpu_n="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d \' \\t\\r\\n\')"; '
+    'smi_l=""; gpu_n=0; '
+    'if command -v nvidia-smi >/dev/null 2>&1; then '
+    'smi_l="$(nvidia-smi -L 2>/dev/null)" || smi_l=""; '
+    'if [ -n "$smi_l" ]; then '
+    'gpu_n="$(printf \'%s\\n\' "$smi_l" | grep -c \'^GPU \' | tr -d \' \\t\\r\\n\' || true)"; '
+    'fi; '
+    'fi; '
     'case "$gpu_n" in ""|*[!0-9]*) gpu_n=0;; esac; '
     'if [ "$gpu_n" -gt 0 ]; then acc=cuda; '
     'elif [ "$os_s" = "Darwin" ] && [ "$arch_s" = "arm64" ]; then acc=mps; '
     'else acc=cpu; fi; '
     'drv=""; cuda_v=""; gname=""; ccap=""; '
-    'if command -v nvidia-smi >/dev/null 2>&1; then '
-    'drv="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null '
-    '| head -1 | tr \'\\r\\n|\' \'   \')"; '
-    'cuda_v="$(nvidia-smi 2>/dev/null '
+    'if command -v nvidia-smi >/dev/null 2>&1 && [ "$gpu_n" -gt 0 ]; then '
+    'q_out="$(nvidia-smi --query-gpu=driver_version,compute_cap,name '
+    '--format=csv,noheader 2>/dev/null)" || q_out=""; '
+    'if [ -n "$q_out" ]; then '
+    'q_out="$(printf \'%s\\n\' "$q_out" | head -1 | tr \'\\r\\n|\' \'   \')"; '
+    'drv="$(printf \'%s\\n\' "$q_out" | cut -sd, -f1)"; '
+    'ccap="$(printf \'%s\\n\' "$q_out" | cut -sd, -f2)"; '
+    'gname="$(printf \'%s\\n\' "$q_out" | cut -sd, -f3-)"; '
+    'fi; '
+    'smi_raw="$(nvidia-smi 2>/dev/null)" || smi_raw=""; '
+    'if [ -n "$smi_raw" ]; then '
+    'cuda_v="$(printf \'%s\\n\' "$smi_raw" '
     '| sed -n \'s/.*CUDA Version: \\([0-9.]*\\).*/\\1/p\' | head -1 | tr \'\\r\\n|\' \'   \')"; '
-    'gname="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null '
-    '| head -1 | tr \'\\r\\n|\' \'   \')"; '
-    'ccap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null '
-    '| head -1 | tr \'\\r\\n|\' \'   \')"; '
+    'fi; '
     'fi; '
     'ug="$(id -u 2>/dev/null):$(id -g 2>/dev/null)"; '
     'pm_a=no; pm_w=no; '
@@ -1209,7 +1221,7 @@ def _parse_env_probe(output: str) -> runtime_plan.TargetEnvironment:
 def probe_environment(root: Path, alias: str) -> runtime_plan.TargetEnvironment:
     """单次 SSH 往返采集远端目标完整运行环境快照，供动态运行规划使用。"""
     target = get_remote(root, alias)
-    completed = _run(ssh_argv(target, ENV_PROBE_SCRIPT))
+    completed = _run(ssh_argv(target, ENV_PROBE_SCRIPT), timeout=ENV_PROBE_TIMEOUT)
     if completed.returncode != 0:
         message = (completed.stderr or completed.stdout or "").strip().splitlines()
         detail = message[-1] if message else f"exit={completed.returncode}"
@@ -2473,15 +2485,21 @@ def _resolve_managed_venv_python(
     return f"{remote_home(target)}/{py_path}"
 
 
+def _raise_if_ssh_255(prefix: str, completed: subprocess.CompletedProcess[str]) -> None:
+    """保留 SSH 退出码 255 的网络/指纹错误语义，避免被压平成 EXIT_ENV_PRECHECK。"""
+    if completed.returncode == 255:
+        raw = (completed.stderr or "").strip() or (completed.stdout or "").strip()
+        lines = raw.splitlines()
+        msg = lines[-1] if lines else "ssh failed"
+        code = _failure_code(raw)
+        raise FtwError(f"{prefix}：{msg}", code=code, hint=_failure_hint(code))
+
+
 def _verify_existing_venv(target: dict[str, Any], python_path: str) -> str:
     quoted = shlex.quote(python_path)
     completed = _run(ssh_argv(target, f"test -f {quoted} && test -x {quoted}"))
     if completed.returncode != 0:
-        if completed.returncode == 255:
-            detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-            msg = detail[-1] if detail else "ssh failed"
-            code = _failure_code(msg)
-            raise FtwError(f"校验远端托管 venv 失败：{msg}", code=code, hint=_failure_hint(code))
+        _raise_if_ssh_255("校验远端托管 venv 失败", completed)
         raise FtwError(
             f"远端受管 Python 不可执行：{python_path}",
             code=EXIT_ENV_PRECHECK,
@@ -2541,6 +2559,11 @@ def ensure_remote_managed_venv(
         return _verify_existing_venv(target, _resolve_managed_venv_python(target, plan))
     _check_managed_venv_disk(target, disk_free_gb)
     torch_args = _managed_venv_torch_args(plan)
+    packages = (
+        (torch_args[-1], *MANAGED_VENV_PACKAGES)
+        if plan.cuda_wheel is not None
+        else MANAGED_VENV_PACKAGES
+    )
     python_bin = shlex.quote(str(target.get("python") or "python3"))
     venv_dir = '"$HOME/.ftflow/venv"'
     venv_pip = '"$HOME/.ftflow/venv/bin/pip"'
@@ -2548,7 +2571,7 @@ def ensure_remote_managed_venv(
         shlex.quote(tok) for tok in torch_args
     )
     pkgs_cmd = f"{venv_pip} install --no-cache-dir " + " ".join(
-        shlex.quote(pkg) for pkg in MANAGED_VENV_PACKAGES
+        shlex.quote(pkg) for pkg in packages
     )
     bootstrap_cmd = (
         f'mkdir -p "$HOME/.ftflow" && {python_bin} -m venv {venv_dir} '
@@ -2556,6 +2579,7 @@ def ensure_remote_managed_venv(
     )
     completed = _run(ssh_argv(target, bootstrap_cmd), timeout=IMAGE_BUILD_TIMEOUT)
     if completed.returncode != 0:
+        _raise_if_ssh_255("远端引导托管隔离 venv 失败", completed)
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
         msg = detail[-1] if detail else f"exit={completed.returncode}"
         raise FtwError(

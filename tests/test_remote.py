@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import shlex
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2948,13 +2949,15 @@ def test_probe_environment_parses_docker_host_and_uid_gid_variants(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     remote.add_remote(workspace, "dk", "10.0.0.8", "rs")
-    monkeypatch.setattr(
-        "ftflow.deploy.remote._run",
-        lambda argv, timeout=None: SimpleNamespace(
-            returncode=0, stdout=_env_line() + "\n", stderr=""
-        ),
-    )
+    seen_timeouts: list[int | None] = []
+
+    def fake_probe_run(argv, timeout=None):
+        seen_timeouts.append(timeout)
+        return SimpleNamespace(returncode=0, stdout=_env_line() + "\n", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_probe_run)
     env = remote.probe_environment(workspace, "dk")
+    assert seen_timeouts == [remote.ENV_PROBE_TIMEOUT]
     assert env.source == "remote"
     assert env.os_name == "Linux" and env.arch == "x86_64"
     assert env.accelerator == "cuda" and env.cuda_max_version == "12.4"
@@ -3010,9 +3013,8 @@ def test_probe_environment_container_instance_sanitization_and_bad_count(
     smi.write_text(
         "#!/bin/sh\n"
         'if [ "$1" = "-L" ]; then printf "GPU 0: RTX\\n"; exit 0; fi\n'
-        'if [ "$1" = "--query-gpu=name" ]; then printf "RTX|4090\\r\\nline2\\n"; exit 0; fi\n'
-        'if [ "$1" = "--query-gpu=driver_version" ]; then printf "550.54|14\\n"; exit 0; fi\n'
-        'if [ "$1" = "--query-gpu=compute_cap" ]; then printf "8.9\\n"; exit 0; fi\n'
+        'if [ "$1" = "--query-gpu=driver_version,compute_cap,name" ]; then '
+        'printf "550.54|14, 8.9, RTX|4090\\r\\nline2\\n"; exit 0; fi\n'
         'printf "CUDA Version: 12.4\\n"\n',
         encoding="utf-8",
     )
@@ -3042,12 +3044,85 @@ def test_probe_environment_container_instance_sanitization_and_bad_count(
     assert live.accelerator == "cuda" and live.gpu_count == 1
     assert live.gpu_name == "RTX 4090"
     assert live.driver_version == "550.54 14"
+    assert live.compute_capability == 8.9
+    assert live.cuda_max_version == "12.4"
     assert live.torch_version == "2.6.0 cu124"
     assert live.torch_cuda_version == "12.4 rc"
 
     with pytest.raises(FtwError) as caught:
         remote._parse_env_probe("Linux|x86_64|cpu")
     assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+
+
+def _run_fake_smi(
+    workspace: Path, shell: str, name: str, body: str
+) -> subprocess.CompletedProcess[str]:
+    fake_bin = workspace / name
+    fake_bin.mkdir()
+    smi = fake_bin / "nvidia-smi"
+    smi.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+    smi.chmod(0o755)
+    return subprocess.run(
+        [shell, "-c", remote.ENV_PROBE_SCRIPT],
+        env={"HOME": str(workspace), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_env_probe_script_dash_handles_nvidia_smi_error_and_valid_gpu(
+    workspace: Path,
+) -> None:
+    import platform
+    import shutil
+
+    shell = shutil.which("dash") or "/bin/sh"
+    # 1. nvidia-smi 退出码 9 且向 stdout 打 NVML 错误时，不得误判成 cuda 或污染元数据。
+    cp_err = _run_fake_smi(
+        workspace,
+        shell,
+        "smi_err_bin",
+        'printf "Failed to initialize NVML: Driver/library version mismatch\\n"\nexit 9\n',
+    )
+    assert cp_err.returncode == 0
+    err_env = remote._parse_env_probe(cp_err.stdout)
+    is_apple_arm = platform.system() == "Darwin" and platform.machine() == "arm64"
+    assert err_env.accelerator == ("mps" if is_apple_arm else "cpu")
+    assert err_env.gpu_count == 0
+    assert err_env.driver_version is None and err_env.gpu_name is None
+    assert err_env.cuda_max_version is None and err_env.compute_capability is None
+
+    # 2. 合法 nvidia-smi 输出（含 GPU 0: 行）应准确解析全部 GPU 字段。
+    cp_ok = _run_fake_smi(
+        workspace,
+        shell,
+        "smi_ok_bin",
+        'if [ "$1" = "-L" ]; then '
+        'printf "GPU 0: NVIDIA A100-SXM4-80GB (UUID: GPU-1234)\\n"; exit 0; fi\n'
+        'if [ "$1" = "--query-gpu=driver_version,compute_cap,name" ]; then '
+        'printf "550.54.14, 8.0, NVIDIA A100-SXM4-80GB\\n"; exit 0; fi\n'
+        'printf "| NVIDIA-SMI 550.54.14  Driver Version: 550.54.14  CUDA Version: 12.4 |\\n"\n',
+    )
+    assert cp_ok.returncode == 0
+    ok_env = remote._parse_env_probe(cp_ok.stdout)
+    assert ok_env.accelerator == "cuda" and ok_env.gpu_count == 1
+    assert ok_env.driver_version == "550.54.14" and ok_env.gpu_name == "NVIDIA A100-SXM4-80GB"
+    assert ok_env.compute_capability == 8.0 and ok_env.cuda_max_version == "12.4"
+
+    # 3. -L 成功但 --query-gpu 与裸 nvidia-smi 退出非零时，不泄漏错误文本。
+    cp_partial = _run_fake_smi(
+        workspace,
+        shell,
+        "smi_partial_bin",
+        'if [ "$1" = "-L" ]; then printf "GPU 0: NVIDIA A100-SXM4-80GB\\n"; exit 0; fi\n'
+        'printf "Failed to query GPU: CUDA Version: 99.9\\n"\nexit 9\n',
+    )
+    assert cp_partial.returncode == 0
+    partial_env = remote._parse_env_probe(cp_partial.stdout)
+    assert partial_env.accelerator == "cuda" and partial_env.gpu_count == 1
+    assert partial_env.driver_version is None and partial_env.gpu_name is None
+    assert partial_env.compute_capability is None and partial_env.cuda_max_version is None
 
 
 def test_docker_remote_image_digest_build_and_ensure(
@@ -3072,6 +3147,23 @@ def test_docker_remote_image_digest_build_and_ensure(
         == "sha256:abcdef0123456789"
     )
     assert "RepoDigests" in seen_cmds[-1]
+    assert "{{else}}{{.Id}}{{end}}" in seen_cmds[-1]
+
+    # RepoDigests 为空时 Docker template 回退输出 {{.Id}}，normalize_digest 原样保留 sha256。
+    seen_cmds.clear()
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: (
+            seen_cmds.append(argv[-1])
+            or SimpleNamespace(returncode=0, stdout="sha256:deadbeef01234567\n", stderr="")
+        ),
+    )
+    assert (
+        remote.remote_image_digest(target, "ftflow-train-gpu:0.1", engine="docker")
+        == "sha256:deadbeef01234567"
+    )
+    assert "{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}" in seen_cmds[-1]
+
     with pytest.raises(FtwError) as bad_eng:
         remote.remote_image_digest(target, "ftflow-runtime:0.1", engine="lxc")
     assert bad_eng.value.code == remote.EXIT_CONFIG
@@ -3257,7 +3349,7 @@ def test_ensure_remote_managed_venv_reuse_bootstrap_cpu_and_guards(
     )
     assert len(cmds) == 1 and "test -x" in cmds[0] and "pip" not in cmds[0]
 
-    # 2. GPU 首次引导 + disk_free_gb=None 触发 df -Pk + 引号包裹 python 路径 + 5 钉死包。
+    # 2. GPU 首次引导 + disk_free_gb=None 触发 df -Pk + 引号包裹 python 路径 + 两段均钉死 torch。
     cmds.clear()
     boot_plan = runtime_plan.ExecutionPlan(
         mode="managed_venv",
@@ -3274,17 +3366,20 @@ def test_ensure_remote_managed_venv_reuse_bootstrap_cpu_and_guards(
     assert any("df -Pk" in c for c in cmds)
     boot_cmd = next(c for c in cmds if "-m venv" in c)
     assert f"{shlex.quote('/opt/my py/python3')} -m venv" in boot_cmd
+    segments = [seg.strip() for seg in boot_cmd.split("&&")]
+    torch_cmd, pkgs_cmd = segments[-2], segments[-1]
+    assert "torch==2.6.0" in torch_cmd
+    assert "https://download.pytorch.org/whl/cu124" in torch_cmd
     for expected in (
         "torch==2.6.0",
-        "https://download.pytorch.org/whl/cu124",
         "llamafactory==0.9.5",
         "bitsandbytes==0.51.0",
         "modelscope==1.40.2",
         "liger-kernel==0.8.6",
     ):
-        assert expected in boot_cmd
+        assert expected in pkgs_cmd
 
-    # 3. CPU-only Linux（cuda_wheel is None）：不崩 AttributeError，无 --index-url。
+    # 3. CPU-only Linux（cuda_wheel is None）：无 --index-url，pkgs 无 torch==。
     cmds.clear()
     cpu_plan = runtime_plan.ExecutionPlan(
         mode="managed_venv",
@@ -3296,7 +3391,9 @@ def test_ensure_remote_managed_venv_reuse_bootstrap_cpu_and_guards(
         "/home/rs/.ftflow/venv/bin/python"
     )
     cpu_cmd = next(c for c in cmds if "-m venv" in c)
-    assert "--index-url" not in cpu_cmd and "llamafactory==0.9.5" in cpu_cmd
+    cpu_pkgs_cmd = cpu_cmd.split("&&")[-1]
+    assert "--index-url" not in cpu_cmd and "llamafactory==0.9.5" in cpu_pkgs_cmd
+    assert "torch==" not in cpu_pkgs_cmd
 
     # 4. 磁盘不足 fail-closed。
     with pytest.raises(FtwError) as low_disk:
@@ -3318,3 +3415,64 @@ def test_ensure_remote_managed_venv_reuse_bootstrap_cpu_and_guards(
         remote.ensure_remote_managed_venv(target, bad_plan, disk_free_gb=20)
     assert bad_url.value.code == remote.EXIT_CONFIG
     assert cmds == []
+
+
+def test_ensure_remote_managed_venv_error_codes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ftflow.core import runtime_plan
+
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None, "python": "python3"}
+    reuse_plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        python_executable="/home/rs/.ftflow/venv/bin/python",
+        needs_venv_bootstrap=False,
+    )
+    boot_plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        cuda_wheel=runtime_plan.CudaWheelSpec(
+            cuda_tag="cu124",
+            torch_version="2.6.0",
+            torch_index_url="https://download.pytorch.org/whl/cu124",
+        ),
+        needs_venv_bootstrap=True,
+    )
+
+    # _verify_existing_venv 不可执行 -> EXIT_ENV_PRECHECK (10)。
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(returncode=1, stdout="", stderr=""),
+    )
+    with pytest.raises(FtwError) as non_exec:
+        remote.ensure_remote_managed_venv(target, reuse_plan)
+    assert non_exec.value.code == remote.EXIT_ENV_PRECHECK
+    assert "不可执行" in non_exec.value.message
+
+    # _verify_existing_venv 与 bootstrap 遇到 SSH returncode 255 -> 保留 13/18。
+    for stderr_text, expected_code in (
+        ("ssh: connect to host 10.0.0.5 port 22: Connection refused\n", 13),
+        ("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed.\n", 18),
+    ):
+        monkeypatch.setattr(
+            "ftflow.deploy.remote._run",
+            lambda argv, timeout=None, _err=stderr_text: SimpleNamespace(
+                returncode=255, stdout="", stderr=_err
+            ),
+        )
+        with pytest.raises(FtwError) as verify_ssh:
+            remote.ensure_remote_managed_venv(target, reuse_plan)
+        assert verify_ssh.value.code == expected_code
+
+        with pytest.raises(FtwError) as boot_ssh:
+            remote.ensure_remote_managed_venv(target, boot_plan, disk_free_gb=20)
+        assert boot_ssh.value.code == expected_code
+
+    # bootstrap 非 255 失败 -> EXIT_ENV_PRECHECK (10)。
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=1, stdout="", stderr="No module named venv\n"
+        ),
+    )
+    with pytest.raises(FtwError) as boot_fail:
+        remote.ensure_remote_managed_venv(target, boot_plan, disk_free_gb=20)
+    assert boot_fail.value.code == remote.EXIT_ENV_PRECHECK
+    assert "No module named venv" in boot_fail.value.message

@@ -258,7 +258,7 @@ def _probe_remote_plan(
         opts = runtime_plan.PlanOptions(
             requested_mode=dispatch.requested_mode(settings),
             preferred_engine=settings.engine,
-            image=settings.image,
+            image=dispatch.explicit_image(project_dir),
             gpu=settings.gpu,
         )
         plan = runtime_plan.decide_execution_plan(env, opts)
