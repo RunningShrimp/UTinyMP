@@ -1,4 +1,4 @@
-"""容器执行面：Podman 起数据构建与训练；镜像与参数集中在这里（ADR-0002）。
+"""容器执行面：Podman/Docker 起数据构建与训练；镜像与参数集中在这里（ADR-0002/0033）。
 
 控制面不 import 引擎，只拼 argv 与解析退出码。
 镜像引用优先用 Spec 的 runtime.image / runtime.image_digest（PRD §7），
@@ -9,12 +9,35 @@ from __future__ import annotations
 
 import os
 import platform
+import re
 import shutil
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+ContainerEngine = Literal["podman", "docker"]
+ENGINE_ORDER: tuple[ContainerEngine, ...] = ("podman", "docker")
+ALLOWED_BUILD_ARGS: frozenset[str] = frozenset(
+    {"TORCH_VERSION", "TORCH_INDEX_URL", "INSTALL_FLASH_ATTN"}
+)
+ALLOWED_TORCH_INDEX_URLS: frozenset[str] = frozenset(
+    {
+        "",
+        "https://download.pytorch.org/whl/cu118",
+        "https://download.pytorch.org/whl/cu121",
+        "https://download.pytorch.org/whl/cu124",
+        "https://download.pytorch.org/whl/cu130",
+    }
+)
+ALLOWED_FLASH_ATTN_FLAGS: frozenset[str] = frozenset({"0", "1"})
+GPU_BUILD_DOCKERFILE_STEM = "ftflow-train-gpu"
+_TORCH_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:\+[a-z0-9]+)?")
+_UID_GID_RE = re.compile(r"[0-9]+:[0-9]+")
+_DIGEST_RE = re.compile(r"sha256:[0-9a-fA-F]{1,64}")
 
 IMAGE = "ftflow-runtime:0.1"
 DOCKER_DIR = Path(__file__).resolve().parents[3] / "docker"
@@ -30,6 +53,10 @@ CDI_GPU_ALL = "nvidia.com/gpu=all"
 GPU_OFF = "none"
 
 
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
 def podman() -> str:
     found = shutil.which("podman")
     if not found:
@@ -41,9 +68,110 @@ def podman() -> str:
     return found
 
 
-def image_exists(image: str = IMAGE) -> bool:
+def docker() -> str:
+    found = shutil.which("docker")
+    if not found:
+        raise FtwError(
+            "NO_CONTAINER_RUNTIME：未找到 docker",
+            code=EXIT_NO_RUNTIME,
+            hint="安装 docker 并启动 docker daemon 后重试",
+        )
+    return found
+
+
+def validate_engine(engine: str) -> ContainerEngine:
+    if engine == "podman":
+        return "podman"
+    if engine == "docker":
+        return "docker"
+    raise FtwError(
+        f"不支持的容器引擎：{engine!r}",
+        code=EXIT_CONFIG,
+        hint="runtime.engine 仅支持 podman 或 docker",
+    )
+
+
+def _validate_build_arg_value(key: str, value: str) -> None:
+    if key == "TORCH_INDEX_URL" and value not in ALLOWED_TORCH_INDEX_URLS:
+        raise FtwError(f"不允许的 TORCH_INDEX_URL：{value!r}", code=EXIT_CONFIG)
+    if key == "TORCH_VERSION" and not _TORCH_VERSION_RE.fullmatch(value):
+        raise FtwError(f"不合法的 TORCH_VERSION：{value!r}", code=EXIT_CONFIG)
+    if key == "INSTALL_FLASH_ATTN" and value not in ALLOWED_FLASH_ATTN_FLAGS:
+        raise FtwError(f"不合法的 INSTALL_FLASH_ATTN：{value!r}", code=EXIT_CONFIG)
+
+
+def validate_build_args(build_args: Mapping[str, str] | None) -> dict[str, str]:
+    if not build_args:
+        return {}
+    validated: dict[str, str] = {}
+    for key, value in build_args.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise FtwError("容器 build_args 的键和值必须为字符串", code=EXIT_CONFIG)
+        if _has_control_chars(key) or _has_control_chars(value):
+            raise FtwError(f"容器 build_args 含控制字符：{key!r}", code=EXIT_CONFIG)
+        if key not in ALLOWED_BUILD_ARGS:
+            raise FtwError(f"不允许的容器 build_arg：{key!r}", code=EXIT_CONFIG)
+        _validate_build_arg_value(key, value)
+        validated[key] = value
+    return validated
+
+
+def normalize_digest(raw: str) -> str | None:
+    """规范化镜像 digest：剥离 Docker RepoDigests 的 repo@ 前缀并校验 sha256 十六进制串。"""
+    cleaned = raw.strip()
+    if not cleaned or _has_control_chars(cleaned) or any(ch.isspace() for ch in cleaned):
+        return None
+    if "@" in cleaned:
+        repo, _, digest_part = cleaned.partition("@")
+        if not repo or "@" in digest_part:
+            return None
+        candidate = digest_part
+    else:
+        candidate = cleaned
+    return candidate if _DIGEST_RE.fullmatch(candidate) else None
+
+
+def _engine_binary_lookup(engine: ContainerEngine) -> str:
+    return podman() if engine == "podman" else docker()
+
+
+def detect_engine(preferred: ContainerEngine | None = None) -> ContainerEngine:
+    """探测可用容器引擎：优先检查 preferred，Podman 必须走 podman() 以保留单测 monkeypatch 锁。"""
+    if preferred is not None:
+        first = validate_engine(preferred)
+        order: tuple[ContainerEngine, ...] = (
+            first,
+            *(item for item in ENGINE_ORDER if item != first),
+        )
+    else:
+        order = ENGINE_ORDER
+    for candidate in order:
+        try:
+            _engine_binary_lookup(candidate)
+        except FtwError:
+            continue
+        return candidate
+    raise FtwError(
+        "NO_CONTAINER_RUNTIME：未找到 podman 或 docker",
+        code=EXIT_NO_RUNTIME,
+        hint="安装 podman 或 docker 并启动对应 daemon 后重试",
+    )
+
+
+def _resolve_engine(engine: ContainerEngine | None) -> ContainerEngine:
+    return validate_engine(engine) if engine is not None else detect_engine()
+
+
+def runtime_binary(engine: ContainerEngine | None = None) -> str:
+    return _engine_binary_lookup(_resolve_engine(engine))
+
+
+def image_exists(image: str = IMAGE, *, engine: ContainerEngine | None = None) -> bool:
+    selected = _resolve_engine(engine)
+    binary = _engine_binary_lookup(selected)
+    subcmd = ["image", "exists", image] if selected == "podman" else ["image", "inspect", image]
     completed = subprocess.run(
-        [podman(), "image", "exists", image],
+        [binary, *subcmd],
         capture_output=True,
         text=True,
         check=False,
@@ -66,37 +194,59 @@ def dockerfile_for(image: str = IMAGE) -> Path:
     return path
 
 
-def build_image(image: str = IMAGE) -> str:
-    """从仓库内 Dockerfile 构建运行镜像；输出直接透传给用户。"""
+def build_image(
+    image: str = IMAGE,
+    *,
+    engine: ContainerEngine | None = None,
+    build_args: Mapping[str, str] | None = None,
+) -> str:
+    """从仓库内 Dockerfile 构建运行镜像；仅 GPU 镜像透传白名单 build-arg。"""
     dockerfile = dockerfile_for(image)
-    completed = subprocess.run(
-        [podman(), "build", "-t", image, "-f", str(dockerfile), str(dockerfile.parent)],
-        text=True,
-        check=False,
-        timeout=BUILD_TIMEOUT,
-    )
+    validated_args = validate_build_args(build_args)
+    selected = _resolve_engine(engine)
+    binary = _engine_binary_lookup(selected)
+    argv = [binary, "build", "-t", image, "-f", str(dockerfile)]
+    if dockerfile.stem == GPU_BUILD_DOCKERFILE_STEM:
+        for key, value in validated_args.items():
+            argv.extend(["--build-arg", f"{key}={value}"])
+    argv.append(str(dockerfile.parent))
+    completed = subprocess.run(argv, text=True, check=False, timeout=BUILD_TIMEOUT)
     if completed.returncode != 0:
-        raise FtwError(f"镜像构建失败，退出码 {completed.returncode}", hint="看上面 podman 的输出")
+        raise FtwError(
+            f"镜像构建失败，退出码 {completed.returncode}",
+            hint=f"看上面 {selected} 的输出",
+        )
     return image
 
 
-def image_digest(image: str = IMAGE) -> str | None:
+def image_digest(image: str = IMAGE, *, engine: ContainerEngine | None = None) -> str | None:
     """镜像 digest（sha256:…）：钉住它才谈得上「跑的就是校验过的那个镜像」。"""
+    selected = _resolve_engine(engine)
+    binary = _engine_binary_lookup(selected)
+    fmt = (
+        "{{.Digest}}"
+        if selected == "podman"
+        else "{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}"
+    )
     completed = subprocess.run(
-        [podman(), "image", "inspect", "--format", "{{.Digest}}", image],
+        [binary, "image", "inspect", "--format", fmt, image],
         capture_output=True,
         text=True,
         check=False,
     )
     if completed.returncode != 0:
         return None
-    digest = completed.stdout.strip()
-    return digest or None
+    return normalize_digest(completed.stdout)
 
 
-def gpu_args(gpu: str, *, host_is_linux: bool | None = None,
-             cdi_spec_dir: str | None = None) -> list[str]:
-    """GPU 映射参数：Linux + NVIDIA 用 CDI；别的主机不给 GPU（ADR-0002）。
+def gpu_args(
+    gpu: str,
+    *,
+    host_is_linux: bool | None = None,
+    cdi_spec_dir: str | None = None,
+    engine: ContainerEngine = "podman",
+) -> list[str]:
+    """GPU 映射参数：Linux + NVIDIA 按引擎选择 CDI 或 --gpus（ADR-0002/0033）。
 
     host_is_linux 显式给出时按它算：远端容器跑在远端机上，参数按远端算。
     不给就按本机算——控制面是 macOS 时按本机算会什么都不给，远端就白拿不到 GPU。
@@ -104,10 +254,17 @@ def gpu_args(gpu: str, *, host_is_linux: bool | None = None,
     cdi_spec_dir 是 CDI 规格目录：podman 5.7 默认不搜用户家目录，规格放在
     ~/.cdi 时不指明就解析不了（实测 unresolvable CDI devices）。
     """
+    selected = validate_engine(engine)
     if host_is_linux is None:
         host_is_linux = platform.system() == "Linux"
     if not host_is_linux or not gpu or gpu == GPU_OFF:
         return []
+    if selected == "docker":
+        if gpu == "all":
+            return ["--gpus", "all"]
+        # Go CSV 解析器会拆分未加引号的 device=0,1；多卡必须加双引号包裹。
+        spec = f'"device={gpu}"' if "," in gpu else f"device={gpu}"
+        return ["--gpus", spec]
     device = CDI_GPU_ALL if gpu == "all" else f"nvidia.com/gpu={gpu}"
     args = ["--device", device]
     if cdi_spec_dir:
@@ -150,16 +307,37 @@ def hub_env(source: str) -> list[str]:
     return []
 
 
-def run_args(mount_source: str, extra_args: list[str]) -> list[str]:
-    """podman run 的公共参数：额外参数 + 只挂工程目录。
+def _docker_user_args(user: str | None, include_user: bool) -> list[str]:
+    if not include_user:
+        return []
+    if user is not None:
+        if user in {"", "0:0"}:
+            return []
+        if not _UID_GID_RE.fullmatch(user):
+            raise FtwError(f"不合法的容器用户标识：{user!r}", code=EXIT_CONFIG)
+        return ["--user", user]
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        return ["--user", f"{os.getuid()}:{os.getgid()}"]
+    return []
 
-    mount_source 是宿主上的工程目录：本机传本地路径，远端传远端运行目录。
-    extra_args 是调用方定好的 podman 参数（设备映射、引擎环境变量）。
-    """
+
+def run_args(
+    mount_source: str,
+    extra_args: list[str],
+    *,
+    engine: ContainerEngine = "podman",
+    user: str | None = None,
+    include_user: bool = True,
+) -> list[str]:
+    """容器 run 的公共参数：额外参数 + --rm + 身份映射（置于 --rm 之后）+ 只挂工程目录。"""
+    selected = validate_engine(engine)
+    identity = (
+        ["--userns=keep-id"] if selected == "podman" else _docker_user_args(user, include_user)
+    )
     return [
         *extra_args,
         "--rm",
-        "--userns=keep-id",
+        *identity,
         "-v",
         f"{mount_source}:{WORK_DIR}",
         "-w",
@@ -167,12 +345,26 @@ def run_args(mount_source: str, extra_args: list[str]) -> list[str]:
     ]
 
 
-def build_command(project_dir: Path, image: str = IMAGE, gpu: str = "") -> list[str]:
+def stop_args(engine: ContainerEngine, name: str, grace_s: int) -> list[str]:
+    selected = validate_engine(engine)
+    flag = "--timeout" if selected == "podman" else "--time"
+    return ["stop", flag, str(max(0, grace_s)), name]
+
+
+def build_command(
+    project_dir: Path,
+    image: str = IMAGE,
+    gpu: str = "",
+    *,
+    engine: ContainerEngine | None = None,
+) -> list[str]:
     """在工程目录内跑 build_data.py；只挂载工程目录，不挂宿主其它路径。"""
+    selected = _resolve_engine(engine)
+    binary = _engine_binary_lookup(selected)
     return [
-        podman(),
+        binary,
         "run",
-        *run_args(str(project_dir), gpu_args(gpu)),
+        *run_args(str(project_dir), gpu_args(gpu, engine=selected), engine=selected),
         image,
         "python",
         "build_data.py",
@@ -188,7 +380,7 @@ SECRET_ENV_NAMES = frozenset({"HF_TOKEN", "MODELSCOPE_API_TOKEN", "HUGGING_FACE_
 
 
 def _validate_env_name(name: str) -> str:
-    if not name or "=" in name or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+    if not name or "=" in name or _has_control_chars(name):
         raise FtwError(f"容器环境变量名不合法：{name!r}", code=EXIT_CONFIG)
     return name
 
@@ -201,7 +393,7 @@ def _extra_env_args(opts: ContainerTrainOptions) -> list[str]:
             raise FtwError(
                 f"机密环境变量 {key} 必须通过 forward_env 仅传变量名", code=EXIT_CONFIG
             )
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        if _has_control_chars(value):
             raise FtwError(f"容器环境变量 {key} 的值含控制字符", code=EXIT_CONFIG)
         args.extend(["-e", f"{key}={value}"])
     for name in opts.forward_env:
@@ -212,13 +404,14 @@ def _extra_env_args(opts: ContainerTrainOptions) -> list[str]:
 
 @dataclass(frozen=True)
 class ContainerTrainOptions:
-    """容器训练的附加选项：模型来源、宿主模型缓存根、容器名、机密变量名与非机密 env。"""
+    """容器训练的附加选项：模型来源、宿主模型缓存根、容器名、机密变量名、非机密 env 与引擎。"""
 
     model_source: str = ""
     cache_dir: Path | None = None
     name: str | None = None
     forward_env: tuple[str, ...] = ()
     extra_env: tuple[tuple[str, str], ...] = ()
+    engine: ContainerEngine | None = None
 
 
 def train_command(
@@ -235,6 +428,8 @@ def train_command(
     宿主上的绝对路径在容器里不存在。
     """
     opts = options or ContainerTrainOptions()
+    selected = _resolve_engine(opts.engine)
+    binary = _engine_binary_lookup(selected)
     relative = recipe_path.resolve().relative_to(project_dir.resolve())
     name_args = ["--name", opts.name] if opts.name else []
     cache_args: list[str] = []
@@ -248,16 +443,16 @@ def train_command(
             f"HF_HOME={CACHE_DIR}/hf",
         ]
     extra = [
-        *gpu_args(gpu),
+        *gpu_args(gpu, engine=selected),
         *cache_args,
         *hub_env(opts.model_source),
         *_extra_env_args(opts),
     ]
     return [
-        podman(),
+        binary,
         "run",
         *name_args,
-        *run_args(str(project_dir), extra),
+        *run_args(str(project_dir), extra, engine=selected),
         image,
         train_binary(),
         "train",

@@ -125,3 +125,80 @@ def test_image_build_without_project_leaves_spec_alone(
     assert main(["image", "build"]) == EXIT_OK
 
     assert "runtime" not in _spec(demo)
+
+
+def test_gpu_args_docker_on_linux_and_non_linux() -> None:
+    assert container.gpu_args("all", host_is_linux=True, engine="docker") == ["--gpus", "all"]
+    assert container.gpu_args("0", host_is_linux=True, engine="docker") == ["--gpus", "device=0"]
+    assert container.gpu_args("0,1", host_is_linux=True, engine="docker") == [
+        "--gpus",
+        '"device=0,1"',
+    ]
+    assert container.gpu_args("all", host_is_linux=False, engine="docker") == []
+    assert container.gpu_args(container.GPU_OFF, host_is_linux=True, engine="docker") == []
+    assert container.gpu_args("", host_is_linux=True, engine="docker") == []
+    with pytest.raises(FtwError) as caught:
+        container.gpu_args("all", host_is_linux=True, engine="rkt")  # type: ignore[arg-type]
+    assert caught.value.code == EXIT_CONFIG
+
+
+def test_normalize_digest_strips_repo_prefix_and_rejects_invalid() -> None:
+    full = "a" * 64
+    assert container.normalize_digest(f"reg.io/org/img@sha256:{full}\n") == f"sha256:{full}"
+    assert container.normalize_digest("sha256:deadbeef") == "sha256:deadbeef"
+    for invalid in (
+        "",
+        "   \n",
+        "@sha256:deadbeef",
+        "a@b@sha256:deadbeef",
+        "repo@md5:1234",
+        "sha256:",
+        "sha256:nothex",
+        "sha256:abc def",
+        f"sha256:{'a' * 65}",
+    ):
+        assert container.normalize_digest(invalid) is None
+
+
+def test_image_exists_uses_engine_subcommand(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kw: object) -> object:
+        calls.append(argv)
+        return type("Res", (), {"returncode": 0})()
+
+    monkeypatch.setattr(container, "podman", lambda: "/usr/bin/podman")
+    monkeypatch.setattr(container, "docker", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(container.subprocess, "run", fake_run)
+    assert container.image_exists("ftflow-runtime:0.1", engine="podman") is True
+    assert container.image_exists("ftflow-runtime:0.1", engine="docker") is True
+    assert calls[0] == ["/usr/bin/podman", "image", "exists", "ftflow-runtime:0.1"]
+    assert calls[1] == ["/usr/bin/docker", "image", "inspect", "ftflow-runtime:0.1"]
+
+
+def test_image_digest_uses_engine_format_and_normalizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    responses = [
+        (0, "sha256:1234abcd\n"),
+        (0, "docker.io/library/ftflow-train@sha256:deadbeef\n"),
+        (0, f"sha256:{'f' * 64}\n"),
+        (0, "not-a-digest\n"),
+        (1, "sha256:deadbeef\n"),
+    ]
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kw: object) -> object:
+        calls.append(argv)
+        rc, out = responses[len(calls) - 1]
+        return type("Res", (), {"returncode": rc, "stdout": out})()
+
+    monkeypatch.setattr(container, "podman", lambda: "/usr/bin/podman")
+    monkeypatch.setattr(container, "docker", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(container.subprocess, "run", fake_run)
+
+    assert container.image_digest("ftflow-runtime:0.1", engine="podman") == "sha256:1234abcd"
+    assert container.image_digest("ftflow-train:0.1", engine="docker") == "sha256:deadbeef"
+    assert container.image_digest("ftflow-train:0.1", engine="docker") == f"sha256:{'f' * 64}"
+    assert container.image_digest("ftflow-train:0.1", engine="docker") is None
+    assert container.image_digest("ftflow-train:0.1", engine="docker") is None
+    assert "{{.Digest}}" in calls[0]
+    assert "{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}" in calls[1]
