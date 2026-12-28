@@ -123,9 +123,9 @@ function sliceBalancedBlock(source, openBraceIdx) {
   return null;
 }
 
-function extractFunctionBody(source, fnName) {
+function extractFunctionBody(source, fnName, label = "TargetsPanel.tsx") {
   const start = source.indexOf(`function ${fnName}(`);
-  assert.ok(start !== -1, `TargetsPanel.tsx 缺少函数：${fnName}`);
+  assert.ok(start !== -1, `${label} 缺少函数：${fnName}`);
   const parenOpen = source.indexOf("(", start);
   let parenDepth = 0;
   let parenClose = -1;
@@ -262,11 +262,32 @@ for (const symbol of [
   "RuntimePlanResponse",
   "fetchTargetRuntimePlan",
   "fetchLocalRuntimePlan",
-  "/runtime-plan",
-  "/runtime/plan",
 ]) {
-  assert.ok(apiStripped.includes(symbol), `api.ts 缺少 M3-B 契约标识：${symbol}`);
+  const exportRe = new RegExp(`\\bexport\\s+(?:type|async\\s+function|function)\\s+${symbol}\\b`);
+  assert.ok(exportRe.test(apiStripped), `api.ts 缺少 M3-B 导出声明：${symbol}`);
 }
+for (const route of ["/runtime-plan", "/runtime/plan"]) {
+  assert.ok(apiStripped.includes(route), `api.ts 缺少 M3-B 路由：${route}`);
+}
+
+const parseCudaWheelBody = extractFunctionBody(apiStripped, "parseCudaWheelSpec", "api.ts");
+assert.ok(
+  parseCudaWheelBody.includes('"sdpa"') && parseCudaWheelBody.includes('"flash_attn"'),
+  "parseCudaWheelSpec 须显式校验 attention_backend 枚举值",
+);
+assert.equal(
+  /\?\s*["']flash_attn["']\s*:\s*["']sdpa["']/.test(parseCudaWheelBody),
+  false,
+  "parseCudaWheelSpec 不得将非法 attention_backend 静默回退为 sdpa",
+);
+const parsePlanBody = extractFunctionBody(apiStripped, "parseExecutionPlan", "api.ts");
+assert.ok(
+  /cuda_wheel\s*!==\s*null/.test(parsePlanBody) &&
+    /cuda_wheel\s*!==\s*undefined/.test(parsePlanBody) &&
+    parsePlanBody.includes("parseCudaWheelSpec(") &&
+    /if\s*\(\s*!cudaWheel\s*\)\s*return\s+null/.test(parsePlanBody),
+  "parseExecutionPlan 须在 cuda_wheel 非空且非法时返回 null",
+);
 
 // 4. TargetsPanel.tsx 静态卫生、交互接线与状态清理检查
 const targetsPanelRaw = readWeb("src/components/TargetsPanel.tsx");
@@ -275,27 +296,87 @@ assertPanelHygiene("src/components/TargetsPanel.tsx", targetsPanelRaw, targetsPa
 assert.ok(targetsPanelStripped.includes("fetchTargetRuntimePlan"), "TargetsPanel.tsx 须调用 fetchTargetRuntimePlan");
 assert.ok(targetsPanelStripped.includes("<RuntimePlanCard"), "TargetsPanel.tsx 须渲染 <RuntimePlanCard />");
 assert.ok(targetsPanelStripped.includes("探测运行方案"), "TargetsPanel.tsx 须提供“探测运行方案”按钮");
+assert.equal(
+  targetsPanelStripped.includes("runtimePlanBusyAlias"),
+  false,
+  "TargetsPanel.tsx 不得残留单别名 runtimePlanBusyAlias",
+);
+assert.equal(
+  targetsPanelStripped.includes("setRuntimePlanBusyAlias"),
+  false,
+  "TargetsPanel.tsx 不得残留单别名 setRuntimePlanBusyAlias",
+);
 
 const probeBody = extractFunctionBody(targetsPanelStripped, "runProbeRuntimePlan");
 assert.ok(probeBody.includes("fetchTargetRuntimePlan("), "runProbeRuntimePlan 须调用 fetchTargetRuntimePlan");
 assert.ok(probeBody.includes("onAuthError"), "runProbeRuntimePlan 须转发 401 鉴权错误");
 assert.ok(probeBody.includes("host_key_unconfirmed"), "runProbeRuntimePlan 须处理 host_key_unconfirmed");
 assert.ok(probeBody.includes("host_key_mismatch"), "runProbeRuntimePlan 须处理 host_key_mismatch");
-assert.ok(probeBody.includes("handleTargetError"), "runProbeRuntimePlan 须将 host-key 错误交由 handleTargetError");
+assert.ok(
+  /handleTargetError\s*\([^)]*["']runtime-plan["']\s*\)/.test(probeBody),
+  'runProbeRuntimePlan 须向 handleTargetError 传入 "runtime-plan"',
+);
+const mismatchIdx = probeBody.indexOf('classified.kind === "host_key_mismatch"');
+assert.ok(mismatchIdx !== -1, "runProbeRuntimePlan 须单独处理 host_key_mismatch 分支");
+const mismatchOpen = probeBody.indexOf("{", mismatchIdx);
+const mismatchBlock = mismatchOpen === -1 ? null : sliceBalancedBlock(probeBody, mismatchOpen);
+assert.ok(mismatchBlock !== null, "未找到 host_key_mismatch 分支代码块");
+const mismatchErrIdx = mismatchBlock.indexOf("handleTargetError(");
+assert.ok(mismatchErrIdx !== -1, "host_key_mismatch 分支须调用 handleTargetError");
+assert.ok(
+  /setRuntimePlanByAlias\s*\([\s\S]*?omitAliasKey\s*\(\s*prev\s*,\s*alias\s*\)/.test(
+    mismatchBlock.slice(0, mismatchErrIdx),
+  ),
+  "host_key_mismatch 分支须在 handleTargetError 前清理 runtimePlanByAlias",
+);
+assert.ok(
+  /setRuntimePlanErrorByAlias\s*\([\s\S]*?omitAliasKey\s*\(\s*prev\s*,\s*alias\s*\)/.test(
+    mismatchBlock.slice(0, mismatchErrIdx),
+  ),
+  "host_key_mismatch 分支须在 handleTargetError 前清理 runtimePlanErrorByAlias",
+);
+assert.ok(
+  /setRuntimePlanBusyByAlias\s*\(\s*\(prev\)\s*=>\s*omitAliasKey\s*\(\s*prev\s*,\s*alias\s*\)\s*\)/.test(
+    probeBody,
+  ),
+  "runProbeRuntimePlan 须按 alias 清理 runtimePlanBusyByAlias",
+);
 
 const testBody = extractFunctionBody(targetsPanelStripped, "runTestTarget");
+assert.ok(testBody.includes("tokenGenRef.current"), "runTestTarget 须使用 tokenGenRef 防护跨 token 竞态");
+assert.ok(
+  (testBody.match(/tokenGenRef\.current\s*!==\s*tokenGen/g) ?? []).length >= 2,
+  "runTestTarget 须在 testTarget 与刷新后检查 tokenGenRef.current !== tokenGen",
+);
+assert.ok(
+  /finally\s*\{[\s\S]*?tokenGenRef\.current\s*===\s*tokenGen[\s\S]*?setBusy\s*\(\s*null\s*\)/.test(
+    testBody,
+  ),
+  "runTestTarget finally 须在 tokenGen 匹配时才清理 busy",
+);
 assert.ok(testBody.includes("runProbeRuntimePlan("), "runTestTarget 成功后须刷新运行方案");
+const refreshedIdx = testBody.indexOf("if (refreshed)");
+assert.ok(refreshedIdx !== -1, "runTestTarget 须判断 refreshed 决定成功 banner");
+const refreshedOpen = testBody.indexOf("{", refreshedIdx);
+const refreshedBlock = refreshedOpen === -1 ? null : sliceBalancedBlock(testBody, refreshedOpen);
+assert.ok(refreshedBlock !== null, "未找到 if (refreshed) 代码块");
+assert.equal(
+  refreshedBlock.includes("runProbeRuntimePlan("),
+  false,
+  "runProbeRuntimePlan 须位于 if (refreshed) 之外以无条件刷新运行方案",
+);
 
 const resetBody = extractFunctionBody(targetsPanelStripped, "resetTokenScopedState");
-for (const setter of [
+for (const snippet of [
+  "tokenGenRef.current += 1",
   "setRuntimePlanByAlias({})",
   "setRuntimePlanErrorByAlias({})",
-  "setRuntimePlanBusyAlias(null)",
+  "setRuntimePlanBusyByAlias({})",
   "setSelectedRuntimeAlias(null)",
+  "activeReqRef.current = {}",
 ]) {
-  assert.ok(resetBody.includes(setter), `resetTokenScopedState 须重置状态：${setter}`);
+  assert.ok(resetBody.includes(snippet), `resetTokenScopedState 须重置状态：${snippet}`);
 }
-assert.ok(resetBody.includes("activeReqRef.current = {}"), "resetTokenScopedState 须清空 in-flight 请求追踪");
 
 const removeBody = extractFunctionBody(targetsPanelStripped, "runRemoveTarget");
 assert.ok(
@@ -307,12 +388,14 @@ assert.ok(
   "runRemoveTarget 须通过 omitAliasKey 清理 runtimePlanErrorByAlias",
 );
 assert.ok(
-  removeBody.includes("setSelectedRuntimeAlias(null)"),
-  "runRemoveTarget 须在删除当前目标时清空 selectedRuntimeAlias",
+  /setRuntimePlanBusyByAlias\s*\([\s\S]*?omitAliasKey\s*\(\s*prev\s*,\s*alias\s*\)/.test(removeBody),
+  "runRemoveTarget 须通过 omitAliasKey 清理 runtimePlanBusyByAlias",
 );
 assert.ok(
-  removeBody.includes("setRuntimePlanBusyAlias(null)"),
-  "runRemoveTarget 须在删除当前目标时清空 runtimePlanBusyAlias",
+  /setSelectedRuntimeAlias\s*\(\s*\(prev\)\s*=>\s*\(\s*prev\s*===\s*alias\s*\?\s*null\s*:\s*prev\s*\)\s*\)/.test(
+    removeBody,
+  ),
+  "runRemoveTarget 须以函数式更新清理 selectedRuntimeAlias",
 );
 
 // 5. styles.css 动态 .cloud-m3b-* 类覆盖率与令牌纯净度检查
@@ -325,12 +408,24 @@ const m3bCssSlice = stylesRaw.slice(firstM3bIdx);
 const rawColorHit = m3bCssSlice.match(/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/);
 assert.equal(rawColorHit, null, `styles.css .cloud-m3b-* 区块不得包含裸色值：${rawColorHit?.[0]}`);
 assert.ok(m3bCssSlice.includes("@media (max-width: 720px)"), "styles.css .cloud-m3b-* 须包含移动端响应式规则");
+assert.ok(
+  /\.cloud-m3b-badge\.mono\s*\{[^}]*font-family\s*:\s*var\(--font-mono\)/.test(m3bCssSlice),
+  "styles.css 须定义 .cloud-m3b-badge.mono 以覆盖等宽字体层叠顺序",
+);
+assert.ok(
+  /\.cloud-m3b-bootstrap\s*\{[^}]*\bmargin\s*:\s*0\s*;/.test(m3bCssSlice),
+  "styles.css .cloud-m3b-bootstrap 须重置 margin: 0",
+);
+assert.ok(
+  /\.cloud-m3b-bootstrap\s+\.small\s*\{[^}]*\bmargin\s*:\s*0\s*;/.test(m3bCssSlice),
+  "styles.css 须定义 .cloud-m3b-bootstrap .small { margin: 0; }",
+);
 const cssM3bClasses = collectCssClasses(stylesRaw.replace(/\/\*[\s\S]*?\*\//g, ""), "cloud-m3b");
 for (const cls of usedM3bClasses) {
   assert.ok(cssM3bClasses.has(cls), `styles.css 缺少 TargetsPanel.tsx 引用的类名：.${cls}`);
 }
 
 console.log(
-  `m3b_runtime 自检通过：5 个纯函数全覆盖、m3b_helpers 零依赖、api.ts import type 契约、` +
-    `TargetsPanel 卫生与状态清理、${usedM3bClasses.size} 个 cloud-m3b-* 样式类全覆盖均符合预期`,
+  `m3b_runtime 自检通过：5 个纯函数全覆盖、m3b_helpers 零依赖、api.ts 导出与严格校验、` +
+    `TargetsPanel 竞态防护/清理、${usedM3bClasses.size} 个 cloud-m3b-* 样式类与层叠修正均符合预期`,
 );

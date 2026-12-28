@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { Dispatch, FormEvent, SetStateAction } from "react";
+import type { Dispatch, FormEvent, MutableRefObject, SetStateAction } from "react";
 import {
   ApiError,
   addTarget,
@@ -130,13 +130,14 @@ type WizardState = {
 type RuntimePlanState = {
   runtimePlanByAlias: Record<string, RuntimePlanResponse>;
   runtimePlanErrorByAlias: Record<string, string>;
-  runtimePlanBusyAlias: string | null;
+  runtimePlanBusyByAlias: Record<string, boolean>;
   selectedRuntimeAlias: string | null;
+  tokenGenRef: MutableRefObject<number>;
   nextReqIdRef: { current: number };
   activeReqRef: { current: Record<string, number> };
   setRuntimePlanByAlias: Dispatch<SetStateAction<Record<string, RuntimePlanResponse>>>;
   setRuntimePlanErrorByAlias: Dispatch<SetStateAction<Record<string, string>>>;
-  setRuntimePlanBusyAlias: Dispatch<SetStateAction<string | null>>;
+  setRuntimePlanBusyByAlias: Dispatch<SetStateAction<Record<string, boolean>>>;
   setSelectedRuntimeAlias: Dispatch<SetStateAction<string | null>>;
 };
 
@@ -335,7 +336,7 @@ async function runProbeRuntimePlan(ctx: ActionCtx, alias: string): Promise<void>
   const reqId = ctx.runtimePlan.nextReqIdRef.current + 1;
   ctx.runtimePlan.nextReqIdRef.current = reqId;
   ctx.runtimePlan.activeReqRef.current[alias] = reqId;
-  ctx.runtimePlan.setRuntimePlanBusyAlias(alias);
+  ctx.runtimePlan.setRuntimePlanBusyByAlias((prev) => ({ ...prev, [alias]: true }));
   ctx.runtimePlan.setRuntimePlanErrorByAlias((prev) => omitAliasKey(prev, alias));
   try {
     const response = await fetchTargetRuntimePlan(ctx.token, alias);
@@ -348,10 +349,13 @@ async function runProbeRuntimePlan(ctx: ActionCtx, alias: string): Promise<void>
       return;
     }
     const classified = classifyTargetFailure(caught);
-    if (
-      classified.kind === "host_key_unconfirmed" ||
-      classified.kind === "host_key_mismatch"
-    ) {
+    if (classified.kind === "host_key_mismatch") {
+      ctx.runtimePlan.setRuntimePlanByAlias((prev) => omitAliasKey(prev, alias));
+      ctx.runtimePlan.setRuntimePlanErrorByAlias((prev) => omitAliasKey(prev, alias));
+      handleTargetError(ctx, caught, alias, "runtime-plan");
+      return;
+    }
+    if (classified.kind === "host_key_unconfirmed") {
       handleTargetError(ctx, caught, alias, "runtime-plan");
       return;
     }
@@ -360,17 +364,19 @@ async function runProbeRuntimePlan(ctx: ActionCtx, alias: string): Promise<void>
   } finally {
     if (ctx.runtimePlan.activeReqRef.current[alias] === reqId) {
       delete ctx.runtimePlan.activeReqRef.current[alias];
-      ctx.runtimePlan.setRuntimePlanBusyAlias((prev) => (prev === alias ? null : prev));
+      ctx.runtimePlan.setRuntimePlanBusyByAlias((prev) => omitAliasKey(prev, alias));
     }
   }
 }
 
 async function runTestTarget(ctx: ActionCtx, alias: string, acceptNew: boolean): Promise<void> {
+  const tokenGen = ctx.runtimePlan.tokenGenRef.current;
   ctx.core.setBusy(`test:${alias}`);
   ctx.core.setBanner(null);
   ctx.wizard.setHostKeyAlert(null);
   try {
     const probe = await testTarget(ctx.token, alias, acceptNew);
+    if (ctx.runtimePlan.tokenGenRef.current !== tokenGen) return;
     ctx.core.setProbe(probe);
     ctx.runtimePlan.setSelectedRuntimeAlias(alias);
     if (acceptNew) {
@@ -378,14 +384,18 @@ async function runTestTarget(ctx: ActionCtx, alias: string, acceptNew: boolean):
     }
     const refreshed = await runLoadOverview(ctx, true);
     await ctx.onTargetsChanged();
+    if (ctx.runtimePlan.tokenGenRef.current !== tokenGen) return;
     if (refreshed) {
       ctx.core.setBanner({ kind: "ok", text: `${alias} 探测完成，硬件与容器状态已刷新。` });
-      void runProbeRuntimePlan(ctx, alias);
     }
+    void runProbeRuntimePlan(ctx, alias);
   } catch (caught) {
+    if (ctx.runtimePlan.tokenGenRef.current !== tokenGen) return;
     handleTargetError(ctx, caught, alias, "test");
   } finally {
-    ctx.core.setBusy(null);
+    if (ctx.runtimePlan.tokenGenRef.current === tokenGen) {
+      ctx.core.setBusy(null);
+    }
   }
 }
 
@@ -454,6 +464,7 @@ async function runRemoveTarget(ctx: ActionCtx, alias: string): Promise<void> {
     ctx.core.setStatusByAlias((prev) => omitAliasKey(prev, alias));
     ctx.runtimePlan.setRuntimePlanByAlias((prev) => omitAliasKey(prev, alias));
     ctx.runtimePlan.setRuntimePlanErrorByAlias((prev) => omitAliasKey(prev, alias));
+    ctx.runtimePlan.setRuntimePlanBusyByAlias((prev) => omitAliasKey(prev, alias));
     ctx.wizard.setHostKeyAlert((prev) => (prev?.alias === alias ? null : prev));
     ctx.wizard.setDeployConfirm((prev) => (prev?.alias === alias ? null : prev));
     if (ctx.wizard.bootstrap.alias === alias) {
@@ -461,12 +472,7 @@ async function runRemoveTarget(ctx: ActionCtx, alias: string): Promise<void> {
     }
     if (ctx.core.selectedStatusAlias === alias) ctx.core.setSelectedStatusAlias(null);
     if (ctx.core.probe?.alias === alias) ctx.core.setProbe(null);
-    if (ctx.runtimePlan.selectedRuntimeAlias === alias) {
-      ctx.runtimePlan.setSelectedRuntimeAlias(null);
-    }
-    if (ctx.runtimePlan.runtimePlanBusyAlias === alias) {
-      ctx.runtimePlan.setRuntimePlanBusyAlias(null);
-    }
+    ctx.runtimePlan.setSelectedRuntimeAlias((prev) => (prev === alias ? null : prev));
     const refreshed = await runLoadOverview(ctx, true);
     await ctx.onTargetsChanged();
     if (refreshed) {
@@ -533,6 +539,7 @@ function runConfirmHostKey(ctx: ActionCtx, alert: HostKeyAlertState): void {
     });
     return;
   }
+  // alert.source === "runtime-plan" 也走此处：runTestTarget(acceptNew=true) 钉住主机指纹后会无条件重探 runProbeRuntimePlan。
   void runTestTarget(ctx, alert.alias, true);
 }
 
@@ -594,20 +601,22 @@ function useTargetsWizardState(): WizardState {
 function useTargetsRuntimePlanState(): RuntimePlanState {
   const [runtimePlanByAlias, setRuntimePlanByAlias] = useState<Record<string, RuntimePlanResponse>>({});
   const [runtimePlanErrorByAlias, setRuntimePlanErrorByAlias] = useState<Record<string, string>>({});
-  const [runtimePlanBusyAlias, setRuntimePlanBusyAlias] = useState<string | null>(null);
+  const [runtimePlanBusyByAlias, setRuntimePlanBusyByAlias] = useState<Record<string, boolean>>({});
   const [selectedRuntimeAlias, setSelectedRuntimeAlias] = useState<string | null>(null);
+  const tokenGenRef = useRef(0);
   const nextReqIdRef = useRef(0);
   const activeReqRef = useRef<Record<string, number>>({});
   return {
     runtimePlanByAlias,
     runtimePlanErrorByAlias,
-    runtimePlanBusyAlias,
+    runtimePlanBusyByAlias,
     selectedRuntimeAlias,
+    tokenGenRef,
     nextReqIdRef,
     activeReqRef,
     setRuntimePlanByAlias,
     setRuntimePlanErrorByAlias,
-    setRuntimePlanBusyAlias,
+    setRuntimePlanBusyByAlias,
     setSelectedRuntimeAlias,
   };
 }
@@ -1331,10 +1340,11 @@ function resetTokenScopedState(ctx: ActionCtx): void {
   ctx.wizard.setDeployConfirm(null);
   ctx.wizard.setBootstrap(emptyBootstrap(null));
   ctx.wizard.setConfirmRemoveAlias(null);
+  ctx.runtimePlan.tokenGenRef.current += 1;
   ctx.runtimePlan.activeReqRef.current = {};
   ctx.runtimePlan.setRuntimePlanByAlias({});
   ctx.runtimePlan.setRuntimePlanErrorByAlias({});
-  ctx.runtimePlan.setRuntimePlanBusyAlias(null);
+  ctx.runtimePlan.setRuntimePlanBusyByAlias({});
   ctx.runtimePlan.setSelectedRuntimeAlias(null);
 }
 
@@ -1370,7 +1380,9 @@ function TargetsDetailSection({ ctx, anyBusy }: { ctx: ActionCtx; anyBusy: boole
     ? core.statusByAlias[core.selectedStatusAlias] ?? null
     : null;
   const activeRuntimeAlias = resolveActiveRuntimeAlias(ctx);
-  const runtimeBusy = activeRuntimeAlias !== null && runtimePlan.runtimePlanBusyAlias === activeRuntimeAlias;
+  const runtimeBusy = Boolean(
+    activeRuntimeAlias && runtimePlan.runtimePlanBusyByAlias[activeRuntimeAlias],
+  );
   return (
     <>
       {bootstrapTarget ? (

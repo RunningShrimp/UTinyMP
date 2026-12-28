@@ -2468,13 +2468,20 @@ function parseCudaWheelSpec(value: unknown): CudaWheelSpec | null {
   if (!obj) return null;
   const cudaTag = readString(obj, "cuda_tag");
   const torchVersion = readString(obj, "torch_version");
-  if (!cudaTag || !torchVersion) return null;
+  const attentionBackend = obj.attention_backend;
+  if (
+    !cudaTag ||
+    !torchVersion ||
+    (attentionBackend !== "sdpa" && attentionBackend !== "flash_attn")
+  ) {
+    return null;
+  }
   return {
     cuda_tag: cudaTag,
     torch_version: torchVersion,
     torch_index_url: readString(obj, "torch_index_url") ?? "",
     install_flash_attn: obj.install_flash_attn === true,
-    attention_backend: obj.attention_backend === "flash_attn" ? "flash_attn" : "sdpa",
+    attention_backend: attentionBackend,
   };
 }
 
@@ -2513,13 +2520,18 @@ function parseExecutionPlan(value: unknown): ExecutionPlan | null {
   if (!obj) return null;
   const mode = parseExecutionMode(obj.mode);
   if (!mode) return null;
+  let cudaWheel: CudaWheelSpec | null = null;
+  if (obj.cuda_wheel !== null && obj.cuda_wheel !== undefined) {
+    cudaWheel = parseCudaWheelSpec(obj.cuda_wheel);
+    if (!cudaWheel) return null;
+  }
   const reasons = readArray(obj, "reasons").filter((item): item is string => typeof item === "string");
   return {
     mode,
     engine: parseRuntimeEngine(obj.engine),
     image: readString(obj, "image"),
     build_args: parseStringRecord(obj.build_args),
-    cuda_wheel: parseCudaWheelSpec(obj.cuda_wheel),
+    cuda_wheel: cudaWheel,
     python_executable: readString(obj, "python_executable"),
     needs_venv_bootstrap: obj.needs_venv_bootstrap === true,
     fallback_used: obj.fallback_used === true,

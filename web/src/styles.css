@@ -6516,6 +6516,10 @@ button.cloud-m3a-badge {
   border-color: var(--line-strong);
 }
 
+.cloud-m3b-badge.mono {
+  font-family: var(--font-mono);
+}
+
 .cloud-m3b-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -6526,12 +6530,17 @@ button.cloud-m3a-badge {
   display: flex;
   align-items: flex-start;
   gap: var(--space-2);
+  margin: 0;
   border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
   border-left: 3px solid var(--warn);
   border-radius: var(--radius);
   background: var(--warn-weak);
   color: var(--text);
   padding: var(--space-3) var(--space-4);
+}
+
+.cloud-m3b-bootstrap .small {
+  margin: 0;
 }
 
 .cloud-m3b-bootstrap svg {
