@@ -26,7 +26,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -91,9 +91,11 @@ PORT_COMMAND_RE = re.compile(r"--port\s+(\d+)")
 
 @dataclass(frozen=True)
 class RuntimeSettings:
-    """工程的运行设置：mode / image / gpu 与重启策略（Spec 的 runtime 段）。"""
+    """工程的运行设置：mode / engine / image / gpu 与重启策略（Spec 的 runtime 段）。"""
 
     mode: str = "host"
+    engine: Literal["podman", "docker"] = "podman"
+    mode_explicit: bool = False
     image: str = container.IMAGE
     image_digest: str | None = None
     gpu: str = "all"
@@ -159,19 +161,22 @@ def timestamp() -> str:
 
 
 def runtime_settings(project_dir: Path) -> RuntimeSettings:
-    """读工程的 runtime 段（mode/image/gpu/重启策略）。
+    """读工程的 runtime 段（mode/engine/image/gpu/重启策略）。
 
     模板生成的工程没写 runtime 段，按 host 冒烟路径走：本机只有 CPU/MPS，
-    容器要 podman（AGENTS §5.3 只承诺本机冒烟）。
-    显式写 runtime.mode: container 才走 podman（AGENTS R11）。
+    容器要容器运行时（AGENTS §5.3 只承诺本机冒烟）。
+    显式写 runtime.mode: container 才走容器（AGENTS R11）。
     """
     project, errors = load_project(project_dir / "project.yaml")
     runtime = project.runtime
+    mode_explicit = "mode" in runtime.model_fields_set
     # 只有显式写了 runtime.mode 才按它走；模板工程没写 runtime 段，
-    # 本机只有 CPU/MPS，容器要 podman（AGENTS §5.3 只承诺本机冒烟）。
-    mode = runtime.mode if "mode" in runtime.model_fields_set else "host"
+    # 本机只有 CPU/MPS，容器要容器运行时（AGENTS §5.3 只承诺本机冒烟）。
+    mode = runtime.mode if mode_explicit else "host"
     return RuntimeSettings(
         mode=mode,
+        engine=runtime.engine,
+        mode_explicit=mode_explicit,
         image=runtime.image or container.IMAGE,
         image_digest=runtime.image_digest,
         gpu=runtime.gpu,
@@ -237,12 +242,12 @@ def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, li
     if not use_container:
         return KIND_BUILD, f"{sys.executable} build_data.py", [sys.executable, "build_data.py"]
     settings = runtime_settings(project_dir)
-    container.podman()
-    if not container.image_exists(settings.image_ref()):
+    engine = container.detect_engine(settings.engine)
+    if not container.image_exists(settings.image_ref(), engine=engine):
         raise FtwError(
             f"运行镜像不存在：{settings.image_ref()}", hint="先运行 ftflow image build"
         )
-    argv = container.build_command(project_dir, settings.image_ref(), settings.gpu)
+    argv = container.build_command(project_dir, settings.image_ref(), settings.gpu, engine=engine)
     return KIND_BUILD_CONTAINER, " ".join(argv), argv
 
 
@@ -258,36 +263,44 @@ def _runtime_hub_env(project_dir: Path) -> tuple[dict[str, str], tuple[str, ...]
 
 
 def container_options(
-    project_dir: Path, settings: RuntimeSettings, job_id: str | None = None
+    project_dir: Path,
+    settings: RuntimeSettings,
+    job_id: str | None = None,
+    *,
+    engine: container.ContainerEngine | None = None,
 ) -> container.ContainerTrainOptions:
-    """容器训练选项：模型来源、工作区缓存、容器名、机密变量名与非机密 env。"""
+    """容器训练选项：模型来源、工作区缓存、容器名、机密变量名、非机密 env 与引擎。"""
     ws_root = _optional_workspace_root(project_dir)
     forward_env: tuple[str, ...] = ()
     extra_env: tuple[tuple[str, str], ...] = ()
     if ws_root is not None:
         secret_env, extra_env = ws_settings.hub_env_values(ws_root)
         forward_env = tuple(sorted(secret_env.keys()))
+    resolved_engine = engine
+    if resolved_engine is None and settings.mode == "container":
+        resolved_engine = container.detect_engine(settings.engine)
     return container.ContainerTrainOptions(
         model_source=settings.model_source,
         cache_dir=models.platform_cache(project_dir),
         name=container_name(job_id) if job_id else None,
         forward_env=forward_env,
         extra_env=extra_env,
+        engine=resolved_engine,
     )
 
 
 def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
-    """训练命令：runtime.mode=container 走 podman，host 直接调引擎 CLI（AGENTS R11）。"""
+    """训练命令：runtime.mode=container 走容器，host 直接调引擎 CLI（AGENTS R11）。"""
     settings = runtime_settings(project_dir)
     if settings.mode == "container":
-        container.podman()
+        engine = container.detect_engine(settings.engine)
         recipe = llamafactory.recipe_path(project_dir)
         argv = container.train_command(
             project_dir,
             recipe,
             settings.image_ref(),
             settings.gpu,
-            options=container_options(project_dir, settings),
+            options=container_options(project_dir, settings, engine=engine),
         )
         return KIND_TRAIN_CONTAINER, " ".join(argv), argv
     argv = llamafactory.train_argv(project_dir)
@@ -423,17 +436,14 @@ def container_name(job_id: str) -> str:
     return f"{CONTAINER_PREFIX}{job_id}"
 
 
-def running_container_ids() -> dict[str, str]:
-    """podman 在跑的容器：容器名 → 容器 ID。podman 不可用就空表（不猜）。"""
-    try:
-        binary = container.podman()
-    except FtwError:
-        return {}
+def _ps_container_ids(binary: str) -> dict[str, str]:
+    """查询单一容器引擎在跑的容器：容器名 → 容器 ID；失败或超时返回空表。"""
     try:
         completed = subprocess.run(
             [binary, "ps", "--format", "{{.ID}} {{.Names}}"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=PODMAN_TIMEOUT_S,
             check=False,
         )
@@ -446,6 +456,19 @@ def running_container_ids() -> dict[str, str]:
         parts = line.split()
         if len(parts) == 2:
             table[parts[1]] = parts[0]
+    return table
+
+
+def running_container_ids() -> dict[str, str]:
+    """查询 podman 与 docker 在跑的容器：容器名 → 容器 ID；不可用就跳过（不猜）。"""
+    table: dict[str, str] = {}
+    for engine in container.ENGINE_ORDER:
+        try:
+            binary = container.runtime_binary(engine)
+        except FtwError:
+            continue
+        for name, cid in _ps_container_ids(binary).items():
+            table.setdefault(name, cid)
     return table
 
 
@@ -644,15 +667,16 @@ def _train_argv(
     settings: RuntimeSettings,
     options: RunOptions | None = None,
 ) -> list[str]:
-    """训练命令：容器模式走 podman，host 模式直接调引擎 CLI。"""
+    """训练命令：容器模式走容器，host 模式直接调引擎 CLI。"""
     opts = options or RunOptions()
     if settings.mode == "container":
+        engine = container.detect_engine(settings.engine)
         return container.train_command(
             project_dir,
             recipe,
             settings.image_ref(),
             settings.gpu,
-            options=container_options(project_dir, settings, opts.job_id),
+            options=container_options(project_dir, settings, opts.job_id, engine=engine),
         )
     return llamafactory.train_argv(project_dir, recipe)
 

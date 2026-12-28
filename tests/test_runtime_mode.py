@@ -275,3 +275,115 @@ def test_model_reference_resolves_container_cache_safely(tmp_path: Path) -> None
     detached = _make_standalone_project(tmp_path, project)
     assert runner._model_reference(detached, {"model_name_or_path": rel})["local"] is False
 
+
+def _assert_docker_argv(argv: list[str]) -> None:
+    import os
+
+    assert argv[0] == "/usr/bin/docker"
+    assert "--userns=keep-id" not in argv
+    rm_idx = argv.index("--rm")
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        assert argv[rm_idx + 1 : rm_idx + 3] == ["--user", f"{os.getuid()}:{os.getgid()}"]
+
+
+def test_runtime_settings_mode_explicit_and_host_skips_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mode_explicit 区分缺省与显式 mode；host 模式下 container_options 不探测容器。"""
+    project = make_project(tmp_path)
+    default_settings = runner.runtime_settings(project)
+    assert default_settings.mode_explicit is False
+    assert default_settings.engine == "podman"
+
+    set_runtime(project, {"engine": "docker"})
+    implicit = runner.runtime_settings(project)
+    assert implicit.mode == "host"
+    assert implicit.engine == "docker"
+    assert implicit.mode_explicit is False
+
+    monkeypatch.setattr(
+        container,
+        "detect_engine",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("host mode must not probe")),
+    )
+    assert runner.container_options(project, implicit, "job-host").engine is None
+
+
+def test_docker_engine_builds_docker_argv_with_user_after_rm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """engine: docker 时各路径均生成 Docker argv 且 --user 位于 --rm 后。"""
+    project = make_project(tmp_path)
+    set_runtime(project, {"mode": "container", "engine": "docker", "image": "ftflow-train:9"})
+    explicit = runner.runtime_settings(project)
+    assert explicit.mode == "container"
+    assert explicit.engine == "docker"
+    assert explicit.mode_explicit is True
+
+    monkeypatch.setattr(container, "detect_engine", lambda preferred=None: preferred or "docker")
+    monkeypatch.setattr(container, "docker", lambda: "/usr/bin/docker")
+    monkeypatch.setattr(container, "image_exists", lambda _img, *, engine=None: engine == "docker")
+    monkeypatch.setattr(runner, "_require_preflight", lambda *_a, **_kw: None)
+
+    build_kind, _, build_argv = runner.describe_build(project, use_container=True)
+    assert build_kind == runner.KIND_BUILD_CONTAINER
+    _assert_docker_argv(build_argv)
+    train_kind, _, train_argv = runner.describe_train(project)
+    assert train_kind == runner.KIND_TRAIN_CONTAINER
+    _assert_docker_argv(train_argv)
+    run_ctx = runner.prepare_run(
+        project, runner.KIND_TRAIN_CONTAINER, [], explicit, options=runner.RunOptions(job_id="j1")
+    )
+    _assert_docker_argv(run_ctx.argv)
+    _assert_docker_argv(worker._argv(_make_container_job("job-dw1", None), project))
+    build_job = jobs.Job(
+        id="job-db1", project="demo", kind=runner.KIND_BUILD_CONTAINER, status="running",
+        command="build", log_path="state/logs/job-db1.log",
+        created_at="2026-12-26T00:00:00+00:00", started_at=None, finished_at=None,
+        exit_code=None, argv=None, run_dir=None,
+    )
+    _assert_docker_argv(worker._argv(build_job, project))
+
+
+def test_running_container_ids_merges_podman_and_docker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """running_container_ids 合并 podman 与 docker，podman 优先，缺失/失败/超时静默返回。"""
+    import subprocess
+
+    from ftflow.core.errors import FtwError
+
+    bins = {"podman": "/usr/bin/podman", "docker": "/usr/bin/docker"}
+    monkeypatch.setattr(container, "runtime_binary", lambda engine: bins[engine])
+
+    def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "/usr/bin/podman":
+            return subprocess.CompletedProcess(argv, 0, "p111 shared\np222 only-podman\n", "")
+        return subprocess.CompletedProcess(argv, 0, "d111 shared\nd333 only-docker\n", "")
+
+    monkeypatch.setattr(runner.subprocess, "run", _fake_run)
+    assert runner.running_container_ids() == {
+        "shared": "p111",
+        "only-podman": "p222",
+        "only-docker": "d333",
+    }
+
+    def _only_docker(engine: str) -> str:
+        if engine == "podman":
+            raise FtwError("missing podman", code=16)
+        return "/usr/bin/docker"
+
+    monkeypatch.setattr(container, "runtime_binary", _only_docker)
+    assert runner.running_container_ids() == {"shared": "d111", "only-docker": "d333"}
+
+    def _raise_os(_argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise OSError("boom")
+
+    monkeypatch.setattr(runner.subprocess, "run", _raise_os)
+    assert runner.running_container_ids() == {}
+    monkeypatch.setattr(
+        container,
+        "runtime_binary",
+        lambda _engine: (_ for _ in ()).throw(FtwError("none", code=16)),
+    )
+    assert runner.running_container_ids() == {}

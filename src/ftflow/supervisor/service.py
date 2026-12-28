@@ -280,8 +280,12 @@ def start_detached(
 
 
 def name_container(argv: list[str], job_id: str) -> list[str]:
-    """给 podman run 加上确定性容器名：daemon status 靠它把任务对到容器 ID。"""
-    if not argv or "podman" not in Path(argv[0]).name or "--name" in argv:
+    """给 podman/docker run 加上确定性容器名：daemon status 靠它把任务对到容器 ID。"""
+    if (
+        not argv
+        or not any(tok in Path(argv[0]).name for tok in container.ENGINE_ORDER)
+        or "--name" in argv
+    ):
         return argv
     index = argv.index("run") if "run" in argv else 0
     return argv[: index + 1] + ["--name", runner.container_name(job_id)] + argv[index + 1 :]
@@ -494,45 +498,61 @@ def group_members(pgid: int) -> list[int]:
     return members
 
 
-def _run_podman_stop(binary: str, job_id: str, grace_s: int) -> str | None:
-    """调一次 `podman stop --timeout <grace> <name>`；返回失败原因，None 表示成功。
+def _detect_job_container_engine(job: jobs.Job) -> container.ContainerEngine:
+    """从任务 argv[0] 推导容器引擎；缺失或非容器命令时回退 detect_engine()。"""
+    if job.argv:
+        name = Path(job.argv[0]).name
+        if "docker" in name:
+            return "docker"
+        if "podman" in name:
+            return "podman"
+    return container.detect_engine()
 
-    --timeout 是给容器内进程的优雅期；客户端超时再加缓冲，别把 podman 自己
-    掐死在半路。容器名确定性来自 runner.container_name（与 run 时 --name 一致）。
+
+def _run_container_stop(
+    engine: container.ContainerEngine, binary: str, job_id: str, grace_s: int
+) -> str | None:
+    """调一次容器 stop（podman --timeout / docker --time）；返回失败原因，None 表示成功。
+
+    宽限参数给容器内进程优雅收尾；客户端超时再加缓冲，别把运行时客户端掐死在半路。
+    容器名确定性来自 runner.container_name（与 run 时 --name 一致）。
     """
+    args = container.stop_args(engine, runner.container_name(job_id), grace_s)
     try:
         completed = subprocess.run(
-            [binary, "stop", "--timeout", str(max(0, grace_s)), runner.container_name(job_id)],
+            [binary, *args],
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
             timeout=max(1, grace_s) + PODMAN_STOP_EXTRA_TIMEOUT_S,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return f"podman stop 失败：{exc}"
+        return f"{engine} stop 失败：{exc}"
     if completed.returncode != 0:
         tail = (completed.stderr or completed.stdout or "").strip()[:200]
-        return f"podman stop 退出码 {completed.returncode}：{tail}"
+        return f"{engine} stop 退出码 {completed.returncode}：{tail}"
     return None
 
 
 def _stop_container_gracefully(root: Path, job: jobs.Job, grace_s: int) -> None:
-    """容器任务在发组信号前先让 podman 优雅停：SIGTERM 由运行时代理给容器内进程。
+    """容器任务在发组信号前先让容器运行时优雅停：SIGTERM 由运行时代理给容器内进程。
 
-    不先停容器的话，SIGKILL 只能杀掉 podman 客户端，容器里的训练还活着而锁已放。
+    不先停容器的话，SIGKILL 只能杀掉运行时客户端，容器里的训练还活着而锁已放。
     失败不阻断后面的组杀兜底（那仍是最后一道），只留警告事件与日志。
-    真实 podman 行为（SIGTERM 代理、conmon 托管）需目标机验证，本机只保证调用序。
+    真实容器运行时行为（SIGTERM 代理、conmon/containerd 托管）需目标机验证，本机只保证调用序。
     """
     if not job.kind.endswith(".container"):
         return
 
     failure: str | None
     try:
-        binary = container.podman()
+        engine = _detect_job_container_engine(job)
+        binary = container.runtime_binary(engine)
     except FtwError as exc:
-        failure = f"podman 不可用：{exc.message}"
+        failure = f"容器运行时不可用：{exc.message}"
     else:
-        failure = _run_podman_stop(binary, job.id, grace_s)
+        failure = _run_container_stop(engine, binary, job.id, grace_s)
     if failure is None:
         return
     jobs.append_event(

@@ -22,8 +22,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from ftflow.adapters import llamafactory
-from ftflow.core import hardware, jobs, models, selector, settings
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, FtwError
+from ftflow.core import hardware, jobs, models, runtime_plan, selector, settings
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, EXIT_PREFLIGHT, FtwError
 from ftflow.core.paths import WORKSPACE_CACHE_DIR, WORKSPACE_FILE
 
 Severity = Literal["error", "warn", "info"]
@@ -200,26 +200,73 @@ def _check_workspace(root: Path) -> DoctorCheck:
     )
 
 
-def _check_container_runtime() -> DoctorCheck:
-    podman_bin = shutil.which("podman")
-    if podman_bin:
-        return DoctorCheck("container_runtime", True, "info", f"检测到 podman：{podman_bin}")
-    docker_bin = shutil.which("docker")
-    if docker_bin:
+def _check_container_runtime(
+    env: runtime_plan.TargetEnvironment | None = None,
+) -> DoctorCheck:
+    target_env = env if env is not None else runtime_plan.collect_local_environment()
+    states = (
+        ("podman", target_env.podman_available, target_env.podman_working),
+        ("docker", target_env.docker_available, target_env.docker_working),
+    )
+    working = [name for name, _avail, is_ok in states if is_ok]
+    not_working = [name for name, avail, is_ok in states if avail and not is_ok]
+    if working:
+        parts = [f"容器运行时就绪：{'、'.join(working)}（Podman/Docker 均为一等支持）"]
+        if not_working:
+            parts.append(f"已安装但守护进程不可用：{'、'.join(not_working)}")
+        return DoctorCheck("container_runtime", True, "info", "；".join(parts))
+    if not_working:
         return DoctorCheck(
             "container_runtime",
-            True,
-            "info",
-            f"检测到 docker：{docker_bin}（平台默认容器运行时为 podman）",
+            False,
+            "warn",
+            f"检测到容器 CLI（{'、'.join(not_working)}），但守护进程不可用"
+            "（容器模式暂不可用，本机冒烟不受影响）",
+            fix_cmd="启动 podman machine 或 docker daemon 后重试",
+            auto_fixable=False,
         )
     return DoctorCheck(
         "container_runtime",
         False,
         "warn",
         "未检测到 podman 或 docker（容器模式不可用，本机冒烟不受影响）",
-        fix_cmd="安装 podman（macOS: brew install podman && podman machine start）",
+        fix_cmd="安装 podman 或 docker 并启动对应守护进程",
         auto_fixable=False,
     )
+
+
+def _check_runtime_plan(
+    env: runtime_plan.TargetEnvironment | None = None,
+) -> DoctorCheck:
+    target_env = env if env is not None else runtime_plan.collect_local_environment()
+    try:
+        plan = runtime_plan.decide_execution_plan(
+            target_env, runtime_plan.PlanOptions(requested_mode="auto")
+        )
+    except FtwError as exc:
+        return DoctorCheck(
+            "runtime_plan",
+            False,
+            "error" if exc.code == EXIT_PREFLIGHT else "warn",
+            f"动态运行方案预检未通过（退出码 {exc.code}）：{exc.message}",
+            fix_cmd=exc.hint or "",
+            auto_fixable=False,
+        )
+    parts = [f"mode={plan.mode}"]
+    if plan.engine:
+        parts.append(f"engine={plan.engine}")
+    if plan.cuda_wheel is not None:
+        parts.append(
+            f"cuda={plan.cuda_wheel.cuda_tag} (torch=={plan.cuda_wheel.torch_version}, "
+            f"{plan.cuda_wheel.attention_backend})"
+        )
+    elif target_env.accelerator == "cuda":
+        parts.append("cuda=未知（sdpa）")
+    if plan.fallback_used:
+        parts.append("已回退备选运行时")
+    if plan.needs_venv_bootstrap:
+        parts.append("需首次引导托管 venv")
+    return DoctorCheck("runtime_plan", True, "info", "；".join(parts))
 
 
 def _check_hardware() -> DoctorCheck:
@@ -362,15 +409,17 @@ def run_checks(
     remote_check_fn: RemoteChecker | None = None,
 ) -> list[DoctorCheck]:
     """执行 L1 只读环境体检，保证零磁盘副作用。"""
+    env = runtime_plan.collect_local_environment()
     checks = [
         _check_python_version(),
         _check_cli_tool("tool_uv", "uv", "curl -LsSf https://astral.sh/uv/install.sh | sh"),
         _check_cli_tool("tool_git", "git", "安装 git 并确保在 PATH 中"),
         _check_workspace(root),
-        _check_container_runtime(),
+        _check_container_runtime(env),
         _check_hardware(),
         _check_train_engine(),
         _check_model_cache(root),
+        _check_runtime_plan(env),
     ]
     if target:
         checker = remote_check_fn if remote_check_fn is not None else _REMOTE_CHECKER

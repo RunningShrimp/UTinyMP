@@ -187,6 +187,15 @@ def test_container_run_gets_deterministic_name() -> None:
     ]
 
 
+def test_docker_run_gets_deterministic_name() -> None:
+    """docker run 同样插入确定性容器名，已有 --name 时不重复插入。"""
+    argv = ["/usr/bin/docker", "run", "--rm", "ftflow-runtime:0.1", "python", "build_data.py"]
+    named = service.name_container(argv, "exp-002")
+    assert named[2:4] == ["--name", "ftflow-exp-002"]
+    already = ["/usr/bin/docker", "run", "--name", "existing", "--rm", "ftflow-runtime:0.1"]
+    assert service.name_container(already, "exp-002") == already
+
+
 def test_daemon_main_invokes_sync_remote_jobs_safely(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

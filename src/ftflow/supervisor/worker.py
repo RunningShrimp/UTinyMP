@@ -77,6 +77,7 @@ def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
         return list(job.argv)
     if job.kind.endswith(".container"):
         settings = runner.runtime_settings(project_dir)
+        engine = container.detect_engine(settings.engine)
         if job.kind == runner.KIND_TRAIN_CONTAINER:
             candidate = (project_dir / job.run_dir / "recipe.yaml") if job.run_dir else None
             recipe = (
@@ -89,9 +90,11 @@ def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
                 recipe,
                 settings.image_ref(),
                 settings.gpu,
-                options=runner.container_options(project_dir, settings, job.id),
+                options=runner.container_options(project_dir, settings, job.id, engine=engine),
             )
-        return container.build_command(project_dir, settings.image_ref(), settings.gpu)
+        return container.build_command(
+            project_dir, settings.image_ref(), settings.gpu, engine=engine
+        )
     if job.kind.startswith("train."):
         return llamafactory.train_argv(project_dir)
     if job.kind == "eval.compare":

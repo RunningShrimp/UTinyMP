@@ -457,3 +457,100 @@ def test_doctor_mps_copy_reflects_budget_not_1b_cap(monkeypatch: pytest.MonkeyPa
     assert "14.4 GB" in check.detail
     assert "不支持 QLoRA" in check.detail
 
+
+def test_doctor_container_runtime_dual_engine_states() -> None:
+    """Podman 与 Docker 均为一等支持运行时，区分就绪/仅安装未启动/未安装与混合态。"""
+    from ftflow.core import runtime_plan
+
+    docker_ok = doctor._check_container_runtime(
+        runtime_plan.TargetEnvironment(docker_available=True, docker_working=True)
+    )
+    assert docker_ok.ok is True
+    assert docker_ok.severity == "info"
+    assert "docker" in docker_ok.detail
+    assert "平台默认容器运行时为 podman" not in docker_ok.detail
+    assert "Podman/Docker" in docker_ok.detail
+
+    docker_down = doctor._check_container_runtime(
+        runtime_plan.TargetEnvironment(docker_available=True, docker_working=False)
+    )
+    assert docker_down.ok is False
+    assert docker_down.severity == "warn"
+    assert "守护进程不可用" in docker_down.detail
+
+    neither = doctor._check_container_runtime(runtime_plan.TargetEnvironment())
+    assert neither.ok is False
+    assert neither.severity == "warn"
+
+    mixed = doctor._check_container_runtime(
+        runtime_plan.TargetEnvironment(
+            podman_available=True,
+            podman_working=False,
+            docker_available=True,
+            docker_working=True,
+        )
+    )
+    assert mixed.ok is True
+    assert mixed.severity == "info"
+    assert "docker" in mixed.detail
+    assert "podman" in mixed.detail
+
+
+def test_doctor_run_checks_collects_env_once_and_includes_runtime_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run_checks 仅调用一次 collect_local_environment，并输出 runtime_plan 体检项。"""
+    from ftflow.core import runtime_plan
+
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    calls = 0
+    fake_env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        docker_available=True,
+        docker_working=True,
+    )
+
+    def _fake_collect() -> runtime_plan.TargetEnvironment:
+        nonlocal calls
+        calls += 1
+        return fake_env
+
+    monkeypatch.setattr(runtime_plan, "collect_local_environment", _fake_collect)
+    checks = doctor.run_checks(root)
+    assert calls == 1
+    by_id = {check.id: check for check in checks}
+    assert by_id["container_runtime"].ok is True
+    plan_check = by_id["runtime_plan"]
+    assert plan_check.ok is True
+    assert plan_check.severity == "info"
+    assert "mode=container" in plan_check.detail
+    assert "engine=docker" in plan_check.detail
+    assert "cu124" in plan_check.detail
+    assert "sdpa" in plan_check.detail
+
+
+def test_doctor_runtime_plan_reports_cuda_too_old(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CUDA < 11.8 时 runtime_plan 返回 ok=False 与修复提示（含退出码 10）。"""
+    from ftflow.core import runtime_plan
+
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    old_cuda_env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        accelerator="cuda",
+        cuda_max_version="11.7",
+        docker_available=True,
+        docker_working=True,
+    )
+    monkeypatch.setattr(runtime_plan, "collect_local_environment", lambda: old_cuda_env)
+    checks = doctor.run_checks(root)
+    plan_check = next(check for check in checks if check.id == "runtime_plan")
+    assert plan_check.ok is False
+    assert plan_check.severity == "error"
+    assert "10" in plan_check.detail
+    assert "11.8" in plan_check.fix_cmd

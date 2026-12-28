@@ -473,20 +473,20 @@ def test_stop_job_stops_container_before_signalling_group(
     jobs.mark_running(root, job_id)
 
     trace = tmp_path / "trace.log"
-    child = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            "import signal, sys, time\n"
-            "def on_term(*_):\n"
-            "    open(sys.argv[1], 'a').write('sigterm\\n')\n"
-            "    raise SystemExit(0)\n"
-            "signal.signal(signal.SIGTERM, on_term)\n"
-            "time.sleep(60)\n",
-            str(trace),
-        ],
-        start_new_session=True,
+    ready = tmp_path / "ready"
+    script = (
+        "import pathlib, signal, sys, time\n"
+        "def on_term(*_):\n"
+        "    with open(sys.argv[1], 'a') as fh: fh.write('sigterm\\n')\n"
+        "    raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "pathlib.Path(sys.argv[2]).write_text('ok')\n"
+        "time.sleep(60)\n"
     )
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, str(trace), str(ready)], start_new_session=True
+    )
+    assert wait_for(ready.is_file, timeout=5)
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake = fake_bin / "podman"
@@ -790,3 +790,48 @@ def test_worker_post_loop_oom_approval_skips_when_group_still_alive(
     ]
 
 
+def test_stop_job_stops_docker_container_with_time_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Docker argv 容器任务 stop：即使 PATH 上同时有 podman，也优先调 docker stop --time。"""
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    jobs.create_job(
+        root, job_id, "demo", "data.build.container", "x", "state/logs/x.log",
+        argv=["/usr/bin/docker", "run", "--rm", "ftflow-runtime:0.1"],
+    )
+    jobs.mark_running(root, job_id)
+    trace = tmp_path / "docker-trace.log"
+    ready = tmp_path / "docker-ready"
+    script = (
+        "import pathlib, signal, sys, time\n"
+        "def on_term(*_):\n"
+        "    with open(sys.argv[1], 'a') as fh: fh.write('sigterm\\n')\n"
+        "    raise SystemExit(0)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "pathlib.Path(sys.argv[2]).write_text('ok')\n"
+        "time.sleep(60)\n"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-c", script, str(trace), str(ready)], start_new_session=True
+    )
+    assert wait_for(ready.is_file, timeout=5)
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    for tool in ("podman", "docker"):
+        fake = fake_bin / tool
+        fake.write_text(
+            f'#!/bin/sh\nprintf \'{tool} %s\\n\' "$*" >> "$FTFLOW_TEST_CONTAINER_LOG"\nexit 0\n',
+            encoding="utf-8",
+        )
+        os.chmod(fake, 0o755)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("FTFLOW_TEST_CONTAINER_LOG", str(trace))
+    service.write_pid_file(root, job_id, pid=child.pid, pgid=child.pid)
+    result = service.stop_job(root, job_id, grace_s=5)
+    assert result["status"] == "cancelled"
+    child.wait(timeout=10)
+    lines = trace.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == f"docker stop --time 5 {runner.container_name(job_id)}"
+    assert lines[1] == "sigterm"
+    assert jobs.get_job(root, job_id).status == "cancelled"
