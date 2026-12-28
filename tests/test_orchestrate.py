@@ -329,3 +329,154 @@ def test_local_dispatch_uses_registered_callback_when_executors_none(
 
     assert seen == ["demo"]
     assert result["target"] == "local"
+
+
+def test_preflight_remote_probes_once_and_supports_managed_venv(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.core import runtime_plan
+
+    calls = 0
+    env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="RTX 4090",
+        gpu_count=1,
+        in_container_instance=True,
+        podman_available=False,
+        podman_working=False,
+        docker_available=False,
+        docker_working=False,
+        managed_venv_exists=False,
+        disk_free_gb=50,
+        source="remote",
+    )
+
+    def fake_probe(root: Path, alias: str) -> runtime_plan.TargetEnvironment:
+        nonlocal calls
+        calls += 1
+        return env
+
+    monkeypatch.setattr(remote, "probe_environment", fake_probe)
+    monkeypatch.setattr(
+        orchestrate,
+        "_runner_preflight_checks",
+        lambda _p: (_ for _ in ()).throw(AssertionError("managed_venv 不应调用本机预检")),
+    )
+    monkeypatch.setattr(
+        remote,
+        "gpu_plan",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("managed_venv 不应探卡")),
+    )
+    monkeypatch.setattr(
+        orchestrate,
+        "_check_model_reachable",
+        lambda *_a: runner.Check("MODEL_REACHABLE", True, "ok"),
+    )
+
+    checks = orchestrate.preflight_deploy(workspace, "demo", "cloud")
+    by_code = {c.code: c for c in checks}
+    assert calls == 1
+    assert by_code["METHOD"].ok and "托管隔离 venv" in by_code["METHOD"].message
+    assert by_code["ENGINE"].ok and "首次派发将自动引导" in by_code["ENGINE"].message
+    assert by_code["HARDWARE"].ok and "托管隔离 venv" in by_code["HARDWARE"].message
+    assert by_code["IMAGE_DIGEST"].ok and "n/a" in by_code["IMAGE_DIGEST"].message
+
+
+def test_preflight_remote_catches_no_runtime_and_old_cuda(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.core import runtime_plan
+
+    monkeypatch.setattr(
+        orchestrate,
+        "_check_model_reachable",
+        lambda *_a: runner.Check("MODEL_REACHABLE", True, "ok"),
+    )
+    spec_path = workspace / "projects" / "demo" / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["runtime"] = {"mode": "container", "image": "ftflow-train-gpu:0.1", "gpu": "all"}
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    # 显式 container 且无容器 daemon -> EXIT_NO_RUNTIME = 16 收敛为失败 HARDWARE 检查。
+    no_daemon = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        podman_working=False,
+        docker_working=False,
+        source="remote",
+    )
+    monkeypatch.setattr(remote, "probe_environment", lambda _r, _a: no_daemon)
+    checks_no_rt = orchestrate.preflight_deploy(workspace, "demo", "cloud")
+    by_code = {c.code: c for c in checks_no_rt}
+    assert by_code["HARDWARE"].ok is False
+    assert "未检测到可用容器引擎" in by_code["HARDWARE"].message
+    assert by_code["IMAGE_DIGEST"].ok is True
+
+    # CUDA < 11.8 -> EXIT_PREFLIGHT = 10 收敛为失败 HARDWARE 检查。
+    old_cuda = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="11.7",
+        docker_working=True,
+        source="remote",
+    )
+    monkeypatch.setattr(remote, "probe_environment", lambda _r, _a: old_cuda)
+    checks_old = orchestrate.preflight_deploy(workspace, "demo", "cloud")
+    by_code_old = {c.code: c for c in checks_old}
+    assert by_code_old["HARDWARE"].ok is False
+    assert "CUDA 版本过低" in by_code_old["HARDWARE"].message
+    assert by_code_old["IMAGE_DIGEST"].ok is True
+
+
+def test_preflight_remote_docker_forwards_engine_and_build_args(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.core import runtime_plan
+
+    seen: dict[str, Any] = {}
+    env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="RTX 4090",
+        podman_working=False,
+        docker_available=True,
+        docker_working=True,
+        source="remote",
+    )
+    monkeypatch.setattr(remote, "probe_environment", lambda _r, _a: env)
+    monkeypatch.setattr(
+        remote, "get_remote", lambda _r, _a: {"host": "10.0.0.5", "user": "rs", "port": 22}
+    )
+
+    def fake_gpu_plan(_t, image, gpu, *, engine="podman"):
+        seen["gpu_engine"] = engine
+        return ["--gpus", "all"]
+
+    def fake_ensure_image(_t, image, digest="", *, engine="podman", build_args=None):
+        seen["img_engine"] = engine
+        seen["build_args"] = build_args
+        return "sha256:abcd"
+
+    monkeypatch.setattr(remote, "gpu_plan", fake_gpu_plan)
+    monkeypatch.setattr(remote, "ensure_remote_image", fake_ensure_image)
+    monkeypatch.setattr(
+        orchestrate,
+        "_check_model_reachable",
+        lambda *_a: runner.Check("MODEL_REACHABLE", True, "ok"),
+    )
+
+    checks = orchestrate.preflight_deploy(workspace, "demo", "dk")
+    assert all(c.ok for c in checks if c.code in {"METHOD", "ENGINE", "HARDWARE", "IMAGE_DIGEST"})
+    assert seen["gpu_engine"] == "docker"
+    assert seen["img_engine"] == "docker"
+    assert seen["build_args"]["TORCH_INDEX_URL"] == "https://download.pytorch.org/whl/cu124"

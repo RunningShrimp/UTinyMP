@@ -16,6 +16,7 @@ import errno
 import hashlib
 import hmac
 import json
+import math
 import os
 import pty
 import re
@@ -28,14 +29,15 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 import ftflow
 from ftflow.adapters import container
 from ftflow.agent.service import LOG_TAIL_LIMIT, build_hash
-from ftflow.core import doctor, hardware, paths, runner
+from ftflow.core import doctor, hardware, paths, runner, runtime_plan
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -126,6 +128,76 @@ PROBE_SCRIPT = (
     '"$(command -v podman >/dev/null 2>&1 && echo yes || echo no)" '
     '"$(command -v docker >/dev/null 2>&1 && echo yes || echo no)" '
     '"$(df -Pk "$HOME" 2>/dev/null | awk \'NR==2{print $4}\' || echo none)"'
+)
+
+ENV_PROBE_FIELD_COUNT = 22
+MIN_MANAGED_VENV_DISK_GB = 10
+_UID_GID_RE = re.compile(r"[0-9]+:[0-9]+")
+# 纯文本训练阶段省略 torchvision/torchaudio/torchdata，待 M5 VLM 接入时按需补齐（ADR-0033 D4）。
+MANAGED_VENV_PACKAGES: tuple[str, ...] = (
+    "llamafactory==0.9.5",
+    "bitsandbytes==0.51.0",
+    "modelscope==1.40.2",
+    "liger-kernel==0.8.6",
+)
+
+# 独立环境探测脚本：保留 PROBE_SCRIPT 4/7 字段格式不变，供 probe_environment 单次 SSH 采集。
+# 自由文本字段统一经 tr '\r\n|' '   ' 清洗，避免破坏管道分隔。
+ENV_PROBE_SCRIPT = (
+    'py="$(command -v python3 2>/dev/null || true)"; '
+    'os_s="$(uname -s 2>/dev/null | tr \'\\r\\n|\' \'   \' | tr -d \' \')"; '
+    'arch_s="$(uname -m 2>/dev/null | tr \'\\r\\n|\' \'   \' | tr -d \' \')"; '
+    'gpu_n="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d \' \\t\\r\\n\')"; '
+    'case "$gpu_n" in ""|*[!0-9]*) gpu_n=0;; esac; '
+    'if [ "$gpu_n" -gt 0 ]; then acc=cuda; '
+    'elif [ "$os_s" = "Darwin" ] && [ "$arch_s" = "arm64" ]; then acc=mps; '
+    'else acc=cpu; fi; '
+    'drv=""; cuda_v=""; gname=""; ccap=""; '
+    'if command -v nvidia-smi >/dev/null 2>&1; then '
+    'drv="$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null '
+    '| head -1 | tr \'\\r\\n|\' \'   \')"; '
+    'cuda_v="$(nvidia-smi 2>/dev/null '
+    '| sed -n \'s/.*CUDA Version: \\([0-9.]*\\).*/\\1/p\' | head -1 | tr \'\\r\\n|\' \'   \')"; '
+    'gname="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null '
+    '| head -1 | tr \'\\r\\n|\' \'   \')"; '
+    'ccap="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null '
+    '| head -1 | tr \'\\r\\n|\' \'   \')"; '
+    'fi; '
+    'ug="$(id -u 2>/dev/null):$(id -g 2>/dev/null)"; '
+    'pm_a=no; pm_w=no; '
+    'if command -v podman >/dev/null 2>&1; then pm_a=yes; '
+    'if command -v timeout >/dev/null 2>&1; then '
+    'timeout 5 podman info >/dev/null 2>&1 && pm_w=yes; '
+    'else podman info >/dev/null 2>&1 && pm_w=yes; fi; fi; '
+    'dk_a=no; dk_w=no; '
+    'if command -v docker >/dev/null 2>&1; then dk_a=yes; '
+    'if command -v timeout >/dev/null 2>&1; then '
+    'timeout 5 docker info >/dev/null 2>&1 && dk_w=yes; '
+    'else docker info >/dev/null 2>&1 && dk_w=yes; fi; fi; '
+    'inc=no; '
+    'if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then inc=yes; fi; '
+    'py_v=""; t_v=""; t_c=""; '
+    'if [ -n "$py" ]; then '
+    'py_v="$("$py" -V 2>&1 | head -1 | tr \'\\r\\n|\' \'   \')"; '
+    't_info="$("$py" -c "import torch; '
+    's=lambda x: str(x or \'\').replace(\'\\r\',\' \')'
+    '.replace(\'\\n\',\' \').replace(\'|\',\' \'); '
+    'print(s(getattr(torch,\'__version__\',\'\'))+\'\\t\'+'
+    's(getattr(getattr(torch,\'version\',None),\'cuda\',\'\')))" '
+    '2>/dev/null | head -1)"; '
+    't_v="$(printf \'%s\\n\' "$t_info" | cut -sf1 | tr \'\\r\\n|\' \'   \')"; '
+    't_c="$(printf \'%s\\n\' "$t_info" | cut -sf2 | tr \'\\r\\n|\' \'   \')"; '
+    'fi; '
+    'cli=no; command -v llamafactory-cli >/dev/null 2>&1 && cli=yes; '
+    'vp="$HOME/.ftflow/venv/bin/python"; ve=no; vo=""; '
+    'if [ -f "$vp" ] && [ -x "$vp" ]; then ve=yes; vo="$vp"; fi; '
+    'dk_kb="$(df -Pk "$HOME" 2>/dev/null | awk \'NR==2{print $4}\' '
+    '| tr \'\\r\\n|\' \'   \' | tr -d \' \')"; '
+    'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" '
+    '"$os_s" "$arch_s" "$acc" "$drv" "$cuda_v" "$gname" "$gpu_n" "$ccap" "$ug" '
+    '"$pm_a" "$pm_w" "$dk_a" "$dk_w" "$inc" '
+    '"$(printf \'%s\' "$py" | tr \'\\r\\n|\' \'   \')" "$py_v" "$t_v" "$t_c" '
+    '"$cli" "$ve" "$(printf \'%s\' "$vo" | tr \'\\r\\n|\' \'   \')" "$dk_kb"'
 )
 
 
@@ -1054,6 +1126,100 @@ def probe(root: Path, alias: str, *, with_hardware: bool = False) -> dict[str, A
         "hardware": hw_summary,
         "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
     }
+
+
+def _clean_probe_text(raw: str) -> str | None:
+    cleaned = raw.replace("\r", " ").replace("\n", " ").replace("|", " ").strip()
+    return cleaned or None
+
+
+def _parse_optional_float(raw: str) -> float | None:
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _parse_optional_disk_gb(raw: str) -> int | None:
+    text = raw.strip()
+    if text.isascii() and text.isdigit():
+        return int(text) // (1024**2)
+    return None
+
+
+def _parse_accelerator(raw: str) -> Literal["cuda", "mps", "cpu"]:
+    cleaned = raw.strip().lower()
+    if cleaned == "cuda":
+        return "cuda"
+    if cleaned == "mps":
+        return "mps"
+    return "cpu"
+
+
+def _parse_env_probe(output: str) -> runtime_plan.TargetEnvironment:
+    """严格解析 ENV_PROBE_SCRIPT 输出（22 字段），异常字段数直接抛 EXIT_REMOTE_VERIFY。"""
+    parts = output.strip("\r\n").split("|")
+    if len(parts) != ENV_PROBE_FIELD_COUNT:
+        raise FtwError(
+            f"环境探测输出异常（期望 {ENV_PROBE_FIELD_COUNT} 字段，实得 {len(parts)}）："
+            f"{output.strip()[:80]}",
+            code=EXIT_REMOTE_VERIFY,
+            hint="远端 shell 不是 POSIX 或输出含未清洗分隔符",
+        )
+    (
+        os_raw, arch_raw, acc_raw, drv_raw, cuda_raw, gpu_name_raw, gpu_cnt_raw,
+        ccap_raw, uid_raw, pm_a, pm_w, dk_a, dk_w, in_c, py_exec_raw, py_ver_raw,
+        torch_raw, torch_cuda_raw, cli_raw, venv_raw, venv_py_raw, disk_raw,
+    ) = parts
+    uid_clean = uid_raw.strip()
+    uid_gid = uid_clean if _UID_GID_RE.fullmatch(uid_clean) else None
+    cnt_text = gpu_cnt_raw.strip()
+    gpu_cnt = int(cnt_text) if cnt_text.isascii() and cnt_text.isdigit() else 0
+    return runtime_plan.TargetEnvironment(
+        os_name=_clean_probe_text(os_raw) or "",
+        arch=_clean_probe_text(arch_raw) or "unknown",
+        accelerator=_parse_accelerator(acc_raw),
+        driver_version=_clean_probe_text(drv_raw),
+        cuda_max_version=_clean_probe_text(cuda_raw),
+        gpu_name=_clean_probe_text(gpu_name_raw),
+        gpu_count=gpu_cnt,
+        compute_capability=_parse_optional_float(ccap_raw),
+        uid_gid=uid_gid,
+        podman_available=pm_a.strip().lower() == "yes",
+        podman_working=pm_w.strip().lower() == "yes",
+        docker_available=dk_a.strip().lower() == "yes",
+        docker_working=dk_w.strip().lower() == "yes",
+        in_container_instance=in_c.strip().lower() == "yes",
+        python_executable=_clean_probe_text(py_exec_raw),
+        python_version=_clean_probe_text(py_ver_raw),
+        torch_version=_clean_probe_text(torch_raw),
+        torch_cuda_version=_clean_probe_text(torch_cuda_raw),
+        engine_cli_present=cli_raw.strip().lower() == "yes",
+        managed_venv_exists=venv_raw.strip().lower() == "yes",
+        managed_venv_python=_clean_probe_text(venv_py_raw),
+        disk_free_gb=_parse_optional_disk_gb(disk_raw),
+        source="remote",
+    )
+
+
+def probe_environment(root: Path, alias: str) -> runtime_plan.TargetEnvironment:
+    """单次 SSH 往返采集远端目标完整运行环境快照，供动态运行规划使用。"""
+    target = get_remote(root, alias)
+    completed = _run(ssh_argv(target, ENV_PROBE_SCRIPT))
+    if completed.returncode != 0:
+        message = (completed.stderr or completed.stdout or "").strip().splitlines()
+        detail = message[-1] if message else f"exit={completed.returncode}"
+        code = _failure_code(detail)
+        raise FtwError(
+            _failure_message(str(target["host"]), detail, code),
+            code=code,
+            hint=_failure_hint(code),
+        )
+    return _parse_env_probe(completed.stdout)
 
 
 def local_build() -> str:
@@ -2009,21 +2175,42 @@ def remote_home(target: dict[str, Any]) -> str:
     return home
 
 
-def remote_image_digest(target: dict[str, Any], image: str) -> str:
+def remote_image_digest(
+    target: dict[str, Any], image: str, *, engine: str = "podman"
+) -> str:
     """远端镜像的 digest；远端没有这个镜像时返回空串。"""
-    completed = _run(ssh_argv(
-        target, f"podman image inspect --format '{{{{.Digest}}}}' {shlex.quote(image)}"))
+    selected = container.validate_engine(engine)
+    fmt = (
+        "{{.Digest}}"
+        if selected == "podman"
+        else "{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}"
+    )
+    cmd = f"{selected} image inspect --format {shlex.quote(fmt)} {shlex.quote(image)}"
+    completed = _run(ssh_argv(target, cmd))
     if completed.returncode != 0:
         return ""
-    return (completed.stdout or "").strip()
+    return container.normalize_digest(completed.stdout) or ""
 
 
-def build_remote_image(target: dict[str, Any], image: str) -> str:
-    """在远端构建镜像并返回 digest。
+def _remote_build_arg_segment(dockerfile: Path, validated_args: Mapping[str, str]) -> str:
+    if dockerfile.stem != container.GPU_BUILD_DOCKERFILE_STEM or not validated_args:
+        return ""
+    tokens: list[str] = []
+    for key, value in validated_args.items():
+        tokens.extend(["--build-arg", shlex.quote(f"{key}={value}")])
+    return " " + " ".join(tokens)
 
-    控制面是 macOS/arm64、远端是 x86_64：本机构建的镜像架构不对，搬不过去，
-    所以镜像必须在目标机上构建。没有跨机 registry，构建上下文直接 scp 过去。
-    """
+
+def build_remote_image(
+    target: dict[str, Any],
+    image: str,
+    *,
+    engine: str = "podman",
+    build_args: Mapping[str, str] | None = None,
+) -> str:
+    """在远端构建镜像并返回 digest（仅 GPU Dockerfile 透传白名单 build-arg）。"""
+    selected = container.validate_engine(engine)
+    validated_args = container.validate_build_args(build_args)
     tag = image.replace("/", "_").replace(":", "_")
     if not IMAGE_TAG_RE.fullmatch(tag) or tag in {".", ".."}:
         raise FtwError(
@@ -2035,35 +2222,49 @@ def build_remote_image(target: dict[str, Any], image: str) -> str:
     context_dir = dockerfile.parent
     remote_ctx = f'"$HOME/.ftflow/build/"{shlex.quote(tag)}/{shlex.quote(context_dir.name)}'
     _remote_call(target, f"mkdir -p {remote_ctx}")
-    completed = _run(scp_argv(target, context_dir, f"{REMOTE_BUILD_DIR_SFTP}/{tag}/"),
-                     timeout=INSTALL_TIMEOUT)
+    completed = _run(
+        scp_argv(target, context_dir, f"{REMOTE_BUILD_DIR_SFTP}/{tag}/"),
+        timeout=INSTALL_TIMEOUT,
+    )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
         message = detail[-1] if detail else "scp 失败"
-        raise FtwError(f"同步构建上下文失败：{message}", code=EXIT_ENV_PRECHECK,
-                       hint="检查远端磁盘与网络")
-    completed = _run(
-        ssh_argv(target,
-                 f"podman build -t {shlex.quote(image)} "
-                 f"-f {remote_ctx}/{shlex.quote(dockerfile.name)} {remote_ctx}"),
-        timeout=IMAGE_BUILD_TIMEOUT)
+        raise FtwError(
+            f"同步构建上下文失败：{message}", code=EXIT_ENV_PRECHECK, hint="检查远端磁盘与网络"
+        )
+    arg_segment = _remote_build_arg_segment(dockerfile, validated_args)
+    build_cmd = (
+        f"{selected} build -t {shlex.quote(image)}{arg_segment} "
+        f"-f {remote_ctx}/{shlex.quote(dockerfile.name)} {remote_ctx}"
+    )
+    completed = _run(ssh_argv(target, build_cmd), timeout=IMAGE_BUILD_TIMEOUT)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
         message = detail[-1] if detail else f"exit={completed.returncode}"
-        raise FtwError(f"远端构建镜像失败：{message}", code=EXIT_ENV_PRECHECK,
-                       hint="看远端 podman build 的完整输出")
-    return remote_image_digest(target, image)
+        raise FtwError(
+            f"远端构建镜像失败：{message}",
+            code=EXIT_ENV_PRECHECK,
+            hint=f"看远端 {selected} build 的完整输出",
+        )
+    return remote_image_digest(target, image, engine=selected)
 
 
-def ensure_remote_image(target: dict[str, Any], image: str, pinned_digest: str = "") -> str:
-    """远端要有这个镜像，且 digest 对得上 Spec 钉的那个。
-
-    远端没有就在目标机上构建；digest 对不上就退 18：跑的就是校验过的那个镜像，
-    不是「看起来差不多」的那个。
-    """
-    digest = remote_image_digest(target, image)
+def ensure_remote_image(
+    target: dict[str, Any],
+    image: str,
+    pinned_digest: str = "",
+    *,
+    engine: str = "podman",
+    build_args: Mapping[str, str] | None = None,
+) -> str:
+    """远端要有这个镜像，且 digest 对得上 Spec 钉的那个（缺失则在目标机按引擎构建）。"""
+    selected = container.validate_engine(engine)
+    validated_args = container.validate_build_args(build_args)
+    digest = remote_image_digest(target, image, engine=selected)
     if not digest:
-        digest = build_remote_image(target, image)
+        digest = build_remote_image(
+            target, image, engine=selected, build_args=validated_args
+        )
     if pinned_digest and digest != pinned_digest:
         raise FtwError(
             f"远端镜像 digest 不符：{image} 钉的是 {pinned_digest}，远端是 {digest}",
@@ -2114,16 +2315,19 @@ def remote_gpu_libs(target: dict[str, Any]) -> list[str]:
     return sorted({line for line in out.splitlines() if line.startswith("/usr/lib/")})
 
 
-def _gpu_probe(target: dict[str, Any], image: str, device_args: list[str]) -> str:
-    """真的起一个立刻退出的容器试映射；返回空串表示通了。
-
-    只 create 不算：podman create 认得设备名，run 时才注入设备；
-    目标机缺 nvidia-cdi-hook 时正是 run 才报「unresolvable CDI devices」。
-    device_args 带 gpu 值（如 nvidia.com/gpu=0），逐个 quote 再拼，防 shell 注入。
-    """
+def _gpu_probe(
+    target: dict[str, Any],
+    image: str,
+    device_args: list[str],
+    *,
+    engine: str = "podman",
+) -> str:
+    """真的起一个立刻退出的容器试映射；返回空串表示通了。"""
+    selected = container.validate_engine(engine)
     args = " ".join(shlex.quote(arg) for arg in device_args)
-    completed = _run(ssh_argv(
-        target, f"podman run --rm {args} {shlex.quote(image)} true"))
+    completed = _run(
+        ssh_argv(target, f"{selected} run --rm {args} {shlex.quote(image)} true")
+    )
     if completed.returncode == 0:
         return ""
     detail = (completed.stderr or completed.stdout or "").strip().splitlines()
@@ -2139,31 +2343,43 @@ def remote_cdi_spec_dir(target: dict[str, Any]) -> str:
     return f"{remote_home(target)}/.cdi"
 
 
-def gpu_plan(target: dict[str, Any], image: str, gpu: str) -> list[str]:
-    """远端容器怎么拿 GPU：先试 CDI，不通就退回显式设备绑定（ADR-0012）。
-
-    两种都不通就退 10：宁可早失败，也不让训练静悄悄退回 CPU。
-    """
+def gpu_plan(
+    target: dict[str, Any], image: str, gpu: str, *, engine: str = "podman"
+) -> list[str]:
+    """远端容器 GPU 映射：Docker 试 --gpus，Podman 先试 CDI 再回退显式绑定（ADR-0012/0033）。"""
+    selected = container.validate_engine(engine)
     if not gpu or gpu == container.GPU_OFF:
         return []
     if remote_system(target) != "Linux":
         raise FtwError(
-            f"远端不是 Linux，容器拿不到 GPU（gpu={gpu}）",
+            f"远端不是 Linux，{selected} 容器拿不到 GPU（gpu={gpu}）",
             code=EXIT_ENV_PRECHECK,
             hint="把工程的 runtime.gpu 改成 none，或换一台 Linux 目标机",
         )
-    cdi_args = container.gpu_args(gpu, host_is_linux=True,
-                                  cdi_spec_dir=remote_cdi_spec_dir(target))
-    cdi_error = _gpu_probe(target, image, cdi_args)
+    if selected == "docker":
+        docker_args = container.gpu_args(gpu, host_is_linux=True, engine="docker")
+        docker_error = _gpu_probe(target, image, docker_args, engine="docker")
+        if not docker_error:
+            return docker_args
+        raise FtwError(
+            f"远端 docker 容器映射不了 GPU：{docker_error}",
+            code=EXIT_ENV_PRECHECK,
+            hint="目标机需安装并配置 nvidia-container-toolkit（docker --gpus）；"
+                 "或先用 gpu: none 把容器链路跑通",
+        )
+    cdi_args = container.gpu_args(
+        gpu, host_is_linux=True, cdi_spec_dir=remote_cdi_spec_dir(target), engine="podman"
+    )
+    cdi_error = _gpu_probe(target, image, cdi_args, engine="podman")
     if not cdi_error:
         return cdi_args
     devices = remote_gpu_devices(target, gpu)
     libs = remote_gpu_libs(target)
     bind_args = container.gpu_bind_args(devices, libs)
-    if devices and not _gpu_probe(target, image, bind_args):
+    if devices and not _gpu_probe(target, image, bind_args, engine="podman"):
         return bind_args
     raise FtwError(
-        f"远端容器映射不了 GPU：CDI 报「{cdi_error}」，显式设备绑定也不通",
+        f"远端 podman 容器映射不了 GPU：CDI 报「{cdi_error}」，显式设备绑定也不通",
         code=EXIT_ENV_PRECHECK,
         hint="目标机缺 nvidia-container-toolkit（CDI 规格与驱动库都靠它）；"
              "装上 toolkit，或先用 gpu: none 把容器链路跑通",
@@ -2185,33 +2401,169 @@ def ensure_remote_cache(target: dict[str, Any]) -> str:
     return path
 
 
-def container_train_argv(target: dict[str, Any], job_id: str, recipe_relative: str,
-                         image: str, extra_args: list[str]) -> list[str]:
-    """远端容器训练命令：挂远端运行目录，配方走容器内路径。
+@dataclass(frozen=True)
+class RemoteContainerOptions:
+    """远端容器训练附加选项（保持 build_container_train_argv 参数 <= 5）。"""
 
-    挂载源是远端那台机的绝对路径：命令由 agent 直接 exec，不走 shell，$HOME 不展开。
-    引擎用镜像里的默认名字（镜像就是契约）；本机的 FTFLOW_TRAIN_BINARY 管不到远端。
-    """
+    image: str
+    extra_args: list[str]
+    engine: str = "podman"
+    user: str | None = None
+
+
+def build_container_train_argv(
+    target: dict[str, Any],
+    job_id: str,
+    recipe_relative: str,
+    options: RemoteContainerOptions,
+) -> list[str]:
+    """按引擎组装远端容器训练命令；仅传远端 uid:gid，严禁泄露控制面 UID/GID。"""
+    selected = container.validate_engine(options.engine)
     home = remote_home(target)
     cache_host = remote_cache_path(home)
     mount = f"{home}/.ftflow/runs/{job_id}"
+    include_user = options.user not in {None, "", "0:0"}
     return [
-        "podman", "run",
-        "--name", runner.container_name(job_id),
-        *container.run_args(mount, extra_args),
-        # 模型缓存单独挂一个目录：容器里 HOME 不可写，缓存只能落在挂进来的地方，
-        # 跨任务复用也不用每次重下模型。
+        selected,
+        "run",
+        "--name",
+        runner.container_name(job_id),
+        *container.run_args(
+            mount,
+            options.extra_args,
+            engine=selected,
+            user=options.user,
+            include_user=include_user,
+        ),
         "-v",
         f"{cache_host}:/cache",
         "-e",
         "MODELSCOPE_CACHE=/cache/modelscope",
         "-e",
         "HF_HOME=/cache/hf",
-        image,
+        options.image,
         container.ENGINE_BINARY,
         "train",
         f"{container.WORK_DIR}/{recipe_relative}",
     ]
+
+
+def container_train_argv(
+    target: dict[str, Any],
+    job_id: str,
+    recipe_relative: str,
+    image: str,
+    extra_args: list[str],
+) -> list[str]:
+    """向后兼容的 5 参数远端容器训练命令封装（默认 Podman）。"""
+    return build_container_train_argv(
+        target,
+        job_id,
+        recipe_relative,
+        RemoteContainerOptions(image=image, extra_args=extra_args, engine="podman"),
+    )
+
+
+def _resolve_managed_venv_python(
+    target: dict[str, Any], plan: runtime_plan.ExecutionPlan
+) -> str:
+    py_path = plan.python_executable or runtime_plan.MANAGED_VENV_RELATIVE_PYTHON
+    if py_path.startswith("/"):
+        return py_path
+    return f"{remote_home(target)}/{py_path}"
+
+
+def _verify_existing_venv(target: dict[str, Any], python_path: str) -> str:
+    quoted = shlex.quote(python_path)
+    completed = _run(ssh_argv(target, f"test -f {quoted} && test -x {quoted}"))
+    if completed.returncode != 0:
+        if completed.returncode == 255:
+            detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+            msg = detail[-1] if detail else "ssh failed"
+            code = _failure_code(msg)
+            raise FtwError(f"校验远端托管 venv 失败：{msg}", code=code, hint=_failure_hint(code))
+        raise FtwError(
+            f"远端受管 Python 不可执行：{python_path}",
+            code=EXIT_ENV_PRECHECK,
+            hint="重新探测运行环境或删除损坏的 ~/.ftflow/venv 后重试",
+        )
+    return python_path
+
+
+def _check_managed_venv_disk(target: dict[str, Any], disk_free_gb: int | None) -> None:
+    if disk_free_gb is None:
+        raw = _remote_call(
+            target, 'df -Pk "$HOME" 2>/dev/null | awk \'NR==2{print $4}\''
+        ).stdout.strip()
+        probed = _parse_optional_disk_gb(raw)
+        if probed is None:
+            raise FtwError(
+                f"无法探测远端 $HOME 可用磁盘空间：{raw[:40]!r}",
+                code=EXIT_ENV_PRECHECK,
+                hint="确认远端 df -Pk 可用且空间 >= 10 GiB",
+            )
+        free_gb = probed
+    else:
+        free_gb = disk_free_gb
+    if free_gb < MIN_MANAGED_VENV_DISK_GB:
+        raise FtwError(
+            f"远端磁盘不足：{free_gb} GiB 可用，"
+            f"引导托管隔离 venv 至少需要 {MIN_MANAGED_VENV_DISK_GB} GiB",
+            code=EXIT_ENV_PRECHECK,
+            hint="清理远端 $HOME 空间或更换目标机",
+        )
+
+
+def _managed_venv_torch_args(plan: runtime_plan.ExecutionPlan) -> list[str]:
+    if plan.cuda_wheel is None:
+        return ["torch"]
+    validated = container.validate_build_args(
+        {
+            "TORCH_VERSION": plan.cuda_wheel.torch_version,
+            "TORCH_INDEX_URL": plan.cuda_wheel.torch_index_url,
+        }
+    )
+    torch_spec = f"torch=={validated['TORCH_VERSION']}"
+    index_url = validated["TORCH_INDEX_URL"]
+    if index_url:
+        return ["--index-url", index_url, torch_spec]
+    return [torch_spec]
+
+
+def ensure_remote_managed_venv(
+    target: dict[str, Any],
+    plan: runtime_plan.ExecutionPlan,
+    *,
+    disk_free_gb: int | None = None,
+) -> str:
+    """复用已有远端受管 Python，或在磁盘校验通过后引导隔离 ~/.ftflow/venv。"""
+    if not plan.needs_venv_bootstrap:
+        return _verify_existing_venv(target, _resolve_managed_venv_python(target, plan))
+    _check_managed_venv_disk(target, disk_free_gb)
+    torch_args = _managed_venv_torch_args(plan)
+    python_bin = shlex.quote(str(target.get("python") or "python3"))
+    venv_dir = '"$HOME/.ftflow/venv"'
+    venv_pip = '"$HOME/.ftflow/venv/bin/pip"'
+    torch_cmd = f"{venv_pip} install --no-cache-dir " + " ".join(
+        shlex.quote(tok) for tok in torch_args
+    )
+    pkgs_cmd = f"{venv_pip} install --no-cache-dir " + " ".join(
+        shlex.quote(pkg) for pkg in MANAGED_VENV_PACKAGES
+    )
+    bootstrap_cmd = (
+        f'mkdir -p "$HOME/.ftflow" && {python_bin} -m venv {venv_dir} '
+        f"&& {torch_cmd} && {pkgs_cmd}"
+    )
+    completed = _run(ssh_argv(target, bootstrap_cmd), timeout=IMAGE_BUILD_TIMEOUT)
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
+        msg = detail[-1] if detail else f"exit={completed.returncode}"
+        raise FtwError(
+            f"远端引导托管隔离 venv 失败：{msg}",
+            code=EXIT_ENV_PRECHECK,
+            hint="检查远端网络、pip 源与 python3-venv 模块",
+        )
+    return f"{remote_home(target)}/{runtime_plan.MANAGED_VENV_RELATIVE_PYTHON}"
 
 
 def sync_project(

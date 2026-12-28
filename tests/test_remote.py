@@ -2908,3 +2908,413 @@ def test_fetch_artifacts_skips_log_dir_but_not_bare_logs_file(
         ],
     )
     assert results == [{"path": "logs", "status": "skipped", "sha256": digest}]
+
+
+# ---------------------------------------------------------------------------
+# M3-B Task 4：probe_environment、双引擎远端容器与托管隔离 venv
+# ---------------------------------------------------------------------------
+
+
+def _env_line(**overrides: str) -> str:
+    fields = {
+        "os_name": "Linux",
+        "arch": "x86_64",
+        "accelerator": "cuda",
+        "driver_version": "550.54.14",
+        "cuda_max_version": "12.4",
+        "gpu_name": "RTX 4090",
+        "gpu_count": "1",
+        "compute_capability": "8.9",
+        "uid_gid": "1000:1000",
+        "podman_available": "no",
+        "podman_working": "no",
+        "docker_available": "yes",
+        "docker_working": "yes",
+        "in_container_instance": "no",
+        "python_executable": "/usr/bin/python3",
+        "python_version": "Python 3.12.3",
+        "torch_version": "2.6.0",
+        "torch_cuda_version": "12.4",
+        "engine_cli_present": "no",
+        "managed_venv_exists": "no",
+        "managed_venv_python": "",
+        "disk_free_gb_kb": str(100 * 1024 * 1024),
+    }
+    fields.update(overrides)
+    return "|".join(fields.values())
+
+
+def test_probe_environment_parses_docker_host_and_uid_gid_variants(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote.add_remote(workspace, "dk", "10.0.0.8", "rs")
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=0, stdout=_env_line() + "\n", stderr=""
+        ),
+    )
+    env = remote.probe_environment(workspace, "dk")
+    assert env.source == "remote"
+    assert env.os_name == "Linux" and env.arch == "x86_64"
+    assert env.accelerator == "cuda" and env.cuda_max_version == "12.4"
+    assert env.gpu_name == "RTX 4090" and env.gpu_count == 1
+    assert env.compute_capability == 8.9
+    assert env.uid_gid == "1000:1000"
+    assert env.docker_available is True and env.docker_working is True
+    assert env.podman_available is False and env.podman_working is False
+    assert env.disk_free_gb == 100
+
+    assert remote._parse_env_probe(_env_line(uid_gid="0:0")).uid_gid == "0:0"
+    for bad_uid in ("", "root:root", "1000", "1000:1000\nextra", "-1:0"):
+        assert remote._parse_env_probe(_env_line(uid_gid=bad_uid)).uid_gid is None
+
+    assert remote._parse_env_probe(_env_line(accelerator="mps")).accelerator == "mps"
+    assert remote._parse_env_probe(_env_line(accelerator="cpu")).accelerator == "cpu"
+    assert remote._parse_env_probe(_env_line(accelerator="unknown")).accelerator == "cpu"
+
+
+def test_probe_environment_container_instance_sanitization_and_bad_count(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    no_venv = remote._parse_env_probe(
+        _env_line(
+            docker_available="no",
+            docker_working="no",
+            in_container_instance="yes",
+            managed_venv_exists="no",
+            managed_venv_python="",
+        )
+    )
+    assert no_venv.in_container_instance is True
+    assert no_venv.managed_venv_exists is False and no_venv.managed_venv_python is None
+
+    with_venv = remote._parse_env_probe(
+        _env_line(
+            docker_available="no",
+            docker_working="no",
+            in_container_instance="yes",
+            managed_venv_exists="yes",
+            managed_venv_python="/home/rs/.ftflow/venv/bin/python",
+        )
+    )
+    assert with_venv.managed_venv_exists is True
+    assert with_venv.managed_venv_python == "/home/rs/.ftflow/venv/bin/python"
+
+    # 管道/换行清洗：在真实 sh 中运行 ENV_PROBE_SCRIPT，注入含 | 与换行的 gpu_name / torch。
+    fake_bin = workspace / "fake_probe_bin"
+    fake_bin.mkdir()
+    smi = fake_bin / "nvidia-smi"
+    smi.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-L" ]; then printf "GPU 0: RTX\\n"; exit 0; fi\n'
+        'if [ "$1" = "--query-gpu=name" ]; then printf "RTX|4090\\r\\nline2\\n"; exit 0; fi\n'
+        'if [ "$1" = "--query-gpu=driver_version" ]; then printf "550.54|14\\n"; exit 0; fi\n'
+        'if [ "$1" = "--query-gpu=compute_cap" ]; then printf "8.9\\n"; exit 0; fi\n'
+        'printf "CUDA Version: 12.4\\n"\n',
+        encoding="utf-8",
+    )
+    smi.chmod(0o755)
+    fake_torch_dir = workspace / "fake_torch_pkg"
+    fake_torch_dir.mkdir()
+    (fake_torch_dir / "torch.py").write_text(
+        '__version__ = "2.6.0|cu124\\n"\n'
+        "class _Ver:\n"
+        '    cuda = "12.4|rc\\n"\n'
+        "version = _Ver()\n",
+        encoding="utf-8",
+    )
+    cp = subprocess.run(
+        ["sh", "-c", remote.ENV_PROBE_SCRIPT],
+        env={
+            "HOME": str(workspace),
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "PYTHONPATH": str(fake_torch_dir),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cp.returncode == 0
+    live = remote._parse_env_probe(cp.stdout)
+    assert live.accelerator == "cuda" and live.gpu_count == 1
+    assert live.gpu_name == "RTX 4090"
+    assert live.driver_version == "550.54 14"
+    assert live.torch_version == "2.6.0 cu124"
+    assert live.torch_cuda_version == "12.4 rc"
+
+    with pytest.raises(FtwError) as caught:
+        remote._parse_env_probe("Linux|x86_64|cpu")
+    assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+
+
+def test_docker_remote_image_digest_build_and_ensure(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+    seen_cmds: list[str] = []
+
+    def fake_run(argv, timeout=None):
+        seen_cmds.append(argv[-1])
+        if "docker image inspect" in argv[-1]:
+            return SimpleNamespace(
+                returncode=0,
+                stdout="repo.example/ftflow@sha256:abcdef0123456789\n",
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    assert (
+        remote.remote_image_digest(target, "ftflow-train-gpu:0.1", engine="docker")
+        == "sha256:abcdef0123456789"
+    )
+    assert "RepoDigests" in seen_cmds[-1]
+    with pytest.raises(FtwError) as bad_eng:
+        remote.remote_image_digest(target, "ftflow-runtime:0.1", engine="lxc")
+    assert bad_eng.value.code == remote.EXIT_CONFIG
+
+    # build_remote_image 必须将 engine 透传进 remote_image_digest，且仅 GPU 镜像带 build-arg。
+    digest_engines: list[str] = []
+    monkeypatch.setattr(
+        remote,
+        "remote_image_digest",
+        lambda _t, _i, *, engine="podman": digest_engines.append(engine) or "sha256:1234",
+    )
+    seen_cmds.clear()
+    build_args = {
+        "TORCH_VERSION": "2.6.0",
+        "TORCH_INDEX_URL": "https://download.pytorch.org/whl/cu124",
+        "INSTALL_FLASH_ATTN": "0",
+    }
+    digest = remote.build_remote_image(
+        target, "ftflow-train-gpu:0.1", engine="docker", build_args=build_args
+    )
+    assert digest == "sha256:1234"
+    assert digest_engines == ["docker"]
+    build_cmd = next(c for c in seen_cmds if "docker build" in c)
+    assert "--build-arg TORCH_VERSION=2.6.0" in build_cmd
+    assert (
+        f"--build-arg {shlex.quote('TORCH_INDEX_URL=https://download.pytorch.org/whl/cu124')}"
+        in build_cmd
+    )
+
+    seen_cmds.clear()
+    remote.build_remote_image(
+        target, "ftflow-runtime:0.1", engine="docker", build_args=build_args
+    )
+    runtime_build = next(c for c in seen_cmds if "docker build" in c)
+    assert "--build-arg" not in runtime_build
+
+    # ensure_remote_image 在缺失时按 docker 构建并校验 digest。
+    state = {"built": False}
+    monkeypatch.setattr(
+        remote,
+        "remote_image_digest",
+        lambda _t, _i, *, engine="podman": (
+            "sha256:9999" if state["built"] and engine == "docker" else ""
+        ),
+    )
+
+    def mark_built(_t, _i, *, engine="podman", build_args=None):
+        assert engine == "docker" and build_args == build_args_expected
+        state["built"] = True
+        return "sha256:9999"
+
+    build_args_expected = {"TORCH_VERSION": "2.6.0"}
+    monkeypatch.setattr(remote, "build_remote_image", mark_built)
+    assert (
+        remote.ensure_remote_image(
+            target,
+            "ftflow-train-gpu:0.1",
+            "sha256:9999",
+            engine="docker",
+            build_args=build_args_expected,
+        )
+        == "sha256:9999"
+    )
+
+
+@pytest.mark.parametrize(
+    ("gpu", "expected_args"),
+    [
+        ("all", ["--gpus", "all"]),
+        ("0", ["--gpus", "device=0"]),
+        ("0,1", ["--gpus", '"device=0,1"']),
+    ],
+)
+def test_docker_gpu_plan_quotes_csv_and_reports_engine_error(
+    monkeypatch: pytest.MonkeyPatch, gpu: str, expected_args: list[str]
+) -> None:
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+    seen_cmds: list[str] = []
+
+    def fake_run(argv, timeout=None):
+        cmd = argv[-1]
+        seen_cmds.append(cmd)
+        if cmd.strip() == "uname -s":
+            return SimpleNamespace(returncode=0, stdout="Linux\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    args = remote.gpu_plan(target, "ftflow-train-gpu:0.1", gpu, engine="docker")
+    assert args == expected_args
+    probe_cmd = next(c for c in seen_cmds if "docker run --rm" in c)
+    assert shlex.quote(expected_args[1]) in probe_cmd
+
+    def fail_probe(argv, timeout=None):
+        if argv[-1].strip() == "uname -s":
+            return SimpleNamespace(returncode=0, stdout="Linux\n", stderr="")
+        return SimpleNamespace(returncode=125, stdout="", stderr="could not select device driver")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fail_probe)
+    with pytest.raises(FtwError) as caught:
+        remote.gpu_plan(target, "ftflow-train-gpu:0.1", gpu, engine="docker")
+    assert caught.value.code == remote.EXIT_ENV_PRECHECK
+    assert "docker" in caught.value.message
+
+
+def test_build_container_train_argv_isolates_uid_gid_and_keeps_legacy_5arg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(remote, "remote_home", lambda _t: "/home/rs")
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+    job_id = "job-20260101-120000-abcd"
+
+    with_user = remote.build_container_train_argv(
+        target,
+        job_id,
+        "experiments/exp-001/recipe.yaml",
+        remote.RemoteContainerOptions(
+            image="ftflow-train-gpu:0.1",
+            extra_args=["--gpus", "all"],
+            engine="docker",
+            user="1000:1000",
+        ),
+    )
+    assert with_user[0] == "docker"
+    rm_idx = with_user.index("--rm")
+    assert with_user[rm_idx + 1 : rm_idx + 3] == ["--user", "1000:1000"]
+
+    for omitted in ("0:0", None):
+        argv = remote.build_container_train_argv(
+            target,
+            job_id,
+            "experiments/exp-001/recipe.yaml",
+            remote.RemoteContainerOptions(
+                image="ftflow-train-gpu:0.1",
+                extra_args=["--gpus", "all"],
+                engine="docker",
+                user=omitted,
+            ),
+        )
+        assert "--user" not in argv
+
+    legacy = remote.container_train_argv(
+        target,
+        job_id,
+        "experiments/exp-001/recipe.yaml",
+        "ftflow-runtime:0.1",
+        ["--device", "nvidia.com/gpu=all"],
+    )
+    assert legacy[0] == "podman" and "--userns=keep-id" in legacy
+
+
+def test_ensure_remote_managed_venv_reuse_bootstrap_cpu_and_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ftflow.core import runtime_plan
+
+    target = {
+        "host": "10.0.0.5",
+        "user": "rs",
+        "port": 22,
+        "key": None,
+        "python": "/opt/my py/python3",
+    }
+    monkeypatch.setattr(remote, "remote_home", lambda _t: "/home/rs")
+    cmds: list[str] = []
+
+    def fake_ok(argv, timeout=None):
+        cmd = argv[-1]
+        cmds.append(cmd)
+        if "df -Pk" in cmd:
+            return SimpleNamespace(returncode=0, stdout=str(20 * 1024 * 1024) + "\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_ok)
+
+    # 1. 复用已有 venv：跳过 pip install。
+    reuse_plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        python_executable="/home/rs/.ftflow/venv/bin/python",
+        needs_venv_bootstrap=False,
+    )
+    assert remote.ensure_remote_managed_venv(target, reuse_plan) == (
+        "/home/rs/.ftflow/venv/bin/python"
+    )
+    assert len(cmds) == 1 and "test -x" in cmds[0] and "pip" not in cmds[0]
+
+    # 2. GPU 首次引导 + disk_free_gb=None 触发 df -Pk + 引号包裹 python 路径 + 5 钉死包。
+    cmds.clear()
+    boot_plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        cuda_wheel=runtime_plan.CudaWheelSpec(
+            cuda_tag="cu124",
+            torch_version="2.6.0",
+            torch_index_url="https://download.pytorch.org/whl/cu124",
+        ),
+        python_executable=".ftflow/venv/bin/python",
+        needs_venv_bootstrap=True,
+    )
+    py_path = remote.ensure_remote_managed_venv(target, boot_plan, disk_free_gb=None)
+    assert py_path == "/home/rs/.ftflow/venv/bin/python"
+    assert any("df -Pk" in c for c in cmds)
+    boot_cmd = next(c for c in cmds if "-m venv" in c)
+    assert f"{shlex.quote('/opt/my py/python3')} -m venv" in boot_cmd
+    for expected in (
+        "torch==2.6.0",
+        "https://download.pytorch.org/whl/cu124",
+        "llamafactory==0.9.5",
+        "bitsandbytes==0.51.0",
+        "modelscope==1.40.2",
+        "liger-kernel==0.8.6",
+    ):
+        assert expected in boot_cmd
+
+    # 3. CPU-only Linux（cuda_wheel is None）：不崩 AttributeError，无 --index-url。
+    cmds.clear()
+    cpu_plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        cuda_wheel=None,
+        python_executable=".ftflow/venv/bin/python",
+        needs_venv_bootstrap=True,
+    )
+    assert remote.ensure_remote_managed_venv(target, cpu_plan, disk_free_gb=20) == (
+        "/home/rs/.ftflow/venv/bin/python"
+    )
+    cpu_cmd = next(c for c in cmds if "-m venv" in c)
+    assert "--index-url" not in cpu_cmd and "llamafactory==0.9.5" in cpu_cmd
+
+    # 4. 磁盘不足 fail-closed。
+    with pytest.raises(FtwError) as low_disk:
+        remote.ensure_remote_managed_venv(target, boot_plan, disk_free_gb=5)
+    assert low_disk.value.code == remote.EXIT_ENV_PRECHECK
+
+    # 5. 非白名单 torch_index_url fail-closed（不发 SSH）。
+    cmds.clear()
+    bad_plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        cuda_wheel=runtime_plan.CudaWheelSpec(
+            cuda_tag="cu124",
+            torch_version="2.6.0",
+            torch_index_url="https://evil.example/whl/cu124",
+        ),
+        needs_venv_bootstrap=True,
+    )
+    with pytest.raises(FtwError) as bad_url:
+        remote.ensure_remote_managed_venv(target, bad_plan, disk_free_gb=20)
+    assert bad_url.value.code == remote.EXIT_CONFIG
+    assert cmds == []

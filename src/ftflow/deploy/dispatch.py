@@ -19,13 +19,13 @@ import os
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 import ftflow
 from ftflow.adapters import container
-from ftflow.core import jobs, locks, paths, runner
+from ftflow.core import jobs, locks, paths, runner, runtime_plan
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.deploy import remote
 
@@ -49,6 +49,52 @@ REMOTE_SYNC_FALLBACK_DIR = "state/remote_sync"
 HASH_CHUNK_BYTES = 1024 * 1024
 
 TerminalCallback = Callable[[Path, str], None]
+
+
+@dataclass(frozen=True)
+class _DispatchContext:
+    """单次远端派发的运行上下文（保持 _remote_argv 参数 <= 5）。"""
+
+    target: dict[str, Any]
+    settings: runner.RuntimeSettings
+    plan: runtime_plan.ExecutionPlan
+    env: runtime_plan.TargetEnvironment
+    job_id: str
+    device_args: list[str]
+    venv_python: str = ""
+
+
+@dataclass(frozen=True)
+class _JobSpecInput:
+    """远端 agent 任务说明输入（保持 _job_spec 参数 <= 5）。"""
+
+    job_id: str
+    argv: list[str]
+    run: runner.RunContext
+    run_relative: str
+    path_prefix: str
+
+
+@dataclass(frozen=True)
+class _RemoteNote:
+    """远端派发留痕上下文（保持 _write_remote_note 参数 <= 5）。"""
+
+    alias: str
+    target: dict[str, Any]
+    job_id: str
+    synced: list[str]
+    execution_plan: dict[str, Any]
+
+
+def requested_mode(settings: runner.RuntimeSettings) -> Literal["auto", "container", "host"]:
+    """将工程 runtime.mode 映射为规划器请求模式；未显式声明时走 auto 动态选型。"""
+    if not settings.mode_explicit:
+        return "auto"
+    if settings.mode == "container":
+        return "container"
+    if settings.mode == "host":
+        return "host"
+    return "auto"
 
 
 def _require_ready(root: Path, alias: str) -> dict[str, Any]:
@@ -89,22 +135,22 @@ def _remote_python(target: dict[str, Any]) -> str:
     return str(target.get("python") or "python3")
 
 
+def _path_prefix_for(python_path: str) -> str:
+    """引擎目录：解释器在独立 venv 里时，引擎就在同一个 bin 目录（POSIX 口径）。"""
+    if "/" not in python_path and os.sep not in python_path:
+        return ""
+    return PurePosixPath(python_path).parent.as_posix()
+
+
 def _path_prefix(target: dict[str, Any]) -> str:
     """引擎目录：解释器在独立 venv 里时，引擎就在同一个 bin 目录。"""
-    python = _remote_python(target)
-    if os.sep not in python:
-        return ""
-    return str(Path(python).parent)
+    return _path_prefix_for(_remote_python(target))
 
 
-def _remote_argv(project_dir: Path, run: runner.RunContext, target: dict[str, Any],
-                 settings: runner.RuntimeSettings, job_id: str,
-                 device_args: list[str]) -> list[str]:
-    """远端训练命令。
-
-    容器模式：podman 起容器，挂远端运行目录，配方走容器内路径。
-    宿主模式：工程自带薄封装，配方路径相对工程根（契约 G3）。
-    """
+def _remote_argv(
+    project_dir: Path, run: runner.RunContext, ctx: _DispatchContext
+) -> list[str]:
+    """按 ExecutionPlan 生成远端训练命令（container / managed_venv / host）。"""
     if run.recipe is None:
         raise FtwError(
             "远端派发只支持训练任务（需要配方）",
@@ -112,10 +158,45 @@ def _remote_argv(project_dir: Path, run: runner.RunContext, target: dict[str, An
             hint="先 ftflow regenerate",
         )
     relative = runner.relative_path(run.recipe, project_dir)
-    if settings.mode == "container":
-        extra = [*device_args, *container.hub_env(settings.model_source)]
-        return remote.container_train_argv(target, job_id, relative, settings.image, extra)
-    return [_remote_python(target), "train/train.py", "--recipe", relative]
+    if ctx.plan.mode == "container":
+        extra = [*ctx.device_args, *container.hub_env(ctx.settings.model_source)]
+        opts = remote.RemoteContainerOptions(
+            image=ctx.plan.image or ctx.settings.image,
+            extra_args=extra,
+            engine=ctx.plan.engine or "podman",
+            user=ctx.env.uid_gid,
+        )
+        return remote.build_container_train_argv(ctx.target, ctx.job_id, relative, opts)
+    if ctx.plan.mode == "managed_venv":
+        python_bin = (
+            ctx.venv_python
+            or ctx.plan.python_executable
+            or runtime_plan.MANAGED_VENV_RELATIVE_PYTHON
+        )
+        return [python_bin, "train/train.py", "--recipe", relative]
+    return [_remote_python(ctx.target), "train/train.py", "--recipe", relative]
+
+
+def _build_job_spec(spec_in: _JobSpecInput) -> dict[str, Any]:
+    """交给 agent 的任务说明：命令、工作目录、要回收的产物。
+
+    run_dir 让 agent 知道往哪放 vram.json（远端显存采样落 run 目录）；
+    vram.json 进产物清单，没采样出来时 manifest 自然不含它（文件级判断）。
+    """
+    return {
+        "id": spec_in.job_id,
+        "kind": "train",
+        "command": spec_in.argv,
+        "workdir": remote.remote_run_dir_sftp(spec_in.job_id),
+        "run_dir": spec_in.run_relative,
+        "exclusive_gpu": True,
+        "artifacts": [
+            spec_in.run.adapter_dir,
+            f"{spec_in.run_relative}/vram.json",
+            f"{spec_in.run_relative}/vram_samples.jsonl",
+        ],
+        "env": {"PYTHONUNBUFFERED": "1", "PATH_PREFIX": spec_in.path_prefix},
+    }
 
 
 def _job_spec(
@@ -125,37 +206,21 @@ def _job_spec(
     run_relative: str,
     target: dict[str, Any],
 ) -> dict[str, Any]:
-    """交给 agent 的任务说明：命令、工作目录、要回收的产物。
-
-    run_dir 让 agent 知道往哪放 vram.json（远端显存采样落 run 目录）；
-    vram.json 进产物清单，没采样出来时 manifest 自然不含它（文件级判断）。
-    """
-    return {
-        "id": job_id,
-        "kind": "train",
-        "command": argv,
-        "workdir": remote.remote_run_dir_sftp(job_id),
-        "run_dir": run_relative,
-        "exclusive_gpu": True,
-        "artifacts": [
-            run.adapter_dir,
-            f"{run_relative}/vram.json",
-            f"{run_relative}/vram_samples.jsonl",
-        ],
-        "env": {"PYTHONUNBUFFERED": "1", "PATH_PREFIX": _path_prefix(target)},
-    }
+    """向后兼容的 5 参数任务说明封装（保留 test_remote_telemetry 调用契约）。"""
+    return _build_job_spec(
+        _JobSpecInput(job_id, argv, run, run_relative, _path_prefix(target))
+    )
 
 
-def _write_remote_note(
-    run_dir: Path, alias: str, target: dict[str, Any], job_id: str, synced: list[str]
-) -> None:
-    """远端上下文：哪台机器、远端任务 id、同步了什么（命令凭证的补充）。"""
+def _write_remote_note(run_dir: Path, note: _RemoteNote) -> None:
+    """远端上下文：哪台机器、远端任务 id、同步了什么与执行规划（命令凭证补充）。"""
     payload = {
-        "alias": alias,
-        "host": target.get("host"),
-        "remote_job_id": job_id,
-        "remote_workdir": remote.remote_run_dir(job_id),
-        "synced": synced,
+        "alias": note.alias,
+        "host": note.target.get("host"),
+        "remote_job_id": note.job_id,
+        "remote_workdir": remote.remote_run_dir(note.job_id),
+        "synced": note.synced,
+        "execution_plan": note.execution_plan,
         "created_at": runner.timestamp(),
     }
     (run_dir / "remote.json").write_text(
@@ -367,6 +432,85 @@ def _wait_and_collect(
     return jobs.get_job(root, job_id)
 
 
+def _prepare_remote_runtime(
+    target: dict[str, Any],
+    settings: runner.RuntimeSettings,
+    plan: runtime_plan.ExecutionPlan,
+    env: runtime_plan.TargetEnvironment,
+) -> tuple[list[str], str]:
+    """按规划准备远端运行时（镜像/探卡/缓存 或 托管隔离 venv）。"""
+    if plan.mode == "container":
+        engine = plan.engine or "podman"
+        image = plan.image or settings.image
+        remote.ensure_remote_image(
+            target, image, settings.image_digest or "", engine=engine, build_args=plan.build_args
+        )
+        device_args = remote.gpu_plan(target, image, settings.gpu, engine=engine)
+        remote.ensure_remote_cache(target)
+        return device_args, ""
+    if plan.mode == "managed_venv":
+        venv_python = remote.ensure_remote_managed_venv(
+            target, plan, disk_free_gb=env.disk_free_gb
+        )
+        return [], venv_python
+    return [], ""
+
+
+def _record_dispatch_failure(
+    root: Path,
+    project_dir: Path,
+    run: runner.RunContext,
+    meta: tuple[str, str, float],
+    exc: BaseException,
+) -> None:
+    job_id, log_relative, dispatch_started = meta
+    exit_code = exc.code if isinstance(exc, FtwError) and exc.code != 0 else runner.INTERNAL_EXIT
+    detail = exc.message if isinstance(exc, FtwError) else f"{type(exc).__name__}: {exc}"
+    runner.write_summary(run, job_id, log_relative, exit_code, time.monotonic() - dispatch_started)
+    runner.write_error_report(project_dir, run.run_dir, detail, exit_code)
+    runner.write_run_state(run.run_dir, job_id, "done", "failed")
+    jobs.mark_finished(root, job_id, exit_code)
+
+
+def _plan_remote_dispatch(
+    root: Path, alias: str, settings: runner.RuntimeSettings
+) -> tuple[runtime_plan.TargetEnvironment, runtime_plan.ExecutionPlan]:
+    env = remote.probe_environment(root, alias)
+    plan_opts = runtime_plan.PlanOptions(
+        requested_mode=requested_mode(settings),
+        preferred_engine=settings.engine,
+        image=settings.image,
+        gpu=settings.gpu,
+    )
+    return env, runtime_plan.decide_execution_plan(env, plan_opts)
+
+
+def _submit_remote_job(
+    root: Path,
+    project_dir: Path,
+    alias: str,
+    run: runner.RunContext,
+    ctx: _DispatchContext,
+) -> None:
+    log_relative = f"state/logs/{ctx.job_id}.log"
+    run_relative = runner.relative_path(run.run_dir, project_dir)
+    started = time.monotonic()
+    path_prefix = (
+        _path_prefix_for(ctx.venv_python)
+        if ctx.plan.mode == "managed_venv"
+        else _path_prefix(ctx.target)
+    )
+    try:
+        synced = remote.sync_project(ctx.target, project_dir, ctx.job_id, extra=(run_relative,))
+        note = _RemoteNote(alias, ctx.target, ctx.job_id, synced, ctx.plan.model_dump())
+        _write_remote_note(run.run_dir, note)
+        spec = _build_job_spec(_JobSpecInput(ctx.job_id, run.argv, run, run_relative, path_prefix))
+        remote.dispatch_job(ctx.target, spec)
+    except BaseException as exc:
+        _record_dispatch_failure(root, project_dir, run, (ctx.job_id, log_relative, started), exc)
+        raise
+
+
 def dispatch_train(
     root: Path,
     project_dir: Path,
@@ -376,60 +520,30 @@ def dispatch_train(
     method: str | None = None,
     detach: bool = False,
 ) -> jobs.Job:
-    """把训练派到远端：同步工程 → 派发 → 等远端跑完 → 回收产物。
-
-    detach=True 时派完就返回：远端继续跑，回来用 collect 收产物。
-    """
+    """把训练派到远端：探测环境 → 规划 → 同步工程 → 派发 → 等远端跑完 → 回收产物。"""
     target = _require_ready(root, alias)
     options = runner.RunOptions(method=method, remote=True)
     settings = runner.runtime_settings(project_dir)
-    # 控制面侧串行化：本机派往同一远端目标的所有训练派发共用 remote:<alias> 锁。
-    # 两个不同工程派到同一张远端 GPU 时各拿各的工程锁，互不冲突（AGENTS R6）；
-    # 远端 GPU 在另一台物理机，不能套本机的 gpu-<gpu> 锁（会误伤本地训练）。
-    # 镜像/探卡/缓存均放在持锁与并发检查之后，避免未持锁前做耗时探卡或并发冲撞。
+    # 环境探测、镜像/探卡/缓存与 venv 引导均在持锁与并发检查之后执行（AGENTS R6）。
     with locks.acquire(root, (runner.project_lock(name), f"remote:{alias}")):
         runner.reject_concurrent(root, name)
         _reject_busy_alias(root, alias)
-        device_args: list[str] = []
-        if settings.mode == "container":
-            # 镜像要先在远端就位：没有就在目标机上构建，digest 对不上就拒派。
-            remote.ensure_remote_image(target, settings.image, settings.image_digest or "")
-            # GPU 怎么映射要提前定：CDI 不通就退 10，别让训练静悄悄退回 CPU。
-            device_args = remote.gpu_plan(target, settings.image, settings.gpu)
-            # 模型缓存目录要先有：podman 挂不存在的挂载源会退 125，容器都起不来。
-            remote.ensure_remote_cache(target)
+        env, plan = _plan_remote_dispatch(root, alias, settings)
+        device_args, venv_python = _prepare_remote_runtime(target, settings, plan, env)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"
         run = runner.prepare_run(project_dir, REMOTE_KIND, None, settings, options=options)
-        argv = _remote_argv(project_dir, run, target, settings, job_id, device_args)
-        run = replace(run, argv=argv)
+        ctx = _DispatchContext(target, settings, plan, env, job_id, device_args, venv_python)
+        run = replace(run, argv=_remote_argv(project_dir, run, ctx))
         run_relative = runner.relative_path(run.run_dir, project_dir)
-        command = f"远端 {alias}：{' '.join(argv)}"
         jobs.create_job(
-            root, job_id, name, REMOTE_KIND, command, log_relative,
-            argv=argv, run_dir=run_relative,
+            root, job_id, name, REMOTE_KIND, f"远端 {alias}：{' '.join(run.argv)}",
+            log_relative, argv=run.argv, run_dir=run_relative,
         )
         runner.write_credentials(project_dir, run, job_id, log_relative, attempt=1)
         runner.write_run_state(run.run_dir, job_id, "running", "dispatching")
         jobs.mark_running(root, job_id)
-        dispatch_started = time.monotonic()
-        try:
-            synced = remote.sync_project(target, project_dir, job_id, extra=(run_relative,))
-            _write_remote_note(run.run_dir, alias, target, job_id, synced)
-            remote.dispatch_job(target, _job_spec(job_id, argv, run, run_relative, target))
-        except BaseException as exc:
-            # 派不出去（含中断或意外异常）就别留一个永远 running 的任务：标失败并落证据。
-            exit_code = (
-                exc.code if isinstance(exc, FtwError) and exc.code != 0 else runner.INTERNAL_EXIT
-            )
-            detail = exc.message if isinstance(exc, FtwError) else f"{type(exc).__name__}: {exc}"
-            runner.write_summary(
-                run, job_id, log_relative, exit_code, time.monotonic() - dispatch_started
-            )
-            runner.write_error_report(project_dir, run.run_dir, detail, exit_code)
-            runner.write_run_state(run.run_dir, job_id, "done", "failed")
-            jobs.mark_finished(root, job_id, exit_code)
-            raise
+        _submit_remote_job(root, project_dir, alias, run, ctx)
         _touch_contact(run)
         if detach:
             return jobs.get_job(root, job_id)

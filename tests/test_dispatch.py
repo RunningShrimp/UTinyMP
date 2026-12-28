@@ -46,8 +46,46 @@ class FakeRemote:
         self.host_key_checked: list[tuple[str, bool]] = []
         self.host_key_error: Exception | None = None
         self.image = ""
+        self.engine = ""
+        self.build_args: dict[str, str] | None = None
         self.gpu_checked: tuple[str, str] = ("", "")
+        self.gpu_engine = ""
         self.cache_ensured = False
+        self.venv_calls: list[tuple[Any, int | None]] = []
+        self.env: Any | None = None
+
+    def probe_environment(self, root: Path, alias: str) -> Any:
+        from ftflow.core import runtime_plan
+
+        if self.env is not None:
+            return self.env
+        return runtime_plan.TargetEnvironment(
+            os_name="Linux",
+            arch="x86_64",
+            accelerator="cuda",
+            driver_version="550.54.14",
+            cuda_max_version="12.4",
+            gpu_name="RTX 4090",
+            gpu_count=1,
+            compute_capability=8.9,
+            uid_gid="1000:1000",
+            podman_available=True,
+            podman_working=True,
+            docker_available=False,
+            docker_working=False,
+            python_executable="/usr/bin/python3",
+            disk_free_gb=100,
+            source="remote",
+        )
+
+    def ensure_remote_managed_venv(
+        self, target: dict[str, Any], plan: Any, *, disk_free_gb: int | None = None
+    ) -> str:
+        self.venv_calls.append((plan, disk_free_gb))
+        py_path = plan.python_executable or ".ftflow/venv/bin/python"
+        if str(py_path).startswith("/"):
+            return str(py_path)
+        return f"/home/rs/{py_path}"
 
     def ensure_host_key(self, root: Path, alias: str, accept_new: bool = False) -> str:
         self.host_key_checked.append((alias, accept_new))
@@ -59,9 +97,18 @@ class FakeRemote:
         return {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None,
                 "agent_port": 41000, "python": "python3"}
 
-    def ensure_remote_image(self, target: dict[str, Any], image: str,
-                            pinned_digest: str = "") -> str:
+    def ensure_remote_image(
+        self,
+        target: dict[str, Any],
+        image: str,
+        pinned_digest: str = "",
+        *,
+        engine: str = "podman",
+        build_args: Any | None = None,
+    ) -> str:
         self.image = image
+        self.engine = engine
+        self.build_args = dict(build_args) if build_args else {}
         return pinned_digest or "sha256:test"
 
     def remote_home(self, target: dict[str, Any]) -> str:
@@ -74,8 +121,13 @@ class FakeRemote:
         self.cache_ensured = True
         return "/home/rs/.ftflow/cache"
 
-    def gpu_plan(self, target: dict[str, Any], image: str, gpu: str) -> list[str]:
+    def gpu_plan(
+        self, target: dict[str, Any], image: str, gpu: str, *, engine: str = "podman"
+    ) -> list[str]:
         self.gpu_checked = (image, gpu)
+        self.gpu_engine = engine
+        if engine == "docker":
+            return ["--gpus", "all"] if gpu == "all" else ["--gpus", f"device={gpu}"]
         return ["--device", "nvidia.com/gpu=all"]
 
     def status(self, root: Path, alias: str) -> dict[str, Any]:
@@ -125,7 +177,7 @@ def _patch(monkeypatch: pytest.MonkeyPatch, fake: FakeRemote) -> None:
     for name in ("ensure_host_key", "get_remote", "status", "sync_project", "dispatch_job",
                  "job_status", "job_log", "job_manifest", "fetch_artifacts", "stop_remote_job",
                  "ensure_remote_image", "remote_home", "remote_system", "gpu_plan",
-                 "ensure_remote_cache"):
+                 "ensure_remote_cache", "probe_environment", "ensure_remote_managed_venv"):
         monkeypatch.setattr(remote, name, getattr(fake, name))
 
 
@@ -146,11 +198,11 @@ def test_dispatch_syncs_dispatches_and_collects(
     # 同步：代码、数据版本与本次运行目录都要上远端。
     assert "datasets/validated" in fake.synced
     assert "experiments/exp-001" in fake.synced
-    # 派发：命令是工程自带的薄封装，路径相对工程根（契约 G3）。
+    # 默认未显式指定 runtime.mode：auto 规划到 Linux CUDA 12.4 + podman 容器。
     spec = fake.specs[0]
-    assert spec["command"] == [
-        "python3", "train/train.py", "--recipe", "experiments/exp-001/recipe.yaml"
-    ]
+    assert spec["command"][0:2] == ["podman", "run"]
+    assert "/work/experiments/exp-001/recipe.yaml" in spec["command"]
+    assert spec["exclusive_gpu"] is True
     assert spec["workdir"].endswith(spec["id"])
     # run_dir 让 agent 知道 vram.json 落哪；vram.json 与采样序列都进产物
     # 清单（没采样出来时 manifest 文件级判断自然不含它们）。
@@ -160,12 +212,14 @@ def test_dispatch_syncs_dispatches_and_collects(
         "experiments/exp-001/vram.json",
         "experiments/exp-001/vram_samples.jsonl",
     ]
-    # 回收：日志落到本地约定位置，远端上下文也留了痕。
+    # 回收：日志落到本地约定位置，远端上下文也留了痕并持久化 execution_plan。
     log = (workspace / "state" / "logs" / f"{job.id}.log").read_text(encoding="utf-8")
     assert "fake" in log
     note = json.loads((project / "experiments" / "exp-001" / "remote.json").read_text(
         encoding="utf-8"))
     assert note["alias"] == "gpu" and note["remote_job_id"] == job.id
+    assert note["execution_plan"]["mode"] == "container"
+    assert note["execution_plan"]["engine"] == "podman"
     summary = json.loads((project / "experiments" / "exp-001" / "summary.json").read_text(
         encoding="utf-8"))
     assert summary["status"] == "succeeded"
@@ -745,3 +799,133 @@ def test_collect_refuses_succeeded_on_artifact_integrity_failure(
 
     assert caught.value.code == remote.EXIT_REMOTE_VERIFY
     assert jobs.get_job(workspace, job.id).status != "succeeded"
+
+
+def test_dispatch_docker_container_forwards_remote_uid_gid(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.core import runtime_plan
+
+    fake = FakeRemote()
+    fake.env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="RTX 4090",
+        gpu_count=1,
+        compute_capability=8.9,
+        uid_gid="1001:1002",
+        podman_available=False,
+        podman_working=False,
+        docker_available=True,
+        docker_working=True,
+        disk_free_gb=100,
+        source="remote",
+    )
+    _patch(monkeypatch, fake)
+
+    dispatch.dispatch_train(workspace, project, "demo", "dk")
+
+    assert fake.engine == "docker"
+    assert fake.gpu_engine == "docker"
+    assert fake.build_args is not None
+    assert fake.build_args["TORCH_INDEX_URL"] == "https://download.pytorch.org/whl/cu124"
+    argv = fake.specs[0]["command"]
+    assert argv[0] == "docker"
+    rm_idx = argv.index("--rm")
+    assert argv[rm_idx + 1 : rm_idx + 3] == ["--user", "1001:1002"]
+    assert "--gpus" in argv and "all" in argv
+    note = json.loads(
+        (project / "experiments" / "exp-001" / "remote.json").read_text(encoding="utf-8")
+    )
+    assert note["execution_plan"]["mode"] == "container"
+    assert note["execution_plan"]["engine"] == "docker"
+
+
+def test_dispatch_managed_venv_bootstrap_and_reuse(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.core import runtime_plan
+
+    fake = FakeRemote()
+    fake.env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="A100",
+        gpu_count=1,
+        in_container_instance=True,
+        podman_available=False,
+        podman_working=False,
+        docker_available=False,
+        docker_working=False,
+        managed_venv_exists=False,
+        disk_free_gb=80,
+        source="remote",
+    )
+    _patch(monkeypatch, fake)
+
+    dispatch.dispatch_train(workspace, project, "demo", "cloud")
+
+    assert len(fake.venv_calls) == 1
+    boot_plan, boot_disk = fake.venv_calls[0]
+    assert boot_plan.needs_venv_bootstrap is True and boot_disk == 80
+    spec = fake.specs[0]
+    assert spec["command"] == [
+        "/home/rs/.ftflow/venv/bin/python",
+        "train/train.py",
+        "--recipe",
+        "experiments/exp-001/recipe.yaml",
+    ]
+    assert spec["env"]["PATH_PREFIX"] == "/home/rs/.ftflow/venv/bin"
+    assert fake.image == "" and fake.cache_ensured is False
+    note = json.loads(
+        (project / "experiments" / "exp-001" / "remote.json").read_text(encoding="utf-8")
+    )
+    assert note["execution_plan"]["mode"] == "managed_venv"
+    assert note["execution_plan"]["needs_venv_bootstrap"] is True
+
+    # 复用已有受管 venv：needs_venv_bootstrap=False，直接用既有路径并置 PATH_PREFIX。
+    fake.venv_calls.clear()
+    fake.specs.clear()
+    fake.env = fake.env.model_copy(
+        update={
+            "managed_venv_exists": True,
+            "managed_venv_python": "/opt/ftflow/venv/bin/python",
+        }
+    )
+    dispatch.dispatch_train(workspace, project, "demo", "cloud")
+    assert len(fake.venv_calls) == 1
+    reuse_plan, _ = fake.venv_calls[0]
+    assert reuse_plan.needs_venv_bootstrap is False
+    reuse_spec = fake.specs[0]
+    assert reuse_spec["command"][0] == "/opt/ftflow/venv/bin/python"
+    assert reuse_spec["env"]["PATH_PREFIX"] == "/opt/ftflow/venv/bin"
+
+
+def test_dispatch_explicit_host_mode_preserves_python3_argv(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec_path = project / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["runtime"] = {"mode": "host"}
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+    dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    assert fake.specs[0]["command"] == [
+        "python3",
+        "train/train.py",
+        "--recipe",
+        "experiments/exp-001/recipe.yaml",
+    ]
+    note = json.loads(
+        (project / "experiments" / "exp-001" / "remote.json").read_text(encoding="utf-8")
+    )
+    assert note["execution_plan"]["mode"] == "host"

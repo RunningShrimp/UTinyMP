@@ -17,14 +17,14 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Callable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import yaml
 
-from ftflow.core import jobs, locks, runner
+from ftflow.core import jobs, locks, runner, runtime_plan
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.spec import load_project
 from ftflow.deploy import dispatch, remote
@@ -234,6 +234,106 @@ def _check_image(root: Path, alias: str, project_dir: Path) -> runner.Check:
     )
 
 
+_DEFAULT_CHECK_HARDWARE_REMOTE = _check_hardware_remote
+_DEFAULT_CHECK_IMAGE = _check_image
+
+
+@dataclass(frozen=True)
+class _RemotePlanState:
+    root: Path
+    alias: str
+    project_dir: Path
+    settings: runner.RuntimeSettings
+    env: runtime_plan.TargetEnvironment | None
+    plan: runtime_plan.ExecutionPlan | None
+    error: FtwError | None = None
+
+
+def _probe_remote_plan(
+    root: Path, alias: str, project_dir: Path, settings: runner.RuntimeSettings
+) -> _RemotePlanState:
+    env: runtime_plan.TargetEnvironment | None = None
+    try:
+        env = remote.probe_environment(root, alias)
+        opts = runtime_plan.PlanOptions(
+            requested_mode=dispatch.requested_mode(settings),
+            preferred_engine=settings.engine,
+            image=settings.image,
+            gpu=settings.gpu,
+        )
+        plan = runtime_plan.decide_execution_plan(env, opts)
+    except FtwError as exc:
+        return _RemotePlanState(root, alias, project_dir, settings, env, None, exc)
+    return _RemotePlanState(root, alias, project_dir, settings, env, plan, None)
+
+
+def _accelerator_summary(env: runtime_plan.TargetEnvironment) -> str:
+    if env.accelerator == "cuda":
+        label = env.gpu_name or "cuda"
+        return f"{label} (CUDA {env.cuda_max_version})" if env.cuda_max_version else label
+    return env.accelerator or "cpu"
+
+
+def _check_hardware_with_plan(state: _RemotePlanState) -> runner.Check:
+    if state.error is not None:
+        return runner.Check("HARDWARE", False, state.error.message, state.error.hint or "")
+    assert state.env is not None and state.plan is not None
+    desc = _accelerator_summary(state.env)
+    if state.plan.mode == "managed_venv":
+        return runner.Check(
+            "HARDWARE", True, f"托管隔离 venv 模式（{desc}）；跳过容器探卡"
+        )
+    if state.env.accelerator == "cpu" and state.settings.gpu != "none":
+        return runner.Check(
+            "HARDWARE",
+            False,
+            f"远端没探到加速器（nvidia-smi）：{state.alias}",
+            "确认目标机驱动与 nvidia-smi；训练机要有卡",
+        )
+    if state.plan.mode == "container":
+        engine = state.plan.engine or "podman"
+        image = state.plan.image or state.settings.image
+        try:
+            target = remote.get_remote(state.root, state.alias)
+            device_args = remote.gpu_plan(target, image, state.settings.gpu, engine=engine)
+        except FtwError as exc:
+            return runner.Check("HARDWARE", False, exc.message, exc.hint or "")
+        return runner.Check(
+            "HARDWARE",
+            True,
+            f"远端加速器：{desc}；容器引擎 {engine}；容器 GPU 参数 {' '.join(device_args) or '无'}",
+        )
+    return runner.Check("HARDWARE", True, f"远端加速器：{desc}（宿主模式）")
+
+
+def _check_image_with_plan(state: _RemotePlanState) -> runner.Check:
+    if state.error is not None:
+        return runner.Check("IMAGE_DIGEST", True, "因环境探测/选型失败，跳过镜像校验（n/a）")
+    assert state.plan is not None
+    if state.plan.mode == "managed_venv":
+        return runner.Check("IMAGE_DIGEST", True, "托管隔离 venv 模式不经镜像（n/a）")
+    if state.plan.mode != "container":
+        return runner.Check("IMAGE_DIGEST", True, "宿主模式不经镜像（n/a）")
+    engine = state.plan.engine or "podman"
+    image = state.plan.image or state.settings.image
+    try:
+        target = remote.get_remote(state.root, state.alias)
+        digest = remote.ensure_remote_image(
+            target,
+            image,
+            state.settings.image_digest or "",
+            engine=engine,
+            build_args=state.plan.build_args,
+        )
+    except FtwError as exc:
+        return runner.Check("IMAGE_DIGEST", False, exc.message, exc.hint or "")
+    return runner.Check(
+        "IMAGE_DIGEST",
+        True,
+        f"远端镜像就绪：{image}" + (f"@{digest}" if digest else ""),
+    )
+
+
 def _model_probe_script(python: str, url: str) -> str:
     """远端模型源可达性探测：远端自己的 python 发一个 GET（HEAD 语义）。
 
@@ -319,35 +419,84 @@ def _container_engine_checks() -> list[runner.Check]:
     ]
 
 
-def preflight_deploy(root: Path, name: str, target: str) -> list[runner.Check]:
-    """六项预检聚合：①Spec ②数据版本 ③引擎 ④硬件 ⑤镜像 digest ⑥模型可达。
+def _managed_venv_engine_checks(plan: runtime_plan.ExecutionPlan) -> list[runner.Check]:
+    """托管隔离 venv 模式由远端受管 venv 提供引擎与依赖，跳过本机预检。"""
+    target_py = plan.python_executable or runtime_plan.MANAGED_VENV_RELATIVE_PYTHON
+    action = "首次派发将自动引导" if plan.needs_venv_bootstrap else "复用已有远端环境"
+    return [
+        runner.Check(
+            "METHOD",
+            True,
+            "托管隔离 venv 模式：引擎与依赖由远端受管 venv 提供（n/a）",
+        ),
+        runner.Check(
+            "ENGINE",
+            True,
+            f"托管隔离 venv 模式：{action}（{target_py}）",
+        ),
+    ]
 
-    本机目标：⑤⑥ 标 n/a；远端目标：④ 走 probe+gpu_plan、⑤⑥ 走远端探测。
-    任一不过时整体 ok=false，调用方按 EXIT_BY_CHECK/默认 PREFLIGHT_EXIT 落退出码。
-    """
+
+def _remote_engine_checks(
+    settings: runner.RuntimeSettings,
+    project_dir: Path,
+    state: _RemotePlanState | None,
+) -> list[runner.Check]:
+    if settings.mode == "container" or (
+        state is not None and state.plan is not None and state.plan.mode == "container"
+    ):
+        return _container_engine_checks()
+    if state is not None and state.plan is not None and state.plan.mode == "managed_venv":
+        return _managed_venv_engine_checks(state.plan)
+    if state is not None and state.error is not None:
+        return [
+            runner.Check("METHOD", True, "远端环境探测失败，跳过本机方法预检（n/a）"),
+            runner.Check("ENGINE", True, "远端环境探测失败，跳过本机引擎预检（n/a）"),
+        ]
+    return _runner_preflight_checks(project_dir)[:2]
+
+
+def _append_remote_checks(
+    checks: list[runner.Check],
+    state: _RemotePlanState | None,
+    root: Path,
+    alias: str,
+    project_dir: Path,
+) -> None:
+    if _check_hardware_remote is _DEFAULT_CHECK_HARDWARE_REMOTE and state is not None:
+        checks.append(_check_hardware_with_plan(state))
+    else:
+        checks.append(_check_hardware_remote(root, alias, project_dir))
+    if _check_image is _DEFAULT_CHECK_IMAGE and state is not None:
+        checks.append(_check_image_with_plan(state))
+    else:
+        checks.append(_check_image(root, alias, project_dir))
+    checks.append(_check_model_reachable(root, alias, project_dir))
+
+
+def preflight_deploy(root: Path, name: str, target: str) -> list[runner.Check]:
+    """六项预检聚合：①Spec ②数据版本 ③引擎 ④硬件 ⑤镜像 digest ⑥模型可达。"""
     alias = normalize_target(target)
     project_dir = root / "projects" / name
     checks: list[runner.Check] = [_check_spec(project_dir), _check_dataset(project_dir)]
-    # ③ METHOD/ENGINE 两项：宿主模式在控制机查（引擎在宿主跑）；远端容器模式
-    #   引擎在远端镜像里、硬件在远端探，完全不跑控制机 _runner_preflight_checks。
     settings = runner.runtime_settings(project_dir)
-    base: list[runner.Check] | None = None
-    if not (settings.mode == "container" and alias):
-        base = _runner_preflight_checks(project_dir)
+    if alias:
+        need_plan = (
+            _check_hardware_remote is _DEFAULT_CHECK_HARDWARE_REMOTE
+            or _check_image is _DEFAULT_CHECK_IMAGE
+        )
+        state = _probe_remote_plan(root, alias, project_dir, settings) if need_plan else None
+        checks.extend(_remote_engine_checks(settings, project_dir, state))
+        _append_remote_checks(checks, state, root, alias, project_dir)
+        return checks
+    base = _runner_preflight_checks(project_dir)
     if settings.mode == "container":
         checks.extend(_container_engine_checks())
     else:
-        assert base is not None
         checks.extend(base[:2])
-    if alias:
-        checks.append(_check_hardware_remote(root, alias, project_dir))
-        checks.append(_check_image(root, alias, project_dir))
-        checks.append(_check_model_reachable(root, alias, project_dir))
-    else:
-        assert base is not None
-        checks.append(_check_hardware_local(base[2]))
-        checks.append(runner.Check("IMAGE_DIGEST", True, "本机路径不校验镜像（n/a）"))
-        checks.append(runner.Check("MODEL_REACHABLE", True, "本机路径不探测模型源（n/a）"))
+    checks.append(_check_hardware_local(base[2]))
+    checks.append(runner.Check("IMAGE_DIGEST", True, "本机路径不校验镜像（n/a）"))
+    checks.append(runner.Check("MODEL_REACHABLE", True, "本机路径不探测模型源（n/a）"))
     return checks
 
 
