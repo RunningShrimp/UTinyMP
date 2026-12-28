@@ -1514,3 +1514,99 @@ def test_runtime_plan_remote_executor_missing_and_recursive_scrub(
     cli_res = cli_main._runtime_plan_adapter(workspace, "gpu1", "cli-proj")
     assert order == ["ensure:False", "probe"]
     assert cli_res["plan"]["image"] == "ftflow-train-gpu:0.1"
+
+
+def _setup_symlink_cases(workspace: Path, tmp_path: Path) -> Path:
+    _write_rt_project(workspace, "real-proj")
+    outside_yaml = tmp_path / "outside.yaml"
+    outside_yaml.write_text(
+        (workspace / "projects" / "real-proj" / "project.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    sym_yaml_dir = workspace / "projects" / "sym-yaml"
+    sym_yaml_dir.mkdir(parents=True)
+    (sym_yaml_dir / "project.yaml").symlink_to(outside_yaml)
+    (workspace / "projects" / "sym-dir").symlink_to(workspace / "projects" / "real-proj")
+    sym_ws = tmp_path / "sym-ws"
+    ws_module.init_workspace(sym_ws, "sym-ws")
+    outside_projects = tmp_path / "outside-projects"
+    ext_proj = outside_projects / "ext-proj"
+    ext_proj.mkdir(parents=True)
+    (ext_proj / "project.yaml").write_text(
+        outside_yaml.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (sym_ws / "projects").rmdir()
+    (sym_ws / "projects").symlink_to(outside_projects)
+    return sym_ws
+
+
+def test_runtime_plan_rejects_symlink_chains_in_tool_and_cli(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.cli import main as cli_main
+
+    sym_ws = _setup_symlink_cases(workspace, tmp_path)
+    local_env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        accelerator="cuda",
+        cuda_max_version="13.0",
+        gpu_count=1,
+        podman_working=True,
+        source="local",
+    )
+    monkeypatch.setattr(runtime_plan, "collect_local_environment", lambda: local_env)
+    cli_local = cli_main._runtime_plan_adapter(workspace, "local", "real-proj")
+    assert cli_local["plan"]["image"] == "ftflow-train-gpu:0.1"
+
+    for root_dir, bad_proj in (
+        (workspace, "sym-yaml"),
+        (workspace, "sym-dir"),
+        (sym_ws, "ext-proj"),
+    ):
+        with pytest.raises(FtwError) as tool_err:
+            run_tool(TOOL_RUNTIME_PLAN, {"project": bad_proj}, executors={"root": root_dir})
+        assert tool_err.value.code == EXIT_CONFIG
+        with pytest.raises(FtwError) as cli_err:
+            cli_main._runtime_plan_adapter(root_dir, "local", bad_proj)
+        assert cli_err.value.code == EXIT_CONFIG
+
+
+def test_runtime_plan_scrubs_nested_tuples_and_skips_options_with_exec_fn(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.agent import tools as tools_module
+
+    scrubbed = tools_module._scrub_recursive(
+        workspace, {"items": (f"{workspace}/a", [f"{workspace}/b", (f"{workspace}/c",)])}
+    )
+    assert isinstance(scrubbed["items"], tuple)
+    assert isinstance(scrubbed["items"][1][1], tuple)
+    assert str(workspace) not in repr(scrubbed)
+
+    def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("_runtime_plan_options 不应在注入 exec_fn 时被调用")
+
+    monkeypatch.setattr(tools_module, "_runtime_plan_options", fail_if_called)
+
+    def fake_exec(ws_root: Path, target: str, project: str | None) -> dict[str, Any]:
+        return {
+            "environment": {"notes": (f"{ws_root}/note",)},
+            "plan": {"mode": "container", "target": target, "project": project},
+        }
+
+    local_res = run_tool(
+        TOOL_RUNTIME_PLAN,
+        {"target": "local", "project": "missing"},
+        executors={"root": workspace, EXEC_RUNTIME_PLAN: fake_exec},
+    )
+    assert local_res["plan"]["project"] == "missing"
+    assert isinstance(local_res["environment"]["notes"], tuple)
+    assert str(workspace) not in repr(local_res)
+
+    remote_res = run_tool(
+        TOOL_RUNTIME_PLAN,
+        {"target": "gpu1", "project": "missing"},
+        executors={"root": workspace, EXEC_RUNTIME_PLAN: fake_exec},
+    )
+    assert remote_res["target"] == "gpu1"
+    assert str(workspace) not in repr(remote_res)

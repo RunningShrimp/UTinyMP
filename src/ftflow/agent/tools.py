@@ -2225,6 +2225,8 @@ def _scrub_recursive(root: Path | None, value: Any) -> Any:
         return {key: _scrub_recursive(root, item) for key, item in value.items()}
     if isinstance(value, list):
         return [_scrub_recursive(root, item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_recursive(root, item) for item in value)
     return value
 
 
@@ -2233,15 +2235,20 @@ def _runtime_plan_options(root: Path | None, project: str | None) -> runtime_pla
     if project is None:
         return runtime_plan.PlanOptions(requested_mode="auto")
     workspace_root = _require_root(root, TOOL_RUNTIME_PLAN)
-    base = (workspace_root / "projects").resolve()
-    proj_dir = (base / project).resolve()
-    if not proj_dir.is_relative_to(base) or not (proj_dir / "project.yaml").is_file():
+    proj_dir = workspace_root / "projects" / project
+    proj_yaml = proj_dir / "project.yaml"
+    paths.assert_no_symlink_chain(proj_yaml, workspace_root)
+    if (
+        not proj_dir.resolve().is_relative_to((workspace_root / "projects").resolve())
+        or not proj_dir.is_dir()
+        or not proj_yaml.is_file()
+    ):
         raise FtwError(
             f"工程不存在或没有 project.yaml：{project}",
             code=EXIT_CONFIG,
             hint="先完成工程生成（ftflow new 或会话 staging 链）",
         )
-    project_spec, _ = spec.load_project(proj_dir / "project.yaml")
+    project_spec, _ = spec.load_project(proj_yaml)
     rt = project_spec.runtime
     requested: Literal["auto", "container", "host"] = (
         rt.mode if "mode" in rt.model_fields_set else "auto"
@@ -2258,13 +2265,13 @@ def _runtime_plan(
     root: Path | None, params: RuntimePlanParams, executors: Mapping[str, Any]
 ) -> dict[str, Any]:
     """runtime.plan（L1）：只读输出环境快照与运行规划，不含 deploy/supervisor 依赖与 shell。"""
-    opts = _runtime_plan_options(root, params.project)
     exec_fn = executors.get(EXEC_RUNTIME_PLAN)
     if params.target == "local":
         if exec_fn is not None:
             result = exec_fn(_require_root(root, TOOL_RUNTIME_PLAN), "local", params.project)
             payload: dict[str, Any] = {**result, "target": "local"}
         else:
+            opts = _runtime_plan_options(root, params.project)
             env = runtime_plan.collect_local_environment()
             plan = runtime_plan.decide_execution_plan(env, opts)
             payload = {

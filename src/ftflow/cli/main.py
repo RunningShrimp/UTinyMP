@@ -47,6 +47,7 @@ from ftflow.core import (
     model_export,
     models,
     overview,
+    paths,
     registry,
     report,
     runner,
@@ -2721,9 +2722,14 @@ def _runtime_plan_adapter(
     """runtime.plan 只读适配器：复用 explicit_image 避免默认 GPU 镜像被遮蔽。"""
     opts = runtime_plan.PlanOptions(requested_mode="auto")
     if project is not None:
-        base = (ws_root / "projects").resolve()
-        proj_dir = (base / project).resolve()
-        if not proj_dir.is_relative_to(base) or not (proj_dir / "project.yaml").is_file():
+        proj_dir = ws_root / "projects" / project
+        proj_yaml = proj_dir / "project.yaml"
+        paths.assert_no_symlink_chain(proj_yaml, ws_root)
+        if (
+            not proj_dir.resolve().is_relative_to((ws_root / "projects").resolve())
+            or not proj_dir.is_dir()
+            or not proj_yaml.is_file()
+        ):
             raise FtwError(
                 f"工程不存在或没有 project.yaml：{project}",
                 code=EXIT_CONFIG,

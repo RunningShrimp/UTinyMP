@@ -965,3 +965,70 @@ def test_local_runtime_plan_and_app_adapter_wiring(
     old_cuda = client.get("/api/runtime/plan")
     assert old_cuda.status_code == 422
     assert old_cuda.json()["code"] == EXIT_PREFLIGHT
+
+
+def test_runtime_plan_rejects_symlink_chains_and_newline_alias(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_runtime_project(workspace, "other-proj")
+    sym_yaml_dir = workspace / "projects" / "sym-yaml"
+    sym_yaml_dir.mkdir(parents=True)
+    outside_yaml = tmp_path / "outside.yaml"
+    outside_yaml.write_text(
+        (workspace / "projects" / "other-proj" / "project.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (sym_yaml_dir / "project.yaml").symlink_to(outside_yaml)
+    (workspace / "projects" / "sym-dir").symlink_to(workspace / "projects" / "other-proj")
+
+    app = create_app(workspace)
+    client = TestClient(app)
+    client.post("/api/targets", json={"alias": "lab", "host": "10.0.0.5"})
+    monkeypatch.setattr(
+        runtime_plan, "collect_local_environment", lambda: _cuda_env(workspace, source="local")
+    )
+
+    assert client.get("/api/targets/lab%0A/runtime-plan").status_code == 422
+    for bad_proj in ("sym-yaml", "sym-dir"):
+        assert client.get(f"/api/targets/lab/runtime-plan?project={bad_proj}").status_code == 404
+        assert client.get(f"/api/runtime/plan?project={bad_proj}").status_code == 404
+        with pytest.raises(FtwError) as adapter_err:
+            app.state.ctx.executors_map[tools.EXEC_RUNTIME_PLAN](workspace, "local", bad_proj)
+        assert adapter_err.value.code == EXIT_CONFIG
+
+    sym_ws = tmp_path / "sym-ws"
+    init_workspace(sym_ws, "sym-ws")
+    outside_projects = tmp_path / "outside-projects"
+    ext_proj = outside_projects / "ext-proj"
+    ext_proj.mkdir(parents=True)
+    (ext_proj / "project.yaml").write_text(
+        outside_yaml.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (sym_ws / "projects").rmdir()
+    (sym_ws / "projects").symlink_to(outside_projects)
+    sym_app = create_app(sym_ws)
+    sym_client = TestClient(sym_app)
+    sym_client.post("/api/targets", json={"alias": "lab", "host": "10.0.0.5"})
+    assert sym_client.get("/api/targets/lab/runtime-plan?project=ext-proj").status_code == 404
+    assert sym_client.get("/api/runtime/plan?project=ext-proj").status_code == 404
+    with pytest.raises(FtwError) as ws_err:
+        sym_app.state.ctx.executors_map[tools.EXEC_RUNTIME_PLAN](sym_ws, "local", "ext-proj")
+    assert ws_err.value.code == EXIT_CONFIG
+
+
+def test_runtime_plan_tool_end_to_end_via_app_executors_map(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_runtime_project(workspace, "default-proj")
+    app = create_app(workspace)
+    monkeypatch.setattr(
+        runtime_plan, "collect_local_environment", lambda: _cuda_env(workspace, source="local")
+    )
+    result = tools.run_tool(
+        tools.TOOL_RUNTIME_PLAN,
+        {"target": "local", "project": "default-proj"},
+        executors={"root": workspace, **app.state.ctx.executors_map},
+    )
+    assert result["target"] == "local"
+    assert result["plan"]["image"] == "ftflow-train-gpu:0.1"
+    assert str(workspace) not in str(result)

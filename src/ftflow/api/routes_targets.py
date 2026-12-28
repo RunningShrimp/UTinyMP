@@ -10,13 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
 from ftflow.api.common import (
     API_PREFIX,
     TARGET_ALIAS_PATTERN,
+    TARGET_ALIAS_RE,
     AppContext,
     FtwHTTPException,
     ftw_problem_response,
@@ -29,12 +30,11 @@ from ftflow.api.common import (
     scrub_obj,
     target_failure,
 )
-from ftflow.core import hardware, jobs, runner, runtime_plan
+from ftflow.core import hardware, jobs, paths, runner, runtime_plan
 from ftflow.core.errors import ERROR_APPROVAL_REQUIRED, FtwError
 from ftflow.deploy import dispatch, remote
 
 TARGET_USER_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$"
-_TARGET_ALIAS_RE = re.compile(TARGET_ALIAS_PATTERN)
 _TARGET_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
 MAX_HOST_CHARS = 253
 MAX_KEY_CHARS = 4096
@@ -390,6 +390,12 @@ def _plan_options_for_project(root: Path, project: str | None) -> runtime_plan.P
     if project is None:
         return runtime_plan.PlanOptions(requested_mode="auto")
     proj_dir = project_dir(root, project)
+    try:
+        paths.assert_no_symlink_chain(root / "projects" / project / "project.yaml", root)
+    except FtwError as exc:
+        raise HTTPException(
+            status_code=404, detail=f"项目不存在或路径非法: {project}"
+        ) from exc
     rt_settings = runner.runtime_settings(proj_dir)
     return runtime_plan.PlanOptions(
         requested_mode=dispatch.requested_mode(rt_settings),
@@ -404,7 +410,7 @@ def _register_runtime_plan_routes(router: APIRouter, root: Path) -> None:
     def target_runtime_plan(
         alias: str, request: Request, project: str | None = None
     ) -> JSONResponse:
-        if not _TARGET_ALIAS_RE.fullmatch(alias) or ".." in alias:
+        if not TARGET_ALIAS_RE.fullmatch(alias) or ".." in alias:
             return problem_response(request, 422, scrub(root, f"目标别名不合法：{alias}"))
         opts = _plan_options_for_project(root, project)
         try:

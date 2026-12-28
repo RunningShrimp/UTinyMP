@@ -115,7 +115,7 @@ from ftflow.api.routes_targets import (
     TargetDeployRequest,
     TargetTestRequest,
 )
-from ftflow.core import chat, hardware, importer, jobs, logs, pipelines, runner, runtime_plan
+from ftflow.core import chat, hardware, importer, jobs, logs, paths, pipelines, runner, runtime_plan
 from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, EXIT_QUALITY_GATE, FtwError
 from ftflow.deploy import dispatch, orchestrate, remote
 from ftflow.supervisor import daemon, service
@@ -246,9 +246,14 @@ def _runtime_plan_adapter(
     """runtime.plan 只读适配器：复用 explicit_image 避免默认 GPU 镜像被遮蔽。"""
     opts = runtime_plan.PlanOptions(requested_mode="auto")
     if project is not None:
-        base = (ws_root / "projects").resolve()
-        proj_dir = (base / project).resolve()
-        if not proj_dir.is_relative_to(base) or not (proj_dir / "project.yaml").is_file():
+        proj_dir = ws_root / "projects" / project
+        proj_yaml = proj_dir / "project.yaml"
+        paths.assert_no_symlink_chain(proj_yaml, ws_root)
+        if (
+            not proj_dir.resolve().is_relative_to((ws_root / "projects").resolve())
+            or not proj_dir.is_dir()
+            or not proj_yaml.is_file()
+        ):
             raise FtwError(
                 f"工程不存在或没有 project.yaml：{project}",
                 code=EXIT_CONFIG,
