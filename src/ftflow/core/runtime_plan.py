@@ -34,7 +34,7 @@ TRAIN_BINARY_ENV_VAR = "FTFLOW_TRAIN_BINARY"
 DOCKERENV_PATH = Path("/.dockerenv")
 CONTAINERENV_PATH = Path("/run/.containerenv")
 
-_CUDA_VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.\d+)?")
+_CUDA_VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.\d+)?", re.ASCII)
 _TORCH_PROBE_CODE = (
     "import json, torch;"
     "print(json.dumps({'version': getattr(torch, '__version__', None),"
@@ -120,7 +120,7 @@ class PlanOptions:
 
 def parse_cuda_version(raw: str | None) -> tuple[int, int] | None:
     """严格解析 major.minor（可选 .patch）CUDA 版本串，空值或脏串返回 None。"""
-    if raw is None:
+    if not isinstance(raw, str):
         return None
     text = raw.strip()
     if not text:
@@ -249,7 +249,7 @@ def _managed_venv_plan(
     torch_ok = (not use_gpu) or _torch_cuda_compatible(
         env.torch_cuda_version, env.cuda_max_version
     )
-    if env.engine_cli_present and env.torch_version and torch_ok:
+    if env.engine_cli_present and env.torch_version and torch_ok and env.python_executable:
         reasons.append("检测到预装训练 CLI 与兼容 torch，直接复用现有 Python 环境")
         return ExecutionPlan(
             mode="managed_venv",
@@ -263,6 +263,8 @@ def _managed_venv_plan(
             f"预装 torch CUDA ({env.torch_cuda_version}) 与驱动 CUDA ({env.cuda_max_version}) "
             "不兼容或缺失，不能直接复用"
         )
+    elif env.engine_cli_present and env.torch_version and not env.python_executable:
+        reasons.append("未检测到可用 Python 解释器路径，不能直接复用预装环境")
     if env.managed_venv_exists and env.managed_venv_python:
         reasons.append(f"复用已有受管 venv：{env.managed_venv_python}")
         return ExecutionPlan(
@@ -334,24 +336,28 @@ def _probe_container_engine(name: ContainerEngine) -> tuple[bool, bool]:
             [binary, "info"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=ENV_PROBE_TIMEOUT_S,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return (True, False)
     return (True, completed.returncode == 0)
 
 
 def _probe_torch_versions() -> tuple[str | None, str | None]:
+    if not sys.executable:
+        return (None, None)
     try:
         completed = subprocess.run(
             [sys.executable, "-c", _TORCH_PROBE_CODE],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=ENV_PROBE_TIMEOUT_S,
             check=False,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError):
         return (None, None)
     if completed.returncode != 0:
         return (None, None)
@@ -389,6 +395,23 @@ def _detect_uid_gid() -> str | None:
     return None
 
 
+def _safe_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _detect_managed_venv() -> tuple[bool, str | None]:
+    try:
+        managed_path = Path.home() / MANAGED_VENV_RELATIVE_PYTHON
+        if managed_path.is_file():
+            return (True, str(managed_path))
+    except (OSError, RuntimeError):
+        return (False, None)
+    return (False, None)
+
+
 def collect_local_environment(
     *, engine_cli_present: bool | None = None
 ) -> TargetEnvironment:
@@ -396,9 +419,8 @@ def collect_local_environment(
     hw = _safe_collect_hardware()
     podman_available, podman_working = _probe_container_engine("podman")
     docker_available, docker_working = _probe_container_engine("docker")
-    in_container = DOCKERENV_PATH.exists() or CONTAINERENV_PATH.exists()
-    managed_path = Path.home() / MANAGED_VENV_RELATIVE_PYTHON
-    managed_exists = managed_path.is_file()
+    in_container = _safe_exists(DOCKERENV_PATH) or _safe_exists(CONTAINERENV_PATH)
+    managed_exists, managed_python = _detect_managed_venv()
     torch_version, torch_cuda_version = _probe_torch_versions()
     return TargetEnvironment(
         os_name=platform.system(),
@@ -421,7 +443,7 @@ def collect_local_environment(
         torch_cuda_version=torch_cuda_version,
         engine_cli_present=_detect_engine_cli(engine_cli_present),
         managed_venv_exists=managed_exists,
-        managed_venv_python=str(managed_path) if managed_exists else None,
+        managed_venv_python=managed_python,
         disk_free_gb=hw.disk_free_gb if hw is not None else None,
         source="local",
     )

@@ -54,9 +54,12 @@ def _linux_env(**overrides: Any) -> TargetEnvironment:
         ("12.x", None),
         ("CUDA 12.4", None),
         ("12.4rc1", None),
+        (True, None),
+        (False, None),
+        ("١٢.٤", None),
     ],
 )
-def test_parse_cuda_version(raw: str | None, expected: tuple[int, int] | None) -> None:
+def test_parse_cuda_version(raw: Any, expected: tuple[int, int] | None) -> None:
     assert parse_cuda_version(raw) == expected
 
 
@@ -241,6 +244,42 @@ def test_plan_in_container_incompatible_torch_cuda_triggers_bootstrap() -> None:
     assert plan_old.mode == "managed_venv"
     assert plan_old.needs_venv_bootstrap is True
 
+    missing_cuda = _linux_env(
+        in_container_instance=True,
+        engine_cli_present=True,
+        torch_version="2.5.1",
+        torch_cuda_version=None,
+        cuda_max_version="12.4",
+    )
+    plan_cpu_torch = decide_execution_plan(missing_cuda)
+    assert plan_cpu_torch.mode == "managed_venv"
+    assert plan_cpu_torch.needs_venv_bootstrap is True
+    assert plan_cpu_torch.python_executable == MANAGED_VENV_RELATIVE_PYTHON
+
+
+def test_plan_in_container_preinstalled_without_python_triggers_bootstrap() -> None:
+    gpu_env = _linux_env(
+        in_container_instance=True,
+        engine_cli_present=True,
+        torch_version="2.5.1",
+        torch_cuda_version="12.1",
+        cuda_max_version="12.4",
+        python_executable=None,
+    )
+    gpu_plan = decide_execution_plan(gpu_env)
+    assert gpu_plan.mode == "managed_venv"
+    assert gpu_plan.needs_venv_bootstrap is True
+    assert gpu_plan.python_executable == MANAGED_VENV_RELATIVE_PYTHON
+    assert any("Python" in reason for reason in gpu_plan.reasons)
+
+    cpu_env = gpu_env.model_copy(
+        update={"accelerator": "cpu", "cuda_max_version": None, "torch_cuda_version": None}
+    )
+    cpu_plan = decide_execution_plan(cpu_env)
+    assert cpu_plan.mode == "managed_venv"
+    assert cpu_plan.needs_venv_bootstrap is True
+    assert cpu_plan.python_executable == MANAGED_VENV_RELATIVE_PYTHON
+
 
 def test_plan_in_container_reuses_existing_managed_venv() -> None:
     venv_py = "/home/user/.ftflow/venv/bin/python"
@@ -305,6 +344,13 @@ def test_plan_explicit_host_mode() -> None:
     assert plan.python_executable == "/usr/bin/python3"
     assert plan.cuda_wheel is not None
     assert plan.cuda_wheel.cuda_tag == "cu124"
+
+
+def test_plan_explicit_host_mode_rejects_low_cuda() -> None:
+    env = _linux_env(cuda_max_version="11.7")
+    with pytest.raises(FtwError) as exc:
+        decide_execution_plan(env, PlanOptions(requested_mode="host"))
+    assert exc.value.code == EXIT_PREFLIGHT
 
 
 def test_plan_explicit_container_mode_raises_without_daemon() -> None:
@@ -419,6 +465,71 @@ def test_collect_local_timeout_dockerenv_torch_and_venv(
 
     override = collect_local_environment(engine_cli_present=False)
     assert override.engine_cli_present is False
+
+
+def test_collect_local_handles_home_exists_and_decode_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(hardware, "collect_local", lambda: (_ for _ in ()).throw(RuntimeError()))
+    monkeypatch.setattr(runtime_plan.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _no_home() -> Path:
+        raise RuntimeError("HOME unset")
+
+    def _denied(_self: Path) -> bool:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(Path, "home", _no_home)
+    monkeypatch.setattr(Path, "exists", _denied)
+
+    recorded_errors: list[str | None] = []
+
+    def _decode_fail(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_errors.append(kwargs.get("errors"))
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(runtime_plan.subprocess, "run", _decode_fail)
+    env = collect_local_environment()
+    assert env.in_container_instance is False
+    assert env.managed_venv_exists is False
+    assert env.managed_venv_python is None
+    assert env.podman_available is True
+    assert env.podman_working is False
+    assert env.docker_available is True
+    assert env.docker_working is False
+    assert env.torch_version is None
+    assert env.torch_cuda_version is None
+    assert recorded_errors == ["replace", "replace", "replace"]
+
+
+def test_collect_local_non_utf8_output_and_empty_executable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hardware, "collect_local", lambda: (_ for _ in ()).throw(RuntimeError()))
+    monkeypatch.setattr(runtime_plan.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(runtime_plan, "DOCKERENV_PATH", tmp_path / "missing-dockerenv")
+    monkeypatch.setattr(runtime_plan, "CONTAINERENV_PATH", tmp_path / "missing-containerenv")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(
+        runtime_plan,
+        "_TORCH_PROBE_CODE",
+        "import sys; sys.stdout.buffer.write(b'\\xff\\xfe')",
+    )
+
+    env = collect_local_environment()
+    assert env.torch_version is None
+    assert env.torch_cuda_version is None
+
+    monkeypatch.setattr(runtime_plan.sys, "executable", "")
+    monkeypatch.setattr(
+        runtime_plan.subprocess,
+        "run",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("should not run")),
+    )
+    empty_exe_env = collect_local_environment()
+    assert empty_exe_env.python_executable is None
+    assert empty_exe_env.torch_version is None
+    assert empty_exe_env.torch_cuda_version is None
 
 
 def test_runtime_plan_architectural_constraints() -> None:
