@@ -6430,3 +6430,152 @@ button.cloud-m3a-badge {
     max-width: none;
   }
 }
+
+/* ---- M3-B 动态运行方案卡片（TargetsPanel，仅主题令牌）---- */
+
+.cloud-m3b-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.cloud-m3b-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cloud-m3b-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.cloud-m3b-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cloud-m3b-select {
+  min-width: 140px;
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  transition: border-color 0.2s ease;
+}
+
+.cloud-m3b-select:focus {
+  border-color: var(--accent);
+}
+
+.cloud-m3b-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cloud-m3b-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.cloud-m3b-badge-ok {
+  background: var(--ok-weak);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+.cloud-m3b-badge-warn {
+  background: var(--warn-weak);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+}
+
+.cloud-m3b-badge-muted {
+  background: var(--panel-2);
+  color: var(--muted);
+  border-color: var(--line-strong);
+}
+
+.cloud-m3b-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-2) var(--space-4);
+}
+
+.cloud-m3b-bootstrap {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius);
+  background: var(--warn-weak);
+  color: var(--text);
+  padding: var(--space-3) var(--space-4);
+}
+
+.cloud-m3b-bootstrap svg {
+  color: var(--warn);
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.cloud-m3b-error {
+  border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
+  border-left: 3px solid var(--bad);
+  border-radius: var(--radius);
+  background: var(--bad-weak);
+  color: var(--bad);
+  padding: var(--space-3) var(--space-4);
+  margin: 0;
+}
+
+.cloud-m3b-empty {
+  margin: 0;
+}
+
+.cloud-m3b-reasons {
+  margin: 0;
+  padding-left: var(--space-5);
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+@media (max-width: 720px) {
+  .cloud-m3b-head,
+  .cloud-m3b-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cloud-m3b-select {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .cloud-m3b-grid {
+    grid-template-columns: 1fr;
+  }
+}

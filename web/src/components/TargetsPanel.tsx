@@ -5,12 +5,14 @@ import {
   addTarget,
   bootstrapTargetKey,
   deployTarget,
+  fetchTargetRuntimePlan,
   fetchTargetStatus,
   fetchTargetsOverview,
   parseTargetSshCommand,
   removeTarget,
   testTarget,
   type DeployResult,
+  type RuntimePlanResponse,
   type Target,
   type TargetProbe,
   type TargetStatus,
@@ -25,6 +27,13 @@ import {
   validateAlias,
   validatePort,
 } from "../lib/m3a_helpers";
+import {
+  formatCudaWheelSummary,
+  formatExecutionModeBadge,
+  formatPlanReasons,
+  planBadgeTone,
+  shouldShowBootstrapNotice,
+} from "../lib/m3b_helpers";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
@@ -50,7 +59,7 @@ type TargetFormState = {
   key: string;
 };
 
-type FailureSource = "test" | "bootstrap" | "status" | "deploy";
+type FailureSource = "test" | "bootstrap" | "status" | "deploy" | "runtime-plan";
 
 type HostKeyAlertState = {
   alias: string;
@@ -118,12 +127,26 @@ type WizardState = {
   setBootstrap: Dispatch<SetStateAction<BootstrapState>>;
 };
 
+type RuntimePlanState = {
+  runtimePlanByAlias: Record<string, RuntimePlanResponse>;
+  runtimePlanErrorByAlias: Record<string, string>;
+  runtimePlanBusyAlias: string | null;
+  selectedRuntimeAlias: string | null;
+  nextReqIdRef: { current: number };
+  activeReqRef: { current: Record<string, number> };
+  setRuntimePlanByAlias: Dispatch<SetStateAction<Record<string, RuntimePlanResponse>>>;
+  setRuntimePlanErrorByAlias: Dispatch<SetStateAction<Record<string, string>>>;
+  setRuntimePlanBusyAlias: Dispatch<SetStateAction<string | null>>;
+  setSelectedRuntimeAlias: Dispatch<SetStateAction<string | null>>;
+};
+
 type ActionCtx = {
   token: string;
   onTargetsChanged: () => void | Promise<void>;
   onAuthError?: (error: unknown) => void;
   core: CoreState;
   wizard: WizardState;
+  runtimePlan: RuntimePlanState;
 };
 
 const EMPTY_OVERVIEW: TargetsOverview = { targets: [], count: 0, localBuild: null };
@@ -308,6 +331,40 @@ async function runAddTarget(ctx: ActionCtx): Promise<void> {
   }
 }
 
+async function runProbeRuntimePlan(ctx: ActionCtx, alias: string): Promise<void> {
+  const reqId = ctx.runtimePlan.nextReqIdRef.current + 1;
+  ctx.runtimePlan.nextReqIdRef.current = reqId;
+  ctx.runtimePlan.activeReqRef.current[alias] = reqId;
+  ctx.runtimePlan.setRuntimePlanBusyAlias(alias);
+  ctx.runtimePlan.setRuntimePlanErrorByAlias((prev) => omitAliasKey(prev, alias));
+  try {
+    const response = await fetchTargetRuntimePlan(ctx.token, alias);
+    if (ctx.runtimePlan.activeReqRef.current[alias] !== reqId) return;
+    ctx.runtimePlan.setRuntimePlanByAlias((prev) => ({ ...prev, [alias]: response }));
+  } catch (caught) {
+    if (ctx.runtimePlan.activeReqRef.current[alias] !== reqId) return;
+    if (caught instanceof ApiError && caught.status === 401) {
+      ctx.onAuthError?.(caught);
+      return;
+    }
+    const classified = classifyTargetFailure(caught);
+    if (
+      classified.kind === "host_key_unconfirmed" ||
+      classified.kind === "host_key_mismatch"
+    ) {
+      handleTargetError(ctx, caught, alias, "runtime-plan");
+      return;
+    }
+    const text = classified.hint ? `${classified.detail}（${classified.hint}）` : classified.detail;
+    ctx.runtimePlan.setRuntimePlanErrorByAlias((prev) => ({ ...prev, [alias]: text }));
+  } finally {
+    if (ctx.runtimePlan.activeReqRef.current[alias] === reqId) {
+      delete ctx.runtimePlan.activeReqRef.current[alias];
+      ctx.runtimePlan.setRuntimePlanBusyAlias((prev) => (prev === alias ? null : prev));
+    }
+  }
+}
+
 async function runTestTarget(ctx: ActionCtx, alias: string, acceptNew: boolean): Promise<void> {
   ctx.core.setBusy(`test:${alias}`);
   ctx.core.setBanner(null);
@@ -315,6 +372,7 @@ async function runTestTarget(ctx: ActionCtx, alias: string, acceptNew: boolean):
   try {
     const probe = await testTarget(ctx.token, alias, acceptNew);
     ctx.core.setProbe(probe);
+    ctx.runtimePlan.setSelectedRuntimeAlias(alias);
     if (acceptNew) {
       ctx.wizard.setConfirmedAliases((prev) => ({ ...prev, [alias]: true }));
     }
@@ -322,6 +380,7 @@ async function runTestTarget(ctx: ActionCtx, alias: string, acceptNew: boolean):
     await ctx.onTargetsChanged();
     if (refreshed) {
       ctx.core.setBanner({ kind: "ok", text: `${alias} 探测完成，硬件与容器状态已刷新。` });
+      void runProbeRuntimePlan(ctx, alias);
     }
   } catch (caught) {
     handleTargetError(ctx, caught, alias, "test");
@@ -389,9 +448,12 @@ async function runRemoveTarget(ctx: ActionCtx, alias: string): Promise<void> {
   ctx.core.setBanner(null);
   try {
     await removeTarget(ctx.token, alias);
+    delete ctx.runtimePlan.activeReqRef.current[alias];
     ctx.wizard.setConfirmRemoveAlias(null);
     ctx.wizard.setConfirmedAliases((prev) => omitAliasKey(prev, alias));
     ctx.core.setStatusByAlias((prev) => omitAliasKey(prev, alias));
+    ctx.runtimePlan.setRuntimePlanByAlias((prev) => omitAliasKey(prev, alias));
+    ctx.runtimePlan.setRuntimePlanErrorByAlias((prev) => omitAliasKey(prev, alias));
     ctx.wizard.setHostKeyAlert((prev) => (prev?.alias === alias ? null : prev));
     ctx.wizard.setDeployConfirm((prev) => (prev?.alias === alias ? null : prev));
     if (ctx.wizard.bootstrap.alias === alias) {
@@ -399,6 +461,12 @@ async function runRemoveTarget(ctx: ActionCtx, alias: string): Promise<void> {
     }
     if (ctx.core.selectedStatusAlias === alias) ctx.core.setSelectedStatusAlias(null);
     if (ctx.core.probe?.alias === alias) ctx.core.setProbe(null);
+    if (ctx.runtimePlan.selectedRuntimeAlias === alias) {
+      ctx.runtimePlan.setSelectedRuntimeAlias(null);
+    }
+    if (ctx.runtimePlan.runtimePlanBusyAlias === alias) {
+      ctx.runtimePlan.setRuntimePlanBusyAlias(null);
+    }
     const refreshed = await runLoadOverview(ctx, true);
     await ctx.onTargetsChanged();
     if (refreshed) {
@@ -520,6 +588,27 @@ function useTargetsWizardState(): WizardState {
     setConfirmRemoveAlias,
     setConfirmedAliases,
     setBootstrap,
+  };
+}
+
+function useTargetsRuntimePlanState(): RuntimePlanState {
+  const [runtimePlanByAlias, setRuntimePlanByAlias] = useState<Record<string, RuntimePlanResponse>>({});
+  const [runtimePlanErrorByAlias, setRuntimePlanErrorByAlias] = useState<Record<string, string>>({});
+  const [runtimePlanBusyAlias, setRuntimePlanBusyAlias] = useState<string | null>(null);
+  const [selectedRuntimeAlias, setSelectedRuntimeAlias] = useState<string | null>(null);
+  const nextReqIdRef = useRef(0);
+  const activeReqRef = useRef<Record<string, number>>({});
+  return {
+    runtimePlanByAlias,
+    runtimePlanErrorByAlias,
+    runtimePlanBusyAlias,
+    selectedRuntimeAlias,
+    nextReqIdRef,
+    activeReqRef,
+    setRuntimePlanByAlias,
+    setRuntimePlanErrorByAlias,
+    setRuntimePlanBusyAlias,
+    setSelectedRuntimeAlias,
   };
 }
 
@@ -928,6 +1017,132 @@ function ProbeReadinessCard({ probe }: { probe: TargetProbe }) {
   );
 }
 
+function formatRuntimeEnvSummary(response: RuntimePlanResponse): string {
+  const { environment } = response;
+  const parts: string[] = [environment.os_name || "未知", environment.arch];
+  if (environment.cuda_max_version) parts.push(`CUDA ${environment.cuda_max_version}`);
+  if (environment.gpu_name) parts.push(environment.gpu_name);
+  return parts.join(" · ");
+}
+
+function runtimeBadgeClass(plan: RuntimePlanResponse["plan"]): string {
+  const tone = planBadgeTone(plan);
+  if (tone === "ok") return "cloud-m3b-badge cloud-m3b-badge-ok";
+  if (tone === "warn") return "cloud-m3b-badge cloud-m3b-badge-warn";
+  return "cloud-m3b-badge cloud-m3b-badge-muted";
+}
+
+function resolveActiveRuntimeAlias(ctx: ActionCtx): string | null {
+  const { targets } = ctx.core.overview;
+  const { selectedRuntimeAlias } = ctx.runtimePlan;
+  if (selectedRuntimeAlias && targets.some((item) => item.alias === selectedRuntimeAlias)) {
+    return selectedRuntimeAlias;
+  }
+  if (ctx.core.probe && targets.some((item) => item.alias === ctx.core.probe?.alias)) {
+    return ctx.core.probe.alias;
+  }
+  if (
+    ctx.core.selectedStatusAlias &&
+    targets.some((item) => item.alias === ctx.core.selectedStatusAlias)
+  ) {
+    return ctx.core.selectedStatusAlias;
+  }
+  return targets[0]?.alias ?? null;
+}
+
+function RuntimePlanDetails({ response }: { response: RuntimePlanResponse }) {
+  const { plan } = response;
+  const reasons = formatPlanReasons(plan.reasons);
+  const showBootstrap = shouldShowBootstrapNotice(plan);
+  return (
+    <>
+      <div className="cloud-m3b-summary">
+        <span className={runtimeBadgeClass(plan)}>{formatExecutionModeBadge(plan)}</span>
+        {plan.fallback_used ? (
+          <span className="cloud-m3b-badge cloud-m3b-badge-warn">已回退</span>
+        ) : null}
+      </div>
+      <div className="cloud-m3b-grid small">
+        {plan.mode === "container" ? (
+          <div><span className="muted">运行镜像：</span><span className="mono">{plan.image ?? "未指定"}</span></div>
+        ) : (
+          <div><span className="muted">Python 解释器：</span><span className="mono">{plan.python_executable ?? "未知"}</span></div>
+        )}
+        <div><span className="muted">CUDA / PyTorch：</span><span className="mono">{formatCudaWheelSummary(plan.cuda_wheel)}</span></div>
+        <div><span className="muted">目标环境：</span><span className="mono">{formatRuntimeEnvSummary(response)}</span></div>
+      </div>
+      {showBootstrap ? (
+        <div className="cloud-m3b-bootstrap notice" role="status">
+          <AlertTriangleIcon size={15} />
+          <span className="small">
+            首次运行将在目标机自动创建托管隔离 venv（<code className="mono">.ftflow/venv</code>）并按驱动 CUDA 安装匹配 PyTorch wheel，预计需要数分钟。
+          </span>
+        </div>
+      ) : null}
+      {reasons.length > 0 ? (
+        <ul className="cloud-m3b-reasons small">
+          {reasons.map((item, idx) => <li key={`${idx}-${item}`}>{item}</li>)}
+        </ul>
+      ) : null}
+    </>
+  );
+}
+
+type RuntimePlanCardProps = {
+  targets: Target[];
+  activeAlias: string;
+  response: RuntimePlanResponse | null;
+  error: string | null;
+  busy: boolean;
+  disabled: boolean;
+  onSelectAlias: (alias: string) => void;
+  onProbe: () => void;
+};
+
+function RuntimePlanCard(props: RuntimePlanCardProps) {
+  const { targets, activeAlias, response, error, busy, disabled } = props;
+  return (
+    <section className="card cloud-m3b-card">
+      <div className="cloud-m3b-head">
+        <h3 className="cloud-m3b-title">
+          <ServerIcon size={16} />
+          <span>动态运行方案</span>
+        </h3>
+        <div className="cloud-m3b-controls">
+          {targets.length > 1 ? (
+            <select
+              className="cloud-m3b-select"
+              aria-label="选择运行方案目标"
+              value={activeAlias}
+              onChange={(e) => props.onSelectAlias(e.target.value)}
+              disabled={disabled}
+            >
+              {targets.map((item) => (
+                <option key={item.alias} value={item.alias}>{item.alias}</option>
+              ))}
+            </select>
+          ) : (
+            <span className="cloud-m3b-badge cloud-m3b-badge-muted mono">{activeAlias}</span>
+          )}
+          <button type="button" onClick={props.onProbe} disabled={disabled}>
+            {busy ? "探测中…" : "探测运行方案"}
+          </button>
+        </div>
+      </div>
+      {error ? (
+        <div className="cloud-m3b-error notice error small" role="alert">{error}</div>
+      ) : null}
+      {response ? (
+        <RuntimePlanDetails response={response} />
+      ) : !error ? (
+        <p className="muted small cloud-m3b-empty">
+          尚未探测 {activeAlias} 的运行方案，点击“探测运行方案”或在表格中点击“测试”自动获取。
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
 function AgentStatusCard({
   status,
   busy,
@@ -1116,6 +1331,11 @@ function resetTokenScopedState(ctx: ActionCtx): void {
   ctx.wizard.setDeployConfirm(null);
   ctx.wizard.setBootstrap(emptyBootstrap(null));
   ctx.wizard.setConfirmRemoveAlias(null);
+  ctx.runtimePlan.activeReqRef.current = {};
+  ctx.runtimePlan.setRuntimePlanByAlias({});
+  ctx.runtimePlan.setRuntimePlanErrorByAlias({});
+  ctx.runtimePlan.setRuntimePlanBusyAlias(null);
+  ctx.runtimePlan.setSelectedRuntimeAlias(null);
 }
 
 function useInitialTargetsLoad(ctx: ActionCtx): void {
@@ -1141,17 +1361,59 @@ function useInitialTargetsLoad(ctx: ActionCtx): void {
   }, [ctx.token]);
 }
 
-export function TargetsPanel({ token, onTargetsChanged, onAuthError }: TargetsPanelProps) {
-  const core = useTargetsCoreState();
-  const wizard = useTargetsWizardState();
-  const ctx: ActionCtx = { token, onTargetsChanged, onAuthError, core, wizard };
-  useInitialTargetsLoad(ctx);
+function TargetsDetailSection({ ctx, anyBusy }: { ctx: ActionCtx; anyBusy: boolean }) {
+  const { core, wizard, runtimePlan } = ctx;
   const bootstrapTarget = wizard.bootstrap.alias
     ? core.overview.targets.find((item) => item.alias === wizard.bootstrap.alias) ?? null
     : null;
   const activeStatus = core.selectedStatusAlias
     ? core.statusByAlias[core.selectedStatusAlias] ?? null
     : null;
+  const activeRuntimeAlias = resolveActiveRuntimeAlias(ctx);
+  const runtimeBusy = activeRuntimeAlias !== null && runtimePlan.runtimePlanBusyAlias === activeRuntimeAlias;
+  return (
+    <>
+      {bootstrapTarget ? (
+        <BootstrapKeyCard
+          target={bootstrapTarget}
+          bootstrap={wizard.bootstrap}
+          fingerprintConfirmed={Boolean(wizard.confirmedAliases[bootstrapTarget.alias])}
+          busy={anyBusy}
+          onUpdate={(next) => wizard.setBootstrap((prev) => ({ ...prev, ...next }))}
+          onSubmit={() => void runBootstrapKey(ctx, bootstrapTarget)}
+          onClose={() => wizard.setBootstrap(emptyBootstrap(null))}
+        />
+      ) : null}
+      {core.probe ? <ProbeReadinessCard probe={core.probe} /> : null}
+      {activeRuntimeAlias ? (
+        <RuntimePlanCard
+          targets={core.overview.targets}
+          activeAlias={activeRuntimeAlias}
+          response={runtimePlan.runtimePlanByAlias[activeRuntimeAlias] ?? null}
+          error={runtimePlan.runtimePlanErrorByAlias[activeRuntimeAlias] ?? null}
+          busy={runtimeBusy}
+          disabled={anyBusy || runtimeBusy}
+          onSelectAlias={(alias) => runtimePlan.setSelectedRuntimeAlias(alias)}
+          onProbe={() => void runProbeRuntimePlan(ctx, activeRuntimeAlias)}
+        />
+      ) : null}
+      {activeStatus ? (
+        <AgentStatusCard
+          status={activeStatus}
+          busy={anyBusy}
+          onUpgrade={() => void runDeployTarget(ctx, activeStatus.alias, false)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+export function TargetsPanel({ token, onTargetsChanged, onAuthError }: TargetsPanelProps) {
+  const core = useTargetsCoreState();
+  const wizard = useTargetsWizardState();
+  const runtimePlan = useTargetsRuntimePlanState();
+  const ctx: ActionCtx = { token, onTargetsChanged, onAuthError, core, wizard, runtimePlan };
+  useInitialTargetsLoad(ctx);
   const anyBusy = core.busy !== null;
   return (
     <div className="cloud-m3a-panel">
@@ -1167,25 +1429,7 @@ export function TargetsPanel({ token, onTargetsChanged, onAuthError }: TargetsPa
         onSubmit={() => void runAddTarget(ctx)}
       />
       <TargetsFeedback ctx={ctx} />
-      {bootstrapTarget ? (
-        <BootstrapKeyCard
-          target={bootstrapTarget}
-          bootstrap={wizard.bootstrap}
-          fingerprintConfirmed={Boolean(wizard.confirmedAliases[bootstrapTarget.alias])}
-          busy={anyBusy}
-          onUpdate={(next) => wizard.setBootstrap((prev) => ({ ...prev, ...next }))}
-          onSubmit={() => void runBootstrapKey(ctx, bootstrapTarget)}
-          onClose={() => wizard.setBootstrap(emptyBootstrap(null))}
-        />
-      ) : null}
-      {core.probe ? <ProbeReadinessCard probe={core.probe} /> : null}
-      {activeStatus ? (
-        <AgentStatusCard
-          status={activeStatus}
-          busy={anyBusy}
-          onUpgrade={() => void runDeployTarget(ctx, activeStatus.alias, false)}
-        />
-      ) : null}
+      <TargetsDetailSection ctx={ctx} anyBusy={anyBusy} />
       <TargetTable ctx={ctx} />
     </div>
   );

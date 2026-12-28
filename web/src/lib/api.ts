@@ -11,6 +11,7 @@ import type {
   DeepLinkView,
 } from "./m2c_helpers";
 import type { TargetHardwareLike } from "./m3a_helpers";
+import type { CudaWheelLike, ExecutionMode, ExecutionPlanLike, RuntimeEngine } from "./m3b_helpers";
 
 export type { ChatCardSpec, DeepLinkSpec };
 
@@ -2382,6 +2383,182 @@ export async function deployTarget(
     port: readNumber(obj, "port"),
     unit: readString(obj, "unit"),
   };
+}
+
+// ---------------------------------------------------------------- 动态运行方案（M3-B，ADR-0033）
+
+export type TargetEnvironment = {
+  os_name: string;
+  arch: string;
+  accelerator: "cuda" | "mps" | "cpu";
+  driver_version: string | null;
+  cuda_max_version: string | null;
+  gpu_name: string | null;
+  gpu_count: number;
+  compute_capability: number | null;
+  uid_gid: string | null;
+  podman_available: boolean;
+  podman_working: boolean;
+  docker_available: boolean;
+  docker_working: boolean;
+  in_container_instance: boolean;
+  python_executable: string | null;
+  python_version: string | null;
+  torch_version: string | null;
+  torch_cuda_version: string | null;
+  engine_cli_present: boolean;
+  managed_venv_exists: boolean;
+  managed_venv_python: string | null;
+  disk_free_gb: number | null;
+  source: "local" | "remote";
+};
+
+export type CudaWheelSpec = CudaWheelLike & {
+  cuda_tag: string;
+  torch_version: string;
+  torch_index_url: string;
+  install_flash_attn: boolean;
+  attention_backend: "sdpa" | "flash_attn";
+};
+
+export type ExecutionPlan = ExecutionPlanLike & {
+  mode: ExecutionMode;
+  engine: RuntimeEngine | null;
+  image: string | null;
+  build_args: Record<string, string>;
+  cuda_wheel: CudaWheelSpec | null;
+  python_executable: string | null;
+  needs_venv_bootstrap: boolean;
+  fallback_used: boolean;
+  reasons: string[];
+};
+
+export type RuntimePlanResponse = {
+  environment: TargetEnvironment;
+  plan: ExecutionPlan;
+};
+
+function parseExecutionMode(value: unknown): ExecutionMode | null {
+  if (value === "container" || value === "managed_venv" || value === "host") return value;
+  return null;
+}
+
+function parseRuntimeEngine(value: unknown): RuntimeEngine | null {
+  if (value === "podman" || value === "docker") return value;
+  return null;
+}
+
+function parseAccelerator(value: unknown): "cuda" | "mps" | "cpu" {
+  if (value === "cuda" || value === "mps") return value;
+  return "cpu";
+}
+
+function parseStringRecord(value: unknown): Record<string, string> {
+  const obj = asObject(value);
+  if (!obj) return {};
+  const result: Record<string, string> = {};
+  for (const [key, item] of Object.entries(obj)) {
+    if (typeof item === "string") result[key] = item;
+  }
+  return result;
+}
+
+function parseCudaWheelSpec(value: unknown): CudaWheelSpec | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const cudaTag = readString(obj, "cuda_tag");
+  const torchVersion = readString(obj, "torch_version");
+  if (!cudaTag || !torchVersion) return null;
+  return {
+    cuda_tag: cudaTag,
+    torch_version: torchVersion,
+    torch_index_url: readString(obj, "torch_index_url") ?? "",
+    install_flash_attn: obj.install_flash_attn === true,
+    attention_backend: obj.attention_backend === "flash_attn" ? "flash_attn" : "sdpa",
+  };
+}
+
+function parseTargetEnvironment(value: unknown): TargetEnvironment | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  return {
+    os_name: readString(obj, "os_name") ?? "",
+    arch: readString(obj, "arch") ?? "unknown",
+    accelerator: parseAccelerator(obj.accelerator),
+    driver_version: readString(obj, "driver_version"),
+    cuda_max_version: readString(obj, "cuda_max_version"),
+    gpu_name: readString(obj, "gpu_name"),
+    gpu_count: readNumber(obj, "gpu_count") ?? 0,
+    compute_capability: readNumber(obj, "compute_capability"),
+    uid_gid: readString(obj, "uid_gid"),
+    podman_available: obj.podman_available === true,
+    podman_working: obj.podman_working === true,
+    docker_available: obj.docker_available === true,
+    docker_working: obj.docker_working === true,
+    in_container_instance: obj.in_container_instance === true,
+    python_executable: readString(obj, "python_executable"),
+    python_version: readString(obj, "python_version"),
+    torch_version: readString(obj, "torch_version"),
+    torch_cuda_version: readString(obj, "torch_cuda_version"),
+    engine_cli_present: obj.engine_cli_present === true,
+    managed_venv_exists: obj.managed_venv_exists === true,
+    managed_venv_python: readString(obj, "managed_venv_python"),
+    disk_free_gb: readNumber(obj, "disk_free_gb"),
+    source: obj.source === "remote" ? "remote" : "local",
+  };
+}
+
+function parseExecutionPlan(value: unknown): ExecutionPlan | null {
+  const obj = asObject(value);
+  if (!obj) return null;
+  const mode = parseExecutionMode(obj.mode);
+  if (!mode) return null;
+  const reasons = readArray(obj, "reasons").filter((item): item is string => typeof item === "string");
+  return {
+    mode,
+    engine: parseRuntimeEngine(obj.engine),
+    image: readString(obj, "image"),
+    build_args: parseStringRecord(obj.build_args),
+    cuda_wheel: parseCudaWheelSpec(obj.cuda_wheel),
+    python_executable: readString(obj, "python_executable"),
+    needs_venv_bootstrap: obj.needs_venv_bootstrap === true,
+    fallback_used: obj.fallback_used === true,
+    reasons,
+  };
+}
+
+function parseRuntimePlanResponse(value: unknown): RuntimePlanResponse {
+  const obj = asObject(value);
+  const environment = obj ? parseTargetEnvironment(obj.environment) : null;
+  const plan = obj ? parseExecutionPlan(obj.plan) : null;
+  if (!environment || !plan) {
+    throw new Error("运行方案响应不合法");
+  }
+  return { environment, plan };
+}
+
+function runtimePlanQuery(project?: string | null): string {
+  const trimmed = typeof project === "string" ? project.trim() : "";
+  return trimmed ? `?project=${encodeURIComponent(trimmed)}` : "";
+}
+
+export async function fetchTargetRuntimePlan(
+  token: string,
+  alias: string,
+  project?: string | null,
+): Promise<RuntimePlanResponse> {
+  const path = `/targets/${encodeURIComponent(alias)}/runtime-plan${runtimePlanQuery(project)}`;
+  const body = await getJson(path, token);
+  return parseRuntimePlanResponse(body);
+}
+
+export async function fetchLocalRuntimePlan(
+  token: string,
+  project?: string | null,
+): Promise<RuntimePlanResponse> {
+  const path = `/runtime/plan${runtimePlanQuery(project)}`;
+  const body = await getJson(path, token);
+  return parseRuntimePlanResponse(body);
 }
 
 // ---------------------------------------------------------------- 会话域（chat，T-M1-17/18）
