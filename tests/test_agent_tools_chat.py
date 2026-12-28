@@ -15,16 +15,21 @@ from typing import Any
 import pytest
 import yaml
 
+from ftflow.agent import planner
 from ftflow.agent.tools import (
     EXEC_LIST_TARGETS,
     EXEC_PREFLIGHT_REMOTE,
+    EXEC_RUNTIME_PLAN,
     EXEC_START_DETACHED,
+    EXECUTOR_KEYS,
     TOOL_CODE_GENERATE,
     TOOL_EVAL_RUN,
     TOOL_JOB_LOGS,
     TOOL_JOB_STATUS,
     TOOL_MODEL_EXPORT,
     TOOL_PLAYGROUND_STATUS,
+    TOOL_REGISTRY,
+    TOOL_RUNTIME_PLAN,
     TOOL_SELECTOR_RECOMMEND,
     TOOL_SPEC_VALIDATE,
     TOOL_TARGET_LIST,
@@ -44,6 +49,7 @@ from ftflow.core import (
     llama_cpp,
     model_export,
     runner,
+    runtime_plan,
     selector,
 )
 from ftflow.core import workspace as ws_module
@@ -1370,3 +1376,141 @@ def test_eval_run_params_max_new_tokens_strict_int() -> None:
             TOOL_EVAL_RUN,
             {"project": "demo", "max_new_tokens": "256", "idempotency_key": "k-str"},
         )
+
+
+def _write_rt_project(
+    workspace: Path, name: str, runtime_cfg: dict[str, object] | None = None
+) -> Path:
+    proj_dir = workspace / "projects" / name
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    spec_data = _mapping()
+    spec_data["metadata"] = {"name": name}
+    if runtime_cfg is not None:
+        spec_data["runtime"] = runtime_cfg
+    (proj_dir / "project.yaml").write_text(yaml.safe_dump(spec_data), encoding="utf-8")
+    return proj_dir
+
+
+def test_runtime_plan_registration_params_and_layering(workspace: Path) -> None:
+    assert TOOL_REGISTRY[TOOL_RUNTIME_PLAN].tier == "L1"
+    assert EXEC_RUNTIME_PLAN in EXECUTOR_KEYS
+    assert EXEC_RUNTIME_PLAN not in planner.Executors(root=workspace).as_mapping()
+    sentinel = lambda *_a: {"environment": {}, "plan": {}}  # noqa: E731
+    assert (
+        planner.Executors(root=workspace, runtime_plan=sentinel).as_mapping()[EXEC_RUNTIME_PLAN]
+        is sentinel
+    )
+
+    with pytest.raises(ToolParamError):
+        run_tool(TOOL_RUNTIME_PLAN, {"target": "local", "extra": 1})
+    for bad_alias in ("_bad", "-bad", ".bad", "../x", "a..b", "a/b", "a" * 33, "bad\n"):
+        with pytest.raises(ToolParamError):
+            run_tool(TOOL_RUNTIME_PLAN, {"target": bad_alias})
+
+    tools_src = (Path(__file__).resolve().parents[1] / "src/ftflow/agent/tools.py").read_text(
+        encoding="utf-8"
+    )
+    tree = ast.parse(tools_src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            assert all(
+                not a.name.startswith(("ftflow.deploy", "ftflow.supervisor")) for a in node.names
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert not node.module.startswith(("ftflow.deploy", "ftflow.supervisor"))
+
+
+def test_runtime_plan_local_default_gpu_image_explicit_and_scrub(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_rt_project(workspace, "default-proj")
+    _write_rt_project(workspace, "custom-proj", {"image": "custom/train:9.9"})
+    env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="13.0",
+        gpu_count=1,
+        podman_available=True,
+        podman_working=True,
+        python_executable=f"{workspace}/bin/python",
+        managed_venv_python=f"{workspace}/.ftflow/venv/bin/python",
+        source="local",
+    )
+    monkeypatch.setattr(runtime_plan, "collect_local_environment", lambda: env)
+
+    plain = run_tool(TOOL_RUNTIME_PLAN, {}, executors={"root": workspace})
+    assert plain["target"] == "local"
+    assert plain["plan"]["image"] == "ftflow-train-gpu:0.1"
+    assert str(workspace) not in json.dumps(plain)
+
+    default_res = run_tool(
+        TOOL_RUNTIME_PLAN, {"project": "default-proj"}, executors={"root": workspace}
+    )
+    assert default_res["plan"]["image"] == "ftflow-train-gpu:0.1"
+
+    custom_res = run_tool(
+        TOOL_RUNTIME_PLAN, {"project": "custom-proj"}, executors={"root": workspace}
+    )
+    assert custom_res["plan"]["image"] == "custom/train:9.9"
+
+    with pytest.raises(FtwError) as no_root:
+        run_tool(TOOL_RUNTIME_PLAN, {"project": "default-proj"})
+    assert no_root.value.code == EXIT_CONFIG
+
+    with pytest.raises(FtwError) as missing_proj:
+        run_tool(TOOL_RUNTIME_PLAN, {"project": "missing"}, executors={"root": workspace})
+    assert missing_proj.value.code == EXIT_CONFIG
+
+
+def test_runtime_plan_remote_executor_missing_and_recursive_scrub(
+    workspace: Path, demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.cli import main as cli_main
+    from ftflow.deploy import remote as remote_mod
+
+    with pytest.raises(FtwError) as missing_exec:
+        run_tool(TOOL_RUNTIME_PLAN, {"target": "gpu1"}, executors={"root": workspace})
+    assert missing_exec.value.code == EXIT_CONFIG
+
+    calls: list[tuple[Path, str, str | None]] = []
+
+    def fake_exec(ws_root: Path, target: str, project: str | None) -> dict[str, Any]:
+        calls.append((ws_root, target, project))
+        return {
+            "environment": {"python_executable": f"{workspace}/opt/py"},
+            "plan": {"mode": "container", "reasons": [f"hint={workspace}/cfg"]},
+        }
+
+    result = run_tool(
+        TOOL_RUNTIME_PLAN,
+        {"target": "gpu1", "project": "demo"},
+        executors={"root": workspace, EXEC_RUNTIME_PLAN: fake_exec},
+    )
+    assert calls == [(workspace, "gpu1", "demo")]
+    assert result["target"] == "gpu1"
+    assert str(workspace) not in json.dumps(result)
+
+    _write_rt_project(workspace, "cli-proj")
+    order: list[str] = []
+    monkeypatch.setattr(
+        remote_mod,
+        "ensure_host_key",
+        lambda _r, _a, accept_new=False: order.append(f"ensure:{accept_new}") or "SHA256:x",
+    )
+    monkeypatch.setattr(
+        remote_mod,
+        "probe_environment",
+        lambda _r, _a: order.append("probe")
+        or runtime_plan.TargetEnvironment(
+            os_name="Linux",
+            accelerator="cuda",
+            cuda_max_version="13.0",
+            gpu_count=1,
+            podman_working=True,
+            source="remote",
+        ),
+    )
+    cli_res = cli_main._runtime_plan_adapter(workspace, "gpu1", "cli-proj")
+    assert order == ["ensure:False", "probe"]
+    assert cli_res["plan"]["image"] == "ftflow-train-gpu:0.1"

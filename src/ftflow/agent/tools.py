@@ -27,6 +27,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import tempfile
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -36,7 +37,15 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field, StrictBool, StrictInt, StringConstraints, ValidationError
+from pydantic import (
+    BaseModel,
+    Field,
+    StrictBool,
+    StrictInt,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
 
 from ftflow.agent import apply as apply_module
 from ftflow.agent import code_proposals as code_proposals_module
@@ -57,6 +66,7 @@ from ftflow.core import (
     paths,
     profile,
     runner,
+    runtime_plan,
     selector,
     settings,
     spec,
@@ -101,6 +111,8 @@ TOOL_TARGET_LIST = "target.list"
 TOOL_EVAL_RUN = "eval.run"
 TOOL_MODEL_EXPORT = "model.export"
 TOOL_PLAYGROUND_STATUS = "playground.status"
+# M3-B 动态运行规划（ADR-0033 D5）
+TOOL_RUNTIME_PLAN = "runtime.plan"
 
 # --- 注入执行器的映射键（Executors dataclass 的 as_mapping 产物，T-M1-12） ------
 # agent 层不 import supervisor/deploy（分层 grep 门禁）：执行体由 api/cli
@@ -111,6 +123,7 @@ EXEC_DISPATCH_TRAIN = "dispatch_train"      # deploy.dispatch.dispatch_train
 EXEC_DISPATCH_STOP = "dispatch_stop"        # deploy.dispatch.stop_remote
 EXEC_LIST_TARGETS = "list_targets"          # deploy.remote.list_remotes（剥离 key）
 EXEC_PREFLIGHT_REMOTE = "preflight_remote"  # deploy.orchestrate.preflight_deploy
+EXEC_RUNTIME_PLAN = "runtime_plan"          # api/cli 注入的 runtime.plan 只读适配器
 EXEC_APPROVAL = "_approval"                 # run_tool 透传给条件审批工具（如 data.collect）的上下文
 EXECUTOR_KEYS: tuple[str, ...] = (
     EXEC_START_DETACHED,
@@ -119,6 +132,7 @@ EXECUTOR_KEYS: tuple[str, ...] = (
     EXEC_DISPATCH_STOP,
     EXEC_LIST_TARGETS,
     EXEC_PREFLIGHT_REMOTE,
+    EXEC_RUNTIME_PLAN,
 )
 
 # 09 §4 参数约束：CID=会话 id、NAME=工程名（复用 workspace 同一常量）、KEY=幂等键。
@@ -428,6 +442,27 @@ class PlaygroundStatusParams(BaseModel):
     model_config = {"extra": "forbid"}
 
     project: Annotated[str, StringConstraints(pattern=PROJECT_NAME)]
+
+
+_CANONICAL_TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+
+
+class RuntimePlanParams(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    target: str = "local"
+    project: Annotated[str | None, StringConstraints(pattern=PROJECT_NAME)] = None
+
+    @field_validator("target")
+    @classmethod
+    def _validate_target(cls, value: str) -> str:
+        if (
+            not _CANONICAL_TARGET_ALIAS_RE.fullmatch(value)
+            or ".." in value
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+        ):
+            raise ValueError("target 须为 'local' 或合法远端别名（1-32 位字母数字开头，禁 ..）")
+        return value
 
 
 ToolHandler = Callable[..., dict[str, Any]]  # 参数型 handler 各自收窄，注册表层放宽到 ...
@@ -2180,6 +2215,76 @@ def _playground_status(
     return {"project": params.project, "ready": bool(adapters), "adapters": adapters}
 
 
+def _scrub_recursive(root: Path | None, value: Any) -> Any:
+    """递归擦除载荷字符串中的工作区绝对路径与已知机密。"""
+    if root is None:
+        return value
+    if isinstance(value, str):
+        return scrub_workspace_text(root, value)
+    if isinstance(value, Mapping):
+        return {key: _scrub_recursive(root, item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_recursive(root, item) for item in value]
+    return value
+
+
+def _runtime_plan_options(root: Path | None, project: str | None) -> runtime_plan.PlanOptions:
+    """解析可选工程的运行规划选项；直接取 spec.runtime.image 避免遮蔽 GPU 默认镜像。"""
+    if project is None:
+        return runtime_plan.PlanOptions(requested_mode="auto")
+    workspace_root = _require_root(root, TOOL_RUNTIME_PLAN)
+    base = (workspace_root / "projects").resolve()
+    proj_dir = (base / project).resolve()
+    if not proj_dir.is_relative_to(base) or not (proj_dir / "project.yaml").is_file():
+        raise FtwError(
+            f"工程不存在或没有 project.yaml：{project}",
+            code=EXIT_CONFIG,
+            hint="先完成工程生成（ftflow new 或会话 staging 链）",
+        )
+    project_spec, _ = spec.load_project(proj_dir / "project.yaml")
+    rt = project_spec.runtime
+    requested: Literal["auto", "container", "host"] = (
+        rt.mode if "mode" in rt.model_fields_set else "auto"
+    )
+    return runtime_plan.PlanOptions(
+        requested_mode=requested,
+        preferred_engine=rt.engine,
+        image=rt.image,
+        gpu=rt.gpu,
+    )
+
+
+def _runtime_plan(
+    root: Path | None, params: RuntimePlanParams, executors: Mapping[str, Any]
+) -> dict[str, Any]:
+    """runtime.plan（L1）：只读输出环境快照与运行规划，不含 deploy/supervisor 依赖与 shell。"""
+    opts = _runtime_plan_options(root, params.project)
+    exec_fn = executors.get(EXEC_RUNTIME_PLAN)
+    if params.target == "local":
+        if exec_fn is not None:
+            result = exec_fn(_require_root(root, TOOL_RUNTIME_PLAN), "local", params.project)
+            payload: dict[str, Any] = {**result, "target": "local"}
+        else:
+            env = runtime_plan.collect_local_environment()
+            plan = runtime_plan.decide_execution_plan(env, opts)
+            payload = {
+                "target": "local",
+                "environment": env.model_dump(),
+                "plan": plan.model_dump(),
+            }
+        return {key: _scrub_recursive(root, item) for key, item in payload.items()}
+    workspace_root = _require_root(root, TOOL_RUNTIME_PLAN)
+    if exec_fn is None:
+        raise FtwError(
+            f"工具 {TOOL_RUNTIME_PLAN} 缺少远端执行器：{EXEC_RUNTIME_PLAN}",
+            code=EXIT_CONFIG,
+            hint="由 api/cli 组合根注入 runtime_plan 适配器",
+        )
+    result = exec_fn(workspace_root, params.target, params.project)
+    payload = {**result, "target": params.target}
+    return {key: _scrub_recursive(root, item) for key, item in payload.items()}
+
+
 TOOL_REGISTRY: dict[str, ToolSpec] = {
     TOOL_TASK_ANALYZE: ToolSpec(
         name=TOOL_TASK_ANALYZE, tier="L1", params_model=TaskAnalyzeParams, handler=_task_analyze
@@ -2306,5 +2411,12 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         tier="L1",
         params_model=PlaygroundStatusParams,
         handler=_playground_status,
+    ),
+    # --- M3-B 动态运行规划（ADR-0033 D5） ------------------------------------
+    TOOL_RUNTIME_PLAN: ToolSpec(
+        name=TOOL_RUNTIME_PLAN,
+        tier="L1",
+        params_model=RuntimePlanParams,
+        handler=_runtime_plan,
     ),
 }

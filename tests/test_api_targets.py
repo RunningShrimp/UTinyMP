@@ -10,16 +10,21 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
+from ftflow.agent import tools
 from ftflow.api import app as app_module
 from ftflow.api import routes_targets
 from ftflow.api.app import create_app
-from ftflow.core import hardware, jobs
+from ftflow.core import hardware, jobs, runtime_plan
 from ftflow.core.errors import (
     ERROR_APPROVAL_REQUIRED,
     ERROR_HOST_KEY_MISMATCH,
     ERROR_HOST_KEY_UNCONFIRMED,
+    EXIT_CONFIG,
+    EXIT_NO_RUNTIME,
+    EXIT_PREFLIGHT,
     FtwError,
 )
 from ftflow.core.workspace import init_workspace
@@ -767,3 +772,196 @@ def test_target_optional_idempotency_add_remove_deploy(
     assert rm_replay.json() == rm_ok.json()
     assert "job_id" not in rm_replay.json()
     assert ("target:remove:lab", "rm-1") in [(s, k) for s, k, _ in _idempotency_rows(workspace)]
+
+
+def _write_runtime_project(
+    workspace: Path, name: str, runtime_cfg: dict[str, object] | None = None
+) -> Path:
+    proj_dir = workspace / "projects" / name
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    spec_data: dict[str, object] = {
+        "apiVersion": "ftflow/v1",
+        "kind": "TrainingProject",
+        "metadata": {"name": name},
+        "data": {
+            "sources": [{"id": "raw", "type": "local", "path": "datasets/source/raw.jsonl"}],
+            "pipeline": [{"id": "inspect"}, {"id": "split", "with": {"train": 0.9}}],
+        },
+        "model": {"id": "Qwen/Qwen2.5-0.5B-Instruct", "source": "modelscope"},
+        "training": {"steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}]},
+    }
+    if runtime_cfg is not None:
+        spec_data["runtime"] = runtime_cfg
+    (proj_dir / "project.yaml").write_text(yaml.safe_dump(spec_data), encoding="utf-8")
+    return proj_dir
+
+
+def _cuda_env(
+    workspace: Path,
+    *,
+    source: str = "remote",
+    cuda: str = "13.0",
+    podman: bool = True,
+    docker: bool = False,
+) -> runtime_plan.TargetEnvironment:
+    return runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version=cuda,
+        gpu_count=1,
+        podman_available=podman,
+        podman_working=podman,
+        docker_available=docker,
+        docker_working=docker,
+        python_executable=f"{workspace}/venv/bin/python",
+        managed_venv_python=f"{workspace}/.ftflow/venv/bin/python",
+        source="remote" if source == "remote" else "local",
+    )
+
+
+def test_target_runtime_plan_order_default_gpu_image_and_explicit_image(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_runtime_project(workspace, "default-proj")
+    _write_runtime_project(
+        workspace,
+        "custom-proj",
+        {"mode": "container", "engine": "docker", "image": "custom/gpu:1.0"},
+    )
+    client = TestClient(create_app(workspace))
+    client.post("/api/targets", json={"alias": "lab", "host": "10.0.0.5"})
+    order: list[str] = []
+
+    def fake_ensure(root: Path, alias: str, accept_new: bool = False) -> str:
+        order.append(f"ensure:{accept_new}")
+        return "SHA256:x"
+
+    def fake_probe(root: Path, alias: str) -> runtime_plan.TargetEnvironment:
+        order.append("probe")
+        return _cuda_env(workspace, docker=True)
+
+    monkeypatch.setattr(app_module.remote, "ensure_host_key", fake_ensure)
+    monkeypatch.setattr(app_module.remote, "probe_environment", fake_probe)
+
+    plain = client.get("/api/targets/lab/runtime-plan")
+    assert plain.status_code == 200
+    assert order == ["ensure:False", "probe"]
+    assert plain.json()["plan"]["mode"] == "container"
+    assert plain.json()["plan"]["image"] == runtime_plan.DEFAULT_GPU_IMAGE
+    assert str(workspace) not in plain.text
+
+    default_resp = client.get("/api/targets/lab/runtime-plan?project=default-proj")
+    assert default_resp.status_code == 200
+    assert default_resp.json()["plan"]["image"] == "ftflow-train-gpu:0.1"
+
+    custom_resp = client.get("/api/targets/lab/runtime-plan?project=custom-proj")
+    assert custom_resp.status_code == 200
+    assert custom_resp.json()["plan"]["image"] == "custom/gpu:1.0"
+    assert custom_resp.json()["plan"]["engine"] == "docker"
+
+
+def test_target_runtime_plan_error_mapping(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_runtime_project(workspace, "need-container", {"mode": "container"})
+    client = TestClient(create_app(workspace))
+    client.post("/api/targets", json={"alias": "lab", "host": "10.0.0.5"})
+
+    for bad_alias in ("_bad", "-bad", ".bad", "a..b", "a" * 33):
+        resp = client.get(f"/api/targets/{bad_alias}/runtime-plan")
+        assert resp.status_code == 422, bad_alias
+
+    assert client.get("/api/targets/lab/runtime-plan?project=../escape").status_code == 404
+    assert client.get("/api/targets/lab/runtime-plan?project=missing").status_code == 404
+
+    monkeypatch.setattr(app_module.remote, "ensure_host_key", lambda *a, **k: "SHA256:x")
+    monkeypatch.setattr(
+        app_module.remote,
+        "probe_environment",
+        lambda _r, _a: (_ for _ in ()).throw(remote.RemoteNotFound("nope")),
+    )
+    assert client.get("/api/targets/lab/runtime-plan").status_code == 404
+
+    monkeypatch.setattr(
+        app_module.remote,
+        "probe_environment",
+        lambda _r, _a: (_ for _ in ()).throw(FtwError("ssh unreachable", code=13)),
+    )
+    assert client.get("/api/targets/lab/runtime-plan").status_code == 502
+
+    # 规划期 CUDA < 11.8 (code=10) 必须翻 422，不得误经 target_failure 翻成 507。
+    monkeypatch.setattr(
+        app_module.remote, "probe_environment", lambda _r, _a: _cuda_env(workspace, cuda="11.4")
+    )
+    old_cuda = client.get("/api/targets/lab/runtime-plan")
+    assert old_cuda.status_code == 422
+    assert old_cuda.json()["code"] == EXIT_PREFLIGHT
+
+    # 显式 mode=container 且无可用引擎 (EXIT_NO_RUNTIME=16) 翻 503。
+    monkeypatch.setattr(
+        app_module.remote,
+        "probe_environment",
+        lambda _r, _a: _cuda_env(workspace, podman=False, docker=False),
+    )
+    no_rt = client.get("/api/targets/lab/runtime-plan?project=need-container")
+    assert no_rt.status_code == 503
+    assert no_rt.json()["code"] == EXIT_NO_RUNTIME
+
+
+def test_local_runtime_plan_and_app_adapter_wiring(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_runtime_project(workspace, "default-proj")
+    _write_runtime_project(workspace, "custom-proj", {"image": "custom/local:2.0"})
+    app = create_app(workspace)
+    client = TestClient(app)
+    monkeypatch.setattr(
+        runtime_plan, "collect_local_environment", lambda: _cuda_env(workspace, source="local")
+    )
+
+    plain = client.get("/api/runtime/plan")
+    assert plain.status_code == 200
+    assert plain.json()["plan"]["image"] == "ftflow-train-gpu:0.1"
+    assert str(workspace) not in plain.text
+
+    proj_default = client.get("/api/runtime/plan?project=default-proj")
+    assert proj_default.status_code == 200
+    assert proj_default.json()["plan"]["image"] == "ftflow-train-gpu:0.1"
+
+    proj_custom = client.get("/api/runtime/plan?project=custom-proj")
+    assert proj_custom.status_code == 200
+    assert proj_custom.json()["plan"]["image"] == "custom/local:2.0"
+
+    assert client.get("/api/runtime/plan?project=missing").status_code == 404
+
+    adapter = app.state.ctx.executors_map[tools.EXEC_RUNTIME_PLAN]
+    assert adapter(workspace, "local", "default-proj")["plan"]["image"] == "ftflow-train-gpu:0.1"
+    assert adapter(workspace, "local", "custom-proj")["plan"]["image"] == "custom/local:2.0"
+    with pytest.raises(FtwError) as bad_proj:
+        adapter(workspace, "local", "../escape")
+    assert bad_proj.value.code == EXIT_CONFIG
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        app_module.remote,
+        "ensure_host_key",
+        lambda _r, _a, accept_new=False: order.append(f"ensure:{accept_new}") or "SHA256:x",
+    )
+    monkeypatch.setattr(
+        app_module.remote,
+        "probe_environment",
+        lambda _r, _a: order.append("probe") or _cuda_env(workspace),
+    )
+    remote_res = adapter(workspace, "lab", "default-proj")
+    assert order == ["ensure:False", "probe"]
+    assert remote_res["plan"]["image"] == "ftflow-train-gpu:0.1"
+
+    monkeypatch.setattr(
+        runtime_plan,
+        "collect_local_environment",
+        lambda: _cuda_env(workspace, source="local", cuda="11.4"),
+    )
+    old_cuda = client.get("/api/runtime/plan")
+    assert old_cuda.status_code == 422
+    assert old_cuda.json()["code"] == EXIT_PREFLIGHT

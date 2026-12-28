@@ -19,19 +19,22 @@ from ftflow.api.common import (
     TARGET_ALIAS_PATTERN,
     AppContext,
     FtwHTTPException,
+    ftw_problem_response,
     idempotency_key,
     idempotent_lookup,
     problem_body,
     problem_response,
+    project_dir,
     scrub,
     scrub_obj,
     target_failure,
 )
-from ftflow.core import hardware, jobs
+from ftflow.core import hardware, jobs, runner, runtime_plan
 from ftflow.core.errors import ERROR_APPROVAL_REQUIRED, FtwError
-from ftflow.deploy import remote
+from ftflow.deploy import dispatch, remote
 
 TARGET_USER_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$"
+_TARGET_ALIAS_RE = re.compile(TARGET_ALIAS_PATTERN)
 _TARGET_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
 MAX_HOST_CHARS = 253
 MAX_KEY_CHARS = 4096
@@ -382,10 +385,58 @@ def _register_agent_routes(router: APIRouter, root: Path) -> None:
         return _run_optional_idempotent(root, request, spec, action)
 
 
+def _plan_options_for_project(root: Path, project: str | None) -> runtime_plan.PlanOptions:
+    """解析可选工程的运行规划选项；image 保持 Spec 原值以免遮蔽默认 GPU 镜像。"""
+    if project is None:
+        return runtime_plan.PlanOptions(requested_mode="auto")
+    proj_dir = project_dir(root, project)
+    rt_settings = runner.runtime_settings(proj_dir)
+    return runtime_plan.PlanOptions(
+        requested_mode=dispatch.requested_mode(rt_settings),
+        preferred_engine=rt_settings.engine,
+        image=dispatch.explicit_image(proj_dir),
+        gpu=rt_settings.gpu,
+    )
+
+
+def _register_runtime_plan_routes(router: APIRouter, root: Path) -> None:
+    @router.get(f"{API_PREFIX}/targets/{{alias}}/runtime-plan")
+    def target_runtime_plan(
+        alias: str, request: Request, project: str | None = None
+    ) -> JSONResponse:
+        if not _TARGET_ALIAS_RE.fullmatch(alias) or ".." in alias:
+            return problem_response(request, 422, scrub(root, f"目标别名不合法：{alias}"))
+        opts = _plan_options_for_project(root, project)
+        try:
+            remote.ensure_host_key(root, alias, accept_new=False)
+            env = remote.probe_environment(root, alias)
+        except FtwError as exc:
+            return target_failure(root, request, exc)
+        # 规划期 FtwError（CUDA < 11.8 退 10 / 无容器退 16）走全局表 422/503，不误翻 507。
+        try:
+            plan = runtime_plan.decide_execution_plan(env, opts)
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        payload = {"environment": env.model_dump(), "plan": plan.model_dump()}
+        return JSONResponse(status_code=200, content=scrub_obj(root, payload))
+
+    @router.get(f"{API_PREFIX}/runtime/plan")
+    def local_runtime_plan(request: Request, project: str | None = None) -> JSONResponse:
+        opts = _plan_options_for_project(root, project)
+        env = runtime_plan.collect_local_environment()
+        try:
+            plan = runtime_plan.decide_execution_plan(env, opts)
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        payload = {"environment": env.model_dump(), "plan": plan.model_dump()}
+        return JSONResponse(status_code=200, content=scrub_obj(root, payload))
+
+
 def build_router(ctx: AppContext) -> APIRouter:
     """装配远程目标路由。"""
     router = APIRouter()
     _register_registry_routes(router, ctx.root)
     _register_probe_routes(router, ctx.root)
     _register_agent_routes(router, ctx.root)
+    _register_runtime_plan_routes(router, ctx.root)
     return router

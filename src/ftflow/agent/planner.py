@@ -64,6 +64,7 @@ from ftflow.agent.tools import (
     EXEC_DISPATCH_TRAIN,
     EXEC_LIST_TARGETS,
     EXEC_PREFLIGHT_REMOTE,
+    EXEC_RUNTIME_PLAN,
     EXEC_START_DETACHED,
     EXEC_STOP_JOB,
     TOOL_CODE_APPLY,
@@ -1767,6 +1768,7 @@ class Executors:
     dispatch_stop: DispatchStop | None = None
     list_targets: Any = None
     preflight_remote: Any = None
+    runtime_plan: Any = None
 
     def as_mapping(self) -> dict[str, Any]:
         """run_tool 的 executors 映射形状；未设的可选键不写入以保组合根 setdefault 兼容。"""
@@ -1781,6 +1783,8 @@ class Executors:
             mapping[EXEC_LIST_TARGETS] = self.list_targets
         if self.preflight_remote is not None:
             mapping[EXEC_PREFLIGHT_REMOTE] = self.preflight_remote
+        if self.runtime_plan is not None:
+            mapping[EXEC_RUNTIME_PLAN] = self.runtime_plan
         return mapping
 
 
