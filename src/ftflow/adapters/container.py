@@ -101,6 +101,10 @@ def _validate_build_arg_value(key: str, value: str) -> None:
 
 
 def validate_build_args(build_args: Mapping[str, str] | None) -> dict[str, str]:
+    if build_args is None:
+        return {}
+    if not isinstance(build_args, Mapping):
+        raise FtwError("容器 build_args 必须为映射", code=EXIT_CONFIG)
     if not build_args:
         return {}
     validated: dict[str, str] = {}
@@ -128,7 +132,7 @@ def normalize_digest(raw: str) -> str | None:
         candidate = digest_part
     else:
         candidate = cleaned
-    return candidate if _DIGEST_RE.fullmatch(candidate) else None
+    return candidate.lower() if _DIGEST_RE.fullmatch(candidate) else None
 
 
 def _engine_binary_lookup(engine: ContainerEngine) -> str:

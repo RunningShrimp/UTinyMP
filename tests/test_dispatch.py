@@ -949,3 +949,14 @@ def test_dispatch_explicit_host_mode_preserves_python3_argv(
         (project / "experiments" / "exp-001" / "remote.json").read_text(encoding="utf-8")
     )
     assert note["execution_plan"]["mode"] == "host"
+
+
+def test_requested_mode_rejects_invalid_explicit_mode() -> None:
+    from ftflow.core import runner
+    from ftflow.core.errors import EXIT_CONFIG
+
+    bad = runner.RuntimeSettings(mode="bogus", mode_explicit=True)
+    with pytest.raises(FtwError) as caught:
+        dispatch.requested_mode(bad)
+    assert caught.value.code == EXIT_CONFIG
+    assert "bogus" in caught.value.message

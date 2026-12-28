@@ -30,7 +30,7 @@ from ftflow.api.common import (
     scrub_obj,
     target_failure,
 )
-from ftflow.core import hardware, jobs, paths, runner, runtime_plan
+from ftflow.core import hardware, jobs, paths, runtime_plan
 from ftflow.core.errors import ERROR_APPROVAL_REQUIRED, FtwError
 from ftflow.deploy import dispatch, remote
 
@@ -394,13 +394,7 @@ def _plan_options_for_project(root: Path, project: str | None) -> runtime_plan.P
     except FtwError as exc:
         raise HTTPException(status_code=404, detail=f"工程不存在：{project}") from exc
     proj_dir = project_dir(root, project)
-    rt_settings = runner.runtime_settings(proj_dir)
-    return runtime_plan.PlanOptions(
-        requested_mode=dispatch.requested_mode(rt_settings),
-        preferred_engine=rt_settings.engine,
-        image=dispatch.explicit_image(proj_dir),
-        gpu=rt_settings.gpu,
-    )
+    return dispatch.plan_options_for_project(proj_dir)
 
 
 def _register_runtime_plan_routes(router: APIRouter, root: Path) -> None:

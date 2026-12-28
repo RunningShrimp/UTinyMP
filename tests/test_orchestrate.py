@@ -87,8 +87,10 @@ def test_preflight_unknown_remote_returns_checks_not_raises(
 
     assert by_code["HARDWARE"].ok is False
     assert "远程目标不存在" in by_code["HARDWARE"].message
-    assert by_code["MODEL_REACHABLE"].ok is False
-    assert "远程目标不存在" in by_code["MODEL_REACHABLE"].message
+    assert by_code["IMAGE_DIGEST"].ok is True
+    assert "n/a" in by_code["IMAGE_DIGEST"].message
+    assert by_code["MODEL_REACHABLE"].ok is True
+    assert "n/a" in by_code["MODEL_REACHABLE"].message
 
 
 def test_failed_exit_code_uses_first_failure() -> None:
@@ -390,11 +392,14 @@ def test_preflight_remote_catches_no_runtime_and_old_cuda(
 ) -> None:
     from ftflow.core import runtime_plan
 
-    monkeypatch.setattr(
-        orchestrate,
-        "_check_model_reachable",
-        lambda *_a: runner.Check("MODEL_REACHABLE", True, "ok"),
-    )
+    model_calls = 0
+
+    def fake_model(*_a: object) -> runner.Check:
+        nonlocal model_calls
+        model_calls += 1
+        return runner.Check("MODEL_REACHABLE", True, "ok")
+
+    monkeypatch.setattr(orchestrate, "_check_model_reachable", fake_model)
     spec_path = workspace / "projects" / "demo" / "project.yaml"
     spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
     spec["runtime"] = {"mode": "container", "image": "ftflow-train-gpu:0.1", "gpu": "all"}
@@ -418,6 +423,9 @@ def test_preflight_remote_catches_no_runtime_and_old_cuda(
     assert by_code["HARDWARE"].ok is False
     assert "未检测到可用容器引擎" in by_code["HARDWARE"].message
     assert by_code["IMAGE_DIGEST"].ok is True
+    assert by_code["MODEL_REACHABLE"].ok is True
+    assert "n/a" in by_code["MODEL_REACHABLE"].message
+    assert model_calls == 0
 
     # CUDA < 11.8 -> EXIT_PREFLIGHT = 10 收敛为失败 HARDWARE 检查。
     old_cuda = runtime_plan.TargetEnvironment(
@@ -434,6 +442,9 @@ def test_preflight_remote_catches_no_runtime_and_old_cuda(
     assert by_code_old["HARDWARE"].ok is False
     assert "CUDA 版本过低" in by_code_old["HARDWARE"].message
     assert by_code_old["IMAGE_DIGEST"].ok is True
+    assert by_code_old["MODEL_REACHABLE"].ok is True
+    assert "n/a" in by_code_old["MODEL_REACHABLE"].message
+    assert model_calls == 0
 
 
 def test_preflight_remote_docker_forwards_engine_and_build_args(
@@ -484,3 +495,38 @@ def test_preflight_remote_docker_forwards_engine_and_build_args(
     assert seen["gpu_engine"] == "docker"
     assert seen["img_engine"] == "docker"
     assert seen["build_args"]["TORCH_INDEX_URL"] == "https://download.pytorch.org/whl/cu124"
+
+
+def test_legacy_remote_checks_use_default_gpu_image(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir = workspace / "projects" / "demo"
+    spec_path = project_dir / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["runtime"] = {"mode": "container", "gpu": "all"}
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    seen: dict[str, str] = {}
+    monkeypatch.setattr(
+        remote, "get_remote", lambda _r, _a: {"host": "10.0.0.5", "user": "rs", "port": 22}
+    )
+    monkeypatch.setattr(remote, "probe", lambda _r, _a: {"gpu": "RTX 4090"})
+    monkeypatch.setattr(
+        remote,
+        "gpu_plan",
+        lambda _t, image, _gpu: seen.setdefault("gpu_image", image) and ["--gpus", "all"],
+    )
+    monkeypatch.setattr(
+        remote,
+        "ensure_remote_image",
+        lambda _t, image, _digest="": seen.setdefault("img_image", image) and "sha256:abcd",
+    )
+    hw = orchestrate._check_hardware_remote(workspace, "dk", project_dir)
+    img = orchestrate._check_image(workspace, "dk", project_dir)
+    assert hw.ok and img.ok
+    assert seen == {
+        "gpu_image": "ftflow-train-gpu:0.1",
+        "img_image": "ftflow-train-gpu:0.1",
+    }
+    assert "ftflow-train-gpu:0.1" in img.message

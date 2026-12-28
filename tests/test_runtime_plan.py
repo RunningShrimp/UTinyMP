@@ -280,6 +280,13 @@ def test_plan_in_container_preinstalled_without_python_triggers_bootstrap() -> N
     assert cpu_plan.needs_venv_bootstrap is True
     assert cpu_plan.python_executable == MANAGED_VENV_RELATIVE_PYTHON
 
+    both_env = gpu_env.model_copy(update={"torch_cuda_version": "12.8"})
+    both_plan = decide_execution_plan(both_env)
+    assert both_plan.mode == "managed_venv"
+    assert both_plan.needs_venv_bootstrap is True
+    assert any("torch CUDA" in reason for reason in both_plan.reasons)
+    assert any("Python" in reason for reason in both_plan.reasons)
+
 
 def test_plan_in_container_reuses_existing_managed_venv() -> None:
     venv_py = "/home/user/.ftflow/venv/bin/python"

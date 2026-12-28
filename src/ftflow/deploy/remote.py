@@ -1223,9 +1223,10 @@ def probe_environment(root: Path, alias: str) -> runtime_plan.TargetEnvironment:
     target = get_remote(root, alias)
     completed = _run(ssh_argv(target, ENV_PROBE_SCRIPT), timeout=ENV_PROBE_TIMEOUT)
     if completed.returncode != 0:
-        message = (completed.stderr or completed.stdout or "").strip().splitlines()
-        detail = message[-1] if message else f"exit={completed.returncode}"
-        code = _failure_code(detail)
+        raw = (completed.stderr or "").strip() or (completed.stdout or "").strip()
+        lines = raw.splitlines()
+        detail = lines[-1] if lines else f"exit={completed.returncode}"
+        code = _failure_code(raw)
         raise FtwError(
             _failure_message(str(target["host"]), detail, code),
             code=code,

@@ -47,11 +47,9 @@ from ftflow.core import (
     model_export,
     models,
     overview,
-    paths,
     registry,
     report,
     runner,
-    runtime_plan,
     selector,
     settings,
     sweep,
@@ -2716,41 +2714,6 @@ def _remote_preflight_adapter(
     ]
 
 
-def _runtime_plan_adapter(
-    ws_root: Path, target: str, project: str | None = None
-) -> dict[str, Any]:
-    """runtime.plan 只读适配器：复用 explicit_image 避免默认 GPU 镜像被遮蔽。"""
-    opts = runtime_plan.PlanOptions(requested_mode="auto")
-    if project is not None:
-        proj_dir = ws_root / "projects" / project
-        proj_yaml = proj_dir / "project.yaml"
-        paths.assert_no_symlink_chain(proj_yaml, ws_root)
-        if (
-            not proj_dir.resolve().is_relative_to((ws_root / "projects").resolve())
-            or not proj_dir.is_dir()
-            or not proj_yaml.is_file()
-        ):
-            raise FtwError(
-                f"工程不存在或没有 project.yaml：{project}",
-                code=EXIT_CONFIG,
-                hint="先完成工程生成（ftflow new 或会话 staging 链）",
-            )
-        rt_settings = runner.runtime_settings(proj_dir)
-        opts = runtime_plan.PlanOptions(
-            requested_mode=dispatch.requested_mode(rt_settings),
-            preferred_engine=rt_settings.engine,
-            image=dispatch.explicit_image(proj_dir),
-            gpu=rt_settings.gpu,
-        )
-    if target == "local":
-        env = runtime_plan.collect_local_environment()
-    else:
-        remote.ensure_host_key(ws_root, target, accept_new=False)
-        env = remote.probe_environment(ws_root, target)
-    plan = runtime_plan.decide_execution_plan(env, opts)
-    return {"environment": env.model_dump(), "plan": plan.model_dump()}
-
-
 def _chat_runtime(root: Path) -> tuple[planner.ChatBackend, dict[str, Any]]:
     """chat 域组合根：真 Executors + 按环境构建 backend + 终态监听器 once-guard。"""
     orchestrate.register_local_executor(service.start_detached)
@@ -2764,7 +2727,7 @@ def _chat_runtime(root: Path) -> tuple[planner.ChatBackend, dict[str, Any]]:
     executors_map = dict(executors.as_mapping())
     executors_map.setdefault(tools.EXEC_LIST_TARGETS, _list_targets_for_tools)
     executors_map.setdefault(tools.EXEC_PREFLIGHT_REMOTE, _remote_preflight_adapter)
-    executors_map.setdefault(tools.EXEC_RUNTIME_PLAN, _runtime_plan_adapter)
+    executors_map.setdefault(tools.EXEC_RUNTIME_PLAN, dispatch.runtime_plan_for_target)
     chat.register_remote_deploy_preflight(_remote_preflight_adapter)
     _register_chat_job_listener()
     return planner.build_backend_for_workspace(root), executors_map

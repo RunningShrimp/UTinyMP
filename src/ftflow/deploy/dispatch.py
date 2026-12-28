@@ -87,21 +87,63 @@ class _RemoteNote:
     execution_plan: dict[str, Any]
 
 
+def _resolve_requested_mode(
+    mode_explicit: bool, mode: str
+) -> Literal["auto", "container", "host"]:
+    if not mode_explicit:
+        return "auto"
+    if mode == "container":
+        return "container"
+    if mode == "host":
+        return "host"
+    raise FtwError(f"不支持的 runtime.mode：{mode!r}", code=EXIT_CONFIG)
+
+
 def requested_mode(settings: runner.RuntimeSettings) -> Literal["auto", "container", "host"]:
     """将工程 runtime.mode 映射为规划器请求模式；未显式声明时走 auto 动态选型。"""
-    if not settings.mode_explicit:
-        return "auto"
-    if settings.mode == "container":
-        return "container"
-    if settings.mode == "host":
-        return "host"
-    return "auto"
+    return _resolve_requested_mode(settings.mode_explicit, settings.mode)
 
 
-def explicit_image(project_dir: Path) -> str | None:
-    """仅当 project.yaml 显式配置了 runtime.image 时返回镜像名，否则返回 None。"""
+def plan_options_for_project(project_dir: Path) -> runtime_plan.PlanOptions:
+    """单次读取 project.yaml 构造运行规划选项；image 保留 Spec 原值以免遮蔽默认 GPU 镜像。"""
     spec, _ = load_project(project_dir / "project.yaml")
-    return spec.runtime.image
+    runtime = spec.runtime
+    req_mode = _resolve_requested_mode("mode" in runtime.model_fields_set, runtime.mode)
+    return runtime_plan.PlanOptions(
+        requested_mode=req_mode,
+        preferred_engine=runtime.engine,
+        image=runtime.image,
+        gpu=runtime.gpu,
+    )
+
+
+def runtime_plan_for_target(
+    ws_root: Path, target: str, project: str | None = None
+) -> dict[str, Any]:
+    """runtime.plan 只读适配器：统一供 api/cli 组合根接线，避免重复实现。"""
+    opts = runtime_plan.PlanOptions(requested_mode="auto")
+    if project is not None:
+        proj_dir = ws_root / "projects" / project
+        proj_yaml = proj_dir / "project.yaml"
+        paths.assert_no_symlink_chain(proj_yaml, ws_root)
+        if (
+            not proj_dir.resolve().is_relative_to((ws_root / "projects").resolve())
+            or not proj_dir.is_dir()
+            or not proj_yaml.is_file()
+        ):
+            raise FtwError(
+                f"工程不存在或没有 project.yaml：{project}",
+                code=EXIT_CONFIG,
+                hint="先完成工程生成（ftflow new 或会话 staging 链）",
+            )
+        opts = plan_options_for_project(proj_dir)
+    if target == "local":
+        env = runtime_plan.collect_local_environment()
+    else:
+        remote.ensure_host_key(ws_root, target, accept_new=False)
+        env = remote.probe_environment(ws_root, target)
+    plan = runtime_plan.decide_execution_plan(env, opts)
+    return {"target": target, "environment": env.model_dump(), "plan": plan.model_dump()}
 
 
 def _require_ready(root: Path, alias: str) -> dict[str, Any]:
@@ -480,15 +522,10 @@ def _record_dispatch_failure(
 
 
 def _plan_remote_dispatch(
-    root: Path, project_dir: Path, alias: str, settings: runner.RuntimeSettings
+    root: Path, project_dir: Path, alias: str
 ) -> tuple[runtime_plan.TargetEnvironment, runtime_plan.ExecutionPlan]:
     env = remote.probe_environment(root, alias)
-    plan_opts = runtime_plan.PlanOptions(
-        requested_mode=requested_mode(settings),
-        preferred_engine=settings.engine,
-        image=explicit_image(project_dir),
-        gpu=settings.gpu,
-    )
+    plan_opts = plan_options_for_project(project_dir)
     return env, runtime_plan.decide_execution_plan(env, plan_opts)
 
 
@@ -535,7 +572,7 @@ def dispatch_train(
     with locks.acquire(root, (runner.project_lock(name), f"remote:{alias}")):
         runner.reject_concurrent(root, name)
         _reject_busy_alias(root, alias)
-        env, plan = _plan_remote_dispatch(root, project_dir, alias, settings)
+        env, plan = _plan_remote_dispatch(root, project_dir, alias)
         device_args, venv_python = _prepare_remote_runtime(target, settings, plan, env)
         job_id = jobs.next_id()
         log_relative = f"state/logs/{job_id}.log"

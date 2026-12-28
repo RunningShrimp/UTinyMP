@@ -211,6 +211,10 @@ def test_validate_build_args_allowlist_and_rejections() -> None:
             container.validate_build_args(case)  # type: ignore[arg-type]
         assert caught.value.code == 2
 
+    with pytest.raises(FtwError) as non_map:
+        container.validate_build_args(["TORCH_VERSION=2.15.0"])  # type: ignore[arg-type]
+    assert non_map.value.code == 2
+
 
 def test_build_image_forwards_build_args_only_for_gpu_dockerfile(
     monkeypatch: pytest.MonkeyPatch,

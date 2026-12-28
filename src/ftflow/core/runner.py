@@ -1,6 +1,6 @@
 """执行生成工程的数据构建或训练，并把结果记进 JobStore。
 
-host 模式直接跑生成物；容器模式走 podman（ADR-0002）；训练只经引擎 CLI。
+host 模式直接跑生成物；容器模式走 Podman/Docker（ADR-0002/0033）；训练只经引擎 CLI。
 每次运行落一个 experiments/exp-<NNN>/ 运行目录：命令凭证、运行摘要、状态（AGENTS §6.7 #5）。
 失败任务只能人工 `ftflow retry` 回到 queued（AGENTS §3.4）。
 
@@ -63,7 +63,7 @@ STREAM_TAIL_MAX_CHARS = 65536
 GIT_TIMEOUT = 10
 # 容器名前缀：容器名带任务 id，daemon status 才能把托管任务对到容器 ID。
 CONTAINER_PREFIX = "ftflow-"
-PODMAN_TIMEOUT_S = 10
+CONTAINER_TIMEOUT_S = 10
 
 # 超时按任务类型给：训练时长由配方决定，不能用固定墙钟上限把它 SIGKILL
 # （AGENTS R1 不杀训练；一次真实训练常常跑几小时）。
@@ -444,7 +444,7 @@ def _ps_container_ids(binary: str) -> dict[str, str]:
             capture_output=True,
             text=True,
             errors="replace",
-            timeout=PODMAN_TIMEOUT_S,
+            timeout=CONTAINER_TIMEOUT_S,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):

@@ -1466,7 +1466,7 @@ def test_runtime_plan_local_default_gpu_image_explicit_and_scrub(
 def test_runtime_plan_remote_executor_missing_and_recursive_scrub(
     workspace: Path, demo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ftflow.cli import main as cli_main
+    from ftflow.deploy import dispatch as dispatch_mod
     from ftflow.deploy import remote as remote_mod
 
     with pytest.raises(FtwError) as missing_exec:
@@ -1511,9 +1511,10 @@ def test_runtime_plan_remote_executor_missing_and_recursive_scrub(
             source="remote",
         ),
     )
-    cli_res = cli_main._runtime_plan_adapter(workspace, "gpu1", "cli-proj")
+    plan_res = dispatch_mod.runtime_plan_for_target(workspace, "gpu1", "cli-proj")
     assert order == ["ensure:False", "probe"]
-    assert cli_res["plan"]["image"] == "ftflow-train-gpu:0.1"
+    assert plan_res["target"] == "gpu1"
+    assert plan_res["plan"]["image"] == "ftflow-train-gpu:0.1"
 
 
 def _setup_symlink_cases(workspace: Path, tmp_path: Path) -> Path:
@@ -1540,10 +1541,10 @@ def _setup_symlink_cases(workspace: Path, tmp_path: Path) -> Path:
     return sym_ws
 
 
-def test_runtime_plan_rejects_symlink_chains_in_tool_and_cli(
+def test_runtime_plan_rejects_symlink_chains_in_tool_and_dispatch(
     workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from ftflow.cli import main as cli_main
+    from ftflow.deploy import dispatch as dispatch_mod
 
     sym_ws = _setup_symlink_cases(workspace, tmp_path)
     local_env = runtime_plan.TargetEnvironment(
@@ -1555,8 +1556,9 @@ def test_runtime_plan_rejects_symlink_chains_in_tool_and_cli(
         source="local",
     )
     monkeypatch.setattr(runtime_plan, "collect_local_environment", lambda: local_env)
-    cli_local = cli_main._runtime_plan_adapter(workspace, "local", "real-proj")
-    assert cli_local["plan"]["image"] == "ftflow-train-gpu:0.1"
+    local_plan = dispatch_mod.runtime_plan_for_target(workspace, "local", "real-proj")
+    assert local_plan["target"] == "local"
+    assert local_plan["plan"]["image"] == "ftflow-train-gpu:0.1"
 
     for root_dir, bad_proj in (
         (workspace, "sym-yaml"),
@@ -1566,9 +1568,9 @@ def test_runtime_plan_rejects_symlink_chains_in_tool_and_cli(
         with pytest.raises(FtwError) as tool_err:
             run_tool(TOOL_RUNTIME_PLAN, {"project": bad_proj}, executors={"root": root_dir})
         assert tool_err.value.code == EXIT_CONFIG
-        with pytest.raises(FtwError) as cli_err:
-            cli_main._runtime_plan_adapter(root_dir, "local", bad_proj)
-        assert cli_err.value.code == EXIT_CONFIG
+        with pytest.raises(FtwError) as dispatch_err:
+            dispatch_mod.runtime_plan_for_target(root_dir, "local", bad_proj)
+        assert dispatch_err.value.code == EXIT_CONFIG
 
 
 def test_runtime_plan_scrubs_nested_tuples_and_skips_options_with_exec_fn(

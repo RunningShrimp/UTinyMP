@@ -192,6 +192,12 @@ def _check_hardware_local(check: runner.Check) -> runner.Check:
     return runner.Check("HARDWARE", check.ok, check.message, check.hint)
 
 
+def _legacy_image(project_dir: Path, settings: runner.RuntimeSettings) -> str:
+    return dispatch.plan_options_for_project(project_dir).image or (
+        runtime_plan.DEFAULT_GPU_IMAGE if settings.gpu != "none" else settings.image
+    )
+
+
 def _check_hardware_remote(root: Path, alias: str, project_dir: Path) -> runner.Check:
     """远端硬件 = probe（连通 + 加速器）+ 容器模式下的 gpu_plan 探测。"""
     try:
@@ -210,7 +216,8 @@ def _check_hardware_remote(root: Path, alias: str, project_dir: Path) -> runner.
     settings = runner.runtime_settings(project_dir)
     if settings.mode == "container":
         try:
-            device_args = remote.gpu_plan(target, settings.image, settings.gpu)
+            image = _legacy_image(project_dir, settings)
+            device_args = remote.gpu_plan(target, image, settings.gpu)
         except FtwError as exc:
             return runner.Check("HARDWARE", False, exc.message, exc.hint or "")
         message += f"；容器 GPU 参数 {' '.join(device_args) or '无'}"
@@ -223,14 +230,15 @@ def _check_image(root: Path, alias: str, project_dir: Path) -> runner.Check:
     if settings.mode != "container":
         return runner.Check("IMAGE_DIGEST", True, "宿主模式不经镜像（n/a）")
     try:
+        image = _legacy_image(project_dir, settings)
         target = remote.get_remote(root, alias)
-        digest = remote.ensure_remote_image(target, settings.image, settings.image_digest or "")
+        digest = remote.ensure_remote_image(target, image, settings.image_digest or "")
     except FtwError as exc:
         return runner.Check("IMAGE_DIGEST", False, exc.message, exc.hint or "")
     return runner.Check(
         "IMAGE_DIGEST",
         True,
-        f"远端镜像就绪：{settings.image}" + (f"@{digest}" if digest else ""),
+        f"远端镜像就绪：{image}" + (f"@{digest}" if digest else ""),
     )
 
 
@@ -255,12 +263,7 @@ def _probe_remote_plan(
     env: runtime_plan.TargetEnvironment | None = None
     try:
         env = remote.probe_environment(root, alias)
-        opts = runtime_plan.PlanOptions(
-            requested_mode=dispatch.requested_mode(settings),
-            preferred_engine=settings.engine,
-            image=dispatch.explicit_image(project_dir),
-            gpu=settings.gpu,
-        )
+        opts = dispatch.plan_options_for_project(project_dir)
         plan = runtime_plan.decide_execution_plan(env, opts)
     except FtwError as exc:
         return _RemotePlanState(root, alias, project_dir, settings, env, None, exc)
@@ -471,7 +474,12 @@ def _append_remote_checks(
         checks.append(_check_image_with_plan(state))
     else:
         checks.append(_check_image(root, alias, project_dir))
-    checks.append(_check_model_reachable(root, alias, project_dir))
+    if state is not None and state.error is not None:
+        checks.append(
+            runner.Check("MODEL_REACHABLE", True, "因环境探测/选型失败，跳过模型源探测（n/a）")
+        )
+    else:
+        checks.append(_check_model_reachable(root, alias, project_dir))
 
 
 def preflight_deploy(root: Path, name: str, target: str) -> list[runner.Check]:

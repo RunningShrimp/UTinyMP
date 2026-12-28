@@ -36,8 +36,8 @@ NO_PID_GRACE_S = 60.0
 STOP_POLL_S = 0.2
 # 心跳超过这个年龄就当 worker 已死（worker 每 5 秒刷新，NFR-13 ≤10 秒）。
 HEARTBEAT_STALE_S = 120
-# podman stop 的客户端超时 = 优雅期 + 缓冲：别把 podman 客户端掐死在半路。
-PODMAN_STOP_EXTRA_TIMEOUT_S = 30
+# 容器 stop 的客户端超时 = 优雅期 + 缓冲：别把容器运行时客户端掐死在半路。
+CONTAINER_STOP_EXTRA_TIMEOUT_S = 30
 # 远端派发任务的 kind 后缀（deploy.dispatch.REMOTE_KIND = "train.remote"）：
 # 进程在远端容器里，本地没有 pid 文件是设计而非异常。
 REMOTE_KIND_SUFFIX = ".remote"
@@ -525,7 +525,7 @@ def _run_container_stop(
             text=True,
             errors="replace",
             check=False,
-            timeout=max(1, grace_s) + PODMAN_STOP_EXTRA_TIMEOUT_S,
+            timeout=max(1, grace_s) + CONTAINER_STOP_EXTRA_TIMEOUT_S,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return f"{engine} stop 失败：{exc}"

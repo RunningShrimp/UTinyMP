@@ -263,7 +263,7 @@ def _managed_venv_plan(
             f"预装 torch CUDA ({env.torch_cuda_version}) 与驱动 CUDA ({env.cuda_max_version}) "
             "不兼容或缺失，不能直接复用"
         )
-    elif env.engine_cli_present and env.torch_version and not env.python_executable:
+    if env.engine_cli_present and env.torch_version and not env.python_executable:
         reasons.append("未检测到可用 Python 解释器路径，不能直接复用预装环境")
     if env.managed_venv_exists and env.managed_venv_python:
         reasons.append(f"复用已有受管 venv：{env.managed_venv_python}")

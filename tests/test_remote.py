@@ -3054,6 +3054,28 @@ def test_probe_environment_container_instance_sanitization_and_bad_count(
     assert caught.value.code == remote.EXIT_REMOTE_VERIFY
 
 
+def test_probe_environment_multiline_host_key_error_maps_to_verify_exit(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
+    multiline_err = (
+        "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
+        "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n"
+        "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n"
+        "Please contact your system administrator.\n"
+    )
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda _argv, timeout=None: SimpleNamespace(
+            returncode=255, stdout="", stderr=multiline_err
+        ),
+    )
+    with pytest.raises(FtwError) as caught:
+        remote.probe_environment(workspace, "gpu")
+    assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+    assert caught.value.code != remote.EXIT_REMOTE_UNREACHABLE
+
+
 def _run_fake_smi(
     workspace: Path, shell: str, name: str, body: str
 ) -> subprocess.CompletedProcess[str]:

@@ -445,6 +445,8 @@ class PlaygroundStatusParams(BaseModel):
 
 
 _CANONICAL_TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$")
+_ASCII_CTRL_LIMIT = 0x20
+_ASCII_DEL = 0x7F
 
 
 class RuntimePlanParams(BaseModel):
@@ -459,7 +461,7 @@ class RuntimePlanParams(BaseModel):
         if (
             not _CANONICAL_TARGET_ALIAS_RE.fullmatch(value)
             or ".." in value
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+            or any(ord(ch) < _ASCII_CTRL_LIMIT or ord(ch) == _ASCII_DEL for ch in value)
         ):
             raise ValueError("target 须为 'local' 或合法远端别名（1-32 位字母数字开头，禁 ..）")
         return value

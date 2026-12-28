@@ -115,8 +115,8 @@ from ftflow.api.routes_targets import (
     TargetDeployRequest,
     TargetTestRequest,
 )
-from ftflow.core import chat, hardware, importer, jobs, logs, paths, pipelines, runner, runtime_plan
-from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, EXIT_QUALITY_GATE, FtwError
+from ftflow.core import chat, hardware, importer, jobs, logs, pipelines, runner
+from ftflow.core.errors import EXIT_INTERNAL, EXIT_QUALITY_GATE, FtwError
 from ftflow.deploy import dispatch, orchestrate, remote
 from ftflow.supervisor import daemon, service
 
@@ -238,41 +238,6 @@ def _remote_preflight_adapter(
         {"code": check.code, "ok": check.ok, "message": check.message, "hint": check.hint}
         for check in orchestrate.preflight_deploy(ws_root, project, target)
     ]
-
-
-def _runtime_plan_adapter(
-    ws_root: Path, target: str, project: str | None = None
-) -> dict[str, Any]:
-    """runtime.plan 只读适配器：复用 explicit_image 避免默认 GPU 镜像被遮蔽。"""
-    opts = runtime_plan.PlanOptions(requested_mode="auto")
-    if project is not None:
-        proj_dir = ws_root / "projects" / project
-        proj_yaml = proj_dir / "project.yaml"
-        paths.assert_no_symlink_chain(proj_yaml, ws_root)
-        if (
-            not proj_dir.resolve().is_relative_to((ws_root / "projects").resolve())
-            or not proj_dir.is_dir()
-            or not proj_yaml.is_file()
-        ):
-            raise FtwError(
-                f"工程不存在或没有 project.yaml：{project}",
-                code=EXIT_CONFIG,
-                hint="先完成工程生成（ftflow new 或会话 staging 链）",
-            )
-        rt_settings = runner.runtime_settings(proj_dir)
-        opts = runtime_plan.PlanOptions(
-            requested_mode=dispatch.requested_mode(rt_settings),
-            preferred_engine=rt_settings.engine,
-            image=dispatch.explicit_image(proj_dir),
-            gpu=rt_settings.gpu,
-        )
-    if target == "local":
-        env = runtime_plan.collect_local_environment()
-    else:
-        remote.ensure_host_key(ws_root, target, accept_new=False)
-        env = remote.probe_environment(ws_root, target)
-    plan = runtime_plan.decide_execution_plan(env, opts)
-    return {"environment": env.model_dump(), "plan": plan.model_dump()}
 
 
 def _resolve_correlation_id(request: Request) -> str:
@@ -469,7 +434,7 @@ def create_app(
     executors_map = dict(executors.as_mapping())
     executors_map.setdefault(tools.EXEC_LIST_TARGETS, _list_targets_for_tools)
     executors_map.setdefault(tools.EXEC_PREFLIGHT_REMOTE, _remote_preflight_adapter)
-    executors_map.setdefault(tools.EXEC_RUNTIME_PLAN, _runtime_plan_adapter)
+    executors_map.setdefault(tools.EXEC_RUNTIME_PLAN, dispatch.runtime_plan_for_target)
     chat.register_remote_deploy_preflight(_remote_preflight_adapter)
     explicit_backend = chat_backend is not None
     ctx = AppContext(

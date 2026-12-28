@@ -146,6 +146,7 @@ def test_normalize_digest_strips_repo_prefix_and_rejects_invalid() -> None:
     full = "a" * 64
     assert container.normalize_digest(f"reg.io/org/img@sha256:{full}\n") == f"sha256:{full}"
     assert container.normalize_digest("sha256:deadbeef") == "sha256:deadbeef"
+    assert container.normalize_digest("sha256:ABCD") == "sha256:abcd"
     for invalid in (
         "",
         "   \n",
