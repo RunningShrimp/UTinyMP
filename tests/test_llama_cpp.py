@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import os
 import shutil
@@ -380,11 +381,17 @@ def test_url_allowlist_and_redirect_handler_enforce_https(monkeypatch: pytest.Mo
         assert bad_err.value.code == EXIT_PREFLIGHT
 
     monkeypatch.setattr(llama_cpp, "MAX_REDIRECTS", 2)
+    fresh_handler = llama_cpp._SafeRedirectHandler()
+    for _ in range(2):
+        fresh_handler.redirect_request(
+            req, None, 302, "Found", {}, "https://objects.githubusercontent.com/x"
+        )
     with pytest.raises(FtwError) as loop_err:
-        handler.redirect_request(
+        fresh_handler.redirect_request(
             req, None, 302, "Found", {}, "https://objects.githubusercontent.com/x"
         )
     assert loop_err.value.code == EXIT_PREFLIGHT
+    assert "超过上限" in loop_err.value.message
 
 
 def test_fetch_url_bytes_enforces_streaming_cap(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -415,3 +422,67 @@ def test_fetch_url_bytes_enforces_streaming_cap(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises(FtwError) as cap_err:
         llama_cpp._fetch_url_bytes(llama_cpp.CONVERT_SCRIPT_URL, 1024)
     assert cap_err.value.code == EXIT_PREFLIGHT
+
+
+def test_fetch_url_bytes_maps_http_exception_and_rejects_non_ascii_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """IncompleteRead 映射为 EXIT_PREFLIGHT；非 ASCII 数字 Content-Length 被拒绝。"""
+
+    class _IncompleteResp:
+        headers: dict[str, str] = {}
+
+        def read(self, _size: int) -> bytes:
+            raise http.client.IncompleteRead(b"part", 10)
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+    class _Opener:
+        def __init__(self, resp: Any) -> None:
+            self._resp = resp
+
+        def open(self, _req: Any, timeout: int = 0) -> Any:
+            _ = timeout
+            return self._resp
+
+    monkeypatch.setattr(
+        llama_cpp.urllib.request, "build_opener", lambda *_a: _Opener(_IncompleteResp())
+    )
+    with pytest.raises(FtwError) as inc_err:
+        llama_cpp._fetch_url_bytes(llama_cpp.CONVERT_SCRIPT_URL, 1024)
+    assert inc_err.value.code == EXIT_PREFLIGHT
+
+    with pytest.raises(FtwError) as len_err:
+        llama_cpp._check_content_length({"Content-Length": "²"}, 1024)
+    assert len_err.value.code == EXIT_PREFLIGHT
+
+
+def test_install_cleans_staging_on_keyboard_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """KeyboardInterrupt 中断安装时仍清理 .staging-* 临时目录。"""
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    archive = _build_tar_gz([("llama-quantize", b"ok", 0o755, tarfile.REGTYPE)])
+    script = b"# ok\n"
+    asset = _patch_manifest(monkeypatch, llama_cpp.detect_platform_key(), archive, script, "tar.gz")
+
+    def _interrupt(_data: bytes, _stage: Path) -> None:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(llama_cpp, "_extract_tar_gz", _interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        llama_cpp.install_llama_cpp(
+            root,
+            options=llama_cpp.InstallOptions(
+                confirm=True,
+                fetcher=lambda u, _m: archive if u == asset.url else script,
+            ),
+        )
+    tag_dir = root / llama_cpp.CACHE_REL_ROOT / asset.tag
+    assert tag_dir.is_dir()
+    assert not list(tag_dir.glob(".staging-*"))

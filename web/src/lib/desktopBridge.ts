@@ -8,7 +8,7 @@ import {
 } from "./api/client";
 
 export const DESKTOP_QUIT_REQUEST_EVENT = "ftflow:desktop-quit-request";
-const DEFAULT_R1_NOTICE =
+export const DEFAULT_R1_NOTICE =
   "退出桌面窗口仅关闭本地 Web 控制面，后台正在运行的训练/评测任务不受影响（R1）。";
 
 export type DesktopInitGlobal = {
@@ -185,7 +185,7 @@ export async function fetchDesktopStatus(token: string): Promise<DesktopRuntimeS
     version: readString(obj, "version") ?? "",
     active_jobs_count: count,
     active_jobs: activeJobs,
-    r1_safe_quit: obj.r1_safe_quit !== false,
+    r1_safe_quit: typeof obj.r1_safe_quit === "boolean" ? obj.r1_safe_quit : true,
     r1_notice: notice,
   };
 }

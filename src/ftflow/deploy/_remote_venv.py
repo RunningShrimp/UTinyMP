@@ -158,7 +158,7 @@ _RELOC_PREP_COPY = (
 )
 _RELOC_FINISH_MOVE = (
     'if [ "$was_ro" = "1" ]; then chmod u-w "$f.reloc" || exit 1; fi; '
-    'mv "$f.reloc" "$f" || exit 1; '
+    'mv -f "$f.reloc" "$f" || exit 1; '
 )
 
 
