@@ -27,6 +27,7 @@ STREAM_CHUNK_BYTES = 64 * 1024
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _ASCII_CTRL_LIMIT = 0x20
 _ASCII_DEL = 0x7F
+_DECODED_STRIP_HEADERS: frozenset[str] = frozenset({"content-encoding", "content-length"})
 
 
 @dataclass(frozen=True)
@@ -316,6 +317,48 @@ def _read_bounded_bytes(resp: httpx.Response, limit: int) -> bytes:
     return bytes(buf)
 
 
+@dataclass(frozen=True)
+class StreamPostSpec:
+    """流式限长 POST JSON 请求参数。"""
+
+    url: str
+    payload: dict[str, Any]
+    headers: dict[str, str]
+    timeout_s: float = DEFAULT_TIMEOUT_S
+    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
+
+
+def _validate_stream_bounds(timeout_s: float, max_response_bytes: int) -> None:
+    if timeout_s <= 0:
+        raise FtwError("timeout_s 必须大于 0", code=EXIT_CONFIG)
+    if max_response_bytes <= 0:
+        raise FtwError("max_response_bytes 必须大于 0", code=EXIT_CONFIG)
+
+
+def stream_post_response(
+    client: httpx.Client,
+    spec: StreamPostSpec,
+) -> tuple[int, dict[str, str], bytes]:
+    """禁重定向并带流式字节上限地发送 POST JSON；返回 (status_code, headers, raw_bytes)。"""
+    _validate_stream_bounds(spec.timeout_s, spec.max_response_bytes)
+    with client.stream(
+        "POST",
+        spec.url,
+        headers=spec.headers,
+        json=spec.payload,
+        timeout=spec.timeout_s,
+        follow_redirects=False,
+    ) as resp:
+        if 300 <= resp.status_code < 400:
+            raise FtwError(f"禁止重定向：HTTP {resp.status_code}", code=EXIT_TEACHER)
+        raw = _read_bounded_bytes(resp, spec.max_response_bytes)
+        # iter_bytes() 返回已解压字节，必须剥离原编码与压缩长度头避免下游重复解压报错。
+        headers = {
+            k: v for k, v in resp.headers.items() if k.lower() not in _DECODED_STRIP_HEADERS
+        }
+        return resp.status_code, headers, raw
+
+
 def post_json(
     url: str,
     payload: dict[str, Any],
@@ -329,10 +372,7 @@ def post_json(
     """禁重定向并带流式字节上限地发送 POST JSON；返回 (status_code, body_dict)。"""
     import httpx as httpx_mod
 
-    if timeout_s <= 0:
-        raise FtwError("timeout_s 必须大于 0", code=EXIT_CONFIG)
-    if max_response_bytes <= 0:
-        raise FtwError("max_response_bytes 必须大于 0", code=EXIT_CONFIG)
+    _validate_stream_bounds(timeout_s, max_response_bytes)
     ctx = (
         nullcontext(client)
         if client is not None
@@ -342,19 +382,15 @@ def post_json(
             trust_env=trust_env,
         )
     )
+    spec = StreamPostSpec(
+        url=url,
+        payload=payload,
+        headers=headers,
+        timeout_s=timeout_s,
+        max_response_bytes=max_response_bytes,
+    )
     with ctx as active_client:
-        with active_client.stream(
-            "POST",
-            url,
-            headers=headers,
-            json=payload,
-            timeout=timeout_s,
-            follow_redirects=False,
-        ) as resp:
-            if 300 <= resp.status_code < 400:
-                raise FtwError(f"禁止重定向：HTTP {resp.status_code}", code=EXIT_TEACHER)
-            raw = _read_bounded_bytes(resp, max_response_bytes)
-            status = resp.status_code
+        status, _headers, raw = stream_post_response(active_client, spec)
     try:
         parsed = json.loads(raw.decode("utf-8", errors="replace")) if raw else None
     except ValueError:

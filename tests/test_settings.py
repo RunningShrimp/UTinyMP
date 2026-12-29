@@ -41,8 +41,30 @@ def _hdr(key: str) -> dict[str, str]:
     return {"Idempotency-Key": key}
 
 
+_REAL_HTTPX_CLIENT = httpx.Client
+
+
+def _mock_httpx_client(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Any,
+    *,
+    seen_streams: list[dict[str, Any]] | None = None,
+) -> None:
+    class _MockClient(_REAL_HTTPX_CLIENT):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+        def stream(self, method: str, url: Any, **kwargs: Any) -> Any:
+            if seen_streams is not None:
+                seen_streams.append({"method": method, "url": str(url), **kwargs})
+            return super().stream(method, url, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", _MockClient)
+
+
 def test_settings_module_is_strict_leaf() -> None:
-    """core/settings.py 仅允许 import 标准库、pydantic、core.errors、core.locks 与 core.paths。"""
+    """core/settings.py 仅允许 import core.errors/fs/llm_client/locks/paths。"""
     source = Path("src/ftflow/core/settings.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     internal: set[str] = set()
@@ -56,7 +78,13 @@ def test_settings_module_is_strict_leaf() -> None:
             for alias in node.names:
                 if alias.name.startswith("ftflow"):
                     internal.add(alias.name)
-    assert internal == {"ftflow.core.errors", "ftflow.core.locks", "ftflow.core.paths"}
+    assert internal == {
+        "ftflow.core.errors",
+        "ftflow.core.fs",
+        "ftflow.core.llm_client",
+        "ftflow.core.locks",
+        "ftflow.core.paths",
+    }
 
 
 def test_secrets_file_atomic_0600_and_never_echoed(tmp_path: Path) -> None:
@@ -210,8 +238,8 @@ def test_settings_test_endpoint_scrubs_errors(
         },
     )
 
-    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
-        assert url == "https://chat.invalid/v1/chat/completions"
+    def fake_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://chat.invalid/v1/chat/completions"
         return httpx.Response(
             401,
             text=f"invalid key {SECRET_CHAT} and Bearer {SECRET_RAW} and {SECRET_HF}",
@@ -224,7 +252,7 @@ def test_settings_test_endpoint_scrubs_errors(
         "getaddrinfo",
         lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
     )
-    monkeypatch.setattr(httpx, "post", fake_post)
+    _mock_httpx_client(monkeypatch, fake_handler)
     res = client.post("/api/settings/test", headers=_hdr("pt-1"), json={"slot": "chat_llm"})
     assert res.status_code == 200
     body = res.json()
@@ -235,10 +263,10 @@ def test_settings_test_endpoint_scrubs_errors(
     # 异常路径也必须脱敏（含临时覆盖密钥）。
     temp_secret = "sk-temp-override-99887766"
 
-    def boom_post(url: str, **kwargs: Any) -> httpx.Response:
+    def boom_handler(request: httpx.Request) -> httpx.Response:
         raise RuntimeError(f"boom with {temp_secret}")
 
-    monkeypatch.setattr(httpx, "post", boom_post)
+    _mock_httpx_client(monkeypatch, boom_handler)
     res2 = client.post(
         "/api/settings/test",
         headers=_hdr("pt-2"),
@@ -283,8 +311,14 @@ def test_chat_hot_reload_and_monkeypatch_compat(
     # 保存 Anthropic chat_llm 设置后无需重启 app，下一回合立即热重载切换。
     captured: list[dict[str, Any]] = []
 
-    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
-        captured.append({"url": url, "headers": kwargs["headers"], "json": kwargs["json"]})
+    def fake_handler(request: httpx.Request) -> httpx.Response:
+        captured.append(
+            {
+                "url": str(request.url),
+                "headers": dict(request.headers),
+                "json": json.loads(request.content.decode("utf-8")),
+            }
+        )
         return httpx.Response(
             200,
             json={
@@ -300,7 +334,14 @@ def test_chat_hot_reload_and_monkeypatch_compat(
             },
         )
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    _mock_httpx_client(monkeypatch, fake_handler)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("FTFLOW_LLM_API_KEY", raising=False)
     put = client.put(
@@ -578,8 +619,8 @@ def test_probe_does_not_exfiltrate_saved_secret_on_override(
     )
     seen: list[dict[str, str]] = []
 
-    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
-        seen.append({k.lower(): v for k, v in kwargs["headers"].items()})
+    def fake_handler(request: httpx.Request) -> httpx.Response:
+        seen.append({k.lower(): v for k, v in request.headers.items()})
         return httpx.Response(200, json={"ok": True})
 
     import socket
@@ -589,7 +630,7 @@ def test_probe_does_not_exfiltrate_saved_secret_on_override(
         "getaddrinfo",
         lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
     )
-    monkeypatch.setattr(httpx, "post", fake_post)
+    _mock_httpx_client(monkeypatch, fake_handler)
 
     # 覆盖 base_url 到不同主机：严禁携带已保存密钥。
     r1 = client.post(
@@ -651,8 +692,14 @@ def test_anthropic_probe_idempotency_and_boundary_scrub(
     prefix = "a" * (settings.PROBE_MAX_DETAIL_CHARS - 6)
     long_err = prefix + SECRET_HF + "tail"
 
-    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
-        calls.append({"url": url, "headers": kwargs["headers"], "json": kwargs["json"]})
+    def fake_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(
+            {
+                "url": str(request.url),
+                "headers": dict(request.headers),
+                "json": json.loads(request.content.decode("utf-8")),
+            }
+        )
         return httpx.Response(500, text=long_err)
 
     import socket
@@ -662,7 +709,7 @@ def test_anthropic_probe_idempotency_and_boundary_scrub(
         "getaddrinfo",
         lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
     )
-    monkeypatch.setattr(httpx, "post", fake_post)
+    _mock_httpx_client(monkeypatch, fake_handler)
     r1 = client.post("/api/settings/test", headers=_hdr("ap-1"), json={"slot": "eval_judge"})
     assert r1.status_code == 200
     assert calls[0]["url"] == "https://anth.invalid/v1/messages"
@@ -923,11 +970,10 @@ def test_probe_ssrf_guard_scrub_patterns_and_settings_lock(
 
     seen_kwargs: list[dict[str, Any]] = []
 
-    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
-        seen_kwargs.append({"url": url, **kwargs})
+    def fake_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"ok": True})
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    _mock_httpx_client(monkeypatch, fake_handler, seen_streams=seen_kwargs)
     for ok_provider in ("ollama", "vllm"):
         for loop_url in ("http://127.0.0.1:11434/v1", "http://localhost:8000/v1"):
             res = settings.probe_endpoint(
@@ -964,4 +1010,42 @@ def test_probe_ssrf_guard_scrub_patterns_and_settings_lock(
         with pytest.raises(FtwError) as caught_lock:
             settings.update_settings(root, settings.SettingsPatch(cache_root="x"))
         assert caught_lock.value.code == EXIT_CONCURRENT
+
+
+def test_update_settings_blocks_ssrf_base_urls(tmp_path: Path) -> None:
+    """save-time 校验拦截元数据/私网/非本地回环，并拦截将 ollama 回环槽位切换为 openai。"""
+    from ftflow.core.errors import EXIT_CONFIG
+
+    root = _ws(tmp_path)
+    for provider, bad_url in (
+        ("ollama", "http://169.254.169.254/latest/meta-data"),
+        ("openai", "http://10.0.0.1/v1"),
+        ("openai", "http://127.0.0.1:11434/v1"),
+        ("", "http://127.0.0.1:11434/v1"),
+    ):
+        with pytest.raises(FtwError) as caught:
+            settings.update_settings(
+                root,
+                settings.SettingsPatch(
+                    chat_llm=settings.LlmSlotPatch(provider=provider, base_url=bad_url, model="m")
+                ),
+            )
+        assert caught.value.code == EXIT_CONFIG, (provider, bad_url)
+
+    # 合法 ollama 回环允许保存；后续仅切换 provider 为 openai 必须被拒。
+    saved = settings.update_settings(
+        root,
+        settings.SettingsPatch(
+            chat_llm=settings.LlmSlotPatch(
+                provider="ollama", base_url="http://127.0.0.1:11434/v1", model="qwen"
+            )
+        ),
+    )
+    assert saved["chat_llm"]["base_url"] == "http://127.0.0.1:11434/v1"
+    with pytest.raises(FtwError) as caught_switch:
+        settings.update_settings(
+            root,
+            settings.SettingsPatch(chat_llm=settings.LlmSlotPatch(provider="openai")),
+        )
+    assert caught_switch.value.code == EXIT_CONFIG
 

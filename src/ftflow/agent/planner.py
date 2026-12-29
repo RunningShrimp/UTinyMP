@@ -88,8 +88,10 @@ from ftflow.core import (
     audit,
     chat,
     edits,
+    fs,
     importer,
     jobs,
+    llm_client,
     locks,
     paths,
     profile,
@@ -1167,67 +1169,43 @@ def _resolve_endpoint_key(endpoint: LlmEndpoint) -> str:
     return ""
 
 
-def _extract_anthropic_text(payload: Any) -> str:
-    blocks = payload.get("content") if isinstance(payload, dict) else None
-    if isinstance(blocks, list):
-        if blocks and isinstance(blocks[0], dict) and isinstance(blocks[0].get("text"), str):
-            return str(blocks[0]["text"])
-        for block in blocks:
-            if isinstance(block, dict) and block.get("type") == "text":
-                text = block.get("text")
-                if isinstance(text, str):
-                    return text
-    raise ValueError("响应缺 content[0].text 字符串")
-
-
 def _http_complete(
     endpoint: LlmEndpoint, prompt: str, timeout_s: int = LLM_TIMEOUT_S
 ) -> str:
     """OpenAI /chat/completions 与 Anthropic /v1/messages；失败抛异常由 turn 降级。"""
-    import httpx
-
     if not endpoint.base_url:
         raise ValueError("未配置 base_url（应来自工作区设置或 distill.teacher）")
-    base = endpoint.base_url.rstrip("/")
-    api_key = _resolve_endpoint_key(endpoint)
-    if endpoint.provider.strip().lower() == ANTHROPIC_PROVIDER:
-        headers: dict[str, str] = {
-            "anthropic-version": ANTHROPIC_VERSION,
-            "Content-Type": "application/json",
-        }
-        if api_key:
-            headers["x-api-key"] = api_key
-        body: dict[str, Any] = {
-            "model": endpoint.model,
-            "max_tokens": ANTHROPIC_MAX_TOKENS,
-            "system": LLM_SYSTEM_PROMPT,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0,
-        }
-        response = httpx.post(
-            f"{base}/v1/messages", headers=headers, json=body, timeout=timeout_s
-        )
-        response.raise_for_status()
-        return _extract_anthropic_text(response.json())
-    headers = {}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    body = {
-        "model": endpoint.model,
-        "messages": [
-            {"role": "system", "content": LLM_SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ],
-        "temperature": 0,
-    }
-    response = httpx.post(
-        f"{base}/chat/completions", headers=headers, json=body, timeout=timeout_s
+    llm_client.validate_endpoint_url(
+        endpoint.base_url,
+        provider=endpoint.provider,
+        label="base_url",
+        allow_dns_resolve=True,
     )
-    response.raise_for_status()
-    content = response.json()["choices"][0]["message"]["content"]
-    if not isinstance(content, str):
-        raise ValueError("响应缺 choices[0].message.content 字符串")
-    return content
+    api_key = _resolve_endpoint_key(endpoint)
+    is_anthropic = endpoint.provider.strip().lower() == ANTHROPIC_PROVIDER
+    url, headers, body = llm_client.build_chat_request(
+        llm_client.ChatRequestSpec(
+            provider=endpoint.provider,
+            base_url=endpoint.base_url,
+            model=endpoint.model,
+            api_key=api_key,
+            prompt=prompt,
+            system=LLM_SYSTEM_PROMPT,
+            max_tokens=ANTHROPIC_MAX_TOKENS if is_anthropic else None,
+            temperature=0,
+            anthropic_version=ANTHROPIC_VERSION,
+        )
+    )
+    status, payload = llm_client.post_json(
+        url,
+        body,
+        headers=headers,
+        timeout_s=float(timeout_s),
+        trust_env=llm_client.should_trust_env(endpoint.provider, endpoint.base_url),
+    )
+    if status >= 400:
+        raise RuntimeError(f"LLM 请求失败：HTTP {status}")
+    return llm_client.extract_chat_text(endpoint.provider, payload)
 
 
 @dataclass(frozen=True)
@@ -1597,9 +1575,8 @@ def _load_planner_state(root: Path, cid: str) -> dict[str, Any]:
 
 def _save_planner_state(root: Path, cid: str, state: Mapping[str, Any]) -> None:
     path = _chat_dir(root, cid) / PLANNER_STATE_NAME
-    payload = json.dumps(dict(state), ensure_ascii=False, indent=2)
     with locks.acquire(root, (f"planner-{cid}",)):
-        tools._atomic_write_text(path, payload)
+        fs.atomic_write_json(path, dict(state))
 
 
 def _build_history(
@@ -2452,13 +2429,28 @@ def _request_stop(
     expires_at = (
         datetime.now(UTC) + timedelta(minutes=BRIEF_EXPIRES_MINUTES)
     ).isoformat(timespec="seconds")
+    project = conversation.project
+    if not project:
+        try:
+            project = jobs.get_job(root, job_id).project
+        except FtwError:
+            project = None
+    if not project:
+        _append_assistant(
+            root,
+            cid,
+            INTENT_ACTION,
+            f"无法确定任务 {job_id} 所属工程，暂不能签发停止审批卡。",
+            [],
+            state,
+        )
+        return
     stop_payload: dict[str, Any] = {
         "action": ACTION_STOP,
         "job_id": job_id,
+        "project": project,
         "reason": "用户请求停止（R1 人工显式）",
     }
-    if conversation.project:
-        stop_payload["project"] = conversation.project
     record = chat.create_approval(
         root, cid, ApprovalKind.DEPLOY.value,
         stop_payload,

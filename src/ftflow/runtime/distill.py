@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import logging
 import math
@@ -23,9 +22,7 @@ import os
 import re
 import shlex
 import shutil
-import socket
 import subprocess
-import tempfile
 import threading
 import time
 import uuid
@@ -37,13 +34,12 @@ from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
 
 import yaml
 
-from ftflow.core import audit, paths
+from ftflow.core import audit, fs, llm_client, paths
 from ftflow.core import settings as ws_settings
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_LEAK, FtwError
 from ftflow.core.paths import workspace_root
 from ftflow.core.spec import Project, load_project
 
@@ -80,13 +76,13 @@ EVIDENCE_TAIL_CHARS = 500
 BODY_TAIL_CHARS = 200
 DUPLICATE_THRESHOLD = 0.8
 DUPLICATE_MAX_COMPARE = 50_000
-LOCAL_PROVIDERS = ("vllm", "ollama")
-ANTHROPIC_PROVIDER = "anthropic"
-ANTHROPIC_VERSION = "2023-06-01"
+LOCAL_PROVIDERS = llm_client.LOCAL_PROVIDERS
+ANTHROPIC_PROVIDER = llm_client.ANTHROPIC_PROVIDER
+ANTHROPIC_VERSION = llm_client.ANTHROPIC_VERSION
+MAX_RESPONSE_BYTES = llm_client.DEFAULT_MAX_RESPONSE_BYTES
 MIXED_CURRENCY = "MIXED"
 UNPRICED_CURRENCY = "UNPRICED"
 SUPPORTED_CURRENCIES = frozenset({"USD", "CNY"})
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _COST_Q6 = Decimal("0.000001")
 _COST_Q8 = Decimal("0.00000001")
 REASONING_MODEL_RE = re.compile(
@@ -436,7 +432,9 @@ def _build_verify_config(
     ws_base = ws_judge.base_url.strip()
     judge_base = explicit_base or ws_base or DEFAULT_BASE_URLS.get(provider or "", "") or None
     if judge_base:
-        judge_base = _validate_endpoint_url(judge_base, "评委 base_url", provider=provider)
+        judge_base = llm_client.validate_endpoint_url(
+            judge_base, provider=provider, label="评委 base_url"
+        )
     raw_env = override_judge.get("api_key_env")
     judge_key_env = str(raw_env).strip() if isinstance(raw_env, str) and raw_env.strip() else None
     no_key = "api_key_env" in override_judge and override_judge["api_key_env"] is None
@@ -539,7 +537,9 @@ def load_teacher(project_dir: Path) -> TeacherConfig:
     provider, model, base_url, _ = _resolve_teacher_fields(
         override, spec_teacher, ws_cfg.distill_teacher
     )
-    base_url = _validate_endpoint_url(base_url, "教师 base_url", provider=provider)
+    base_url = llm_client.validate_endpoint_url(
+        base_url, provider=provider, label="教师 base_url"
+    )
     params = {**spec_teacher.get("params", {}), **(override.get("params") or {})}
     thinking = project.distill.thinking
     raw_pricing = project.distill.budget.pricing
@@ -939,7 +939,7 @@ def _write_training_split(project_dir: Path, rows: list[dict[str, Any]]) -> dict
             _restore_validated(validated, backup_dir)
             raise FtwError(
                 f"蒸馏入训分片存在重叠（{len(leakage['overlaps'])} 处），已回滚",
-                code=int(leakage.get("exit_code") or 11),
+                code=int(leakage.get("exit_code") or EXIT_LEAK),
                 hint="去重或清洗蒸馏种子后重新打包",
             )
     result: dict[str, Any] = {
@@ -1178,7 +1178,7 @@ def _resolve_judge_price(
         return _price_from_mapping(raw_pricing, "teacher.yaml:judge.pricing（用户覆盖）"), False
     if provider and provider in PRICE_TABLE:
         return PRICE_TABLE[provider], False
-    if not provider and judge_base and _is_loopback_url(judge_base):
+    if not provider and judge_base and llm_client.is_loopback_url(judge_base):
         return (
             PriceEntry(0.0, 0.0, currency="USD", source="local", verified_on=""),
             False,
@@ -1252,7 +1252,7 @@ def _check_api_key(cfg: TeacherConfig) -> None:
 
 def _check_credentials(cfg: TeacherConfig, fixture: FixtureReplayer | None) -> None:
     """没有 key 又没有 fixture 就早失败：别让命令空跑（退出码 2）。"""
-    if cfg.api_key_env or cfg.secret_key or fixture or cfg.provider in LOCAL_PROVIDERS:
+    if cfg.api_key_env or cfg.secret_key or fixture or llm_client.is_local_provider(cfg.provider):
         return
     raise FtwError(
         "没有教师凭据：teacher.yaml 未设 api_key_env，也没有可回放的 fixture",
@@ -1311,7 +1311,7 @@ def _check_paid_approval(
     cfg: TeacherConfig, fixture: FixtureReplayer | None, *, approve: bool
 ) -> None:
     """付费云端教师未配置预算上限或未核价（token_only）时须显式审批（AGENTS §2.6 R4）。"""
-    if fixture is not None or cfg.provider in LOCAL_PROVIDERS or approve:
+    if fixture is not None or llm_client.is_local_provider(cfg.provider) or approve:
         return
     if cfg.unpriced:
         raise FtwError(
@@ -1639,7 +1639,11 @@ def _build_plan(
     total_costs = {cur: float(val) for cur, val in total_dec.items()}
     currency, total_cost, warnings = _plan_currency_summary(cfg, total_costs)
     cap, _ = _effective_budget_cap(cfg.budget)
-    has_budget = cfg.provider in LOCAL_PROVIDERS or cap is not None or cfg.budget.tokens is not None
+    has_budget = (
+        llm_client.is_local_provider(cfg.provider)
+        or cap is not None
+        or cfg.budget.tokens is not None
+    )
     return DistillPlan(
         samples=samples,
         tokens_in_per_sample=tokens_in,
@@ -1674,100 +1678,12 @@ def _plan_for(cfg: TeacherConfig, seeds: list[dict[str, Any]]) -> DistillPlan:
 # --- 教师调用 ------------------------------------------------------------------
 
 
-def _is_loopback_url(url: str) -> bool:
-    try:
-        host = (urlparse(url).hostname or "").strip().lower()
-    except ValueError:
-        return False
-    return host in LOOPBACK_HOSTS
-
-
-def _should_trust_env(provider: str | None, base_url: str) -> bool:
-    """仅回环且本地/未指定 provider 时关闭 trust_env，避免代理拦本机流量。"""
-    norm_provider = (provider or "").strip().lower()
-    if _is_loopback_url(base_url) and (not norm_provider or norm_provider in LOCAL_PROVIDERS):
-        return False
-    return True
-
-
-def _check_endpoint_ip(
-    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    label: str,
-    target: str,
-    *,
-    allow_loopback: bool,
-) -> None:
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        address = address.ipv4_mapped
-    if address.is_loopback:
-        if allow_loopback:
-            return
-        raise FtwError(
-            f"{label} 拒绝回环地址（仅 ollama/vllm 允许）：{target}",
-            code=EXIT_CONFIG,
-            hint="仅本地 provider（ollama/vllm）允许访问回环地址",
-        )
-    if (
-        address.is_link_local
-        or address.is_multicast
-        or address.is_unspecified
-        or address.is_private
-        or address.is_reserved
-    ):
-        raise FtwError(
-            f"{label} 拒绝私网/链路本地/组播/未指定/保留地址：{target}",
-            code=EXIT_CONFIG,
-            hint="请配置公开可访问的 http/https 端点，或使用 ollama/vllm 本地回环端点",
-        )
-
-
-def _validate_endpoint_url(url: str, label: str, *, provider: str | None) -> str:
-    """校验教师/评委端点 URL 与 SSRF 边界；仅 ollama/vllm 允许回环地址。"""
-    validated = ws_settings.validate_url(url, label)
-    if not validated:
-        return ""
-    host = (urlparse(validated).hostname or "").strip().lower().rstrip(".")
-    if not host:
-        raise FtwError(f"{label} 缺少主机名", code=EXIT_CONFIG)
-    allow_loopback = (provider or "").strip().lower() in LOCAL_PROVIDERS
-    if host == "localhost" or host.endswith(".localhost"):
-        if allow_loopback:
-            return validated
-        raise FtwError(
-            f"{label} 拒绝回环地址（仅 ollama/vllm 允许）：{host}",
-            code=EXIT_CONFIG,
-            hint="仅本地 provider（ollama/vllm）允许访问回环地址",
-        )
-    if host.endswith(".local"):
-        raise FtwError(f"{label} 拒绝链路本地/mDNS 地址：{host}", code=EXIT_CONFIG)
-    bare_host = host.split("%", 1)[0]
-    try:
-        address = ipaddress.ip_address(bare_host)
-    except ValueError:
-        pass
-    else:
-        _check_endpoint_ip(address, label, host, allow_loopback=allow_loopback)
-        return validated
-    try:
-        infos = socket.getaddrinfo(bare_host, None, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise FtwError(f"{label} 无法解析目标主机：{host}", code=EXIT_CONFIG) from exc
-    if not infos:
-        raise FtwError(f"{label} 无法解析目标主机：{host}", code=EXIT_CONFIG)
-    for info in infos:
-        raw_ip = str(info[4][0]).split("%", 1)[0]
-        try:
-            resolved = ipaddress.ip_address(raw_ip)
-        except ValueError as exc:
-            raise FtwError(f"{label} DNS 解析结果非法：{raw_ip}", code=EXIT_CONFIG) from exc
-        _check_endpoint_ip(resolved, label, host, allow_loopback=allow_loopback)
-    return validated
-
-
 def _build_client(cfg: TeacherConfig) -> Any:
     """建 HTTP 客户端；校验 URL、禁重定向、隔离代理环境。"""
     if cfg.base_url:
-        _validate_endpoint_url(cfg.base_url, "教师 base_url", provider=cfg.provider)
+        llm_client.validate_endpoint_url(
+            cfg.base_url, provider=cfg.provider, label="教师 base_url"
+        )
     try:
         import httpx
     except ImportError as exc:  # pragma: no cover - 环境缺依赖才走
@@ -1779,7 +1695,7 @@ def _build_client(cfg: TeacherConfig) -> Any:
     return httpx.Client(
         timeout=cfg.timeout_s,
         follow_redirects=False,
-        trust_env=_should_trust_env(cfg.provider, cfg.base_url),
+        trust_env=llm_client.should_trust_env(cfg.provider, cfg.base_url),
         transport=HTTP_TRANSPORT,
     )
 
@@ -1787,15 +1703,22 @@ def _build_client(cfg: TeacherConfig) -> Any:
 def _request_headers(
     ctx: RunContext, headers_extra: dict[str, str] | None, *, use_teacher_auth: bool
 ) -> dict[str, str]:
-    headers = {"Content-Type": "application/json"}
     if headers_extra:
-        headers.update(headers_extra)
-    has_auth = any(key.lower() in {"authorization", "x-api-key"} for key in headers)
-    if use_teacher_auth and not has_auth:
-        teacher_key = _teacher_api_key(ctx.cfg).strip()
-        if teacher_key:
-            headers["Authorization"] = f"Bearer {teacher_key}"
-    return headers
+        headers = {"Content-Type": "application/json", **headers_extra}
+        has_auth = any(key.lower() in {"authorization", "x-api-key"} for key in headers)
+        if use_teacher_auth and not has_auth:
+            return {
+                **headers,
+                **llm_client.build_auth_headers(
+                    provider="openai", api_key=_teacher_api_key(ctx.cfg)
+                ),
+            }
+        return headers
+    if use_teacher_auth:
+        return llm_client.build_auth_headers(
+            provider="openai", api_key=_teacher_api_key(ctx.cfg)
+        )
+    return {"Content-Type": "application/json"}
 
 
 def _classify_http_response(
@@ -1852,12 +1775,23 @@ def _post_json(
 
     target = url or (ctx.cfg.base_url.rstrip("/") + "/chat/completions")
     headers = _request_headers(ctx, headers_extra, use_teacher_auth=use_teacher_auth)
+    spec = llm_client.StreamPostSpec(
+        url=target,
+        payload=payload,
+        headers=headers,
+        timeout_s=float(ctx.cfg.timeout_s),
+        max_response_bytes=MAX_RESPONSE_BYTES,
+    )
     attempt = 0
     while True:
         if ctx.abort.is_set():
             return HttpOutcome(None, _abort_error(ctx))
         try:
-            response = ctx.client.post(target, headers=headers, json=payload)
+            status, resp_headers, raw = llm_client.stream_post_response(ctx.client, spec)
+        except FtwError as exc:
+            if exc.code == EXIT_TEACHER:
+                return HttpOutcome(None, _scrub_error(ctx, exc.message))
+            raise
         except httpx.TimeoutException as exc:
             if attempt < MAX_RETRIES:
                 _wait_backoff(RETRY_BACKOFF_S[attempt], ctx.abort)
@@ -1870,6 +1804,7 @@ def _post_json(
                 attempt += 1
                 continue
             return HttpOutcome(None, f"网络错误：{_scrub_error(ctx, str(exc))}")
+        response = httpx.Response(status_code=status, headers=resp_headers, content=raw)
         outcome, retry_wait = _classify_http_response(ctx, response, attempt)
         if outcome is not None:
             return outcome
@@ -1916,11 +1851,11 @@ def _wait_backoff(seconds: float, abort: threading.Event) -> None:
 
 def _anthropic_headers(cfg: TeacherConfig) -> dict[str, str]:
     """Anthropic Messages 协议：x-api-key + 固定版本头，不走 Bearer。"""
-    headers = {"anthropic-version": ANTHROPIC_VERSION}
-    key = _teacher_api_key(cfg)
-    if key or cfg.api_key_env:
-        headers["x-api-key"] = key
-    return headers
+    return llm_client.build_auth_headers(
+        provider=ANTHROPIC_PROVIDER,
+        api_key=_teacher_api_key(cfg),
+        anthropic_version=ANTHROPIC_VERSION,
+    )
 
 
 def _anthropic_payload(ctx: RunContext, input_text: str) -> dict[str, Any]:
@@ -2122,26 +2057,8 @@ def _read_cache(ctx: RunContext, key: str) -> dict[str, Any] | None:
 
 def _write_cache(ctx: RunContext, key: str, payload: dict[str, Any]) -> None:
     path = ctx.project_dir / CACHE_DIR / f"{key}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, ensure_ascii=False, indent=2)
     with ctx.lock:
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{key[:8]}.", suffix=".tmp", dir=path.parent)
-        tmp_path = Path(tmp_name)
-        try:
-            handle = os.fdopen(fd, "w", encoding="utf-8")
-        except BaseException:
-            os.close(fd)
-            tmp_path.unlink(missing_ok=True)
-            raise
-        try:
-            with handle:
-                handle.write(data)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(tmp_path, path)
-        except BaseException:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        fs.atomic_write_json(path, payload)
 
 
 # --- 执行 ----------------------------------------------------------------------
@@ -2563,9 +2480,11 @@ def _judge_http_client(
         ctx.cfg.provider if judge_base_url == ctx.cfg.base_url else None
     )
     if judge_base_url:
-        _validate_endpoint_url(judge_base_url, "评委 base_url", provider=effective_provider)
-    teacher_trust = _should_trust_env(ctx.cfg.provider, ctx.cfg.base_url)
-    judge_trust = _should_trust_env(effective_provider, judge_base_url)
+        llm_client.validate_endpoint_url(
+            judge_base_url, provider=effective_provider, label="评委 base_url"
+        )
+    teacher_trust = llm_client.should_trust_env(ctx.cfg.provider, ctx.cfg.base_url)
+    judge_trust = llm_client.should_trust_env(effective_provider, judge_base_url)
     if ctx.client_injected or teacher_trust == judge_trust:
         return ctx.client, False
     import httpx
@@ -2643,7 +2562,9 @@ def _judge_anthropic(
         return _judge_result(
             ctx, {"score": 0.0, "reason": "评委调用失败：未配置 Anthropic 评委 base_url"}, 0, 0
         )
-    base = _validate_endpoint_url(base, "评委 base_url", provider=ANTHROPIC_PROVIDER)
+    base = llm_client.validate_endpoint_url(
+        base, provider=ANTHROPIC_PROVIDER, label="评委 base_url"
+    )
     judge_cfg = _build_judge_cfg(ctx, ANTHROPIC_PROVIDER, base)
     judge_ctx = replace(
         ctx,
@@ -2651,10 +2572,11 @@ def _judge_anthropic(
         prompt=PromptTemplate(version=ctx.prompt.version, system=system_prompt, template="{input}"),
     )
     payload = _anthropic_payload(judge_ctx, user_prompt)
-    headers = {"anthropic-version": ANTHROPIC_VERSION}
-    judge_key = _judge_api_key(verify).strip()
-    if judge_key:
-        headers["x-api-key"] = judge_key
+    headers = llm_client.build_auth_headers(
+        provider=ANTHROPIC_PROVIDER,
+        api_key=_judge_api_key(verify),
+        anthropic_version=ANTHROPIC_VERSION,
+    )
     client, owned = _judge_http_client(ctx, ANTHROPIC_PROVIDER, base)
     try:
         outcome = _post_json(
@@ -2686,8 +2608,8 @@ def _judge_trace(ctx: RunContext, record: dict[str, Any]) -> dict[str, Any]:
         return _judge_anthropic(ctx, system_prompt, user_prompt)
     effective_base = verify.judge_base_url or ctx.cfg.base_url
     if verify.judge_base_url:
-        effective_base = _validate_endpoint_url(
-            verify.judge_base_url, "评委 base_url", provider=verify.judge_provider
+        effective_base = llm_client.validate_endpoint_url(
+            verify.judge_base_url, provider=verify.judge_provider, label="评委 base_url"
         )
     payload = {
         "model": verify.judge_model,
@@ -2696,8 +2618,9 @@ def _judge_trace(ctx: RunContext, record: dict[str, Any]) -> dict[str, Any]:
             {"role": "user", "content": user_prompt},
         ],
     }
-    judge_key = _judge_api_key(verify).strip()
-    headers_extra = {"Authorization": f"Bearer {judge_key}"} if judge_key else None
+    headers_extra = llm_client.build_auth_headers(
+        provider="openai", api_key=_judge_api_key(verify)
+    )
     url = f"{effective_base.rstrip('/')}/chat/completions" if effective_base else None
     client, owned = _judge_http_client(ctx, verify.judge_provider, effective_base)
     try:
@@ -2970,8 +2893,7 @@ def _enforce_quality(records: list[dict[str, Any]], cfg: TeacherConfig) -> None:
 def _write_report(project_dir: Path, summary: dict[str, Any]) -> None:
     """写蒸馏报告：成本、通过率、拒绝原因分布。"""
     path = project_dir / REPORT_FILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    fs.atomic_write_json(path, summary)
 
 
 def _update_report(
@@ -2990,8 +2912,7 @@ def _update_report(
     data["excluded_total"] = sum(excluded.values())
     data["dataset_version"] = version
     data["dataset_rows"] = rows
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    fs.atomic_write_json(path, data)
 
 
 def _filter_records(

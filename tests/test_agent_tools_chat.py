@@ -191,6 +191,7 @@ def test_ext04_train_stop_rejects_brief_and_plain_deploy_cards() -> None:
         {"status": "approved", "kind": "deploy"},
         {"status": "approved", "kind": "deploy", "payload": {"project": "demo"}},
         {"status": "pending", "kind": "deploy", "payload": {"action": "stop"}},
+        {"status": "approved", "kind": "deploy", "payload": {"action": "stop", "job_id": JOB_ID}},
     ):
         with pytest.raises(FtwError) as caught:
             run_tool(TOOL_TRAIN_STOP, dict(stop_params), approval=bad_card)
@@ -199,7 +200,7 @@ def test_ext04_train_stop_rejects_brief_and_plain_deploy_cards() -> None:
     valid_stop_card = {
         "status": "approved",
         "kind": "deploy",
-        "payload": {"action": "stop", "job_id": JOB_ID},
+        "payload": {"action": "stop", "job_id": JOB_ID, "project": "demo"},
     }
     with pytest.raises(FtwError) as reached:
         run_tool(TOOL_TRAIN_STOP, dict(stop_params), approval=valid_stop_card)
@@ -1656,12 +1657,13 @@ def test_wave1_approval_bindings_for_all_l3_and_collect_tools(
         )
     assert cg_err.value.code == EXIT_APPROVAL
 
-    # train.stop：job_id 必填且匹配，project 存在时须匹配
+    # train.stop：job_id 与 project 均必填且匹配
     _fabricate_job(workspace, "demo", None, ["running"])
     for bad_stop in (
         {"action": "stop"},
-        {"action": "stop", "job_id": "other-job"},
-        {"action": "stop", "job_id": None},
+        {"action": "stop", "job_id": JOB_ID},
+        {"action": "stop", "job_id": "other-job", "project": "demo"},
+        {"action": "stop", "job_id": None, "project": "demo"},
         {"action": "stop", "job_id": JOB_ID, "project": "other"},
         {"action": "stop", "job_id": JOB_ID, "project": ""},
     ):
@@ -1674,7 +1676,7 @@ def test_wave1_approval_bindings_for_all_l3_and_collect_tools(
             )
         assert stop_err.value.code == EXIT_APPROVAL
 
-    # code.apply：project 与 proposal_id 必填且匹配；data.apply：键存在时严格校验
+    # code.apply 与 data.apply：project 与 proposal_id 均必填且匹配
     prop_id = "code-v1-" + "a" * 16
     for bad_code in (
         {},
@@ -1698,9 +1700,12 @@ def test_wave1_approval_bindings_for_all_l3_and_collect_tools(
         assert code_err.value.code == EXIT_APPROVAL
 
     for bad_split in (
+        {},
+        {"project": "demo"},
+        {"proposal_id": "split-v1.yaml"},
         {"project": "other", "proposal_id": "split-v1.yaml"},
         {"project": "demo", "proposal_id": "split-v2.yaml"},
-        {"proposal_id": ""},
+        {"project": "demo", "proposal_id": ""},
     ):
         with pytest.raises(FtwError) as split_err:
             run_tool(
@@ -1737,6 +1742,9 @@ def test_wave1_approval_bindings_for_all_l3_and_collect_tools(
         encoding="utf-8",
     )
     for bad_collect in (
+        {},
+        {"project": "demo"},
+        {"manifest_ref": "datasets/source/collect.yaml"},
         {"project": "other", "manifest_ref": "datasets/source/collect.yaml"},
         {"project": "demo", "manifest_ref": "datasets/source/other.yaml"},
     ):
@@ -1883,7 +1891,11 @@ def test_wave1_idempotency_released_on_unexpected_exception(
                 "yes": True,
                 "idempotency_key": "rel-da",
             },
-            approval={"status": "approved", "kind": "split"},
+            approval={
+                "status": "approved",
+                "kind": "split",
+                "payload": {"project": "demo", "proposal_id": "split-v1.yaml"},
+            },
             executors={"root": workspace},
         )
     assert jobs.idempotency_lookup(workspace, "apply:demo:split-v1.yaml", "rel-da") == (False, None)

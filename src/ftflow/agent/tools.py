@@ -26,9 +26,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import re
-import tempfile
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -56,6 +54,7 @@ from ftflow.core import (
     audit,
     chat,
     edits,
+    fs,
     generator,
     hardware,
     jobs,
@@ -649,6 +648,9 @@ def _check_deploy_binding(name: str, payload: Mapping[str, Any], params: Any) ->
         _check_str_binding(
             name, payload, "job_id", str(getattr(params, "job_id", "") or ""), required=True
         )
+        proj = payload.get("project")
+        if not isinstance(proj, str) or not proj:
+            _check_binding_mismatch(name, "project", proj, "<job.project>")
     elif name == TOOL_CODE_APPLY:
         _check_str_binding(
             name, payload, "project", str(getattr(params, "project", "") or ""), required=True
@@ -661,12 +663,19 @@ def _check_deploy_binding(name: str, payload: Mapping[str, Any], params: Any) ->
             required=True,
         )
     elif name == TOOL_DATA_APPLY:
-        # 暂无内置 split 发卡器，且存量跨域测试未传 payload；键存在时严格校验。
-        _check_str_binding(name, payload, "project", str(getattr(params, "project", "") or ""))
         _check_str_binding(
-            name, payload, "proposal_id", str(getattr(params, "proposal_id", "") or "")
+            name, payload, "project", str(getattr(params, "project", "") or ""), required=True
+        )
+        _check_str_binding(
+            name,
+            payload,
+            "proposal_id",
+            str(getattr(params, "proposal_id", "") or ""),
+            required=True,
         )
     elif name == TOOL_CODE_GENERATE:
+        # planner._enter_briefing 在工程尚不存在时签发 kind=brief 卡片（project_name=None），
+        # 故仅在卡片携带 project 键时强校验一致性，不设 required=True。
         _check_str_binding(name, payload, "project", str(getattr(params, "project", "") or ""))
 
 
@@ -1354,7 +1363,7 @@ def _train_stop(
     approval = executors.get(EXEC_APPROVAL)
     if approval is not None:
         _status, _kind, payload = _approval_view(approval)
-        _check_str_binding(TOOL_TRAIN_STOP, payload, "project", job.project)
+        _check_str_binding(TOOL_TRAIN_STOP, payload, "project", job.project, required=True)
     scope = f"stop:{params.job_id}"
     fingerprint = _tool_fingerprint(params)
     claimed, _ = jobs.idempotency_lookup(
@@ -1571,9 +1580,15 @@ def _data_collect(
                     code=EXIT_APPROVAL,
                     hint="请先批准 kind=collect 的审批卡片后重试",
                 )
-            _check_str_binding(TOOL_DATA_COLLECT, approval_payload, "project", params.project)
             _check_str_binding(
-                TOOL_DATA_COLLECT, approval_payload, "manifest_ref", params.manifest_ref
+                TOOL_DATA_COLLECT, approval_payload, "project", params.project, required=True
+            )
+            _check_str_binding(
+                TOOL_DATA_COLLECT,
+                approval_payload,
+                "manifest_ref",
+                params.manifest_ref,
+                required=True,
             )
             approved_via_card = True
         elif not params.yes:
@@ -1789,24 +1804,6 @@ def _audit_run(
 # --- M2-C 扩展工具（ADR-0031 D4）：选型 / 目标 / 评测 / 导出 / 试聊 ------------
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    """同目录临时文件 + fsync + os.replace 原子落盘，失败时清理临时文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", text=True
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def _change_entry(loc: str, old: Any, new: Any) -> dict[str, Any]:
     return {"loc": loc, "old": old, "new": new, "changed": old != new}
 
@@ -1934,7 +1931,7 @@ def _sync_recipes_after_apply(
             continue
         dest = project_dir / relative
         paths.assert_no_symlink_chain(dest, project_dir)
-        _atomic_write_text(dest, body)
+        fs.atomic_write_text(dest, body)
         fresh_baselines[relative] = hashlib.sha256(body.encode("utf-8")).hexdigest()
     if fresh_baselines:
         edits.baseline_update(project_dir, fresh_baselines)
@@ -1974,7 +1971,7 @@ def _apply_selector_choice(
                 code=EXIT_CONFIG,
                 hint=f"位置 {spec_errors[0].loc}",
             )
-        _atomic_write_text(
+        fs.atomic_write_text(
             project_yaml, yaml.safe_dump(updated_raw, allow_unicode=True, sort_keys=False)
         )
         skipped_recipes = _sync_recipes_after_apply(project_dir, states, adopted)
@@ -2119,7 +2116,7 @@ def _run_eval_audit(workspace_root: Path, project_dir: Path) -> None:
     report_path = project_dir / "reports" / "leakage.json"
     paths.assert_no_symlink_chain(report_path.parent, workspace_root)
     paths.assert_no_symlink_chain(report_path, workspace_root)
-    _atomic_write_text(report_path, json.dumps(result, ensure_ascii=False, indent=2))
+    fs.atomic_write_text(report_path, json.dumps(result, ensure_ascii=False, indent=2))
     if not result.get("ok"):
         overlaps = result.get("overlaps") or []
         samples = "；".join(str(item.get("prompt", ""))[:60] for item in overlaps[:3])

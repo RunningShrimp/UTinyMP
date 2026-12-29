@@ -1,18 +1,16 @@
 """工作区设置中心与 0600 本地机密库（REQ-ONB-003，严格叶模块）。
 
-仅依赖标准库、Pydantic、`core/errors.py`、`core/locks.py` 与 `core/paths.py`，供
-`models` / `doctor` / `runner` / `distill` / `planner` / `api` 共用，避免循环依赖。
+仅依赖标准库、Pydantic、`core/errors.py`、`core/fs.py`、`core/llm_client.py`、
+`core/locks.py` 与 `core/paths.py`，供 `models` / `doctor` / `runner` / `distill` /
+`planner` / `api` 共用，避免循环依赖。
 """
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import os
 import re
-import socket
 import stat
-import tempfile
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -22,7 +20,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ftflow.core import locks
+from ftflow.core import fs, llm_client, locks
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.paths import WORKSPACE_CACHE_DIR
 
@@ -39,9 +37,9 @@ SCRUB_PLACEHOLDER = "***"
 PROBE_TIMEOUT_S = 10.0
 PROBE_MAX_DETAIL_CHARS = 200
 PROBE_MAX_TOKENS = 1
-ANTHROPIC_PROVIDER = "anthropic"
-ANTHROPIC_VERSION = "2023-06-01"
-ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+ANTHROPIC_PROVIDER = llm_client.ANTHROPIC_PROVIDER
+ANTHROPIC_VERSION = llm_client.ANTHROPIC_VERSION
+ALLOWED_URL_SCHEMES = llm_client.ALLOWED_URL_SCHEMES
 SLOT_NAMES: tuple[str, ...] = ("chat_llm", "distill_teacher", "eval_judge")
 
 HF_TOKEN_ENV = "HF_TOKEN"
@@ -60,7 +58,7 @@ MODELSCOPE_TOKEN_RE = re.compile(
     r"""((?:["']?)MODELSCOPE_API_TOKEN(?:["']?)\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
     re.IGNORECASE,
 )
-LOCAL_PROBE_PROVIDERS = frozenset({"ollama", "vllm"})
+LOCAL_PROBE_PROVIDERS = llm_client.LOCAL_PROVIDERS
 HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::(\d{1,5}))?$")
 MAX_PORT = 65535
 
@@ -296,23 +294,7 @@ def _read_json_file(path: Path, label: str) -> dict[str, Any]:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any], *, mode: int | None = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        raise FtwError(f"{path.name} 不能是符号链接", code=EXIT_CONFIG)
-    encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    fs.atomic_write_json(path, payload, mode=mode)
 
 
 def _check_and_fix_secrets_mode(path: Path) -> str | None:
@@ -493,6 +475,13 @@ def apply_slot_patch(
             api_key = ""
         elif patch.api_key is not None:
             api_key = _validate_text(patch.api_key, "api_key")
+    if base_url:
+        llm_client.validate_endpoint_url(
+            base_url,
+            provider=provider,
+            label="base_url",
+            allow_dns_resolve=False,
+        )
     updated = LlmSlotSettings(provider=provider, base_url=base_url, model=model)
     return updated, api_key
 
@@ -576,124 +565,43 @@ def update_settings(root: Path, patch: SettingsPatch) -> dict[str, Any]:
         return _update_settings_locked(root, patch)
 
 
-def _probe_request_args(req: EndpointProbe) -> tuple[str, dict[str, str], dict[str, Any]]:
-    base = req.base_url.rstrip("/")
-    if req.provider.strip().lower() == ANTHROPIC_PROVIDER:
-        headers = {"anthropic-version": ANTHROPIC_VERSION, "Content-Type": "application/json"}
-        if req.api_key:
-            headers["x-api-key"] = req.api_key
-        body: dict[str, Any] = {
-            "model": req.model,
-            "max_tokens": PROBE_MAX_TOKENS,
-            "system": "ping",
-            "messages": [{"role": "user", "content": "ping"}],
-        }
-        return f"{base}/v1/messages", headers, body
-    headers = {"Content-Type": "application/json"}
-    if req.api_key:
-        headers["Authorization"] = f"Bearer {req.api_key}"
-    body = {
-        "model": req.model,
-        "max_tokens": PROBE_MAX_TOKENS,
-        "messages": [{"role": "user", "content": "ping"}],
-    }
-    return f"{base}/chat/completions", headers, body
-
-
-def _check_probe_ip(
-    addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool
-) -> None:
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    if addr.is_loopback:
-        if allow_loopback:
-            return
-        raise FtwError(
-            "禁止探测本地回环地址（仅 ollama / vllm 允许）",
-            code=EXIT_CONFIG,
-        )
-    if (
-        addr.is_link_local
-        or addr.is_multicast
-        or addr.is_unspecified
-        or addr.is_private
-        or addr.is_reserved
-    ):
-        raise FtwError(f"禁止探测内网或受限地址：{addr}", code=EXIT_CONFIG)
-
-
-def _validate_probe_target(base_url: str, provider: str) -> None:
-    """SSRF 防护：拒绝链路本地/私网/组播/未指定地址，仅本地推理 provider 放行回环。"""
-    parsed = urlparse(base_url)
-    raw_host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not raw_host:
-        raise FtwError("base_url 缺少主机名", code=EXIT_CONFIG)
-    allow_loopback = provider.strip().lower() in LOCAL_PROBE_PROVIDERS
-    if raw_host == "localhost" or raw_host.endswith(".localhost"):
-        if allow_loopback:
-            return
-        raise FtwError(
-            "禁止探测本地回环地址（仅 ollama / vllm 允许）",
-            code=EXIT_CONFIG,
-        )
-    host_no_zone = raw_host.split("%", 1)[0]
-    try:
-        literal = ipaddress.ip_address(host_no_zone)
-    except ValueError:
-        literal = None
-    if literal is not None:
-        _check_probe_ip(literal, allow_loopback=allow_loopback)
-        return
-    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-    try:
-        infos = socket.getaddrinfo(raw_host, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise FtwError(f"无法解析探测目标域名：{raw_host}", code=EXIT_CONFIG) from exc
-    if not infos:
-        raise FtwError(f"无法解析探测目标域名：{raw_host}", code=EXIT_CONFIG)
-    for info in infos:
-        sockaddr = info[4]
-        ip_str = str(sockaddr[0]).split("%", 1)[0]
-        try:
-            resolved = ipaddress.ip_address(ip_str)
-        except ValueError as exc:
-            raise FtwError(f"探测目标解析结果非法：{ip_str}", code=EXIT_CONFIG) from exc
-        _check_probe_ip(resolved, allow_loopback=allow_loopback)
-
-
 def probe_endpoint(req: EndpointProbe) -> dict[str, Any]:
     """探测 LLM 端点连通性（OpenAI / Anthropic）；错误细节先全量脱敏再截断。"""
-    import httpx
-
     validated_url = validate_url(req.base_url, "base_url")
     provider = _validate_text(req.provider, "provider")
     model = _validate_text(req.model, "model")
     if not provider or not validated_url or not model:
         return {"ok": False, "latency_ms": 0, "detail": "请先填写 provider、base_url 与 model"}
-    _validate_probe_target(validated_url, provider)
-    url, headers, body = _probe_request_args(
-        EndpointProbe(
-            slot=req.slot,
+    llm_client.validate_endpoint_url(validated_url, provider=provider, label="base_url")
+    is_anthropic = provider.strip().lower() == ANTHROPIC_PROVIDER
+    url, headers, body = llm_client.build_chat_request(
+        llm_client.ChatRequestSpec(
             provider=provider,
             base_url=validated_url,
             model=model,
             api_key=req.api_key,
-            timeout_s=req.timeout_s,
-            extra_scrub=req.extra_scrub,
+            prompt="ping",
+            system="ping" if is_anthropic else "",
+            max_tokens=PROBE_MAX_TOKENS,
         )
     )
     extra = tuple(value for value in (req.api_key, *req.extra_scrub) if value)
     started = time.monotonic()
     try:
-        response = httpx.post(
-            url, headers=headers, json=body, timeout=req.timeout_s, follow_redirects=False
+        status, resp_body = llm_client.post_json(
+            url,
+            body,
+            headers=headers,
+            timeout_s=req.timeout_s,
+            trust_env=llm_client.should_trust_env(provider, validated_url),
         )
     except Exception as exc:
         latency_ms = int((time.monotonic() - started) * 1000)
         detail = scrub_secrets(str(exc) or type(exc).__name__, extra)[:PROBE_MAX_DETAIL_CHARS]
         return {"ok": False, "latency_ms": latency_ms, "detail": detail}
     latency_ms = int((time.monotonic() - started) * 1000)
-    if response.status_code < 400:
-        return {"ok": True, "latency_ms": latency_ms, "detail": f"HTTP {response.status_code}"}
-    tail = scrub_secrets(response.text or "", extra)[:PROBE_MAX_DETAIL_CHARS]
-    return {"ok": False, "latency_ms": latency_ms, "detail": f"HTTP {response.status_code}: {tail}"}
+    if status < 400:
+        return {"ok": True, "latency_ms": latency_ms, "detail": f"HTTP {status}"}
+    raw_err = str(resp_body.get("error_text") or json.dumps(resp_body, ensure_ascii=False))
+    tail = scrub_secrets(raw_err, extra)[:PROBE_MAX_DETAIL_CHARS]
+    return {"ok": False, "latency_ms": latency_ms, "detail": f"HTTP {status}: {tail}"}

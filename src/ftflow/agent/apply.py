@@ -35,7 +35,7 @@ from typing import Any, TextIO
 
 import yaml
 
-from ftflow.core import audit, confirm, runner
+from ftflow.core import audit, runner
 from ftflow.core.errors import EXIT_CONFIG, EXIT_LEAK, FtwError
 from ftflow.core.generator import PIPELINE_PATH, render_files
 from ftflow.core.paths import assert_no_symlink_chain
@@ -58,6 +58,7 @@ SNAPSHOT_DIRS = ("datasets/validated",)
 # 构建或泄漏审计失败时自动回滚的文件与目录，确保泄漏数据不留在生效目录。
 RESTORE_FILES = (SPEC_PATH, PIPELINE_PATH)
 RESTORE_DIRS = ("datasets/validated",)
+AFFIRMATIONS = frozenset({"y", "yes", "是", "好"})
 
 
 def _now() -> str:
@@ -218,9 +219,32 @@ def _print_plan(out: TextIO, plan: ApplyPlan) -> None:
     out.write(f"预计影响 {plan.impact_rows} 行；需审批：{approval}\n")
 
 
+def _confirm_tty(
+    prompt: str,
+    *,
+    yes: bool = False,
+    stream_in: TextIO | None = None,
+    stream_out: TextIO | None = None,
+) -> bool:
+    """破坏性/不可逆动作交互确认；非交互环境未传 --yes 时抛 EXIT_CONFIG。"""
+    out = stream_out if stream_out is not None else sys.stdout
+    if yes:
+        out.write("已用 --yes 批准执行\n")
+        return True
+    source = stream_in if stream_in is not None else sys.stdin
+    if not source.isatty():
+        raise FtwError(
+            "非交互环境不能确认执行：加 --yes 显式批准",
+            code=EXIT_CONFIG,
+        )
+    out.write(prompt)
+    out.flush()
+    return source.readline().strip().lower() in AFFIRMATIONS
+
+
 def _confirm(options: ApplyOptions) -> bool:
-    """人确认才动手；确认逻辑与 CLI 共用同一处（core/confirm.py）。"""
-    return confirm.confirm(
+    """人确认才动手；非交互环境须显式 --yes。"""
+    return _confirm_tty(
         options.prompt,
         yes=options.yes,
         stream_in=options.stream_in,

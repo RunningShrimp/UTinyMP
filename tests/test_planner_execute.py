@@ -403,3 +403,37 @@ def test_request_stop_card_binds_job_id_and_project(workspace: Path) -> None:
     assert cards[0].payload["job_id"] == job_id
     assert cards[0].payload["project"] == "demo"
 
+
+def test_request_stop_derives_project_from_job_and_rejects_missing(workspace: Path) -> None:
+    from ftflow.agent import planner
+
+    conv, _ = chat.create(workspace, "停止无工程", "派生工程")
+    cid = conv.id
+    chat.transition(workspace, cid, "clarifying", actor="planner")
+    chat.transition(workspace, cid, "briefing", actor="planner")
+    chat.transition(workspace, cid, "approved", actor="human")
+    chat.transition(workspace, cid, "staging", actor="planner")
+    chat.transition(workspace, cid, "running", actor="planner")
+    job_id = "job-20261113-100000-drv1"
+    jobs.create_job(workspace, job_id, "derived", "train", "echo", f"state/logs/{job_id}.log")
+    chat.set_job(workspace, cid, job_id)
+    conversation = chat.get_conversation(workspace, cid)
+    assert not conversation.project
+    planner._request_stop(workspace, cid, conversation, planner._load_planner_state(workspace, cid))
+    cards = chat.list_approvals(workspace, cid, kind=chat.ApprovalKind.DEPLOY.value)
+    assert len(cards) == 1
+    assert cards[0].payload["project"] == "derived"
+
+    conv2, _ = chat.create(workspace, "停止缺任务", "拒绝签发")
+    cid2 = conv2.id
+    chat.transition(workspace, cid2, "clarifying", actor="planner")
+    chat.transition(workspace, cid2, "briefing", actor="planner")
+    chat.transition(workspace, cid2, "approved", actor="human")
+    chat.transition(workspace, cid2, "staging", actor="planner")
+    chat.transition(workspace, cid2, "running", actor="planner")
+    chat.set_job(workspace, cid2, "job-missing-0001")
+    conversation2 = chat.get_conversation(workspace, cid2)
+    planner._request_stop(
+        workspace, cid2, conversation2, planner._load_planner_state(workspace, cid2)
+    )
+    assert chat.list_approvals(workspace, cid2, kind=chat.ApprovalKind.DEPLOY.value) == []

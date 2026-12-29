@@ -330,7 +330,11 @@ def test_data_collect_paid_source_needs_approval(demo: Path, tmp_path: Path) -> 
             "manifest_ref": "datasets/source/collect.yaml",
             "idempotency_key": "collect-paid-card-ok",
         },
-        approval={"status": "approved", "kind": "collect"},
+        approval={
+            "status": "approved",
+            "kind": "collect",
+            "payload": {"project": "demo", "manifest_ref": "datasets/source/collect.yaml"},
+        },
         executors={"root": demo.parent.parent},
     )
     assert ok["exit_code"] == 0
@@ -459,7 +463,11 @@ def test_data_apply_without_yes_is_rejected_with_code_6(demo: Path) -> None:
     )
     proposal = proposals.proposal_dir(demo) / proposals.SPLIT_PROPOSAL
     payload = yaml.safe_load(proposal.read_text(encoding="utf-8"))
-    approved = {"status": "approved", "kind": "split"}
+    approved = {
+        "status": "approved",
+        "kind": "split",
+        "payload": {"project": "demo", "proposal_id": proposals.SPLIT_PROPOSAL},
+    }
     with pytest.raises(FtwError) as caught:
         run_tool(
             "data.apply",

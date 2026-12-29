@@ -8,19 +8,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlparse
 
 import httpx
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from ftflow.core import jobs, lifecycle, locks, paths, runner, settings, workspace
+from ftflow.core import fs, jobs, lifecycle, llm_client, locks, paths, runner, settings, workspace
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -45,7 +42,7 @@ SEED_GEN_MAX_TIMEOUT_S = 300
 SEED_GEN_MIN_COUNT = 1
 SEED_GEN_MAX_COUNT = 100
 SEED_GEN_MAX_RESPONSE_BYTES = 1_048_576
-SEED_GEN_STREAM_CHUNK_BYTES = 16_384
+SEED_GEN_STREAM_CHUNK_BYTES = llm_client.STREAM_CHUNK_BYTES
 SEED_GEN_MAX_OUTPUT_TOKENS = 8192
 SEED_GEN_BASE_PROMPT_TOKENS = 200
 SEED_GEN_TOKENS_PER_ITEM = 120
@@ -67,8 +64,7 @@ PROCESSED_REL_DIR = "datasets/processed"
 VALID_STATUSES = frozenset({"", "ok", "failed"})
 VALID_SOURCES = frozenset({"", "raw", "summary", "none"})
 VALID_VERDICTS = frozenset({"", "pass", "fail", "skip"})
-LOCAL_PROVIDERS = frozenset({"vllm", "ollama"})
-LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+LOCAL_PROVIDERS = llm_client.LOCAL_PROVIDERS
 FILE_MODE = 0o644
 
 HTTP_TRANSPORT: Any = None
@@ -230,27 +226,7 @@ def _scrub_value(value: Any, extra: tuple[str, ...]) -> Any:
 
 def _atomic_write_text(path: Path, text: str, boundary: Path) -> None:
     paths.assert_no_symlink_chain(path, boundary)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_path, FILE_MODE)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    fs.atomic_write_text(path, text, mode=FILE_MODE)
 
 
 def _check_seed_paths(root: Path, project_dir: Path, name: str) -> tuple[Path, Path]:
@@ -490,19 +466,6 @@ def _validate_seed_gen_opts(opts: SeedGenOptions) -> str:
     return goal
 
 
-def _is_loopback_url(url: str) -> bool:
-    try:
-        host = (urlparse(url).hostname or "").strip().lower()
-    except ValueError:
-        return False
-    return host in LOOPBACK_HOSTS
-
-
-def _should_trust_env(provider: str, base_url: str) -> bool:
-    """仅回环 ollama/vllm 关闭 trust_env，避免代理拦截本机流量。"""
-    return not (provider.strip().lower() in LOCAL_PROVIDERS and _is_loopback_url(base_url))
-
-
 def plan_seed_generation(root: Path, name: str, opts: SeedGenOptions) -> dict[str, Any]:
     """零联网预估阶段 1 种子生成配置、token 与告警。"""
     goal = _validate_seed_gen_opts(opts)
@@ -540,65 +503,27 @@ def plan_seed_generation(root: Path, name: str, opts: SeedGenOptions) -> dict[st
 def _build_seed_gen_request(
     slot_cfg: settings.LlmSlotSettings, api_key: str, opts: SeedGenOptions, goal: str
 ) -> tuple[str, dict[str, str], dict[str, Any]]:
-    base = settings.validate_url(slot_cfg.base_url, "distill_teacher.base_url").rstrip("/")
+    base = settings.validate_url(slot_cfg.base_url, "distill_teacher.base_url")
     system_prompt = (
         "你是高质量微调训练数据策划助手。请严格只输出一个 JSON 数组，"
         '元素形如 {"id":"seed-001","input":"用户问题"}，不要输出额外说明。'
     )
     style_note = f"\n风格要求：{opts.style.strip()}" if opts.style.strip() else ""
     user_prompt = f"业务目标：{goal}\n请生成 {opts.count} 条多样化的用户提问种子。{style_note}"
-    clean_key = api_key.strip()
-    if slot_cfg.provider.strip().lower() == settings.ANTHROPIC_PROVIDER:
-        headers = {
-            "anthropic-version": settings.ANTHROPIC_VERSION,
-            "Content-Type": "application/json",
-        }
-        if clean_key:
-            headers["x-api-key"] = clean_key
-        body: dict[str, Any] = {
-            "model": slot_cfg.model.strip(),
-            "max_tokens": SEED_GEN_MAX_OUTPUT_TOKENS,
-            "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
-        }
-        return f"{base}/v1/messages", headers, body
-    headers = {"Content-Type": "application/json"}
-    if clean_key:
-        headers["Authorization"] = f"Bearer {clean_key}"
-    body = {
-        "model": slot_cfg.model.strip(),
-        "max_tokens": SEED_GEN_MAX_OUTPUT_TOKENS,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
-    return f"{base}/chat/completions", headers, body
+    return llm_client.build_chat_request(
+        llm_client.ChatRequestSpec(
+            provider=slot_cfg.provider,
+            base_url=base,
+            model=slot_cfg.model,
+            api_key=api_key,
+            prompt=user_prompt,
+            system=system_prompt,
+            max_tokens=SEED_GEN_MAX_OUTPUT_TOKENS,
+        )
+    )
 
 
-def _check_content_length(resp: httpx.Response, limit: int) -> None:
-    raw_len = resp.headers.get("content-length")
-    if not raw_len:
-        return
-    try:
-        content_length = int(raw_len.strip())
-    except ValueError:
-        return
-    if content_length > limit:
-        raise FtwError(f"教师响应体超过大小上限（{limit} 字节）", code=EXIT_TEACHER)
-
-
-def _read_bounded_bytes(resp: httpx.Response, limit: int) -> bytes:
-    _check_content_length(resp, limit)
-    buf = bytearray()
-    for chunk in resp.iter_bytes(chunk_size=SEED_GEN_STREAM_CHUNK_BYTES):
-        buf.extend(chunk)
-        if len(buf) > limit:
-            raise FtwError(f"教师响应体超过大小上限（{limit} 字节）", code=EXIT_TEACHER)
-    return bytes(buf)
-
-
-def _post_seed_gen(spec: _HttpPostSpec) -> bytes:
+def _post_seed_gen(spec: _HttpPostSpec) -> dict[str, Any]:
     try:
         with httpx.Client(
             timeout=spec.timeout_s,
@@ -606,47 +531,39 @@ def _post_seed_gen(spec: _HttpPostSpec) -> bytes:
             trust_env=spec.trust_env,
             transport=HTTP_TRANSPORT,
         ) as client:
-            with client.stream("POST", spec.url, headers=spec.headers, json=spec.body) as resp:
-                if 300 <= resp.status_code < 400:
-                    raise FtwError(f"禁止重定向：HTTP {resp.status_code}", code=EXIT_TEACHER)
-                raw = _read_bounded_bytes(resp, SEED_GEN_MAX_RESPONSE_BYTES)
-                if resp.status_code >= 400:
-                    tail = settings.scrub_secrets(
-                        raw.decode("utf-8", errors="replace"), spec.extra_scrub
-                    )[:SEED_GEN_ERROR_TAIL_CHARS]
-                    raise FtwError(
-                        f"教师调用失败：HTTP {resp.status_code}: {tail}", code=EXIT_TEACHER
-                    )
-                return raw
-    except FtwError:
-        raise
+            status, payload = llm_client.post_json(
+                spec.url,
+                spec.body,
+                headers=spec.headers,
+                timeout_s=float(spec.timeout_s),
+                max_response_bytes=SEED_GEN_MAX_RESPONSE_BYTES,
+                trust_env=spec.trust_env,
+                client=client,
+            )
+    except FtwError as exc:
+        if "LLM 响应体超过大小上限" in exc.message:
+            raise FtwError(
+                f"教师响应体超过大小上限（{SEED_GEN_MAX_RESPONSE_BYTES} 字节）",
+                code=EXIT_TEACHER,
+            ) from exc
+        if "LLM 响应不是合法 JSON 对象" in exc.message:
+            raise FtwError("教师响应体不是合法 UTF-8 JSON", code=EXIT_TEACHER) from exc
+        detail = settings.scrub_secrets(exc.message, spec.extra_scrub)
+        raise FtwError(detail[:SEED_GEN_ERROR_TAIL_CHARS], code=exc.code) from exc
     except httpx.HTTPError as exc:
         detail = settings.scrub_secrets(str(exc) or type(exc).__name__, spec.extra_scrub)
         raise FtwError(
             f"教师请求异常：{detail[:SEED_GEN_ERROR_TAIL_CHARS]}", code=EXIT_TEACHER
         ) from exc
+    if status >= 400:
+        raw_err = str(payload.get("error_text") or json.dumps(payload, ensure_ascii=False))
+        tail = settings.scrub_secrets(raw_err, spec.extra_scrub)[:SEED_GEN_ERROR_TAIL_CHARS]
+        raise FtwError(f"教师调用失败：HTTP {status}: {tail}", code=EXIT_TEACHER)
+    return payload
 
 
 def _extract_assistant_text(provider: str, payload: Any, extra_scrub: tuple[str, ...]) -> str:
-    if not isinstance(payload, dict):
-        raise FtwError("教师响应不是 JSON 对象", code=EXIT_TEACHER)
-    if provider.strip().lower() == settings.ANTHROPIC_PROVIDER:
-        blocks = payload.get("content")
-        if not isinstance(blocks, list):
-            raise FtwError("Anthropic 响应缺少 content 数组", code=EXIT_TEACHER)
-        text = "".join(
-            str(b.get("text") or "")
-            for b in blocks
-            if isinstance(b, dict) and b.get("type") == "text"
-        )
-    else:
-        choices = payload.get("choices")
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise FtwError("OpenAI 响应缺少 choices[0]", code=EXIT_TEACHER)
-        message = choices[0].get("message")
-        text = str(message.get("content") or "") if isinstance(message, dict) else ""
-    if not text.strip():
-        raise FtwError("教师未返回可用内容", code=EXIT_TEACHER)
+    text = llm_client.extract_chat_text(provider, payload)
     return settings.scrub_secrets(text.strip(), extra_scrub)
 
 
@@ -733,6 +650,11 @@ def generate_seeds(root: Path, name: str, opts: SeedGenOptions) -> dict[str, Any
                 code=EXIT_CONFIG,
                 hint="请先在设置中配置 provider / base_url / model",
             )
+        llm_client.validate_endpoint_url(
+            slot_cfg.base_url,
+            provider=slot_cfg.provider,
+            label="distill_teacher.base_url",
+        )
         url, headers, body = _build_seed_gen_request(slot_cfg, api_key, opts, goal)
         extra_scrub = tuple(v for v in (api_key, *settings.secret_values_for_scrub(root)) if v)
         spec = _HttpPostSpec(
@@ -740,14 +662,10 @@ def generate_seeds(root: Path, name: str, opts: SeedGenOptions) -> dict[str, Any
             headers=headers,
             body=body,
             timeout_s=opts.timeout_s,
-            trust_env=_should_trust_env(slot_cfg.provider, slot_cfg.base_url),
+            trust_env=llm_client.should_trust_env(slot_cfg.provider, slot_cfg.base_url),
             extra_scrub=extra_scrub,
         )
-        raw = _post_seed_gen(spec)
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise FtwError("教师响应体不是合法 UTF-8 JSON", code=EXIT_TEACHER) from exc
+        payload = _post_seed_gen(spec)
         text = _extract_assistant_text(slot_cfg.provider, payload, extra_scrub)
         generated = _parse_generated_seeds(text, opts.count)
         ctx = _SeedCommitContext(root=root, project_dir=project_dir, name=name, slot_cfg=slot_cfg)

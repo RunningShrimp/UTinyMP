@@ -904,7 +904,7 @@ def test_reopen_isolates_round1_approved_deploy_and_stop_cards(
         tmp_path,
         cid,
         "deploy",
-        {"action": "stop", "job_id": JID},
+        {"action": "stop", "job_id": JID, "project": "demo"},
         summary="round1 stop",
         expires_at="2099-01-01T00:00:00+00:00",
     )
