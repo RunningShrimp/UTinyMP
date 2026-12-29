@@ -876,11 +876,9 @@ def _alternatives(
 
 
 def _unsupported_note(task: str) -> Note:
-    """R6：本版不支持的任务行；grpo 附显存参考（efficient §5.4）。"""
+    """R6：本版不支持的任务行。"""
     message = (f"task={task} 本版不支持"
                f"（SUPPORTED_TASKS={'/'.join(SUPPORTED_TASKS)}，走 ADR 里程碑）")
-    if task == "grpo":
-        message += f"；{GRPO_REFERENCE}"
     return Note(rule_id="R6", basis=BASIS_SUPPORT, message=message)
 
 

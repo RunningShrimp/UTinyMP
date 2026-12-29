@@ -29,28 +29,24 @@ flowchart TD
         CS --> FIELDS --> PORTS
     end
 
+    subgraph GUARD["D4: Tool-Calling 安检与显存估算 (REQ-ADV-002/003)"]
+        TG["core/template_guard.py: THINKING_LEAKAGE / THINK_RATIO_IMBALANCE / TOOL_ROLE_LOSS_MASKING / TOOL_CALL_SCHEMA_INVALID"]
+        SEL["core/selector.py: 2026 目录 (28 条) + cutoff_len / DPO ref / GRPO rollout / vision"]
+        TG -. "起跑预检与配比提示" .-> SEL
+    end
+
     subgraph ADAPTERS["D2: 双新引擎适配器与零棘轮门禁 (REQ-ADV-001)"]
         LF["adapters/llamafactory.py (既有基线)"]
         UT["adapters/unsloth_trl.py (CUDA: DAPO / FP16 / FP8 RL / NVFP4 / QAT)"]
         MLX["adapters/mlx.py (Apple Silicon: mlx-lm / mlx-vlm / --dequantize fuse)"]
         FIT["scripts/fitness_check.sh: 4 引擎名仅限 core/spec.py"]
-        PORTS --> LF
-        PORTS --> UT
-        PORTS --> MLX
-        FIT -. "CI 门禁" .-> CS
     end
 
     subgraph RFT["D3: 声明式 RFT Grader DSL (REQ-ADV-002)"]
+        API["/api/rft/graders/{presets,test} (HTTP 禁用 python_sandbox)"]
         DSL["core/rft_graders.py: 5 类规则"]
-        SBX["python_sandbox: -I -S 隔离子进程 (默认 fail-closed)"]
-        API["/api/rft/graders/{presets,test}"]
-        DSL --> SBX
-        DSL --> API
-    end
-
-    subgraph GUARD["D4: Tool-Calling 安检与显存估算 (REQ-ADV-002/003)"]
-        TG["core/template_guard.py: THINKING_LEAKAGE / THINK_RATIO_IMBALANCE / TOOL_ROLE_LOSS_MASKING / TOOL_CALL_SCHEMA_INVALID"]
-        SEL["core/selector.py: 2026 目录 + cutoff_len / DPO ref / GRPO rollout / vision"]
+        SBX["regex 与 python_sandbox: -I -S -X utf8 隔离子进程 (默认 fail-closed)"]
+        API --> DSL --> SBX
     end
 
     subgraph EXPORT["D5: VLM 双文件 GGUF 与 imatrix 门禁 (REQ-ADV-003)"]
@@ -59,9 +55,12 @@ flowchart TD
         EXP --> IMX
     end
 
-    API --> UT
-    TG --> SEL
     SEL --> PORTS
+    PORTS --> LF
+    PORTS --> UT
+    PORTS --> MLX
+    FIT -. "CI 门禁" .-> CS
+    DSL -. "Grader 规范" .-> UT
     LF --> EXP
     UT --> EXP
     MLX --> EXP
@@ -117,10 +116,10 @@ flowchart TD
 
 1. **静态安检扩展（`src/ftflow/core/template_guard.py`）**：
    - 沿用现有只读 `O_NOFOLLOW|O_NONBLOCK` 快照与样本限额机制（零联网、防软链/FIFO 竞态），新增 4 类检查码：
-     - **`THINKING_LEAKAGE`**：检测 `assistant` 消息未闭合 `<think>`、孤立 `</think>` 或 `tool_calls` 参数中泄漏思考标签；
+     - **`THINKING_LEAKAGE`**：检测 `assistant` 消息未闭合 `<think>`、孤立 `</think>`、内联 `<tool_call>...</tool_call>` 块或 `tool_calls` 参数中泄漏思考标签；
      - **`THINK_RATIO_IMBALANCE`**：检测混合思考数据集中思考样本占比失衡风险；
      - **`TOOL_ROLE_LOSS_MASKING`**：校验含 `role: tool` 消息的样本或模板是否配置 loss masking（防止将工具回包当作策略输出计算梯度）；
-     - **`TOOL_CALL_SCHEMA_INVALID`**：校验 `<tool_call>`/`tool_calls` 载荷 JSON 结构及孤立 `role=tool` 顺序合法性。
+     - **`TOOL_CALL_SCHEMA_INVALID`**：校验结构化 `tool_calls` 的 `function.name`/`function.arguments` JSON 合法性及孤立 `role=tool` 顺序（须紧跟含 `tool_calls` 或 `<tool_call>` 的 `assistant` 消息）；内联 `<tool_call>...</tool_call>` 块当前仅检测思考标签泄漏，不解析其内部 JSON。
 2. **2026 模型目录与显存估算（`src/ftflow/core/selector.py`）**：
    - 实盘 `selector.py` 共含 **28 条**模型目录项，本次 M5 新增 **8 条**：`Qwen3.5-{0.8B,4B,9B}`、`Qwen3-VL-{4B,8B}-Instruct`、`gemma-4-{E2B,E4B}-it`、`FunctionGemma-270M-it`（`gpt-oss-20b` 与 `PaddleOCR-VL-0.9B` 为后续规划（未落盘））；
    - 增强显存估算公式在原有参数量/精度/LoRA 基础上纳入 4 项增量开销：**`cutoff_len`**（长序列 KV/激活缩放）、**DPO ref**（参考模型常驻/卸载权重开销）、**GRPO rollout**（多候选并发采样 KV 与缓冲）、**vision**（图像编码器与动态分辨率视觉 token 开销）。
@@ -160,5 +159,5 @@ flowchart TD
 1. **`REQ-ADV-001`（多引擎 SPI 与零棘轮守卫）**：Given `core/ports.py` 注册 `llamafactory`/`unsloth_trl`/`mlx` 三适配器，When 运行 `bash scripts/fitness_check.sh` 与 `uv run pytest tests/test_architecture.py`，Then 退出码为 `0`；在除 `core/spec.py` 外任一 `core/*.py` 写入 `'llamafactory'`/`'unsloth'`/`'unsloth_trl'`/`'mlx'`（单双引号）均被门禁拒绝（返回非 `0`）。
 2. **`REQ-ADV-001`（双新适配器策略）**：Given CUDA `CC = 8.9` / `10.0` 与 Apple Silicon 目标能力声明，When 调用 `unsloth_trl` 与 `mlx` 适配器渲染配置与命令，Then `unsloth_trl` 默认 `dapo` + FP16、按 `CC` 阈值门控 FP8 RL 与 NVFP4/MXFP4 并支持 TorchAO QAT，`mlx` 导出命令必含 `--dequantize`；旧单步 `sft` YAML 仍通过 `core/spec.py` 校验。
 3. **`REQ-ADV-002`（Spec 扩展与 Grader DSL）**：Given 最多 3 阶段（`SFT → DPO/GRPO`）Spec 与含 5 类规则（`exact_match`/`regex`/`json_schema`/`python_sandbox`/`rubric_judge`）的 Grader 定义，When 校验 Spec 与调用 `/api/rft/graders/{presets,test}`，Then 合法链路通过且超 3 步返回 `/training/steps` 错误；`python_sandbox` 以 `-I -S` 隔离子进程执行，超时或未授权时默认 fail-closed，HTTP `POST /api/rft/graders/test` 传 `allow_python_sandbox=True` 拒退 `EXIT_CONFIG` / HTTP `422`，`regex` 在超时隔离子进程执行防 ReDoS。
-4. **`REQ-ADV-002`（Tool-Calling 与显存估算）**：Given 含泄漏 `<think>`、失衡思考占比、未 mask `role: tool` 或非法 `<tool_call>` JSON 的样本，When 运行 `template_guard`，Then 分别报出 `THINKING_LEAKAGE`/`THINK_RATIO_IMBALANCE`/`TOOL_ROLE_LOSS_MASKING`/`TOOL_CALL_SCHEMA_INVALID`；`selector.py` 估算结果随 `cutoff_len`、DPO ref、GRPO rollout 与 vision 开关单调递增。
+4. **`REQ-ADV-002`（Tool-Calling 与显存估算）**：Given 含泄漏 `<think>`、失衡思考占比、未 mask `role: tool`、非法 `tool_calls` JSON 或孤立 `role=tool` 的样本，When 运行 `template_guard`，Then 分别报出 `THINKING_LEAKAGE`/`THINK_RATIO_IMBALANCE`/`TOOL_ROLE_LOSS_MASKING`/`TOOL_CALL_SCHEMA_INVALID`（内联 `<tool_call>` 块仅检查思考标签泄漏）；`selector.py` 估算结果随 `cutoff_len`、DPO ref、GRPO rollout 与 vision 开关单调递增。
 5. **`REQ-ADV-003`（VLM 双文件导出、`imatrix` 与头校验）**：Given VLM 导出请求与 `valid.jsonl`，When 触发 GGUF 导出（`verify_smoke=True`），Then 产出主模型 `.gguf` + `mmproj-model-f16.gguf`（`--outtype f16`），写 manifest 前确认存在且非软链，完整 GGUF magic/version/size 双文件校验执行并阻断异常产物（`gguf_verification` 含 `path`/`size`/`magic`/`version`，`sha256` 位于 `manifest.files`）；`imatrix` 仅接受 `valid.jsonl`（拒绝 `train.jsonl` / 缺失路径，R2）；`describe_model_export` 非干跑暂不透传新三选项（fail-closed）；`llama.cpp` 未核验摘要时仍 fail-closed 退 `EXIT_PREFLIGHT = 10`。

@@ -52,6 +52,8 @@ MAX_REASON_LEN = 500
 _READ_CHUNK_BYTES = 4096
 
 ALLOWED_JSON_TYPES = frozenset({"string", "integer", "number", "boolean", "array", "object"})
+# -I 会忽略 PYTHONIOENCODING，实际隔离与 UTF-8 强制由 argv 的 -I -S -X utf8 保证；
+# 此处保留最小环境变量声明以表达意图并兼容非 -I 调试场景。
 _SANDBOX_ENV: dict[str, str] = {
     "PYTHONIOENCODING": "utf-8",
     "PYTHONDONTWRITEBYTECODE": "1",
@@ -293,10 +295,17 @@ def _eval_exact_match(rule: GraderRule, sample: GraderSample, _ctx: _EvalContext
 
 
 def _run_regex_process(pattern: str, text: str, ignorecase: bool) -> _SandboxRun:
-    payload_bytes = json.dumps(
-        {"pattern": pattern, "text": text, "ignorecase": ignorecase},
-        ensure_ascii=False,
-    ).encode("utf-8")
+    try:
+        payload_bytes = json.dumps(
+            {"pattern": pattern, "text": text, "ignorecase": ignorecase},
+            ensure_ascii=False,
+        ).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        return _SandboxRun(
+            returncode=1,
+            stdout=b"",
+            stderr=f"样本含非法 Unicode 代理字符：{exc}".encode("utf-8", errors="replace"),
+        )
     argv = [sys.executable, "-I", "-S", "-X", "utf8", "-c", _REGEX_HARNESS]
     with tempfile.TemporaryDirectory(prefix="ftflow-re-") as tmp_dir:
         return _spawn_isolated(argv, tmp_dir, payload_bytes, REGEX_TIMEOUT_S)

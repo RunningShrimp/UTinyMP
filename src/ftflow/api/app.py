@@ -31,6 +31,7 @@ from ftflow.api import (
     routes_doctor,
     routes_export,
     routes_lifecycle,
+    routes_mcp,
     routes_models,
     routes_ops,
     routes_playground,
@@ -392,12 +393,13 @@ def create_app(
 
     @app.middleware("http")
     async def require_token(request: Request, call_next: Any) -> Any:
-        if guarded and request.url.path.startswith(API_PREFIX):
-            if request.url.path != f"{API_PREFIX}/health":
-                header = request.headers.get("authorization", "")
-                expected = f"Bearer {token}"
-                if not hmac.compare_digest(header.encode("utf-8"), expected.encode("utf-8")):
-                    return problem_response(request, 401, "未授权")
+        path = request.url.path
+        protected = path.startswith(API_PREFIX) or path == "/mcp" or path.startswith("/mcp/")
+        if guarded and protected and path != f"{API_PREFIX}/health":
+            header = request.headers.get("authorization", "")
+            expected = f"Bearer {token}"
+            if not hmac.compare_digest(header.encode("utf-8"), expected.encode("utf-8")):
+                return problem_response(request, 401, "未授权")
         return await call_next(request)
 
     @app.middleware("http")
@@ -458,6 +460,7 @@ def create_app(
         routes_export.build_router,
         routes_distill.build_router,
         routes_models.build_router,
+        routes_mcp.build_router,
     ):
         app.include_router(builder(ctx))
 

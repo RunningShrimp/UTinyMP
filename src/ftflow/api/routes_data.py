@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import email.parser
 import gzip
+import hashlib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from urllib.parse import unquote
 import yaml
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from ftflow.agent import collect as agent_collect
 from ftflow.agent import dataset_hub, planner, proposals, search, tools
@@ -59,6 +60,7 @@ from ftflow.core import (
     paths,
     profile,
     runner,
+    trace_import,
     tutorial,
     workspace,
 )
@@ -1013,6 +1015,7 @@ def build_router(ctx: AppContext) -> APIRouter:
     _register_workbench_routes(router, root)
     _register_hub_routes(router, root)
     _register_doc_ingest_routes(router, root)
+    _register_trace_import_routes(router, root)
     return router
 
 
@@ -1865,3 +1868,205 @@ def _register_doc_ingest_routes(router: APIRouter, root: Path) -> None:
         name: str, payload: DocToSeedsRequest, request: Request
     ) -> JSONResponse:
         return _handle_doc_to_seeds(root, name, payload, request)
+
+
+TRACE_BODY_OVERHEAD_BYTES = 2 * 1024 * 1024
+TRACE_OUTER_JSON_DEPTH = 8
+
+
+class TraceParseRequest(BaseModel):
+    """外部生产 trace 预览解析请求体（禁 extra 字段）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+    format: Literal["auto", "langfuse", "phoenix", "openai_jsonl", "litellm"] = "auto"
+    strip_system_prompt: Literal["none", "repeated", "all"] = "repeated"
+    pii_mode: Literal["detect", "redact", "reject"] = "redact"
+
+
+class TraceImportRequest(BaseModel):
+    """外部生产 trace 导入请求体（禁 extra 字段，rebuild 要求严格布尔值）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str
+    format: Literal["auto", "langfuse", "phoenix", "openai_jsonl", "litellm"] = "auto"
+    strip_system_prompt: Literal["none", "repeated", "all"] = "repeated"
+    pii_mode: Literal["detect", "redact", "reject"] = "redact"
+    rebuild: StrictBool = False
+
+
+async def _read_bounded_json_dict(
+    request: Request, max_total_bytes: int
+) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    """流式有界读取 JSON 对象请求体，超限立即返 413 防止无界内存缓冲。"""
+    content_length = request.headers.get("content-length", "").strip()
+    if (
+        content_length.isascii()
+        and content_length.isdigit()
+        and int(content_length) > max_total_bytes
+    ):
+        return None, problem_response(
+            request, 413, f"Trace 请求超过上限（{trace_import.MAX_TRACE_BYTES} 字节）"
+        )
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_total_bytes:
+            return None, problem_response(
+                request, 413, f"Trace 请求超过上限（{trace_import.MAX_TRACE_BYTES} 字节）"
+            )
+        buf.extend(chunk)
+    if not buf:
+        return None, problem_response(request, 422, "请求体不能为空", code=EXIT_PARSE)
+    try:
+        raw_text = buf.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return None, problem_response(request, 422, f"请求体 JSON 解析失败：{exc}", code=EXIT_PARSE)
+    try:
+        trace_import.check_json_depth(raw_text, max_depth=TRACE_OUTER_JSON_DEPTH)
+        parsed = json.loads(raw_text)
+    except FtwError as exc:
+        return None, problem_response(
+            request, 422, exc.message, code=exc.code, hint=exc.hint
+        )
+    except RecursionError:
+        return None, problem_response(
+            request,
+            422,
+            f"请求体 JSON 嵌套深度超过上限（{TRACE_OUTER_JSON_DEPTH}）",
+            code=EXIT_PARSE,
+        )
+    except json.JSONDecodeError as exc:
+        return None, problem_response(request, 422, f"请求体 JSON 解析失败：{exc}", code=EXIT_PARSE)
+    if not isinstance(parsed, dict):
+        return None, problem_response(request, 422, "请求体顶层必须是 JSON 对象", code=EXIT_PARSE)
+    return parsed, None
+
+
+async def _validate_trace_request(
+    request: Request, model_cls: type[TraceParseRequest] | type[TraceImportRequest]
+) -> tuple[TraceParseRequest | TraceImportRequest | None, bytes, JSONResponse | None]:
+    max_total = trace_import.MAX_TRACE_BYTES + TRACE_BODY_OVERHEAD_BYTES
+    raw_obj, err_resp = await _read_bounded_json_dict(request, max_total)
+    if err_resp is not None or raw_obj is None:
+        return None, b"", err_resp
+    try:
+        payload = model_cls.model_validate(raw_obj)
+    except ValidationError as exc:
+        errs = exc.errors()
+        detail = str(errs[0]["msg"]) if errs else "参数校验失败"
+        return (
+            None,
+            b"",
+            problem_response(request, 422, f"请求体校验失败：{detail}", code=EXIT_PARSE),
+        )
+    try:
+        content_bytes = payload.content.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        return (
+            None,
+            b"",
+            problem_response(request, 422, f"Trace 内容不是有效 UTF-8：{exc}", code=EXIT_PARSE),
+        )
+    if len(content_bytes) > trace_import.MAX_TRACE_BYTES:
+        return (
+            None,
+            b"",
+            problem_response(
+                request, 413, f"Trace 内容超过上限（{trace_import.MAX_TRACE_BYTES} 字节）"
+            ),
+        )
+    return payload, content_bytes, None
+
+
+async def _handle_trace_parse(root: Path, name: str, request: Request) -> JSONResponse:
+    try:
+        await asyncio.to_thread(_checked_project_dir, root, name)
+    except FtwError as exc:
+        return await asyncio.to_thread(ftw_problem_response, root, request, exc)
+    payload, content_bytes, err_resp = await _validate_trace_request(request, TraceParseRequest)
+    if err_resp is not None or payload is None:
+        return err_resp or problem_response(request, 422, "请求体无效", code=EXIT_PARSE)
+    opts = trace_import.TraceImportOptions(
+        format=payload.format,
+        strip_system_prompt=payload.strip_system_prompt,
+        pii_mode=payload.pii_mode,
+    )
+    try:
+        body = await asyncio.to_thread(trace_import.parse_traces, content_bytes, options=opts)
+    except trace_import.TraceTooLargeError as exc:
+        return problem_response(request, 413, exc.message, code=exc.code, hint=exc.hint)
+    except FtwError as exc:
+        return await asyncio.to_thread(ftw_problem_response, root, request, exc)
+    return JSONResponse(status_code=200, content=await asyncio.to_thread(scrub_obj, root, body))
+
+
+def _execute_trace_import(
+    root: Path,
+    name: str,
+    content_bytes: bytes,
+    opts: trace_import.TraceImportOptions,
+) -> dict[str, Any]:
+    raw_body = trace_import.import_traces_to_project(root, name, content_bytes, options=opts)
+    return {**scrub_obj(root, raw_body), "replayed": False}
+
+
+async def _handle_trace_import(root: Path, name: str, request: Request) -> JSONResponse:
+    try:
+        await asyncio.to_thread(_checked_project_dir, root, name)
+    except FtwError as exc:
+        return await asyncio.to_thread(ftw_problem_response, root, request, exc)
+    key = idempotency_key(request)
+    payload, content_bytes, err_resp = await _validate_trace_request(request, TraceImportRequest)
+    if err_resp is not None or not isinstance(payload, TraceImportRequest):
+        return err_resp or problem_response(request, 422, "请求体无效", code=EXIT_PARSE)
+    scope = f"data:traces_import:{name}"
+    fp_payload = {
+        "content_sha256": hashlib.sha256(content_bytes).hexdigest(),
+        "format": payload.format,
+        "strip_system_prompt": payload.strip_system_prompt,
+        "pii_mode": payload.pii_mode,
+        "rebuild": payload.rebuild,
+    }
+    key, replay = await asyncio.to_thread(
+        _replay_or_claim_json, root, request, scope, fp_payload, key=key
+    )
+    if replay is not None:
+        return replay
+    opts = trace_import.TraceImportOptions(
+        format=payload.format,
+        strip_system_prompt=payload.strip_system_prompt,
+        pii_mode=payload.pii_mode,
+        rebuild=payload.rebuild,
+        actor="web",
+    )
+    try:
+        body = await asyncio.to_thread(_execute_trace_import, root, name, content_bytes, opts)
+    except trace_import.TraceTooLargeError as exc:
+        await asyncio.to_thread(jobs.idempotency_release, root, scope, key)
+        return problem_response(request, 413, exc.message, code=exc.code, hint=exc.hint)
+    except FtwError as exc:
+        await asyncio.to_thread(jobs.idempotency_release, root, scope, key)
+        return await asyncio.to_thread(ftw_problem_response, root, request, exc)
+    except BaseException:
+        await asyncio.to_thread(jobs.idempotency_release, root, scope, key)
+        raise
+    await asyncio.to_thread(
+        jobs.idempotency_bind, root, scope, key, json.dumps(body, ensure_ascii=False)
+    )
+    return JSONResponse(status_code=201, content=body)
+
+
+def _register_trace_import_routes(router: APIRouter, root: Path) -> None:
+    """挂载外部生产 trace 预览解析与导入路由（Track W5-3）。"""
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/data/traces/parse")
+    async def parse_project_traces(name: str, request: Request) -> JSONResponse:
+        return await _handle_trace_parse(root, name, request)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/data/traces/import", status_code=201)
+    async def import_project_traces(name: str, request: Request) -> JSONResponse:
+        return await _handle_trace_import(root, name, request)

@@ -352,15 +352,13 @@ def _build_audit(findings: list[TemplateFinding]) -> TemplateAudit:
     return TemplateAudit(ok=ok, findings=findings, summary=summary)
 
 
-def inspect_tokenizer_dir(
-    model_dir: Path,
+def _inspect_tokenizer_configs(
+    tok_cfg: dict[str, Any] | None,
+    model_cfg: dict[str, Any] | None,
     *,
     sample_texts: Sequence[str] = (),
     lora_freeze_embed: bool = True,
 ) -> TemplateAudit:
-    """检查本地模型目录的 tokenizer_config.json 与 config.json（只读、零网络）。"""
-    tok_cfg = _read_safe_json(model_dir, TOKENIZER_CONFIG_NAME)
-    model_cfg = _read_safe_json(model_dir, MODEL_CONFIG_NAME)
     if tok_cfg is None and model_cfg is None:
         return TemplateAudit(
             ok=True,
@@ -391,6 +389,23 @@ def inspect_tokenizer_dir(
     if tool_finding is not None:
         findings.append(tool_finding)
     return _build_audit(findings)
+
+
+def inspect_tokenizer_dir(
+    model_dir: Path,
+    *,
+    sample_texts: Sequence[str] = (),
+    lora_freeze_embed: bool = True,
+) -> TemplateAudit:
+    """检查本地模型目录的 tokenizer_config.json 与 config.json（只读、零网络）。"""
+    tok_cfg = _read_safe_json(model_dir, TOKENIZER_CONFIG_NAME)
+    model_cfg = _read_safe_json(model_dir, MODEL_CONFIG_NAME)
+    return _inspect_tokenizer_configs(
+        tok_cfg,
+        model_cfg,
+        sample_texts=sample_texts,
+        lora_freeze_embed=lora_freeze_embed,
+    )
 
 
 def detect_zero_embedding_tokens(
@@ -477,7 +492,7 @@ def _is_valid_json_args(args: Any) -> bool:
         return False
     try:
         parsed = json.loads(args)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return False
     return isinstance(parsed, dict)
 
@@ -741,14 +756,16 @@ def audit_project_template(project_dir: Path) -> TemplateAudit:
         return TemplateAudit(ok=True, findings=[], summary="本地暂无模型快照，跳过模板检查")
     sample_texts, sample_records = _load_train_sample_data(project_dir)
     lora_freeze_embed = _is_lora_freeze_embed(project)
-    audit = inspect_tokenizer_dir(
-        snapshot,
+    tok_cfg = _read_safe_json(snapshot, TOKENIZER_CONFIG_NAME)
+    model_cfg = _read_safe_json(snapshot, MODEL_CONFIG_NAME)
+    audit = _inspect_tokenizer_configs(
+        tok_cfg,
+        model_cfg,
         sample_texts=sample_texts,
         lora_freeze_embed=lora_freeze_embed,
     )
     if not sample_records:
         return audit
-    tok_cfg = _read_safe_json(snapshot, TOKENIZER_CONFIG_NAME)
     _, template_text = _extract_chat_template(tok_cfg) if tok_cfg is not None else (False, "")
     extra_findings = audit_tool_calling_and_thinking(sample_records, chat_template=template_text)
     if not extra_findings:

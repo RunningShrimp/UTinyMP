@@ -337,7 +337,7 @@ def _data_step_errors(project: Project) -> list[SpecError]:
 
 
 def _grader_path_error(index: int, grader_path: str | None) -> SpecError | None:
-    """校验 grpo.grader_path 为工程内安全相对路径（禁空、前导 /、\\、.. 与 NUL）。"""
+    """校验 grpo.grader_path 为工程内安全相对路径（禁空、前导 /、\\、.. 与控制字符）。"""
     if grader_path is None:
         return None
     loc = f"/training/steps/{index}/grpo/grader_path"
@@ -345,14 +345,14 @@ def _grader_path_error(index: int, grader_path: str | None) -> SpecError | None:
     if not stripped:
         return SpecError(loc=loc, message="grader_path 不能为空或纯空白")
     if (
-        "\x00" in grader_path
+        any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in grader_path)
         or stripped.startswith("/")
         or "\\" in grader_path
         or ".." in stripped.split("/")
     ):
         return SpecError(
             loc=loc,
-            message="grader_path 必须是工程内安全相对路径（禁前导 /、\\、.. 与 NUL）",
+            message="grader_path 必须是工程内安全相对路径（禁前导 /、\\、.. 与控制字符）",
         )
     return None
 

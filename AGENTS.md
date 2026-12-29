@@ -53,7 +53,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | uv 缓存 | 沙箱需设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` | `uv python list` |
 | 远端派发 | agent 绑 127.0.0.1 经 ssh urllib 调；失联 60s 标 `lost`、重连补收；指纹钉 `~/.ftflow/known_hosts`（变退 18）；代码指纹与原子升级回滚（ADR-0010/0032）；无嵌套容器云卡走 `managed_venv`（ADR-0033）；detached 字节/行边界增量遥测 `/jobs/{id}/telemetry` 已落地（ADR-0032） | ssh 跑 `ftflow train --target` |
 | 对话闭环 | chat 全回合链真机已通（2026-11-17）；send 做终态对账；REPL `/approve` 批准，部署 L3 不代批 | `docs/guide/chat-e2e.md` |
-| M1/M2/M3 底座 | 体检/5步（ADR-0025）；数据台（ADR-0026）；监控自愈（ADR-0027）；评测/导出（ADR-0028）；两阶段合成/多币种（ADR-0029）；双源拉取/数据集（ADR-0030）；对话助手/卡片深链（ADR-0031）；云卡向导/原子升级/detached 遥测（ADR-0032）；Podman/Docker 双引擎/动态 CUDA/`managed_venv`（ADR-0033）；M3-C（`REQ-CLOUD-004`/`REQ-EVAL-103`）与 Playground 回流飞轮已落地；M4-A 跨平台/FinOps/文档造数（ADR-0034）；M5 多引擎/RFT/Tool-Calling/VLM（ADR-0035）已离线落地 | 单测、Vitest 与 `node web/scripts/check_hygiene.mjs` |
+| M1/M2/M3 底座 | 体检/5步（ADR-0025）；数据台（ADR-0026）；监控自愈（ADR-0027）；评测/导出（ADR-0028）；两阶段合成/多币种（ADR-0029）；双源拉取/数据集（ADR-0030）；对话助手/卡片深链（ADR-0031）；云卡向导/原子升级/detached 遥测（ADR-0032）；Podman/Docker 双引擎/动态 CUDA/`managed_venv`（ADR-0033）；M3-C（`REQ-CLOUD-004`/`REQ-EVAL-103`）与 Playground 回流飞轮已落地；M4-A 跨平台/FinOps/文档造数（ADR-0034）；M5 多引擎/RFT/Tool-Calling/VLM（ADR-0035）已离线落地；v2.0 Safe-AutoResearch/精简 `/mcp`/Trace 导入/换底座回归/Distill 2.0（ADR-0036）已离线落地 | 单测、Vitest 与 `node web/scripts/check_hygiene.mjs` |
 
 ### 1.2 门禁四档
 完整命令见 `docs/guide/gates.md`。提交前必过：构建+静态检查、测试（退出码 0）、`scripts/fitness_check.sh`（退出码 0）；改 `web/` 加前端构建与 `node web/scripts/check_hygiene.mjs`。按改动加跑：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。未跑档写「未验证」并进 §1.3。
@@ -67,6 +67,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | M3-A/B/C 真实云卡 GPU 端到端闭环 | 仅无 GPU VM 离线验证，cu118/121/124、Docker --gpus、managed_venv、遥测与远端导出/试聊未真机跑通 | 在 AutoDL 与 Runpod 实测 `ftflow train --target`、远端导出与试聊并附日志 | 阶段 0 验收前 |
 | M4-A 跨平台与外部集成真机核验 | 仅 Linux VM 离线验证，Windows `LockFileEx`/`icacls`/`SSH_ASKPASS`、macOS/Windows CI、Runpod/AutoDL/Vast.ai 实盘 API 与 `docling`/`mineru` 二进制未实测 | 推送三端 CI 与真实环境冒烟并附日志 | M4-A 正式发布前 |
 | M5 多引擎与 VLM 真机核验 | 仅无 GPU Linux VM 离线验证，CUDA `unsloth_trl` DAPO/FP8/NVFP4/QAT、Apple Silicon `mlx-lm`/`mlx-vlm` `--dequantize` fuse、`llama-imatrix` 与 `mmproj` 双文件 GGUF 未实测 | 在 CUDA 与 Apple Silicon 目标机实测并附日志 | M5 正式发布前 |
+| v2.0 实盘与外部客户端核验 | 仅无 GPU Linux VM 离线验证，真实 Claude Code/Cursor 客户端接入精简 `/mcp`、vLLM OPD 前缀 logprobs 与过夜 Safe-AutoResearch GPU 闭环未实测 | 联调真实 MCP 客户端并在 GPU 目标机跑通 OPD/AutoResearch 并附日志 | v2.0 正式发布前 |
 
 ## 2 不可妥协底线
 

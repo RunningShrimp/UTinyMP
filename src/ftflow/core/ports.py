@@ -200,15 +200,17 @@ def select_engine_adapter(
     preferred: str | None = None,
 ) -> tuple[str, list[str]]:
     """按能力声明选择首个兼容的训练引擎；全部被拒时汇总全部适配器拒因并抛出。"""
-    adapters = list_engine_adapters()
+    with _LOCK:
+        if not _engine_adapters:
+            _invoke_default_wirer()
+        adapters = dict(_engine_adapters)
+        default_name = _default_engine_name
     if not adapters:
         raise FtwError(
             "未注册训练引擎适配器",
             code=EXIT_CONFIG,
             hint="请确认 ftflow 包已完成初始化或显式调用 register_engine_adapter()",
         )
-    with _LOCK:
-        default_name = _default_engine_name
     dimensions = {
         "task": task,
         "method": method,

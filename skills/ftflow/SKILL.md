@@ -187,3 +187,25 @@ uv run ftflow verify demo --standalone --json    # 失败退 12
 | 30 | `EXIT_CONVERSATION_NOT_FOUND` | 会话或审批不存在（会话域） | 用 `ftflow chat list --json` 核对会话 ID |
 | 31 | `EXIT_INVALID_STATE` | 会话状态不允许该动作（会话域） | 核对当前会话状态机阶段，不重复触发终态转换 |
 | 32 | `EXIT_APPROVAL_DECIDED` | 审批已决策或已过期（会话域） | 刷新会话状态，按需发起新审批 |
+
+## 6. 可选 Streamable HTTP `/mcp` 与 v2.0 HTTP API（ADR-0036）
+
+> 当前状态（2026-12-29）：v2.0 能力仅在无 GPU Linux VM 完成离线验证；真实外部 MCP 客户端联调、vLLM OPD 前缀 logprobs 与过夜 Safe-AutoResearch GPU 闭环见 `AGENTS.md §1.3`。
+
+### 6.1 精简 Streamable HTTP `/mcp`
+
+除 CLI `--json`/`--compact` 外，控制面提供可选的 `POST /mcp`（`protocolVersion: "2025-03-26"`）：
+
+- **开关与鉴权**：`FTFLOW_MCP_ENABLED` **默认 `"1"`（默认开启）**，关闭须显式设 `FTFLOW_MCP_ENABLED=0`（或 `false`/`no`/`off`；取消设置不会关闭 `/mcp`）；`FTFLOW_MCP_READ_ONLY` 默认 `"0"`（设为 `1`/`true`/`yes`/`on` 切至只读模式）；复用 `--token` Bearer 鉴权中间件。
+- **传输与隔离边界**：`GET /mcp` 返回 `405`（`Allow: POST`）；仅接受回环 `client.host` 与唯一 `Host` 头（兼容 TestClient 的 `testclient`/`testserver`）；`Origin` 缺失或为空白时放行，非空非回环/`null`/多头返回 `403`；请求体上限 `256 KiB`（超限 `413`）；响应体统一压缩并脱敏至 `<= 4096B`（`4 KB`）。
+- **仅暴露 9 个粗粒度工具**（不暴露 `src/ftflow/agent/tools.py` 内部 26 个 `TOOL_REGISTRY` 工具）：`ftflow_project_overview`、`ftflow_data_audit`、`ftflow_hardware_recommend`、`ftflow_job_inspect`、`ftflow_eval_report`、`ftflow_target_status`、`ftflow_plan_action`、`ftflow_request_approval`、`ftflow_job_stop`。
+- **安全红线**：L3 高成本/破坏性动作仅通过 `ftflow_request_approval` 写入 `chat.db` 审批队列，不代批执行（R4）；停止任务只走 `ftflow_job_stop`（R1）；`rft_grader_test` 硬编码 `allow_python_sandbox=False`。
+
+### 6.2 v2.0 新增 HTTP API 与护栏
+
+| 能力域 | 路由前缀 / 端点 | 关键护栏（R1 / R2 / R4 / R9） |
+| --- | --- | --- |
+| **Safe-AutoResearch** | `POST /api/projects/{name}/autoresearch/plan`、`GET/POST /api/projects/{name}/autoresearch`、`GET /api/projects/{name}/autoresearch/{run_id}`、`POST .../rounds`、`POST .../rollback` | `run_id` 须匹配 `^ar-[0-9a-f]{12}$`；`Decimal` 预算硬顶（`stopped_budget`/`stopped_converged`）；变异仅限 7 项白名单；`propose_next_mutation` 在 `session.next_mutation` 改 `lora_rank` 时标 `requires_fresh_exp: True`（R9）；R2 审计 fail-closed；写操作需 `confirm=true`（R4）；回滚仅在 `session.json` 标记 `status="rolled_back"`、`rolled_back_to_round` 并写审计，不改 `project.yaml` 亦不删历史证据。 |
+| **换底座回归测试** | `POST /api/projects/{name}/upgrade-regression/plan`、`POST .../compare`、`GET /api/projects/{name}/upgrade-regression`、`GET .../{report_id}` | `report_id` 须匹配 `^upg-[0-9a-f]{12}$`；输出 5 类判决并不可变落盘 `reports/upgrade_regression/*.{json,md}`；`plan` 计算并返回 `datasets/validated/test.jsonl` SHA-256（缺失仅 warning），当前 `compare` 暂不重算 `test.jsonl` SHA-256 或接收 `expected_test_sha256` 阻断。 |
+| **Trace 导入与 PII 脱敏** | `POST /api/projects/{name}/data/traces/parse`、`POST .../import` | 支持 `langfuse`/`phoenix`/`openai_jsonl`/`litellm`/`auto`；限 `20 MiB`（413），超过 `20_000` 行或深度 `32` 拒退 `EXIT_PARSE`（不截断）；默认 `strip_system_prompt="repeated"` 对 `len>=2` 且出现比例 `>= 0.5` 的系统提示自动剔除（`stripped_system_count`）；线性 PII（`[EMAIL]`/`[CN_PHONE]`/`[CN_ID]`/Luhn `[CARD]`/`[SECRET]`），`pii_mode` 支持 `detect`/`redact`/`reject`（默认 `redact`），`detect` 命中 `[SECRET]` 导入退 `EXIT_QUALITY_GATE`（`5`）；导入前过 R2 `test.jsonl` 重叠过滤并建不可变快照。 |
+| **Distill 2.0（OPD/SDFT/RULER）** | `POST /api/projects/{name}/distill/v2/plan`（`mode: "opd" \| "sdft"`）、`POST /api/distill/v2/ruler/score` | OPD 拒闭源主机与 URL 凭据；SDFT 在 `replay_ratio < 0.05` 或 `kl_weight == 0` 时警告遗忘风险；RULER 输出组内零均值优势/竞争排名/长度惩罚且 HTTP 端禁用 `python_sandbox`。 |

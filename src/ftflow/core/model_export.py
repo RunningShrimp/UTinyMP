@@ -947,12 +947,6 @@ def _preflight_engine_binary(plan: _ExportPlan) -> None:
         raise FtwError(exc.message, code=EXIT_PREFLIGHT, hint=exc.hint) from exc
 
 
-def _resolve_execution_steps(plan: _ExportPlan) -> tuple[list[_StepCommand], _StepCommand | None]:
-    post_steps, register_step = _resolve_post_merge_steps(plan)
-    merge_argv = _resolve_merge_argv(plan)
-    return [_StepCommand(argv=merge_argv, cwd=plan.project_dir), *post_steps], register_step
-
-
 def _export_lock_names(project_dir: Path, name: str) -> tuple[str, ...]:
     """对齐 runner.lock_resources 的 Darwin MPS 锁口径（R6 退码 17）。"""
     settings = runner.runtime_settings(project_dir)
@@ -1223,8 +1217,14 @@ def _write_export_inputs(plan: _ExportPlan, artifacts: _ExportArtifacts) -> None
 
 
 def _assert_mmproj_present(mmproj_path: Path) -> None:
-    fd, _st = _open_regular_gguf(mmproj_path, "mmproj")
+    fd, st = _open_regular_gguf(mmproj_path, "mmproj")
     os.close(fd)
+    if st.st_size <= 0:
+        raise FtwError(
+            f"mmproj 文件为空（0 字节）：{mmproj_path.name}",
+            code=EXIT_EXPORT,
+            hint="确认导出已产出非空 mmproj-model-f16.gguf",
+        )
 
 
 def _write_manifest(
