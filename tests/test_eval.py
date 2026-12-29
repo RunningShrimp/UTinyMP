@@ -1408,3 +1408,109 @@ def test_eval_and_serve_handle_cyclic_symlinks_without_runtime_error(
     monkeypatch.setenv("MODELSCOPE_CACHE", str(ms_cache))
     for mod in (eval_mod, serve_mod):
         assert mod._resolve_model_path("Org/LoopA") == "Org/LoopA"
+
+
+def test_serve_newest_adapter_rejects_symlinks_and_chunked_body_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """serve/app.py：newest_adapter 拒绝软链逃逸；中间件拦超大 chunked 请求体。"""
+    project, adapter_dir = _prepare_eval_project(tmp_path)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_sec", monkeypatch
+    )
+
+    outside_adapter = tmp_path / "outside-adapter"
+    outside_adapter.mkdir()
+    outside_cfg = outside_adapter / "adapter_config.json"
+    outside_cfg.write_text("{}", encoding="utf-8")
+
+    # exp-002 是指向工程外的软链目录 -> 必须跳过，返回安全的 exp-001
+    adapters_base = project / "artifacts" / "adapters"
+    exp2_link = adapters_base / "exp-002"
+    exp2_link.symlink_to(outside_adapter)
+    assert serve_mod.newest_adapter(adapters_base) == adapter_dir.resolve()
+    exp2_link.unlink()
+
+    # exp-003 的 adapter_config.json 是软链 -> 必须跳过
+    exp3 = adapters_base / "exp-003"
+    exp3.mkdir()
+    (exp3 / "adapter_config.json").symlink_to(outside_cfg)
+    assert serve_mod.newest_adapter(adapters_base) == adapter_dir.resolve()
+
+    # adapters base 本身是软链 -> 返回 None
+    base_link = tmp_path / "adapters-link"
+    base_link.symlink_to(adapters_base)
+    assert serve_mod.newest_adapter(base_link) is None
+
+    # chunked 传输（无 Content-Length）超过 MAX_BODY_BYTES 返回 413
+    client = TestClient(serve_mod.app)
+
+    def oversized_chunks() -> Any:
+        chunk = b"x" * 16384
+        for _ in range(5):
+            yield chunk
+
+    resp_big = client.post(
+        "/v1/chat/completions",
+        content=oversized_chunks(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp_big.status_code == 413
+
+    # 小体积 chunked 请求正常放行到路由校验（不会因中间件吞掉 body 而误报错）
+    serve_mod.torch.tensor = lambda data, device=None: _FakeTensor(data)
+    serve_mod.STATE.update(
+        model=_FakePeftModel(),
+        tokenizer=_FakeTokenizer(),
+        model_id="Qwen/Qwen2.5-0.5B-Instruct",
+        adapter=False,
+        adapter_path=None,
+        device="cpu",
+    )
+    small_payload = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode("utf-8")
+
+    def small_chunks() -> Any:
+        yield small_payload[:10]
+        yield small_payload[10:]
+
+    resp_ok = client.post(
+        "/v1/chat/completions",
+        content=small_chunks(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp_ok.status_code == 200
+
+
+def test_serve_body_limit_middleware_returns_on_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BodySizeLimitMiddleware 在读体途中收到 http.disconnect（含已收部分分片）必须直接返回。"""
+    import asyncio
+
+    project, _ = _prepare_eval_project(tmp_path)
+    serve_mod = _load_generated_module(
+        project / "serve" / "app.py", "ftflow_gen_serve_disc", monkeypatch
+    )
+    for messages in (
+        [{"type": "http.disconnect"}],
+        [
+            {"type": "http.request", "body": b'{"messages":', "more_body": True},
+            {"type": "http.disconnect"},
+        ],
+    ):
+        called = False
+        stream = iter(messages)
+
+        async def _downstream(_scope: Any, _receive: Any, _send: Any) -> None:
+            nonlocal called
+            called = True
+
+        async def _receive(it: Any = stream) -> dict[str, Any]:
+            return dict(next(it))
+
+        async def _send(_msg: dict[str, Any]) -> None:
+            raise AssertionError("disconnect path must not send response")
+
+        middleware = serve_mod.BodySizeLimitMiddleware(_downstream)
+        asyncio.run(middleware({"type": "http", "headers": []}, _receive, _send))
+        assert called is False

@@ -76,10 +76,31 @@ def sweep_key(models: list[str], recipes: list[str]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:8]
 
 
+def _recipe_path(project_dir: Path, name: str) -> Path:
+    """校验配方名无穿越字符且配方链路上无符号链接。"""
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or "\x00" in name
+    ):
+        raise FtwError(
+            f"非法的配方名：{name!r}",
+            code=EXIT_CONFIG,
+            hint="配方名不能包含路径分隔符、.. 或空字节",
+        )
+    recipes_dir = project_dir / "recipes"
+    target = recipes_dir / f"{name}.yaml"
+    paths.assert_no_symlink_chain(target, recipes_dir)
+    return target
+
+
 def plan(project_dir: Path, models: list[str], recipes: list[str]) -> list[Combo]:
     """列出组合；每个组合的目录挂在自己的 sweep 键下，与正常训练不共用目录。"""
     for name in recipes:
-        if not (project_dir / "recipes" / f"{name}.yaml").is_file():
+        if not _recipe_path(project_dir, name).is_file():
             available = sorted(p.stem for p in (project_dir / "recipes").glob("*.yaml"))
             raise FtwError(
                 f"配方不存在：{name}", hint=f"可用配方：{', '.join(available) or '无'}"
@@ -98,7 +119,7 @@ def plan(project_dir: Path, models: list[str], recipes: list[str]) -> list[Combo
 
 def _source_recipe(project_dir: Path, name: str) -> dict[str, Any]:
     """读工程里的源配方：sweep 每个组合都从它出发改。"""
-    path = project_dir / "recipes" / f"{name}.yaml"
+    path = _recipe_path(project_dir, name)
     recipe = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return recipe if isinstance(recipe, dict) else {}
 

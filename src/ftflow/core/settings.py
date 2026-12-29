@@ -1,14 +1,16 @@
 """工作区设置中心与 0600 本地机密库（REQ-ONB-003，严格叶模块）。
 
-仅依赖标准库、Pydantic、`core/errors.py` 与 `core/paths.py`，供
+仅依赖标准库、Pydantic、`core/errors.py`、`core/locks.py` 与 `core/paths.py`，供
 `models` / `doctor` / `runner` / `distill` / `planner` / `api` 共用，避免循环依赖。
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
+import socket
 import stat
 import tempfile
 import time
@@ -20,6 +22,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ftflow.core import locks
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.paths import WORKSPACE_CACHE_DIR
 
@@ -49,6 +52,15 @@ MODELSCOPE_ENDPOINT_ENV = "MODELSCOPE_ENDPOINT"
 BEARER_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
 SK_TOKEN_RE = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
 HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{8,}")
+X_API_KEY_RE = re.compile(
+    r"""((?:["']?)x-api-key(?:["']?)\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
+    re.IGNORECASE,
+)
+MODELSCOPE_TOKEN_RE = re.compile(
+    r"""((?:["']?)MODELSCOPE_API_TOKEN(?:["']?)\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
+    re.IGNORECASE,
+)
+LOCAL_PROBE_PROVIDERS = frozenset({"ollama", "vllm"})
 HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::(\d{1,5}))?$")
 MAX_PORT = 65535
 
@@ -252,7 +264,7 @@ def mask_secret(value: str) -> str:
 
 
 def scrub_secrets(text: str, extra_values: Iterable[str] = ()) -> str:
-    """擦除已知密钥原文（长度 >= 4）与常见 Bearer/sk-/hf_ 凭据模式。"""
+    """擦除已知密钥原文（长度 >= 4）与常见 Bearer/sk-/hf_/x-api-key/MODELSCOPE_API_TOKEN 模式。"""
     if not text:
         return text
     cleaned = text
@@ -266,6 +278,8 @@ def scrub_secrets(text: str, extra_values: Iterable[str] = ()) -> str:
     cleaned = BEARER_RE.sub(rf"\1{SCRUB_PLACEHOLDER}", cleaned)
     cleaned = SK_TOKEN_RE.sub(f"sk-{SCRUB_PLACEHOLDER}", cleaned)
     cleaned = HF_TOKEN_RE.sub(f"hf_{SCRUB_PLACEHOLDER}", cleaned)
+    cleaned = X_API_KEY_RE.sub(rf"\1{SCRUB_PLACEHOLDER}", cleaned)
+    cleaned = MODELSCOPE_TOKEN_RE.sub(rf"\1{SCRUB_PLACEHOLDER}", cleaned)
     return cleaned
 
 
@@ -517,8 +531,7 @@ def _apply_hub_patch(
     return HubSettings(hf_mirror=hf_mirror, modelscope_domain=ms_domain), secrets_dirty
 
 
-def update_settings(root: Path, patch: SettingsPatch) -> dict[str, Any]:
-    """按三态语义更新设置与机密库，机密库原子写入且强制权限 0600。"""
+def _update_settings_locked(root: Path, patch: SettingsPatch) -> dict[str, Any]:
     current = load_settings(root)
     current_secrets = load_secrets(root)
     settings_data = current.model_dump()
@@ -557,6 +570,12 @@ def update_settings(root: Path, patch: SettingsPatch) -> dict[str, Any]:
     return public_settings_view(root)
 
 
+def update_settings(root: Path, patch: SettingsPatch) -> dict[str, Any]:
+    """按三态语义在 settings 锁下更新设置与机密库，机密库原子写入且强制权限 0600。"""
+    with locks.acquire(root, ("settings",)):
+        return _update_settings_locked(root, patch)
+
+
 def _probe_request_args(req: EndpointProbe) -> tuple[str, dict[str, str], dict[str, Any]]:
     base = req.base_url.rstrip("/")
     if req.provider.strip().lower() == ANTHROPIC_PROVIDER:
@@ -581,6 +600,67 @@ def _probe_request_args(req: EndpointProbe) -> tuple[str, dict[str, str], dict[s
     return f"{base}/chat/completions", headers, body
 
 
+def _check_probe_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool
+) -> None:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback:
+        if allow_loopback:
+            return
+        raise FtwError(
+            "禁止探测本地回环地址（仅 ollama / vllm 允许）",
+            code=EXIT_CONFIG,
+        )
+    if (
+        addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or addr.is_private
+        or addr.is_reserved
+    ):
+        raise FtwError(f"禁止探测内网或受限地址：{addr}", code=EXIT_CONFIG)
+
+
+def _validate_probe_target(base_url: str, provider: str) -> None:
+    """SSRF 防护：拒绝链路本地/私网/组播/未指定地址，仅本地推理 provider 放行回环。"""
+    parsed = urlparse(base_url)
+    raw_host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not raw_host:
+        raise FtwError("base_url 缺少主机名", code=EXIT_CONFIG)
+    allow_loopback = provider.strip().lower() in LOCAL_PROBE_PROVIDERS
+    if raw_host == "localhost" or raw_host.endswith(".localhost"):
+        if allow_loopback:
+            return
+        raise FtwError(
+            "禁止探测本地回环地址（仅 ollama / vllm 允许）",
+            code=EXIT_CONFIG,
+        )
+    host_no_zone = raw_host.split("%", 1)[0]
+    try:
+        literal = ipaddress.ip_address(host_no_zone)
+    except ValueError:
+        literal = None
+    if literal is not None:
+        _check_probe_ip(literal, allow_loopback=allow_loopback)
+        return
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(raw_host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise FtwError(f"无法解析探测目标域名：{raw_host}", code=EXIT_CONFIG) from exc
+    if not infos:
+        raise FtwError(f"无法解析探测目标域名：{raw_host}", code=EXIT_CONFIG)
+    for info in infos:
+        sockaddr = info[4]
+        ip_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved = ipaddress.ip_address(ip_str)
+        except ValueError as exc:
+            raise FtwError(f"探测目标解析结果非法：{ip_str}", code=EXIT_CONFIG) from exc
+        _check_probe_ip(resolved, allow_loopback=allow_loopback)
+
+
 def probe_endpoint(req: EndpointProbe) -> dict[str, Any]:
     """探测 LLM 端点连通性（OpenAI / Anthropic）；错误细节先全量脱敏再截断。"""
     import httpx
@@ -590,6 +670,7 @@ def probe_endpoint(req: EndpointProbe) -> dict[str, Any]:
     model = _validate_text(req.model, "model")
     if not provider or not validated_url or not model:
         return {"ok": False, "latency_ms": 0, "detail": "请先填写 provider、base_url 与 model"}
+    _validate_probe_target(validated_url, provider)
     url, headers, body = _probe_request_args(
         EndpointProbe(
             slot=req.slot,
@@ -604,7 +685,9 @@ def probe_endpoint(req: EndpointProbe) -> dict[str, Any]:
     extra = tuple(value for value in (req.api_key, *req.extra_scrub) if value)
     started = time.monotonic()
     try:
-        response = httpx.post(url, headers=headers, json=body, timeout=req.timeout_s)
+        response = httpx.post(
+            url, headers=headers, json=body, timeout=req.timeout_s, follow_redirects=False
+        )
     except Exception as exc:
         latency_ms = int((time.monotonic() - started) * 1000)
         detail = scrub_secrets(str(exc) or type(exc).__name__, extra)[:PROBE_MAX_DETAIL_CHARS]

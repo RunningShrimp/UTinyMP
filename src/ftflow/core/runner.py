@@ -16,6 +16,7 @@ import math
 import os
 import platform
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -212,6 +213,23 @@ def project_lock(project: str) -> str:
     return f"project-{project}"
 
 
+def _gpu_locks(gpu: str) -> list[str]:
+    """把 gpu 配置转为锁资源列表：none/空不加锁，all 独占，索引加 shared:gpu-all 与各卡独占。"""
+    cleaned = gpu.strip()
+    if not cleaned or cleaned == "none":
+        return []
+    if cleaned == "all":
+        return ["gpu-all"]
+    parts = [part.strip() for part in cleaned.split(",") if part.strip()]
+    if not parts:
+        return []
+    indices = sorted(
+        set(parts),
+        key=lambda item: (0, int(item)) if item.isascii() and item.isdigit() else (1, item),
+    )
+    return ["shared:gpu-all", *(f"gpu-{idx}" for idx in indices)]
+
+
 def lock_resources(kind: str, project: str, gpu: str) -> tuple[str, ...]:
     """任务要拿的锁：同工程锁 + GPU 锁（GPU 类任务才拿；Linux+CUDA 下 serve 同受 R6 保护）。
 
@@ -219,17 +237,12 @@ def lock_resources(kind: str, project: str, gpu: str) -> tuple[str, ...]:
     """
     resources = [project_lock(project)]
     if kind == KIND_MODEL_EXPORT:
-        if gpu != "none" and platform.system() != "Darwin" and llamafactory.has_gpu() is not False:
-            resources.append(f"gpu-{gpu}")
+        if platform.system() != "Darwin" and llamafactory.has_gpu() is not False:
+            resources.extend(_gpu_locks(gpu))
     elif is_gpu_kind(kind):
-        resources.append(f"gpu-{gpu}")
-    elif (
-        kind == KIND_SERVE
-        and gpu != "none"
-        and platform.system() != "Darwin"
-        and llamafactory.has_gpu() is True
-    ):
-        resources.append(f"gpu-{gpu}")
+        resources.extend(_gpu_locks(gpu))
+    elif kind == KIND_SERVE and platform.system() != "Darwin" and llamafactory.has_gpu() is True:
+        resources.extend(_gpu_locks(gpu))
     return tuple(resources)
 
 
@@ -949,17 +962,42 @@ def write_run_state(run_dir: Path, job_id: str, status: str, phase: str) -> None
     )
 
 
+def _secret_values_for_project(project_dir: Path) -> tuple[str, ...]:
+    ws_root = _optional_workspace_root(project_dir)
+    return ws_settings.secret_values_for_scrub(ws_root) if ws_root is not None else ()
+
+
+def _scrub_obj(value: Any, secret_values: tuple[str, ...]) -> Any:
+    if isinstance(value, str):
+        return ws_settings.scrub_secrets(value, secret_values)
+    if isinstance(value, list):
+        return [_scrub_obj(item, secret_values) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_scrub_obj(item, secret_values) for item in value)
+    if isinstance(value, dict):
+        return {key: _scrub_obj(item, secret_values) for key, item in value.items()}
+    return value
+
+
 def write_credentials(
-    project_dir: Path, run: RunContext, job_id: str, log_relative: str, attempt: int
+    project_dir: Path,
+    run: RunContext,
+    job_id: str,
+    log_relative: str,
+    attempt: int,
+    *,
+    secret_values: tuple[str, ...] | None = None,
 ) -> None:
     """写命令凭证：cmd.json 是最新一次，cmd-attempt-N.json 是不可变快照。"""
+    secrets = _secret_values_for_project(project_dir) if secret_values is None else secret_values
     payload = command_credentials(project_dir, run.argv, run.kind, recipe=run.recipe)
     payload["job_id"] = job_id
     payload["log_path"] = log_relative
     payload["run_dir"] = run.exp_id
     payload["adapter_dir"] = run.adapter_dir
-    _write_json(run.run_dir / "cmd.json", payload)
-    _write_json(run.run_dir / f"cmd-attempt-{attempt}.json", payload)
+    clean_payload: dict[str, Any] = _scrub_obj(payload, secrets)
+    _write_json(run.run_dir / "cmd.json", clean_payload)
+    _write_json(run.run_dir / f"cmd-attempt-{attempt}.json", clean_payload)
 
 
 def write_summary(
@@ -1062,7 +1100,12 @@ def _error_log_tail(output: str, limit: int = ERROR_LOG_TAIL_CHARS) -> str:
 
 
 def write_error_report(
-    project_dir: Path, run_dir: Path, output: str, exit_code: int
+    project_dir: Path,
+    run_dir: Path,
+    output: str,
+    exit_code: int,
+    *,
+    secret_values: tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     """失败诊断：写 run 目录的 error.json（code、输入摘要、日志尾部堆栈、
     峰值显存、调参建议、最近 checkpoint）。
@@ -1071,24 +1114,26 @@ def write_error_report(
     要留着，好从断点接着跑。input_summary/log_tail 是只增字段，旧报告仍可读。
     非工作区目录（单测/离线场景）安全回退仅正则脱敏。
     """
-    ws_root = _optional_workspace_root(project_dir)
-    secret_values = ws_settings.secret_values_for_scrub(ws_root) if ws_root is not None else ()
-    clean_output = ws_settings.scrub_secrets(output, secret_values)
+    secrets = _secret_values_for_project(project_dir) if secret_values is None else secret_values
+    clean_output = ws_settings.scrub_secrets(output, secrets)
     reason = llamafactory.diagnose(clean_output)
     peak = vram.read_peak(run_dir / vram.FILE_NAME)
     checkpoint = _latest_checkpoint(project_dir, run_dir)
     raw_suggestions = _oom_suggestions(project_dir) if reason["code"] == "OOM" else []
-    payload = {
-        "code": reason["code"],
-        "message": ws_settings.scrub_secrets(str(reason["message"]), secret_values),
-        "exit_code": exit_code,
-        "peak_vram_mib": peak,
-        "suggestions": [ws_settings.scrub_secrets(str(s), secret_values) for s in raw_suggestions],
-        "latest_checkpoint": relative_path(checkpoint, project_dir) if checkpoint else None,
-        "input_summary": _error_input_summary(run_dir),
-        "log_tail": _error_log_tail(clean_output),
-        "created_at": timestamp(),
-    }
+    payload: dict[str, Any] = _scrub_obj(
+        {
+            "code": reason["code"],
+            "message": str(reason["message"]),
+            "exit_code": exit_code,
+            "peak_vram_mib": peak,
+            "suggestions": [str(s) for s in raw_suggestions],
+            "latest_checkpoint": relative_path(checkpoint, project_dir) if checkpoint else None,
+            "input_summary": _error_input_summary(run_dir),
+            "log_tail": _error_log_tail(clean_output),
+            "created_at": timestamp(),
+        },
+        secrets,
+    )
     _write_json(run_dir / "error.json", payload)
     return payload
 
@@ -1342,6 +1387,21 @@ class StreamOptions:
     secrets: tuple[str, ...] = ()
 
 
+def _kill_process_group(
+    proc: subprocess.Popen[str], sig: signal.Signals = signal.SIGKILL
+) -> None:
+    """向子进程所在的整个进程组发信号，组已消失或无权限时回退 proc.kill()。"""
+    try:
+        os.killpg(proc.pid, sig)
+        return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
 def _drain_stream(
     proc: subprocess.Popen[str],
     log_file: Any,
@@ -1356,10 +1416,7 @@ def _drain_stream(
 
         def _kill_expired() -> None:
             timed_out.set()
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            _kill_process_group(proc, signal.SIGKILL)
 
         timer = threading.Timer(timeout, _kill_expired)
         timer.daemon = True
@@ -1372,9 +1429,21 @@ def _drain_stream(
             log_file.flush()
             tail_chars = _append_tail(tail_chunks, tail_chars, clean)
         returncode = proc.wait()
+    except BaseException:
+        _kill_process_group(proc, signal.SIGKILL)
+        try:
+            proc.wait(timeout=2)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        raise
     finally:
         if timer is not None:
             timer.cancel()
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
     if timed_out.is_set():
         note = f"\n超时 {timeout}s，任务被终止\n"
         log_file.write(note)
@@ -1415,6 +1484,7 @@ def _stream_to_log(
                 errors="replace",
                 pass_fds=opts.fds,
                 env=merged_env,
+                start_new_session=True,
             )
         except OSError as exc:
             message = ws_settings.scrub_secrets(f"启动失败：{exc}\n", opts.secrets)
@@ -1448,6 +1518,25 @@ def relative_path(path: Path, base: Path) -> str:
         return path.as_posix()
 
 
+def _abort_running_job(
+    root: Path, job_id: str, run: RunContext | None, exc: BaseException
+) -> None:
+    """mark_running 后若遇异常/中断，收尾为 failed，绝不留下永久 running 僵尸任务。"""
+    scrub_vals = ws_settings.secret_values_for_scrub(root)
+    reason = ws_settings.scrub_secrets(f"执行异常中断：{type(exc).__name__}: {exc}", scrub_vals)
+    if run is not None:
+        try:
+            write_run_state(run.run_dir, job_id, "failed", "aborted")
+        except OSError:
+            pass
+    try:
+        current = jobs.get_job(root, job_id)
+        if current.status not in jobs.TERMINAL_STATUSES:
+            jobs.mark_finished(root, job_id, INTERNAL_EXIT, reason=reason[:200])
+    except (FtwError, OSError):
+        pass
+
+
 def execute(
     root: Path,
     project_dir: Path,
@@ -1469,35 +1558,46 @@ def execute(
         log_relative = f"state/logs/{job_id}.log"
         run_opts = replace(options or RunOptions(), job_id=job_id)
         run = prepare_run(project_dir, kind, argv, settings, options=run_opts)
+        scrub_vals = ws_settings.secret_values_for_scrub(root)
+        safe_command = ws_settings.scrub_secrets(" ".join(run.argv) or command, scrub_vals)
+        safe_argv = [ws_settings.scrub_secrets(item, scrub_vals) for item in run.argv]
         jobs.create_job(
             root,
             job_id,
             name,
             kind,
-            " ".join(run.argv) or command,
+            safe_command,
             log_relative,
-            argv=run.argv,
+            argv=safe_argv,
             port=port_from_argv(run.argv),
             run_dir=relative_path(run.run_dir, project_dir),
         )
-        write_credentials(project_dir, run, job_id, log_relative, attempt=1)
+        write_credentials(
+            project_dir, run, job_id, log_relative, attempt=1, secret_values=scrub_vals
+        )
         write_run_state(run.run_dir, job_id, "running", "running")
         jobs.mark_running(root, job_id)
-        started = time.monotonic()
-        child_env, secret_values = _runtime_hub_env(project_dir)
-        with vram.sampler(run.run_dir):
-            output, exit_code = _stream_to_log(
-                run.argv,
-                project_dir,
-                kind,
-                root / log_relative,
-                options=StreamOptions(fds=held.fds(), env=child_env, secrets=secret_values),
-            )
-        write_summary(run, job_id, log_relative, exit_code, time.monotonic() - started)
-        if exit_code != 0:
-            write_error_report(project_dir, run.run_dir, output, exit_code)
-        write_run_state(run.run_dir, job_id, "done", "finished")
-        jobs.mark_finished(root, job_id, exit_code)
+        try:
+            started = time.monotonic()
+            child_env, secret_values = _runtime_hub_env(project_dir)
+            with vram.sampler(run.run_dir):
+                output, exit_code = _stream_to_log(
+                    run.argv,
+                    project_dir,
+                    kind,
+                    root / log_relative,
+                    options=StreamOptions(fds=held.fds(), env=child_env, secrets=secret_values),
+                )
+            write_summary(run, job_id, log_relative, exit_code, time.monotonic() - started)
+            if exit_code != 0:
+                write_error_report(
+                    project_dir, run.run_dir, output, exit_code, secret_values=secret_values
+                )
+            write_run_state(run.run_dir, job_id, "done", "finished")
+            jobs.mark_finished(root, job_id, exit_code)
+        except BaseException as exc:
+            _abort_running_job(root, job_id, run, exc)
+            raise
     return jobs.get_job(root, job_id)
 
 
@@ -1648,34 +1748,46 @@ def resume_job(root: Path, project_dir: Path, job_id: str) -> jobs.Job:
         retried = jobs.get_job(root, job_id)
         run = run_context(project_dir, retried)
         if run is not None:
+            scrub_vals = ws_settings.secret_values_for_scrub(root)
             write_credentials(
-                project_dir, run, job_id, job.log_path, attempt=retried.attempts + 1
+                project_dir,
+                run,
+                job_id,
+                job.log_path,
+                attempt=retried.attempts + 1,
+                secret_values=scrub_vals,
             )
             write_run_state(run.run_dir, job_id, "running", "running")
         jobs.mark_running(root, job_id)
-        started = time.monotonic()
-        child_env, secret_values = _runtime_hub_env(project_dir)
-        sampler = vram.sampler(run.run_dir) if run is not None else nullcontext()
-        with sampler:
-            output, exit_code = _stream_to_log(
-                plan.argv,
-                project_dir,
-                job.kind,
-                root / job.log_path,
-                options=StreamOptions(
-                    fds=held.fds(),
-                    append=True,
-                    header=f"\n[retry] {' '.join(plan.argv)}\n",
-                    env=child_env,
-                    secrets=secret_values,
-                ),
-            )
-        if run is not None:
-            write_summary(run, job.id, job.log_path, exit_code, time.monotonic() - started)
-            if exit_code != 0:
-                write_error_report(project_dir, run.run_dir, output, exit_code)
-            write_run_state(run.run_dir, job.id, "done", "finished")
-        jobs.mark_finished(root, job_id, exit_code)
+        try:
+            started = time.monotonic()
+            child_env, secret_values = _runtime_hub_env(project_dir)
+            sampler = vram.sampler(run.run_dir) if run is not None else nullcontext()
+            with sampler:
+                output, exit_code = _stream_to_log(
+                    plan.argv,
+                    project_dir,
+                    job.kind,
+                    root / job.log_path,
+                    options=StreamOptions(
+                        fds=held.fds(),
+                        append=True,
+                        header=f"\n[retry] {' '.join(plan.argv)}\n",
+                        env=child_env,
+                        secrets=secret_values,
+                    ),
+                )
+            if run is not None:
+                write_summary(run, job.id, job.log_path, exit_code, time.monotonic() - started)
+                if exit_code != 0:
+                    write_error_report(
+                        project_dir, run.run_dir, output, exit_code, secret_values=secret_values
+                    )
+                write_run_state(run.run_dir, job.id, "done", "finished")
+            jobs.mark_finished(root, job_id, exit_code)
+        except BaseException as exc:
+            _abort_running_job(root, job_id, run, exc)
+            raise
     return jobs.get_job(root, job_id)
 
 

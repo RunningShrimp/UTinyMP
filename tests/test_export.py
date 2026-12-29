@@ -66,3 +66,61 @@ def test_export_cli_emits_json(workspace: Path, tmp_path: Path,
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["data"]["files"] > 0
+
+
+def test_export_rejects_symlinks_with_exit_export(workspace: Path, tmp_path: Path) -> None:
+    """非排除路径上的软链（文件、目录、悬空、project.yaml）均 fail-closed 退 EXIT_EXPORT。"""
+    from ftflow.core.errors import EXIT_EXPORT
+
+    project = _seed_project(workspace)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("top-secret", encoding="utf-8")
+    target = tmp_path / "deliver"
+
+    # 1. 软链文件
+    bad_file = project / "leak.txt"
+    bad_file.symlink_to(outside)
+    with pytest.raises(FtwError) as exc_file:
+        export_project(project, target)
+    assert exc_file.value.code == EXIT_EXPORT
+    assert not target.exists()
+    bad_file.unlink()
+
+    # 2. 软链目录
+    outside_dir = tmp_path / "ext_dir"
+    outside_dir.mkdir()
+    bad_dir = project / "ext"
+    bad_dir.symlink_to(outside_dir)
+    with pytest.raises(FtwError) as exc_dir:
+        export_project(project, target)
+    assert exc_dir.value.code == EXIT_EXPORT
+    bad_dir.unlink()
+
+    # 3. 悬空软链
+    dangling = project / "dangling.txt"
+    dangling.symlink_to(tmp_path / "missing.txt")
+    with pytest.raises(FtwError) as exc_dang:
+        export_project(project, target)
+    assert exc_dang.value.code == EXIT_EXPORT
+    dangling.unlink()
+
+    # 4. project.yaml 为软链
+    manifest = project / "project.yaml"
+    manifest_copy = tmp_path / "project.yaml.bak"
+    manifest_copy.write_bytes(manifest.read_bytes())
+    manifest.unlink()
+    manifest.symlink_to(manifest_copy)
+    with pytest.raises(FtwError) as exc_man:
+        export_project(project, target)
+    assert exc_man.value.code == EXIT_EXPORT
+    manifest.unlink()
+    manifest.write_bytes(manifest_copy.read_bytes())
+
+    # 5. 排除目录（如 .venv）内的软链不应阻断导出
+    venv_link = project / ".venv" / "bin" / "python"
+    venv_link.parent.mkdir(parents=True, exist_ok=True)
+    venv_link.symlink_to(outside)
+    result = export_project(project, target)
+    assert (target / "project.yaml").is_file()
+    assert not (target / ".venv").exists()
+    assert result.included

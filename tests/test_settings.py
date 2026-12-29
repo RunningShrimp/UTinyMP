@@ -42,18 +42,21 @@ def _hdr(key: str) -> dict[str, str]:
 
 
 def test_settings_module_is_strict_leaf() -> None:
-    """core/settings.py 仅允许 import 标准库、pydantic、core.errors 与 core.paths。"""
+    """core/settings.py 仅允许 import 标准库、pydantic、core.errors、core.locks 与 core.paths。"""
     source = Path("src/ftflow/core/settings.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
     internal: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("ftflow"):
-            internal.add(node.module)
+            if node.module == "ftflow.core":
+                internal.update(f"ftflow.core.{alias.name}" for alias in node.names)
+            else:
+                internal.add(node.module)
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith("ftflow"):
                     internal.add(alias.name)
-    assert internal == {"ftflow.core.errors", "ftflow.core.paths"}
+    assert internal == {"ftflow.core.errors", "ftflow.core.locks", "ftflow.core.paths"}
 
 
 def test_secrets_file_atomic_0600_and_never_echoed(tmp_path: Path) -> None:
@@ -214,6 +217,13 @@ def test_settings_test_endpoint_scrubs_errors(
             text=f"invalid key {SECRET_CHAT} and Bearer {SECRET_RAW} and {SECRET_HF}",
         )
 
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     monkeypatch.setattr(httpx, "post", fake_post)
     res = client.post("/api/settings/test", headers=_hdr("pt-1"), json={"slot": "chat_llm"})
     assert res.status_code == 200
@@ -572,6 +582,13 @@ def test_probe_does_not_exfiltrate_saved_secret_on_override(
         seen.append({k.lower(): v for k, v in kwargs["headers"].items()})
         return httpx.Response(200, json={"ok": True})
 
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     monkeypatch.setattr(httpx, "post", fake_post)
 
     # 覆盖 base_url 到不同主机：严禁携带已保存密钥。
@@ -638,6 +655,13 @@ def test_anthropic_probe_idempotency_and_boundary_scrub(
         calls.append({"url": url, "headers": kwargs["headers"], "json": kwargs["json"]})
         return httpx.Response(500, text=long_err)
 
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
     monkeypatch.setattr(httpx, "post", fake_post)
     r1 = client.post("/api/settings/test", headers=_hdr("ap-1"), json={"slot": "eval_judge"})
     assert r1.status_code == 200
@@ -849,4 +873,95 @@ def test_container_extra_env_guards_and_pull_boundary_scrub(
     with pytest.raises(FtwError) as caught:
         models.pull("Qwen/Qwen2.5-0.5B-Instruct", "modelscope", root / "cache", root=root)
     assert SECRET_MS[-6:] not in (caught.value.hint or "")
+
+
+def test_probe_ssrf_guard_scrub_patterns_and_settings_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """probe_endpoint 拦 SSRF 并禁重定向；scrub 覆盖新模式；update_settings 持 settings 锁。"""
+    import socket
+
+    from ftflow.core import locks
+    from ftflow.core.errors import EXIT_CONCURRENT, EXIT_CONFIG
+
+    # 1. 新脱敏模式：x-api-key 与 MODELSCOPE_API_TOKEN
+    sample = (
+        'x-api-key: plain-hdr-key-123, "X-API-Key": "json-key-456", '
+        'MODELSCOPE_API_TOKEN=env-tok-789 "MODELSCOPE_API_TOKEN": "json-tok-000"'
+    )
+    cleaned = settings.scrub_secrets(sample)
+    for leaked in ("plain-hdr-key-123", "json-key-456", "env-tok-789", "json-tok-000"):
+        assert leaked not in cleaned
+
+    # 2. SSRF 字面量 IP：链路本地、私网、组播、未指定与 IPv4 映射地址全拒（含 ollama）
+    blocked_always = (
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fe80::1]/v1",
+        "http://10.0.0.1/v1",
+        "http://172.16.0.1/v1",
+        "http://192.168.1.1/v1",
+        "http://0.0.0.0/v1",
+        "http://[::]/v1",
+        "http://224.0.0.1/v1",
+        "http://[::ffff:169.254.169.254]/v1",
+    )
+    for bad_url in blocked_always:
+        for provider in ("openai", "ollama"):
+            probe = settings.EndpointProbe("chat_llm", provider, bad_url, "m")
+            with pytest.raises(FtwError) as caught:
+                settings.probe_endpoint(probe)
+            assert caught.value.code == EXIT_CONFIG, (provider, bad_url)
+
+    # 3. 回环仅允许 ollama / vllm
+    for loop_url in ("http://127.0.0.1:11434/v1", "http://[::1]:11434/v1", "http://localhost/v1"):
+        for blocked_provider in ("openai", "anthropic"):
+            with pytest.raises(FtwError) as caught_loop:
+                settings.probe_endpoint(
+                    settings.EndpointProbe("chat_llm", blocked_provider, loop_url, "m")
+                )
+            assert caught_loop.value.code == EXIT_CONFIG
+
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
+        seen_kwargs.append({"url": url, **kwargs})
+        return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    for ok_provider in ("ollama", "vllm"):
+        for loop_url in ("http://127.0.0.1:11434/v1", "http://localhost:8000/v1"):
+            res = settings.probe_endpoint(
+                settings.EndpointProbe("chat_llm", ok_provider, loop_url, "m")
+            )
+            assert res["ok"] is True
+            assert seen_kwargs[-1]["follow_redirects"] is False
+
+    # 4. DNS 解析到私网/链路本地必须拒绝；解析失败必须 fail-closed
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))],
+    )
+    with pytest.raises(FtwError) as caught_dns:
+        settings.probe_endpoint(
+            settings.EndpointProbe("chat_llm", "openai", "https://rebind.example/v1", "m")
+        )
+    assert caught_dns.value.code == EXIT_CONFIG
+
+    def fail_dns(*_a: Any, **_kw: Any) -> list[Any]:
+        raise socket.gaierror("name not resolved")
+
+    monkeypatch.setattr(socket, "getaddrinfo", fail_dns)
+    with pytest.raises(FtwError) as caught_unres:
+        settings.probe_endpoint(
+            settings.EndpointProbe("chat_llm", "openai", "https://missing.example/v1", "m")
+        )
+    assert caught_unres.value.code == EXIT_CONFIG
+
+    # 5. update_settings 持有 ("settings",) 锁
+    root = _ws(tmp_path)
+    with locks.acquire(root, ("settings",)):
+        with pytest.raises(FtwError) as caught_lock:
+            settings.update_settings(root, settings.SettingsPatch(cache_root="x"))
+        assert caught_lock.value.code == EXIT_CONCURRENT
 

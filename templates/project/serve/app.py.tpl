@@ -25,7 +25,7 @@ from typing import Any, Literal
 try:
     import torch
     import yaml
-    from fastapi import FastAPI, HTTPException, Request
+    from fastapi import FastAPI, HTTPException
     from fastapi.responses import JSONResponse, StreamingResponse
     from peft import PeftModel
     from pydantic import BaseModel, Field
@@ -124,13 +124,49 @@ def start_idle_watchdog(
     return thread
 
 
-@app.middleware("http")
-async def limit_body_size(request: Request, call_next: Any) -> Any:
-    """按 Content-Length 拦超大请求体；拦不住就交给 Pydantic 的字段上限。"""
-    length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
-        return JSONResponse({"error": "请求体过大"}, status_code=413)
-    return await call_next(request)
+class BodySizeLimitMiddleware:
+    """按 Content-Length 与实际流式字节数拦超大请求体（兼容 Transfer-Encoding: chunked）。"""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in scope.get("headers") or ()}
+        raw_len = headers.get(b"content-length", b"").decode("latin-1").strip()
+        if raw_len.isascii() and raw_len.isdigit() and int(raw_len) > MAX_BODY_BYTES:
+            await JSONResponse({"error": "请求体过大"}, status_code=413)(scope, receive, send)
+            return
+        body = bytearray()
+        more_body = True
+        while more_body:
+            message = await receive()
+            if message.get("type") != "http.request":
+                if message.get("type") == "http.disconnect":
+                    return
+                await self.app(scope, receive, send)
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > MAX_BODY_BYTES:
+                await JSONResponse({"error": "请求体过大"}, status_code=413)(scope, receive, send)
+                return
+            more_body = bool(message.get("more_body", False))
+        cached = bytes(body)
+        sent = False
+
+        async def _replay() -> dict[str, Any]:
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": cached, "more_body": False}
+
+        await self.app(scope, _replay, send)
+
+
+app.add_middleware(BodySizeLimitMiddleware)
 
 
 @app.get("/health")
@@ -339,15 +375,41 @@ def chat_completions(request: ChatRequest) -> Any:
     }
 
 
+def _is_safe_adapter_dir(adapter: Path, root_resolved: Path) -> bool:
+    """确认 adapter 目录与 adapter_config.json 非软链且解析后位于工程根内。"""
+    cfg = adapter / "adapter_config.json"
+    if adapter.is_symlink() or cfg.is_symlink():
+        return False
+    try:
+        adapter_resolved = adapter.resolve()
+        cfg_resolved = cfg.resolve()
+    except (OSError, RuntimeError):
+        return False
+    return (
+        adapter_resolved.is_relative_to(root_resolved)
+        and cfg_resolved.is_relative_to(root_resolved)
+        and adapter_resolved.is_dir()
+        and cfg_resolved.is_file()
+    )
+
+
 def newest_adapter(base: Path) -> Path | None:
-    """编号最大且真有 adapter_config.json 的 exp-NNN（与平台 newest_adapter 同口径）。"""
+    """编号最大且真有 adapter_config.json 的 exp-NNN（拒绝越界与软链）。"""
+    try:
+        root_resolved = ROOT.resolve()
+        base_resolved = base.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if base.is_symlink() or not base_resolved.is_relative_to(root_resolved):
+        return None
     best: tuple[int, Path] | None = None
     for entry in base.iterdir():
-        match = re.fullmatch(r"exp-(\d+)", entry.name)
-        if match and entry.is_dir() and (entry / "adapter_config.json").is_file():
-            number = int(match.group(1))
-            if best is None or number > best[0]:
-                best = (number, entry)
+        match = re.fullmatch(r"exp-([0-9]+)", entry.name)
+        if not match or not _is_safe_adapter_dir(entry, root_resolved):
+            continue
+        number = int(match.group(1))
+        if best is None or number > best[0]:
+            best = (number, entry.resolve())
     return best[1] if best else None
 
 
