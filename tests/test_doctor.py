@@ -372,12 +372,26 @@ def test_symlink_cache_root_escaping_workspace(
 
     os.chmod(ext_real, 0o555)
     try:
-        checks_ro = doctor.run_checks(ws_real)
-        cache_ro = next(c for c in checks_ro if c.id == "model_cache")
-        assert cache_ro.ok is False
-        assert cache_ro.auto_fixable is False
-        synthetic = [doctor.DoctorCheck("model_cache", False, "warn", "forced", auto_fixable=True)]
-        assert doctor.plan_fixes(ws_real, synthetic) == []
+        with monkeypatch.context() as ro_mp:
+            if os.access(ext_real, os.W_OK):
+                # root / CAP_DAC_OVERRIDE（如 act 容器）会忽略 0o555，仅在此时收窄探测
+                orig_writable = doctor._is_writable_dir
+                ext_resolved = ext_real.resolve()
+                ro_mp.setattr(
+                    doctor,
+                    "_is_writable_dir",
+                    lambda path: (
+                        False if path.resolve() == ext_resolved else orig_writable(path)
+                    ),
+                )
+            checks_ro = doctor.run_checks(ws_real)
+            cache_ro = next(c for c in checks_ro if c.id == "model_cache")
+            assert cache_ro.ok is False
+            assert cache_ro.auto_fixable is False
+            synthetic = [
+                doctor.DoctorCheck("model_cache", False, "warn", "forced", auto_fixable=True)
+            ]
+            assert doctor.plan_fixes(ws_real, synthetic) == []
     finally:
         os.chmod(ext_real, 0o755)
 

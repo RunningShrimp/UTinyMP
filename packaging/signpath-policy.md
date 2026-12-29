@@ -37,7 +37,7 @@
 
 ## 5. 发布与签名流程
 
-1. 全部变更经 PR 审查并满足 `.github/workflows/ci.yml` 全绿（含 `backend`、`web`、`cross-platform`、`desktop-core`）。
+1. 全部变更经 PR 审查并满足 `.github/workflows/ci.yml` 全绿（含 `backend-static`、`backend-test`、`web`、`cross-platform`、`desktop-core`）。
 2. 维护者推送语义化版本标签 `v*`，触发 `.github/workflows/desktop-release.yml`（`permissions: contents: read`）。
 3. `build-desktop` 在官方 GitHub 托管 runner（`ubuntu-latest` / `macos-latest` / `windows-latest`）构建安装包并上传构件。
 4. 仅当仓库变量 `SIGNPATH_ENABLED == 'true'` 时，`sign-windows` 通过 `signpath/github-action-submit-signing-request@v1` 提交签名请求（凭据仅存 GitHub Secrets，零硬编码）。

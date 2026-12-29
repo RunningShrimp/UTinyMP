@@ -329,7 +329,9 @@ def test_ci_workflow_has_cross_platform_matrix() -> None:
     workflow = yaml.safe_load(CI_FILE.read_text(encoding="utf-8"))
     assert isinstance(workflow, dict)
     jobs = workflow["jobs"]
-    assert "backend" in jobs
+    assert "backend-static" in jobs
+    assert "backend-test" in jobs
+    assert "desktop-core" in jobs
     assert "web" in jobs
     xplat = jobs["cross-platform"]
     os_matrix = xplat["strategy"]["matrix"]["os"]
