@@ -1,4 +1,5 @@
 /** 统一 fetch + ReadableStream SSE 客户端：严禁 EventSource，支持 Authorization、规范帧解析与有界退避。 */
+import { resolveApiUrl } from "./api/client";
 
 export type SseFrame = {
   event: string;
@@ -213,7 +214,8 @@ export function openSseStream(options: SseStreamOptions): SseStreamHandle {
     if (closed) return;
     const controller = new AbortController();
     activeController = controller;
-    const url = typeof options.url === "function" ? options.url(cursor) : options.url;
+    const rawUrl = typeof options.url === "function" ? options.url(cursor) : options.url;
+    const url = rawUrl.startsWith("/api/") || rawUrl === "/api" ? resolveApiUrl(rawUrl) : rawUrl;
     const headers: Record<string, string> = { ...(options.headers ?? {}) };
     if (cursor) headers["Last-Event-ID"] = cursor;
     try {

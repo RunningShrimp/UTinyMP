@@ -74,3 +74,9 @@ logs/
 
 # 工具产物：ui-ux-pro-max skill（设计系统产物在 docs/design-system/，随库）
 .agents/
+
+# Rust / Tauri 桌面构建产物（保留 desktop/Cargo.lock 锁定依赖）
+desktop/target/
+desktop/crates/*/target/
+desktop/src-tauri/target/
+desktop/src-tauri/resources/

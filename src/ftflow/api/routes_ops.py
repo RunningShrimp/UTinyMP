@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ftflow import __version__
 from ftflow.api.common import (
     API_PREFIX,
     JOB_TERMINAL_EVENTS,
@@ -52,6 +53,11 @@ from ftflow.core.errors import (
 )
 from ftflow.deploy import dispatch, orchestrate
 from ftflow.supervisor import monitor, recovery, service
+
+DESKTOP_ACTIVE_JOBS_LIMIT = 20
+DESKTOP_R1_NOTICE = (
+    "退出桌面窗口仅关闭本地 Web 控制面，后台正在运行的训练/评测任务不受影响（R1）。"
+)
 
 
 class HealDecisionRequest(BaseModel):
@@ -249,8 +255,41 @@ def build_router(ctx: AppContext) -> APIRouter:
         """取消流水线（R1：只清租约与状态，绝不停止已在跑后台任务）。"""
         return _handle_cancel_pipeline(root, name, pipeline_id, request)
 
+    @router.get(f"{API_PREFIX}/desktop/status")
+    def desktop_status() -> JSONResponse:
+        """桌面壳只读状态接口（受 Bearer 中间件保护）。"""
+        return _handle_desktop_status(root)
+
     _register_autoresearch_routes(router, root)
     return router
+
+
+def _handle_desktop_status(root: Path) -> JSONResponse:
+    """返回桌面壳只读状态快照（在跑任务最多返回 20 条，含 R1 安全退出说明）。"""
+    active = jobs.active_jobs(root)
+    summary = [
+        {
+            "id": job.id,
+            "project": job.project,
+            "kind": job.kind,
+            "status": job.status,
+        }
+        for job in active[:DESKTOP_ACTIVE_JOBS_LIMIT]
+    ]
+    return JSONResponse(
+        status_code=200,
+        content=scrub_obj(
+            root,
+            {
+                "ok": True,
+                "version": __version__,
+                "active_jobs_count": len(active),
+                "active_jobs": summary,
+                "r1_safe_quit": True,
+                "r1_notice": DESKTOP_R1_NOTICE,
+            },
+        ),
+    )
 
 
 def _replay_pipeline_response(

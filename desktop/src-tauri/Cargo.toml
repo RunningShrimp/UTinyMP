@@ -1,0 +1,18 @@
+[package]
+name = "ftflow-desktop"
+version = "0.1.0"
+edition = "2021"
+description = "ftflow Tauri 2 desktop shell (python-build-standalone + uv + SignPath)"
+
+[lib]
+name = "ftflow_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ftflow-desktop-core = { path = "../crates/ftflow-desktop-core" }

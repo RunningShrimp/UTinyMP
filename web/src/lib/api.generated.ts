@@ -267,6 +267,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/desktop/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Desktop Status
+         * @description 桌面壳只读状态接口（受 Bearer 中间件保护）。
+         */
+        get: operations["desktop_status_api_desktop_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/distill/v2/ruler/score": {
         parameters: {
             query?: never;
@@ -4486,6 +4506,26 @@ export interface operations {
         };
     };
     list_dataset_hub_adapters_api_datasets_hub_adapters_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    desktop_status_api_desktop_status_get: {
         parameters: {
             query?: never;
             header?: never;

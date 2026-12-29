@@ -12,6 +12,7 @@ import {
   readNumberRecord,
   readObject,
   readString,
+  resolveApiUrl,
   stringRows,
   type JsonObject,
 } from "./client";
@@ -382,7 +383,7 @@ export async function parseProjectDocument(
     form.append("overlap_chars", String(Math.trunc(opts.overlapChars)));
   }
   const response = await fetch(
-    `${BASE}/projects/${encodeURIComponent(name)}/data/documents/parse`,
+    resolveApiUrl(`${BASE}/projects/${encodeURIComponent(name)}/data/documents/parse`),
     { method: "POST", headers: authHeaders(token), body: form },
   );
   const obj = requireObject(await readJson(response), "文档解析预览");

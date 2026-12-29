@@ -70,11 +70,23 @@ import {
   type ProjectSummary,
   type Target,
 } from "./lib/api";
+import { setApiOrigin } from "./lib/api/client";
+import {
+  consumeDesktopBootstrap,
+  invokeDesktopOpenWorkspace,
+  invokeDesktopSafeQuit,
+  isDesktopShell,
+  type DesktopBootstrap,
+} from "./lib/desktopBridge";
 import { jobStatusLabel, nextTheme, resolveTheme, type ThemeMode } from "./lib/domain_ui";
 import { validateDeepLink, type DeepLinkSpec } from "./lib/validation";
 
 export function App() {
-  const [token, setToken] = useState(() => safeStorageGet(TOKEN_KEY) ?? "");
+  const [token, setToken] = useState(() =>
+    isDesktopShell() ? "" : (safeStorageGet(TOKEN_KEY) ?? ""),
+  );
+  const [desktopInfo, setDesktopInfo] = useState<DesktopBootstrap | null>(null);
+  const [desktopReady, setDesktopReady] = useState(() => !isDesktopShell());
   const [lastAuthStatus, setLastAuthStatus] = useState<number | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(() =>
     resolveTheme(
@@ -135,6 +147,7 @@ export function App() {
   const tokenRef = useRef(token);
   tokenRef.current = token;
   const refreshSeqRef = useRef(0);
+  const desktopBootstrapPromiseRef = useRef<Promise<DesktopBootstrap | null> | null>(null);
   const pendingScrollCancelRef = useRef<(() => void) | null>(null);
   const deepLinkRefreshRef = useRef<DeepLinkRefreshState>({
     link: null,
@@ -213,7 +226,9 @@ export function App() {
   function updateToken(value: string): void {
     setToken(value);
     setLastAuthStatus(null);
-    safeStorageSet(TOKEN_KEY, value);
+    if (!isDesktopShell()) {
+      safeStorageSet(TOKEN_KEY, value);
+    }
   }
 
   const refresh = useCallback(async () => {
@@ -289,8 +304,34 @@ export function App() {
   }
 
   useEffect(() => {
+    if (!isDesktopShell()) return;
+    let cancelled = false;
+    // 缓存首次引导 Promise，避免 React StrictMode 双挂载清理丢弃一次性令牌。
+    if (!desktopBootstrapPromiseRef.current) {
+      desktopBootstrapPromiseRef.current = consumeDesktopBootstrap();
+    }
+    void desktopBootstrapPromiseRef.current.then((info) => {
+      if (cancelled) return;
+      if (info) {
+        if (info.apiBase) {
+          setApiOrigin(info.apiBase);
+        }
+        setDesktopInfo(info);
+        // 桌面一次性会话令牌仅存内存 React state，禁止写入 localStorage。
+        setToken(info.token);
+        setLastAuthStatus(null);
+      }
+      setDesktopReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!desktopReady) return;
     void refresh();
-  }, [refresh]);
+  }, [desktopReady, refresh]);
 
   // 切换工程时清掉旧工程的任务列表、日志流、曲线、部署结果与确认状态。
   useEffect(() => {
@@ -1154,6 +1195,23 @@ export function App() {
         loading={loading}
         onRefresh={() => void refresh()}
       />
+
+      {desktopInfo ? (
+        <div className="banner" role="region" aria-label="桌面控制面状态">
+          <div className="row-actions">
+            <span className="badge ok">桌面版</span>
+            <span className="small muted">
+              退出桌面窗口仅关闭本地控制面，后台正在运行的训练/评测任务不受影响（R1）。
+            </span>
+            <button type="button" onClick={() => void invokeDesktopOpenWorkspace()}>
+              打开工作区
+            </button>
+            <button type="button" onClick={() => void invokeDesktopSafeQuit()}>
+              安全退出
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       <div className="layout">
         <Sidebar

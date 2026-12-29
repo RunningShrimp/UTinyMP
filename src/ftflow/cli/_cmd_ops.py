@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import sys
 import threading
@@ -284,15 +285,28 @@ def _web_startup_lines(url: str, static: Path | None, token: str) -> list[str]:
     return lines
 
 
+def _resolve_web_token(cli_token: str | None) -> str:
+    """解析 Web 控制面令牌（CLI 优先，环境兜底），拒绝任何控制字符。"""
+    raw_cli = cli_token or ""
+    raw_env = os.environ.get("FTFLOW_WEB_TOKEN", "")
+    # 仅剥离普通空格后再判空/校验，防止 .strip() 吞掉尾随 \r\n 等控制字符。
+    raw_token = raw_cli if raw_cli.strip(" ") else raw_env
+    if any(ord(ch) < 32 or ord(ch) == 0x7F for ch in raw_token):
+        raise FtwError("访问令牌不得包含控制字符", code=EXIT_CONFIG)
+    return raw_token.strip(" ")
+
+
 def cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
     root = ctx.project_root()
     if not (root / "ftflow.yaml").is_file():
         raise FtwError("workspace 未初始化", hint="先 ftflow init")
     is_loopback = args.host in _desktop.LOOPBACK_HOSTS
-    if not is_loopback and not args.token:
+    # CLI --token 优先；允许经 FTFLOW_WEB_TOKEN 传入，避免桌面壳把令牌暴露在 ps argv。
+    token = _resolve_web_token(args.token)
+    if not is_loopback and not token:
         raise FtwError(
             "非本机监听必须带 --token",
-            hint="本机调试保持默认 127.0.0.1；对外暴露时加 --token",
+            hint="本机调试保持默认 127.0.0.1；对外暴露时加 --token 或设置 FTFLOW_WEB_TOKEN",
         )
     app_mode = bool(getattr(args, "app", False))
     open_browser = bool(getattr(args, "open", False))
@@ -311,7 +325,7 @@ def cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         url = f"http://[{args.host}]:{args.port}"
     else:
         url = f"http://{args.host}:{args.port}"
-    lines = _web_startup_lines(url, static, args.token)
+    lines = _web_startup_lines(url, static, token)
     ctx.emit(args.as_json, ok=True, code=EXIT_OK, message="Web 控制台启动中", lines=lines)
     import uvicorn
 
@@ -320,7 +334,7 @@ def cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         _desktop.start_ui_launcher(url, app_mode=app_mode, stop_event=stop_event)
     try:
         uvicorn.run(
-            create_app(root, args.token or None, static),
+            create_app(root, token or None, static),
             host=args.host,
             port=args.port,
             log_level="warning",

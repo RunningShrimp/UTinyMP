@@ -2,6 +2,58 @@ import { asPlainObject, hasControlChars } from "../validation";
 
 export const BASE = "/api";
 
+const LOOPBACK_ORIGIN_RE = /^http:\/\/(\[::1\]|127\.0\.0\.1|localhost):([1-9]\d{0,4})\/?$/i;
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
+const MIN_PORT = 1;
+const MAX_PORT = 65535;
+let apiOrigin = "";
+
+/** 严格校验并规范化回环 HTTP origin；空字符串表示沿用同源相对路径。 */
+export function normalizeLoopbackOrigin(origin: string): string {
+  if (origin === "") return "";
+  if (origin.trim() !== origin || /\s/.test(origin) || hasControlChars(origin)) {
+    throw new Error("API origin 不能包含空白或控制字符");
+  }
+  const matched = LOOPBACK_ORIGIN_RE.exec(origin);
+  if (!matched) {
+    throw new Error("API origin 仅允许带显式端口的本机 http:// 回环地址");
+  }
+  const port = Number(matched[2]);
+  if (!Number.isInteger(port) || port < MIN_PORT || port > MAX_PORT) {
+    throw new Error("API origin 端口必须在 1–65535 范围内");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    throw new Error("API origin 不是合法 URL");
+  }
+  if (
+    parsed.protocol !== "http:" ||
+    !LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase()) ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    (parsed.pathname !== "/" && parsed.pathname !== "") ||
+    parsed.search !== "" ||
+    parsed.hash !== ""
+  ) {
+    throw new Error("API origin 仅允许无凭据、无路径与查询串的本机 http:// 回环地址");
+  }
+  return `http://${matched[1]!.toLowerCase()}:${port}`;
+}
+
+/** 设定桌面壳本机回环 API origin（空字符串恢复浏览器同源模式）。 */
+export function setApiOrigin(origin: string): void {
+  apiOrigin = normalizeLoopbackOrigin(origin);
+}
+
+/** 将相对 API 路径解析为当前生效的请求地址（浏览器模式下原样返回）。 */
+export function resolveApiUrl(path: string): string {
+  if (!apiOrigin) return path;
+  if (path.startsWith("/") && !path.startsWith("//")) return `${apiOrigin}${path}`;
+  return path;
+}
+
 // 列表翻页上限：后端游标异常时前端不能无限拉下去。
 const MAX_LIST_PAGES = 20;
 const BLOB_REVOKE_DELAY_MS = 1000;
@@ -230,7 +282,7 @@ export async function readJson(response: Response): Promise<unknown> {
 }
 
 export async function getJson(path: string, token: string, signal?: AbortSignal): Promise<unknown> {
-  const response = await fetch(`${BASE}${path}`, { headers: authHeaders(token), signal });
+  const response = await fetch(resolveApiUrl(`${BASE}${path}`), { headers: authHeaders(token), signal });
   return readJson(response);
 }
 
@@ -286,7 +338,7 @@ async function requestJson(
     headers["Idempotency-Key"] = options.key || newIdempotencyKey();
   }
   if (options.body !== undefined) headers["content-type"] = "application/json";
-  const response = await fetch(`${BASE}${path}`, {
+  const response = await fetch(resolveApiUrl(`${BASE}${path}`), {
     method,
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -420,7 +472,7 @@ export async function downloadBlob(
   fallback: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const response = await fetch(`${BASE}${path}`, {
+  const response = await fetch(resolveApiUrl(`${BASE}${path}`), {
     headers: authHeaders(token),
     signal,
   });

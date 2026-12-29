@@ -17,6 +17,7 @@ import {
   readNumber,
   readObject,
   readString,
+  resolveApiUrl,
   setNonEmptyField,
   stringRows,
   type JsonObject,
@@ -331,7 +332,7 @@ export async function uploadDataFile(
   file: File,
 ): Promise<UploadDataResult> {
   const response = await fetch(
-    `${BASE}/projects/${encodeURIComponent(name)}/data/upload`,
+    resolveApiUrl(`${BASE}/projects/${encodeURIComponent(name)}/data/upload`),
     {
       method: "POST",
       headers: {

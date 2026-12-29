@@ -44,7 +44,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 技术栈 | Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54 · React 19.3 + TS 5.9 + Vite 8.3（`web/`）· LLaMA-Factory 0.9.5（~~Unsloth 顺延 M8~~ → M5 `unsloth_trl` 与 Apple Silicon `mlx` 已离线落地（真机待验，见 §1.3），2026-12-29，LLaMA-Factory 无原生 GRPO/MLX/QAT）· Podman/Docker 双引擎（ADR-0033）· OpenSSH · SQLite（`state/jobs.db`/`chat.db` 已落地）；~~计划：MLflow file store~~ → 内置 `exp-NNN` 真源 + 配方可选透传 SwanLab/Trackio（2026-12-29，MLflow 3.x File Store 废弃且依赖 61 包） | `uv run python -V`、`node -v` |
 | 语言 | Python（`src/ftflow/`）；TypeScript（`web/`） | `ls src/ftflow` |
 | 构建与依赖 | `uv sync --frozen`、`uv lock --check`（35 包，退出码 0）；~~`uv build` 未验证~~ → CI 已验 wheel 与资源打包（2026-12-29，见 `.github/workflows/ci.yml`） | 重跑看退出码 |
-| 测试 | 全量基线 `uv run pytest`：~~1301~~ → ~~1359 passed、2 failed（VM 基线）+ 1 时序抖动、1 skipped（2026-12-27）~~ → ~~2686 passed、0 failed、1 skipped（2026-12-29，128 文件）~~ → 2712 passed、0 failed、1 skipped（2026-12-29，131 文件三片全量基线；容器测试 `tests/test_container.py:91` 需 `FTFLOW_CONTAINER=1`）；前端 Vitest 14 文件 105 passed（主包 `React.lazy` 拆分 924.20→826.19→828.57 kB，10 懒分包）；本地隔离服务 `/api` 与 `/mcp` 冒烟实测 200/201/403 全绿 | 重跑看 passed/failed/skipped |
+| 测试 | 全量基线 `uv run pytest`：~~1301~~ → ~~1359 passed、2 failed（VM 基线）+ 1 时序抖动、1 skipped（2026-12-27）~~ → ~~2712 passed、0 failed、1 skipped（2026-12-29，131 文件）~~ → 2726 passed、0 failed、1 skipped（2026-12-29，133 文件三片全量基线；容器测试 `tests/test_container.py:91` 需 `FTFLOW_CONTAINER=1`）；前端 Vitest 15 文件 114 passed（主包 `React.lazy` 831.73 kB，10 懒分包）；Rust `ftflow-desktop-core` `cargo test --locked` 15 passed、0 警告；本地隔离服务 `/api` 与 `/mcp` 冒烟实测 200/201/403 全绿 | 重跑看 passed/failed/skipped |
 | 静态检查与 CI | `uv run ruff check .`、`uv run mypy`、`pnpm -C web build`（含 `tsc --noEmit`）、`scripts/fitness_check.sh`（零棘轮：禁 `core→api/supervisor/runtime/agent/deploy/cli/adapters`、禁 `deploy→supervisor/agent`、禁 `core/` 非 `spec.py` 引擎字面量；远端 agent 已迁至 `deploy/remote_agent.py`）；CI 见 `.github/workflows/ci.yml` | 重跑看退出码 0 |
 | 运行与退出码 | `uv run ftflow <子命令>`（见 `README.md`、`--help`）；21 退出码（唯一真源 `core/errors.py`）：0 OK / 2 CONFIG / 3 PARSE / 4 SOURCE / 5 QUALITY_GATE / 6 APPROVAL / 7 RECOVERY / 8 EXPORT / 9 RUNTIME / 10 PREFLIGHT / 11 LEAK / 12 VERIFY / 13 REMOTE_UNREACHABLE / 14 BUDGET / 15 TEACHER / 16 CONTAINER / 17 CONCURRENT / 18 FINGERPRINT / 30 CONVERSATION_NOT_FOUND / 31 INVALID_STATE / 32 APPROVAL_DECIDED | 对照 `ALL_EXIT_CODES` |
 | 本机环境 | 开发基线 macOS arm64 / M4 / 24 GB（python 3.15.1 / node 26.12.0 / uv 0.13.1）；CI Linux Node 22 / Python 3.12 | `python3 --version`、`node -v` |
@@ -53,7 +53,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | uv 缓存 | 沙箱需设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` | `uv python list` |
 | 远端派发 | agent 绑 127.0.0.1 经 ssh urllib 调；失联 60s 标 `lost`、重连补收；指纹钉 `~/.ftflow/known_hosts`（变退 18）；代码指纹与原子升级回滚（ADR-0010/0032）；无嵌套容器云卡走 `managed_venv`（ADR-0033）；detached 字节/行边界增量遥测 `/jobs/{id}/telemetry` 已落地（ADR-0032） | ssh 跑 `ftflow train --target` |
 | 对话闭环 | chat 全回合链真机已通（2026-11-17）；send 做终态对账；REPL `/approve` 批准，部署 L3 不代批 | `docs/guide/chat-e2e.md` |
-| 里程碑底座 | 体检/5步（ADR-0025）；数据台（ADR-0026）；监控自愈（ADR-0027）；评测/导出（ADR-0028）；两阶段合成/多币种（ADR-0029）；双源拉取/数据集（ADR-0030）；对话助手/卡片深链（ADR-0031）；云卡向导/原子升级/detached 遥测（ADR-0032）；Podman/Docker 双引擎/动态 CUDA/`managed_venv`（ADR-0033）；M3-C（`REQ-CLOUD-004`/`REQ-EVAL-103`）与 Playground 回流飞轮已落地；M4-A 跨平台/FinOps/文档造数（ADR-0034）；M5 多引擎/RFT/Tool-Calling/VLM（ADR-0035）已离线落地；v2.0 Safe-AutoResearch/精简 `/mcp`/Trace 导入/换底座回归/Distill 2.0（ADR-0036）已离线落地；Wave 6 加固/AdvancedLabsPanel/OpenAPI 契约同步已离线落地；Wave 7 代码拆分/跨模态 OOM 自愈修复/全量测试基线清零与实时 `/api`+`/mcp` 冒烟已离线落地；Wave 8 `--compact` CLI 对等/多引擎 G1–G6 独立工程/P0 数据守卫/Web ROI 与错误边界已离线落地 | 单测、Vitest 与 `node web/scripts/check_hygiene.mjs` |
+| 里程碑底座 | 体检/5步（ADR-0025）；数据台（ADR-0026）；监控自愈（ADR-0027）；评测/导出（ADR-0028）；两阶段合成/多币种（ADR-0029）；双源拉取/数据集（ADR-0030）；对话助手/卡片深链（ADR-0031）；云卡向导/原子升级/detached 遥测（ADR-0032）；Podman/Docker 双引擎/动态 CUDA/`managed_venv`（ADR-0033）；M3-C（`REQ-CLOUD-004`/`REQ-EVAL-103`）与 Playground 回流飞轮已落地；M4-A 跨平台/FinOps/文档造数（ADR-0034）；M5 多引擎/RFT/Tool-Calling/VLM（ADR-0035）已离线落地；v2.0 Safe-AutoResearch/精简 `/mcp`/Trace 导入/换底座回归/Distill 2.0（ADR-0036）已离线落地；Wave 6 加固/AdvancedLabsPanel/OpenAPI 契约同步已离线落地；Wave 7 代码拆分/跨模态 OOM 自愈修复/全量测试基线清零与实时 `/api`+`/mcp` 冒烟已离线落地；Wave 8 `--compact` CLI 对等/多引擎 G1–G6 独立工程/P0 数据守卫/Web ROI 与错误边界已离线落地；M4-B Tauri 2 桌面端底座（ADR-0037，core 实测待 3 端 CI） | 单测、Vitest 与 `node web/scripts/check_hygiene.mjs` |
 
 ### 1.2 门禁四档
 完整命令见 `docs/guide/gates.md`。提交前必过：构建+静态检查、测试（退出码 0）、`scripts/fitness_check.sh`（退出码 0）；改 `web/` 加前端构建与 `node web/scripts/check_hygiene.mjs`。按改动加跑：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。未跑档写「未验证」并进 §1.3。
@@ -68,6 +68,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | M4-A 跨平台与外部集成真机核验 | 仅 Linux VM 离线验证，Windows `LockFileEx`/`icacls`/`SSH_ASKPASS`、macOS/Windows CI、Runpod/AutoDL/Vast.ai 实盘 API 与 `docling`/`mineru` 二进制未实测 | 推送三端 CI 与真实环境冒烟并附日志 | M4-A 正式发布前 |
 | M5 多引擎与 VLM 真机核验 | 仅无 GPU Linux VM 离线验证，CUDA `unsloth_trl` DAPO/FP8/NVFP4/QAT、Apple Silicon `mlx-lm`/`mlx-vlm` `--dequantize` fuse、`llama-imatrix` 与 `mmproj` 双文件 GGUF 未实测 | 在 CUDA 与 Apple Silicon 目标机实测并附日志 | M5 正式发布前 |
 | v2.0 实盘与外部客户端核验 | 仅无 GPU Linux VM 离线验证，真实 Claude Code/Cursor 客户端接入精简 `/mcp`、vLLM OPD 前缀 logprobs 与过夜 Safe-AutoResearch GPU 闭环未实测 | 联调真实 MCP 客户端并在 GPU 目标机跑通 OPD/AutoResearch 并附日志 | v2.0 正式发布前 |
+| M4-B 桌面壳三端打包与签名 | 离线 Linux VM 无 `crates.io` 与 WebKitGTK，仅完成 `ftflow-desktop-core` 实测与打包脚本/配置校验 | 跑三端 CI（`desktop-core`/`desktop-release.yml`）与 SignPath 签名烟雾并附日志 | M4-B 正式发布前 |
 
 ## 2 不可妥协底线
 
@@ -136,6 +137,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 
 ```text
 web/                    React GUI（TS）：只经 HTTP API 调控制面
+desktop/                M4-B 桌面壳（Rust/Tauri 2 + python-build-standalone + uv；仅托管 Web 控制面，守 R1 不杀训练任务）
 src/ftflow/cli/         命令行入口：参数解析与调用
 src/ftflow/api/         控制面入口：FastAPI 路由、鉴权、组合根装配
 src/ftflow/core/        领域核心：Spec、DSL 校验、Compiler、Job 状态机、生成器、导出、画像
