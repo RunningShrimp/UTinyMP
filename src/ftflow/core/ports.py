@@ -4,10 +4,26 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+
+@dataclass(frozen=True)
+class StandaloneTrainSpec:
+    """独立生成工程（G1–G6）所需的引擎命令、配方路径与钉死依赖声明。"""
+
+    engine_name: str
+    engine_package: str
+    engine_version: str
+    binary: str
+    env_vars: tuple[str, ...]
+    train_subcmd: tuple[str, ...]
+    recipe_relpath: str
+    train_requirements: tuple[str, ...]
+    engine_label: str
 
 
 @runtime_checkable

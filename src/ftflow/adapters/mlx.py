@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from ftflow.core import platform_ops
+from ftflow.core import platform_ops, ports
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 KIND = "mlx"
@@ -30,6 +30,20 @@ QLORA_PACKAGE = "mlx_lm"
 FUSE_BINARY = "mlx_lm.fuse"
 VLM_BINARY = "mlx_vlm.lora"
 VLM_PACKAGE = "mlx_vlm"
+ENGINE_PACKAGE = "mlx"
+ENGINE_VERSION = "0.33.0"
+MLX_LM_VERSION = "0.32.2"
+MLX_VLM_VERSION = "0.8.6"
+ENGINE_LABEL = "MLX"
+DARWIN_ARM64_MARKER = 'sys_platform == "darwin" and platform_machine == "arm64"'
+TRAIN_ENV_VARS: tuple[str, ...] = (ENV_BINARY, "MLX_LM_BIN")
+TRAIN_SUBCMD: tuple[str, ...] = ("--config",)
+DEFAULT_MLX_BATCH_SIZE = 1
+DEFAULT_MLX_LEARNING_RATE = 1.0e-4
+DEFAULT_MLX_DATA_DIR = "datasets/validated"
+DEFAULT_MLX_ADAPTER_PATH = "artifacts/adapters"
+DEFAULT_MLX_LORA_RANK = 16
+DEFAULT_MLX_LORA_ALPHA = 32
 
 DEFAULT_EXPORT_TEMPLATE = "qwen"
 VERSION_TIMEOUT_S = 10
@@ -213,6 +227,73 @@ def recipe_path(project_dir: Path) -> Path:
     return project_dir / RECIPE_PATH
 
 
+def standalone_train_spec(
+    task: str = "sft", modality: str = "text"
+) -> ports.StandaloneTrainSpec:
+    """返回 Apple Silicon MLX 独立生成工程所需的 CLI、配方路径与 PEP 508 依赖。"""
+    entry = ADAPTER_CAPABILITIES["task"].get(task)
+    if entry is None or not entry.supported:
+        raise FtwError(
+            f"{KIND} 不支持任务：{task}（可用：sft）",
+            code=EXIT_CONFIG,
+        )
+    is_vision = modality == "vision"
+    reqs = [
+        f"{ENGINE_PACKAGE}=={ENGINE_VERSION}; {DARWIN_ARM64_MARKER}",
+        f"mlx-lm=={MLX_LM_VERSION}; {DARWIN_ARM64_MARKER}",
+    ]
+    if is_vision:
+        reqs.append(f"mlx-vlm=={MLX_VLM_VERSION}; {DARWIN_ARM64_MARKER}")
+    # 工程内置 eval.py / serve/app.py / _runtime.py 直接 import 这三项，须一并钉死以满足 G4。
+    reqs.extend(("torch==2.15.0", "transformers==5.6.0", "peft==0.18.1"))
+    return ports.StandaloneTrainSpec(
+        engine_name=KIND,
+        engine_package=ENGINE_PACKAGE,
+        engine_version=ENGINE_VERSION,
+        binary=VLM_BINARY if is_vision else BINARY,
+        env_vars=TRAIN_ENV_VARS,
+        train_subcmd=TRAIN_SUBCMD,
+        recipe_relpath=RECIPE_PATH,
+        train_requirements=tuple(reqs),
+        engine_label=ENGINE_LABEL,
+    )
+
+
+def render_standalone_recipe(project_payload: dict[str, Any]) -> str:
+    """将 Canonical Spec 载荷渲染为 mlx_lm.lora / mlx_vlm.lora YAML 训练配方。"""
+    model = project_payload.get("model") or {}
+    training = project_payload.get("training") or {}
+    steps = training.get("steps") or [{}]
+    step = steps[0] if steps and isinstance(steps[0], dict) else {}
+    hyper = training.get("hyperparameters") or {}
+    lora = step.get("lora") or {}
+    method = str(step.get("method") or "lora")
+    modality = str(model.get("modality") or "text")
+    raw_rank, raw_alpha = lora.get("rank"), lora.get("alpha")
+    rank = DEFAULT_MLX_LORA_RANK if raw_rank is None else int(raw_rank)
+    alpha = DEFAULT_MLX_LORA_ALPHA if raw_alpha is None else int(raw_alpha)
+    raw_bs, raw_lr = hyper.get("batch_size"), hyper.get("lr")
+    recipe: dict[str, Any] = {
+        "model": str(model.get("id") or ""),
+        "train": True,
+        "fine_tune_type": "lora" if method in {"lora", "qlora"} else method,
+        "data": DEFAULT_MLX_DATA_DIR,
+        "adapter_path": DEFAULT_MLX_ADAPTER_PATH,
+        "batch_size": DEFAULT_MLX_BATCH_SIZE if raw_bs is None else int(raw_bs),
+        "learning_rate": DEFAULT_MLX_LEARNING_RATE if raw_lr is None else float(raw_lr),
+        "lora_parameters": {
+            "rank": rank,
+            "scale": round(alpha / rank, 4) if rank > 0 else 1.0,
+            "dropout": 0.0,
+        },
+    }
+    if method == "qlora":
+        recipe["quantize"] = True
+    if modality == "vision":
+        recipe["modality"] = "vision"
+    return yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False)
+
+
 def train_argv(
     project_dir: Path,
     recipe: Path | None = None,
@@ -337,11 +418,11 @@ def _engine_python() -> str | None:
 
 
 def version() -> str | None:
-    """探测 mlx_lm 包版本；控制面未安装时返回 None。"""
+    """探测 mlx 包版本；控制面未安装时返回 None。"""
     interpreter = _engine_python()
     if interpreter is None:
         return None
-    code = f"import {QLORA_PACKAGE}; print({QLORA_PACKAGE}.__version__)"
+    code = f"import {ENGINE_PACKAGE}; print({ENGINE_PACKAGE}.__version__)"
     try:
         completed = subprocess.run(
             [interpreter, "-c", code],
@@ -358,7 +439,7 @@ def version() -> str | None:
 
 
 def version_status(engine_name: str, locked_version: str | None) -> tuple[str, str]:
-    """比对锁文件引擎版本与当前环境版本。"""
+    """比对锁文件引擎版本（mlx）与当前环境版本。"""
     if engine_name != KIND:
         return "unknown", f"锁文件钉的引擎是 {engine_name}，本适配器只认 {KIND}，跳过版本比对"
     if not locked_version:
@@ -367,16 +448,17 @@ def version_status(engine_name: str, locked_version: str | None) -> tuple[str, s
         return "missing", f"没找到 {BINARY}：训练环境里没装 {KIND}"
     current = version()
     if current is None:
-        return "unknown", "认不出本机 mlx_lm 版本，跳过版本比对"
+        return "unknown", f"认不出本机 {ENGINE_PACKAGE} 版本，跳过版本比对"
     if current != locked_version:
         return "mismatch", f"引擎版本不符：工程钉 {KIND} {locked_version}，本机装的是 {current}"
     return "ok", f"引擎版本一致（{KIND} {current}）"
 
 
 def install_command(locked_version: str) -> str:
+    """返回安装钉死版本 mlx 与 mlx-lm 的 pip 命令。"""
     interpreter = _engine_python()
     pip = f"{interpreter} -m pip" if interpreter else "pip"
-    return f"{pip} install {QLORA_PACKAGE}=={locked_version} {VLM_PACKAGE}"
+    return f"{pip} install {ENGINE_PACKAGE}=={locked_version} mlx-lm=={MLX_LM_VERSION}"
 
 
 def _has_module(interpreter: str, module: str) -> bool | None:

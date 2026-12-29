@@ -5,6 +5,7 @@
 - `_cmd_project.py`：工程生命周期、校验/选型、生成物验收、数据/Agent、审计/体检/评测/导出/sweep
 - `_cmd_ops.py`：run/train/retry/stop/status/daemon/logs/up/distill/target/deploy/image/serve/web
 - `_cmd_chat.py`：会话 CRUD、send、审批与 REPL
+- `_cmd_v2.py`：roi/rft/ingest/traces/autoresearch/upgrade/distill-v2/cloud（L1/L2）
 
 本模块保持对外入口 `main()`、`build_parser()` 与测试依赖/monkeypatch 的既有符号。
 """
@@ -28,7 +29,7 @@ from ftflow.deploy import orchestrate, remote
 from ftflow.supervisor import service
 from ftflow.supervisor.service import start_detached as start_detached
 
-from . import _cmd_chat, _cmd_ops, _cmd_project, _compact
+from . import _cmd_chat, _cmd_ops, _cmd_project, _cmd_v2, _compact
 from ._cmd_chat import CHAT_HELP_LINES as CHAT_HELP_LINES
 from ._cmd_chat import CHAT_REPL_PREVIEW as CHAT_REPL_PREVIEW
 from ._cmd_chat import _chat_decide as _chat_decide
@@ -277,6 +278,14 @@ def _build_handlers(ctx: CliContext) -> dict[str, Callable[[argparse.Namespace],
         "retry": lambda args: _cmd_ops.cmd_retry(args, ctx),
         "stop": lambda args: _cmd_ops.cmd_stop(args, ctx),
         "chat": lambda args: _cmd_chat.cmd_chat(args, ctx),
+        "roi": lambda args: _cmd_v2.cmd_roi(args, ctx),
+        "rft": lambda args: _cmd_v2.cmd_rft(args, ctx),
+        "ingest": lambda args: _cmd_v2.cmd_ingest(args, ctx),
+        "traces": lambda args: _cmd_v2.cmd_traces(args, ctx),
+        "autoresearch": lambda args: _cmd_v2.cmd_autoresearch(args, ctx),
+        "upgrade": lambda args: _cmd_v2.cmd_upgrade(args, ctx),
+        "distill-v2": lambda args: _cmd_v2.cmd_distill_v2(args, ctx),
+        "cloud": lambda args: _cmd_v2.cmd_cloud(args, ctx),
     }
 
 

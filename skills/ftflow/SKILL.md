@@ -190,7 +190,7 @@ uv run ftflow verify demo --standalone --json    # 失败退 12
 
 ## 6. 可选 Streamable HTTP `/mcp` 与 v2.0 HTTP API（ADR-0036）
 
-> 当前状态（2026-12-29）：v2.0 能力与 Wave 6/7 加固仅在无 GPU Linux VM 完成离线验证；真实外部 MCP 客户端联调、vLLM OPD 前缀 logprobs 与过夜 Safe-AutoResearch GPU 闭环见 `AGENTS.md §1.3`。Web 端 `AdvancedLabsPanel`（`web/src/components/AdvancedLabsPanel.tsx`）默认在开发者模式内折叠展示，Wave 7 已通过 `React.lazy` 对 7 个子面板按需代码分包、在 5 个工程级子面板绑定 `key={name}` 并支持 roving `tabIndex` 键盘导航；OpenAPI 契约通过 `scripts/export_openapi.py` 导出并由 `tests/test_openapi_contract.py` 在 `export interface paths` 块内锚定校验与 `web/src/lib/api.generated.ts` 同步。
+> 当前状态（2026-12-29）：v2.0 能力与 Wave 6/7 加固仅在无 GPU Linux VM 完成离线验证；真实外部 MCP 客户端联调、vLLM OPD 前缀 logprobs 与过夜 Safe-AutoResearch GPU 闭环见 `AGENTS.md §1.3`。Web 端 `AdvancedLabsPanel`（`web/src/components/AdvancedLabsPanel.tsx`）默认在开发者模式内折叠展示，Wave 7/8 已通过 `React.lazy` 对 8 个懒加载子面板（含 ROI 测算与 `LabErrorBoundary`）按需代码分包、在 5 个工程级子面板绑定 `key={name}` 并支持 roving `tabIndex` 键盘导航；OpenAPI 契约通过 `scripts/export_openapi.py` 导出并由 `tests/test_openapi_contract.py` 在 `export interface paths` 块内锚定校验与 `web/src/lib/api.generated.ts` 同步。
 
 ### 6.1 精简 Streamable HTTP `/mcp`
 
@@ -209,3 +209,26 @@ uv run ftflow verify demo --standalone --json    # 失败退 12
 | **换底座回归测试** | `POST /api/projects/{name}/upgrade-regression/plan`、`POST .../compare`、`GET /api/projects/{name}/upgrade-regression`、`GET .../{report_id}` | `report_id` 须匹配 `^upg-[0-9a-f]{12}$`；输出 5 类判决并不可变落盘 `reports/upgrade_regression/*.{json,md}`；`plan` 计算并返回 `datasets/validated/test.jsonl` SHA-256（缺失仅 warning）；`compare` 支持可选 `expected_test_sha256`（64 位十六进制），传入时经 `_hash_frozen_test_only`（`MAX_TEST_SPLIT_BYTES = 50 MiB`）重算 `test.jsonl` SHA-256：缺失或不匹配退 `EXIT_LEAK`（`11`），体积 `> 50 MiB` 退 `EXIT_PARSE`（`3`），`datasets/validated` 或 `test.jsonl` 命中符号链接链退 `EXIT_CONFIG`（`2`），报告记录 `test_sha256_verified`（校验通过为 `True`，未传为 `None`）。 |
 | **Trace 导入与 PII 脱敏** | `POST /api/projects/{name}/data/traces/parse`、`POST .../import` | 支持 `langfuse`/`phoenix`/`openai_jsonl`/`litellm`/`auto`；限 `20 MiB`（413），超过 `20_000` 行或深度 `32` 拒退 `EXIT_PARSE`（不截断）；默认 `strip_system_prompt="repeated"` 对 `len>=2` 且出现比例 `>= 0.5` 的系统提示自动剔除（`stripped_system_count`）；线性 PII（`[EMAIL]`/`[CN_PHONE]`/`[CN_ID]`/Luhn `[CARD]`/`[SECRET]`），`pii_mode` 支持 `detect`/`redact`/`reject`（默认 `redact`），`detect` 命中 `[SECRET]` 导入退 `EXIT_QUALITY_GATE`（`5`）；导入前读取 `test.jsonl` 限 `MAX_TEST_SPLIT_BYTES = 50 MiB`、严格 UTF-8 与 `check_json_depth`，经 `audit.PromptIndex` + `audit.normalize_text` 答案精确匹配双过滤并建不可变快照。 |
 | **Distill 2.0（OPD/SDFT/RULER）** | `POST /api/projects/{name}/distill/v2/plan`（`mode: "opd" \| "sdft"`）、`POST /api/distill/v2/ruler/score` | OPD 拒闭源主机与 URL 凭据；SDFT 在 `replay_ratio < 0.05` 或 `kl_weight == 0` 时警告遗忘风险；RULER 输出组内零均值优势/竞争排名/长度惩罚且 HTTP 端禁用 `python_sandbox`。 |
+
+### 6.3 Coding Agent `--compact` CLI 速查（M4-A / M5 / v2.0）
+
+全部命令继承 `--json` 与 `--compact`（输出严格 `<= 4096` UTF-8 字节），严守 L1/L2 边界（零云卡开机、零直启训练、RFT 硬禁 `python_sandbox`）；本地 JSON 输入限 `2 MiB` 且拒符号链接。
+
+| 级别 | 命令与精确选项 | 说明与护栏 |
+| --- | --- | --- |
+| L1 | `ftflow roi --monthly-requests <N> --avg-input-tokens <N> --avg-output-tokens <N> [--currency CNY\|USD] [--api-preset default\|frontier\|fast] [--api-input-per-1m <D>] [--api-output-per-1m <D>] [--deploy-mode local_ollama\|cloud_gpu] [--monthly-infra-cost <D>] [--one-time-train-cost <D>] [--task-type dynamic_knowledge_qa\|distill_small_model\|structured_tool_use\|domain_style_ocr\|other] --compact` | Decimal 微调 ROI 与回本周期测算 |
+| L1 | `ftflow rft presets --compact` | 列出内置评分器预设 |
+| L1 | `ftflow rft test [--preset <name>\|--spec <json>] --samples <json> --compact` | 离线批量试跑（硬禁 `python_sandbox`） |
+| L1 | `ftflow ingest engines --compact` | 探测本机 `docling`/`mineru`/builtin 解析器 |
+| L1/L2 | `ftflow ingest doc <name> --file <path> [--engine auto\|builtin\|docling\|mineru] [--max-chunk-chars <N>] [--overlap-chars <N>] [--instruction-prefix <text>] [--write] --compact` | 默认干跑预览切块；加 `--write`（L2）备份后写入 `distill/tasks/seeds.jsonl` |
+| L1 | `ftflow traces parse <name> --file <path> [--format auto\|langfuse\|phoenix\|openai_jsonl\|litellm] [--strip-system-prompt none\|repeated\|all] [--pii-mode detect\|redact\|reject] [--max-rows <N>] --compact` | 零写入预览与线性 PII 检测；超 `--max-rows` fail-closed 退 `3` |
+| L2 | `ftflow traces import <name> --file <path> [--format auto\|langfuse\|phoenix\|openai_jsonl\|litellm] [--strip-system-prompt none\|repeated\|all] [--pii-mode detect\|redact\|reject] [--rebuild] --compact` | `detect` 命中 `[SECRET]` 退 `5`；R2 过滤冻结 `test.jsonl` 重叠并留快照写入 `raw.jsonl` |
+| L1 | `ftflow autoresearch plan <name> --budget-cap <F> [--currency CNY\|USD] [--max-rounds <N>] [--cost-per-round <F>] [--max-no-improve <N>] [--metric eval_loss\|char_f1\|grpo_reward\|judge_win_rate] [--target-value <F>] [--min-delta <F>] [--no-failure-synth] --compact` | 只读预演 Decimal 预算硬顶与失败聚类 |
+| L1 | `ftflow autoresearch status <name> [--run-id <id>] [--limit <N>] --compact` | 查看 AutoResearch 会话账本 |
+| L1 | `ftflow upgrade plan <name> --new-model <M> [--source modelscope\|hf\|local] [--dataset-version <V>] [--target <alias>] --compact` | 只读生成换代规划与冻结 `test.jsonl` SHA-256 |
+| L1/L2 | `ftflow upgrade compare <name> --old-eval <json> --new-base-eval <json> [--new-ft-eval <json>] [--metric char_f1\|loss\|ppl\|pass_rate] [--min-gain <F>] [--max-regression-rate <F>] [--expected-test-sha256 <H>] [--no-save] --compact` | 默认保存不可变报告；`--no-save` 干跑；哈希缺失或不匹配退 `11`（超 50 MiB 退 3、软链退 2） |
+| L1 | `ftflow distill-v2 plan <name> --mode opd\|sdft [--teacher <M>] [--teacher-endpoint <url>] [--student <M>] [--sample-count <N>] [--max-seq-len <N>] [--kl-direction reverse_kl\|forward_kl\|jsd] [--top-k-logprobs <N>] [--temperature <F>] [--replay-ratio <F>] [--ema-decay <F>] [--kl-weight <F>] --compact` | 零网络干跑规划（OPD 拒闭源主机与 URL 凭据） |
+| L1 | `ftflow distill-v2 ruler --prompt <text> --candidates <json> --criterion <text> [--reference <text>] [--length-penalty <F>] --compact` | 确定性 RULER 组内评分（`--criterion` 可重复且至少 1 条） |
+| L1 | `ftflow cloud providers --compact` | 列出云 GPU 供应商与配置状态（不回显密钥） |
+| L1 | `ftflow cloud offers --provider <runpod\|autodl\|vastai> [--gpu <kw>] [--min-vram-gb <F>] [--min-reliability <F>] [--max-price-per-hour <D>] --compact` | 查询市场报价 |
+| L1 | `ftflow cloud plan --provider <runpod\|autodl\|vastai> --offer-id <id> [--gpu <name>] --price-per-hour <D> --currency USD\|CNY [--runtime-minutes <N>] [--disk-gb <N>] [--network-volume-gb <N>] [--idle-minutes <N>] --compact` | 干跑估算云卡费用与自动停机策略（禁开机） |

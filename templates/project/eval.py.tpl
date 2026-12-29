@@ -106,10 +106,14 @@ def _load_recipe() -> tuple[dict[str, Any], str]:
         recipe = yaml.safe_load(resolve_recipe().read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         fail(f"读取配方失败：{exc}（退出码 {EXIT_CONFIG}）", EXIT_CONFIG)
-    model_id = recipe.get("model_name_or_path") if isinstance(recipe, dict) else None
-    if not model_id:
-        fail("配方缺少 model_name_or_path", EXIT_CONFIG)
-    return recipe, str(model_id)
+    raw_model = (
+        recipe.get("model_name_or_path") or recipe.get("model")
+        if isinstance(recipe, dict)
+        else None
+    )
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        fail("配方缺少有效的 model_name_or_path 或 model", EXIT_CONFIG)
+    return recipe, raw_model.strip()
 
 
 def parse_args() -> argparse.Namespace:

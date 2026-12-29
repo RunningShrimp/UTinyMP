@@ -452,10 +452,15 @@ def load(recipe_path: Path | None = None, explicit_adapter: str = "") -> tuple[s
     except (OSError, yaml.YAMLError) as exc:
         print(f"读取配方失败：{exc}（退出码 {EXIT_CONFIG}）", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
-    model_id = recipe.get("model_name_or_path") if isinstance(recipe, dict) else None
-    if not model_id:
-        print("配方缺少 model_name_or_path", file=sys.stderr)
+    raw_model = (
+        recipe.get("model_name_or_path") or recipe.get("model")
+        if isinstance(recipe, dict)
+        else None
+    )
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        print("配方缺少有效的 model_name_or_path 或 model", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
+    model_id = raw_model.strip()
 
     adapter = resolve_adapter(explicit_adapter)
     device = (

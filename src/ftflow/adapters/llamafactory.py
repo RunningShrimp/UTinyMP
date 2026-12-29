@@ -21,8 +21,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import platform_ops
-from ftflow.core.errors import FtwError
+from ftflow.core import platform_ops, ports
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 # 引擎标识与配方路径属于适配器，不属于 core。
 KIND = "llamafactory"
@@ -32,6 +32,18 @@ ENV_BINARY = "FTFLOW_LLAMAFACTORY"
 VERSION_TIMEOUT_S = 10
 # QLoRA 的 4 位量化由 bitsandbytes 提供；缺它引擎会在跑到一半时才炸。
 QLORA_PACKAGE = "bitsandbytes"
+ENGINE_PACKAGE = "llamafactory"
+ENGINE_VERSION = "0.9.5"
+ENGINE_LABEL = "LLaMA-Factory"
+TRAIN_ENV_VARS: tuple[str, ...] = (ENV_BINARY, "LLAMAFACTORY_BIN")
+TRAIN_SUBCMD: tuple[str, ...] = ("train",)
+TRAIN_REQUIREMENTS: tuple[str, ...] = (
+    f"{ENGINE_PACKAGE}=={ENGINE_VERSION}",
+    "torch==2.15.0",
+    "transformers==5.6.0",
+    "peft==0.18.1",
+    'bitsandbytes==0.51.0; sys_platform == "linux"',
+)
 MODULE_CHECK_TIMEOUT_S = 30
 # 探测加速器与引擎安装状态的超时：只是问一句，不该卡住预检。
 PROBE_TIMEOUT_S = 20
@@ -98,6 +110,30 @@ def binary() -> str:
 
 def recipe_path(project_dir: Path) -> Path:
     return project_dir / RECIPE_PATH
+
+
+def standalone_train_spec(
+    task: str = "sft", modality: str = "text"
+) -> ports.StandaloneTrainSpec:
+    """返回独立生成工程所需的 LLaMA-Factory CLI、配方路径与钉死依赖。"""
+    del modality
+    entry = ADAPTER_CAPABILITIES["task"].get(task)
+    if entry is None or not entry.supported:
+        raise FtwError(
+            f"{KIND} 不支持任务：{task}（可用：sft/dpo）",
+            code=EXIT_CONFIG,
+        )
+    return ports.StandaloneTrainSpec(
+        engine_name=KIND,
+        engine_package=ENGINE_PACKAGE,
+        engine_version=ENGINE_VERSION,
+        binary=BINARY,
+        env_vars=TRAIN_ENV_VARS,
+        train_subcmd=TRAIN_SUBCMD,
+        recipe_relpath=RECIPE_PATH,
+        train_requirements=TRAIN_REQUIREMENTS,
+        engine_label=ENGINE_LABEL,
+    )
 
 
 def train_argv(project_dir: Path, recipe: Path | None = None) -> list[str]:

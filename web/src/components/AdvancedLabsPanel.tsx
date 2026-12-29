@@ -1,4 +1,5 @@
 import { lazy, Suspense, useRef, useState, type KeyboardEvent } from "react";
+import { LabErrorBoundary } from "./LabErrorBoundary";
 
 const AutoResearchPanel = lazy(() =>
   import("./AutoResearchPanel").then((m) => ({ default: m.AutoResearchPanel })),
@@ -14,6 +15,9 @@ const DocIngestPanel = lazy(() =>
 );
 const RftGraderPanel = lazy(() =>
   import("./RftGraderPanel").then((m) => ({ default: m.RftGraderPanel })),
+);
+const RoiEstimatorPanel = lazy(() =>
+  import("./RoiEstimatorPanel").then((m) => ({ default: m.RoiEstimatorPanel })),
 );
 const TraceImportPanel = lazy(() =>
   import("./TraceImportPanel").then((m) => ({ default: m.TraceImportPanel })),
@@ -36,7 +40,8 @@ type LabTabId =
   | "autoresearch"
   | "upgrade-regression"
   | "rft-grader"
-  | "cloud-finops";
+  | "cloud-finops"
+  | "roi-estimator";
 
 type LabTabDef = {
   id: LabTabId;
@@ -51,6 +56,7 @@ const LAB_TABS: readonly LabTabDef[] = [
   { id: "upgrade-regression", label: "基座换代回归" },
   { id: "rft-grader", label: "RFT 评分器" },
   { id: "cloud-finops", label: "云卡 FinOps" },
+  { id: "roi-estimator", label: "ROI 测算" },
 ];
 
 const PANEL_BODY_ID = "advanced-labs-body";
@@ -73,6 +79,8 @@ function renderActiveLabPanel(tab: LabTabId, props: AdvancedLabsPanelProps) {
       return <RftGraderPanel token={token} onAuthError={onAuthError} />;
     case "cloud-finops":
       return <CloudFinopsPanel token={token} onAuthError={onAuthError} />;
+    case "roi-estimator":
+      return <RoiEstimatorPanel token={token} onAuthError={onAuthError} />;
   }
 }
 
@@ -117,7 +125,7 @@ export function AdvancedLabsPanel(props: AdvancedLabsPanelProps) {
       </div>
       <p className="muted small">
         按需展开文档造数、生产 Trace 导入、Distill 2.0、Safe-AutoResearch、基座换代回归、RFT
-        评分器与云卡 FinOps 工具；默认折叠且不会自动发起网络请求。
+        评分器、云卡 FinOps 与 ROI 测算工具；默认折叠且不会自动发起网络请求。
       </p>
 
       {expanded ? (
@@ -152,9 +160,11 @@ export function AdvancedLabsPanel(props: AdvancedLabsPanelProps) {
             aria-labelledby={activeTabButtonId}
             style={{ marginTop: "var(--space-3)" }}
           >
-            <Suspense fallback={<p className="muted">加载实验室面板中…</p>}>
-              {renderActiveLabPanel(activeTab, props)}
-            </Suspense>
+            <LabErrorBoundary resetKey={`${activeTab}:${props.name}`}>
+              <Suspense fallback={<p className="muted">加载实验室面板中…</p>}>
+                {renderActiveLabPanel(activeTab, props)}
+              </Suspense>
+            </LabErrorBoundary>
           </div>
         </div>
       ) : null}

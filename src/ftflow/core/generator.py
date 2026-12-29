@@ -26,7 +26,7 @@ from typing import Any
 import yaml
 
 from ftflow import __version__
-from ftflow.core import edits, jobs, locks, models
+from ftflow.core import edits, jobs, locks, models, ports
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -311,13 +311,6 @@ def _distill_values(project: Project) -> dict[str, str]:
     }
 
 
-def _engine_version(package: str) -> str | None:
-    """从 requirements 模板取引擎包钉住的版本；取不到返回 None（由 verify 报出来）。"""
-    text = (TEMPLATE_DIR / "requirements.txt.tpl").read_text(encoding="utf-8")
-    match = re.search(rf"^{re.escape(package)}==([^\s;#]+)", text, re.MULTILINE)
-    return match.group(1) if match else None
-
-
 def _primary_step(project: Project) -> TrainingStep:
     """取主训练步骤（steps[0]）；校验 1 <= len(steps) <= MAX_TRAINING_STEPS。
 
@@ -357,13 +350,53 @@ def _render_pipeline_steps(steps: Sequence[TrainingStep]) -> str:
     return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
 
 
-def _lock(project: Project) -> dict[str, Any]:
+def _standalone_spec(project: Project) -> tuple[Any, ports.StandaloneTrainSpec]:
+    """通过端口读取主训练后端的独立工程规格；core 层保持零引擎字面量。"""
+    step = _primary_step(project)
+    adapter = ports.get_engine_adapter(step.backend)
+    spec_fn = getattr(adapter, "standalone_train_spec", None)
+    if not callable(spec_fn):
+        raise FtwError(
+            f"引擎适配器 {step.backend} 未实现 standalone_train_spec",
+            code=EXIT_CONFIG,
+            hint="请升级或补全该引擎适配器的独立工程生成接口",
+        )
+    return adapter, spec_fn(task=step.task, modality=project.model.modality)
+
+
+def _recipe_relpaths(project: Project) -> tuple[str, ...]:
+    """返回当前工程主后端生效的配方相对路径集合（去重，零引擎字面量）。"""
+    _, train_spec = _standalone_spec(project)
+    return tuple(dict.fromkeys((TRAIN_RECIPE_PATH, train_spec.recipe_relpath)))
+
+
+def _train_script_values(train_spec: ports.StandaloneTrainSpec) -> dict[str, str]:
+    return {
+        "TRAIN_ENGINE_BIN": repr(train_spec.binary),
+        "TRAIN_ENGINE_ENV": repr(train_spec.env_vars),
+        "TRAIN_SUBCMD": repr(train_spec.train_subcmd),
+        "TRAIN_ENGINE_LABEL": repr(train_spec.engine_label),
+        "TRAIN_REQUIREMENTS": "\n".join(train_spec.train_requirements),
+    }
+
+
+def _lock(
+    project: Project, train_spec: ports.StandaloneTrainSpec | None = None
+) -> dict[str, Any]:
     """ftflow.lock 内容：生成器版本、模板 hash、引擎版本、镜像引用（运行时不读）。"""
     step = _primary_step(project)
+    if train_spec is None:
+        _, train_spec = _standalone_spec(project)
+    engine_entry: dict[str, Any] = {
+        "name": step.backend,
+        "version": train_spec.engine_version,
+    }
+    if train_spec.engine_package != step.backend:
+        engine_entry["package"] = train_spec.engine_package
     return {
         "generator": {"name": "ftflow", "version": __version__},
         "templates": {"hash": template_hash()},
-        "engine": {"name": step.backend, "version": _engine_version(step.backend)},
+        "engine": engine_entry,
         "runtime": {
             "image": project.runtime.image,
             "image_digest": project.runtime.image_digest,
@@ -388,24 +421,39 @@ def locked_engine(project_dir: Path) -> tuple[str, str]:
 
 def render_files(project: Project) -> dict[str, str]:
     """按工程相对路径返回全部生成物内容；不读写磁盘。"""
+    adapter, train_spec = _standalone_spec(project)
     values = {
         "NAME": project.metadata.name,
         "VERSION": __version__,
         "GOAL": project.metadata.goal or "",
         **_recipe_values(project),
         **_distill_values(project),
+        **_train_script_values(train_spec),
     }
-    files = {
-        relative: _render((TEMPLATE_DIR / name).read_text(encoding="utf-8"), values, name)
-        for name, relative in TEMPLATES
-    }
+    raw_renderer = getattr(adapter, "render_standalone_recipe", None)
+    recipe_renderer = (
+        raw_renderer
+        if callable(raw_renderer) and train_spec.recipe_relpath != RECIPE_PATH
+        else None
+    )
+    files: dict[str, str] = {}
+    for name, relative in TEMPLATES:
+        if recipe_renderer is not None and relative in (TRAIN_RECIPE_PATH, RECIPE_PATH):
+            continue
+        files[relative] = _render((TEMPLATE_DIR / name).read_text(encoding="utf-8"), values, name)
+    if recipe_renderer is not None:
+        rendered_recipe = str(recipe_renderer(project.model_dump()))
+        files[TRAIN_RECIPE_PATH] = rendered_recipe
+        files[train_spec.recipe_relpath] = rendered_recipe
     pipeline = {
         "apiVersion": "ftflow/v1",
         "kind": "DataPipeline",
         "steps": [{"id": step.id, "with": step.params or {}} for step in project.data.pipeline],
     }
     files[PIPELINE_PATH] = yaml.safe_dump(pipeline, allow_unicode=True, sort_keys=False)
-    files[LOCK_PATH] = yaml.safe_dump(_lock(project), allow_unicode=True, sort_keys=False)
+    files[LOCK_PATH] = yaml.safe_dump(
+        _lock(project, train_spec), allow_unicode=True, sort_keys=False
+    )
     if len(project.training.steps) > 1:
         files[PIPELINE_STEPS_PATH] = _render_pipeline_steps(project.training.steps)
     return files
@@ -949,7 +997,7 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
     if not updated_errors:
         rendered = render_files(updated_project)
         fresh_baselines: dict[str, str] = {}
-        for relative in (RECIPE_PATH, TRAIN_RECIPE_PATH):
+        for relative in _recipe_relpaths(updated_project):
             if relative in adopted or states.get(relative) in edits.HAND_EDITED_STATES:
                 continue
             body = rendered.get(relative)
@@ -1137,17 +1185,18 @@ def _check_recipe_conflicts(
     project: Project,
     drift_checker: Callable[[Path], Sequence[dict[str, Any]]] | None,
 ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    recipe_files = frozenset(_recipe_relpaths(project))
     states = edits.classify_files(project_dir, project)
     adopted = set(adopted_files(project_dir))
     hand_edited = sorted(
-        rel for rel in RECIPE_FILES if states.get(rel) in edits.HAND_EDITED_STATES
+        rel for rel in recipe_files if states.get(rel) in edits.HAND_EDITED_STATES
     )
-    adopted_recipes = sorted(rel for rel in RECIPE_FILES if rel in adopted)
+    adopted_recipes = sorted(rel for rel in recipe_files if rel in adopted)
     raw_drifts = list(drift_checker(project_dir)) if drift_checker is not None else []
     recipe_drifts = [
         entry
         for entry in raw_drifts
-        if entry.get("file") in RECIPE_FILES
+        if entry.get("file") in recipe_files
         and (
             entry.get("file") in adopted
             or states.get(str(entry.get("file"))) != edits.FileState.SPEC_AHEAD
@@ -1221,9 +1270,10 @@ def _commit_visual_files(
     opts: ApplyConfigOptions,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     fresh_rendered = render_files(updated_project)
+    recipe_files = sorted(set(_recipe_relpaths(updated_project)))
     files_to_write = {
         "project.yaml": yaml.safe_dump(updated_raw, allow_unicode=True, sort_keys=False),
-        **{rel: fresh_rendered[rel] for rel in sorted(RECIPE_FILES) if rel in fresh_rendered},
+        **{rel: fresh_rendered[rel] for rel in recipe_files if rel in fresh_rendered},
     }
     reason = (
         "visual config update（覆盖配方手改）"
@@ -1252,9 +1302,10 @@ def _commit_visual_files(
 def _drift_after_summary(
     project_dir: Path,
     drift_checker: Callable[[Path], Sequence[dict[str, Any]]] | None,
+    recipe_files: Collection[str] = RECIPE_FILES,
 ) -> dict[str, Any]:
     after_raw = list(drift_checker(project_dir)) if drift_checker is not None else []
-    recipe_after = [entry for entry in after_raw if entry.get("file") in RECIPE_FILES]
+    recipe_after = [entry for entry in after_raw if entry.get("file") in recipe_files]
     return {"has_drift": bool(recipe_after), "count": len(recipe_after), "drifts": recipe_after}
 
 
@@ -1288,7 +1339,8 @@ def _write_visual_config_locked(
     regen_result, fresh_rendered = _commit_visual_files(
         root, name, updated_raw, updated_project, opts
     )
-    written_recipes = set(regen_result.get("written", [])) & RECIPE_FILES
+    updated_recipes = frozenset(_recipe_relpaths(updated_project))
+    written_recipes = set(regen_result.get("written", [])) & updated_recipes
     cleared_targets = sorted(
         written_recipes
         | (set(hand_edited) | set(adopted_recipes) if opts.force_overwrite else set())
@@ -1300,7 +1352,7 @@ def _write_visual_config_locked(
         "warnings": warnings,
         "edit_id": regen_result.get("edit_id"),
         "overwritten": cleared_targets,
-        "drift_after": _drift_after_summary(project_dir, opts.drift_checker),
+        "drift_after": _drift_after_summary(project_dir, opts.drift_checker, updated_recipes),
         "spec": updated_project.model_dump(mode="json"),
     }
 

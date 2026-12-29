@@ -19,7 +19,7 @@ from typing import Any
 
 import yaml
 
-from ftflow.core import platform_ops
+from ftflow.core import platform_ops, ports
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 KIND = "unsloth_trl"
@@ -29,6 +29,19 @@ ENV_BINARY = "FTFLOW_UNSLOTH_PYTHON"
 QLORA_PACKAGE = "unsloth"
 TRL_PACKAGE = "trl"
 QAT_PACKAGE = "torchao"
+ENGINE_PACKAGE = TRL_PACKAGE
+ENGINE_VERSION = "1.20.0"
+UNSLOTH_VERSION = "2026.12.1"
+ENGINE_LABEL = "Unsloth + TRL"
+TRAIN_ENV_VARS: tuple[str, ...] = (ENV_BINARY, "UNSLOTH_PYTHON_BIN")
+TRAIN_REQUIREMENTS: tuple[str, ...] = (
+    f"{ENGINE_PACKAGE}=={ENGINE_VERSION}",
+    f'{QLORA_PACKAGE}=={UNSLOTH_VERSION}; sys_platform == "linux"',
+    "torch==2.15.0",
+    "transformers==5.6.0",
+    "peft==0.18.1",
+    'bitsandbytes==0.51.0; sys_platform == "linux"',
+)
 
 VERSION_TIMEOUT_S = 10
 MODULE_CHECK_TIMEOUT_S = 30
@@ -275,6 +288,29 @@ def recipe_path(project_dir: Path) -> Path:
     return project_dir / RECIPE_PATH
 
 
+def standalone_train_spec(
+    task: str = "sft", modality: str = "text"
+) -> ports.StandaloneTrainSpec:
+    """返回独立生成工程所需的 Unsloth + TRL CLI、配方路径与钉死依赖。"""
+    del modality
+    if task not in _ALLOWED_TRL_TASKS:
+        raise FtwError(
+            f"unsloth_trl 不支持任务：{task}（可用：{'/'.join(_ALLOWED_TRL_TASKS)}）",
+            code=EXIT_CONFIG,
+        )
+    return ports.StandaloneTrainSpec(
+        engine_name=KIND,
+        engine_package=ENGINE_PACKAGE,
+        engine_version=ENGINE_VERSION,
+        binary=BINARY,
+        env_vars=TRAIN_ENV_VARS,
+        train_subcmd=("-m", TRL_PACKAGE, task, "--config"),
+        recipe_relpath=RECIPE_PATH,
+        train_requirements=TRAIN_REQUIREMENTS,
+        engine_label=ENGINE_LABEL,
+    )
+
+
 def _recipe_task(target: Path) -> str:
     if target.is_symlink():
         raise FtwError(f"训练配方不得为符号链接：{target}", code=EXIT_CONFIG)
@@ -351,6 +387,54 @@ def render_recipe(options: RecipeOptions) -> dict[str, Any]:
     return recipe
 
 
+def _recipe_options_from_payload(project_payload: dict[str, Any]) -> RecipeOptions:
+    model = project_payload.get("model") or {}
+    training = project_payload.get("training") or {}
+    steps = training.get("steps") or [{}]
+    step = steps[0] if steps and isinstance(steps[0], dict) else {}
+    task = str(step.get("task") or "sft")
+    grpo = step.get("grpo") if task == "grpo" and isinstance(step.get("grpo"), dict) else None
+    dpo = step.get("dpo") if task == "dpo" and isinstance(step.get("dpo"), dict) else None
+    loss_type = grpo.get("loss_type") if grpo else (dpo.get("loss_type") if dpo else None)
+    beta = grpo.get("beta") if grpo else (dpo.get("beta") if dpo else None)
+    num_gens = (
+        int(grpo.get("num_generations", DEFAULT_NUM_GENERATIONS))
+        if grpo
+        else DEFAULT_NUM_GENERATIONS
+    )
+    max_comp = (
+        int(grpo.get("max_completion_length", DEFAULT_MAX_COMPLETION_LENGTH))
+        if grpo
+        else DEFAULT_MAX_COMPLETION_LENGTH
+    )
+    hyper = training.get("hyperparameters")
+    lora = step.get("lora")
+    tracking = training.get("tracking")
+    return RecipeOptions(
+        model_path=str(model.get("id") or ""),
+        task=task,
+        method=str(step.get("method") or "qlora"),
+        precision=step.get("precision"),
+        quant_scheme=str(step.get("quant_scheme") or "none"),
+        loss_type=loss_type,
+        num_generations=num_gens,
+        beta=beta,
+        max_completion_length=max_comp,
+        fp8_rollout=bool(grpo.get("fp8_rollout", False)) if grpo else False,
+        grader_path=grpo.get("grader_path") if grpo else None,
+        modality=str(model.get("modality") or "text"),
+        tracking=dict(tracking) if isinstance(tracking, dict) else None,
+        hyperparameters=dict(hyper) if isinstance(hyper, dict) else None,
+        lora=dict(lora) if isinstance(lora, dict) else None,
+    )
+
+
+def render_standalone_recipe(project_payload: dict[str, Any]) -> str:
+    """将 Canonical Spec 载荷渲染为独立的 Unsloth + TRL YAML 训练配方。"""
+    recipe = render_recipe(_recipe_options_from_payload(project_payload))
+    return yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False)
+
+
 def render_export_recipe(
     *,
     model_path: str,
@@ -376,7 +460,7 @@ def export_command(recipe_path: Path) -> list[str]:
 
 
 def _installed_version(interpreter: str) -> str | None:
-    code = f"import {QLORA_PACKAGE}; print({QLORA_PACKAGE}.__version__)"
+    code = f"import {ENGINE_PACKAGE}; print({ENGINE_PACKAGE}.__version__)"
     try:
         completed = subprocess.run(
             [interpreter, "-c", code],
@@ -393,7 +477,7 @@ def _installed_version(interpreter: str) -> str | None:
 
 
 def version() -> str | None:
-    """探测目标解释器中 unsloth 包版本；控制面未安装时返回 None。"""
+    """探测目标解释器中 trl 包版本；控制面未安装时返回 None。"""
     interpreter = _resolve_binary()
     if interpreter is None:
         return None
@@ -401,7 +485,7 @@ def version() -> str | None:
 
 
 def version_status(engine_name: str, locked_version: str | None) -> tuple[str, str]:
-    """比对锁文件引擎版本与当前环境版本。"""
+    """比对锁文件引擎版本（trl）与当前环境版本。"""
     if engine_name != KIND:
         return "unknown", f"锁文件钉的引擎是 {engine_name}，本适配器只认 {KIND}，跳过版本比对"
     if not locked_version:
@@ -410,17 +494,24 @@ def version_status(engine_name: str, locked_version: str | None) -> tuple[str, s
         return "missing", f"没找到 {BINARY}：训练环境里没装 {KIND}"
     current = version()
     if current is None:
-        return "unknown", "认不出本机 unsloth 版本，跳过版本比对"
+        return "unknown", f"认不出本机 {ENGINE_PACKAGE} 版本，跳过版本比对"
     if current != locked_version:
-        return "mismatch", f"引擎版本不符：工程钉 {KIND} {locked_version}，本机装的是 {current}"
-    return "ok", f"引擎版本一致（{KIND} {current}）"
+        return (
+            "mismatch",
+            f"引擎版本不符：工程钉 {KIND} ({ENGINE_PACKAGE}) {locked_version}，"
+            f"本机装的是 {current}",
+        )
+    return "ok", f"引擎版本一致（{KIND}/{ENGINE_PACKAGE} {current}）"
 
 
 def install_command(locked_version: str) -> str:
-    """返回安装 unsloth 与 trl 的 pip 命令。"""
+    """返回安装钉死版本 trl 与 unsloth 的 pip 命令。"""
     interpreter = _resolve_binary()
     pip = f"{interpreter} -m pip" if interpreter else "pip"
-    return f"{pip} install {QLORA_PACKAGE}=={locked_version} {TRL_PACKAGE}"
+    return (
+        f"{pip} install {ENGINE_PACKAGE}=={locked_version} "
+        f"{QLORA_PACKAGE}=={UNSLOTH_VERSION}"
+    )
 
 
 def _has_module(interpreter: str, module: str) -> bool | None:

@@ -7,8 +7,8 @@ from typing import Any
 
 from ftflow import __version__
 from ftflow.agent.collect import INPUT_MANIFEST, SOURCE_DIR
-from ftflow.core import model_export
-from ftflow.deploy import remote
+from ftflow.core import autoresearch, distill_v2, doc_ingest, model_export, trace_import
+from ftflow.deploy import cloud_providers, remote
 
 # 会话域（09 §5）：chat list 默认条数。
 CHAT_LIST_DEFAULT_LIMIT = 20
@@ -459,6 +459,192 @@ def _add_chat_parser(sub: _SubParsers, common: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_roi_and_rft_parsers(sub: _SubParsers, common: argparse.ArgumentParser) -> None:
+    p_roi = _add(sub, common, "roi", "L1 微调 ROI 测算（Decimal 精确核算）")
+    p_roi.add_argument("--monthly-requests", type=int, required=True, help="月度请求总量")
+    p_roi.add_argument("--avg-input-tokens", type=int, required=True, help="平均输入 token 数")
+    p_roi.add_argument("--avg-output-tokens", type=int, required=True, help="平均输出 token 数")
+    p_roi.add_argument("--currency", choices=["CNY", "USD"], default="CNY", help="结算币种")
+    p_roi.add_argument("--api-preset", choices=["default", "frontier", "fast"], default="default")
+    p_roi.add_argument("--api-input-per-1m", default=None, help="自定义输入单价（每百万 token）")
+    p_roi.add_argument("--api-output-per-1m", default=None, help="自定义输出单价（每百万 token）")
+    p_roi.add_argument(
+        "--deploy-mode", choices=["local_ollama", "cloud_gpu"], default="local_ollama"
+    )
+    p_roi.add_argument("--monthly-infra-cost", default=None, help="自定义月度自建固定成本")
+    p_roi.add_argument("--one-time-train-cost", default="0", help="一次性训练成本（默认 0）")
+    p_roi.add_argument(
+        "--task-type",
+        choices=[
+            "dynamic_knowledge_qa",
+            "distill_small_model",
+            "structured_tool_use",
+            "domain_style_ocr",
+            "other",
+        ],
+        default="distill_small_model",
+    )
+
+    p_rft = _add(sub, common, "rft", "L1 RFT 评分器预设列表与离线试跑")
+    rsub = p_rft.add_subparsers(dest="rft_command", required=True)
+    _add(rsub, common, "presets", "列出内置评分器预设")
+    r_test = _add(rsub, common, "test", "离线批量试跑评分器（硬禁 python_sandbox）")
+    r_test.add_argument("--preset", default="", help="内置预设名（与 --spec 二选一）")
+    r_test.add_argument("--spec", default="", help="GraderSpec JSON 文件路径（<=2 MiB）")
+    r_test.add_argument("--samples", required=True, help="GraderSample 数组 JSON 路径（<=2 MiB）")
+
+
+def _add_ingest_and_traces_parsers(sub: _SubParsers, common: argparse.ArgumentParser) -> None:
+    p_ingest = _add(sub, common, "ingest", "文档摄取：引擎探测、切块预览与蒸馏种子写入")
+    isub = p_ingest.add_subparsers(dest="ingest_command", required=True)
+    _add(isub, common, "engines", "探测本机可用文档解析引擎")
+    i_doc = _add(isub, common, "doc", "解析文档并防泄漏切块（默认干跑预览，--write 写种子）")
+    i_doc.add_argument("name", help="工程名")
+    i_doc.add_argument("--file", required=True, help="本地文档路径（<=20 MiB，拒软链）")
+    i_doc.add_argument("--engine", choices=sorted(doc_ingest.ALLOWED_DOC_ENGINES), default="auto")
+    i_doc.add_argument("--max-chunk-chars", type=int, default=doc_ingest.DEFAULT_MAX_CHARS)
+    i_doc.add_argument("--overlap-chars", type=int, default=doc_ingest.DEFAULT_OVERLAP_CHARS)
+    i_doc.add_argument("--instruction-prefix", default="", help="--write 时附加的指令前缀")
+    i_doc.add_argument("--write", action="store_true", help="备份后写入 distill/tasks/seeds.jsonl")
+
+    p_traces = _add(sub, common, "traces", "生产 Trace：脱敏预览解析与 R2 防泄漏导入")
+    tsub = p_traces.add_subparsers(dest="traces_command", required=True)
+    t_parse = _add(tsub, common, "parse", "零写入预览解析与 PII 检测")
+    t_parse.add_argument("name", help="工程名")
+    t_parse.add_argument("--file", required=True, help="Trace 文件路径（<=20 MiB，拒软链）")
+    t_parse.add_argument("--format", choices=sorted(trace_import.SUPPORTED_FORMATS), default="auto")
+    t_parse.add_argument(
+        "--strip-system-prompt", choices=sorted(trace_import.STRIP_MODES), default="repeated"
+    )
+    t_parse.add_argument("--pii-mode", choices=sorted(trace_import.PII_MODES), default="redact")
+    t_parse.add_argument(
+        "--max-rows", type=int, default=None, help="解析条数上限（超限 fail-closed）"
+    )
+
+    t_imp = _add(tsub, common, "import", "过滤 R2 test.jsonl 重叠并留快照导入 raw.jsonl")
+    t_imp.add_argument("name", help="工程名")
+    t_imp.add_argument("--file", required=True, help="Trace 文件路径（<=20 MiB，拒软链）")
+    t_imp.add_argument("--format", choices=sorted(trace_import.SUPPORTED_FORMATS), default="auto")
+    t_imp.add_argument(
+        "--strip-system-prompt", choices=sorted(trace_import.STRIP_MODES), default="repeated"
+    )
+    t_imp.add_argument("--pii-mode", choices=sorted(trace_import.PII_MODES), default="redact")
+    t_imp.add_argument("--rebuild", action="store_true", help="导入后立即重建训练切分")
+
+
+def _add_autoresearch_and_upgrade_parsers(
+    sub: _SubParsers, common: argparse.ArgumentParser
+) -> None:
+    p_ar = _add(sub, common, "autoresearch", "L1 Safe-AutoResearch 计划预演与会话查询")
+    asub = p_ar.add_subparsers(dest="autoresearch_command", required=True)
+    a_plan = _add(asub, common, "plan", "只读预演预算硬顶、轮次计划与失败聚类")
+    a_plan.add_argument("name", help="工程名")
+    a_plan.add_argument("--budget-cap", type=float, required=True, help="最大预算上限")
+    a_plan.add_argument("--currency", choices=["CNY", "USD"], default="CNY")
+    a_plan.add_argument("--max-rounds", type=int, default=5, help="最大实验轮次（1..20）")
+    a_plan.add_argument("--cost-per-round", type=float, default=None, help="单轮估算成本")
+    a_plan.add_argument("--max-no-improve", type=int, default=3, help="连续无提升早停阈值")
+    a_plan.add_argument(
+        "--metric",
+        choices=["eval_loss", "char_f1", "grpo_reward", "judge_win_rate"],
+        default="char_f1",
+    )
+    a_plan.add_argument("--target-value", type=float, default=0.85, help="目标指标值")
+    a_plan.add_argument("--min-delta", type=float, default=0.01, help="最小有效改善幅度")
+    a_plan.add_argument("--no-failure-synth", action="store_true", help="禁用失败驱动样本合成")
+
+    a_status = _add(asub, common, "status", "查看工程 AutoResearch 会话账本")
+    a_status.add_argument("name", help="工程名")
+    a_status.add_argument("--run-id", default="", help="指定会话 ID（ar-...）")
+    a_status.add_argument("--limit", type=int, default=autoresearch.DEFAULT_LIST_LIMIT)
+
+    p_upg = _add(sub, common, "upgrade", "基座换代回归：只读规划与三方对比报告")
+    usub = p_upg.add_subparsers(dest="upgrade_command", required=True)
+    u_plan = _add(usub, common, "plan", "只读生成换代规划与冻结 test.jsonl 哈希")
+    u_plan.add_argument("name", help="工程名")
+    u_plan.add_argument("--new-model", required=True, help="新基座模型 ID 或本地路径")
+    u_plan.add_argument("--source", choices=["modelscope", "hf", "local"], default="modelscope")
+    u_plan.add_argument("--dataset-version", default=None, help="数据集版本（可选）")
+    u_plan.add_argument("--target", default="local", help="目标别名（默认 local）")
+
+    u_cmp = _add(usub, common, "compare", "三方回归对比（默认存不可变报告，--no-save 干跑）")
+    u_cmp.add_argument("name", help="工程名")
+    u_cmp.add_argument("--old-eval", required=True, help="旧微调 EvalSnapshot JSON（<=2 MiB）")
+    u_cmp.add_argument("--new-base-eval", required=True, help="新基座 EvalSnapshot JSON（<=2 MiB）")
+    u_cmp.add_argument("--new-ft-eval", default="", help="新微调 EvalSnapshot JSON（可选）")
+    u_cmp.add_argument(
+        "--metric", choices=["char_f1", "loss", "ppl", "pass_rate"], default="char_f1"
+    )
+    u_cmp.add_argument("--min-gain", type=float, default=0.0)
+    u_cmp.add_argument("--max-regression-rate", type=float, default=0.05)
+    u_cmp.add_argument("--expected-test-sha256", default=None, help="期望冻结 test.jsonl SHA-256")
+    u_cmp.add_argument("--no-save", action="store_true", help="仅打印判决，不写报告文件")
+
+
+def _add_distill_v2_parser(sub: _SubParsers, common: argparse.ArgumentParser) -> None:
+    p_dv2 = _add(sub, common, "distill-v2", "L1 Distill 2.0：OPD/SDFT 干跑规划与 RULER 评分")
+    dsub = p_dv2.add_subparsers(dest="distill_v2_command", required=True)
+    d_plan = _add(dsub, common, "plan", "只读生成 OPD 或 SDFT 干跑规划（零网络请求）")
+    d_plan.add_argument("name", help="工程名")
+    d_plan.add_argument("--mode", choices=["opd", "sdft"], required=True)
+    d_plan.add_argument("--teacher", default="", help="教师模型 ID（OPD 必填）")
+    d_plan.add_argument("--teacher-endpoint", default="", help="自托管教师端点 URL（OPD 必填）")
+    d_plan.add_argument("--student", default="", help="学生/基座模型 ID（默认取 Spec）")
+    d_plan.add_argument("--sample-count", type=int, default=1000)
+    d_plan.add_argument("--max-seq-len", type=int, default=distill_v2.DEFAULT_SEQ_LEN)
+    d_plan.add_argument(
+        "--kl-direction", choices=["reverse_kl", "forward_kl", "jsd"], default="reverse_kl"
+    )
+    d_plan.add_argument("--top-k-logprobs", type=int, default=distill_v2.DEFAULT_TOP_K_LOGPROBS)
+    d_plan.add_argument("--temperature", type=float, default=distill_v2.DEFAULT_TEMPERATURE)
+    d_plan.add_argument("--replay-ratio", type=float, default=distill_v2.DEFAULT_REPLAY_RATIO)
+    d_plan.add_argument("--ema-decay", type=float, default=distill_v2.DEFAULT_EMA_DECAY)
+    d_plan.add_argument("--kl-weight", type=float, default=distill_v2.DEFAULT_KL_WEIGHT)
+
+    d_ruler = _add(dsub, common, "ruler", "离线 RULER 组内相对评分（确定性，禁沙箱）")
+    d_ruler.add_argument("--prompt", required=True, help="原始提示词")
+    d_ruler.add_argument("--candidates", required=True, help="候选回答数组 JSON（<=2 MiB）")
+    d_ruler.add_argument(
+        "--criterion", action="append", default=[], help="评分标准（可重复，至少 1 条）"
+    )
+    d_ruler.add_argument("--reference", default=None, help="参考答案（可选）")
+    d_ruler.add_argument("--length-penalty", type=float, default=distill_v2.DEFAULT_LENGTH_PENALTY)
+
+
+def _add_cloud_parser(sub: _SubParsers, common: argparse.ArgumentParser) -> None:
+    p_cloud = _add(sub, common, "cloud", "L1 云 GPU FinOps（仅列表、报价与预算预估，禁开机）")
+    csub = p_cloud.add_subparsers(dest="cloud_command", required=True)
+    _add(csub, common, "providers", "列出支持的云 GPU 供应商与配置状态")
+    c_offers = _add(csub, common, "offers", "查询供应商实时报价")
+    c_offers.add_argument("--provider", required=True, help="供应商名（runpod/autodl/vastai）")
+    c_offers.add_argument("--gpu", default="", help="按 GPU 名称关键字过滤")
+    c_offers.add_argument("--min-vram-gb", type=float, default=None)
+    c_offers.add_argument(
+        "--min-reliability", type=float, default=cloud_providers.DEFAULT_MIN_RELIABILITY
+    )
+    c_offers.add_argument("--max-price-per-hour", default=None, help="每小时最高单价")
+
+    c_plan = _add(csub, common, "plan", "干跑估算云卡运行费用与自动关机策略")
+    c_plan.add_argument("--provider", required=True, help="供应商名（runpod/autodl/vastai）")
+    c_plan.add_argument("--offer-id", required=True, help="市场报价 offer_id")
+    c_plan.add_argument("--gpu", default="", help="GPU 型号名称")
+    c_plan.add_argument("--price-per-hour", required=True, help="小时单价（Decimal）")
+    c_plan.add_argument("--currency", choices=["USD", "CNY"], required=True)
+    c_plan.add_argument("--runtime-minutes", type=int, default=120, help="运行时长分钟（15..1440）")
+    c_plan.add_argument("--disk-gb", type=int, default=50)
+    c_plan.add_argument("--network-volume-gb", type=int, default=0)
+    c_plan.add_argument("--idle-minutes", type=int, default=15, help="空闲自动停机宽限分钟")
+
+
+def _add_v2_parsers(sub: _SubParsers, common: argparse.ArgumentParser) -> None:
+    """注册 v2.0 / M4-A / M5 八组 Coding Agent CLI 命令（全继承 --json/--compact）。"""
+    _add_roi_and_rft_parsers(sub, common)
+    _add_ingest_and_traces_parsers(sub, common)
+    _add_autoresearch_and_upgrade_parsers(sub, common)
+    _add_distill_v2_parser(sub, common)
+    _add_cloud_parser(sub, common)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ftflow", description="Agent-native 微调工程生成与执行平台"
@@ -503,4 +689,5 @@ def build_parser() -> argparse.ArgumentParser:
     _add_data_and_sweep_parsers(sub, common)
     _add_runtime_ops_parsers(sub, common)
     _add_chat_parser(sub, common)
+    _add_v2_parsers(sub, common)
     return parser

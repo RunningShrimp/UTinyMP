@@ -8,11 +8,7 @@ pyyaml==6.0.3
 
 # --- train ---
 # 训练与评测段：装在训练环境（Linux + NVIDIA），本机 MPS 冒烟同理。
-llamafactory==0.9.5
-torch==2.15.0
-transformers==5.6.0
-peft==0.18.1
-bitsandbytes==0.51.0; sys_platform == "linux"
+{{TRAIN_REQUIREMENTS}}
 
 # --- serve ---
 # 推理服务段：serve/app.py 直接 import 这几个包。

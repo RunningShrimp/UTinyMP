@@ -18,10 +18,12 @@ import hashlib
 import json
 import math
 import random
+import re
+import struct
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from ftflow.core import paths
 from ftflow.core.errors import EXIT_CONFIG, EXIT_PARSE, EXIT_SOURCE, FtwError
@@ -48,6 +50,31 @@ MAX_DISTINCT_HASHES = 4096
 MAX_DEDUP_HASHES = 100_000
 MAX_FIELDS = 512
 MAX_LINE_BYTES = 64 * 1024 * 1024
+# 近重复有界采样与倒排索引上限（毫秒级、O(1) RAM）。
+SHINGLE_K = 5
+NEAR_DUP_SAMPLE_SIZE = 512
+NEAR_DUP_THRESHOLD = 0.85
+MAX_SHINGLE_TEXT_CHARS = 16_384
+MAX_PREFIX_SHINGLES = 128
+MAX_POSTING_LIST = 256
+MAX_NEAR_DUP_CANDIDATES = 128
+# 通用指令重放防遗忘告警阈值与提示文案。
+REPLAY_WARNING_MIN_ROWS = 200
+REPLAY_WARNING_MESSAGE = "建议混入 5%–20% 通用指令重放数据缓解灾难性遗忘"
+# VLM 只读图片头探测上限（纯标准库解析，防御解压炸弹与越界路径）。
+MAX_IMAGE_PIXELS = 25_000_000
+MAX_IMAGE_INSPECTIONS = 2048
+MAX_JPEG_MARKERS = 4096
+MAX_JPEG_SCAN_BYTES = 2 * 1024 * 1024
+VLM_MIN_RECOMMENDED_PIXELS = 256 * 28 * 28
+VLM_MAX_RECOMMENDED_PIXELS = 1280 * 28 * 28
+_JPEG_SOF_MARKERS = frozenset(
+    {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+)
+_JPEG_STANDALONE_MARKERS = frozenset({0x00, 0x01, 0xD8, *range(0xD0, 0xD8)})
+_WHITESPACE_RE = re.compile(r"\s+")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_PATH_SEP_RE = re.compile(r"[\\/]+")
 # 过短阈值与 build_data.py 的 quality_filter 默认值一致；
 # 过长阈值按数据长度分布 p99 动态推导，不写死固定上限。
 MIN_CHARS = 4
@@ -324,23 +351,354 @@ def _quality(rows: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
     return acc.finalize()
 
 
+def _is_replay_row(row: dict[str, Any]) -> bool:
+    """识别通用指令重放样本标记（与 build_data.py 口径一致）。"""
+    if row.get("is_replay") is True or row.get("source") == "replay":
+        return True
+    meta = row.get("meta")
+    return isinstance(meta, dict) and meta.get("replay") is True
+
+
+def _text_shingles(text: str) -> tuple[frozenset[int], tuple[int, ...]]:
+    """计算确定性 5-char shingle 的 64-bit blake2b 哈希集合与升序元组。"""
+    clipped = text[:MAX_SHINGLE_TEXT_CHARS]
+    normalized = _WHITESPACE_RE.sub(" ", clipped.lower()).strip()
+    if not normalized:
+        return frozenset(), ()
+    if len(normalized) < SHINGLE_K:
+        raw_items: tuple[str, ...] = (normalized,)
+    else:
+        raw_items = tuple(
+            normalized[i : i + SHINGLE_K] for i in range(len(normalized) - SHINGLE_K + 1)
+        )
+    hashed = frozenset(
+        int.from_bytes(hashlib.blake2b(item.encode("utf-8"), digest_size=8).digest(), "big")
+        for item in raw_items
+    )
+    return hashed, tuple(sorted(hashed))
+
+
+def _prefix_len(size: int, threshold: float) -> int:
+    """Jaccard 前缀过滤长度（带 1e-12 浮点容差防止误缩前缀）。"""
+    if size <= 0:
+        return 0
+    required = math.ceil(threshold * size - 1e-12)
+    return min(MAX_PREFIX_SHINGLES, max(1, size - required + 1))
+
+
+@dataclass
+class _NearDupSampler:
+    """有界蓄水池近重复率估算器（最多保留 512 条 shingle 集合，O(1) RAM）。"""
+
+    total: int = 0
+    samples: list[tuple[frozenset[int], tuple[int, ...], tuple[str, ...]]] = field(
+        default_factory=list
+    )
+    _rng: random.Random = field(default_factory=lambda: random.Random(0))
+
+    def add(self, row: dict[str, Any]) -> None:
+        self.total += 1
+        raw_images = row.get("images")
+        images_key = (
+            tuple(str(item) for item in raw_images)
+            if isinstance(raw_images, list)
+            else ()
+        )
+        entry = (*_text_shingles(_body_text(row)), images_key)
+        if len(self.samples) < NEAR_DUP_SAMPLE_SIZE:
+            self.samples.append(entry)
+            return
+        slot = self._rng.randint(0, self.total - 1)
+        if slot < NEAR_DUP_SAMPLE_SIZE:
+            self.samples[slot] = entry
+
+    def _matches_existing(
+        self,
+        entry: tuple[frozenset[int], tuple[int, ...]],
+        docs: list[frozenset[int]],
+        postings: dict[tuple[tuple[str, ...], int], list[int]],
+        images_key: tuple[str, ...],
+    ) -> bool:
+        shingles, ordered = entry
+        prefix = ordered[: _prefix_len(len(ordered), NEAR_DUP_THRESHOLD)]
+        seen: set[int] = set()
+        checked = 0
+        for shingle in prefix:
+            for doc_id in postings.get((images_key, shingle), ()):
+                if doc_id in seen:
+                    continue
+                seen.add(doc_id)
+                cand = docs[doc_id]
+                hi = max(len(shingles), len(cand))
+                if hi and min(len(shingles), len(cand)) / hi < NEAR_DUP_THRESHOLD:
+                    continue
+                inter = len(shingles & cand)
+                union = len(shingles) + len(cand) - inter
+                if union and inter / union >= NEAR_DUP_THRESHOLD:
+                    return True
+                checked += 1
+                if checked >= MAX_NEAR_DUP_CANDIDATES:
+                    return False
+        return False
+
+    def rate(self) -> float:
+        """在有界样本上以确定性前缀倒排索引计算 Jaccard >= 0.85 的近重复比例。"""
+        if len(self.samples) <= 1:
+            return 0.0
+        docs: list[frozenset[int]] = []
+        postings: dict[tuple[tuple[str, ...], int], list[int]] = {}
+        near_dups = 0
+        for shingles, ordered, images_key in self.samples:
+            if not shingles:
+                continue
+            if self._matches_existing((shingles, ordered), docs, postings, images_key):
+                near_dups += 1
+                continue
+            new_id = len(docs)
+            docs.append(shingles)
+            for shingle in ordered[: _prefix_len(len(ordered), NEAR_DUP_THRESHOLD)]:
+                bucket = postings.setdefault((images_key, shingle), [])
+                if len(bucket) < MAX_POSTING_LIST:
+                    bucket.append(new_id)
+        return round(near_dups / len(self.samples), 4)
+
+
+def _jpeg_size(handle: BinaryIO) -> tuple[int, int] | None:
+    """扫描 JPEG 段头直到 SOF 标记，解析 (width, height)。"""
+    for _ in range(MAX_JPEG_MARKERS):
+        if handle.read(1) != b"\xff":
+            return None
+        marker_byte = handle.read(1)
+        while marker_byte == b"\xff" and handle.tell() <= MAX_JPEG_SCAN_BYTES:
+            marker_byte = handle.read(1)
+        if not marker_byte or marker_byte == b"\xff":
+            return None
+        marker = marker_byte[0]
+        if marker in _JPEG_STANDALONE_MARKERS:
+            continue
+        if marker in (0xD9, 0xDA):
+            return None
+        length_bytes = handle.read(2)
+        if len(length_bytes) != 2:
+            return None
+        seg_len = int(struct.unpack(">H", length_bytes)[0])
+        if seg_len < 2:
+            return None
+        if marker in _JPEG_SOF_MARKERS:
+            payload = handle.read(5) if seg_len >= 7 else b""
+            if len(payload) != 5:
+                return None
+            _, height, width = struct.unpack(">BHH", payload)
+            return int(width), int(height)
+        if handle.tell() + (seg_len - 2) > MAX_JPEG_SCAN_BYTES:
+            return None
+        handle.seek(seg_len - 2, 1)
+    return None
+
+
+def _webp_size(header: bytes) -> tuple[int, int] | None:
+    """解析 WEBP 容器头（VP8X / VP8 / VP8L）的画布尺寸。"""
+    if len(header) < 20 or header[:4] != b"RIFF" or header[8:12] != b"WEBP":
+        return None
+    chunk = header[12:16]
+    if chunk == b"VP8X" and len(header) >= 30:
+        width = int.from_bytes(header[24:27], "little") + 1
+        height = int.from_bytes(header[27:30], "little") + 1
+        return width, height
+    if chunk == b"VP8 " and len(header) >= 30 and header[23:26] == b"\x9d\x01\x2a":
+        width = int(struct.unpack("<H", header[26:28])[0]) & 0x3FFF
+        height = int(struct.unpack("<H", header[28:30])[0]) & 0x3FFF
+        return width, height
+    if chunk == b"VP8L" and len(header) >= 25 and header[20] == 0x2F:
+        bits = int(struct.unpack("<I", header[21:25])[0])
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    return None
+
+
+def _bmp_size(header: bytes) -> tuple[int, int] | None:
+    """解析 BMP 文件头（OS/2 CORE 与 BITMAPINFOHEADER+）尺寸。"""
+    if len(header) < 18 or header[:2] != b"BM":
+        return None
+    dib_size = int(struct.unpack("<I", header[14:18])[0])
+    if dib_size == 12 and len(header) >= 22:
+        width, height = struct.unpack("<HH", header[18:22])
+        return int(width), int(height)
+    if dib_size >= 40 and len(header) >= 26:
+        width, raw_height = struct.unpack("<ii", header[18:26])
+        return int(width), abs(int(raw_height)) if raw_height != 0 else 0
+    return None
+
+
+def _read_image_size(path: Path) -> tuple[int, int] | None:
+    """纯标准库读取 PNG/JPEG/GIF/BMP/WEBP 头尺寸，不解码像素。"""
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(30)
+            if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n":
+                if header[12:16] == b"IHDR":
+                    width, height = struct.unpack(">II", header[16:24])
+                    return int(width), int(height)
+                return None
+            if len(header) >= 10 and header[:6] in (b"GIF87a", b"GIF89a"):
+                width, height = struct.unpack("<HH", header[6:10])
+                return int(width), int(height)
+            if header[:2] == b"BM":
+                return _bmp_size(header)
+            if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+                return _webp_size(header)
+            if header[:2] == b"\xff\xd8":
+                handle.seek(2)
+                return _jpeg_size(handle)
+    except (OSError, struct.error):
+        return None
+    return None
+
+
+def _safe_image_candidate(project_dir: Path | None, raw_item: Any) -> Path | None:
+    """校验单条 images 路径安全且无软链链；不安全返回 None。"""
+    if not isinstance(raw_item, str) or not raw_item.strip():
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_item):
+        return None
+    if raw_item.startswith(("/", "\\")) or _WINDOWS_DRIVE_RE.match(raw_item):
+        return None
+    if Path(raw_item).is_absolute():
+        return None
+    segments = _PATH_SEP_RE.split(raw_item)
+    if ".." in segments:
+        return None
+    parts = [part for part in segments if part and part != "."]
+    if not parts:
+        return None
+    if project_dir is None:
+        return Path(*parts)
+    candidate = project_dir.joinpath(*parts)
+    try:
+        paths.assert_no_symlink_chain(candidate, project_dir)
+    except (FtwError, OSError):
+        return None
+    return candidate
+
+
+@dataclass
+class _VlmAccumulator:
+    """VLM images 只读安全与分辨率统计器（仅在出现 images 字段时输出）。"""
+
+    project_dir: Path | None = None
+    seen_images: bool = False
+    image_rows: int = 0
+    total_images: int = 0
+    unsafe_path_count: int = 0
+    oversized_pixel_count: int = 0
+    max_width: int = 0
+    max_height: int = 0
+    _size_cache: dict[str, tuple[int, int] | None] = field(default_factory=dict)
+
+    def _inspect_image(self, candidate: Path) -> None:
+        if self.project_dir is None:
+            return
+        cache_key = candidate.as_posix()
+        if cache_key in self._size_cache:
+            dims = self._size_cache[cache_key]
+        else:
+            if not candidate.is_file():
+                return
+            dims = _read_image_size(candidate)
+            if len(self._size_cache) < MAX_IMAGE_INSPECTIONS:
+                self._size_cache[cache_key] = dims
+        if dims is None:
+            return
+        width, height = dims
+        if width > 0 and height > 0:
+            self.max_width = max(self.max_width, width)
+            self.max_height = max(self.max_height, height)
+        if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+            self.oversized_pixel_count += 1
+
+    def add(self, row: dict[str, Any]) -> None:
+        if "images" not in row or row["images"] is None:
+            return
+        self.seen_images = True
+        raw_images = row["images"]
+        if not isinstance(raw_images, list):
+            self.unsafe_path_count += 1
+            return
+        if not raw_images:
+            return
+        self.image_rows += 1
+        for item in raw_images:
+            self.total_images += 1
+            candidate = _safe_image_candidate(self.project_dir, item)
+            if candidate is None:
+                self.unsafe_path_count += 1
+                continue
+            self._inspect_image(candidate)
+
+    def to_dict(self) -> dict[str, Any] | None:
+        if not self.seen_images:
+            return None
+        max_pixels = self.max_width * self.max_height
+        note = (
+            "检测到高分辨率或异常像素图片，建议启用 max_pixels 上限并提前校验尺寸"
+            if self.oversized_pixel_count > 0 or max_pixels > VLM_MAX_RECOMMENDED_PIXELS
+            else "建议在多模态训练配方中显式设定 min_pixels/max_pixels 以稳定显存占用"
+        )
+        return {
+            "image_rows": self.image_rows,
+            "total_images": self.total_images,
+            "unsafe_path_count": self.unsafe_path_count,
+            "oversized_pixel_count": self.oversized_pixel_count,
+            "max_width": self.max_width,
+            "max_height": self.max_height,
+            "resolution_guidance": {
+                "min_pixels": VLM_MIN_RECOMMENDED_PIXELS,
+                "max_pixels": VLM_MAX_RECOMMENDED_PIXELS,
+                "note": note,
+            },
+        }
+
+
 @dataclass
 class _ProfileAccumulator:
     """整份 JSONL 的单遍流式画像状态。"""
 
+    project_dir: Path | None = None
     rows: int = 0
+    replay_count: int = 0
     file_hash: Any = field(default_factory=hashlib.sha256)
     fields: dict[str, _FieldAccumulator] = field(default_factory=dict)
     quality: _QualityAccumulator = field(default_factory=_QualityAccumulator)
+    near_dup: _NearDupSampler = field(default_factory=_NearDupSampler)
+    vlm: _VlmAccumulator = field(init=False)
     preview: list[dict[str, Any]] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.vlm = _VlmAccumulator(project_dir=self.project_dir)
 
     def add_row(self, line: int, row: dict[str, Any]) -> None:
         self.rows += 1
+        if _is_replay_row(row):
+            self.replay_count += 1
         for key, value in row.items():
             _collect_field(self.fields, str(key), value, line, 1)
         self.quality.add(row)
+        self.near_dup.add(row)
+        self.vlm.add(row)
         if len(self.preview) < PREVIEW_ROWS:
             self.preview.append(row)
+
+    def _replay_warning(self) -> dict[str, Any]:
+        replay_ratio = round(self.replay_count / self.rows, 4) if self.rows else 0.0
+        warning = (
+            REPLAY_WARNING_MESSAGE
+            if self.rows >= REPLAY_WARNING_MIN_ROWS and replay_ratio == 0.0
+            else None
+        )
+        return {
+            "replay_count": self.replay_count,
+            "replay_ratio": replay_ratio,
+            "warning": warning,
+        }
 
     def to_profile(self, project_dir: Path, source: Path) -> dict[str, Any]:
         return {
@@ -352,6 +710,9 @@ class _ProfileAccumulator:
             "source_sha256": self.file_hash.hexdigest(),
             "fields": [self.fields[name].to_dict(self.rows) for name in sorted(self.fields)],
             "quality": self.quality.finalize(),
+            "near_dup_sample_rate": self.near_dup.rate(),
+            "replay_forgetting_warning": self._replay_warning(),
+            "vlm_stats": self.vlm.to_dict(),
             "preview": self.preview,
             "generated_at": _now(),
         }
@@ -373,7 +734,7 @@ def _source_path(project_dir: Path, project: Project) -> Path:
 
 def _stream_profile(project_dir: Path, source: Path) -> dict[str, Any]:
     """逐行二进制流式读 JSONL，增量计算 SHA-256 与全部画像指标（O(1) 内存）。"""
-    acc = _ProfileAccumulator()
+    acc = _ProfileAccumulator(project_dir=project_dir)
     with source.open("rb") as handle:
         number = 0
         while True:

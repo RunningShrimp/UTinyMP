@@ -18,13 +18,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 import re
 import shutil
+import struct
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 import yaml
 
@@ -51,6 +54,26 @@ RATIO_EPS = 1e-6
 MISSING_KEY = ""
 # normalize → split 之间侧车保留 key_field 的内部字段名，split 后剥离，不落盘。
 SIDECAR_KEY_FIELD = "__ftflow_split_key__"
+# normalize → 报告统计之间侧车保留 replay 标记的内部字段名，落盘前剥离。
+SIDECAR_REPLAY_FIELD = "__ftflow_is_replay__"
+SIDECAR_KEYS = frozenset({SIDECAR_KEY_FIELD, SIDECAR_REPLAY_FIELD})
+# 近重复 shingle/Jaccard 有界倒排索引参数（防止 O(N²) 退化）。
+SHINGLE_K = 5
+MAX_PREFIX_SHINGLES = 128
+MAX_POSTING_LIST = 256
+MAX_NEAR_DUP_CANDIDATES = 128
+# VLM 图片安全守卫阈值（纯标准库字节头校验，防御解压炸弹与越界路径）。
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_IMAGE_PIXELS = 25_000_000
+MAX_JPEG_MARKERS = 4096
+MAX_JPEG_SCAN_BYTES = 2 * 1024 * 1024
+_JPEG_SOF_MARKERS = frozenset(
+    {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+)
+_JPEG_STANDALONE_MARKERS = frozenset({0x00, 0x01, 0xD8, *range(0xD0, 0xD8)})
+_WHITESPACE_RE = re.compile(r"\s+")
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_PATH_SEP_RE = re.compile(r"[\\/]+")
 # 源文件哈希的分块大小（1 MiB），避免大文件一次性吃满内存。
 HASH_CHUNK_BYTES = 1024 * 1024
 SHAREGPT_ROLE_MAP = {
@@ -171,7 +194,165 @@ def _first_present_key(row: dict, candidates: tuple[str, ...]) -> str | None:
     return None
 
 
-def to_chat(row: dict, question_key: str, answer_key: str) -> dict:
+def _jpeg_size(handle: BinaryIO) -> tuple[int, int] | None:
+    """扫描 JPEG 段头直到 SOF 标记，解析 (width, height)。"""
+    for _ in range(MAX_JPEG_MARKERS):
+        if handle.read(1) != b"\xff":
+            return None
+        marker_byte = handle.read(1)
+        while marker_byte == b"\xff" and handle.tell() <= MAX_JPEG_SCAN_BYTES:
+            marker_byte = handle.read(1)
+        if not marker_byte or marker_byte == b"\xff":
+            return None
+        marker = marker_byte[0]
+        if marker in _JPEG_STANDALONE_MARKERS:
+            continue
+        if marker in (0xD9, 0xDA):
+            return None
+        length_bytes = handle.read(2)
+        if len(length_bytes) != 2:
+            return None
+        seg_len = struct.unpack(">H", length_bytes)[0]
+        if seg_len < 2:
+            return None
+        if marker in _JPEG_SOF_MARKERS:
+            payload = handle.read(5) if seg_len >= 7 else b""
+            if len(payload) != 5:
+                return None
+            _, height, width = struct.unpack(">BHH", payload)
+            return width, height
+        if handle.tell() + (seg_len - 2) > MAX_JPEG_SCAN_BYTES:
+            return None
+        handle.seek(seg_len - 2, 1)
+    return None
+
+
+def _webp_size(header: bytes) -> tuple[int, int] | None:
+    """解析 WEBP 容器头（VP8X / VP8 / VP8L）的画布尺寸。"""
+    if len(header) < 20 or header[:4] != b"RIFF" or header[8:12] != b"WEBP":
+        return None
+    chunk = header[12:16]
+    if chunk == b"VP8X" and len(header) >= 30:
+        width = int.from_bytes(header[24:27], "little") + 1
+        height = int.from_bytes(header[27:30], "little") + 1
+        return width, height
+    if chunk == b"VP8 " and len(header) >= 30 and header[23:26] == b"\x9d\x01\x2a":
+        width = struct.unpack("<H", header[26:28])[0] & 0x3FFF
+        height = struct.unpack("<H", header[28:30])[0] & 0x3FFF
+        return width, height
+    if chunk == b"VP8L" and len(header) >= 25 and header[20] == 0x2F:
+        bits = struct.unpack("<I", header[21:25])[0]
+        return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+    return None
+
+
+def _bmp_size(header: bytes) -> tuple[int, int] | None:
+    """解析 BMP 文件头（OS/2 CORE 与 BITMAPINFOHEADER+）尺寸。"""
+    if len(header) < 18 or header[:2] != b"BM":
+        return None
+    dib_size = struct.unpack("<I", header[14:18])[0]
+    if dib_size == 12 and len(header) >= 22:
+        return struct.unpack("<HH", header[18:22])
+    if dib_size >= 40 and len(header) >= 26:
+        width, raw_height = struct.unpack("<ii", header[18:26])
+        return width, abs(raw_height) if raw_height != 0 else 0
+    return None
+
+
+def _read_image_size(path: Path) -> tuple[int, int] | None:
+    """纯标准库读取 PNG/JPEG/GIF/BMP/WEBP 头尺寸，不解码像素以防解压炸弹。"""
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(30)
+            if len(header) >= 24 and header[:8] == b"\x89PNG\r\n\x1a\n":
+                if header[12:16] == b"IHDR":
+                    return struct.unpack(">II", header[16:24])
+                return None
+            if len(header) >= 10 and header[:6] in (b"GIF87a", b"GIF89a"):
+                return struct.unpack("<HH", header[6:10])
+            if header[:2] == b"BM":
+                return _bmp_size(header)
+            if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
+                return _webp_size(header)
+            if header[:2] == b"\xff\xd8":
+                handle.seek(2)
+                return _jpeg_size(handle)
+    except (OSError, struct.error):
+        return None
+    return None
+
+
+def _safe_relative_image_parts(raw_item: object) -> list[str]:
+    """校验单条图片路径为安全的工程内相对路径，返回规范分段列表。"""
+    if not isinstance(raw_item, str) or not raw_item.strip():
+        raise ValueError("images 条目必须是非空字符串")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_item):
+        raise ValueError(f"images 路径含非法控制字符：{raw_item!r}")
+    if raw_item.startswith(("/", "\\")) or _WINDOWS_DRIVE_RE.match(raw_item):
+        raise ValueError(f"images 路径禁止绝对路径或盘符前缀：{raw_item}")
+    if Path(raw_item).is_absolute():
+        raise ValueError(f"images 路径禁止绝对路径：{raw_item}")
+    segments = _PATH_SEP_RE.split(raw_item)
+    if ".." in segments:
+        raise ValueError(f"images 路径禁止目录穿越：{raw_item}")
+    parts = [part for part in segments if part and part != "."]
+    if not parts:
+        raise ValueError(f"images 路径为空或无效：{raw_item!r}")
+    return parts
+
+
+def _validate_image_file(candidate: Path, raw_item: str) -> None:
+    """对磁盘已存在的图片校验常规文件、体积上限与头像素上限。"""
+    if not candidate.exists():
+        return
+    if not candidate.is_file():
+        raise ValueError(f"images 路径不是普通文件：{raw_item}")
+    try:
+        size_bytes = candidate.stat().st_size
+    except OSError as exc:
+        raise ValueError(f"读取图片元信息失败：{raw_item}（{exc}）") from exc
+    if size_bytes > MAX_IMAGE_BYTES:
+        raise ValueError(f"图片体积超限：{raw_item}（{size_bytes} > {MAX_IMAGE_BYTES} 字节）")
+    dims = _read_image_size(candidate)
+    if dims is None:
+        raise ValueError(f"无法解析图片头尺寸（支持 PNG/JPEG/GIF/BMP/WEBP）：{raw_item}")
+    width, height = dims
+    if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+        raise ValueError(f"图片像素异常或超过解压炸弹上限：{raw_item}（{width}x{height}）")
+
+
+def _validate_images(raw_images: object) -> list[str]:
+    """校验 VLM images 字段：禁绝对路径/穿越/软链链/超体积/解压炸弹。"""
+    if not isinstance(raw_images, list):
+        raise ValueError("images 字段必须是路径字符串列表")
+    root_resolved = ROOT.resolve()
+    validated: list[str] = []
+    for raw_item in raw_images:
+        parts = _safe_relative_image_parts(raw_item)
+        current = ROOT
+        for part in parts:
+            current = current / part
+            try:
+                if current.is_symlink():
+                    raise ValueError(f"images 路径禁止符号链接：{raw_item}")
+            except OSError as exc:
+                raise ValueError(f"检查图片路径失败：{raw_item}（{exc}）") from exc
+        if not current.resolve().is_relative_to(root_resolved):
+            raise ValueError(f"images 路径越出工程根目录：{raw_item}")
+        _validate_image_file(current, str(raw_item))
+        validated.append(str(raw_item))
+    return validated
+
+
+def _is_replay_row(row: dict) -> bool:
+    """识别通用指令重放样本标记（缓解微调灾难性遗忘）。"""
+    if row.get("is_replay") is True or row.get("source") == "replay":
+        return True
+    meta = row.get("meta")
+    return isinstance(meta, dict) and meta.get("replay") is True
+
+
+def _row_to_chat(row: dict, question_key: str, answer_key: str) -> dict:
     """一行 → {"messages": [...]}；兼容 messages/ShareGPT/Alpaca/中英文问答别名。"""
     messages = row.get("messages")
     if isinstance(messages, list) and messages:
@@ -207,6 +388,16 @@ def to_chat(row: dict, question_key: str, answer_key: str) -> dict:
     raise ValueError(f"缺少 {question_key}/{answer_key}，或字段类型不是字符串")
 
 
+def to_chat(row: dict, question_key: str, answer_key: str) -> dict:
+    """规范化单行并校验/保留可选 VLM images 相对路径列表。"""
+    chat = _row_to_chat(row, question_key, answer_key)
+    if "images" in row and row["images"] is not None:
+        images = _validate_images(row["images"])
+        if images:
+            chat["images"] = images
+    return chat
+
+
 def normalize(
     rows: list[dict],
     params: dict,
@@ -216,8 +407,8 @@ def normalize(
 ) -> tuple[list[dict], list[dict]]:
     """把原始行转成 chat messages；转不出来的行是坏行，记进 rejects。
 
-    当 split 指定了 key_field 时，在侧车字段保留该键直至 split 完成再剥离，
-    避免 normalize 清洗后导致 by_source/stratified/temporal 丢失分组键。
+    当 split 指定了 key_field 或存在 replay 标记时，通过侧车字段透传直至
+    split/统计完成再剥离，避免清洗丢键或污染训练 JSONL schema。
     """
     field_map = params.get("field_map") or {}
     question_key = field_map.get("question", "question")
@@ -235,26 +426,135 @@ def normalize(
             continue
         if preserve_key_field:
             normalized[SIDECAR_KEY_FIELD] = key_value(row, preserve_key_field)
+        if _is_replay_row(row):
+            normalized[SIDECAR_REPLAY_FIELD] = True
         good.append(normalized)
     return good, rejects
 
 
-def dedupe(rows: list[dict], params: dict) -> list[dict]:
-    seen: set[str] = set()
-    out = []
-    for row in rows:
-        target = (
-            {key: value for key, value in row.items() if key != SIDECAR_KEY_FIELD}
-            if SIDECAR_KEY_FIELD in row
-            else row
+def _near_dup_threshold(params: dict) -> float | None:
+    """校验可选 near_dup_threshold：未传返回 None，非法值 fail-closed 退 2。"""
+    raw = params.get("near_dup_threshold")
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        print(f"near_dup_threshold 非法：{raw!r}（要求 (0, 1] 内的有限数值）", file=sys.stderr)
+        raise SystemExit(EXIT_CONFIG)
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0.0 or value > 1.0:
+        print(f"near_dup_threshold 越界：{raw!r}（要求 0 < threshold <= 1）", file=sys.stderr)
+        raise SystemExit(EXIT_CONFIG)
+    return value
+
+
+def _text_shingles(text: str) -> tuple[frozenset[int], tuple[int, ...]]:
+    """计算确定性 5-char shingle 的 64-bit blake2b 哈希集合与升序元组。"""
+    normalized = _WHITESPACE_RE.sub(" ", text.lower()).strip()
+    if not normalized:
+        return frozenset(), ()
+    if len(normalized) < SHINGLE_K:
+        raw_items = (normalized,)
+    else:
+        raw_items = tuple(
+            normalized[i : i + SHINGLE_K] for i in range(len(normalized) - SHINGLE_K + 1)
         )
+    hashed = frozenset(
+        int.from_bytes(hashlib.blake2b(item.encode("utf-8"), digest_size=8).digest(), "big")
+        for item in raw_items
+    )
+    return hashed, tuple(sorted(hashed))
+
+
+def _prefix_len(size: int, threshold: float) -> int:
+    """Jaccard 前缀过滤长度（带 1e-12 浮点容差防止误缩前缀）。"""
+    if size <= 0:
+        return 0
+    required = math.ceil(threshold * size - 1e-12)
+    return min(MAX_PREFIX_SHINGLES, max(1, size - required + 1))
+
+
+class _NearDupIndex:
+    """有界前缀倒排索引 + 精确 Jaccard 复核（确定性、防 O(N²)）。"""
+
+    def __init__(self, threshold: float) -> None:
+        self.threshold = threshold
+        self.docs: list[frozenset[int]] = []
+        self.postings: dict[tuple[tuple[str, ...], int], list[int]] = {}
+
+    def _candidates(
+        self, prefix: tuple[int, ...], size: int, images_key: tuple[str, ...]
+    ) -> list[int]:
+        seen: set[int] = set()
+        found: list[int] = []
+        for shingle in prefix:
+            for doc_id in self.postings.get((images_key, shingle), ()):
+                if doc_id in seen:
+                    continue
+                seen.add(doc_id)
+                cand_size = len(self.docs[doc_id])
+                hi = max(size, cand_size)
+                if hi and min(size, cand_size) / hi < self.threshold:
+                    continue
+                found.append(doc_id)
+                if len(found) >= MAX_NEAR_DUP_CANDIDATES:
+                    return found
+        return found
+
+    def check_and_add(self, text: str, images_key: tuple[str, ...]) -> bool:
+        """若与已有样本 Jaccard >= threshold 返回 True（丢弃），否则入索引返回 False。"""
+        shingles, ordered = _text_shingles(text)
+        if not shingles:
+            return False
+        prefix = ordered[: _prefix_len(len(ordered), self.threshold)]
+        for doc_id in self._candidates(prefix, len(shingles), images_key):
+            cand = self.docs[doc_id]
+            inter = len(shingles & cand)
+            union = len(shingles) + len(cand) - inter
+            if union and inter / union >= self.threshold:
+                return True
+        new_id = len(self.docs)
+        self.docs.append(shingles)
+        for shingle in prefix:
+            bucket = self.postings.setdefault((images_key, shingle), [])
+            if len(bucket) < MAX_POSTING_LIST:
+                bucket.append(new_id)
+        return False
+
+
+def _strip_row_sidecars(row: dict) -> dict:
+    if any(key in row for key in SIDECAR_KEYS):
+        return {key: value for key, value in row.items() if key not in SIDECAR_KEYS}
+    return row
+
+
+def _dedupe_with_stats(rows: list[dict], params: dict) -> tuple[list[dict], int]:
+    """精确 SHA-256 去重；显式指定 near_dup_threshold 时追加有界近重复去重。"""
+    threshold = _near_dup_threshold(params)
+    index = _NearDupIndex(threshold) if threshold is not None else None
+    seen: set[str] = set()
+    out: list[dict] = []
+    near_dup_removed = 0
+    for row in rows:
+        target = _strip_row_sidecars(row)
         blob = json.dumps(target, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()
         if digest in seen:
             continue
         seen.add(digest)
+        if index is not None:
+            raw_images = target.get("images")
+            images_key = tuple(raw_images) if isinstance(raw_images, list) else ()
+            if index.check_and_add(content_text(target), images_key):
+                near_dup_removed += 1
+                continue
         out.append(row)
-    return out
+    return out, near_dup_removed
+
+
+def dedupe(rows: list[dict], params: dict) -> list[dict]:
+    """精确去重（兼容既有调用签名），可选启用 near_dup_threshold 近重复去重。"""
+    kept, _ = _dedupe_with_stats(rows, params)
+    return kept
 
 
 def quality_filter(rows: list[dict], params: dict) -> list[dict]:
@@ -584,11 +884,13 @@ def next_version() -> str:
 
 @dataclass
 class Counts:
-    """清洗过程的三类计数：坏行、去重、过滤。"""
+    """清洗与重放统计：坏行、去重（含近重复拆解）、过滤、训练集重放行数。"""
 
     rejects: list[dict]
     deduped: int = 0
+    near_dup_removed: int = 0
     filtered: int = 0
+    replay_count: int = 0
 
 
 @dataclass
@@ -609,12 +911,7 @@ class Build:
 
 def _strip_sidecar(rows: list[dict]) -> list[dict]:
     """剥离 normalize 侧车键，保证输出 JSONL 纯净。"""
-    return [
-        {key: value for key, value in row.items() if key != SIDECAR_KEY_FIELD}
-        if SIDECAR_KEY_FIELD in row
-        else row
-        for row in rows
-    ]
+    return [_strip_row_sidecars(row) for row in rows]
 
 
 def _pipeline_split_key_field(steps: list) -> str:
@@ -626,13 +923,10 @@ def _pipeline_split_key_field(steps: list) -> str:
     return ""
 
 
-def run_pipeline(
-    data: dict, rows: list[dict], line_numbers: list[int]
-) -> tuple[dict[str, list[dict]], Counts, dict[str, int]]:
-    """按 project.yaml 的步骤跑管线；返回 (划分, 计数, 每步行数)。"""
-    counts = Counts(rejects=[])
-    steps = data.get("pipeline") or []
-    split_key_field = _pipeline_split_key_field(steps)
+def _build_step_handlers(
+    counts: Counts, line_numbers: list[int], split_key_field: str
+) -> dict:
+    """构造管线步骤分发器：隔离闭包计数更新。"""
 
     def normalize_step(items: list[dict], params: dict) -> list[dict]:
         good, bad = normalize(
@@ -642,8 +936,9 @@ def run_pipeline(
         return good
 
     def dedupe_step(items: list[dict], params: dict) -> list[dict]:
-        out = dedupe(items, params)
+        out, near_removed = _dedupe_with_stats(items, params)
         counts.deduped += len(items) - len(out)
+        counts.near_dup_removed += near_removed
         return out
 
     def filter_step(items: list[dict], params: dict) -> list[dict]:
@@ -651,7 +946,7 @@ def run_pipeline(
         counts.filtered += len(items) - len(out)
         return out
 
-    handlers = {
+    return {
         "inspect": lambda items, params: items,
         "normalize": normalize_step,
         "dedupe": dedupe_step,
@@ -660,6 +955,24 @@ def run_pipeline(
         "tokenize_preview": lambda items, params: items,
     }
 
+
+def _finalize_splits(splits: dict[str, list[dict]], counts: Counts) -> dict[str, list[dict]]:
+    """基于最终训练集统计重放样本数，并剥离全部内部侧车键。"""
+    counts.replay_count = sum(
+        1
+        for item in splits.get("train", [])
+        if item.get(SIDECAR_REPLAY_FIELD) is True or _is_replay_row(item)
+    )
+    return {name: _strip_sidecar(items) for name, items in splits.items()}
+
+
+def run_pipeline(
+    data: dict, rows: list[dict], line_numbers: list[int]
+) -> tuple[dict[str, list[dict]], Counts, dict[str, int]]:
+    """按 project.yaml 的步骤跑管线；返回 (划分, 计数, 每步行数)。"""
+    counts = Counts(rejects=[])
+    steps = data.get("pipeline") or []
+    handlers = _build_step_handlers(counts, line_numbers, _pipeline_split_key_field(steps))
     splits: dict[str, list[dict]] | None = None
     stats: dict[str, int] = {"inspect": len(rows)}
     for step in steps:
@@ -676,14 +989,14 @@ def run_pipeline(
             continue
         result = handler(rows, params)
         if step_id == "split" and isinstance(result, dict):
-            splits = {name: _strip_sidecar(items) for name, items in result.items()}
+            splits = result
         else:
             rows = result
             stats[step_id] = len(rows)
     if splits is None:
         print("数据管线缺少 split 步骤", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
-    return splits, counts, stats
+    return _finalize_splits(splits, counts), counts, stats
 
 
 def resolve_source(data: dict) -> Path:
@@ -716,6 +1029,7 @@ def build_report(
     """质量报告：三类计数分开，别让去重混进坏行率。"""
     kept = sum(len(items) for items in splits.values())
     normalized_rows = input_rows - len(counts.rejects)
+    train_rows = len(splits.get("train", []))
     return {
         "source": str(source_path.relative_to(ROOT)),
         "status": status,
@@ -723,8 +1037,11 @@ def build_report(
         "normalized_rows": normalized_rows,
         "rejected_rows": len(counts.rejects),
         "deduped_rows": counts.deduped,
+        "near_dup_removed": counts.near_dup_removed,
         "filtered_rows": counts.filtered,
         "kept_rows": kept,
+        "replay_count": counts.replay_count,
+        "replay_ratio": round(ratio(counts.replay_count, train_rows), 4),
         "bad_ratio": round(ratio(len(counts.rejects), input_rows), 4),
         "dedupe_ratio": round(ratio(counts.deduped, normalized_rows), 4),
         "filter_ratio": round(ratio(counts.filtered, normalized_rows - counts.deduped), 4),
@@ -789,7 +1106,9 @@ def build_meta(build: "Build") -> dict:
             "kept": build.kept_rows,
             "rejected": len(counts.rejects),
             "deduped": counts.deduped,
+            "near_dup_removed": counts.near_dup_removed,
             "filtered": counts.filtered,
+            "replay_count": counts.replay_count,
         },
         "steps": build.steps,
         "step_counts": build.stats,
@@ -832,6 +1151,8 @@ def build_report_from_meta(meta: dict) -> dict:
     rows = meta["rows"]
     input_rows = rows["input"]
     normalized = rows["normalized"]
+    train_rows = int((meta.get("splits") or {}).get("train", 0))
+    replay_count = int(rows.get("replay_count", 0))
     return {
         "version": meta["version"],
         "build_key": meta["build_key"],
@@ -841,8 +1162,11 @@ def build_report_from_meta(meta: dict) -> dict:
         "normalized_rows": normalized,
         "rejected_rows": rows["rejected"],
         "deduped_rows": rows["deduped"],
+        "near_dup_removed": int(rows.get("near_dup_removed", 0)),
         "filtered_rows": rows["filtered"],
         "kept_rows": rows["kept"],
+        "replay_count": replay_count,
+        "replay_ratio": round(ratio(replay_count, train_rows), 4),
         "bad_ratio": round(ratio(rows["rejected"], input_rows), 4),
         "dedupe_ratio": round(ratio(rows["deduped"], normalized), 4),
         "filter_ratio": round(ratio(rows["filtered"], normalized - rows["deduped"]), 4),

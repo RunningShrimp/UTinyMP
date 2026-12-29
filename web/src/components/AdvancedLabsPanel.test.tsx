@@ -2,6 +2,21 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AdvancedLabsPanel } from "./AdvancedLabsPanel";
 
+let shouldThrowInRft = false;
+
+vi.mock("./RftGraderPanel", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("./RftGraderPanel")>();
+  return {
+    ...actual,
+    RftGraderPanel: (props: Parameters<typeof actual.RftGraderPanel>[0]) => {
+      if (shouldThrowInRft) {
+        throw new Error("模拟子面板异常");
+      }
+      return <actual.RftGraderPanel {...props} />;
+    },
+  };
+});
+
 const LAB_CASES = [
   { tabLabel: "文档造数", heading: "文档摄取与防泄漏切块" },
   { tabLabel: "Trace 导入", heading: "生产 Trace 解析与导入" },
@@ -10,15 +25,17 @@ const LAB_CASES = [
   { tabLabel: "基座换代回归", heading: "基座换代回归测试" },
   { tabLabel: "RFT 评分器", heading: "RFT 声明式评分器试算" },
   { tabLabel: "云卡 FinOps", heading: "云 GPU FinOps 管控" },
+  { tabLabel: "ROI 测算", heading: "微调 ROI 测算器" },
 ] as const;
 
 afterEach(() => {
+  shouldThrowInRft = false;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 describe("AdvancedLabsPanel", () => {
-  it("starts collapsed without calling fetch, expands to all 7 tabs, switches cleanly, and collapses back", async () => {
+  it("starts collapsed without calling fetch, expands to all 8 tabs, switches cleanly, and collapses back", async () => {
     const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchSpy);
 
@@ -90,7 +107,7 @@ describe("AdvancedLabsPanel", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("supports roving tabIndex and ArrowRight / ArrowLeft / Home / End keyboard navigation", async () => {
+  it("supports roving tabIndex and ArrowRight / ArrowLeft / Home / End across all 8 tabs", async () => {
     const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchSpy);
 
@@ -99,51 +116,32 @@ describe("AdvancedLabsPanel", () => {
 
     const tablist = screen.getByRole("tablist", { name: "进阶实验室功能页签" });
     const tabs = within(tablist).getAllByRole("tab");
+    expect(tabs).toHaveLength(LAB_CASES.length);
     const firstTab = tabs[0]!;
-    const secondTab = tabs[1]!;
     const secondLastTab = tabs[tabs.length - 2]!;
     const lastTab = tabs[tabs.length - 1]!;
 
     expect(firstTab).toHaveAttribute("tabIndex", "0");
-    expect(secondTab).toHaveAttribute("tabIndex", "-1");
+    expect(lastTab).toHaveAttribute("tabIndex", "-1");
     firstTab.focus();
     expect(firstTab).toHaveFocus();
 
-    fireEvent.keyDown(firstTab, { key: "ArrowRight" });
-    expect(secondTab).toHaveAttribute("aria-selected", "true");
-    expect(secondTab).toHaveAttribute("tabIndex", "0");
-    expect(secondTab).toHaveFocus();
-    expect(firstTab).toHaveAttribute("aria-selected", "false");
-    expect(firstTab).toHaveAttribute("tabIndex", "-1");
-    expect(
-      await within(screen.getByRole("tabpanel", { name: "Trace 导入" })).findByRole("heading", {
-        name: "生产 Trace 解析与导入",
-      }),
-    ).toBeVisible();
+    for (let i = 1; i < LAB_CASES.length; i += 1) {
+      fireEvent.keyDown(tabs[i - 1]!, { key: "ArrowRight" });
+      const active = tabs[i]!;
+      expect(active).toHaveAttribute("aria-selected", "true");
+      expect(active).toHaveAttribute("tabIndex", "0");
+      expect(active).toHaveFocus();
+      expect(tabs[i - 1]!).toHaveAttribute("tabIndex", "-1");
+      expect(
+        await within(screen.getByRole("tabpanel", { name: LAB_CASES[i]!.tabLabel })).findByRole(
+          "heading",
+          { name: LAB_CASES[i]!.heading },
+        ),
+      ).toBeVisible();
+    }
 
-    fireEvent.keyDown(secondTab, { key: "End" });
-    expect(lastTab).toHaveAttribute("aria-selected", "true");
-    expect(lastTab).toHaveFocus();
-    expect(
-      await within(screen.getByRole("tabpanel", { name: "云卡 FinOps" })).findByRole("heading", {
-        name: "云 GPU FinOps 管控",
-      }),
-    ).toBeVisible();
-
-    fireEvent.keyDown(lastTab, { key: "ArrowLeft" });
-    expect(secondLastTab).toHaveAttribute("aria-selected", "true");
-    expect(secondLastTab).toHaveFocus();
-    expect(
-      await within(screen.getByRole("tabpanel", { name: "RFT 评分器" })).findByRole("heading", {
-        name: "RFT 声明式评分器试算",
-      }),
-    ).toBeVisible();
-
-    fireEvent.keyDown(secondLastTab, { key: "ArrowRight" });
-    expect(lastTab).toHaveAttribute("aria-selected", "true");
-    expect(lastTab).toHaveFocus();
-
-    // Wrap around from last tab to first tab via ArrowRight, and back via ArrowLeft.
+    // Wrap around from last tab (ROI 测算) to first tab via ArrowRight, and back via ArrowLeft.
     fireEvent.keyDown(lastTab, { key: "ArrowRight" });
     expect(firstTab).toHaveAttribute("aria-selected", "true");
     expect(firstTab).toHaveFocus();
@@ -152,9 +150,85 @@ describe("AdvancedLabsPanel", () => {
     expect(lastTab).toHaveAttribute("aria-selected", "true");
     expect(lastTab).toHaveFocus();
 
-    fireEvent.keyDown(lastTab, { key: "Home" });
+    fireEvent.keyDown(lastTab, { key: "ArrowLeft" });
+    expect(secondLastTab).toHaveAttribute("aria-selected", "true");
+    expect(secondLastTab).toHaveFocus();
+    expect(
+      await within(screen.getByRole("tabpanel", { name: "云卡 FinOps" })).findByRole("heading", {
+        name: "云 GPU FinOps 管控",
+      }),
+    ).toBeVisible();
+
+    fireEvent.keyDown(secondLastTab, { key: "Home" });
     expect(firstTab).toHaveAttribute("aria-selected", "true");
     expect(firstTab).toHaveFocus();
+
+    fireEvent.keyDown(firstTab, { key: "End" });
+    expect(lastTab).toHaveAttribute("aria-selected", "true");
+    expect(lastTab).toHaveFocus();
+    expect(
+      await within(screen.getByRole("tabpanel", { name: "ROI 测算" })).findByRole("heading", {
+        name: "微调 ROI 测算器",
+      }),
+    ).toBeVisible();
     expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("catches child errors in LabErrorBoundary, retries cleanly, and resets on tab or project name switch", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { rerender } = render(<AdvancedLabsPanel name="proj-a" token="tok-123" />);
+    fireEvent.click(screen.getByRole("button", { name: "展开实验室" }));
+
+    const tablist = screen.getByRole("tablist", { name: "进阶实验室功能页签" });
+    const rftTab = within(tablist).getByRole("tab", { name: "RFT 评分器" });
+    const roiTab = within(tablist).getByRole("tab", { name: "ROI 测算" });
+
+    // 1. Throw -> alert fallback -> manual retry button recovers.
+    shouldThrowInRft = true;
+    fireEvent.click(rftTab);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("实验面板加载失败，请重试");
+
+    shouldThrowInRft = false;
+    fireEvent.click(within(alert).getByRole("button", { name: "重试加载" }));
+    expect(
+      await within(screen.getByRole("tabpanel", { name: "RFT 评分器" })).findByRole("heading", {
+        name: "RFT 声明式评分器试算",
+      }),
+    ).toBeVisible();
+
+    // 2. Throw -> switching activeTab clears error state via resetKey.
+    shouldThrowInRft = true;
+    fireEvent.click(roiTab);
+    expect(
+      await within(screen.getByRole("tabpanel", { name: "ROI 测算" })).findByRole("heading", {
+        name: "微调 ROI 测算器",
+      }),
+    ).toBeVisible();
+    fireEvent.click(rftTab);
+    expect(await screen.findByRole("alert")).toHaveTextContent("实验面板加载失败，请重试");
+
+    shouldThrowInRft = false;
+    fireEvent.click(roiTab);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      await within(screen.getByRole("tabpanel", { name: "ROI 测算" })).findByRole("heading", {
+        name: "微调 ROI 测算器",
+      }),
+    ).toBeVisible();
+
+    // 3. Throw -> changing project name prop clears error state via resetKey.
+    shouldThrowInRft = true;
+    fireEvent.click(rftTab);
+    expect(await screen.findByRole("alert")).toHaveTextContent("实验面板加载失败，请重试");
+
+    shouldThrowInRft = false;
+    rerender(<AdvancedLabsPanel name="proj-b" token="tok-123" />);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(
+      await within(screen.getByRole("tabpanel", { name: "RFT 评分器" })).findByRole("heading", {
+        name: "RFT 声明式评分器试算",
+      }),
+    ).toBeVisible();
   });
 });
