@@ -221,6 +221,7 @@ SYNC_PATHS = (
     "requirements.txt",
     "build_data.py",
     "eval.py",
+    "_runtime.py",
     "pipelines",
     "recipes",
     "train",

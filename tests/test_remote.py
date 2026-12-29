@@ -4391,3 +4391,32 @@ def test_status_sanitizes_systemctl_stderr_for_nohup_and_systemd(
     sysd_ok = remote.status(workspace, "cloud")
     assert sysd_ok["unit"] == "systemd" and sysd_ok["state"] == "active"
 
+
+def test_sync_paths_includes_runtime_helper_for_eval_and_serve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """eval.py 与 serve/app.py 启动时加载 ROOT/_runtime.py，远端同步必须包含它。"""
+    assert "_runtime.py" in remote.SYNC_PATHS
+    repo_root = Path(ftflow.__file__).resolve().parents[2]
+    for rel in ("templates/project/eval.py.tpl", "templates/project/serve/app.py.tpl"):
+        assert 'ROOT / "_runtime.py"' in (repo_root / rel).read_text(encoding="utf-8")
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    (project / "project.yaml").write_text("x", encoding="utf-8")
+    (project / "eval.py").write_text("# eval\n", encoding="utf-8")
+    (project / "_runtime.py").write_text("# runtime helper\n", encoding="utf-8")
+    calls: list[list[str]] = []
+    monkeypatch.setattr("ftflow.deploy.remote._run", _fake_scp(calls))
+
+    synced = remote.sync_project(
+        {"host": "h", "user": "u", "port": 22, "key": None},
+        project,
+        "job-rt",
+    )
+
+    assert "_runtime.py" in synced
+    scp_sources = [Path(argv[-2]).name for argv in calls if argv[0] == "scp"]
+    assert "_runtime.py" in scp_sources
+
+
