@@ -17,6 +17,7 @@ import re
 import statistics
 from collections.abc import Callable
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -133,22 +134,30 @@ def _is_safe_local_model_path(value: str) -> bool:
     return True
 
 
+def _is_non_finite_number(value: Any) -> bool:
+    if isinstance(value, float):
+        return not math.isfinite(value)
+    if isinstance(value, Decimal):
+        return not value.is_finite()
+    return False
+
+
 def _assert_finite_nested(root: Any) -> None:
-    """迭代栈递归检查容器内是否存在非有限浮点（防 NaN/Inf 与深嵌套递归溢出）。"""
+    """迭代栈检查容器内是否存在非有限浮点或 Decimal（防 NaN/Inf 与循环引用溢出）。"""
     stack: list[Any] = [root]
     seen: set[int] = set()
     while stack:
         node = stack.pop()
-        if isinstance(node, float) and not math.isfinite(node):
+        if _is_non_finite_number(node):
             raise ValueError("grader_spec.rules.params 不能包含 NaN 或 Infinity")
-        if isinstance(node, (dict, list, tuple)):
+        if isinstance(node, (dict, list, tuple, set, frozenset)):
             obj_id = id(node)
             if obj_id in seen:
                 continue
             seen.add(obj_id)
             if isinstance(node, dict):
                 for key, val in node.items():
-                    if isinstance(key, float) and not math.isfinite(key):
+                    if _is_non_finite_number(key):
                         raise ValueError("grader_spec.rules.params 键不能包含 NaN 或 Infinity")
                     stack.append(val)
             else:

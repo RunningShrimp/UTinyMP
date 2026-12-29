@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -23,7 +24,7 @@ from typing import Any, Literal
 from pydantic import Field, field_validator, model_validator
 
 from ftflow.core import fs, hardware, lifecycle, models, paths, selector, spec, workspace
-from ftflow.core.errors import EXIT_CONFIG, EXIT_LEAK, FtwError
+from ftflow.core.errors import EXIT_CONFIG, EXIT_LEAK, EXIT_PARSE, FtwError
 from ftflow.core.spec import Strict
 
 REPORT_ID_RE = re.compile(r"^upg-[0-9a-f]{12}$")
@@ -34,6 +35,7 @@ LOWER_IS_BETTER = frozenset({"loss", "ppl"})
 MAX_TOP_SAMPLES = 5
 MAX_REPORT_BYTES = 4 * 1024 * 1024
 MAX_DATA_QUALITY_BYTES = 2 * 1024 * 1024
+MAX_TEST_SPLIT_BYTES = 50 * 1024 * 1024
 MAX_SAMPLES = 500
 MAX_REPORT_LIST_LIMIT = 100
 MAX_METRICS_COUNT = 64
@@ -978,7 +980,10 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
         b_delta = entry["new_base_vs_old"]["raw_delta"] if entry["new_base_vs_old"] else "-"
         ft_pair = entry["new_finetuned_vs_old"]
         f_delta = ft_pair["raw_delta"] if ft_pair else "-"
-        safe_metric = str(metric).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+        safe_metric = (
+            str(metric).replace("\\", "\\\\").replace("|", "\\|")
+            .replace("\r", " ").replace("\n", " ")
+        )
         lines.append(
             f"| {safe_metric} | {entry['direction']} | {entry['old_finetuned']} | "
             f"{entry['new_base']} | {entry['new_finetuned']} | {b_delta} | {f_delta} |"
@@ -1088,20 +1093,41 @@ def _snapshot_meta(snap: EvalSnapshot) -> dict[str, Any]:
     }
 
 
+def _hash_frozen_test_only(project_dir: Path, root: Path) -> str | None:
+    """仅校验冻结 test.jsonl 软链链与有界流式 SHA-256，跳过 data_quality.json 与行计数。"""
+    validated_dir = project_dir / "datasets" / "validated"
+    test_path = project_dir / TEST_DATASET_REL
+    paths.assert_no_symlink_chain(validated_dir, root)
+    paths.assert_no_symlink_chain(test_path, root)
+    if not test_path.is_file():
+        return None
+    digest = hashlib.sha256()
+    total = 0
+    with test_path.open("rb") as handle:
+        while chunk := handle.read(fs.DEFAULT_HASH_CHUNK_BYTES):
+            total += len(chunk)
+            if total > MAX_TEST_SPLIT_BYTES:
+                raise FtwError(
+                    f"冻结测试集 {TEST_DATASET_REL} 超过体积上限 {MAX_TEST_SPLIT_BYTES} 字节",
+                    code=EXIT_PARSE,
+                )
+            digest.update(chunk)
+    return digest.hexdigest().lower()
+
+
 def _verify_expected_test_sha256(
     root: Path, proj_dir: Path, expected_sha256: str | None
 ) -> bool | None:
     if expected_sha256 is None:
         return None
-    frozen_test, _ = _inspect_frozen_test(root, proj_dir, None)
-    if not frozen_test["present"]:
+    actual_sha256 = _hash_frozen_test_only(proj_dir, root)
+    if actual_sha256 is None:
         raise FtwError(
             f"冻结测试集缺失：{TEST_DATASET_REL}（无法校验 expected_test_sha256）",
             code=EXIT_LEAK,
             hint="请先完成数据构建并锁定 test.jsonl 后再执行对比",
         )
-    actual_sha256 = frozen_test["sha256"]
-    if not isinstance(actual_sha256, str) or actual_sha256.lower() != expected_sha256:
+    if actual_sha256 != expected_sha256:
         raise FtwError(
             f"冻结测试集 SHA-256 不匹配：期望 {expected_sha256}，实际 {actual_sha256}",
             code=EXIT_LEAK,

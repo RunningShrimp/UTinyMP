@@ -37,7 +37,7 @@ from ftflow.core.spec import Strict
 
 RUN_ID_RE = re.compile(r"^ar-[0-9a-f]{12}$")
 EXP_DIR_RE = re.compile(r"^exp-(\d+)$")
-SAFE_REF_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SAFE_REF_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SAFE_TAG_RE = re.compile(r"[^a-z0-9_]+")
 ASCII_HEAD_RE = re.compile(r"^[a-z]{2,16}")
 CJK_HEAD_RE = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff]{2,4}")

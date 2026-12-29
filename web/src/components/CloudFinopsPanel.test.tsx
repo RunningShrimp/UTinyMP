@@ -423,4 +423,98 @@ describe("CloudFinopsPanel", () => {
     expect(forwarded).toBeInstanceOf(ApiError);
     expect((forwarded as ApiError).status).toBe(401);
   });
+
+  it("renders duplicate plan warnings cleanly without duplicate-key console errors", async () => {
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    installFetchRouter((req) => {
+      if (req.method === "POST" && req.url === "/api/cloud/providers/runpod/plan") {
+        return jsonResponse(
+          samplePlan({
+            warnings: ["请确认训练镜像包含 SSH 服务", "请确认训练镜像包含 SSH 服务"],
+          }),
+        );
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    });
+
+    render(<CloudFinopsPanel token="tok-1" />);
+    fireEvent.change(screen.getByLabelText("报价 ID"), { target: { value: "gpu-4090" } });
+    fireEvent.change(screen.getByLabelText("每小时单价"), { target: { value: "0.69" } });
+    fireEvent.click(screen.getByRole("button", { name: "生成预估单（干跑）" }));
+
+    const preview = await screen.findByRole("region", { name: "开机费用与自动关机预估" });
+    expect(within(preview).getAllByText("请确认训练镜像包含 SSH 服务")).toHaveLength(2);
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it("unchecks approvedProvision and resets Idempotency-Key when budget_cap crosses from safe to exceeded", async () => {
+    let failOnce = true;
+    const recorded = installFetchRouter((req) => {
+      if (req.method === "POST" && req.url === "/api/cloud/providers/runpod/plan") {
+        return jsonResponse(samplePlan({ estimated_cost: "1.3800" }));
+      }
+      if (req.method === "POST" && req.url === "/api/cloud/providers/runpod/provision") {
+        if (failOnce) {
+          failOnce = false;
+          return jsonResponse({ detail: "上游暂时超时" }, 503);
+        }
+        return jsonResponse(
+          {
+            ok: true,
+            replayed: false,
+            instance: {
+              provider: "runpod",
+              instance_id: "pod-888",
+              status: "RUNNING",
+              currency: "USD",
+              price_per_hour: "0.69",
+            },
+            audit_ref: "agent/audit/_cloud/events.jsonl",
+          },
+          201,
+        );
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    });
+
+    render(<CloudFinopsPanel token="tok-1" />);
+    fireEvent.change(screen.getByLabelText("报价 ID"), { target: { value: "gpu-4090" } });
+    fireEvent.change(screen.getByLabelText("每小时单价"), { target: { value: "0.69" } });
+    fireEvent.change(screen.getByLabelText("本地预算上限"), { target: { value: "2.00" } });
+    fireEvent.click(screen.getByRole("button", { name: "生成预估单（干跑）" }));
+
+    const preview = await screen.findByRole("region", { name: "开机费用与自动关机预估" });
+    const provisionCheckbox = within(preview).getByRole("checkbox") as HTMLInputElement;
+    const provisionBtn = within(preview).getByRole("button", { name: "确认开机（计费）" });
+
+    fireEvent.click(provisionCheckbox);
+    expect(provisionCheckbox.checked).toBe(true);
+    fireEvent.click(provisionBtn);
+    await screen.findByRole("alert");
+    expect(provisionCheckbox.checked).toBe(true);
+
+    // 预算上限从安全（2.00 >= 1.38）变为超限（1.00 < 1.38）：撤销勾选并清空幂等键。
+    fireEvent.change(screen.getByLabelText("本地预算上限"), { target: { value: "1.00" } });
+    expect(within(preview).getByText("超出本地预算上限 1.00 USD")).toBeInTheDocument();
+    expect(provisionCheckbox.checked).toBe(false);
+    expect(provisionBtn).toBeDisabled();
+
+    // 重新勾选后，继续调低上限（仍处于超限状态）不重复撤销。
+    fireEvent.click(provisionCheckbox);
+    fireEvent.change(screen.getByLabelText("本地预算上限"), { target: { value: "0.50" } });
+    expect(provisionCheckbox.checked).toBe(true);
+
+    fireEvent.click(provisionBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("status")).toHaveTextContent("pod-888 · RUNNING");
+    });
+
+    const provCalls = recorded.filter((req) => req.url.endsWith("/provision"));
+    expect(provCalls).toHaveLength(2);
+    const firstKey = provCalls[0]?.headers.get("Idempotency-Key");
+    const secondKey = provCalls[1]?.headers.get("Idempotency-Key");
+    expect(firstKey).toBeTruthy();
+    expect(secondKey).toBeTruthy();
+    expect(secondKey).not.toBe(firstKey);
+  });
 });

@@ -145,7 +145,7 @@ def test_recommend_apply_releases_key_on_failure(
     path = workspace / "projects" / "demo" / "project.yaml"
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     original_task = raw["training"]["steps"][0]["task"]
-    raw["training"]["steps"][0]["task"] = "dpo"
+    raw["training"]["steps"][0]["task"] = "orpo"
     path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
 
     client = TestClient(create_app(workspace))
@@ -172,16 +172,16 @@ def test_recommend_missing_project_is_404(workspace: Path) -> None:
 def test_recommend_unsupported_task_goes_into_response(workspace: Path) -> None:
     path = workspace / "projects" / "demo" / "project.yaml"
     raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    raw["training"]["steps"][0]["task"] = "dpo"
+    raw["training"]["steps"][0]["task"] = "orpo"
     path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
     client = TestClient(create_app(workspace))
     body = client.get("/api/projects/demo/recommend").json()
     assert body["choices"] == []
     assert body["unsupported"]
-    assert "task=dpo" in body["unsupported"][0]["message"]
+    assert "task=orpo" in body["unsupported"][0]["message"]
     # unsupported 没有主推荐可写：apply 拒绝且不落盘。
     denied = client.post(
-        "/api/projects/demo/recommend/apply", headers={"Idempotency-Key": "rec-dpo"}
+        "/api/projects/demo/recommend/apply", headers={"Idempotency-Key": "rec-orpo"}
     )
     assert denied.status_code == 422
 

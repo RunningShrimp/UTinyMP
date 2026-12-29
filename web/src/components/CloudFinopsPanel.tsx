@@ -520,8 +520,8 @@ function PlanPreviewSection(props: {
       </dl>
       {plan.warnings.length > 0 ? (
         <ul className="warn-list small">
-          {plan.warnings.map((warning) => (
-            <li key={warning}>{warning}</li>
+          {plan.warnings.map((warning, idx) => (
+            <li key={`${idx}-${warning}`}>{warning}</li>
           ))}
         </ul>
       ) : null}
@@ -789,6 +789,23 @@ export function CloudFinopsPanel(props: CloudFinopsPanelProps) {
     }
   };
 
+  const handlePlanFormChange = (patch: Partial<PlanFormState>) => {
+    const nextForm = { ...planForm, ...patch };
+    setPlanForm(nextForm);
+    if (!("budget_cap" in patch) || Object.keys(patch).length > 1) {
+      resetProvisionState();
+      return;
+    }
+    if (
+      plan &&
+      !isBudgetExceeded(plan.estimated_cost, planForm.budget_cap) &&
+      isBudgetExceeded(plan.estimated_cost, nextForm.budget_cap)
+    ) {
+      setApprovedProvision(false);
+      provisionKeyRef.current = null;
+    }
+  };
+
   return (
     <section className="card" aria-label="云 GPU FinOps 管控">
       <div className="row-actions">
@@ -820,12 +837,7 @@ export function CloudFinopsPanel(props: CloudFinopsPanelProps) {
         currency={meta.currency}
         form={planForm}
         busy={busy}
-        onChange={(patch) => {
-          setPlanForm((prev) => ({ ...prev, ...patch }));
-          if (!("budget_cap" in patch) || Object.keys(patch).length > 1) {
-            resetProvisionState();
-          }
-        }}
+        onChange={handlePlanFormChange}
         onPreview={() => void handlePreviewPlan()}
       />
       {plan ? (

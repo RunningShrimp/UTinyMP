@@ -6,7 +6,7 @@ import {
   postJson,
   postJsonWithoutIdempotency,
   readArray,
-  readNumber,
+  readFinite,
   readNumberRecord,
   readOptionalBoolean,
   readString,
@@ -217,8 +217,8 @@ function parseArGoal(raw: unknown): AutoResearchGoal {
   if (!obj) throw new Error("AutoResearch goal 响应不合法");
   return {
     metric: readArMetric(readString(obj, "metric")),
-    target_value: readNumber(obj, "target_value") ?? 0,
-    min_delta: readNumber(obj, "min_delta") ?? 0,
+    target_value: readFinite(obj, "target_value") ?? 0,
+    min_delta: readFinite(obj, "min_delta") ?? 0,
   };
 }
 
@@ -226,21 +226,21 @@ function parseArBudget(raw: unknown): AutoResearchBudget {
   const obj = asObject(raw);
   if (!obj) throw new Error("AutoResearch budget 响应不合法");
   return {
-    max_budget: readNumber(obj, "max_budget") ?? 0,
+    max_budget: readFinite(obj, "max_budget") ?? 0,
     currency: readArCurrency(readString(obj, "currency")),
-    max_rounds: readNumber(obj, "max_rounds") ?? 1,
-    cost_per_round_estimate: readNumber(obj, "cost_per_round_estimate") ?? 0,
-    max_consecutive_no_improve: readNumber(obj, "max_consecutive_no_improve") ?? 3,
+    max_rounds: readFinite(obj, "max_rounds") ?? 1,
+    cost_per_round_estimate: readFinite(obj, "cost_per_round_estimate") ?? 0,
+    max_consecutive_no_improve: readFinite(obj, "max_consecutive_no_improve") ?? 3,
   };
 }
 
 function parseFailureClusters(source: JsonObject): AutoResearchFailureCluster[] {
   return parseObjectList(source, "failure_clusters").map((item) => ({
     cluster_id: readString(item, "cluster_id") ?? "unknown",
-    count: readNumber(item, "count") ?? 0,
-    avg_f1: readNumber(item, "avg_f1") ?? 0,
+    count: readFinite(item, "count") ?? 0,
+    avg_f1: readFinite(item, "avg_f1") ?? 0,
     sample_prompts: stringRows(item, "sample_prompts"),
-    suggested_synth_count: readNumber(item, "suggested_synth_count") ?? 0,
+    suggested_synth_count: readFinite(item, "suggested_synth_count") ?? 0,
   }));
 }
 
@@ -248,26 +248,26 @@ function parseArPlan(body: unknown): AutoResearchPlanResponse {
   const obj = asObject(body);
   if (!obj) throw new Error("AutoResearch 预演响应不合法");
   const leakObj = asObject(obj.leak_audit) ?? {};
-  const worstNum = readNumber(obj, "worst_case_cost") ?? 0;
+  const worstNum = readFinite(obj, "worst_case_cost") ?? 0;
   return {
     project: readString(obj, "project") ?? "",
     goal: parseArGoal(obj.goal),
     budget: parseArBudget(obj.budget),
     allow_failure_driven_synth: obj.allow_failure_driven_synth === true,
-    effective_max_rounds: readNumber(obj, "effective_max_rounds") ?? 0,
+    effective_max_rounds: readFinite(obj, "effective_max_rounds") ?? 0,
     worst_case_cost: worstNum,
     worst_case_cost_decimal: readString(obj, "worst_case_cost_decimal") ?? String(worstNum),
     round_schedule: parseObjectList(obj, "round_schedule").map((item) => ({
-      round_index: readNumber(item, "round_index") ?? 0,
-      estimated_cost: readNumber(item, "estimated_cost") ?? 0,
-      cumulative_cost_estimate: readNumber(item, "cumulative_cost_estimate") ?? 0,
+      round_index: readFinite(item, "round_index") ?? 0,
+      estimated_cost: readFinite(item, "estimated_cost") ?? 0,
+      cumulative_cost_estimate: readFinite(item, "cumulative_cost_estimate") ?? 0,
     })),
     failure_clusters: parseFailureClusters(obj),
     leak_audit: {
       ok: leakObj.ok === true,
-      exit_code: readNumber(leakObj, "exit_code") ?? 0,
+      exit_code: readFinite(leakObj, "exit_code") ?? 0,
       missing_splits: stringRows(leakObj, "missing_splits"),
-      overlap_count: readNumber(leakObj, "overlap_count") ?? 0,
+      overlap_count: readFinite(leakObj, "overlap_count") ?? 0,
       message: readString(leakObj, "message") ?? "",
     },
     active_job_ids: stringRows(obj, "active_job_ids"),
@@ -279,13 +279,13 @@ function parseArPlan(body: unknown): AutoResearchPlanResponse {
 
 function parseArRound(obj: JsonObject): AutoResearchRoundRecord {
   return {
-    round_index: readNumber(obj, "round_index") ?? 0,
+    round_index: readFinite(obj, "round_index") ?? 0,
     status: readArRoundStatus(readString(obj, "status")),
     exp_id: readString(obj, "exp_id"),
     dataset_version: readString(obj, "dataset_version"),
     mutation: asObject(obj.mutation) ?? {},
-    metric_value: readNumber(obj, "metric_value"),
-    cost_spent: readNumber(obj, "cost_spent") ?? 0,
+    metric_value: readFinite(obj, "metric_value"),
+    cost_spent: readFinite(obj, "cost_spent") ?? 0,
     currency: readArCurrency(readString(obj, "currency")),
     evidence_path: readString(obj, "evidence_path"),
     reason: readString(obj, "reason") ?? "",
@@ -321,15 +321,15 @@ function parseArSession(raw: unknown): AutoResearchSession {
     actor: readString(obj, "actor") ?? "web",
     baseline_spec_sha256: readString(obj, "baseline_spec_sha256") ?? "",
     baseline_exp_id: readString(obj, "baseline_exp_id"),
-    total_cost: readNumber(obj, "total_cost") ?? 0,
+    total_cost: readFinite(obj, "total_cost") ?? 0,
     rounds: parseObjectList(obj, "rounds").map(parseArRound),
-    best_round: readNumber(obj, "best_round"),
-    best_metric_value: readNumber(obj, "best_metric_value"),
-    consecutive_no_improve: readNumber(obj, "consecutive_no_improve") ?? 0,
+    best_round: readFinite(obj, "best_round"),
+    best_metric_value: readFinite(obj, "best_metric_value"),
+    consecutive_no_improve: readFinite(obj, "consecutive_no_improve") ?? 0,
     stop_reason: readString(obj, "stop_reason") ?? "",
     failure_clusters: parseFailureClusters(obj),
     next_mutation: parseNextMutation(obj.next_mutation),
-    rolled_back_to_round: readNumber(obj, "rolled_back_to_round"),
+    rolled_back_to_round: readFinite(obj, "rolled_back_to_round"),
     rolled_back_at: readString(obj, "rolled_back_at"),
     created_at: readString(obj, "created_at") ?? "",
     updated_at: readString(obj, "updated_at") ?? "",
@@ -374,7 +374,7 @@ export async function listAutoResearchSessions(
   const obj = asObject(body);
   if (!obj) throw new Error("AutoResearch 列表响应不合法");
   const sessions = parseObjectList(obj, "sessions").map(parseArSession);
-  return { sessions, count: readNumber(obj, "count") ?? sessions.length };
+  return { sessions, count: readFinite(obj, "count") ?? sessions.length };
 }
 
 /** 创建 Safe-AutoResearch 会话（R4 写操作，强制带 Idempotency-Key）。 */
@@ -624,7 +624,7 @@ function parseUpgradeModelProfile(raw: unknown): UpgradeModelProfile {
     family: readString(obj, "family") ?? "custom",
     series: readString(obj, "series"),
     generation: readString(obj, "generation"),
-    params_b: readNumber(obj, "params_b"),
+    params_b: readFinite(obj, "params_b"),
     modality: readString(obj, "modality") ?? "text",
     supports_thinking: obj.supports_thinking === true,
     in_catalog: obj.in_catalog === true,
@@ -646,20 +646,20 @@ function parseUpgradePlan(body: unknown): UpgradePlanResponse {
       path: readString(testObj, "path") ?? "datasets/validated/test.jsonl",
       present: testObj.present === true,
       sha256: readString(testObj, "sha256"),
-      rows: readNumber(testObj, "rows") ?? 0,
-      bytes: readNumber(testObj, "bytes") ?? 0,
+      rows: readFinite(testObj, "rows") ?? 0,
+      bytes: readFinite(testObj, "bytes") ?? 0,
       dataset_version: readString(testObj, "dataset_version"),
     },
     vram_fit: {
       target: readString(vramObj, "target") ?? "local",
       hardware_known: vramObj.hardware_known === true,
       accelerator: readString(vramObj, "accelerator"),
-      budget_gb: readNumber(vramObj, "budget_gb"),
+      budget_gb: readFinite(vramObj, "budget_gb"),
       current_method: readString(vramObj, "current_method") ?? "lora",
-      cutoff_len: readNumber(vramObj, "cutoff_len") ?? 0,
+      cutoff_len: readFinite(vramObj, "cutoff_len") ?? 0,
       task: readString(vramObj, "task") ?? "",
-      params_b_used: readNumber(vramObj, "params_b_used") ?? 0,
-      estimated_gb: readNumber(vramObj, "estimated_gb") ?? 0,
+      params_b_used: readFinite(vramObj, "params_b_used") ?? 0,
+      estimated_gb: readFinite(vramObj, "estimated_gb") ?? 0,
       by_method: readNumberRecord(vramObj, "by_method") ?? {},
       fits: typeof vramObj.fits === "boolean" ? vramObj.fits : null,
       recommended_method: readString(vramObj, "recommended_method"),
@@ -672,7 +672,7 @@ function parseUpgradePlan(body: unknown): UpgradePlanResponse {
     warnings: stringRows(obj, "warnings"),
     workspace_isolated_dir: readString(obj, "workspace_isolated_dir") ?? "",
     steps: parseObjectList(obj, "steps").map((item) => ({
-      step: readNumber(item, "step") ?? 0,
+      step: readFinite(item, "step") ?? 0,
       id: readString(item, "id") ?? "",
       title: readString(item, "title") ?? "",
       model_id: readString(item, "model_id") ?? "",
@@ -688,8 +688,8 @@ function parsePairDelta(raw: unknown): UpgradePairDelta | null {
   const obj = asObject(raw);
   if (!obj) return null;
   return {
-    raw_delta: readNumber(obj, "raw_delta") ?? 0,
-    gain: readNumber(obj, "gain") ?? 0,
+    raw_delta: readFinite(obj, "raw_delta") ?? 0,
+    gain: readFinite(obj, "gain") ?? 0,
     improved: typeof obj.improved === "boolean" ? obj.improved : null,
   };
 }
@@ -703,9 +703,9 @@ function parseMetricDeltas(raw: unknown): Record<string, UpgradeMetricDelta> {
     if (!item) continue;
     out[key] = {
       direction: readString(item, "direction") === "lower" ? "lower" : "higher",
-      old_finetuned: readNumber(item, "old_finetuned"),
-      new_base: readNumber(item, "new_base"),
-      new_finetuned: readNumber(item, "new_finetuned"),
+      old_finetuned: readFinite(item, "old_finetuned"),
+      new_base: readFinite(item, "new_base"),
+      new_finetuned: readFinite(item, "new_finetuned"),
       new_base_vs_old: parsePairDelta(item.new_base_vs_old),
       new_finetuned_vs_old: parsePairDelta(item.new_finetuned_vs_old),
       new_finetuned_vs_new_base: parsePairDelta(item.new_finetuned_vs_new_base),
@@ -730,24 +730,24 @@ function parseUpgradeReport(body: unknown): UpgradeReportResponse {
     primary_metric: readString(obj, "primary_metric") ?? "",
     direction: readString(obj, "direction") === "lower" ? "lower" : "higher",
     thresholds: {
-      min_gain: readNumber(thObj, "min_gain") ?? 0,
-      max_regression_rate: readNumber(thObj, "max_regression_rate") ?? 0,
+      min_gain: readFinite(thObj, "min_gain") ?? 0,
+      max_regression_rate: readFinite(thObj, "max_regression_rate") ?? 0,
     },
     verdict: readUpgradeVerdict(readString(obj, "verdict")),
     verdict_reason: readString(obj, "verdict_reason") ?? "",
     compared_against: readString(obj, "compared_against") ?? "",
-    base_vs_old_regression_rate: readNumber(obj, "base_vs_old_regression_rate") ?? 0,
+    base_vs_old_regression_rate: readFinite(obj, "base_vs_old_regression_rate") ?? 0,
     metric_deltas: parseMetricDeltas(obj.metric_deltas),
     sample_comparison: {
       compared_label: readString(scObj, "compared_label") ?? "",
-      aligned_count: readNumber(scObj, "aligned_count") ?? 0,
-      scored_count: readNumber(scObj, "scored_count") ?? 0,
-      unmatched_old: readNumber(scObj, "unmatched_old") ?? 0,
-      unmatched_candidate: readNumber(scObj, "unmatched_candidate") ?? 0,
-      improved: readNumber(scObj, "improved") ?? 0,
-      regressed: readNumber(scObj, "regressed") ?? 0,
-      unchanged: readNumber(scObj, "unchanged") ?? 0,
-      regression_rate: readNumber(scObj, "regression_rate") ?? 0,
+      aligned_count: readFinite(scObj, "aligned_count") ?? 0,
+      scored_count: readFinite(scObj, "scored_count") ?? 0,
+      unmatched_old: readFinite(scObj, "unmatched_old") ?? 0,
+      unmatched_candidate: readFinite(scObj, "unmatched_candidate") ?? 0,
+      improved: readFinite(scObj, "improved") ?? 0,
+      regressed: readFinite(scObj, "regressed") ?? 0,
+      unchanged: readFinite(scObj, "unchanged") ?? 0,
+      regression_rate: readFinite(scObj, "regression_rate") ?? 0,
       top_regressions: parseObjectList(scObj, "top_regressions"),
       top_wins: parseObjectList(scObj, "top_wins"),
     },
@@ -831,14 +831,14 @@ export async function listUpgradeReports(
         old_model_id: readString(item, "old_model_id"),
         new_base_model_id: readString(item, "new_base_model_id"),
         new_finetuned_model_id: readString(item, "new_finetuned_model_id"),
-        regression_rate: readNumber(item, "regression_rate"),
-        scored_count: readNumber(item, "scored_count"),
+        regression_rate: readFinite(item, "regression_rate"),
+        scored_count: readFinite(item, "scored_count"),
         json_path: readString(item, "json_path") ?? "",
         md_path: readString(item, "md_path") ?? "",
       };
     })
     .filter((row): row is UpgradeReportSummary => row !== null);
-  return { items, count: readNumber(obj, "count") ?? items.length };
+  return { items, count: readFinite(obj, "count") ?? items.length };
 }
 
 /** 读取单份不可变基座换代回归报告详情。 */
@@ -924,7 +924,7 @@ function parseRftRule(obj: JsonObject): RftGraderRule | null {
   return {
     id,
     kind: readRftRuleKind(readString(obj, "kind")),
-    weight: readNumber(obj, "weight") ?? 1,
+    weight: readFinite(obj, "weight") ?? 1,
     description: readString(obj, "description") ?? "",
     params: asObject(obj.params) ?? {},
   };
@@ -940,7 +940,7 @@ function parseRftSpec(raw: unknown): RftGraderSpec | null {
   return {
     name,
     description: readString(obj, "description") ?? "",
-    pass_threshold: readNumber(obj, "pass_threshold") ?? 0.7,
+    pass_threshold: readFinite(obj, "pass_threshold") ?? 0.7,
     rules,
   };
 }
@@ -949,8 +949,8 @@ function parseRftOutcome(obj: JsonObject): RftRuleOutcome {
   return {
     rule_id: readString(obj, "rule_id") ?? "",
     kind: readRftRuleKind(readString(obj, "kind")),
-    weight: readNumber(obj, "weight") ?? 1,
-    score: readNumber(obj, "score") ?? 0,
+    weight: readFinite(obj, "weight") ?? 1,
+    score: readFinite(obj, "score") ?? 0,
     passed: obj.passed === true,
     reason: readString(obj, "reason") ?? "",
     dry_run: obj.dry_run === true,
@@ -962,8 +962,8 @@ function parseRftOutcome(obj: JsonObject): RftRuleOutcome {
 function parseRftResult(obj: JsonObject): RftGraderResult {
   return {
     grader_name: readString(obj, "grader_name") ?? "",
-    score: readNumber(obj, "score") ?? 0,
-    pass_threshold: readNumber(obj, "pass_threshold") ?? 0,
+    score: readFinite(obj, "score") ?? 0,
+    pass_threshold: readFinite(obj, "pass_threshold") ?? 0,
     passed: obj.passed === true,
     outcomes: parseObjectList(obj, "outcomes").map(parseRftOutcome),
     dry_run: obj.dry_run === true,
@@ -995,11 +995,11 @@ export async function testRftGrader(
   if (!obj) throw new Error("RFT 评分器试算响应不合法");
   return {
     grader_name: readString(obj, "grader_name") ?? payload.spec.name,
-    pass_threshold: readNumber(obj, "pass_threshold") ?? payload.spec.pass_threshold,
-    total: readNumber(obj, "total") ?? 0,
-    passed_count: readNumber(obj, "passed_count") ?? 0,
-    pass_rate: readNumber(obj, "pass_rate") ?? 0,
-    mean_score: readNumber(obj, "mean_score") ?? 0,
+    pass_threshold: readFinite(obj, "pass_threshold") ?? payload.spec.pass_threshold,
+    total: readFinite(obj, "total") ?? 0,
+    passed_count: readFinite(obj, "passed_count") ?? 0,
+    pass_rate: readFinite(obj, "pass_rate") ?? 0,
+    mean_score: readFinite(obj, "mean_score") ?? 0,
     dry_run: obj.dry_run === true,
     results: parseObjectList(obj, "results").map(parseRftResult),
   };

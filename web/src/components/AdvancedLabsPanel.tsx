@@ -1,11 +1,26 @@
-import { useState } from "react";
-import { AutoResearchPanel } from "./AutoResearchPanel";
-import { CloudFinopsPanel } from "./CloudFinopsPanel";
-import { DistillV2Panel } from "./DistillV2Panel";
-import { DocIngestPanel } from "./DocIngestPanel";
-import { RftGraderPanel } from "./RftGraderPanel";
-import { TraceImportPanel } from "./TraceImportPanel";
-import { UpgradeRegressionPanel } from "./UpgradeRegressionPanel";
+import { lazy, Suspense, useRef, useState, type KeyboardEvent } from "react";
+
+const AutoResearchPanel = lazy(() =>
+  import("./AutoResearchPanel").then((m) => ({ default: m.AutoResearchPanel })),
+);
+const CloudFinopsPanel = lazy(() =>
+  import("./CloudFinopsPanel").then((m) => ({ default: m.CloudFinopsPanel })),
+);
+const DistillV2Panel = lazy(() =>
+  import("./DistillV2Panel").then((m) => ({ default: m.DistillV2Panel })),
+);
+const DocIngestPanel = lazy(() =>
+  import("./DocIngestPanel").then((m) => ({ default: m.DocIngestPanel })),
+);
+const RftGraderPanel = lazy(() =>
+  import("./RftGraderPanel").then((m) => ({ default: m.RftGraderPanel })),
+);
+const TraceImportPanel = lazy(() =>
+  import("./TraceImportPanel").then((m) => ({ default: m.TraceImportPanel })),
+);
+const UpgradeRegressionPanel = lazy(() =>
+  import("./UpgradeRegressionPanel").then((m) => ({ default: m.UpgradeRegressionPanel })),
+);
 
 export type AdvancedLabsPanelProps = {
   name: string;
@@ -45,15 +60,15 @@ function renderActiveLabPanel(tab: LabTabId, props: AdvancedLabsPanelProps) {
   const projectProps = { name, token, onDataChanged, onAuthError };
   switch (tab) {
     case "doc-ingest":
-      return <DocIngestPanel {...projectProps} />;
+      return <DocIngestPanel key={name} {...projectProps} />;
     case "trace-import":
-      return <TraceImportPanel {...projectProps} />;
+      return <TraceImportPanel key={name} {...projectProps} />;
     case "distill-v2":
-      return <DistillV2Panel {...projectProps} />;
+      return <DistillV2Panel key={name} {...projectProps} />;
     case "autoresearch":
-      return <AutoResearchPanel {...projectProps} />;
+      return <AutoResearchPanel key={name} {...projectProps} />;
     case "upgrade-regression":
-      return <UpgradeRegressionPanel {...projectProps} />;
+      return <UpgradeRegressionPanel key={name} {...projectProps} />;
     case "rft-grader":
       return <RftGraderPanel token={token} onAuthError={onAuthError} />;
     case "cloud-finops":
@@ -65,7 +80,27 @@ function renderActiveLabPanel(tab: LabTabId, props: AdvancedLabsPanelProps) {
 export function AdvancedLabsPanel(props: AdvancedLabsPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const [activeTab, setActiveTab] = useState<LabTabId>("doc-ingest");
+  const tabRefs = useRef<Partial<Record<LabTabId, HTMLButtonElement | null>>>({});
   const activeTabButtonId = `advanced-lab-tab-${activeTab}`;
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % LAB_TABS.length;
+    } else if (event.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + LAB_TABS.length) % LAB_TABS.length;
+    } else if (event.key === "Home") {
+      nextIndex = 0;
+    } else if (event.key === "End") {
+      nextIndex = LAB_TABS.length - 1;
+    }
+    if (nextIndex === null) return;
+    event.preventDefault();
+    const nextTab = LAB_TABS[nextIndex];
+    if (!nextTab) return;
+    setActiveTab(nextTab.id);
+    tabRefs.current[nextTab.id]?.focus();
+  };
 
   return (
     <section className="card" aria-label="进阶实验室（M4-A / M5 / v2.0）">
@@ -88,18 +123,23 @@ export function AdvancedLabsPanel(props: AdvancedLabsPanelProps) {
       {expanded ? (
         <div id={PANEL_BODY_ID} style={{ marginTop: "var(--space-4)" }}>
           <div className="chips" role="tablist" aria-label="进阶实验室功能页签">
-            {LAB_TABS.map((tab) => {
+            {LAB_TABS.map((tab, index) => {
               const selected = activeTab === tab.id;
               return (
                 <button
                   key={tab.id}
+                  ref={(el) => {
+                    tabRefs.current[tab.id] = el;
+                  }}
                   id={`advanced-lab-tab-${tab.id}`}
                   type="button"
                   role="tab"
+                  tabIndex={selected ? 0 : -1}
                   aria-selected={selected}
                   aria-controls={`advanced-lab-panel-${tab.id}`}
                   className={selected ? "chip active" : "chip"}
                   onClick={() => setActiveTab(tab.id)}
+                  onKeyDown={(ev) => handleTabKeyDown(ev, index)}
                 >
                   {tab.label}
                 </button>
@@ -112,7 +152,9 @@ export function AdvancedLabsPanel(props: AdvancedLabsPanelProps) {
             aria-labelledby={activeTabButtonId}
             style={{ marginTop: "var(--space-3)" }}
           >
-            {renderActiveLabPanel(activeTab, props)}
+            <Suspense fallback={<p className="muted">加载实验室面板中…</p>}>
+              {renderActiveLabPanel(activeTab, props)}
+            </Suspense>
           </div>
         </div>
       ) : null}
