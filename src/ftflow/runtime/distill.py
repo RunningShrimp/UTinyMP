@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -22,14 +23,17 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
@@ -83,6 +87,8 @@ MIXED_CURRENCY = "MIXED"
 UNPRICED_CURRENCY = "UNPRICED"
 SUPPORTED_CURRENCIES = frozenset({"USD", "CNY"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_COST_Q6 = Decimal("0.000001")
+_COST_Q8 = Decimal("0.00000001")
 REASONING_MODEL_RE = re.compile(
     r"(?:^|[^a-z0-9])(reasoner|r1|qwq|o1|o3|o4-mini|thinking)(?:$|[^a-z0-9])"
 )
@@ -350,8 +356,12 @@ class RunContext:
     client: Any
     client_injected: bool = False
     on_progress: Callable[[dict[str, Any]], None] | None = None
+    approved: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
     abort: threading.Event = field(default_factory=threading.Event)
+    spent_by_currency: dict[str, Decimal] = field(default_factory=dict)
+    spent_tokens: int = 0
+    budget_exceeded: str | None = None
 
 
 class FixtureReplayer:
@@ -426,7 +436,7 @@ def _build_verify_config(
     ws_base = ws_judge.base_url.strip()
     judge_base = explicit_base or ws_base or DEFAULT_BASE_URLS.get(provider or "", "") or None
     if judge_base:
-        judge_base = ws_settings.validate_url(judge_base, "评委 base_url")
+        judge_base = _validate_endpoint_url(judge_base, "评委 base_url", provider=provider)
     raw_env = override_judge.get("api_key_env")
     judge_key_env = str(raw_env).strip() if isinstance(raw_env, str) and raw_env.strip() else None
     no_key = "api_key_env" in override_judge and override_judge["api_key_env"] is None
@@ -529,6 +539,7 @@ def load_teacher(project_dir: Path) -> TeacherConfig:
     provider, model, base_url, _ = _resolve_teacher_fields(
         override, spec_teacher, ws_cfg.distill_teacher
     )
+    base_url = _validate_endpoint_url(base_url, "教师 base_url", provider=provider)
     params = {**spec_teacher.get("params", {}), **(override.get("params") or {})}
     thinking = project.distill.thinking
     raw_pricing = project.distill.budget.pricing
@@ -618,7 +629,7 @@ def _prepare_run(
             hint="在 distill/tasks/seeds.jsonl 放种子",
         )
     _check_paid_approval(cfg, fixture, approve=opts.approve)
-    _check_budget(_plan_for(cfg, selected), cfg.budget)
+    _check_budget(_plan_for(cfg, selected), cfg.budget, approve=opts.approve)
     return cfg, fixture, selected, _load_prompt(project_dir)
 
 
@@ -626,19 +637,20 @@ def _run_impl(project_dir: Path, opts: RunOptions) -> dict[str, Any]:
     cfg, fixture, selected, prompt = _prepare_run(project_dir, opts)
     owned_client = opts.client is None
     http_client = _build_client(cfg) if owned_client else opts.client
+    ctx = RunContext(
+        project_dir=project_dir,
+        cfg=cfg,
+        prompt=prompt,
+        trace_path=_next_trace_path(project_dir),
+        fixture=fixture,
+        client=http_client,
+        client_injected=not owned_client,
+        on_progress=opts.on_progress,
+        approved=opts.approve,
+    )
+    started_at = _now()
+    started = time.monotonic()
     try:
-        ctx = RunContext(
-            project_dir=project_dir,
-            cfg=cfg,
-            prompt=prompt,
-            trace_path=_next_trace_path(project_dir),
-            fixture=fixture,
-            client=http_client,
-            client_injected=not owned_client,
-            on_progress=opts.on_progress,
-        )
-        started_at = _now()
-        started = time.monotonic()
         records = _execute(ctx, selected, opts.concurrency or cfg.concurrency)
     finally:
         if owned_client and hasattr(http_client, "close"):
@@ -656,6 +668,8 @@ def _run_impl(project_dir: Path, opts: RunOptions) -> dict[str, Any]:
         summary["samples"], summary["done"], summary["failed"], summary["cached"],
         summary["tokens_in"], summary["tokens_out"], cost_text, elapsed_ms,
     )
+    if ctx.budget_exceeded:
+        _raise_runtime_budget(ctx)
     _enforce_failure_rate(records)
     _enforce_quality(records, cfg)
     return summary
@@ -1317,9 +1331,92 @@ def _check_paid_approval(
         )
 
 
-def _check_budget(plan: DistillPlan, budget: BudgetConfig) -> None:
+def _to_decimal(value: Any) -> Decimal:
+    if isinstance(value, Decimal):
+        return value
+    if value is None or value == "" or isinstance(value, bool):
+        return Decimal("0")
+    try:
+        parsed = Decimal(str(value))
+    except InvalidOperation:
+        return Decimal("0")
+    return parsed if parsed.is_finite() else Decimal("0")
+
+
+def _format_decimal_cost(amount: Decimal) -> str:
+    text = format(amount.quantize(_COST_Q8), "f").rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _budget_exceeded_reason(ctx: RunContext) -> str | None:
+    if ctx.budget_exceeded is not None:
+        return ctx.budget_exceeded
+    if ctx.approved and ctx.cfg.budget.on_exceed == "ask":
+        return None
+    cap, cap_currency = _effective_budget_cap(ctx.cfg.budget)
+    if cap is not None and cap_currency is not None:
+        spent = ctx.spent_by_currency.get(cap_currency, Decimal("0"))
+        cap_d = _to_decimal(cap)
+        if spent > cap_d:
+            return (
+                f"实际花费 {_format_decimal_cost(spent)} {cap_currency} "
+                f"超过预算 {_format_decimal_cost(cap_d)} {cap_currency}"
+            )
+    if ctx.cfg.budget.tokens is not None and ctx.spent_tokens > ctx.cfg.budget.tokens:
+        return f"实际 token {ctx.spent_tokens} 超过预算 {ctx.cfg.budget.tokens}"
+    return None
+
+
+def _check_runtime_budget(ctx: RunContext) -> bool:
+    """检查实时预算；超限时置位 abort 并记录原因，返回 True 表示可继续。"""
+    with ctx.lock:
+        reason = _budget_exceeded_reason(ctx)
+        if reason is not None:
+            ctx.budget_exceeded = reason
+            ctx.abort.set()
+            return False
+        return True
+
+
+def _charge_usage(
+    ctx: RunContext,
+    tokens: int,
+    currency: str | None,
+    cost: Decimal,
+) -> bool:
+    """累加真实已计费 token 与分币种法币花费，并立即触发硬预算闸门。"""
+    with ctx.lock:
+        ctx.spent_tokens += max(0, tokens)
+        if isinstance(currency, str) and currency.strip():
+            cur = currency.strip().upper()
+            ctx.spent_by_currency[cur] = ctx.spent_by_currency.get(cur, Decimal("0")) + cost
+        reason = _budget_exceeded_reason(ctx)
+        if reason is not None:
+            ctx.budget_exceeded = reason
+            ctx.abort.set()
+            return False
+        return True
+
+
+def _raise_runtime_budget(ctx: RunContext) -> None:
+    suggestions = (
+        "建议：1) 减样本（调小 distill.tasks.limit）；"
+        "2) 换便宜教师（比较 distill plan 的单价）；"
+        "3) 降 max_tokens（teacher.yaml 的 params.max_tokens）"
+    )
+    raise FtwError(
+        f"{ctx.budget_exceeded}，已中止后续请求并保留已完成样本。{suggestions}",
+        code=EXIT_BUDGET,
+        hint="已完成的样本已缓存并写入 trace/report；放宽 distill.budget 后重跑可续跑",
+    )
+
+
+def _check_budget(
+    plan: DistillPlan, budget: BudgetConfig, *, approve: bool = False
+) -> None:
     """预算闸门：严禁跨币种比较/混算；超预算停（14）或转人工审批（6）。"""
     cap, cap_currency = _effective_budget_cap(budget)
+    override_allowed = approve and budget.on_exceed == "ask"
     if cap is not None and cap_currency is not None:
         mismatched = sorted(cur for cur in plan.costs_by_currency if cur != cap_currency)
         if mismatched:
@@ -1329,8 +1426,8 @@ def _check_budget(plan: DistillPlan, budget: BudgetConfig) -> None:
                 code=EXIT_CONFIG,
                 hint="改用 distill.budget.limit + currency 对齐预算币种，或调整教师/评委定价币种",
             )
-        spent = plan.costs_by_currency.get(cap_currency, 0.0)
-        if spent > cap:
+        spent = _to_decimal(plan.costs_by_currency.get(cap_currency, 0.0))
+        if spent > _to_decimal(cap) and not override_allowed:
             cost_text = format_cost_display(
                 plan.total_cost, plan.currency, plan.costs_by_currency
             )
@@ -1342,7 +1439,7 @@ def _check_budget(plan: DistillPlan, budget: BudgetConfig) -> None:
             + plan.judge_tokens_in_per_sample
             + plan.judge_tokens_out_per_sample
         )
-        if total_tokens > budget.tokens:
+        if total_tokens > budget.tokens and not override_allowed:
             _raise_budget(f"预估 token {total_tokens} 超过预算 {budget.tokens}", plan, budget)
 
 
@@ -1482,11 +1579,15 @@ def _estimate_judge_plan(
     if cfg.verify.judge_price_unverified or cfg.verify.judge_currency is None:
         label = f"judge:{cfg.verify.judge_provider or 'default'}"
         return j_in, j_out, {}, [label]
-    cost = round(
-        samples * (j_in * cfg.verify.judge_price_in + j_out * cfg.verify.judge_price_out)
-        / TOKENS_PER_MILLION,
-        6,
+    raw_cost = (
+        Decimal(samples)
+        * (
+            Decimal(j_in) * _to_decimal(cfg.verify.judge_price_in)
+            + Decimal(j_out) * _to_decimal(cfg.verify.judge_price_out)
+        )
+        / Decimal(TOKENS_PER_MILLION)
     )
+    cost = float(raw_cost.quantize(_COST_Q6))
     return j_in, j_out, {cfg.verify.judge_currency: cost}, []
 
 
@@ -1512,10 +1613,15 @@ def _plan_currency_summary(
 def _build_plan(
     cfg: TeacherConfig, samples: int, tokens_in: int, tokens_out: int
 ) -> DistillPlan:
-    teacher_cost = round(
-        samples * (tokens_in * cfg.price_in + tokens_out * cfg.price_out) / TOKENS_PER_MILLION,
-        6,
-    )
+    teacher_cost_d = (
+        Decimal(samples)
+        * (
+            Decimal(tokens_in) * _to_decimal(cfg.price_in)
+            + Decimal(tokens_out) * _to_decimal(cfg.price_out)
+        )
+        / Decimal(TOKENS_PER_MILLION)
+    ).quantize(_COST_Q6)
+    teacher_cost = float(teacher_cost_d)
     t_costs: dict[str, float] = {}
     unpriced: list[str] = []
     if cfg.unpriced or cfg.currency is None:
@@ -1524,10 +1630,13 @@ def _build_plan(
         t_costs[cfg.currency] = teacher_cost
     j_in, j_out, j_costs, j_unpriced = _estimate_judge_plan(cfg, samples, tokens_in, tokens_out)
     unpriced.extend(j_unpriced)
-    total_costs: dict[str, float] = {}
+    total_dec: dict[str, Decimal] = {}
     for bucket in (t_costs, j_costs):
         for cur, amount in bucket.items():
-            total_costs[cur] = round(total_costs.get(cur, 0.0) + amount, 6)
+            total_dec[cur] = (total_dec.get(cur, Decimal("0")) + _to_decimal(amount)).quantize(
+                _COST_Q6
+            )
+    total_costs = {cur: float(val) for cur, val in total_dec.items()}
     currency, total_cost, warnings = _plan_currency_summary(cfg, total_costs)
     cap, _ = _effective_budget_cap(cfg.budget)
     has_budget = cfg.provider in LOCAL_PROVIDERS or cap is not None or cfg.budget.tokens is not None
@@ -1581,10 +1690,84 @@ def _should_trust_env(provider: str | None, base_url: str) -> bool:
     return True
 
 
+def _check_endpoint_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    label: str,
+    target: str,
+    *,
+    allow_loopback: bool,
+) -> None:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    if address.is_loopback:
+        if allow_loopback:
+            return
+        raise FtwError(
+            f"{label} 拒绝回环地址（仅 ollama/vllm 允许）：{target}",
+            code=EXIT_CONFIG,
+            hint="仅本地 provider（ollama/vllm）允许访问回环地址",
+        )
+    if (
+        address.is_link_local
+        or address.is_multicast
+        or address.is_unspecified
+        or address.is_private
+        or address.is_reserved
+    ):
+        raise FtwError(
+            f"{label} 拒绝私网/链路本地/组播/未指定/保留地址：{target}",
+            code=EXIT_CONFIG,
+            hint="请配置公开可访问的 http/https 端点，或使用 ollama/vllm 本地回环端点",
+        )
+
+
+def _validate_endpoint_url(url: str, label: str, *, provider: str | None) -> str:
+    """校验教师/评委端点 URL 与 SSRF 边界；仅 ollama/vllm 允许回环地址。"""
+    validated = ws_settings.validate_url(url, label)
+    if not validated:
+        return ""
+    host = (urlparse(validated).hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise FtwError(f"{label} 缺少主机名", code=EXIT_CONFIG)
+    allow_loopback = (provider or "").strip().lower() in LOCAL_PROVIDERS
+    if host == "localhost" or host.endswith(".localhost"):
+        if allow_loopback:
+            return validated
+        raise FtwError(
+            f"{label} 拒绝回环地址（仅 ollama/vllm 允许）：{host}",
+            code=EXIT_CONFIG,
+            hint="仅本地 provider（ollama/vllm）允许访问回环地址",
+        )
+    if host.endswith(".local"):
+        raise FtwError(f"{label} 拒绝链路本地/mDNS 地址：{host}", code=EXIT_CONFIG)
+    bare_host = host.split("%", 1)[0]
+    try:
+        address = ipaddress.ip_address(bare_host)
+    except ValueError:
+        pass
+    else:
+        _check_endpoint_ip(address, label, host, allow_loopback=allow_loopback)
+        return validated
+    try:
+        infos = socket.getaddrinfo(bare_host, None, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise FtwError(f"{label} 无法解析目标主机：{host}", code=EXIT_CONFIG) from exc
+    if not infos:
+        raise FtwError(f"{label} 无法解析目标主机：{host}", code=EXIT_CONFIG)
+    for info in infos:
+        raw_ip = str(info[4][0]).split("%", 1)[0]
+        try:
+            resolved = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise FtwError(f"{label} DNS 解析结果非法：{raw_ip}", code=EXIT_CONFIG) from exc
+        _check_endpoint_ip(resolved, label, host, allow_loopback=allow_loopback)
+    return validated
+
+
 def _build_client(cfg: TeacherConfig) -> Any:
     """建 HTTP 客户端；校验 URL、禁重定向、隔离代理环境。"""
     if cfg.base_url:
-        ws_settings.validate_url(cfg.base_url, "教师 base_url")
+        _validate_endpoint_url(cfg.base_url, "教师 base_url", provider=cfg.provider)
     try:
         import httpx
     except ImportError as exc:  # pragma: no cover - 环境缺依赖才走
@@ -1609,8 +1792,8 @@ def _request_headers(
         headers.update(headers_extra)
     has_auth = any(key.lower() in {"authorization", "x-api-key"} for key in headers)
     if use_teacher_auth and not has_auth:
-        teacher_key = _teacher_api_key(ctx.cfg)
-        if ctx.cfg.api_key_env or teacher_key:
+        teacher_key = _teacher_api_key(ctx.cfg).strip()
+        if teacher_key:
             headers["Authorization"] = f"Bearer {teacher_key}"
     return headers
 
@@ -1650,6 +1833,12 @@ def _classify_http_response(
     return HttpOutcome(body, None), None
 
 
+def _abort_error(ctx: RunContext) -> str:
+    if ctx.budget_exceeded:
+        return f"预算超限已中止：{ctx.budget_exceeded}"
+    return "教师限流已暂停，本次不再发请求"
+
+
 def _post_json(
     ctx: RunContext,
     payload: dict[str, Any],
@@ -1665,29 +1854,31 @@ def _post_json(
     headers = _request_headers(ctx, headers_extra, use_teacher_auth=use_teacher_auth)
     attempt = 0
     while True:
+        if ctx.abort.is_set():
+            return HttpOutcome(None, _abort_error(ctx))
         try:
             response = ctx.client.post(target, headers=headers, json=payload)
         except httpx.TimeoutException as exc:
             if attempt < MAX_RETRIES:
-                _sleep(RETRY_BACKOFF_S[attempt])
+                _wait_backoff(RETRY_BACKOFF_S[attempt], ctx.abort)
                 attempt += 1
                 continue
             return HttpOutcome(None, f"请求超时：{_scrub_error(ctx, str(exc))}")
         except httpx.HTTPError as exc:
             if attempt < MAX_RETRIES:
-                _sleep(RETRY_BACKOFF_S[attempt])
+                _wait_backoff(RETRY_BACKOFF_S[attempt], ctx.abort)
                 attempt += 1
                 continue
             return HttpOutcome(None, f"网络错误：{_scrub_error(ctx, str(exc))}")
         outcome, retry_wait = _classify_http_response(ctx, response, attempt)
         if outcome is not None:
             return outcome
-        _sleep(retry_wait or 0.0)
+        _wait_backoff(retry_wait or 0.0, ctx.abort)
         attempt += 1
 
 
 def _retry_after(response: Any) -> float:
-    """解析 Retry-After：支持秒数与 HTTP 日期。"""
+    """解析 Retry-After：支持秒数与 HTTP 日期（兼容无时区日期）。"""
     raw = response.headers.get("Retry-After")
     if not raw:
         return 0.0
@@ -1697,14 +1888,30 @@ def _retry_after(response: Any) -> float:
         pass
     try:
         when = parsedate_to_datetime(raw)
-    except (TypeError, ValueError):
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=UTC)
+        return max(0.0, (when - datetime.now(UTC)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
         return 0.0
-    return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
-def _sleep(seconds: float) -> None:
-    """退避等待。单独成函数是为了测试能替换它。"""
-    time.sleep(max(0.0, seconds))
+def _sleep(seconds: float, abort: threading.Event | None = None) -> None:
+    """退避等待；传入 abort 时可被中止事件立即唤醒（保留单参签名兼容测试替换）。"""
+    delay = max(0.0, seconds)
+    if abort is not None:
+        abort.wait(delay)
+        return
+    time.sleep(delay)
+
+
+_DEFAULT_SLEEP = _sleep
+
+
+def _wait_backoff(seconds: float, abort: threading.Event) -> None:
+    if _sleep is _DEFAULT_SLEEP:
+        _sleep(seconds, abort)
+        return
+    _sleep(seconds)
 
 
 def _anthropic_headers(cfg: TeacherConfig) -> dict[str, str]:
@@ -1875,10 +2082,23 @@ def _fetch_teacher(ctx: RunContext, input_text: str) -> TeacherOutcome:
 # --- 缓存 ----------------------------------------------------------------------
 
 
-def _cache_key(input_text: str, cfg: TeacherConfig, prompt_version: str) -> str:
-    """缓存键：输入 + prompt 版本 + 教师模型 + 采样参数（PRD US-DISTILL-003）。"""
+def _cache_key(input_text: str, cfg: TeacherConfig, prompt: PromptTemplate) -> str:
+    """缓存键：输入 + prompt 版本与正文 + 供应商 + 思考模式 + 教师模型 + 采样参数。"""
     params = json.dumps(cfg.params, sort_keys=True, ensure_ascii=False)
-    blob = f"{input_text}\n{prompt_version}\n{cfg.model}\n{params}"
+    blob = json.dumps(
+        {
+            "input": input_text,
+            "provider": cfg.provider,
+            "model": cfg.model,
+            "thinking_mode": cfg.thinking_mode,
+            "params": params,
+            "prompt_version": prompt.version,
+            "prompt_system": prompt.system,
+            "prompt_template": prompt.template,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
@@ -1903,8 +2123,25 @@ def _read_cache(ctx: RunContext, key: str) -> dict[str, Any] | None:
 def _write_cache(ctx: RunContext, key: str, payload: dict[str, Any]) -> None:
     path = ctx.project_dir / CACHE_DIR / f"{key}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, ensure_ascii=False, indent=2)
     with ctx.lock:
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{key[:8]}.", suffix=".tmp", dir=path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            tmp_path.unlink(missing_ok=True)
+            raise
+        try:
+            with handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 # --- 执行 ----------------------------------------------------------------------
@@ -1922,10 +2159,14 @@ def _record_progress(
         state["cached"] += 1
     state["tokens_in"] += int(record.get("tokens_in") or 0)
     state["tokens_out"] += int(record.get("tokens_out") or 0)
-    _add_cost_bucket(state["costs_by_currency"], record.get("currency"), record.get("cost"))
+    _add_decimal_bucket(state["costs_by_currency"], record.get("currency"), record.get("cost"))
     judge = record.get("judge")
     if isinstance(judge, dict):
-        _add_cost_bucket(state["costs_by_currency"], judge.get("currency"), judge.get("cost"))
+        _add_decimal_bucket(state["costs_by_currency"], judge.get("currency"), judge.get("cost"))
+    costs_out = {
+        cur: float(val.quantize(_COST_Q8))
+        for cur, val in state["costs_by_currency"].items()
+    }
     return {
         "done": state["done"],
         "failed": state["failed"],
@@ -1934,7 +2175,7 @@ def _record_progress(
         "total": state["total"],
         "tokens_in": state["tokens_in"],
         "tokens_out": state["tokens_out"],
-        "costs_by_currency": dict(state["costs_by_currency"]),
+        "costs_by_currency": costs_out,
         "last_id": record.get("id"),
         "last_status": record.get("status"),
     }
@@ -1954,7 +2195,7 @@ def _notify_progress(ctx: RunContext, snapshot: dict[str, Any]) -> bool:
 
 
 def _execute(ctx: RunContext, seeds: list[dict[str, Any]], workers: int) -> list[dict[str, Any]]:
-    """并发跑样本：按完成顺序追加写 trace，单条失败不拖垮整批。"""
+    """并发跑样本：按完成顺序追加写 trace，退出前等待在途线程安全收敛。"""
     records: list[dict[str, Any]] = []
     state: dict[str, Any] = {
         "done": 0,
@@ -1971,37 +2212,49 @@ def _execute(ctx: RunContext, seeds: list[dict[str, Any]], workers: int) -> list
     try:
         futures = [pool.submit(_process_seed, ctx, seed) for seed in seeds]
         for future in as_completed(futures):
-            record = future.result()
+            try:
+                record = future.result()
+            except CancelledError:
+                continue
             with ctx.lock:
                 _append_trace(ctx.trace_path, record)
                 snapshot = _record_progress(state, record)
             records.append(record)
+            if ctx.abort.is_set():
+                for pending in futures:
+                    pending.cancel()
             if not progress_disabled:
                 progress_disabled = _notify_progress(ctx, snapshot)
     finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+        pool.shutdown(wait=True, cancel_futures=True)
     return records
 
 
 def _process_seed(ctx: RunContext, seed: dict[str, Any]) -> dict[str, Any]:
-    """处理一条种子：命中缓存就不调教师，否则调教师并落缓存。"""
+    """处理一条种子：命中缓存就不调教师，否则先过预算闸门再调教师并落缓存。"""
     input_text = _seed_input(seed)
     if not input_text:
         return _failed_record(ctx, seed, "种子没有可用的输入字段")
-    key = _cache_key(input_text, ctx.cfg, ctx.prompt.version)
+    key = _cache_key(input_text, ctx.cfg, ctx.prompt)
     cached = _read_cache(ctx, key)
     if cached is not None:
         return _record_from_cache(ctx, seed, cached, input_text, key)
-    if ctx.abort.is_set():
-        # 限流暂停后不再发请求：命中缓存的照旧，省下的请求才是真省下。
-        return _failed_record(ctx, seed, "教师限流已暂停，本次不再发请求")
+    if not _check_runtime_budget(ctx) or ctx.abort.is_set():
+        return _failed_record(ctx, seed, _abort_error(ctx))
     outcome = _fetch_teacher(ctx, input_text)
     if outcome.response is None:
         return _failed_record(ctx, seed, outcome.error or "教师调用失败")
     record = _base_record(ctx, seed, input_text, outcome)
+    teacher_cost_d = _cost_decimal(ctx.cfg, outcome.response.tokens_in, outcome.response.tokens_out)
+    _charge_usage(
+        ctx,
+        outcome.response.tokens_in + outcome.response.tokens_out,
+        record["currency"],
+        teacher_cost_d,
+    )
     _write_cache(ctx, key, _cache_payload(ctx, key, input_text, record, with_eval=False))
-    _apply_verification(ctx, record, seed)
-    _write_cache(ctx, key, _cache_payload(ctx, key, input_text, record, with_eval=True))
+    if _apply_verification(ctx, record, seed):
+        _write_cache(ctx, key, _cache_payload(ctx, key, input_text, record, with_eval=True))
     return record
 
 
@@ -2118,7 +2371,8 @@ def _restore_cached_eval(
         else:
             record["judge"] = orig_judge
         return
-    _apply_verification(ctx, record, seed)
+    if not _apply_verification(ctx, record, seed):
+        return
     payload = _cache_payload(ctx, cache_key, str(record["input"]), record, True)
     if "cost" in cached:
         payload["cost"] = cached["cost"]
@@ -2196,24 +2450,44 @@ def _failed_record(ctx: RunContext, seed: dict[str, Any], error: str) -> dict[st
     }
 
 
+def _cost_decimal(cfg: TeacherConfig, tokens_in: int, tokens_out: int) -> Decimal:
+    raw = (
+        Decimal(tokens_in) * _to_decimal(cfg.price_in)
+        + Decimal(tokens_out) * _to_decimal(cfg.price_out)
+    ) / Decimal(TOKENS_PER_MILLION)
+    return raw.quantize(_COST_Q8)
+
+
 def _cost(cfg: TeacherConfig, tokens_in: int, tokens_out: int) -> float:
     """按单价表算钱；本地教师单价为 0。"""
-    raw = (tokens_in * cfg.price_in + tokens_out * cfg.price_out) / TOKENS_PER_MILLION
-    return round(raw, 8)
+    return float(_cost_decimal(cfg, tokens_in, tokens_out))
 
 
 # --- 质量闸门 ------------------------------------------------------------------
 
 
-def _apply_verification(ctx: RunContext, record: dict[str, Any], seed: dict[str, Any]) -> None:
-    """跑质量闸门：可执行校验 + 独立评委；失败不抛异常，只记 verdict。"""
+def _apply_verification(ctx: RunContext, record: dict[str, Any], seed: dict[str, Any]) -> bool:
+    """跑质量闸门：可执行校验 + 独立评委；若因预算/限流中止跳过评委则返回 False。"""
     verdict = "skip"
     evidence = ""
     judge: dict[str, Any] | None = None
     if ctx.cfg.verify.executable_enabled:
         verdict, evidence = _run_executable(ctx, seed, record)
     if ctx.cfg.verify.judge_enabled:
+        if not _check_runtime_budget(ctx) or ctx.abort.is_set():
+            record["verdict"] = verdict
+            record["evidence"] = evidence
+            record["judge"] = None
+            return False
         judge = _judge_trace(ctx, record)
+        j_in = int(judge.get("tokens_in") or 0)
+        j_out = int(judge.get("tokens_out") or 0)
+        _charge_usage(
+            ctx,
+            j_in + j_out,
+            judge.get("currency"),
+            _judge_cost_decimal(ctx.cfg.verify, j_in, j_out),
+        )
         score = float(judge.get("score") or 0.0)
         judged = "pass" if score >= ctx.cfg.verify.judge_threshold else "fail"
         if verdict != "fail":
@@ -2221,6 +2495,7 @@ def _apply_verification(ctx: RunContext, record: dict[str, Any], seed: dict[str,
     record["verdict"] = verdict
     record["evidence"] = evidence
     record["judge"] = judge
+    return True
 
 
 def _run_executable(
@@ -2256,8 +2531,8 @@ def _run_executable(
     except subprocess.TimeoutExpired:
         return ("fail", f"校验命令超时（{ctx.cfg.verify.executable_timeout_s}s）：{argv[0]}")
     except OSError as exc:
-        return ("fail", f"校验命令无法启动：{exc}")
-    evidence = (proc.stdout + proc.stderr).strip()[-EVIDENCE_TAIL_CHARS:]
+        return ("fail", f"校验命令无法启动：{_scrub_error(ctx, str(exc))}")
+    evidence = _scrub_error(ctx, (proc.stdout + proc.stderr).strip())[-EVIDENCE_TAIL_CHARS:]
     return ("pass" if proc.returncode == 0 else "fail", evidence)
 
 
@@ -2283,9 +2558,14 @@ def _verify_cwd(ctx: RunContext, raw: Any) -> Path | None:
 def _judge_http_client(
     ctx: RunContext, judge_provider: str | None, judge_base_url: str
 ) -> tuple[Any, bool]:
-    """教师与评委 trust_env 不同且非注入 client 时，建独立 Client 避免代理污染。"""
+    """校验评委端点 SSRF；trust_env 与教师不同且非注入 client 时建独立 Client。"""
+    effective_provider = judge_provider or (
+        ctx.cfg.provider if judge_base_url == ctx.cfg.base_url else None
+    )
+    if judge_base_url:
+        _validate_endpoint_url(judge_base_url, "评委 base_url", provider=effective_provider)
     teacher_trust = _should_trust_env(ctx.cfg.provider, ctx.cfg.base_url)
-    judge_trust = _should_trust_env(judge_provider, judge_base_url)
+    judge_trust = _should_trust_env(effective_provider, judge_base_url)
     if ctx.client_injected or teacher_trust == judge_trust:
         return ctx.client, False
     import httpx
@@ -2301,13 +2581,18 @@ def _judge_http_client(
     )
 
 
-def _judge_cost(verify: VerifyConfig, tokens_in: int, tokens_out: int) -> float:
+def _judge_cost_decimal(verify: VerifyConfig, tokens_in: int, tokens_out: int) -> Decimal:
     if verify.judge_price_unverified or verify.judge_currency is None:
-        return 0.0
+        return Decimal("0")
     raw = (
-        tokens_in * verify.judge_price_in + tokens_out * verify.judge_price_out
-    ) / TOKENS_PER_MILLION
-    return round(raw, 8)
+        Decimal(tokens_in) * _to_decimal(verify.judge_price_in)
+        + Decimal(tokens_out) * _to_decimal(verify.judge_price_out)
+    ) / Decimal(TOKENS_PER_MILLION)
+    return raw.quantize(_COST_Q8)
+
+
+def _judge_cost(verify: VerifyConfig, tokens_in: int, tokens_out: int) -> float:
+    return float(_judge_cost_decimal(verify, tokens_in, tokens_out))
 
 
 def _judge_result(
@@ -2358,7 +2643,7 @@ def _judge_anthropic(
         return _judge_result(
             ctx, {"score": 0.0, "reason": "评委调用失败：未配置 Anthropic 评委 base_url"}, 0, 0
         )
-    base = ws_settings.validate_url(base, "评委 base_url")
+    base = _validate_endpoint_url(base, "评委 base_url", provider=ANTHROPIC_PROVIDER)
     judge_cfg = _build_judge_cfg(ctx, ANTHROPIC_PROVIDER, base)
     judge_ctx = replace(
         ctx,
@@ -2401,7 +2686,9 @@ def _judge_trace(ctx: RunContext, record: dict[str, Any]) -> dict[str, Any]:
         return _judge_anthropic(ctx, system_prompt, user_prompt)
     effective_base = verify.judge_base_url or ctx.cfg.base_url
     if verify.judge_base_url:
-        effective_base = ws_settings.validate_url(verify.judge_base_url, "评委 base_url")
+        effective_base = _validate_endpoint_url(
+            verify.judge_base_url, "评委 base_url", provider=verify.judge_provider
+        )
     payload = {
         "model": verify.judge_model,
         "messages": [
@@ -2435,7 +2722,8 @@ def _judge_trace(ctx: RunContext, record: dict[str, Any]) -> dict[str, Any]:
 def _parse_judge(
     content: str, *, scrub_fn: Callable[[str], str] | None = None
 ) -> dict[str, Any]:
-    """评委输出是 JSON；解析不出来就记 0 分并先脱敏再说明，不猜。"""
+    """评委输出是 JSON；解析失败或分数非有限/越界 [0, 1] 时 fail-closed 记 0 分并脱敏。"""
+    cleaner = scrub_fn or ws_settings.scrub_secrets
     text = content.strip()
     start = text.find("{")
     end = text.rfind("}")
@@ -2445,14 +2733,20 @@ def _parse_judge(
         except json.JSONDecodeError:
             data = None
         if isinstance(data, dict):
+            raw_score = data.get("score", 0.0)
+            if isinstance(raw_score, bool):
+                return {"score": 0.0, "reason": cleaner(f"评委分数非法：{raw_score!r}")}
             try:
-                score = float(data.get("score", 0.0))
-            except (TypeError, ValueError):
-                score = 0.0
+                score = float(raw_score)
+            except (TypeError, ValueError, OverflowError):
+                return {"score": 0.0, "reason": cleaner(f"评委分数无法解析：{raw_score!r}")}
+            if not math.isfinite(score) or not (0.0 <= score <= 1.0):
+                return {
+                    "score": 0.0,
+                    "reason": cleaner(f"评委分数超出合法范围 [0, 1]：{raw_score!r}"),
+                }
             reason = str(data.get("reason") or "")
-            cleaner = scrub_fn or ws_settings.scrub_secrets
             return {"score": score, "reason": cleaner(reason)}
-    cleaner = scrub_fn or ws_settings.scrub_secrets
     return {"score": 0.0, "reason": f"评委输出无法解析：{_tail(cleaner(content))}"}
 
 
@@ -2476,27 +2770,34 @@ def _effective_include_reasoning(cfg: TeacherConfig) -> tuple[bool, str]:
     return _is_reasoning_teacher(cfg), "auto"
 
 
+def _add_decimal_bucket(target: dict[str, Decimal], currency: Any, amount: Any) -> None:
+    cur = currency.strip().upper() if isinstance(currency, str) else ""
+    if not cur:
+        return
+    target[cur] = target.get(cur, Decimal("0")) + _to_decimal(amount)
+
+
 def _add_cost_bucket(target: dict[str, float], currency: Any, amount: Any) -> None:
     cur = currency.strip().upper() if isinstance(currency, str) else ""
     if not cur:
         return
-    value = float(amount or 0.0)
-    target[cur] = round(target.get(cur, 0.0) + value, 8)
+    total = _to_decimal(target.get(cur, 0.0)) + _to_decimal(amount)
+    target[cur] = float(total.quantize(_COST_Q8))
 
 
 def _accumulate_record_costs(
     row: dict[str, Any],
-    teacher_costs: dict[str, float],
-    judge_costs: dict[str, float],
-    total_costs: dict[str, float],
+    teacher_costs: dict[str, Decimal],
+    judge_costs: dict[str, Decimal],
+    total_costs: dict[str, Decimal],
     unpriced: set[str],
 ) -> tuple[int, int, bool, bool]:
     has_unpriced = False
     judge_unverified = False
     row_cur = row.get("currency")
     if isinstance(row_cur, str) and row_cur.strip():
-        _add_cost_bucket(teacher_costs, row_cur, row.get("cost"))
-        _add_cost_bucket(total_costs, row_cur, row.get("cost"))
+        _add_decimal_bucket(teacher_costs, row_cur, row.get("cost"))
+        _add_decimal_bucket(total_costs, row_cur, row.get("cost"))
     elif row.get("unpriced") is True or (
         "currency" in row and row_cur is None and row.get("status") == "ok"
     ):
@@ -2513,18 +2814,18 @@ def _accumulate_record_costs(
             unpriced.add(f"judge:{judge.get('provider') or 'default'}")
         j_cur = judge.get("currency")
         if isinstance(j_cur, str) and j_cur.strip():
-            _add_cost_bucket(judge_costs, j_cur, judge.get("cost"))
-            _add_cost_bucket(total_costs, j_cur, judge.get("cost"))
+            _add_decimal_bucket(judge_costs, j_cur, judge.get("cost"))
+            _add_decimal_bucket(total_costs, j_cur, judge.get("cost"))
     return j_in, j_out, has_unpriced, judge_unverified
 
 
 def _aggregate_costs(
     records: list[dict[str, Any]], *, cfg: TeacherConfig | None = None
 ) -> dict[str, Any]:
-    """按币种分桶汇总教师与评委真实开销；currency=None 不造假桶。"""
-    teacher_costs: dict[str, float] = {}
-    judge_costs: dict[str, float] = {}
-    total_costs: dict[str, float] = {}
+    """按币种用 Decimal 分桶汇总教师与评委真实开销；currency=None 不造假桶。"""
+    teacher_dec: dict[str, Decimal] = {}
+    judge_dec: dict[str, Decimal] = {}
+    total_dec: dict[str, Decimal] = {}
     unpriced: set[str] = set()
     j_in_total = j_out_total = 0
     has_unpriced = bool(cfg and cfg.unpriced)
@@ -2536,12 +2837,15 @@ def _aggregate_costs(
         unpriced.add(f"judge:{cfg.verify.judge_provider or 'default'}")
     for row in records:
         ji, jo, hu, ju = _accumulate_record_costs(
-            row, teacher_costs, judge_costs, total_costs, unpriced
+            row, teacher_dec, judge_dec, total_dec, unpriced
         )
         j_in_total += ji
         j_out_total += jo
         has_unpriced = has_unpriced or hu
         judge_unverified = judge_unverified or ju
+    teacher_costs = {cur: float(val.quantize(_COST_Q8)) for cur, val in teacher_dec.items()}
+    judge_costs = {cur: float(val.quantize(_COST_Q8)) for cur, val in judge_dec.items()}
+    total_costs = {cur: float(val.quantize(_COST_Q8)) for cur, val in total_dec.items()}
     if len(total_costs) > 1:
         total, currency = None, MIXED_CURRENCY
     elif len(total_costs) == 1:
@@ -2883,10 +3187,6 @@ def _shingles(text: str) -> frozenset[str]:
     return frozenset(audit.shingles(text))
 
 
-def _jaccard(left: frozenset[str], right: frozenset[str]) -> float:
-    return audit.jaccard(left, right)
-
-
 def _is_duplicate_shingles(
     target: frozenset[str], accepted: list[frozenset[str]]
 ) -> bool:
@@ -2903,13 +3203,6 @@ def _is_duplicate_shingles(
         if audit.jaccard(target, other) >= DUPLICATE_THRESHOLD:
             return True
     return False
-
-
-def _is_duplicate(text: str, accepted: list[str]) -> bool:
-    """与已收样本是否近重复：字符 8-gram Jaccard ≥ 0.8（口径同 core/audit.py）。"""
-    if not text:
-        return False
-    return _is_duplicate_shingles(_shingles(text), [_shingles(other) for other in accepted])
 
 
 def _duplicate_rate(texts: list[str]) -> tuple[float, int]:
