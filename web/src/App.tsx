@@ -1,40 +1,50 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { AutoPipelineBar } from "./components/AutoPipelineBar";
-import { DataLabPanel } from "./components/DataLabPanel";
-import { DataReports } from "./components/DataReports";
-import { DevExportCard } from "./components/DevExportCard";
-import { DoctorPanel } from "./components/DoctorPanel";
-import { ExportDeployPanel } from "./components/ExportDeployPanel";
-import { FriendlyErrorBanner } from "./components/FriendlyErrorBanner";
-import { HomeView } from "./components/HomeView";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  CheckCircleIcon,
-  PlusIcon,
-  XCircleIcon,
-} from "./components/Icons";
-import { JobMonitorSection } from "./components/JobMonitorSection";
-import { ModelConfigPanel } from "./components/ModelConfigPanel";
+  JOB_POLL_INTERVAL_MS,
+  LOCAL_TARGET,
+  TOKEN_KEY,
+  UI_MODE_KEY,
+  applyDeepLinkSideEffects,
+  applyDocumentTheme,
+  assertNever,
+  isActiveJob,
+  quickActionForError,
+  readInitialMode,
+  readStoredTheme,
+  refreshMissingProjectForDeepLink,
+  safeStorageGet,
+  safeStorageSet,
+  scrollToElement,
+  type DeepLinkRefreshState,
+  type JobFilter,
+  type ManageModalState,
+  type ProjectModalState,
+  type ScopedJobTarget,
+  type TrainConflictState,
+} from "./app/appHelpers";
+import { EmptyState, TargetsNavCard, TopFeedback } from "./app/WorkspaceCards";
+import {
+  DeveloperWorkspaceView,
+  PlaygroundView,
+  SimpleWorkspaceView,
+  type WorkspaceSharedProps,
+} from "./app/WorkspaceView";
+import ChatView from "./components/ChatView";
+import { DoctorPanel } from "./components/DoctorPanel";
+import { HomeView } from "./components/HomeView";
 import { NewProjectModal } from "./components/NewProjectModal";
-import { PlaygroundPanel } from "./components/PlaygroundPanel";
-import { ProjectCodePage } from "./components/ProjectCodePage";
 import {
   ProjectManageModal,
   type ProjectManageTab,
 } from "./components/ProjectManageModal";
-import { PublicDatasetPanel } from "./components/PublicDatasetPanel";
-import { RecommendCard } from "./components/RecommendCard";
-import { Sidebar } from "./components/Sidebar";
 import { SettingsPanel } from "./components/SettingsPanel";
-import { SynthDataWizard } from "./components/SynthDataWizard";
+import { Sidebar } from "./components/Sidebar";
 import { TargetsPanel } from "./components/TargetsPanel";
 import { TopBar, type ActiveView, type UiMode } from "./components/TopBar";
-import ChatView from "./components/ChatView";
 import {
   ApiError,
   EXIT_CODE_CONCURRENT,
-  EXIT_CODE_LEAK,
   deployProject,
-  errorText,
   fetchDistill,
   fetchDistillTraces,
   fetchHealth,
@@ -54,320 +64,16 @@ import {
   type DistillTrace,
   type Health,
   type Job,
-  type JsonObject,
   type ProjectAction,
   type ProjectDeployResult,
   type ProjectDetail,
   type ProjectSummary,
-  type Spec,
   type Target,
 } from "./lib/api";
-import {
-  NATURAL_STEPS,
-  THEME_STORAGE_KEY,
-  detectUnpricedWarning,
-  jobStatusLabel,
-  nextTheme,
-  resolveDeepLinkAnchorId,
-  resolveTheme,
-  type ThemeMode,
-} from "./lib/domain_ui";
-import { formatDistillCost } from "./lib/format";
+import { jobStatusLabel, nextTheme, resolveTheme, type ThemeMode } from "./lib/domain_ui";
 import { validateDeepLink, type DeepLinkSpec } from "./lib/validation";
 
-type JobFilter = "all" | "running" | "succeeded" | "failed" | "other";
-
-type ProjectModalState =
-  | { open: false }
-  | { open: true; mode: "create" }
-  | { open: true; mode: "upload"; projectName: string };
-
-type ManageModalState =
-  | { open: false }
-  | { open: true; project: ProjectSummary | null; initialTab: ProjectManageTab };
-
-type TrainConflictState = {
-  detail: string;
-  hint: string | null;
-  action: ProjectAction;
-};
-
-type ScopedJobTarget = { project: string; jobId: string };
-
-type TopErrorActionOptions = {
-  latestJobId: string | null;
-  onNavigate: (next: ActiveView) => void;
-  onJumpToLogs?: (jobId: string) => void;
-  onJumpDataFix?: () => void;
-};
-
-type TopErrorActions = {
-  actionLabel?: string;
-  onAction?: () => void;
-  secondaryActionLabel?: string;
-  onSecondaryAction?: () => void;
-};
-
-const TOKEN_KEY = "ftflow.token";
-const UI_MODE_KEY = "ftflow.ui_mode";
-const LOCAL_TARGET = "local";
-const JOB_POLL_INTERVAL_MS = 5000;
-const DATA_AUDIT_ERROR_RE = /数据|leak|audit|split|重叠/i;
-
-/** 动作 id → 按钮文案：文案是展示层的事，动作集合由后端给。 */
-const ACTION_LABELS: Record<string, string> = {
-  "data.build": "构建数据",
-  train: "开始训练",
-  eval: "运行评测",
-  playground: "在线试聊",
-};
-
-const JOB_FILTER_OPTIONS: ReadonlyArray<readonly [JobFilter, string]> = [
-  ["all", "全部"],
-  ["running", "进行中"],
-  ["succeeded", "成功"],
-  ["failed", "失败"],
-  ["other", "其它"],
-];
-
-function assertNever(value: never): never {
-  throw new Error(`未处理的分支状态：${String(value)}`);
-}
-
-function scrollToElement(id: string): void {
-  if (typeof window === "undefined" || typeof document === "undefined") return;
-  window.requestAnimationFrame(() => {
-    document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-  });
-}
-
-function scrollToElementAfterPaint(id: string): () => void {
-  if (typeof window === "undefined" || typeof document === "undefined") return () => {};
-  let innerId: number | null = null;
-  let cancelled = false;
-  const outerId = window.requestAnimationFrame(() => {
-    if (cancelled) return;
-    innerId = window.requestAnimationFrame(() => {
-      if (cancelled) return;
-      document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-  });
-  return () => {
-    cancelled = true;
-    window.cancelAnimationFrame(outerId);
-    if (innerId !== null) window.cancelAnimationFrame(innerId);
-  };
-}
-
-type DeepLinkActionDeps = {
-  isSimple: boolean;
-  targetProject: string | null;
-  setSynthWizardOpen: (open: boolean) => void;
-  setPublicHubOpen: (open: boolean) => void;
-  setRecommendDetailsOpen: (open: boolean) => void;
-  setLogTarget: (target: ScopedJobTarget | null) => void;
-  setLogEpoch: (updater: (epoch: number) => number) => void;
-  setSeriesTarget: (target: ScopedJobTarget | null) => void;
-};
-
-function applyDeepLinkSideEffects(
-  link: DeepLinkSpec,
-  deps: DeepLinkActionDeps,
-): (() => void) | undefined {
-  const { subview, job_id: jobId } = link;
-  if (subview === "synth" && deps.targetProject) deps.setSynthWizardOpen(true);
-  else if (subview === "public_hub" && deps.targetProject) deps.setPublicHubOpen(true);
-  else if (subview === "recommend" && deps.targetProject) deps.setRecommendDetailsOpen(true);
-  else if (subview === "logs" && jobId && deps.targetProject) {
-    deps.setLogTarget({ project: deps.targetProject, jobId });
-    deps.setLogEpoch((epoch) => epoch + 1);
-  } else if (subview === "series" && jobId && deps.targetProject) {
-    deps.setSeriesTarget({ project: deps.targetProject, jobId });
-  }
-  const anchor = resolveDeepLinkAnchorId(link, deps.isSimple);
-  return anchor ? scrollToElementAfterPaint(anchor) : undefined;
-}
-
-type DeepLinkRefreshState = {
-  link: DeepLinkSpec | null;
-  attempted: boolean;
-  settled: boolean;
-};
-
-function refreshMissingProjectForDeepLink(opts: {
-  link: DeepLinkSpec;
-  targetProject: string;
-  token: string;
-  ref: { current: DeepLinkRefreshState };
-  onProjects: (nextProjects: ProjectSummary[]) => void;
-  onError: (caught: unknown) => void;
-  onClear: () => void;
-}): void {
-  if (opts.ref.current.link === opts.link) return;
-  const attempt: DeepLinkRefreshState = { link: opts.link, attempted: true, settled: false };
-  opts.ref.current = attempt;
-  void fetchProjects(opts.token)
-    .then((nextProjects) => {
-      if (opts.ref.current !== attempt || opts.ref.current.link !== opts.link) return;
-      attempt.settled = true;
-      opts.onProjects(nextProjects);
-      if (!nextProjects.some((entry) => entry.name === opts.targetProject)) {
-        opts.onError(`找不到目标工程：${opts.targetProject}`);
-        opts.onClear();
-      }
-    })
-    .catch((caught: unknown) => {
-      if (opts.ref.current !== attempt || opts.ref.current.link !== opts.link) return;
-      attempt.settled = true;
-      opts.onError(caught);
-      opts.onClear();
-    });
-}
-
-function findTargetJobId(rows: Job[]): string | null {
-  return rows.find((job) => job.status === "failed")?.id ?? rows.find(isActiveJob)?.id ?? null;
-}
-
-function isDataAuditError(err: unknown): boolean {
-  if (err instanceof ApiError) {
-    return err.code === EXIT_CODE_LEAK || DATA_AUDIT_ERROR_RE.test(`${err.detail} ${err.hint ?? ""}`);
-  }
-  return DATA_AUDIT_ERROR_RE.test(errorText(err));
-}
-
-function safeStorageGet(key: string): string | null {
-  try {
-    return window.localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function safeStorageSet(key: string, value: string): void {
-  try {
-    window.localStorage.setItem(key, value);
-  } catch {
-    // 忽略存储受限环境
-  }
-}
-
-function readInitialMode(): UiMode {
-  return safeStorageGet(UI_MODE_KEY) === "developer" ? "developer" : "simple";
-}
-
-function readStoredTheme(): string | null {
-  return safeStorageGet(THEME_STORAGE_KEY);
-}
-
-function applyDocumentTheme(theme: ThemeMode): void {
-  document.documentElement.dataset.theme = theme;
-  safeStorageSet(THEME_STORAGE_KEY, theme);
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) {
-    const bg = window.getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
-    if (bg) meta.setAttribute("content", bg);
-  }
-}
-
-function projectDisplayName(summary: ProjectSummary): string {
-  return summary.display_name || summary.name;
-}
-
-function quickActionForError(
-  err: unknown,
-  onNavigate: (next: ActiveView) => void,
-): { actionLabel?: string; onAction?: () => void } {
-  if (!(err instanceof ApiError)) return {};
-  if (err.status === 401 || err.status === 403 || err.code === 15) {
-    return { actionLabel: "前往设置中心", onAction: () => onNavigate("settings") };
-  }
-  if (err.code === 10) {
-    return { actionLabel: "前往环境体检", onAction: () => onNavigate("doctor") };
-  }
-  return {};
-}
-
-function resolveTopErrorActions(err: unknown, opts: TopErrorActionOptions): TopErrorActions {
-  const base = quickActionForError(err, opts.onNavigate);
-  const dataFix =
-    isDataAuditError(err) && opts.onJumpDataFix
-      ? { label: "前往数据修复", run: opts.onJumpDataFix }
-      : null;
-  const logJump =
-    opts.latestJobId && opts.onJumpToLogs
-      ? { label: "直达日志", run: () => opts.onJumpToLogs?.(opts.latestJobId ?? "") }
-      : null;
-  const fallback = dataFix ?? logJump;
-  if (base.actionLabel) {
-    return fallback
-      ? { ...base, secondaryActionLabel: fallback.label, onSecondaryAction: fallback.run }
-      : base;
-  }
-  if (dataFix) {
-    return logJump
-      ? {
-          actionLabel: dataFix.label,
-          onAction: dataFix.run,
-          secondaryActionLabel: logJump.label,
-          onSecondaryAction: logJump.run,
-        }
-      : { actionLabel: dataFix.label, onAction: dataFix.run };
-  }
-  return logJump ? { actionLabel: logJump.label, onAction: logJump.run } : {};
-}
-
-function formatTime(iso: string | null): string {
-  if (!iso) return "—";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  return date.toLocaleString("zh-CN", { hour12: false });
-}
-
-/** 指标里的数字：没有就显示破折号，不显示 0（0 会被误读成「没占显存」）。 */
-function formatNumber(value: number | null | undefined, digits: number): string {
-  if (value === null || value === undefined) return "—";
-  return value.toFixed(digits);
-}
-
-/** 秒 → 人看的时长。 */
-function formatDuration(seconds: number | null | undefined): string {
-  if (seconds === null || seconds === undefined) return "—";
-  if (seconds < 60) return `${Math.round(seconds)}s`;
-  const minutes = Math.floor(seconds / 60);
-  return `${minutes}m${Math.round(seconds % 60)}s`;
-}
-
-/** 管线步骤的参数原样展示：参数是 dict，键值对拼成一行即可。 */
-function paramsText(params: JsonObject | null): string {
-  if (!params) return "";
-  return Object.entries(params)
-    .map(([key, value]) => `${key}=${String(value)}`)
-    .join(" ");
-}
-
-function formatEfficiency(efficiency: Record<string, boolean | null> | null | undefined): string {
-  if (!efficiency) return "—";
-  const parts = Object.entries(efficiency)
-    .filter(([, value]) => value !== null)
-    .map(([key, value]) => `${key}=${value ? "开" : "关"}`);
-  return parts.length > 0 ? parts.join(" · ") : "默认";
-}
-
-function formatRuntime(spec: Spec | null): string {
-  const runtime = spec?.runtime;
-  if (!runtime) return "—";
-  const parts = [runtime.mode, runtime.engine, runtime.gpu ? `gpu:${runtime.gpu}` : null].filter(
-    (item): item is string => Boolean(item),
-  );
-  if (runtime.image) parts.push(runtime.image);
-  return parts.length > 0 ? parts.join(" · ") : "—";
-}
-
-function isActiveJob(job: Job): boolean {
-  return job.status === "running" || job.status === "queued" || job.status === "lost";
-}
-
-export default function App() {
+export function App() {
   const [token, setToken] = useState(() => safeStorageGet(TOKEN_KEY) ?? "");
   const [lastAuthStatus, setLastAuthStatus] = useState<number | null>(null);
   const [theme, setTheme] = useState<ThemeMode>(() =>
@@ -430,11 +136,11 @@ export default function App() {
   tokenRef.current = token;
   const refreshSeqRef = useRef(0);
   const pendingScrollCancelRef = useRef<(() => void) | null>(null);
-  const deepLinkRefreshRef = useRef<{
-    link: DeepLinkSpec | null;
-    attempted: boolean;
-    settled: boolean;
-  }>({ link: null, attempted: false, settled: false });
+  const deepLinkRefreshRef = useRef<DeepLinkRefreshState>({
+    link: null,
+    attempted: false,
+    settled: false,
+  });
 
   useEffect(() => {
     mountedRef.current = true;
@@ -448,7 +154,6 @@ export default function App() {
 
   const isSimple = uiMode === "simple";
   const showDevPanels = !isSimple || devToolsOpen;
-  const recommendTarget = deployPick === LOCAL_TARGET ? undefined : deployPick;
   const runningJobsCount = jobs.filter(
     (job) => job.status === "running" || job.status === "lost",
   ).length;
@@ -766,20 +471,9 @@ export default function App() {
     };
   }, [selected, token, traceSource, showDevPanels, recordError]);
 
-  const shownJobs = jobs.filter((job) => {
-    if (jobFilter === "all") return true;
-    if (jobFilter === "running") return isActiveJob(job);
-    if (jobFilter === "other") return job.status === "cancelled";
-    return job.status === jobFilter;
-  });
-
   const summary = projects.find((entry) => entry.name === selected) ?? null;
   const spec = detail?.name === selected ? (detail.spec ?? null) : null;
-  const step = spec?.training.steps[0] ?? null;
-  const pipeline = spec?.data.pipeline ?? [];
   const actions: ProjectAction[] = detail?.name === selected ? (detail.actions ?? []) : [];
-  const dataAction = actions.find((action) => action.id === "data.build") ?? null;
-  const trainAction = actions.find((action) => action.id === "train") ?? null;
 
   const reloadJobs = useCallback(
     async (name: string): Promise<void> => {
@@ -1202,1034 +896,150 @@ export default function App() {
     }
   }
 
-  function renderTargetsNavCard() {
-    const countText =
-      targets.length > 0 ? `已登记 ${targets.length} 台远端算力。` : "尚未登记远端算力。";
+  function renderTopFeedback() {
     return (
-      <section className="card">
-        <h3>算力与云卡</h3>
-        <p className="muted small">
-          {countText}SSH 解析、免密引导、主机指纹确认与远端 agent 管理已独立为专门视图。
-        </p>
-        <div className="row-actions">
-          <button type="button" onClick={() => setView("targets")}>
-            去算力与云卡配置
-          </button>
-        </div>
-      </section>
-    );
-  }
-
-  function renderTargetPicker() {
-    if (targets.length === 0) return null;
-    return (
-      <div className="chips" role="group" aria-label="选择运行目标">
-        <button
-          className={`chip ${deployPick === LOCAL_TARGET ? "active" : ""}`}
-          onClick={() => setDeployPick(LOCAL_TARGET)}
-        >
-          本机
-        </button>
-        {targets.map((target) => (
-          <button
-            key={target.alias}
-            className={`chip ${deployPick === target.alias ? "active" : ""}`}
-            onClick={() => setDeployPick(target.alias)}
-          >
-            {target.alias}
-          </button>
-        ))}
-      </div>
-    );
-  }
-
-  function renderDeployFeedback() {
-    if (!deployResult) return null;
-    if (!deployResult.accepted) {
-      return (
-        <div className="notice error">
-          <p className="small">
-            预检未过（{deployResult.status}）：{deployResult.detail}
-          </p>
-          <ul className="errors">
-            {deployResult.checks.map((check) => (
-              <li key={check.code}>
-                <span className="mono">{check.code}</span>{" "}
-                {check.ok === false ? (
-                      <XCircleIcon size={14} className="check-icon-bad" />
-                    ) : check.ok === true ? (
-                      <CheckCircleIcon size={14} className="check-icon-ok" />
-                    ) : (
-                      "—"
-                    )}{" "}
-                    {check.message}
-              </li>
-            ))}
-          </ul>
-        </div>
-      );
-    }
-    return (
-      <p className="banner">
-        已派发任务 {deployResult.jobId}
-        {deployResult.replayed ? "（同键重放）" : ""}；进度见任务列表。
-        {!isSimple && deployResult.cli ? ` 等价 CLI：${deployResult.cli}` : ""}
-      </p>
-    );
-  }
-
-  function renderBasicInfoCard(activeSummary: ProjectSummary) {
-    return (
-      <section className="card">
-        <h3>基本信息</h3>
-        <dl className="kv">
-          <dt>模型</dt>
-          <dd className="mono">{spec?.model.id || "—"}</dd>
-          <dt>训练</dt>
-          <dd>
-            {step ? `${step.task} / ${step.method}${step.precision ? ` / ${step.precision}` : ""}` : "—"}
-          </dd>
-          <dt>后端</dt>
-          <dd className="mono">{step?.backend ?? "—"}</dd>
-          <dt>LoRA</dt>
-          <dd className="mono">
-            {step?.lora
-              ? `rank=${step.lora.rank} · alpha=${step.lora.alpha} · ${step.lora.target_modules}`
-              : "—"}
-          </dd>
-          <dt>效率开关</dt>
-          <dd className="mono">{formatEfficiency(spec?.training.efficiency)}</dd>
-          <dt>目标硬件</dt>
-          <dd className="mono">{spec?.training.target ?? "本机"}</dd>
-          <dt>运行环境</dt>
-          <dd className="mono">{formatRuntime(spec)}</dd>
-          <dt>版本</dt>
-          <dd className="mono">{activeSummary.version ?? "—"}</dd>
-          <dt>目标</dt>
-          <dd>{activeSummary.goal ?? "—"}</dd>
-          <dt>apiVersion</dt>
-          <dd className="mono">{spec?.apiVersion || "—"}</dd>
-        </dl>
-      </section>
-    );
-  }
-
-  function renderPipelineCard() {
-    return (
-      <section className="card">
-        <h3>数据管线</h3>
-        {pipeline.length === 0 ? (
-          <p className="muted">未配置管线。</p>
-        ) : (
-          <div className="chips">
-            {pipeline.map((item) => (
-              <span className="chip" key={item.id}>
-                {item.id}
-                {paramsText(item.params) ? (
-                  <span className="muted"> · {paramsText(item.params)}</span>
-                ) : null}
-              </span>
-            ))}
-          </div>
-        )}
-      </section>
-    );
-  }
-
-  function renderDistillCard(projectName: string) {
-    const planWarning = distillPlan
-      ? detectUnpricedWarning(distillPlan)
-      : distill
-        ? detectUnpricedWarning({
-            unpriced: distill.hasUnpriced,
-            judgePriceUnverified: distill.judgePriceUnverified,
-            unpricedCurrencies: distill.unpricedCurrencies,
-            warnings: distill.warnings,
-          })
-        : null;
-    return (
-      <section className="card">
-        <h3>蒸馏</h3>
-        {!distill ? (
-          <p className="muted">读取中…</p>
-        ) : (
-          <>
-            <p className="muted">
-              样本 {distill.samples} · 完成 {distill.done} · 失败 {distill.failed} · 缓存{" "}
-              {distill.cached} · 截断 {distill.truncated} · 花费{" "}
-              {formatDistillCost(distill.spend, distill.currency, distill.costsByCurrency)}
-              {distill.traceFile ? ` · ${distill.traceFile}` : ""}
-            </p>
-            <div className="actions">
-              <div className="action">
-                <button onClick={() => void estimateDistill()} disabled={distillBusy}>
-                  预估成本
-                </button>
-                <code className="cli">ftflow distill plan {projectName}</code>
-              </div>
-              <div className="action">
-                <button onClick={() => void runDistill()} disabled={distillBusy}>
-                  开始合成
-                </button>
-                <code className="cli">ftflow distill run {projectName}</code>
-              </div>
-            </div>
-            {distillPlan ? (
-              <p className="banner">
-                预计 {distillPlan.samples} 条：输入 {distillPlan.tokensIn} / 输出{" "}
-                {distillPlan.tokensOut} token，合计{" "}
-                {formatDistillCost(
-                  distillPlan.totalCost,
-                  distillPlan.currency,
-                  distillPlan.costsByCurrency,
-                )}
-                {distillPlan.assumptions.length > 0
-                  ? `（${distillPlan.assumptions.join("；")}）`
-                  : ""}
-              </p>
-            ) : null}
-            {planWarning ? (
-              <p className="banner" role="status">
-                {planWarning}
-              </p>
-            ) : null}
-            <div className="chips">
-              {["", "raw", "summary", "none"].map((source) => (
-                <button
-                  key={source || "all"}
-                  className={`chip ${traceSource === source ? "active" : ""}`}
-                  onClick={() => setTraceSource(source)}
-                >
-                  {source || "全部"}
-                </button>
-              ))}
-            </div>
-            {distillTraces.length === 0 ? (
-              <p className="muted">还没有 trace；跑一次合成后会出现在这里。</p>
-            ) : (
-              <div className="table-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>状态</th>
-                      <th>来源</th>
-                      <th>输入</th>
-                      <th>token 入/出</th>
-                      <th>耗时</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {distillTraces.map((row) => (
-                      <tr key={row.id}>
-                        <td>{row.status}</td>
-                        <td className="mono">{row.traceSource}</td>
-                        <td className="trace-input">{row.input}</td>
-                        <td className="mono">
-                          {row.tokensIn}/{row.tokensOut}
-                        </td>
-                        <td className="mono">{formatDuration(row.elapsedMs / 1000)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </>
-        )}
-      </section>
-    );
-  }
-
-  function renderSpecValidationCard() {
-    return (
-      <section className="card">
-        <h3>Spec 校验</h3>
-        {!detail || detail.name !== selected ? (
-          <p className="muted">读取中…</p>
-        ) : detail.valid ? (
-          <p style={{ color: "var(--ok)", margin: 0 }}>通过</p>
-        ) : (
-          <ul className="errors">
-            {detail.errors.map((item) => (
-              <li key={`${item.loc}:${item.message}`}>
-                <span className="mono">{item.loc}</span> — {item.message}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-    );
-  }
-
-  function renderJobConfirmRow(job: Job, compact: boolean) {
-    return (
-      <tr className="inline-confirm-row">
-        <td colSpan={compact ? 7 : 10}>
-          <div className="inline-confirm" role="alertdialog" aria-label={`确认停止任务 ${job.id}`}>
-            <span className="inline-confirm-text">
-              确认停止任务 <span className="mono">{job.id}</span>？会向进程组发 SIGTERM，宽限期后强杀。
-            </span>
-            <div className="inline-confirm-actions">
-              <button
-                type="button"
-                className="danger"
-                disabled={busy !== null}
-                onClick={() => void stopRunning(job)}
-              >
-                确认停止
-              </button>
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => setConfirmStopJobId(null)}
-              >
-                取消
-              </button>
-            </div>
-          </div>
-        </td>
-      </tr>
-    );
-  }
-
-  function renderJobRow(projectName: string, job: Job, compact: boolean) {
-    const canStop = job.status === "running" || job.status === "queued";
-    const isConfirming = canStop && confirmStopJobId === job.id;
-    return (
-      <Fragment key={job.id}>
-        <tr>
-          <td className="mono">{formatTime(job.created_at)}</td>
-          <td className="mono">{ACTION_LABELS[job.kind] ?? job.kind}</td>
-          <td>
-            <span className={`pill ${job.status}`}>{jobStatusLabel(job.status)}</span>
-          </td>
-          <td className="mono">{job.metrics?.steps ?? "—"}</td>
-          <td className="mono">{formatNumber(job.metrics?.loss, 4)}</td>
-          {!compact ? <td className="mono">{job.metrics?.vram_mib ?? "—"}</td> : null}
-          <td className="mono">{formatDuration(job.metrics?.eta_s)}</td>
-          {!compact ? <td className="mono">{job.exit_code ?? "—"}</td> : null}
-          {!compact ? (
-            <td className="mono" title={job.command}>
-              {job.command.length > 72 ? `${job.command.slice(0, 72)}…` : job.command}
-            </td>
-          ) : null}
-          <td>
-            <div className="row-actions">
-              {canStop ? (
-                <button
-                  type="button"
-                  aria-expanded={isConfirming}
-                  disabled={busy !== null || isConfirming}
-                  onClick={() => setConfirmStopJobId(job.id)}
-                >
-                  停止
-                </button>
-              ) : null}
-              <button type="button" onClick={() => openLog(job)}>看日志</button>
-              <button type="button" onClick={() => showSeries(projectName, job)}>
-                看曲线
-              </button>
-            </div>
-          </td>
-        </tr>
-        {isConfirming ? renderJobConfirmRow(job, compact) : null}
-      </Fragment>
-    );
-  }
-
-  function renderJobsCard(projectName: string, compact: boolean) {
-    return (
-      <section className="card">
-        <h3>{compact ? `运行监控（${jobs.length} 条记录）` : `任务（${jobs.length} 条）`}</h3>
-        {jobs.length > 0 ? (
-          <div className="chips" role="group" aria-label="按状态过滤任务">
-            {JOB_FILTER_OPTIONS.map(([key, label]) => (
-              <button
-                key={key}
-                className={`chip ${jobFilter === key ? "active" : ""}`}
-                onClick={() => setJobFilter(key)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        ) : null}
-        {jobs.length === 0 ? (
-          <p className="muted">
-            {compact
-              ? "还没有运行记录。点击上方「构建数据」或「开始训练」即可看到实时进度。"
-              : `还没有任务。\`ftflow run ${projectName}\` 后会出现在这里。`}
-          </p>
-        ) : (
-          <div className="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>时间</th>
-                  <th>类型</th>
-                  <th>状态</th>
-                  <th>步数</th>
-                  <th>loss</th>
-                  {!compact ? <th>显存(MiB)</th> : null}
-                  <th>剩余时间</th>
-                  {!compact ? <th>退出码</th> : null}
-                  {!compact ? <th>命令</th> : null}
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>{shownJobs.map((job) => renderJobRow(projectName, job, compact))}</tbody>
-            </table>
-          </div>
-        )}
-      </section>
-    );
-  }
-
-  function renderAutoPipelineSection(projectName: string) {
-    return (
-      <AutoPipelineBar
-        projectName={projectName}
-        token={token}
-        deployPick={deployPick}
-        disabled={busy !== null || deployBusy || stoppingPlayground}
-        onPipelineActiveChange={setPipelineActive}
-        onJobCreated={handlePipelineJobCreated}
-        onDataOrConfigChanged={handleDataOrConfigChanged}
-        onStopPlaygroundAndRetry={handleStopPlaygroundAndRetryPipeline}
-        onOpenLogs={handleJumpToJobLogs}
-        onJumpDataFix={handleJumpToDataFix}
-        onError={handleChildAuthError}
-      />
-    );
-  }
-
-  function renderJobMonitorSection(projectName: string, simpleMode: boolean) {
-    const activeSeriesJobId =
-      seriesTarget && seriesTarget.project === projectName ? seriesTarget.jobId : null;
-    const activeLogJobId =
-      logTarget && logTarget.project === projectName ? logTarget.jobId : null;
-    return (
-      <div id="job-monitor-section">
-        <JobMonitorSection
-          projectName={projectName}
-          token={token}
-          jobs={jobs}
-          selectedJobId={activeSeriesJobId}
-          logTargetJobId={activeLogJobId}
-          logEpoch={logEpoch}
-          onSelectJob={handleSelectSeriesJob}
-          onOpenLog={handleOpenLog}
-          onCloseLog={handleLogClose}
-          onLogDone={handleLogDone}
-          onLogError={handleLogError}
-          onLogNote={handleLogNote}
-          onRerunStarted={handleRerunStarted}
-          onError={handleChildAuthError}
-          simpleMode={simpleMode}
-        />
-      </div>
-    );
-  }
-
-  function renderTrainConflictBanner() {
-    if (!trainConflict) return null;
-    return (
-      <div className="notice error">
-        <p className="small">
-          <strong>显存或工程正被占用（码 17）：</strong>
-          {trainConflict.detail}
-        </p>
-        <p className="small muted">
-          {trainConflict.hint ??
-            "如果当前正在运行在线试聊（Playground），请点击下方按钮显式停止试聊释放显存后再启动训练。"}
-        </p>
-        <div className="row-actions">
-          <button
-            type="button"
-            className="primary-btn"
-            disabled={stoppingPlayground || busy !== null || pipelineActive}
-            onClick={() => void handleStopPlaygroundAndRetryTrain()}
-          >
-            {stoppingPlayground ? "正在停止试聊…" : "停止在线试聊并重试训练"}
-          </button>
-          <button
-            type="button"
-            disabled={stoppingPlayground}
-            onClick={() => setTrainConflict(null)}
-          >
-            关闭提示
-          </button>
-        </div>
-      </div>
-    );
-  }
-
-  function renderExportStepCard(projectName: string, simpleMode: boolean) {
-    return (
-      <ExportDeployPanel
-        name={projectName}
-        token={token}
-        simpleMode={simpleMode}
-        onExportJobStarted={handleExportJobStarted}
-        onOpenLog={handleOpenLog}
-        onAuthError={handleChildAuthError}
+      <TopFeedback
+        view={view}
+        selected={selected}
+        jobs={jobs}
+        error={error}
+        notice={notice}
+        onNavigate={setView}
+        onJumpToLogs={selected ? handleJumpToJobLogs : undefined}
+        onJumpDataFix={selected ? handleJumpToDataFix : undefined}
+        onDismissError={() => setError(null)}
       />
     );
   }
 
   function renderEmptyState() {
     return (
-      <>
-        <div className="empty empty-cta">
-          <h2 className="empty-title">
-            {projects.length === 0 ? "开始你的第一个模型微调任务" : "请选择一个微调工程"}
-          </h2>
-          <p className="muted">
-            {projects.length === 0
-              ? "无需命令行：准备本地数据 → 选型推荐配置 → 启动训练与监控 → 评测验证与导出使用。"
-              : "从左侧选择一个已有工程，或点击下方新建一个微调任务。"}
-          </p>
-          <div className="row-actions empty-actions">
-            <button
-              type="button"
-              className="primary-btn cta-btn"
-              onClick={() => openNewProjectModal()}
-            >
-              <PlusIcon size={14} />
-              <span>新建微调任务</span>
-            </button>
-            <button type="button" onClick={() => setView("chat")}>
-              进入 AI 助手
-            </button>
-            <button type="button" onClick={() => setView("home")}>
-              返回首页试用示例
-            </button>
-          </div>
-          {!isSimple ? (
-            <p className="banner">
-              开发者模式等价 CLI：<code className="cli">ftflow new &lt;name&gt;</code>
-            </p>
-          ) : null}
-        </div>
-        {isSimple ? (
-          <details
-            className="card dev-tools"
-            open={devToolsOpen}
-            onToggle={(event) => setDevToolsOpen(event.currentTarget.open)}
-          >
-            <summary className="dev-tools-summary">开发者工具（远程服务器配置）</summary>
-            {devToolsOpen ? (
-              <div className="dev-tools-body">
-                <p className="muted small">
-                  {targets.length > 0
-                    ? `已登记 ${targets.length} 台远端算力。`
-                    : "尚未登记远端算力。"}{" "}
-                  SSH 解析、免密引导、指纹确认与远端 agent 管理已迁移至独立视图。
-                </p>
-                <div className="row-actions">
-                  <button type="button" onClick={() => setView("targets")}>
-                    去算力与云卡配置
-                  </button>
-                </div>
-              </div>
-            ) : null}
-          </details>
-        ) : null}
-      </>
-    );
-  }
-
-  function renderTopFeedback() {
-    const latestJobId = view === "workspace" && selected ? findTargetJobId(jobs) : null;
-    const errActions = resolveTopErrorActions(error, {
-      latestJobId,
-      onNavigate: setView,
-      onJumpToLogs: selected ? handleJumpToJobLogs : undefined,
-      onJumpDataFix: selected ? handleJumpToDataFix : undefined,
-    });
-    return (
-      <>
-        {error !== null ? (
-          <FriendlyErrorBanner
-            error={error}
-            className="error-toast"
-            actionLabel={errActions.actionLabel}
-            onAction={errActions.onAction}
-            secondaryActionLabel={errActions.secondaryActionLabel}
-            onSecondaryAction={errActions.onSecondaryAction}
-            onDismiss={() => setError(null)}
-          />
-        ) : null}
-        {notice ? <p className="banner banner-ok">{notice}</p> : null}
-      </>
+      <EmptyState
+        projectCount={projects.length}
+        targetCount={targets.length}
+        isSimple={isSimple}
+        devToolsOpen={devToolsOpen}
+        onToggleDevTools={setDevToolsOpen}
+        onNewProject={openNewProjectModal}
+        onNavigate={setView}
+      />
     );
   }
 
   function renderWorkspaceView() {
-    const activeTitle = summary ? projectDisplayName(summary) : "";
-    const showInlineSlug = Boolean(
-      summary && !isSimple && summary.display_name && summary.display_name !== summary.name,
-    );
-
+    if (!summary) {
+      return (
+        <>
+          {renderTopFeedback()}
+          {!isSimple ? (
+            <TargetsNavCard
+              targetCount={targets.length}
+              onOpenTargets={() => setView("targets")}
+            />
+          ) : null}
+          {renderEmptyState()}
+        </>
+      );
+    }
+    const workspaceProps: WorkspaceSharedProps = {
+      summary,
+      selected,
+      detail,
+      spec,
+      actions,
+      token,
+      detailTick,
+      recommendRefreshKey,
+      busy,
+      pipelineActive,
+      healthRoot: health?.root ?? null,
+      distill: {
+        status: distill,
+        plan: distillPlan,
+        traces: distillTraces,
+        traceSource,
+        busy: distillBusy,
+        onEstimate: () => void estimateDistill(),
+        onRun: () => void runDistill(),
+        onTraceSourceChange: setTraceSource,
+      },
+      jobsState: {
+        jobs,
+        jobFilter,
+        confirmStopJobId,
+        seriesTarget,
+        logTarget,
+        logEpoch,
+        onFilterChange: setJobFilter,
+        onRequestStop: setConfirmStopJobId,
+        onConfirmStop: (job) => void stopRunning(job),
+        onCancelStop: () => setConfirmStopJobId(null),
+        onOpenJobLog: openLog,
+        onShowSeries: showSeries,
+        onSelectSeriesJob: handleSelectSeriesJob,
+        onOpenLogById: handleOpenLog,
+        onCloseLog: handleLogClose,
+        onLogDone: handleLogDone,
+        onLogError: handleLogError,
+        onLogNote: handleLogNote,
+        onRerunStarted: handleRerunStarted,
+      },
+      deployState: {
+        targets,
+        deployPick,
+        deployResult,
+        deployBusy,
+        trainConflict,
+        stoppingPlayground,
+        onSelectTarget: setDeployPick,
+        onDeploy: () => void handleDeploy(),
+        onStopPlaygroundAndRetryTrain: () => void handleStopPlaygroundAndRetryTrain(),
+        onDismissTrainConflict: () => setTrainConflict(null),
+        onStopPlaygroundAndRetryPipeline: handleStopPlaygroundAndRetryPipeline,
+      },
+      handlers: {
+        onOpenTargets: () => setView("targets"),
+        onOpenUploadData: openUploadDataModal,
+        onRunAction: (action) => void runAction(action),
+        onPipelineActiveChange: setPipelineActive,
+        onPipelineJobCreated: handlePipelineJobCreated,
+        onDataOrConfigChanged: handleDataOrConfigChanged,
+        onSpecChanged: () => setDetailTick((tick) => tick + 1),
+        onJumpToJobLogs: handleJumpToJobLogs,
+        onJumpDataFix: handleJumpToDataFix,
+        onEvalStarted: handleEvalStarted,
+        onExportJobStarted: handleExportJobStarted,
+        onPlaygroundStatusChange: handlePlaygroundStatusChange,
+        onChildAuthError: handleChildAuthError,
+        onChangeUiMode: updateUiMode,
+      },
+    };
     return (
       <>
         {renderTopFeedback()}
-
-        {!isSimple ? renderTargetsNavCard() : null}
-
-        {!summary ? (
-          renderEmptyState()
-        ) : isSimple ? (
-          <>
-            <div className="simple-header">
-              <div>
-                <h1>{activeTitle}</h1>
-                <p className="muted">
-                  模型 <span className="mono">{spec?.model.id || "—"}</span> · 方式{" "}
-                  <span>{step ? `${step.method}` : "—"}</span>
-                  {summary.goal ? ` · ${summary.goal}` : ""}
-                </p>
-              </div>
-              {targets.length > 0 ? (
-                <div className="simple-target-pick">
-                  <span className="muted small">运行设备</span>
-                  {renderTargetPicker()}
-                </div>
-              ) : null}
-            </div>
-
-            {renderAutoPipelineSection(summary.name)}
-
-            <nav className="stepper step-rail" aria-label="5 步微调主线">
-              {NATURAL_STEPS.map((item) => (
-                <a key={item.id} className="step-pill" href={`#step-${item.number}`}>
-                  <span className="step-num">{item.number}</span> {item.label}
-                </a>
-              ))}
-            </nav>
-
-            <div id="step-1" className="step-block">
-              <h2 className="step-title">第 1 步 · 准备数据</h2>
-              <section className="card">
-                <h3>准备与构建训练数据</h3>
-                <p className="muted">
-                  可直接拖入本地 Excel（.xlsx）/ CSV / JSON / JSONL 并指定提问列与回答列，再执行清洗、切分与防泄漏体检。
-                </p>
-                <div className="row-actions">
-                  <button
-                    type="button"
-                    onClick={() => openUploadDataModal(summary.name)}
-                    disabled={busy !== null}
-                  >
-                    拖拽上传新数据
-                  </button>
-                  {dataAction ? (
-                    <button
-                      type="button"
-                      className="primary-btn"
-                      onClick={() => void runAction(dataAction)}
-                      disabled={busy !== null || pipelineActive}
-                    >
-                      {busy === dataAction.id ? "启动中…" : "构建数据"}
-                    </button>
-                  ) : (
-                    <span className="muted">当前工程没有可用的构建动作。</span>
-                  )}
-                  {pipelineActive ? (
-                    <span className="muted small">自动流水线执行中，可在上方查看进度或取消</span>
-                  ) : null}
-                </div>
-              </section>
-              <DataReports
-                name={summary.name}
-                token={token}
-                tick={detailTick}
-                simpleMode={true}
-                view="data"
-                onAuthError={handleChildAuthError}
-              />
-              <DataLabPanel
-                name={summary.name}
-                token={token}
-                tick={detailTick}
-                simpleMode={true}
-                onDataChanged={handleDataOrConfigChanged}
-                onError={handleChildAuthError}
-              />
-              <section className="card">
-                <h3>AI 帮我造数据（两阶段合成工作台）</h3>
-                <p className="muted">
-                  没有现成 Excel 或需要补充推理样本时，可先生成或编辑种子，再预估成本、执行合成、逐条精修并打包入训。
-                </p>
-                <div className="row-actions">
-                  <button
-                    type="button"
-                    aria-expanded={synthWizardOpen}
-                    onClick={() => setSynthWizardOpen((open) => !open)}
-                  >
-                    {synthWizardOpen ? "收起合成工作台" : "展开合成工作台"}
-                  </button>
-                </div>
-                {synthWizardOpen ? (
-                  <div style={{ marginTop: "var(--space-4)" }}>
-                    <SynthDataWizard
-                      name={summary.name}
-                      token={token}
-                      tick={detailTick}
-                      simpleMode={true}
-                      onPackaged={handleDataOrConfigChanged}
-                      onOpenLog={handleOpenLog}
-                      onAuthError={handleChildAuthError}
-                    />
-                  </div>
-                ) : null}
-              </section>
-              <section className="card">
-                <h3>公开数据集检索与一键导入（ModelScope / HuggingFace）</h3>
-                <p className="muted">
-                  支持检索公开数据集、预览前 20 行与许可证自动审查，确认后快照备份并一键导入。
-                </p>
-                <div className="row-actions">
-                  <button
-                    type="button"
-                    aria-expanded={publicHubOpen}
-                    onClick={() => setPublicHubOpen((open) => !open)}
-                  >
-                    {publicHubOpen ? "收起公开数据集" : "展开公开数据集"}
-                  </button>
-                </div>
-                {publicHubOpen ? (
-                  <div style={{ marginTop: "var(--space-4)" }}>
-                    <PublicDatasetPanel
-                      name={summary.name}
-                      token={token}
-                      onDataChanged={handleDataOrConfigChanged}
-                      onAuthError={handleChildAuthError}
-                    />
-                  </div>
-                ) : null}
-              </section>
-            </div>
-
-            <div id="step-2" className="step-block">
-              <h2 className="step-title">第 2 步 · 选型配置</h2>
-              <ModelConfigPanel
-                name={summary.name}
-                token={token}
-                refreshKey={recommendRefreshKey}
-                projectSpec={spec}
-                target={recommendTarget}
-                simpleMode={true}
-                onConfigSaved={handleDataOrConfigChanged}
-                onOpenLog={handleOpenLog}
-                onError={handleChildAuthError}
-              />
-              <details
-                className="card"
-                open={recommendDetailsOpen}
-                onToggle={(event) => setRecommendDetailsOpen(event.currentTarget.open)}
-              >
-                <summary>高级：硬件原始推荐明细</summary>
-                {recommendDetailsOpen ? (
-                  <RecommendCard
-                    key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
-                    token={token}
-                    name={summary.name}
-                    target={recommendTarget}
-                    onApplied={handleDataOrConfigChanged}
-                  />
-                ) : null}
-              </details>
-            </div>
-
-            <div id="step-3" className="step-block">
-              <h2 className="step-title">第 3 步 · 训练监控</h2>
-              <section className="card">
-                <h3>启动微调</h3>
-                {targets.length > 0 ? (
-                  <div className="simple-inline-target">
-                    <span className="muted small">选择训练设备：</span>
-                    {renderTargetPicker()}
-                  </div>
-                ) : null}
-                <div className="row-actions">
-                  {deployPick === LOCAL_TARGET ? (
-                    trainAction ? (
-                      <button
-                        type="button"
-                        className="primary-btn"
-                        onClick={() => void runAction(trainAction)}
-                        disabled={busy !== null || pipelineActive}
-                      >
-                        {busy === trainAction.id ? "启动中…" : "一键开始训练"}
-                      </button>
-                    ) : (
-                      <span className="muted">当前工程没有可用的训练动作。</span>
-                    )
-                  ) : (
-                    <button
-                      type="button"
-                      className="primary-btn"
-                      onClick={() => void handleDeploy()}
-                      disabled={deployBusy || pipelineActive}
-                    >
-                      {deployBusy ? "派发中…" : `在 ${deployPick} 上开始训练`}
-                    </button>
-                  )}
-                  {pipelineActive ? (
-                    <span className="muted small">自动流水线执行中，可在上方查看进度或取消</span>
-                  ) : null}
-                </div>
-                {renderTrainConflictBanner()}
-                {renderDeployFeedback()}
-              </section>
-              {renderJobsCard(summary.name, true)}
-              {renderJobMonitorSection(summary.name, true)}
-            </div>
-
-            <div id="step-4" className="step-block">
-              <h2 className="step-title">第 4 步 · 评测验证</h2>
-              <DataReports
-                name={summary.name}
-                token={token}
-                tick={detailTick}
-                simpleMode={true}
-                view="eval"
-                onEvalStarted={handleEvalStarted}
-                onAuthError={handleChildAuthError}
-              />
-              <PlaygroundPanel
-                name={summary.name}
-                token={token}
-                simpleMode={true}
-                onStatusChange={handlePlaygroundStatusChange}
-                onOpenLog={handleOpenLog}
-                onAuthError={handleChildAuthError}
-              />
-            </div>
-
-            <div id="step-5" className="step-block">
-              <h2 className="step-title">第 5 步 · 导出使用</h2>
-              {renderExportStepCard(summary.name, true)}
-            </div>
-
-            <details
-              className="card dev-tools"
-              open={devToolsOpen}
-              onToggle={(event) => setDevToolsOpen(event.currentTarget.open)}
-            >
-              <summary className="dev-tools-summary">
-                开发者工具（工程代码 / 远程目标 / Spec 详情 / 蒸馏 / 等价 CLI 命令）
-              </summary>
-              {devToolsOpen ? (
-                <div className="dev-tools-body">
-                  <div className="row-actions">
-                    <button type="button" onClick={() => updateUiMode("developer")}>
-                      切换到完整开发者模式
-                    </button>
-                  </div>
-                  {actions.length > 0 ? (
-                    <section className="card">
-                      <h3>等价 CLI 命令</h3>
-                      <div className="actions">
-                        {actions.map((action) => (
-                          <div className="action" key={action.id}>
-                            <span className="muted">
-                              {ACTION_LABELS[action.id] ?? action.id}
-                            </span>
-                            <code className="cli">{action.cli}</code>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-                  ) : null}
-                  {renderBasicInfoCard(summary)}
-                  {renderSpecValidationCard()}
-                  {renderTargetsNavCard()}
-                  {renderPipelineCard()}
-                  {renderDistillCard(summary.name)}
-                  <DevExportCard
-                    name={summary.name}
-                    token={token}
-                    onAuthError={handleChildAuthError}
-                  />
-                  <ProjectCodePage
-                    token={token}
-                    name={summary.name}
-                    onSpecChanged={() => setDetailTick((tick) => tick + 1)}
-                  />
-                </div>
-              ) : null}
-            </details>
-          </>
+        {!isSimple ? (
+          <TargetsNavCard
+            targetCount={targets.length}
+            onOpenTargets={() => setView("targets")}
+          />
+        ) : null}
+        {isSimple ? (
+          <SimpleWorkspaceView
+            {...workspaceProps}
+            toggles={{
+              synthWizardOpen,
+              publicHubOpen,
+              recommendDetailsOpen,
+              devToolsOpen,
+              onToggleSynthWizard: () => setSynthWizardOpen((open) => !open),
+              onTogglePublicHub: () => setPublicHubOpen((open) => !open),
+              onToggleRecommendDetails: setRecommendDetailsOpen,
+              onToggleDevTools: setDevToolsOpen,
+            }}
+          />
         ) : (
-          <>
-            <h1>
-              {activeTitle}
-              {showInlineSlug ? (
-                <span className="project-slug-inline mono">{summary.name}</span>
-              ) : null}
-            </h1>
-            <p className="banner">
-              {health?.root ? `控制面根目录 ${health.root} · ` : ""}
-              启动/停止会创建真实任务；危险操作请先在 CLI 里确认参数
-            </p>
-
-            {renderBasicInfoCard(summary)}
-            {renderAutoPipelineSection(summary.name)}
-
-            {/* 选型推荐（11a + UX-05）：随目标切换同步按目标硬件计算。 */}
-            <div id="dev-model-config">
-              <ModelConfigPanel
-                name={summary.name}
-                token={token}
-                refreshKey={recommendRefreshKey}
-                projectSpec={spec}
-                target={recommendTarget}
-                simpleMode={false}
-                onConfigSaved={handleDataOrConfigChanged}
-                onOpenLog={handleOpenLog}
-                onError={handleChildAuthError}
-              />
-            </div>
-            <RecommendCard
-              key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
-              token={token}
-              name={summary.name}
-              target={recommendTarget}
-              onApplied={handleDataOrConfigChanged}
-            />
-
-            {/* 工程代码（11c）：文件树/受控编辑/漂移/再生成裁决；Spec 变了刷新详情。 */}
-            <div id="dev-code-section">
-              <ProjectCodePage
-                token={token}
-                name={summary.name}
-                onSpecChanged={() => setDetailTick((tick) => tick + 1)}
-              />
-            </div>
-
-            <section className="card">
-              <h3>操作</h3>
-              {actions.length === 0 ? (
-                <p className="muted">没有可用动作。</p>
-              ) : (
-                <div className="actions">
-                  <div className="action">
-                    <button
-                      type="button"
-                      onClick={() => openUploadDataModal(summary.name)}
-                      disabled={busy !== null}
-                    >
-                      拖拽上传新数据
-                    </button>
-                    <code className="cli">
-                      ftflow import {summary.name} --source &lt;file&gt;
-                    </code>
-                  </div>
-                  {actions.map((action) => (
-                    <div className="action" key={action.id}>
-                      <button
-                        onClick={() => void runAction(action)}
-                        disabled={
-                          busy !== null ||
-                          (pipelineActive &&
-                            (action.id === "data.build" || action.id === "train"))
-                        }
-                      >
-                        {ACTION_LABELS[action.id] ?? action.id}
-                      </button>
-                      <code className="cli">{action.cli}</code>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {renderTrainConflictBanner()}
-              <p className="banner">
-                命令预览即等价 CLI；写操作带 Idempotency-Key，重试不会多起一次。
-              </p>
-              {targets.length > 0 ? (
-                <>
-                  <h4>远端派发</h4>
-                  {renderTargetPicker()}
-                  {deployPick !== LOCAL_TARGET ? (
-                    <div className="action" style={{ marginTop: 8 }}>
-                      <button
-                        onClick={() => void handleDeploy()}
-                        disabled={deployBusy || pipelineActive}
-                      >
-                        {deployBusy ? "派发中…" : "派发训练"}
-                      </button>
-                      <code className="cli">
-                        ftflow train {summary.name} --target {deployPick}
-                      </code>
-                    </div>
-                  ) : null}
-                  {renderDeployFeedback()}
-                </>
-              ) : null}
-            </section>
-
-            {renderPipelineCard()}
-            <div id="dev-data-reports">
-              <DataReports
-                name={summary.name}
-                token={token}
-                tick={detailTick}
-                onEvalStarted={handleEvalStarted}
-                onAuthError={handleChildAuthError}
-              />
-            </div>
-            <PlaygroundPanel
-              name={summary.name}
-              token={token}
-              simpleMode={false}
-              onStatusChange={handlePlaygroundStatusChange}
-              onOpenLog={handleOpenLog}
-              onAuthError={handleChildAuthError}
-            />
-            <div id="dev-export-section">
-              {renderExportStepCard(summary.name, false)}
-            </div>
-            <DevExportCard
-              name={summary.name}
-              token={token}
-              onAuthError={handleChildAuthError}
-            />
-            {renderDistillCard(summary.name)}
-            {renderSpecValidationCard()}
-            {renderJobsCard(summary.name, false)}
-            {renderJobMonitorSection(summary.name, false)}
-          </>
+          <DeveloperWorkspaceView {...workspaceProps} />
         )}
-      </>
-    );
-  }
-
-  function renderPlaygroundView() {
-    if (!summary) return renderEmptyState();
-    return (
-      <>
-        <div className="simple-header">
-          <div>
-            <h1>在线对比试聊 · {projectDisplayName(summary)}</h1>
-            <p className="muted">
-              模型 <span className="mono">{spec?.model.id || "—"}</span>
-              {summary.goal ? ` · ${summary.goal}` : ""}
-            </p>
-          </div>
-          <button type="button" onClick={() => setView("workspace")}>
-            返回工程工作台
-          </button>
-        </div>
-        <PlaygroundPanel
-          name={summary.name}
-          token={token}
-          simpleMode={isSimple}
-          onStatusChange={handlePlaygroundStatusChange}
-          onOpenLog={handleOpenLog}
-          onAuthError={handleChildAuthError}
-        />
       </>
     );
   }
@@ -2260,7 +1070,20 @@ export default function App() {
       case "workspace":
         return renderWorkspaceView();
       case "playground":
-        return renderPlaygroundView();
+        return summary ? (
+          <PlaygroundView
+            summary={summary}
+            spec={spec}
+            token={token}
+            isSimple={isSimple}
+            onBackToWorkspace={() => setView("workspace")}
+            onStatusChange={handlePlaygroundStatusChange}
+            onOpenLog={handleOpenLog}
+            onAuthError={handleChildAuthError}
+          />
+        ) : (
+          renderEmptyState()
+        );
       case "targets":
         return (
           <>
@@ -2371,3 +1194,5 @@ export default function App() {
     </>
   );
 }
+
+export default App;
