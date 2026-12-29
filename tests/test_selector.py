@@ -133,23 +133,39 @@ def test_req_sel_004_old_card_gets_fp16() -> None:
     assert any("loss scaler" in m and "finetune-research §5.3" in m for m in messages(rec))
 
 
-def test_req_sel_005_grpo_unsupported_with_vram_reference() -> None:
-    """task=grpo → 「本版不支持」行 + GRPO 显存参考，不出推荐卡。"""
+def test_req_sel_005_grpo_supported_with_enhanced_vram_and_dapo_note() -> None:
+    """ADR-0035：task=grpo 产出增强显存推荐并附 R6（DAPO 默认 / 参考 / FP16 防失配）。"""
     rec = recommend(brief(task="grpo"), cuda_12g())
-    assert rec.choices == []
-    assert len(rec.unsupported) == 1
-    message = rec.unsupported[0].message
-    assert "本版不支持" in message
+    assert rec.unsupported == []
+    assert len(rec.choices) == 1
+    choice = rec.choices[0]
+    base_est = selector.vram_est_gb(selector.params_b_of(choice.model), choice.method)
+    assert choice.vram_est_gb > base_est
+    assert "×" in choice.formula and choice.formula.endswith("GB")
+    r6_notes = [note for note in rec.warnings if note.rule_id == "R6"]
+    assert len(r6_notes) == 1
+    message = r6_notes[0].message
+    assert "DAPO" in message
     assert "0.5B~4B" in message
     assert "num_generations=8" in message
-    assert "40~80 GB" in message
+    assert "FP16" in message
 
 
-def test_dpo_unsupported_without_grpo_reference() -> None:
-    """dpo 同样拒，但不带 GRPO 显存参考。"""
-    rec = recommend(brief(task="dpo"), cuda_12g())
-    assert rec.choices == []
-    assert "GRPO" not in rec.unsupported[0].message
+def test_dpo_supported_and_unknown_task_orpo_unsupported() -> None:
+    """ADR-0035：dpo 产出含 ref 显存增量的推荐卡；未知任务 orpo 返回 unsupported 且无 GRPO 提示。"""
+    dpo_rec = recommend(brief(task="dpo"), cuda_12g())
+    assert dpo_rec.unsupported == []
+    assert len(dpo_rec.choices) == 1
+    dpo_choice = dpo_rec.choices[0]
+    base_est = selector.vram_est_gb(selector.params_b_of(dpo_choice.model), dpo_choice.method)
+    assert dpo_choice.vram_est_gb > base_est
+    assert not [note for note in dpo_rec.warnings if note.rule_id == "R6"]
+
+    orpo_rec = recommend(brief(task="orpo"), cuda_12g())
+    assert orpo_rec.choices == []
+    assert len(orpo_rec.unsupported) == 1
+    assert "本版不支持" in orpo_rec.unsupported[0].message
+    assert "GRPO" not in orpo_rec.unsupported[0].message
 
 
 def test_every_output_carries_rule_id_and_formula() -> None:

@@ -64,7 +64,7 @@ class TaskSpec(Strict):
 
 class Source(Strict):
     id: str = Field(pattern=r"^[a-z][a-z0-9_]*$")
-    type: Literal["local", "hf", "s3", "http", "db"]
+    type: Literal["local", "hf", "modelscope", "s3", "http", "db"]
     path: str
 
 
@@ -183,6 +183,7 @@ class RuntimeSpec(Strict):
 class ModelSpec(Strict):
     id: str
     source: Literal["modelscope", "hf", "local", "http"] = "modelscope"
+    modality: Literal["text", "vision"] = "text"
 
 
 class LoraSpec(Strict):
@@ -206,14 +207,44 @@ class EfficiencySpec(Strict):
     offload_optimizer: bool | None = None
 
 
+class DpoStepConfig(Strict):
+    """DPO 偏好对齐步骤配置（ADR-0035）。"""
+
+    beta: float = Field(default=0.1, gt=0, allow_inf_nan=False)
+    loss_type: Literal["sigmoid", "hinge", "ipo", "kto_pair"] = "sigmoid"
+    ref_model: str | None = None
+
+
+class GrpoStepConfig(Strict):
+    """GRPO/DAPO 强化微调步骤配置（ADR-0035）。"""
+
+    loss_type: Literal["dapo", "grpo", "dr_grpo"] = "dapo"
+    num_generations: int = Field(default=8, ge=2, le=64)
+    beta: float = Field(default=0.04, ge=0, allow_inf_nan=False)
+    max_completion_length: int = Field(default=512, ge=32, le=16384)
+    fp8_rollout: bool = False
+    grader_path: str | None = None
+
+
 class TrainingStep(Strict):
     task: Literal["sft", "dpo", "grpo"] = "sft"
     method: Literal["full", "lora", "qlora"] = "qlora"
-    backend: Literal["llamafactory", "unsloth"] = "llamafactory"
+    backend: Literal["llamafactory", "unsloth_trl", "mlx", "unsloth"] = "llamafactory"
     # precision/lora 是 11a 选型器的写入目标（ADR-0015 增补）：缺省 = 未选型，
-    # 旧 YAML 零影响；生成器暂不消费（接线归下一批）。
+    # 旧 YAML 零影响；M5 增补 quant_scheme/dpo/grpo（ADR-0035）。
     precision: Literal["bf16", "fp16"] | None = None
+    quant_scheme: Literal["none", "nf4", "nvfp4", "mxfp4", "qat_int4"] = "none"
     lora: LoraSpec = Field(default_factory=LoraSpec)
+    dpo: DpoStepConfig | None = None
+    grpo: GrpoStepConfig | None = None
+
+
+class TrackingSpec(Strict):
+    """实验追踪透传配置：默认 none 保持生成配方零漂移。"""
+
+    provider: Literal["none", "swanlab", "trackio", "mlflow", "wandb"] = "none"
+    project: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    mode: Literal["local", "cloud"] = "local"
 
 
 class TrainingSpec(Strict):
@@ -224,6 +255,7 @@ class TrainingSpec(Strict):
     # target 记选型依据的目标机 alias，None = 本机。
     efficiency: EfficiencySpec = Field(default_factory=EfficiencySpec)
     target: str | None = None
+    tracking: TrackingSpec = Field(default_factory=TrackingSpec)
 
 
 class JudgeSpec(Strict):
@@ -280,10 +312,11 @@ ALLOWED_DATA_STEPS = (
     "split",
     "tokenize_preview",
 )
-# 首版只承诺 SFT/LoRA/QLoRA + 单机；GRPO/DPO 走 ADR 另立里程碑（PRD §5.3 #1）。
-SUPPORTED_TASKS = ("sft",)
-# 首版仅支持 llamafactory；unsloth 顺延 M8（AGENTS §1.1 / §5.3）。
-SUPPORTED_BACKENDS = ("llamafactory",)
+# M5 放开 SFT/DPO/GRPO 多阶段训练（ADR-0035）：最多 3 步且禁止对齐后回退 SFT。
+SUPPORTED_TASKS = ("sft", "dpo", "grpo")
+# M5 支持三大后端；旧写法 unsloth 暂留于 Literal 中以便校验期输出迁移提示。
+SUPPORTED_BACKENDS = ("llamafactory", "unsloth_trl", "mlx")
+MAX_TRAINING_STEPS = 3
 
 
 def _data_step_errors(project: Project) -> list[SpecError]:
@@ -303,44 +336,88 @@ def _data_step_errors(project: Project) -> list[SpecError]:
     return errors
 
 
-def _training_errors(project: Project) -> list[SpecError]:
-    """训练段的语义校验：单段、且任务在本版支持范围内。
+def _grader_path_error(index: int, grader_path: str | None) -> SpecError | None:
+    """校验 grpo.grader_path 为工程内安全相对路径（禁空、前导 /、\\、.. 与控制字符）。"""
+    if grader_path is None:
+        return None
+    loc = f"/training/steps/{index}/grpo/grader_path"
+    stripped = grader_path.strip()
+    if not stripped:
+        return SpecError(loc=loc, message="grader_path 不能为空或纯空白")
+    if (
+        any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in grader_path)
+        or stripped.startswith("/")
+        or "\\" in grader_path
+        or ".." in stripped.split("/")
+    ):
+        return SpecError(
+            loc=loc,
+            message="grader_path 必须是工程内安全相对路径（禁前导 /、\\、.. 与控制字符）",
+        )
+    return None
 
-    多段串联无法用 LLaMA-Factory 单段配方表达，与其让 plan 与产物各说各话，
-    不如在校验期直接报错（PRD §15：方法串联先做扎实单段，training.steps 预留）。
-    """
+
+def _training_step_errors(
+    index: int,
+    step: TrainingStep,
+    *,
+    seen_post_sft: bool,
+) -> list[SpecError]:
+    """单步训练配置的语义校验：顺序、后端、子配置对齐与 grader_path 安全。"""
     errors: list[SpecError] = []
-    if len(project.training.steps) > 1:
+    if seen_post_sft and step.task == "sft":
+        errors.append(
+            SpecError(
+                loc=f"/training/steps/{index}/task",
+                message="阶段顺序非法：出现 dpo/grpo 后不得再回到 sft",
+            )
+        )
+    if step.backend not in SUPPORTED_BACKENDS:
+        if step.backend == "unsloth":
+            message = "backend=unsloth 已统一为 unsloth_trl，请更新配置"
+        else:
+            message = (
+                f"不支持的 backend：{step.backend}"
+                f"（可用：{'/'.join(SUPPORTED_BACKENDS)}）"
+            )
+        errors.append(SpecError(loc=f"/training/steps/{index}/backend", message=message))
+    if step.dpo is not None and step.task != "dpo":
+        errors.append(
+            SpecError(
+                loc=f"/training/steps/{index}/dpo",
+                message=f"dpo 配置仅可用于 task=dpo，当前 task={step.task}",
+            )
+        )
+    if step.grpo is not None:
+        if step.task != "grpo":
+            errors.append(
+                SpecError(
+                    loc=f"/training/steps/{index}/grpo",
+                    message=f"grpo 配置仅可用于 task=grpo，当前 task={step.task}",
+                )
+            )
+        grader_err = _grader_path_error(index, step.grpo.grader_path)
+        if grader_err is not None:
+            errors.append(grader_err)
+    return errors
+
+
+def _training_errors(project: Project) -> list[SpecError]:
+    """训练段的语义校验：步数上限、阶段顺序护栏、后端白名单与子配置对齐。"""
+    errors: list[SpecError] = []
+    steps = project.training.steps
+    if len(steps) > MAX_TRAINING_STEPS:
         errors.append(
             SpecError(
                 loc="/training/steps",
-                message=(
-                    "本版本不支持多段串联训练：单段引擎配方无法表达多步"
-                    "（PRD §15：先做扎实单段，training.steps 预留）"
-                ),
+                message=f"训练阶段最多支持 {MAX_TRAINING_STEPS} 步，当前为 {len(steps)} 步",
             )
         )
-    for index, step in enumerate(project.training.steps):
-        if step.task not in SUPPORTED_TASKS:
-            errors.append(
-                SpecError(
-                    loc=f"/training/steps/{index}/task",
-                    message=(
-                        f"本版本只支持 task={'/'.join(SUPPORTED_TASKS)}："
-                        f"{step.task} 走 ADR 另立里程碑（PRD §5.3 #1）"
-                    ),
-                )
-            )
-        if step.backend not in SUPPORTED_BACKENDS:
-            errors.append(
-                SpecError(
-                    loc=f"/training/steps/{index}/backend",
-                    message=(
-                        f"首版仅支持 backend={'/'.join(SUPPORTED_BACKENDS)}："
-                        f"{step.backend} 归 M8 里程碑"
-                    ),
-                )
-            )
+    seen_post_sft = False
+    for index, step in enumerate(steps):
+        errors.extend(_training_step_errors(index, step, seen_post_sft=seen_post_sft))
+        if step.task in ("dpo", "grpo"):
+            seen_post_sft = True
     return errors
 
 

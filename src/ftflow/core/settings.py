@@ -11,6 +11,7 @@ import json
 import os
 import re
 import stat
+import sys
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -299,6 +300,9 @@ def _write_json_atomic(path: Path, payload: dict[str, Any], *, mode: int | None 
 
 def _check_and_fix_secrets_mode(path: Path) -> str | None:
     """检查 secrets.json 权限；非 0600 时收敛回 0600 并返回告警文本。"""
+    if sys.platform == "win32":
+        # NTFS 不支持 POSIX 0o600 权限位，跳过模式校验以避免误报。
+        return None
     if path.is_symlink() or not path.exists():
         return None
     try:

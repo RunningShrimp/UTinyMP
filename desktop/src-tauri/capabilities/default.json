@@ -1,0 +1,16 @@
+{
+  "$schema": "https://schema.tauri.app/schemas/2/capability.json",
+  "identifier": "default",
+  "description": "Minimal window capabilities for ftflow desktop shell (no shell or unrestricted fs access)",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*"]
+  },
+  "permissions": [
+    "core:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-close"
+  ]
+}

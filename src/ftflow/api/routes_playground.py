@@ -30,9 +30,11 @@ from ftflow.api.common import (
     project_dir,
     scrub,
     sse_frame,
+    target_failure,
 )
 from ftflow.core import jobs, locks, paths, runner
 from ftflow.core.errors import EXIT_CONCURRENT, EXIT_CONFIG, EXIT_RUNTIME, FtwError
+from ftflow.deploy import remote_playground
 from ftflow.supervisor import service
 
 DEFAULT_IDLE_TIMEOUT_S = 900
@@ -52,9 +54,10 @@ _UNPROBED: Any = object()
 
 
 class PlaygroundStartRequest(BaseModel):
-    """启动在线试聊 Playground（ADR-0022 §4）。"""
+    """启动在线试聊 Playground（ADR-0022 §4、REQ-EVAL-103）。"""
 
     adapter: str = ""
+    target: str = Field(default="", max_length=64)
     idle_timeout_s: int = Field(
         default=DEFAULT_IDLE_TIMEOUT_S,
         ge=MIN_IDLE_TIMEOUT_S,
@@ -281,13 +284,13 @@ def _locks_match(contended: str, job_locks: tuple[str, ...]) -> bool:
 
 def _find_lock_blocker(root: Path, name: str, message: str) -> jobs.Job | None:
     contended = message.split("：", 1)[1].strip() if "：" in message else ""
-    if "同工程已有 run 在跑" in message or contended == runner.project_lock(name):
-        return jobs.running_job(root, name)
     base = contended.removeprefix("shared:")
+    if "同工程已有 run 在跑" in message or base in (runner.project_lock(name), f"serve-{name}"):
+        return jobs.running_job(root, name)
     if not base.startswith("gpu-"):
         return None
     for job in jobs.active_jobs(root):
-        if service.is_remote_job(job):
+        if service.is_remote_job(job) or _active_remote_meta(root, job) is not None:
             continue
         if _locks_match(contended, _job_lock_resources(root, job)):
             return job
@@ -350,14 +353,25 @@ def _build_snippets(port: int) -> dict[str, str]:
     }
 
 
+def _active_remote_meta(root: Path, job: jobs.Job) -> dict[str, Any] | None:
+    return remote_playground.read_remote_meta(root, job.id)
+
+
+def _remote_fields(meta: dict[str, Any] | None) -> tuple[str | None, str | None]:
+    if meta is None:
+        return None, None
+    return str(meta["target"]), str(meta["remote_job_id"])
+
+
 def _active_start_payload(
-    proj_dir: Path,
+    root: Path,
     name: str,
     job: jobs.Job,
     *,
     replayed: bool,
     health: Any = _UNPROBED,
 ) -> dict[str, Any]:
+    proj_dir = root / "projects" / name
     port = _job_port(job)
     probed = (_probe_serve_health(port) if port else None) if health is _UNPROBED else health
     adapter_path = _active_serve_adapter(proj_dir, job, probed)
@@ -366,6 +380,7 @@ def _active_start_payload(
         if isinstance(probed, dict) and isinstance(probed.get("idle_timeout_s"), int)
         else _job_idle_timeout(job)
     )
+    target_alias, remote_job_id = _remote_fields(_active_remote_meta(root, job))
     return {
         "running": job.status == "running",
         "ready": job.status == "running" and probed is not None,
@@ -375,13 +390,36 @@ def _active_start_payload(
         "idle_timeout_s": idle_timeout,
         "replayed": replayed,
         "cli": f"ftflow serve {name} --port {port} --detach" if port is not None else None,
+        "target": target_alias,
+        "remote_job_id": remote_job_id,
     }
 
 
 def _check_active_start(
-    proj_dir: Path, active: jobs.Job, req: PlaygroundStartRequest, request: Request
+    root: Path,
+    name: str,
+    active: jobs.Job,
+    req: PlaygroundStartRequest,
+    request: Request,
 ) -> JSONResponse:
-    """统一复用/冲突规则：空 adapter 或相同版本复用 200；显式不同版本 409 不杀进程。"""
+    """统一复用/冲突规则：目标不同或显式切换 adapter 均 409 且不杀进程（R1）。"""
+    raw_target = req.target.strip()
+    requested_target = remote_playground.validate_alias(raw_target) if raw_target else None
+    current_target, _ = _remote_fields(_active_remote_meta(root, active))
+    if requested_target != current_target:
+        return _problem_with_extra(
+            request,
+            409,
+            "当前已有不同目标的试聊服务在运行，请先停止后再切换目标",
+            {
+                "code": EXIT_CONCURRENT,
+                "current_target": current_target,
+                "requested_target": requested_target,
+                "job_id": active.id,
+                "hint": "请先调用 /playground/stop 停止当前试聊服务，再使用目标 target 重新启动",
+            },
+        )
+    proj_dir = root / "projects" / name
     port = _job_port(active)
     health = _probe_serve_health(port) if port is not None else None
     requested = _resolve_adapter_path(proj_dir, req.adapter) if req.adapter.strip() else None
@@ -389,9 +427,7 @@ def _check_active_start(
     if not req.adapter.strip() or requested == current:
         return JSONResponse(
             status_code=200,
-            content=_active_start_payload(
-                proj_dir, proj_dir.name, active, replayed=False, health=health
-            ),
+            content=_active_start_payload(root, name, active, replayed=False, health=health),
         )
     return _problem_with_extra(
         request,
@@ -405,6 +441,34 @@ def _check_active_start(
             "hint": "请先调用 /playground/stop 停止当前试聊服务，再使用目标 adapter 重新启动",
         },
     )
+
+
+def _launch_remote_serve_job(
+    root: Path, name: str, proj_dir: Path, req: PlaygroundStartRequest
+) -> tuple[jobs.Job, int, str | None, dict[str, Any]]:
+    target_alias = remote_playground.validate_alias(req.target.strip())
+    try:
+        runner.reject_concurrent(root, name)
+    except FtwError as exc:
+        if exc.code == EXIT_CONCURRENT:
+            raise _ConcurrentConflict(exc, jobs.running_job(root, name)) from exc
+        raise
+    adapter_path = _resolve_adapter_path(proj_dir, req.adapter)
+    local_port = _pick_free_port()
+    opts = remote_playground.RemotePlaygroundOptions(
+        target_alias=target_alias,
+        adapter_path=adapter_path,
+        idle_timeout_s=req.idle_timeout_s,
+        local_port=local_port,
+        remote_port=0,
+    )
+    try:
+        job, meta = remote_playground.start_remote_playground(root, name, proj_dir, opts)
+    except FtwError as exc:
+        if exc.code == EXIT_CONCURRENT:
+            raise _ConcurrentConflict(exc, None) from exc
+        raise
+    return job, local_port, adapter_path, meta
 
 
 def _launch_serve_job(
@@ -711,7 +775,19 @@ def _start_response_body(
         "idle_timeout_s": idle_timeout_s,
         "replayed": False,
         "cli": f"ftflow serve {name} --port {port} --detach",
+        "target": None,
+        "remote_job_id": None,
     }
+
+
+def _reconcile_active_serve(root: Path, name: str) -> tuple[jobs.Job | None, dict[str, Any] | None]:
+    active = _active_serve_job(root, name)
+    if active is None:
+        return None, None
+    if _active_remote_meta(root, active) is None:
+        return active, None
+    meta = remote_playground.reconcile_remote_playground(root, active.id)
+    return (active, meta) if meta is not None else (None, None)
 
 
 def _handle_start(
@@ -729,52 +805,63 @@ def _handle_start(
     if found and bound_job_id is not None:
         existing = jobs.get_project_job(root, name, bound_job_id)
         if existing is not None:
-            return JSONResponse(
-                status_code=200,
-                content=_active_start_payload(proj_dir, name, existing, replayed=True),
-            )
-    active = _active_serve_job(root, name)
+            content = _active_start_payload(root, name, existing, replayed=True)
+            return JSONResponse(status_code=200, content=content)
+    active, _ = _reconcile_active_serve(root, name)
     if active is not None:
         try:
-            return _check_active_start(proj_dir, active, req, request)
+            return _check_active_start(root, name, active, req, request)
         except FtwError as exc:
             return ftw_problem_response(root, request, exc)
     if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
         return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    is_remote = bool(req.target.strip())
     try:
-        job, port, adapter_path = _launch_serve_job(root, name, proj_dir, req)
+        if is_remote:
+            job, port, adapter_path, meta = _launch_remote_serve_job(root, name, proj_dir, req)
+        else:
+            job, port, adapter_path = _launch_serve_job(root, name, proj_dir, req)
+            meta = None
     except _ConcurrentConflict as conflict:
         jobs.idempotency_release(root, scope, key)
         return _concurrent_problem_response(root, request, conflict.error, conflict.blocker)
     except FtwError as exc:
         jobs.idempotency_release(root, scope, key)
-        return ftw_problem_response(root, request, exc)
+        mapper = target_failure if is_remote else ftw_problem_response
+        return mapper(root, request, exc)
     except BaseException:
         jobs.idempotency_release(root, scope, key)
         raise
     jobs.idempotency_bind(root, scope, key, job.id)
-    return JSONResponse(
-        status_code=202,
-        content=_start_response_body(name, job, port, adapter_path, req.idle_timeout_s),
-    )
+    body = _start_response_body(name, job, port, adapter_path, req.idle_timeout_s)
+    if meta is not None:
+        body["target"], body["remote_job_id"] = _remote_fields(meta)
+    return JSONResponse(status_code=202, content=body)
+
+
+def _inactive_status_payload(default_adapter: str | None) -> dict[str, Any]:
+    return {
+        "running": False,
+        "ready": False,
+        "job_id": None,
+        "port": None,
+        "model": None,
+        "adapter": False,
+        "adapter_path": default_adapter,
+        "device": None,
+        "idle_timeout_s": DEFAULT_IDLE_TIMEOUT_S,
+        "target": None,
+        "remote_job_id": None,
+    }
 
 
 def _handle_status(root: Path, name: str) -> dict[str, Any]:
     proj_dir = project_dir(root, name)
-    active = _active_serve_job(root, name)
+    active, meta = _reconcile_active_serve(root, name)
     default_adapter = runner.newest_adapter(proj_dir) or None
     if active is None:
-        return {
-            "running": False,
-            "ready": False,
-            "job_id": None,
-            "port": None,
-            "model": None,
-            "adapter": False,
-            "adapter_path": default_adapter,
-            "device": None,
-            "idle_timeout_s": DEFAULT_IDLE_TIMEOUT_S,
-        }
+        return _inactive_status_payload(default_adapter)
+    target_alias, remote_job_id = _remote_fields(meta)
     port = _job_port(active)
     health = _probe_serve_health(port) if port is not None else None
     if health is None:
@@ -788,6 +875,8 @@ def _handle_status(root: Path, name: str) -> dict[str, Any]:
             "adapter_path": default_adapter,
             "device": None,
             "idle_timeout_s": _job_idle_timeout(active),
+            "target": target_alias,
+            "remote_job_id": remote_job_id,
         }
     idle_val = health.get("idle_timeout_s")
     idle_s = (
@@ -803,6 +892,8 @@ def _handle_status(root: Path, name: str) -> dict[str, Any]:
         "adapter_path": health.get("adapter_path") or default_adapter,
         "device": health.get("device"),
         "idle_timeout_s": idle_s,
+        "target": target_alias,
+        "remote_job_id": remote_job_id,
     }
     if port is not None:
         payload.update(_build_snippets(port))
@@ -850,7 +941,7 @@ def _prepare_compare(
         plan = _resolve_compare_plan(payload)
     except FtwError as exc:
         return ftw_problem_response(root, request, exc)
-    active = _active_serve_job(root, name)
+    active, _ = _reconcile_active_serve(root, name)
     port = _job_port(active) if active is not None else None
     if active is None or port is None:
         return problem_response(
@@ -955,8 +1046,12 @@ def _handle_stop(root: Path, name: str, request: Request) -> JSONResponse:
             status_code=200,
             content={"stopped": False, "job_id": None, "cli": None},
         )
+    meta = _active_remote_meta(root, active)
     try:
-        service.stop_job(root, active.id)
+        if meta is not None:
+            remote_playground.stop_remote_playground(root, active.id)
+        else:
+            service.stop_job(root, active.id)
     except FtwError as exc:
         return ftw_problem_response(root, request, exc)
     return JSONResponse(

@@ -389,11 +389,38 @@ def test_execute_and_resume_mark_failed_on_interrupt(
     assert jobs.get_job(root, job.id).status == "failed"
 
 
+def _pid_gone_or_zombie(pid: int) -> bool:
+    """进程不存在或已进入 zombie 态（无 init 回收的容器内 os.kill(pid, 0) 仍会成功）。"""
+    import os
+    import subprocess
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    status_file = Path(f"/proc/{pid}/status")
+    if status_file.is_file():
+        try:
+            content = status_file.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return True
+        for line in content.splitlines():
+            if line.startswith("State:"):
+                return "Z" in line.split(":", 1)[1]
+        return False
+    proc = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip().startswith("Z")
+
+
 def test_stream_to_log_kills_process_group_on_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """_stream_to_log 在独立会话起子进程，超时时 SIGKILL 整个进程组（含孙进程）。"""
-    import os
     import time
 
     pid_file = tmp_path / "grandchild.pid"
@@ -416,13 +443,36 @@ def test_stream_to_log_kills_process_group_on_timeout(
     grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
     deadline = time.time() + 5.0
     while time.time() < deadline:
-        try:
-            os.kill(grandchild_pid, 0)
-        except ProcessLookupError:
+        if _pid_gone_or_zombie(grandchild_pid):
             break
         time.sleep(0.05)
     else:
         raise AssertionError(f"孙进程 {grandchild_pid} 未被进程组清理")
+
+
+def test_pid_gone_or_zombie_handles_live_zombie_and_gone() -> None:
+    """_pid_gone_or_zombie 区分存活、zombie 未回收与已退出三种状态。"""
+    import subprocess
+    import sys
+    import time
+
+    live = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        assert _pid_gone_or_zombie(live.pid) is False
+    finally:
+        live.kill()
+        live.wait(timeout=5)
+    assert _pid_gone_or_zombie(live.pid) is True
+
+    exited = subprocess.Popen([sys.executable, "-c", "pass"])
+    try:
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not _pid_gone_or_zombie(exited.pid):
+            time.sleep(0.05)
+        assert _pid_gone_or_zombie(exited.pid) is True
+    finally:
+        exited.wait(timeout=5)
+    assert _pid_gone_or_zombie(exited.pid) is True
 
 
 def test_execute_scrubs_credentials_jobs_db_and_error_input_summary(tmp_path: Path) -> None:

@@ -100,13 +100,19 @@ def touch_activity() -> None:
     STATE["last_request_at"] = time.monotonic()
 
 
+def _default_idle_exit() -> None:
+    if sys.platform == "win32":
+        os._exit(0)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def start_idle_watchdog(
     timeout_s: int,
     *,
     poll_interval: float | None = None,
     on_timeout: Callable[[], None] | None = None,
 ) -> threading.Thread | None:
-    """空闲超时后台守护线程：timeout_s<=0 时禁用，超时优雅发送 SIGTERM。"""
+    """空闲超时后台守护线程：timeout_s<=0 时禁用，超时退出（POSIX SIGTERM / Windows os._exit）。"""
     if timeout_s <= 0:
         return None
     interval = (
@@ -114,11 +120,7 @@ def start_idle_watchdog(
         if poll_interval is not None
         else min(IDLE_CHECK_INTERVAL_S, max(0.1, timeout_s / 4.0))
     )
-    trigger = (
-        on_timeout
-        if on_timeout is not None
-        else (lambda: os.kill(os.getpid(), signal.SIGTERM))
-    )
+    trigger = on_timeout if on_timeout is not None else _default_idle_exit
 
     def _watch() -> None:
         while True:
@@ -450,10 +452,15 @@ def load(recipe_path: Path | None = None, explicit_adapter: str = "") -> tuple[s
     except (OSError, yaml.YAMLError) as exc:
         print(f"读取配方失败：{exc}（退出码 {EXIT_CONFIG}）", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
-    model_id = recipe.get("model_name_or_path") if isinstance(recipe, dict) else None
-    if not model_id:
-        print("配方缺少 model_name_or_path", file=sys.stderr)
+    raw_model = (
+        recipe.get("model_name_or_path") or recipe.get("model")
+        if isinstance(recipe, dict)
+        else None
+    )
+    if not isinstance(raw_model, str) or not raw_model.strip():
+        print("配方缺少有效的 model_name_or_path 或 model", file=sys.stderr)
         raise SystemExit(EXIT_CONFIG)
+    model_id = raw_model.strip()
 
     adapter = resolve_adapter(explicit_adapter)
     device = (

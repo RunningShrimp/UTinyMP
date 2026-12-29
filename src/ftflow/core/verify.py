@@ -22,11 +22,20 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 from ftflow import __version__
-from ftflow.core.paths import LOCK_PATH, RECIPE_PATH, TRAIN_RECIPE_PATH, template_hash
+from ftflow.core import ports
+from ftflow.core.errors import FtwError
+from ftflow.core.paths import (
+    LOCK_PATH,
+    RECIPE_PATH,
+    TRAIN_RECIPE_PATH,
+    assert_no_symlink_chain,
+    template_hash,
+)
 from ftflow.core.spec import load_project
 
 CHECKS = ("SPEC", "G1", "G2", "G3", "G4", "G5", "G6")
@@ -114,6 +123,9 @@ PATH_KEYS = frozenset(
 )
 STANDALONE_TIMEOUT_S = 120
 BUILD_DATA_MISSING_SOURCE_EXIT = 4
+MAX_MARKER_DEPTH = 32
+_NORMALIZE_PKG_RE = re.compile(r"[-_.]+")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 @dataclass(frozen=True)
@@ -254,7 +266,7 @@ def _command_lines(body: str) -> set[str]:
 
 
 def check_g2(project_dir: Path) -> list[Issue]:
-    """G2：README 给出三条能直接跑的命令。
+    """G2：README 给出三条能直接跑的命令；含 launch.py 时须另列跨平台干跑命令。
 
     要求整行出现：子串匹配会把「bash launch.sh --dry-run」当成「bash launch.sh」，
     于是永远不训练的命令也算通过。
@@ -263,9 +275,12 @@ def check_g2(project_dir: Path) -> list[Issue]:
     if not readme.is_file():
         return [Issue("G2", "缺少 README.md")]
     commands = _command_lines(_read(readme))
+    required = list(README_COMMANDS)
+    if (project_dir / "launch.py").is_file():
+        required.append("python launch.py --dry-run")
     return [
         Issue("G2", f"README 缺少命令：{command}")
-        for command in README_COMMANDS
+        for command in required
         if command not in commands
     ]
 
@@ -357,11 +372,13 @@ def _parse_marker_op(tokens: list[tuple[str, str]], pos: int) -> int | None:
     return None
 
 
-def _parse_marker_expr(tokens: list[tuple[str, str]], pos: int) -> int | None:
-    if pos >= len(tokens):
+def _parse_marker_expr(
+    tokens: list[tuple[str, str]], pos: int, depth: int = 0
+) -> int | None:
+    if depth > MAX_MARKER_DEPTH or pos >= len(tokens):
         return None
     if tokens[pos] == ("paren", "("):
-        end = _parse_marker_or(tokens, pos + 1)
+        end = _parse_marker_or(tokens, pos + 1, depth + 1)
         if end is None or end >= len(tokens) or tokens[end] != ("paren", ")"):
             return None
         return end + 1
@@ -374,22 +391,26 @@ def _parse_marker_expr(tokens: list[tuple[str, str]], pos: int) -> int | None:
     return _parse_marker_value(tokens, op_end)
 
 
-def _parse_marker_and(tokens: list[tuple[str, str]], pos: int) -> int | None:
-    end = _parse_marker_expr(tokens, pos)
+def _parse_marker_and(
+    tokens: list[tuple[str, str]], pos: int, depth: int = 0
+) -> int | None:
+    end = _parse_marker_expr(tokens, pos, depth)
     while end is not None and end < len(tokens) and tokens[end] == ("ident", "and"):
-        end = _parse_marker_expr(tokens, end + 1)
+        end = _parse_marker_expr(tokens, end + 1, depth)
     return end
 
 
-def _parse_marker_or(tokens: list[tuple[str, str]], pos: int) -> int | None:
-    end = _parse_marker_and(tokens, pos)
+def _parse_marker_or(
+    tokens: list[tuple[str, str]], pos: int, depth: int = 0
+) -> int | None:
+    end = _parse_marker_and(tokens, pos, depth)
     while end is not None and end < len(tokens) and tokens[end] == ("ident", "or"):
-        end = _parse_marker_and(tokens, end + 1)
+        end = _parse_marker_and(tokens, end + 1, depth)
     return end
 
 
 def _valid_marker(marker: str) -> bool:
-    """用纯标准库递归下降校验 PEP 508 环境标记语法。"""
+    """用纯标准库递归下降校验 PEP 508 环境标记语法（限嵌套深度防 RecursionError）。"""
     tokens = _tokenize_marker(marker)
     if not tokens:
         return False
@@ -440,10 +461,15 @@ def _parse_requirements(text: str) -> tuple[list[tuple[str, list[str]]], list[st
     return segments, problems
 
 
+def _normalize_package_name(name: str) -> str:
+    """按 PEP 503 归一化包名（去首尾空白、合并 -_. 为 - 并转小写）。"""
+    return _NORMALIZE_PKG_RE.sub("-", name.strip()).lower()
+
+
 def _package_name(requirement: str) -> str:
-    """取钉死依赖的包名（去掉 extras 与版本号）。"""
+    """取钉死依赖的包名（去掉 extras 与版本号并按 PEP 503 归一化）。"""
     name = requirement.split("==", 1)[0]
-    return re.split(r"[\[\s]", name)[0].lower()
+    return _normalize_package_name(re.split(r"[\[\s]", name)[0])
 
 
 def _pinned_versions(segments: list[tuple[str, list[str]]]) -> dict[str, str]:
@@ -488,7 +514,7 @@ def _coverage_issues(project_dir: Path, pinned: dict[str, str]) -> list[Issue]:
         if name in local_modules:
             continue
         package = IMPORT_TO_REQUIREMENT.get(name, name)
-        if package not in pinned:
+        if _normalize_package_name(package) not in pinned:
             missing.append(package)
     return [
         Issue("G4", f"工程代码 import {package}，requirements.txt 没有钉住这个依赖")
@@ -496,14 +522,29 @@ def _coverage_issues(project_dir: Path, pinned: dict[str, str]) -> list[Issue]:
     ]
 
 
+def _lock_engine_issues(engine: dict[str, Any], pinned: dict[str, str]) -> list[Issue]:
+    """按 package（缺省或纯空白回退 name，PEP 503 归一化）比对 lock 与 requirements。"""
+    raw_pkg = engine.get("package")
+    raw_name = str(engine["name"]).strip()
+    candidate = raw_pkg.strip() if isinstance(raw_pkg, str) and raw_pkg.strip() else raw_name
+    pkg = _normalize_package_name(candidate)
+    if pkg not in pinned:
+        return [Issue("G4", f"requirements.txt 未钉住引擎 {pkg} 的版本")]
+    if pinned[pkg] != engine["version"]:
+        return [
+            Issue(
+                "G4",
+                f"{LOCK_PATH} 的引擎版本 {engine['version']} "
+                f"与 requirements.txt 的 {pinned[pkg]} 不一致",
+            )
+        ]
+    return []
+
+
 def _lock_issues(project_dir: Path, pinned: dict[str, str]) -> list[Issue]:
     """ftflow.lock 必须存在，并记着生成器版本、引擎版本与模板集 hash。
 
-    模板 hash 只当**诊断信息**：模板改了不代表这个工程坏了，只代表它
-    是旧模板生成的。PRD §7.1 的 G4 要求的是「requirements.txt 与
-    ftflow.lock 有版本串」，不是「hash 与当前模板一致」——把漂移做成
-    阻断会让 verify 对所有存量工程直接退 12，工具就废了。漂移要能看见，
-    所以记成一条提示（issue 里带 G4 但不进失败清单）。
+    模板 hash 只当诊断信息：不阻断存量工程，仅以 note 提示跑 ftflow regenerate。
     """
     path = project_dir / LOCK_PATH
     if not path.is_file():
@@ -538,25 +579,58 @@ def _lock_issues(project_dir: Path, pinned: dict[str, str]) -> list[Issue]:
                 level="note",
             )
         )
-    name = str(engine["name"]).lower()
-    if name not in pinned:
-        issues.append(Issue("G4", f"requirements.txt 未钉住引擎 {name} 的版本"))
-    elif pinned[name] != engine["version"]:
-        issues.append(
-            Issue(
-                "G4",
-                f"{LOCK_PATH} 的引擎版本 {engine['version']} "
-                f"与 requirements.txt 的 {pinned[name]} 不一致",
-            )
-        )
+    issues.extend(_lock_engine_issues(engine, pinned))
     return issues
 
 
+def _is_safe_recipe_relpath(relpath: Any) -> bool:
+    """校验配方相对路径不含越界（..）、前导斜杠、反斜杠、盘符或控制字符。"""
+    if not isinstance(relpath, str):
+        return False
+    cleaned = relpath.strip()
+    if not cleaned or cleaned != relpath:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    if cleaned.startswith(("/", "\\")) or "\\" in cleaned or _WIN_DRIVE_RE.match(cleaned):
+        return False
+    return all(part and part not in {".", ".."} for part in cleaned.split("/"))
+
+
+def _active_recipe_relpath(project_dir: Path) -> str:
+    """按 project.yaml 首步 backend 解析活动配方路径；未知/非法路径回退默认 RECIPE_PATH。"""
+    spec_path = project_dir / "project.yaml"
+    if not spec_path.is_file():
+        return RECIPE_PATH
+    try:
+        raw = yaml.safe_load(_read(spec_path))
+    except yaml.YAMLError:
+        return RECIPE_PATH
+    training = raw.get("training") if isinstance(raw, dict) else None
+    steps = training.get("steps") if isinstance(training, dict) else None
+    first = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else {}
+    backend = first.get("backend")
+    if not isinstance(backend, str) or not backend.strip():
+        return RECIPE_PATH
+    try:
+        adapter = ports.get_engine_adapter(backend)
+    except FtwError:
+        return RECIPE_PATH
+    rel = getattr(adapter, "RECIPE_PATH", RECIPE_PATH)
+    return rel if _is_safe_recipe_relpath(rel) else RECIPE_PATH
+
+
 def _recipe_issues(project_dir: Path) -> list[Issue]:
-    """配方必须存在、能解析、带 model_name_or_path。"""
+    """配方必须存在、非符号链接、能解析，且带非空字符串 model_name_or_path 或 model。"""
+    active_rel = _active_recipe_relpath(project_dir)
     issues: list[Issue] = []
-    for relative in (RECIPE_PATH, TRAIN_RECIPE_PATH):
+    for relative in dict.fromkeys((active_rel, TRAIN_RECIPE_PATH)):
         path = project_dir / relative
+        try:
+            assert_no_symlink_chain(path, project_dir)
+        except FtwError as exc:
+            issues.append(Issue("G4", f"{relative} 路径非法：{exc.message}"))
+            continue
         if not path.is_file():
             issues.append(Issue("G4", f"缺少 {relative}"))
             continue
@@ -565,8 +639,13 @@ def _recipe_issues(project_dir: Path) -> list[Issue]:
         except yaml.YAMLError as exc:
             issues.append(Issue("G4", f"{relative} 无法解析：{exc}"))
             continue
-        if not isinstance(recipe, dict) or not recipe.get("model_name_or_path"):
-            issues.append(Issue("G4", f"{relative} 缺少 model_name_or_path"))
+        model_val = (
+            recipe.get("model_name_or_path") or recipe.get("model")
+            if isinstance(recipe, dict)
+            else None
+        )
+        if not isinstance(model_val, str) or not model_val.strip():
+            issues.append(Issue("G4", f"{relative} 缺少 model_name_or_path 或 model"))
     return issues
 
 

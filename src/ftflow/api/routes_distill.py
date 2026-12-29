@@ -26,7 +26,7 @@ from ftflow.api.common import (
     scrub,
     scrub_obj,
 )
-from ftflow.core import distill_workbench, jobs, lifecycle, locks, paths, runner
+from ftflow.core import distill_v2, distill_workbench, jobs, lifecycle, locks, paths, runner
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_PARSE, FtwError
 from ftflow.runtime import distill
 
@@ -77,6 +77,16 @@ class PackageDatasetRequest(BaseModel):
     version: str | None = None
     to_training: bool = False
     confirm: bool = False
+
+
+class DistillV2PlanRequest(BaseModel):
+    """Distill 2.0 干跑规划请求体（mode 与对应子配置须严格一一匹配）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["opd", "sdft"]
+    opd: distill_v2.OpdPlanRequest | None = None
+    sdft: distill_v2.SdftPlanRequest | None = None
 
 
 class _VersionConflictError(Exception):
@@ -339,6 +349,47 @@ def _mount_sample_write_routes(router: APIRouter, root: Path) -> None:
         )
 
 
+def _execute_distill_v2_plan(name: str, payload: DistillV2PlanRequest) -> dict[str, Any]:
+    if payload.mode == "opd":
+        if payload.opd is None or payload.sdft is not None:
+            raise FtwError(
+                "mode=opd 时必须仅提供 opd 配置且 sdft 须为空",
+                code=EXIT_CONFIG,
+            )
+        return distill_v2.plan_opd_distillation(payload.opd, project_name=name)
+    if payload.sdft is None or payload.opd is not None:
+        raise FtwError(
+            "mode=sdft 时必须仅提供 sdft 配置且 opd 须为空",
+            code=EXIT_CONFIG,
+        )
+    return distill_v2.plan_sdft_distillation(payload.sdft, project_name=name)
+
+
+def _register_distill_v2_routes(router: APIRouter, root: Path) -> None:
+    @router.post(f"{API_PREFIX}/projects/{{name}}/distill/v2/plan")
+    def post_distill_v2_plan(
+        name: str, payload: DistillV2PlanRequest, request: Request
+    ) -> JSONResponse:
+        """Distill 2.0（OPD/SDFT）只读干跑规划：零副作用、零外部请求。"""
+        try:
+            _checked_project_dir(root, name)
+            result = _execute_distill_v2_plan(name, payload)
+            return JSONResponse(status_code=200, content=scrub_obj(root, result))
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+
+    @router.post(f"{API_PREFIX}/distill/v2/ruler/score")
+    def post_distill_v2_ruler_score(
+        payload: distill_v2.RulerGroupRequest, request: Request
+    ) -> JSONResponse:
+        """RULER 组内相对评委打分（强制禁用 python_sandbox，FtwError 返 422）。"""
+        try:
+            result = distill_v2.score_ruler_group(payload)
+            return JSONResponse(status_code=200, content=scrub_obj(root, result))
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+
+
 def build_router(ctx: AppContext) -> APIRouter:
     """装配两阶段造数据工作台子路由。"""
     root = ctx.root
@@ -347,6 +398,7 @@ def build_router(ctx: AppContext) -> APIRouter:
     _mount_seed_gen_route(router, root)
     _mount_sample_read_route(router, root)
     _mount_sample_write_routes(router, root)
+    _register_distill_v2_routes(router, root)
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/distill/report")
     def get_distill_report(name: str, request: Request) -> JSONResponse:

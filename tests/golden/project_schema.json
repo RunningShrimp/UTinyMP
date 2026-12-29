@@ -350,6 +350,43 @@
       "title": "DistillVerify",
       "type": "object"
     },
+    "DpoStepConfig": {
+      "additionalProperties": false,
+      "description": "DPO 偏好对齐步骤配置（ADR-0035）。",
+      "properties": {
+        "beta": {
+          "default": 0.1,
+          "exclusiveMinimum": 0,
+          "title": "Beta",
+          "type": "number"
+        },
+        "loss_type": {
+          "default": "sigmoid",
+          "enum": [
+            "sigmoid",
+            "hinge",
+            "ipo",
+            "kto_pair"
+          ],
+          "title": "Loss Type",
+          "type": "string"
+        },
+        "ref_model": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Ref Model"
+        }
+      },
+      "title": "DpoStepConfig",
+      "type": "object"
+    },
     "EfficiencySpec": {
       "additionalProperties": false,
       "description": "效率开关（ADR-0015 增补，11a）：None = 由选型器默认决定，显式值覆盖推荐。",
@@ -431,6 +468,61 @@
         }
       },
       "title": "EvaluationSpec",
+      "type": "object"
+    },
+    "GrpoStepConfig": {
+      "additionalProperties": false,
+      "description": "GRPO/DAPO 强化微调步骤配置（ADR-0035）。",
+      "properties": {
+        "loss_type": {
+          "default": "dapo",
+          "enum": [
+            "dapo",
+            "grpo",
+            "dr_grpo"
+          ],
+          "title": "Loss Type",
+          "type": "string"
+        },
+        "num_generations": {
+          "default": 8,
+          "maximum": 64,
+          "minimum": 2,
+          "title": "Num Generations",
+          "type": "integer"
+        },
+        "beta": {
+          "default": 0.04,
+          "minimum": 0,
+          "title": "Beta",
+          "type": "number"
+        },
+        "max_completion_length": {
+          "default": 512,
+          "maximum": 16384,
+          "minimum": 32,
+          "title": "Max Completion Length",
+          "type": "integer"
+        },
+        "fp8_rollout": {
+          "default": false,
+          "title": "Fp8 Rollout",
+          "type": "boolean"
+        },
+        "grader_path": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Grader Path"
+        }
+      },
+      "title": "GrpoStepConfig",
       "type": "object"
     },
     "JudgeSpec": {
@@ -566,6 +658,15 @@
             "http"
           ],
           "title": "Source",
+          "type": "string"
+        },
+        "modality": {
+          "default": "text",
+          "enum": [
+            "text",
+            "vision"
+          ],
+          "title": "Modality",
           "type": "string"
         }
       },
@@ -724,6 +825,7 @@
           "enum": [
             "local",
             "hf",
+            "modelscope",
             "s3",
             "http",
             "db"
@@ -885,6 +987,48 @@
       "title": "Thinking",
       "type": "object"
     },
+    "TrackingSpec": {
+      "additionalProperties": false,
+      "description": "实验追踪透传配置：默认 none 保持生成配方零漂移。",
+      "properties": {
+        "provider": {
+          "default": "none",
+          "enum": [
+            "none",
+            "swanlab",
+            "trackio",
+            "mlflow",
+            "wandb"
+          ],
+          "title": "Provider",
+          "type": "string"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project"
+        },
+        "mode": {
+          "default": "local",
+          "enum": [
+            "local",
+            "cloud"
+          ],
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "title": "TrackingSpec",
+      "type": "object"
+    },
     "TrainingSpec": {
       "additionalProperties": false,
       "properties": {
@@ -920,6 +1064,9 @@
           ],
           "default": null,
           "title": "Target"
+        },
+        "tracking": {
+          "$ref": "#/$defs/TrackingSpec"
         }
       },
       "required": [
@@ -955,6 +1102,8 @@
           "default": "llamafactory",
           "enum": [
             "llamafactory",
+            "unsloth_trl",
+            "mlx",
             "unsloth"
           ],
           "title": "Backend",
@@ -976,8 +1125,42 @@
           "default": null,
           "title": "Precision"
         },
+        "quant_scheme": {
+          "default": "none",
+          "enum": [
+            "none",
+            "nf4",
+            "nvfp4",
+            "mxfp4",
+            "qat_int4"
+          ],
+          "title": "Quant Scheme",
+          "type": "string"
+        },
         "lora": {
           "$ref": "#/$defs/LoraSpec"
+        },
+        "dpo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DpoStepConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "grpo": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GrpoStepConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "title": "TrainingStep",

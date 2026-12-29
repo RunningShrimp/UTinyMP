@@ -5,6 +5,7 @@
 - `_cmd_project.py`：工程生命周期、校验/选型、生成物验收、数据/Agent、审计/体检/评测/导出/sweep
 - `_cmd_ops.py`：run/train/retry/stop/status/daemon/logs/up/distill/target/deploy/image/serve/web
 - `_cmd_chat.py`：会话 CRUD、send、审批与 REPL
+- `_cmd_v2.py`：roi/rft/ingest/traces/autoresearch/upgrade/distill-v2/cloud（L1/L2）
 
 本模块保持对外入口 `main()`、`build_parser()` 与测试依赖/monkeypatch 的既有符号。
 """
@@ -12,6 +13,7 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import json
 import logging
 import sys
@@ -27,7 +29,7 @@ from ftflow.deploy import orchestrate, remote
 from ftflow.supervisor import service
 from ftflow.supervisor.service import start_detached as start_detached
 
-from . import _cmd_chat, _cmd_ops, _cmd_project
+from . import _cmd_chat, _cmd_ops, _cmd_project, _cmd_v2, _compact
 from ._cmd_chat import CHAT_HELP_LINES as CHAT_HELP_LINES
 from ._cmd_chat import CHAT_REPL_PREVIEW as CHAT_REPL_PREVIEW
 from ._cmd_chat import _chat_decide as _chat_decide
@@ -50,6 +52,10 @@ CLI_ERROR_LOG = "state/logs/cli-errors.log"
 _error_file_handler: logging.FileHandler | None = None
 _error_file_target: str | None = None
 _CONFIRM_AFFIRMATIONS = frozenset({"y", "yes", "是", "好"})
+# 通过 ContextVar 传递 --compact 状态，保持 EmitFn 签名不变且避免并发或单测串扰。
+_compact_mode: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "ftflow_compact_mode", default=False
+)
 
 
 class EmitFn(Protocol):
@@ -158,12 +164,11 @@ def _emit(
     lines: list[str] | None = None,
 ) -> None:
     if as_json:
-        print(
-            json.dumps(
-                {"ok": ok, "code": code, "message": message, "hint": hint, "data": data},
-                ensure_ascii=False,
-            )
-        )
+        envelope = {"ok": ok, "code": code, "message": message, "hint": hint, "data": data}
+        if _compact_mode.get():
+            print(_compact.compact_json_dumps(_compact.compact_envelope(envelope)))
+        else:
+            print(json.dumps(envelope, ensure_ascii=False))
         return
     if lines:
         print("\n".join(lines))
@@ -273,6 +278,14 @@ def _build_handlers(ctx: CliContext) -> dict[str, Callable[[argparse.Namespace],
         "retry": lambda args: _cmd_ops.cmd_retry(args, ctx),
         "stop": lambda args: _cmd_ops.cmd_stop(args, ctx),
         "chat": lambda args: _cmd_chat.cmd_chat(args, ctx),
+        "roi": lambda args: _cmd_v2.cmd_roi(args, ctx),
+        "rft": lambda args: _cmd_v2.cmd_rft(args, ctx),
+        "ingest": lambda args: _cmd_v2.cmd_ingest(args, ctx),
+        "traces": lambda args: _cmd_v2.cmd_traces(args, ctx),
+        "autoresearch": lambda args: _cmd_v2.cmd_autoresearch(args, ctx),
+        "upgrade": lambda args: _cmd_v2.cmd_upgrade(args, ctx),
+        "distill-v2": lambda args: _cmd_v2.cmd_distill_v2(args, ctx),
+        "cloud": lambda args: _cmd_v2.cmd_cloud(args, ctx),
     }
 
 
@@ -280,8 +293,12 @@ def main(argv: list[str] | None = None) -> int:
     orchestrate.register_local_executor(service.start_detached)
     doctor.register_remote_checker(remote.doctor_remote_checker)
     args = build_parser().parse_args(argv)
-    handlers = _build_handlers(_build_context())
+    compact = bool(getattr(args, "compact", False))
+    if compact:
+        args.as_json = True
+    token = _compact_mode.set(compact)
     try:
+        handlers = _build_handlers(_build_context())
         return handlers[args.command](args)
     except FtwError as exc:
         _emit(args.as_json, ok=False, code=exc.code, message=exc.message, hint=exc.hint)
@@ -297,6 +314,8 @@ def main(argv: list[str] | None = None) -> int:
             hint="重试前先用 ftflow status 确认 workspace 与任务状态；必要时看服务端日志定位",
         )
         return EXIT_INTERNAL
+    finally:
+        _compact_mode.reset(token)
 
 
 if __name__ == "__main__":

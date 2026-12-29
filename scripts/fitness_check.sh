@@ -35,7 +35,7 @@ deploy_agent_re="(^|[[:space:]])(from|import)[[:space:]]+(ftflow\.|\.\.)agent([[
 deploy_agent=$(scan_dir "$deploy_dir" "$deploy_agent_re")
 [ -z "$deploy_agent" ] || { echo "$deploy_agent"; fail "deploy 反向依赖 agent"; }
 
-engines=$(scan_dir "$core_dir" "'(llamafactory|unsloth)'|\"(llamafactory|unsloth)\"" \
+engines=$(scan_dir "$core_dir" "'(llamafactory|unsloth|unsloth_trl|mlx)'|\"(llamafactory|unsloth|unsloth_trl|mlx)\"" \
   | grep -vE '^\./spec\.py:' || true)
 [ -z "$engines" ] || { echo "$engines"; fail "core 内出现引擎名字面量（分支风险）"; }
 

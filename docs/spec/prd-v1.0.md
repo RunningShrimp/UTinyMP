@@ -6,13 +6,13 @@
 | 项 | 取值 |
 | --- | --- |
 | 版本 | v1.0 |
-| 日期 | 2026-12-26 |
+| 日期 | 2026-12-26（`2026-12-29 战略修订`） |
 | 负责人 | rs |
-| 评审状态 | 已定稿（2026-12-26 批准，已同步修订 `AGENTS.md`） |
-| 上游文档 | `AGENTS.md`、`docs/spec/prd-v0.2.md`、`docs/adr/0021-unified-error-codes-and-exec-events.md`、`docs/adr/0022-web-novice-onboarding-and-playground.md`、`docs/adr/0023-model-weight-export-and-env-doctor.md`、`docs/design/agent-workflow/06-product.md` |
-| 选定演进方案 | 方案 A：M1~M3 基于现有 Web+API 高速迭代 → M4 随 Windows 跨平台重构引入 Tauri + 便携 Python Sidecar 轻量桌面壳 |
-| 里程碑范围 | M1（小白 SFT 闭环与断点清零）→ M2（想法造数据与三方生态）→ M3（自租云卡向导与 Docker 双引擎）→ M4（Windows 跨平台与桌面安装包）→ M5（Unsloth / DPO / GRPO / VLM 扩展） |
-| 适用范围 | 控制面 `src/ftflow/{api,core,supervisor,agent}`、执行面 `src/ftflow/{runtime,adapters}`、支撑层 `src/ftflow/deploy`、Web 前端 `web/`、工程模板 `templates/project/`、容器镜像 `docker/`、未来桌面壳（M4 另立 ADR 确认目录） |
+| 评审状态 | 已定稿（2026-12-26 批准；2026-12-29 战略修订已同步 `AGENTS.md`，依据 `docs/guide/strategy-and-painpoints-research-2026.md`） |
+| 上游文档 | `AGENTS.md`、`docs/spec/prd-v0.2.md`、`docs/adr/0021-unified-error-codes-and-exec-events.md`、`docs/adr/0022-web-novice-onboarding-and-playground.md`、`docs/adr/0023-model-weight-export-and-env-doctor.md`、`docs/design/agent-workflow/06-product.md`、`docs/guide/strategy-and-painpoints-research-2026.md` |
+| 选定演进方案 | 方案 A（`2026-12-29 战略修订`细化为 **A1 → A2**）：M1~M3 Web+API 高速迭代 → **M4-A** 跨平台内核 + Python 托盘/浏览器 `--app` + WinGet/`uvx` + WSL2 优先 → **M4-B（按需后置）** Tauri 2 + `python-build-standalone` + `uv` + SignPath 免费签名 |
+| 里程碑范围 | M1~M3-A/B（已落地，待真机 GPU 验收）→ **阶段 0 / M3-C** → **M4-A** → **M5** → **v2.0（按需 M4-B）**（`2026-12-29 战略修订`） |
+| 适用范围 | 控制面 `src/ftflow/{api,core,supervisor,agent}`、执行面 `src/ftflow/{runtime,adapters}`、支撑层 `src/ftflow/deploy`、Web 前端 `web/`、工程模板 `templates/project/`、容器镜像 `docker/`、外部 Agent 技能 `skills/ftflow/SKILL.md`（阶段 0）、未来桌面壳（M4-B 另立 ADR 确认目录） |
 
 ---
 
@@ -41,7 +41,9 @@
 
 ### 1.3 产品核心主张
 
-将 `ftflow` 升级为**个人本地 + 自租云卡**的一站式微调平台：用**零术语引导式界面与桌面双击启动**承接小白用户，用**可切换的开发者模式与 G1–G6 独立工程导出**完整保留工程师能力，全程严守确定性执行核心与 R1–R12 安全红线。
+**`v1.0` 基线（2026-12-26）**：将 `ftflow` 升级为**个人本地 + 自租云卡**的一站式微调平台：用**零术语引导式界面与桌面双击启动**承接小白用户，用**可切换的开发者模式与 G1–G6 独立工程导出**完整保留工程师能力，全程严守确定性执行核心与 R1–R12 安全红线。
+
+**`2026-12-29 战略修订`（双轮驱动）**：在保留小白轻量 Web 引导体验的基础上，将「**外部 Coding Agent 安全执行内核（`SKILL.md` + 裁剪 `--json` / 精简 `/mcp`）+ G1–G6 独立工程交付 + 自租云卡防烧钱管家（FinOps Guard）**」升为对外第一主轴，并按 `阶段 0/M3-C → M4-A → M5 → v2.0（按需 M4-B）` 推进，避开厚重桌面端红海，放大确定性安全控制面与独立工程工厂护城河。
 
 ---
 
@@ -49,16 +51,18 @@
 
 ### 2.1 里程碑成功标准（可观察）
 
-> **口径说明**：M1~M3 基线为 macOS/Linux 本地 Web+API（可附薄启动脚本一键打开浏览器）；Windows 原生支持与双击桌面安装包在 M4 交付。「0 次命令行操作」在 M1~M3 指**启动打开 Web 之后**的主微调流程全程无需碰命令行，在 M4 指从双击安装到导出全程零终端感知。
-> **规范覆盖留痕（`AGENTS.md §0.2`）**：① 本版 `REQ-ONB-001` 覆盖 `docs/design/agent-workflow/06-product.md` 中 D1（「Chat 为主入口」）的表述，改为「首页双起点分流 + 统一主线，AI 对话作为并列入口与陪跑助手」；D2（「每段一停」）在自动串联流水线中仅保留高成本/不可逆/泄漏风险闸门（R2/R4/R6），普通可逆步骤允许透明自动推进。② 用户已拍板修订 `AGENTS.md §2.6 R11` 与 `§5.3 #6`（允许无嵌套 Docker 的云卡容器实例及未装容器的个人电脑以平台托管隔离 venv 跑正式训练，保留容器模式为推荐默认，并放开 Apple Silicon 大内存本地 LoRA 限制）；`AGENTS.md` 正文已于 2026-12-26 同提交同步修订 `R11` 与 `§5.3 #6`。
+> **口径说明**：M1~M3 基线为 macOS/Linux 本地 Web+API（可附薄启动脚本一键打开浏览器）。`2026-12-29 战略修订`：里程碑序列调整为 `M1~M3-A/B → 阶段 0/M3-C → M4-A → M5 → v2.0（按需 M4-B）`；原 M4 拆分为 **M4-A**（跨平台内核 + 系统托盘/浏览器 `--app` + WinGet/`uvx` + WSL2 优先）与 **M4-B**（开源合规就绪后按需 Tauri 2 + SignPath 打包）。「0 次命令行操作」在 M1~M3 指**启动打开 Web 之后**的主微调流程全程无需碰命令行，在 M4-A 指通过托盘/独立窗口到导出全程零终端感知，在 M4-B 指双击安装包零终端感知。
+> **规范覆盖留痕（`AGENTS.md §0.2`）**：① 本版 `REQ-ONB-001` 覆盖 `docs/design/agent-workflow/06-product.md` 中 D1（「Chat 为主入口」）的表述，改为「首页双起点分流 + 统一主线，AI 对话作为并列入口与陪跑助手」；D2（「每段一停」）在自动串联流水线中仅保留高成本/不可逆/泄漏风险闸门（R2/R4/R6），普通可逆步骤允许透明自动推进。② 用户已拍板修订 `AGENTS.md §2.6 R11` 与 `§5.3 #6`（允许无嵌套 Docker 的云卡容器实例及未装容器的个人电脑以平台托管隔离 venv 跑正式训练，保留容器模式为推荐默认，并放开 Apple Silicon 大内存本地 LoRA 限制）；`AGENTS.md` 正文已于 2026-12-26 同提交同步修订 `R11` 与 `§5.3 #6`。③ 2026-12-29 战略修订依据 `docs/guide/strategy-and-painpoints-research-2026.md` 同步修订 `AGENTS.md`（基线日期、双轮驱动定位、去 MLflow 规划、M5 `unsloth_trl`+`mlx`、CI 已验 wheel 与 `M3-A/B` 真机待验证项）。
 
 | 里程碑 | 核心目标 | 成功标准 |
 | --- | --- | --- |
 | **M1** | 小白 SFT 闭环 & 真 Bug 清零 | 未接触过终端/YAML 的用户在 macOS/Linux 打开 Web 后，从「一键示例」或上传 `.xlsx`/`.csv`/`.jsonl` 出发，在 **0 次命令行操作**内完成：画像检查与清洗 → 可视化选型与参数调整 → 服务端持久化一键训练与白话监控 → 多轮流式基座/微调对比试聊（含 Linux 4-bit QLoRA 与 GPU 镜像依赖补齐）→ 导出合并权重 / GGUF（用户确认后按需下载固定版本 + SHA-256 校验的 `llama.cpp` 预编译二进制）/ Ollama，并可在开发者模式一键导出通过 `ftflow verify --standalone` 的工程代码。 |
 | **M2** | 「只有一句想法」造数据 & 生态接入 | 仅输入一句话任务目标、无需准备本地文件，即可在 Web 通过两阶段 AI 合成训练数据向导（带预算预估、审批与预览修改）或通过魔搭 / HuggingFace / 公开数据集检索一键导入数据，并无缝汇入同一条训练与导出主线；对话助手支持默认验收条件、选型、远端目标与训后继续评测/导出。 |
-| **M3** | 自租云卡小白向导与动态运行适配 | 在 AutoDL / RunPod 云卡（含预装 Docker/Podman 宿主机及无嵌套 Docker 的容器云实例）上，小白从主界面粘贴 SSH 命令完成连通与指纹确认，探测目标环境后由 Agent 与选型器动态决定运行模式（匹配 CUDA 基线的容器或隔离 venv）跑通训练、在本地网页实时观看远端日志与 Loss/显存曲线、直接拉起远端 GPU 在线试聊，并在云端完成合并/GGUF 导出回传。 |
-| **M4** | Windows 原生跨平台与桌面安装包 | 在干净的 Windows / macOS / Linux 机器上双击安装包即可直达亮/暗双主题主界面（无黑框终端）；纯连云卡场景下 **0 MB 本地 PyTorch/CUDA 下载**；本地训练按需一键安装隔离环境并跑通小模型冒烟。 |
-| **M5** | 进阶训练能力扩展 | 支持 Unsloth 加速后端（不往 `core/` 引入引擎分支）、DPO / GRPO 对齐与推理强化训练流程，以及图文多模态视觉模型（VLM）上传、训练与对话验证。 |
+| **M3**（M3-A/B 已落地，待真机验收） | 自租云卡小白向导与动态运行适配 | 在 AutoDL / RunPod 云卡（含预装 Docker/Podman 宿主机及无嵌套 Docker 的容器云实例）上，小白从主界面粘贴 SSH 命令完成连通与指纹确认，探测目标环境后由 Agent 与选型器动态决定运行模式（匹配 CUDA 基线的容器或隔离 venv）跑通训练、在本地网页实时观看远端日志与 Loss/显存曲线。 |
+| **阶段 0 / M3-C**（`2026-12-29 战略修订`） | M3-C 收口 + 静默翻车防呆 + Coding Agent 零依赖破圈 | 补齐 `REQ-CLOUD-004`（远端导出合并/GGUF 回传与清理确认）与 `REQ-EVAL-103`（SSH 隧道代理远端 GPU Playground），完成 AutoDL/Runpod 真机端到端闭环；`deploy/remote_agent.py` 固化远端侧任务完成/空闲自动关机、自动探测大盘（`/root/autodl-tmp`/`/workspace`）重定向缓存与 `HF_HUB_DISABLE_XET=1`；落地 Chat Template/EOS/`<think>`/全零 `<tool_call>` 嵌入静态安检、导出流强制 FP16 反量化合并与抽样验真、`llama.cpp` 真实 SHA-256、双向换序 LLM Judge；发布零依赖 `skills/ftflow/SKILL.md` + 裁剪 `ftflow --json`（≤4 KB）、配方可选 `report_to` 透传（SwanLab / Trackio）、`PlaygroundPanel` 采纳/修正沉淀数据新版本与纯公式 API vs 微调月度 ROI 回本估算卡。 |
+| **M4-A（瘦身先行）**（`2026-12-29 战略修订`） | 跨平台内核 + 轻量托盘分发 + 云卡 FinOps + 文档造数 | 修复 7 类 POSIX 阻塞并建三端 CI；交付 Python 系统托盘 + 自动弹浏览器 / Edge `--app` 独立窗口 + WinGet / Homebrew Cask / `uvx ftflow`（Windows 本地训练定稿：云卡优先 0 MB 下载 → WSL2 推荐 → 原生 Windows CUDA 实验性）；接入极薄云卡 FinOps API 适配器（Runpod REST v2 `stopAt` + AutoDL `autodl.art` + Vast.ai）；交付非结构化文档（PDF/DOCX/MD）→ 数据集工作台（`Docling` 通用 CPU 友好 + 可选 `MinerU 4.5`，章节级切分防泄漏并衔接两阶段合成）。 |
+| **M5（主力前移）**（`2026-12-29 战略修订`） | 多引擎跃迁：`unsloth_trl` + `mlx` + RFT + Tool-Calling + VLM | 解除 `core/ports.py` 单引擎与 Spec 单步耦合；新增 `unsloth_trl`（CUDA：DAPO/GRPO 默认 `dapo`、FP16 防失配、RTX 40/50 FP8 RL、NVFP4/MXFP4、TorchAO QAT）与 `mlx`（Apple Silicon `mlx-lm`/`mlx-vlm` 取代 PyTorch MPS）双核心后端（`core/` 零引擎字面量）；交付白话化 RFT 声明式 Grader DSL、Agentic Tool-Calling 一等模板（`role: tool` loss masking + `<think>` 配比与 Thinking Leakage 检测）、VLM 图文闭环 + `libmtmd` 双文件（主模型 + `mmproj`）GGUF 导出 + `valid.jsonl` imatrix 校准量化与导出后自动复测门禁。 |
+| **v2.0（护城河放大）**（`2026-12-29 战略修订`） | Safe-AutoResearch + Trace 飞轮 + 精简 `/mcp` + Distill 2.0 + **按需 M4-B** | 落地有限预算过夜循环 Safe-AutoResearch、基座换代一键重训回归套件、可选 FastAPI 精简 `/mcp`（≤8–10 个粗粒度异步工具，L3 必走 R4 审批）、Langfuse / Arize Phoenix / OpenAI-JSONL Trace 导入器（含脱敏检测）及 Distill 2.0（OPD + SDFT）；**M4-B** 在开源合规就绪后按需交付 Tauri 2 + `python-build-standalone` + `uv` + SignPath 免费签名桌面壳。 |
 
 ### 2.2 反目标（Anti-Goals：即使技术跑通也视为产品失败）
 
@@ -71,14 +75,20 @@
 
 ## 3 非目标（Non-Goals）
 
-以下能力明确不在 `v1.0`（含 M1~M5）范围内：
+以下能力明确不在 `v1.0` 修订路线图（M1~M3-A/B、阶段 0/M3-C、M4-A/M4-B、M5）范围内（条目内另注 v2.0 规划者除外）：
 
 - **多租户 SaaS 平台**：不做账号注册登录、RBAC 权限体系、算力排队 billing、配额计费与公网多用户隔离托管。
 - **多机分布式与 K8s 编排**：仅面向单机本机与单台自租云卡（单机多卡仅保留既有参数扩展口，不做集群调度）。
 - **重造训练内核与算子**：继续复用并封装开源训练引擎（LLaMA-Factory；M5 接入 Unsloth），不自研 attention/kernel/量化算法。
-- **通用人工数据标注平台**：只提供数据抽样预览、坏行修正、删改与去重解泄漏，不做多人标注分发与质检流。
-- **非结构化文档（PDF / Word / Markdown / TXT）自动抽取为 SFT 问答**：第一轮需求讨论未纳入，保留为 `v1.0` 之后按需评估项。
-- **Logits 级知识蒸馏**：继续仅做序列级/思维链教师蒸馏（`src/ftflow/runtime/distill.py`）。
+- **生产 LLM 反向代理网关与多人人工标注平台**：不自研生产反向代理网关或多人标注分发与质检流，生产 trace 仅通过导入器对接 Langfuse / Arize Phoenix / OpenAI-JSONL 导出（v2.0）。
+- **重型追踪与编排依赖入控制面**：不将 MLflow（61 个依赖且 3.x File Store 废弃）、SkyPilot 或 dstack 重型编排树引入控制面；实验追踪维持内置 `exp-NNN` 真源 + 配方可选透传 SwanLab / HF Trackio。
+- **多机 Ray RL 与 100B+ 超大稀疏 MoE 单卡微调**：不追多机分布式 Ray/Megatron RL 集群与 100B+ 超大稀疏 MoE 单卡微调（留给 `verl` / `SkyRL` / Tinker）。
+- **MCP 全量裸露与绕过安全护栏**：不将 26 个内部 `TOOL_REGISTRY` 工具全量塞进 MCP，不向外部 Agent 放开绕过 R4/R6 的同步执行或自由 shell（R3）。
+- **高风险打包、原生 Windows 重型栈与停滞依赖**：不使用 PyInstaller `--onefile` 打包侧车，不尝试原生 Windows 全量适配 DeepSpeed / FlashAttn2，不集成已停滞的 DataDreamer / Meta Synthetic Data Kit。
+- **真机闭环前横向摊大饼**：在 M3-A/B 真实云卡 GPU 端到端闭环、M3-C 收口与高风险代码债消化前，不无限横向扩张新产品线。
+- **Logits 级知识蒸馏**：继续仅做序列级/思维链教师蒸馏（`src/ftflow/runtime/distill.py`；开源/自托管教师 OPD 规划见 v2.0）。
+
+> **`2026-12-29 战略修订`迁出留痕**：原非目标「非结构化文档（PDF / Word / Markdown / TXT）自动抽取为 SFT 问答」已正式移出非目标清单，转入 **M4-A** 正式路线图（`Docling` + 可选 `MinerU 4.5`）。
 
 ---
 
@@ -89,6 +99,7 @@
 | **P0 小白个人用户（主）** | 非算法背景个人开发者/业务人员/爱好者 | 使用 Windows/macOS/Linux 个人电脑；手里有 CSV/Excel/JSONL 文件，或只有一句话想法；无显卡时租用 AutoDL/RunPod 等云卡；训完想在对话框验证效果、导入 Ollama/GGUF 本地使用、或下载合并后权重。 | 不读引擎文档、不开终端、不改 YAML，完成从零到可用模型导出。 |
 | **P1 进阶/开发者用户（保留兼容）** | 算法或应用工程师 | 希望先用向导快速跑通初版，再切换至开发者模式微调代码/配方、做 `sweep` 多模型对比，或导出独立工程交由团队/研发持续优化。 | 一键切开发者模式拿到完整代码、漂移控制、CLI 预览与通过 G1–G6 的独立工程。 |
 | **P2 平台 AI 助手（系统角色）** | 受控规划与诊断助手 | 严格遵守 `AGENTS.md §3.5` 与 R3/R4：仅调结构化工具、不拼自由 shell、不持有训练进程；无外部 LLM Key 时退化为确定性规则模式。 | 对话流畅、结论附证据路径、L3 高成本/破坏性动作必经人工确认。 |
+| **P3 外部 Coding Agent**（`2026-12-29 战略修订`） | 外部智能体编排入口 | Claude Code / Cursor / Codex / Antigravity 等开发者侧 Coding Agent；通过 `skills/ftflow/SKILL.md` + 裁剪 `ftflow ... --json`（≤4 KB）或可选精简 `/mcp`（≤8–10 个粗粒度异步工具）编排任务，严格受 R1–R12 / R3 / R4 约束，禁止自由拼裸训练 shell。 | 低 token 消耗完成 L1→L2→L3 安全编排，L3 高危动作仅返回 `{job_id, status, approval_id, web_url}` 等待人工审批。 |
 
 ---
 
@@ -191,7 +202,7 @@ flowchart TD
 ### 6.9 Windows 原生跨平台与桌面安装包（M4）
 
 - **REQ-XPLAT-001 [M4]**：当系统运行在 Windows、macOS 或 Linux 时，系统应将 `src/ftflow/core/locks.py`（POSIX `fcntl.flock`）、`src/ftflow/supervisor/`（`os.killpg`/`SIGTERM`/`ps` 进程组与僵尸检测）及工程模板启动脚本（新增跨平台 Python 启动入口并保留 `launch.sh` 兼容）重构为跨平台实现，并在三端通过对应测试门禁，同时保持 G1–G6 独立契约不破损。
-- **REQ-XPLAT-002 [M4]**：当平台以桌面客户端形态发布时，系统应基于 **Tauri 轻量桌面壳 + 便携 Python Sidecar** 打包输出 Windows（`.exe`/`.msi`）、macOS（`.dmg`）与 Linux（`.AppImage`/`.deb`）安装包；双击图标即无黑框终端直达主界面，关闭窗口/退出应用时仅安全回收控制面或提示确认，严格遵循 R1 不强杀后台正在运行的训练任务。
+- **REQ-XPLAT-002 [M4-A / M4-B]**：`2026-12-29 战略修订`拆分为两档——**M4-A** 交付 Python 系统托盘 + 自动弹浏览器 / Edge `--app` 独立窗口 + WinGet / Homebrew Cask / `uvx ftflow` 分发；**M4-B（按需后置）**在开源合规就绪后基于 **Tauri 2 + `python-build-standalone` + `uv` + SignPath 免费签名**（严禁 PyInstaller `--onefile`）打包输出 Windows（`.exe`/`.msi`）、macOS（`.dmg`）与 Linux（`.AppImage`/`.deb`）安装包。两档均须无黑框终端直达主界面，关闭窗口/退出应用时仅安全回收控制面或提示确认，严格遵循 R1 不强杀后台正在运行的训练任务。
 - **REQ-XPLAT-003 [M4]**：当用户首次打开桌面安装包时，系统应区分「仅使用云端算力」与「本机训练」两条引导：仅连云卡用户跳过任何本地 PyTorch/CUDA 下载；需要本机训练时（依已拍板的 R11 修订策略，未装容器的个人电脑允许以平台托管隔离 venv 执行正式训练，有容器引擎时仍优先推荐容器模式），由引导向导探测本机环境并在隔离目录一键安装对应硬件版本的训练环境，可视化展示下载进度与失败重试。
 
 ### 6.10 进阶训练能力扩展（M5）
@@ -219,11 +230,14 @@ flowchart TD
 
 ## 8 架构方案选型、数据与契约边界
 
-### 8.1 桌面端与跨平台演进方案对比（已选：方案 A）
+### 8.1 桌面端与跨平台演进方案对比（已选：方案 A，`2026-12-29 战略修订`细化为 A1 → A2）
+
+> **签名与分发核验现实（2026-12-29 官方核验）**：① Microsoft Artifact Signing（`$9.99/月`）个人开发者认证**仅限美国与加拿大（排除中国大陆）**；② 微软自 **2024 年起取消 EV 证书即时 SmartScreen 信誉**，Windows 11 开启 Smart App Control（SAC）会硬拦截未签名应用；③ **macOS 15+ 取消右键绕过 Gatekeeper**，须 `$99/年` Apple Developer 公证；④ 直接竞品 Kiln AI 采用 Python 系统托盘 + 内嵌 Uvicorn + 浏览器分发。
 
 | 方案 | 做法 | 优点 | 权衡 | 结论 |
 | --- | --- | --- | --- | --- |
-| **方案 A（推荐 / 已选）** | **M1~M3** 在现有 `React 19 + FastAPI` 上高速落地全部小白闭环、生态接入与云卡能力；**M4** 完成 Windows 跨平台重构后，用 **Tauri + 便携 Python Sidecar** 零改造套壳打包 | 100% 复用现有代码、桌面壳体积轻（约 10 MB 壳体级）、前 3 期交付速度最快且不受打包工具链拖慢，终态同样是零终端双击安装包 | M1~M3 阶段暂通过一键本地启动器自动弹开浏览器，M4 交付双击安装包 | **用户已确认选定** |
+| **方案 A1（M4-A 先行 / 已拍板）** | 完成 Windows 7 类 POSIX 阻塞重构后，交付 **Python 系统托盘 + 自动弹浏览器 / Edge `--app` 独立窗口 + `uvx ftflow` / WinGet / Homebrew Cask**（Windows 本地训练：云卡优先 0 MB → WSL2 推荐 → 原生 CUDA 实验性） | 100% 复用现有 Web+API；绕过浏览器下载 MOTW SmartScreen 蓝屏与个人签名门槛；避开 WebKitGTK/WKWebView 三端兼容泥潭；交付最快且把研发主力前移给 M5 | 非单文件 `.exe`/`.dmg` 原生壳形态 | **2026-12-29 拍板先行** |
+| **方案 A2（M4-B 按需后置）** | 开源合规就绪后演进为 **Tauri 2 + `python-build-standalone` + `uv`**（严禁 PyInstaller `--onefile` 防 Defender 误报与冷启动慢），配合 **SignPath Foundation 免费代码签名**打包 Win/macOS | 轻量桌面壳体（约 10 MB 壳体级）、双击零终端、免自费购买受限商业签名证书 | 依赖开源合规资格审核与跨平台打包 CI 维护成本 | **按需后置至 v2.0 周期** |
 | **方案 B** | 从 M1 第一步就搭建 Rust/Tauri 桌面工程并重构跨平台锁，所有功能直接在桌面客户端里开发 | 第一天即是桌面双击形态 | 前期被跨平台打包、WebView 差异、签名与 Sidecar 保活分散大量精力，小白核心闭环显著延期 | 未选 |
 | **方案 C** | 节奏同方案 A，但 M4 改用 Electron 打包桌面壳 | 纯 JS/TS 工具链无需 Rust、三端浏览器内核渲染完全一致 | 安装包增加约 150 MB，常驻内存占用显著高于 Tauri | 未选 |
 
@@ -246,7 +260,7 @@ flowchart TD
 4. 入口组织：首页双起点分流 + 统一主线，开发者工具全部保留并默认折叠进开发者模式。
 5. 跨平台与启动：纳入 Windows 原生跨平台与双击桌面安装包（零终端感知）+ 清爽亮/暗双主题引导式界面。
 6. 训练能力范围：M1~M4 专注 SFT 极致体验，M5 纳入 Unsloth、DPO/GRPO 与 VLM。
-7. 演进与文档方案：采用方案 A（Tauri 渐进套壳），按 M1~M5 写入 `docs/spec/prd-v1.0.md` 供评审后再进入各期技术设计。
+7. 演进与文档方案：采用方案 A（2026-12-26 基线为 Tauri 渐进套壳，按 M1~M5 写入 `docs/spec/prd-v1.0.md`；`2026-12-29 战略修订`细化为 **A1（M4-A 托盘 / 浏览器 `--app` / WinGet / `uvx`）→ A2（M4-B Tauri 2 + `python-build-standalone` + `uv` + SignPath 按需后置）**，里程碑序列调整为 `M1~M3-A/B → 阶段 0/M3-C → M4-A → M5 → v2.0（按需 M4-B）`）。
 8. **运行与容器红线（`OQ-08`）**：修订 `AGENTS.md §2.6 R11` 与 `§5.3 #6`（已于 2026-12-26 同步更新 `AGENTS.md`）——允许无嵌套 Docker 的云卡容器实例（AutoDL/RunPod 等）及未装容器的个人电脑使用平台托管的隔离 venv 跑正式训练（容器模式仍保留为推荐默认），并放开 Apple Silicon 大内存本地 LoRA 限制（仍禁 MPS 下 QLoRA）。
 9. **CUDA 基线与镜像策略（`OQ-09`）**：不固定写死单一 CUDA 版本或单一镜像策略；改为探测目标环境后由 Agent 与环境选型器动态决策（匹配宿主机驱动 CUDA、容器引擎或隔离 venv，严格输出结构化计划交由确定性 Runtime 执行，遵守 R3）。
 10. **M1 QLoRA 4-bit 与 GPU 镜像依赖（`OQ-10`）**：提前到 M1 一步到位——放宽 `verify.py` G4 支持 PEP 508 平台条件标记引入 Linux `bitsandbytes`，并同步在 M1 补齐 `docker/ftflow-train-gpu.Dockerfile` 缺失依赖，确保 QLoRA 训完即刻可 4-bit 评测与试聊。
@@ -282,7 +296,8 @@ flowchart TD
 
 ## 10 依赖与 R4 审批清单
 
-> 以下新增依赖或外部工具在进入对应里程碑的技术设计前，**必须按 `AGENTS.md §2.6 R4` 与 §3.2 走 ADR + 明确审批**，并同步更新 `uv.lock` / `web/pnpm-lock.yaml` 或镜像定义；本文档本身不引入任何依赖。
+> 以下新增依赖或外部工具在进入对应里程碑的技术设计前，**必须按 `AGENTS.md §2.6 R4` 与 §3.2 走 ADR + 明确审批**，并同步更新 `uv.lock` / `web/pnpm-lock.yaml` 或镜像定义；本文档本身（含 `2026-12-29 战略修订`）不引入任何新依赖。
+> **`2026-12-29 战略修订`移除留痕**：明确**移除**原 `AGENTS.md` 规划中的 `MLflow`（61 个依赖且 3.x File Store 废弃），不引入控制面；实验追踪保持内置 `exp-NNN` 真源，按需由生成工程可选透传 `swanlab` / `trackio`。
 
 | 里程碑 | 预计新增依赖 / 外部服务 | 用途 | 备注 |
 | --- | --- | --- | --- |
@@ -292,12 +307,15 @@ flowchart TD
 | **M1** | `bitsandbytes`（Linux 平台条件标记）及 GPU 镜像补齐依赖（`flash-attn` / `liger-kernel`） | QLoRA 4-bit 评测/试聊与 GPU 镜像一致化 | 需同步放宽 `core/verify.py` G4 支持 PEP 508 平台标记（`§8.3 #10`） |
 | **M1** | 可选轻量前端 E2E 工具（如 Playwright） | 核心小白旅程回归验证 | 仅 dev 依赖，不进运行时包 |
 | **M2** | `huggingface_hub`（或受控 HTTP 协议客户端） | HF 模型/数据集检索与带进度下载 | 需评估与现有 `httpx` 直调方案的取舍 |
-| **M2** | 公开数据集平台 API（除魔搭/HF 外的目标平台） | 扩展公开数据集检索与导入 | 目标清单见 §13 开放问题 `OQ-03` |
+| **M2** | 公开数据集平台 API（除魔搭/HF 外的目标平台） | 扩展公开数据集检索与导入 | 已归档：见 §13 `OQ-03` 归档与 `ADR-0030`（首批仅 ModelScope/HF，预留 `DatasetHubAdapter` Protocol） |
 | **M3** | `keyring`（及可选 SSH 密码/库支持，如 `paramiko` 或 `sshpass` 替代评估） | 安全存储与一次性注入云卡 SSH 公钥 | 绝不写明文配置；需安全评审 |
 | **M3** | Docker 引擎与探测驱动的动态 CUDA/镜像或隔离 venv 适配 | 兼容云卡预装 Docker 及无嵌套 Docker 容器云实例 | 不固定单一 CUDA 基线（`§8.3 #9`），严守 R3 结构化决策 |
-| **M4** | 跨平台文件锁（如 `filelock` 或标准库 `msvcrt`+`fcntl` 封装） | 替换 POSIX `fcntl.flock` | 优先评估标准库方案（`AGENTS.md §5.1`） |
-| **M4** | Rust / Tauri 工具链与便携 Python 分发（如 `python-build-standalone`） | Windows/macOS/Linux 双击桌面安装包 | 涉及 CI 构建机与安装包签名（见 `OQ-05`） |
-| **M5** | `unsloth`、多模态依赖（如 `pillow` / VLM 处理器） | 加速后端与多模态微调 | 严禁装入控制面 venv，仅进独立训练环境/镜像 |
+| **阶段 0 / M3-C** | `swanlab` / `trackio`（可选） | 训练指标外部看板透传 | **仅生成工程可选依赖**，零控制面依赖，不替换 `exp-NNN` 真源 |
+| **M4-A** | 跨平台文件锁（优先标准库 `msvcrt`+`fcntl`/`LockFileEx` 封装） | 替换 POSIX `fcntl.flock` 与共享锁 | 优先评估标准库方案（`AGENTS.md §5.1`） |
+| **M4-A** | `docling` / 可选 `mineru`（Basic 包 ~400 MB） | 非结构化文档（PDF/DOCX/MD）→ 数据集解析 | **评估可选 extra 或独立隔离解析进程**（防膨胀控制面 6 运行依赖，待 ADR 确认） |
+| **M4-B（按需）** | Rust / Tauri 2 工具链、`python-build-standalone`、`uv` | Windows/macOS/Linux 双击桌面安装包 | 严禁 PyInstaller `--onefile`；走 SignPath 免费签名（见 `OQ-05` 归档） |
+| **M5** | `unsloth` / `trl`、多模态依赖（如 `pillow` / VLM 处理器） | CUDA 加速后端、DAPO/GRPO、QAT/NVFP4 与多模态微调 | **仅限 CUDA 训练环境/镜像**，严禁装入控制面 venv |
+| **M5** | `mlx-lm` / `mlx-vlm` | Apple Silicon 原生训练后端（取代 PyTorch MPS） | **仅限 macOS 训练环境**，严禁装入控制面 venv |
 
 ---
 
@@ -322,9 +340,11 @@ flowchart TD
 | --- | --- | --- | --- | --- |
 | **M1** | 小白 SFT 闭环 & 真 Bug 清零 | `REQ-ONB-001~005`、`REQ-FIX-001~007`、`REQ-DATA-201~204`、`REQ-SEL-101~102`、`REQ-RUN-101~104`、`REQ-EVAL-101~102`、`REQ-EXP-101~103` | 本 PRD 评审定稿 + M1 ADR | 单测/ruff/mypy/前端构建/`fitness_check.sh` 全绿；干净本地环境浏览器零 CLI 跑通示例与 `.xlsx` 全流程 + Linux 4-bit 评测/试聊 + 确认后按需下载校验 `llama.cpp` 导出 Ollama/GGUF/Merged；开发者模式导出通过 G1–G6。 |
 | **M2** | 「只有一句想法」造数据 & 三方生态 | `REQ-ECO-001~005` | M1 闭环稳定 + M2 ADR | Web 无本地数据经 AI 合成与数据集搜索两条路均可跑通训练验证导出；ModelScope/HF 双源带进度拉取；对话助手与工作台双向打通且 LLM 确认/路由回归测试全绿。 |
-| **M3** | 自租云卡小白向导 & 动态运行适配 | `REQ-CLOUD-001~004`、`REQ-EVAL-103` | M1 + M2 完成 + 真实云卡测试机 | 在真实云卡（覆盖 Docker 宿主机与无嵌套 Docker 的容器云实例）完成粘贴 SSH 接入、探测后动态决策运行模式与 CUDA 适配跑通训练、实时日志/曲线、远端试聊、云端导出回传。 |
-| **M4** | Windows 原生跨平台 & 桌面安装包 | `REQ-XPLAT-001~003` | M1~M3 API 与前端稳定 + M4 ADR | Windows/macOS/Linux 三端通过锁/进程/脚本测试门禁；双击安装包零黑框进入主界面；纯云卡模式零本地 PyTorch 下载；本机按需引导安装冒烟通过。 |
-| **M5** | 进阶训练能力扩展 | `REQ-ADV-001~003` | M1~M4 稳定 + 各子项独立 ADR | Unsloth 契约测试与小模型冒烟通过；DPO/GRPO 端到端链路跑通；VLM 图文上传/训练/试聊冒烟通过。 |
+| **M3**（M3-A/B） | 自租云卡小白向导 & 动态运行适配 | `REQ-CLOUD-001~003` | M1 + M2 完成 + 真实云卡测试机 | 代码已落地（ADR-0032/0033）；待阶段 0 在真实 AutoDL/Runpod 完成 `cu118/121/124`、Docker `--gpus`、`managed_venv` 与增量遥测端到端验收。 |
+| **阶段 0 / M3-C**（`2026-12-29 战略修订`） | M3-C 收口 + 静默翻车防呆 + Coding Agent 零依赖破圈 | `REQ-CLOUD-004`、`REQ-EVAL-103` + 战略修订新增护栏 | M3-A/B 代码基线 + AutoDL/Runpod 真机 | 远端导出回传与清理确认、远端 GPU Playground SSH 隧道代理通过真机验收；`remote_agent.py` 远端自动关机/大盘缓存重定向/`HF_HUB_DISABLE_XET=1` 生效；模板与全零 `<tool_call>` 静态安检、FP16 反量化合并验真、`llama.cpp` SHA-256、双向换序 Judge 落地；`skills/ftflow/SKILL.md` + `ftflow --json`（≤4 KB）、SwanLab/Trackio 透传、ROI 估算卡上线。 |
+| **M4-A（瘦身先行）**（`2026-12-29 战略修订`） | 跨平台内核 + 轻量托盘分发 + 云卡 FinOps + 文档造数 | `REQ-XPLAT-001`、`REQ-XPLAT-003` + FinOps / 文档造数 ADR | 阶段 0/M3-C 收口 + M4-A ADR | 7 类 POSIX 阻塞清零且三端 CI 绿；Python 系统托盘/浏览器 `--app` + WinGet/Homebrew Cask/`uvx` 分发就绪；Runpod REST v2 `stopAt`/AutoDL `autodl.art`/Vast.ai 薄适配打通；`Docling`/可选 `MinerU 4.5` 文档→数据集章节级防泄漏管线冒烟通过。 |
+| **M5（主力前移）**（`2026-12-29 战略修订`） | 多引擎跃迁：`unsloth_trl` + `mlx` + RFT + Tool-Calling + VLM | `REQ-ADV-001~003`（升级扩展） | M4-A 稳定 + 各子项独立 ADR | `core/ports.py` 多后端路由与 Spec 多阶段打通；`unsloth_trl`（DAPO/FP16/FP8 RL/NVFP4/QAT）与 `mlx`（替代 MPS）契约与冒烟全绿；Grader DSL RFT、Tool-Calling 一等模板（含 Thinking Leakage 检测）、VLM 图文闭环 + `mmproj` 双文件导出 + imatrix 量化与导出后自动复测门禁通过。 |
+| **v2.0（含按需 M4-B）**（`2026-12-29 战略修订`） | Safe-AutoResearch + Trace 飞轮 + 精简 `/mcp` + Distill 2.0 + Tauri 2 | 新增需求另立 PRD/ADR + `REQ-XPLAT-002`（M4-B） | M5 稳定 + 开源合规/SignPath 就绪（M4-B） | Safe-AutoResearch 预算墙循环与基座换代回归套件可用；可选精简 `/mcp`（≤8–10 工具，L3 必走 R4）与外部 Trace 导入器上线；OPD/SDFT 冒烟通过；M4-B Tauri 2 + `python-build-standalone` + `uv` + SignPath 安装包三端实测零黑框（严禁 PyInstaller `--onefile`）。 |
 
 ### 12.2 核心 GWT 验收矩阵
 
@@ -378,11 +398,11 @@ flowchart TD
 
 ## 13 开放问题
 
-> **已拍板归档**：`OQ-01`（`llama.cpp` 按需确认下载 + SHA-256 校验）、`OQ-08`（修订 R11 放开无嵌套 Docker 云卡/本机隔离 venv 与 Apple Silicon 本地 LoRA）、`OQ-09`（探测环境后由 Agent 动态决策 CUDA 与运行模式）、`OQ-10`（M1 一步到位支持 Linux `bitsandbytes` 平台标记与 GPU 镜像补包）均已由用户于 2026-12-26 拍板，见 `§8.3 #8–#11`；`OQ-02`（Excel 多 Sheet 默认首个非空 Sheet + Sheet 下拉选择，见 `ADR-0026`）已随 M1-C 落地归档；`OQ-03`（2026-12-27 用户拍板 A1：M2-B 首批仅接入 ModelScope 与 HuggingFace，抽象可扩展 `DatasetHubAdapter` Protocol 预留 OpenDataLab/Kaggle 插件位且不伪造数据，见 `ADR-0030`）已归档；下方仅保留后续低紧迫或远期里程碑待定项。
+> **已拍板归档**：`OQ-01`（`llama.cpp` 按需确认下载 + SHA-256 校验）、`OQ-08`（修订 R11 放开无嵌套 Docker 云卡/本机隔离 venv 与 Apple Silicon 本地 LoRA）、`OQ-09`（探测环境后由 Agent 动态决策 CUDA 与运行模式）、`OQ-10`（M1 一步到位支持 Linux `bitsandbytes` 平台标记与 GPU 镜像补包）均已由用户于 2026-12-26 拍板，见 `§8.3 #8–#11`；`OQ-02`（Excel 多 Sheet 默认首个非空 Sheet + Sheet 下拉选择，见 `ADR-0026`）已随 M1-C 落地归档；`OQ-03`（2026-12-27 用户拍板 A1：M2-B 首批仅接入 ModelScope 与 HuggingFace，抽象可扩展 `DatasetHubAdapter` Protocol 预留 OpenDataLab/Kaggle 插件位且不伪造数据，见 `ADR-0030`）已归档；**2026-12-29 战略修订归档**：`OQ-04`（Windows 训练路径定稿：**云卡优先 0 MB 下载 → WSL2 推荐 → 原生 Windows CUDA 实验性**，禁 DeepSpeed/FA2）、`OQ-05`（桌面分发与签名定稿：**M4-A 托盘/浏览器 `--app`/WinGet/`uvx` 避签名门槛；M4-B 合规就绪后走 SignPath Foundation 免费代码签名**，因 Artifact Signing 仅限美加且微软 2024 起取消 EV 即时 SmartScreen 信誉）、`OQ-06`（M5 VLM 首批重点适配模型族定稿：**`Qwen3.5-4B/9B`、`Qwen3-VL`、`Gemma 4 E4B`、`PaddleOCR-VL-0.9B`**）。下方保留历史跟踪项与已关闭对照。
 
 | ID | 问题 | 影响范围 | 负责人 | 截止时机 |
 | --- | --- | --- | --- | --- |
-| **OQ-04** | Windows 本地训练支持范围：优先走 **原生 Windows Python+CUDA**，还是 **WSL2** 作为默认推荐路径（影响 PyTorch/`bitsandbytes`/Docker Desktop 兼容性）？ | `REQ-XPLAT-001`、`REQ-XPLAT-003` | rs | M4 技术设计评审前 |
-| **OQ-05** | M4 桌面安装包（`.exe`/`.dmg`）是否购置代码签名与 macOS 公证证书（影响小白双击时是否出现系统拦截弹窗）？ | `REQ-XPLAT-002` | rs | M4 打包发布前 |
-| **OQ-06** | M5 多模态视觉微调（VLM）首批重点适配哪 1~2 个模型族（如 Qwen2.5-VL / GLM-4V / Gemma-3）？ | `REQ-ADV-003` | rs | M5 立项评审前 |
+| ~~**OQ-04**~~ | ~~Windows 本地训练支持范围~~ → 已归档（2026-12-29）：云卡优先（0 MB）→ WSL2 推荐 → 原生 Windows CUDA 实验性 | `REQ-XPLAT-001`、`REQ-XPLAT-003` | rs | 已归档 |
+| ~~**OQ-05**~~ | ~~M4 桌面安装包签名与公证策略~~ → 已归档（2026-12-29）：M4-A 托盘/WinGet/`uvx` 避签名，M4-B 走 SignPath 免费签名 | `REQ-XPLAT-002` | rs | 已归档 |
+| ~~**OQ-06**~~ | ~~M5 VLM 首批重点适配模型族~~ → 已归档（2026-12-29）：`Qwen3.5-4B/9B`、`Qwen3-VL`、`Gemma 4 E4B`、`PaddleOCR-VL-0.9B` | `REQ-ADV-003` | rs | 已归档 |
 | **OQ-07** | 既有 `AGENTS.md §1.1` 与 `docs/design/architecture.md`、`docs/spec/prd-v0.2.md` 中的部分陈旧口径（如测试数、GUI 版本表述、`ftflow web` help 文案仍写「只读 API」）是否安排在 M1 首个清理 PR 中同步更新？ | 文档一致性 | rs | M1 开工时 |

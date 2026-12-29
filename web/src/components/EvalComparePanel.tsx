@@ -126,6 +126,12 @@ function computeWinRateText(report: EvaluationJudgeReport): string {
   return `${((report.wins.finetuned / decided) * 100).toFixed(1)}%`;
 }
 
+function formatConsistencyPercent(rate: number): string {
+  const pct = rate * 100;
+  const rounded = Number(pct.toFixed(1));
+  return Number.isInteger(rounded) ? `${Math.round(pct)}%` : `${rounded.toFixed(1)}%`;
+}
+
 function MetricDirectionCard({ metric }: { metric: EvaluationMetricSummary }) {
   const meta = metricDirectionMeta(metric.key);
   const deltaCls =
@@ -238,6 +244,11 @@ function JudgeSampleCard({ item }: { item: EvaluationJudgeSampleResult }) {
 
 function JudgeReportSection({ report }: { report: EvaluationJudgeReport }) {
   const winRate = computeWinRateText(report);
+  const consistencyRate = report.position_consistency_rate;
+  const hasConsistency =
+    typeof consistencyRate === "number" && Number.isFinite(consistencyRate);
+  const inconsistentCount = report.inconsistent_count ?? 0;
+  const selfPrefWarning = report.self_preference_warning?.trim() || null;
   return (
     <div className="judge-panel">
       <div className="judge-wins-row">
@@ -249,10 +260,21 @@ function JudgeReportSection({ report }: { report: EvaluationJudgeReport }) {
         </span>
         <span className="chip">已评 {report.judged_count} / 失败 {report.failed_count}</span>
         <span className="chip">微调胜率：<span className="mono">{winRate}</span></span>
+        {hasConsistency ? (
+          <span className="chip">
+            位置一致率：<span className="mono">{formatConsistencyPercent(consistencyRate)}</span>
+            {inconsistentCount > 0 ? `（不一致 ${inconsistentCount} 条）` : ""}
+          </span>
+        ) : null}
         <span className="badge ok">微调胜 {report.wins.finetuned}</span>
         <span className="badge">基座胜 {report.wins.base}</span>
         <span className="badge">平局 {report.wins.tie}</span>
       </div>
+      {selfPrefWarning ? (
+        <div className="eval-compare-warning" role="alert">
+          <AlertTriangleIcon size={14} /> {selfPrefWarning}
+        </div>
+      ) : null}
       {report.stopped_reason ? (
         <div className="eval-compare-warning">
           <AlertTriangleIcon size={14} /> 提前停止原因：{report.stopped_reason}
@@ -302,6 +324,12 @@ function JudgePlanConfirmBox(props: {
           {plan.estimated_total_tokens}
         </span>
         <span className="chip">{plan.blind ? "盲测乱序：开启" : "盲测乱序：关闭"}</span>
+        {plan.dual_order ? <span className="chip">双向换序：开启</span> : null}
+        {plan.estimated_calls !== undefined ? (
+          <span className="chip">
+            预计调用：<span className="mono">{plan.estimated_calls}</span> 次
+          </span>
+        ) : null}
       </div>
       {!plan.configured ? (
         <div className="eval-compare-warning">
@@ -356,6 +384,7 @@ export function EvalComparePanel({
     String(DEFAULT_JUDGE_MAX_SAMPLES),
   );
   const [judgeBlind, setJudgeBlind] = useState(true);
+  const [judgeDualOrder, setJudgeDualOrder] = useState(false);
   const [judgePlan, setJudgePlan] = useState<EvalJudgePlan | null>(null);
   const [judgePlanning, setJudgePlanning] = useState(false);
   const [judgeRunning, setJudgeRunning] = useState(false);
@@ -461,6 +490,7 @@ export function EvalComparePanel({
       const plan = await planEvalJudge(name, token, {
         max_samples: clamped,
         blind: judgeBlind,
+        dualOrder: judgeDualOrder,
       });
       if (epochRef.current !== epoch) return;
       setJudgePlan(plan);
@@ -490,7 +520,7 @@ export function EvalComparePanel({
       const res = await runEvalJudge(
         name,
         token,
-        { max_samples: clamped, blind: judgeBlind },
+        { max_samples: clamped, blind: judgeBlind, dualOrder: judgeDualOrder },
         newIdempotencyKey(),
       );
       if (epochRef.current !== epoch) return;
@@ -574,12 +604,16 @@ export function EvalComparePanel({
       </div>
 
       {adaptersError ? (
-        <div className="notice error">读取权重版本列表失败：{adaptersError}</div>
+        <div className="notice error" role="alert">
+          读取权重版本列表失败：{adaptersError}
+        </div>
       ) : null}
 
       {evalFeedback ? (
         evalFeedback.kind === "error" ? (
-          <div className="notice error eval-feedback">{evalFeedback.text}</div>
+          <div className="notice error eval-feedback" role="alert">
+            {evalFeedback.text}
+          </div>
         ) : (
           <p className="banner ok-banner eval-feedback">
             <CheckCircleIcon size={14} /> {evalFeedback.text}
@@ -657,6 +691,18 @@ export function EvalComparePanel({
               />
               <span className="small">盲测打乱顺序</span>
             </label>
+            <label className="inline-param">
+              <input
+                type="checkbox"
+                checked={judgeDualOrder}
+                disabled={judgePlanning || judgeRunning}
+                onChange={(event) => {
+                  setJudgeDualOrder(event.target.checked);
+                  setJudgePlan(null);
+                }}
+              />
+              <span className="small">双向换序防位置偏见（2× 费用）</span>
+            </label>
             <button
               type="button"
               disabled={judgePlanning || judgeRunning}
@@ -670,7 +716,11 @@ export function EvalComparePanel({
           调用前会先执行零费用预估（dry_run）；仅在你显式点击「确认调用付费裁判」后才会发送请求。
         </p>
 
-        {judgeError ? <div className="notice error">{judgeError}</div> : null}
+        {judgeError ? (
+          <div className="notice error" role="alert">
+            {judgeError}
+          </div>
+        ) : null}
         {judgeNotice ? (
           <p className="banner ok-banner">
             <CheckCircleIcon size={14} /> {judgeNotice}

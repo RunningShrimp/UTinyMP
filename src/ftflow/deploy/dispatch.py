@@ -48,6 +48,7 @@ LIVE_TELEMETRY_FILES = frozenset({"vram.json", "vram_samples.jsonl"})
 MAX_DRAIN_CHUNKS = 32
 REMOTE_SYNC_FALLBACK_DIR = "state/remote_sync"
 HASH_CHUNK_BYTES = 1024 * 1024
+DEFAULT_IDLE_GRACE_MINUTES = 15.0
 
 TerminalCallback = Callable[[Path, str], None]
 
@@ -74,6 +75,10 @@ class _JobSpecInput:
     run: runner.RunContext
     run_relative: str
     path_prefix: str
+    post_job_action: str = "none"
+    idle_grace_minutes: float = DEFAULT_IDLE_GRACE_MINUTES
+    max_runtime_minutes: float | None = None
+    disable_xet: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -232,7 +237,13 @@ def _build_job_spec(spec_in: _JobSpecInput) -> dict[str, Any]:
     run_dir 让 agent 知道往哪放 vram.json（远端显存采样落 run 目录）；
     vram.json 进产物清单，没采样出来时 manifest 自然不含它（文件级判断）。
     """
-    return {
+    env: dict[str, str] = {
+        "PYTHONUNBUFFERED": "1",
+        "PATH_PREFIX": spec_in.path_prefix,
+    }
+    if spec_in.disable_xet is not None:
+        env["HF_HUB_DISABLE_XET"] = "1" if spec_in.disable_xet else "0"
+    spec: dict[str, Any] = {
         "id": spec_in.job_id,
         "kind": "train",
         "command": spec_in.argv,
@@ -244,8 +255,14 @@ def _build_job_spec(spec_in: _JobSpecInput) -> dict[str, Any]:
             f"{spec_in.run_relative}/vram.json",
             f"{spec_in.run_relative}/vram_samples.jsonl",
         ],
-        "env": {"PYTHONUNBUFFERED": "1", "PATH_PREFIX": spec_in.path_prefix},
+        "env": env,
     }
+    if spec_in.post_job_action != "none":
+        spec["post_job_action"] = spec_in.post_job_action
+        spec["idle_grace_minutes"] = spec_in.idle_grace_minutes
+    if spec_in.max_runtime_minutes is not None:
+        spec["max_runtime_minutes"] = spec_in.max_runtime_minutes
+    return spec
 
 
 def _job_spec(

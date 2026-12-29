@@ -17,6 +17,7 @@ import {
   readNumber,
   readObject,
   readString,
+  resolveApiUrl,
   setNonEmptyField,
   stringRows,
   type JsonObject,
@@ -331,7 +332,7 @@ export async function uploadDataFile(
   file: File,
 ): Promise<UploadDataResult> {
   const response = await fetch(
-    `${BASE}/projects/${encodeURIComponent(name)}/data/upload`,
+    resolveApiUrl(`${BASE}/projects/${encodeURIComponent(name)}/data/upload`),
     {
       method: "POST",
       headers: {
@@ -696,6 +697,44 @@ export async function editDataSample(
   const obj = asObject(body);
   if (!obj) throw new Error("编辑样本响应不合法");
   return parseMutationBase(obj);
+}
+
+export type AppendDataSamplePayload = {
+  messages: DataSampleMessage[];
+  rebuild?: boolean;
+  source_tag?: string;
+};
+
+export type AppendDataSampleResult = DataMutationBaseResult & {
+  row_index?: number | null;
+  source_tag?: string | null;
+};
+
+/** 追加单条样本至 raw.jsonl（POST /api/projects/{name}/data/samples，发送 Idempotency-Key）。 */
+export async function appendDataSample(
+  name: string,
+  payload: AppendDataSamplePayload,
+  token: string,
+  idempotencyKey?: string,
+): Promise<AppendDataSampleResult> {
+  const bodyPayload: JsonObject = {
+    messages: payload.messages,
+    rebuild: payload.rebuild ?? false,
+  };
+  setNonEmptyField(bodyPayload, "source_tag", payload.source_tag);
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/data/samples`,
+    token,
+    bodyPayload,
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("追加样本响应不合法");
+  return {
+    ...parseMutationBase(obj),
+    ...("row_index" in obj ? { row_index: readFinite(obj, "row_index") } : {}),
+    ...("source_tag" in obj ? { source_tag: readString(obj, "source_tag") } : {}),
+  };
 }
 
 /** 批量删除 raw.jsonl 指定样本行（POST /api/projects/{name}/data/samples/delete，R4 confirm=true）。 */

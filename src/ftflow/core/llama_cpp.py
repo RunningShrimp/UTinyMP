@@ -14,6 +14,7 @@ import os
 import platform
 import re
 import shutil
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,9 @@ from ftflow.core.errors import EXIT_APPROVAL, EXIT_PREFLIGHT, FtwError
 ENV_LLAMA_CPP_DIR = "FTFLOW_LLAMA_CPP_DIR"
 CONVERT_SCRIPT = "convert_hf_to_gguf.py"
 QUANTIZE_BINARY = "llama-quantize"
+IMATRIX_BINARY = "llama-imatrix"
+MTMD_CLI_BINARY = "llama-mtmd-cli"
+LLAMA_CLI_BINARY = "llama-cli"
 CACHE_REL_ROOT = Path(paths.WORKSPACE_CACHE_DIR) / "tools" / "llama.cpp"
 PINNED_TAG = "unverified-2026-12-26"
 SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -62,7 +66,7 @@ RELEASE_MANIFEST: dict[str, ReleaseAsset] = {
         platform_key=key,
         archive_type="tar.gz" if key.startswith("linux-") else "zip",
     )
-    for key in ("darwin-arm64", "linux-x86_64", "linux-arm64")
+    for key in ("darwin-arm64", "linux-x86_64", "linux-arm64", "windows-x86_64")
 }
 
 
@@ -76,15 +80,19 @@ def detect_platform_key() -> str:
         return "linux-x86_64"
     if system == "linux" and machine in ("aarch64", "arm64"):
         return "linux-arm64"
+    if system == "windows" and machine in ("x86_64", "amd64"):
+        return "windows-x86_64"
     return f"{system}-{machine}"
 
 
-def _tool_candidates(base: Path, tool_name: str) -> tuple[Path, Path, Path]:
-    return (
-        base / tool_name,
-        base / "build" / "bin" / tool_name,
-        base / "bin" / tool_name,
-    )
+def _tool_candidates(base: Path, tool_name: str) -> tuple[Path, ...]:
+    names = [tool_name]
+    if sys.platform == "win32" and not tool_name.lower().endswith((".py", ".exe")):
+        names.append(f"{tool_name}.exe")
+    candidates: list[Path] = []
+    for name in names:
+        candidates.extend((base / name, base / "build" / "bin" / name, base / "bin" / name))
+    return tuple(candidates)
 
 
 def _find_in_env(tool_name: str) -> Path | None:

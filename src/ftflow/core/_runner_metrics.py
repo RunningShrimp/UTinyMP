@@ -11,7 +11,6 @@ import math
 import os
 import platform
 import re
-import signal
 import subprocess
 import threading
 from collections import deque
@@ -21,7 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import jobs, models, vram
+from ftflow.core import jobs, models, platform_ops, vram
 from ftflow.core import settings as ws_settings
 from ftflow.core._runner_runtime import (
     GIT_TIMEOUT,
@@ -614,14 +613,12 @@ def _append_tail(buffer: deque[str], chars: int, chunk: str) -> int:
     return chars
 
 
-def _kill_process_group(
-    proc: subprocess.Popen[str], sig: signal.Signals = signal.SIGKILL
-) -> None:
-    """向子进程所在的整个进程组发信号，组已消失或无权限时回退 proc.kill()。"""
+def _kill_process_group(proc: subprocess.Popen[str], *, force: bool = True) -> None:
+    """向子进程所在的整个进程组发送终止信号，失败时回退 proc.kill()。"""
     try:
-        os.killpg(proc.pid, sig)
+        platform_ops.kill_process_group(proc.pid, force=force)
         return
-    except (ProcessLookupError, PermissionError, OSError):
+    except (ProcessLookupError, PermissionError, OSError, ValueError):
         pass
     try:
         proc.kill()
@@ -643,7 +640,7 @@ def _drain_stream(
 
         def _kill_expired() -> None:
             timed_out.set()
-            _kill_process_group(proc, signal.SIGKILL)
+            _kill_process_group(proc, force=True)
 
         timer = threading.Timer(timeout, _kill_expired)
         timer.daemon = True
@@ -657,7 +654,7 @@ def _drain_stream(
             tail_chars = _append_tail(tail_chunks, tail_chars, clean)
         returncode = proc.wait()
     except BaseException:
-        _kill_process_group(proc, signal.SIGKILL)
+        _kill_process_group(proc, force=True)
         try:
             proc.wait(timeout=2)
         except (OSError, subprocess.TimeoutExpired):
@@ -708,9 +705,9 @@ def stream_to_log(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                pass_fds=opts.fds,
+                **platform_ops.popen_pass_fds_kwargs(opts.fds),
                 env=merged_env,
-                start_new_session=True,
+                **platform_ops.popen_group_kwargs(),
             )
         except OSError as exc:
             message = ws_settings.scrub_secrets(f"启动失败：{exc}\n", opts.secrets)

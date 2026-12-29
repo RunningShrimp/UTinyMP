@@ -26,7 +26,7 @@ from typing import Any
 import yaml
 
 from ftflow import __version__
-from ftflow.core import edits, jobs, locks, models
+from ftflow.core import edits, jobs, locks, models, ports
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -56,13 +56,17 @@ from ftflow.core.selector import (
     recommend,
 )
 from ftflow.core.spec import (
+    MAX_TRAINING_STEPS,
     SUPPORTED_TASKS,
     Project,
+    TrackingSpec,
     TrainingStep,
     load_project,
     patch_spec,
     validate_mapping,
 )
+
+PIPELINE_STEPS_PATH = "recipes/pipeline_steps.yaml"
 
 # Spec → 配方键的直拷映射（ADR-0017 §5）：11c 漂移检测（core/drift.py）与改参数
 # 路由（agent/code_proposals.py）共用这一份，别再各写一张表。只收「值原样进配方」
@@ -85,6 +89,7 @@ TEMPLATES = (
     ("README.md.tpl", "README.md"),
     ("requirements.txt.tpl", "requirements.txt"),
     ("launch.sh.tpl", "launch.sh"),
+    ("launch.py.tpl", "launch.py"),
     ("build_data.py.tpl", "build_data.py"),
     ("_runtime.py.tpl", "_runtime.py"),
     ("eval.py.tpl", "eval.py"),
@@ -180,13 +185,76 @@ def recipe_method(method: str) -> tuple[str, int | None]:
     return "lora", None
 
 
+def _tracking_recipe_lines(tracking: TrackingSpec) -> list[str]:
+    """实验追踪配置 → 配方附加行；provider=none 返回空列表以保持旧工程零漂移。"""
+    if tracking.provider == "none":
+        return []
+    if tracking.provider == "swanlab":
+        lines = ["use_swanlab: true"]
+        if tracking.project:
+            # 始终加双引号，避免 "123"/"1.0"/"true"/"null" 被 YAML 解析成非字符串。
+            lines.append(f"swanlab_project: {json.dumps(tracking.project, ensure_ascii=False)}")
+        if tracking.mode == "local":
+            lines.append("swanlab_mode: local")
+        return lines
+    if tracking.provider == "trackio":
+        lines = ["report_to: trackio"]
+        if tracking.project:
+            lines.append(f"run_name: {json.dumps(tracking.project, ensure_ascii=False)}")
+        return lines
+    if tracking.provider == "mlflow":
+        return ["report_to: mlflow"]
+    if tracking.provider == "wandb":
+        return ["report_to: wandb"]
+    return []
+
+
+def _recipe_extra_lines(
+    project: Project, step: TrainingStep, finetuning_type: str, quantization_bit: int | None
+) -> list[str]:
+    """拼装量化、精度、LoRA、效率开关、调度器与追踪的配方附加行。"""
+    hyper, options = project.training.hyperparameters, project.training.backend_options
+    efficiency = project.training.efficiency
+    extra: list[str] = []
+    if quantization_bit is not None:
+        extra.append(f"quantization_bit: {quantization_bit}")
+    if step.precision in ("bf16", "fp16"):
+        extra.append(f"{step.precision}: true")
+    if finetuning_type == "lora":
+        # 远端真机实测（2026-11-16 gpu198）：参数名是 lora_target，lora_target_modules
+        # 会被 HfArgumentParser 拒收（exit 9）；`all` 表示全部线性层。
+        mods = step.lora.target_modules
+        target = "all" if mods == "all_linear" else ", ".join(TARGET_MODULES[mods])
+        extra.extend([
+            f"lora_rank: {step.lora.rank}",
+            f"lora_alpha: {step.lora.alpha}",
+            f"lora_target: {target}",
+        ])
+    if efficiency.liger:
+        extra.append("enable_liger_kernel: true")
+    if efficiency.flash_attn:
+        extra.append("flash_attn: fa2")
+    if efficiency.packing:
+        extra.extend(["packing: true", "neat_packing: true"])
+    if efficiency.offload_optimizer and finetuning_type == "full":
+        extra.append("optim: adamw_8bit")
+    if "max_steps" in options:
+        extra.append(f"max_steps: {int(options['max_steps'])}")
+    if hyper.get("scheduler") is not None:
+        extra.append(f"lr_scheduler_type: {_scalar(str(hyper['scheduler']))}")
+    if hyper.get("warmup_ratio") is not None:
+        extra.append(f"warmup_ratio: {_scalar(float(hyper['warmup_ratio']))}")
+    extra.extend(_tracking_recipe_lines(project.training.tracking))
+    return extra
+
+
 def _recipe_values(project: Project) -> dict[str, str]:
     """把 Spec 的超参与引擎配置翻成配方模板的占位符值。
 
     引擎私有参数从 backend_options 取；配方结构在模板里，参数在这里，两者不重叠。
     11a 选型字段（03-selector §4）也在这里进配方：
     - precision → bf16/fp16 二选一互斥；None = 引擎默认，不写；
-    - lora.rank/alpha/target_modules → lora_rank/lora_alpha/lora_target_modules
+    - lora.rank/alpha/target_modules → lora_rank/lora_alpha/lora_target
       （仅 finetuning_type=lora 时有效，全参不挂 adapter）；
     - efficiency → true 才进配方，false/None = 引擎默认；adamw_8bit 仅全参
       （LoRA 的优化器状态不在基座权重上，8bit 化无意义）；
@@ -194,43 +262,11 @@ def _recipe_values(project: Project) -> dict[str, str]:
     - scheduler/warmup_ratio 仅在 hyperparameters 中显式存在且非 None 时写入，
       避免旧工程产生误报漂移。
     """
-    step = _single_step(project)
+    step = _primary_step(project)
     hyper = project.training.hyperparameters
     options = project.training.backend_options
     finetuning_type, quantization_bit = recipe_method(step.method)
-    extra: list[str] = []
-    if quantization_bit is not None:
-        extra.append(f"quantization_bit: {quantization_bit}")
-    if step.precision == "bf16":
-        extra.append("bf16: true")
-    elif step.precision == "fp16":
-        extra.append("fp16: true")
-    if finetuning_type == "lora":
-        extra.append(f"lora_rank: {step.lora.rank}")
-        extra.append(f"lora_alpha: {step.lora.alpha}")
-        # LLaMA-Factory 的参数名是 lora_target（逗号分隔字符串）；`all` 关键字
-        # 就是「全部线性层」语义（远端真机实测：lora_target_modules 会被
-        # HfArgumentParser 拒收，exit 9——2026-11-16 gpu198 实测）。
-        if step.lora.target_modules == "all_linear":
-            extra.append("lora_target: all")
-        else:
-            extra.append(f"lora_target: {', '.join(TARGET_MODULES[step.lora.target_modules])}")
-    efficiency = project.training.efficiency
-    if efficiency.liger:
-        extra.append("enable_liger_kernel: true")
-    if efficiency.flash_attn:
-        extra.append("flash_attn: fa2")
-    if efficiency.packing:
-        extra.append("packing: true")
-        extra.append("neat_packing: true")
-    if efficiency.offload_optimizer and finetuning_type == "full":
-        extra.append("optim: adamw_8bit")
-    if "max_steps" in options:
-        extra.append(f"max_steps: {int(options['max_steps'])}")
-    if "scheduler" in hyper and hyper["scheduler"] is not None:
-        extra.append(f"lr_scheduler_type: {_scalar(str(hyper['scheduler']))}")
-    if "warmup_ratio" in hyper and hyper["warmup_ratio"] is not None:
-        extra.append(f"warmup_ratio: {_scalar(float(hyper['warmup_ratio']))}")
+    extra = _recipe_extra_lines(project, step, finetuning_type, quantization_bit)
     return {
         "RECIPE_MODEL": _scalar(project.model.id),
         "RECIPE_STAGE": _scalar(step.task),
@@ -275,33 +311,92 @@ def _distill_values(project: Project) -> dict[str, str]:
     }
 
 
-def _engine_version(package: str) -> str | None:
-    """从 requirements 模板取引擎包钉住的版本；取不到返回 None（由 verify 报出来）。"""
-    text = (TEMPLATE_DIR / "requirements.txt.tpl").read_text(encoding="utf-8")
-    match = re.search(rf"^{re.escape(package)}==([^\s;#]+)", text, re.MULTILINE)
-    return match.group(1) if match else None
+def _primary_step(project: Project) -> TrainingStep:
+    """取主训练步骤（steps[0]）；校验 1 <= len(steps) <= MAX_TRAINING_STEPS。
 
-
-def _single_step(project: Project) -> TrainingStep:
-    """取唯一的训练步骤；多段直接报错，不静默只取第一段。
-
-    校验层已经挡住多段（spec._training_errors），这里是绕过校验时的第二道闸。
+    校验层已经挡住空序列与超限步骤（spec._training_errors），这里是绕过校验时的第二道闸。
     """
-    if len(project.training.steps) != 1:
+    count = len(project.training.steps)
+    if count < 1 or count > MAX_TRAINING_STEPS:
         raise FtwError(
-            f"生成器只支持单段训练：Spec 里有 {len(project.training.steps)} 段",
-            hint="先 ftflow validate 修好 Spec（PRD §15：training.steps 预留）",
+            f"生成器仅支持 1–{MAX_TRAINING_STEPS} 段训练：Spec 里有 {count} 段",
+            code=EXIT_CONFIG,
+            hint="先 ftflow validate 修好 Spec",
         )
     return project.training.steps[0]
 
 
-def _lock(project: Project) -> dict[str, Any]:
+def _render_pipeline_steps(steps: Sequence[TrainingStep]) -> str:
+    """渲染多阶段顺序训练清单（仅 len(steps) > 1 时调用，单步工程零漂移）。"""
+    rows: list[dict[str, Any]] = []
+    for index, step in enumerate(steps, start=1):
+        entry: dict[str, Any] = {
+            "step": index,
+            "task": step.task,
+            "method": step.method,
+            "backend": step.backend,
+            "quant_scheme": step.quant_scheme,
+        }
+        if step.dpo is not None:
+            entry["dpo"] = step.dpo.model_dump()
+        if step.grpo is not None:
+            entry["grpo"] = step.grpo.model_dump()
+        rows.append(entry)
+    payload = {
+        "apiVersion": "ftflow/v1",
+        "kind": "TrainingPipelineSteps",
+        "steps": rows,
+    }
+    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+
+
+def _standalone_spec(project: Project) -> tuple[Any, ports.StandaloneTrainSpec]:
+    """通过端口读取主训练后端的独立工程规格；core 层保持零引擎字面量。"""
+    step = _primary_step(project)
+    adapter = ports.get_engine_adapter(step.backend)
+    spec_fn = getattr(adapter, "standalone_train_spec", None)
+    if not callable(spec_fn):
+        raise FtwError(
+            f"引擎适配器 {step.backend} 未实现 standalone_train_spec",
+            code=EXIT_CONFIG,
+            hint="请升级或补全该引擎适配器的独立工程生成接口",
+        )
+    return adapter, spec_fn(task=step.task, modality=project.model.modality)
+
+
+def _recipe_relpaths(project: Project) -> tuple[str, ...]:
+    """返回当前工程主后端生效的配方相对路径集合（去重，零引擎字面量）。"""
+    _, train_spec = _standalone_spec(project)
+    return tuple(dict.fromkeys((TRAIN_RECIPE_PATH, train_spec.recipe_relpath)))
+
+
+def _train_script_values(train_spec: ports.StandaloneTrainSpec) -> dict[str, str]:
+    return {
+        "TRAIN_ENGINE_BIN": repr(train_spec.binary),
+        "TRAIN_ENGINE_ENV": repr(train_spec.env_vars),
+        "TRAIN_SUBCMD": repr(train_spec.train_subcmd),
+        "TRAIN_ENGINE_LABEL": repr(train_spec.engine_label),
+        "TRAIN_REQUIREMENTS": "\n".join(train_spec.train_requirements),
+    }
+
+
+def _lock(
+    project: Project, train_spec: ports.StandaloneTrainSpec | None = None
+) -> dict[str, Any]:
     """ftflow.lock 内容：生成器版本、模板 hash、引擎版本、镜像引用（运行时不读）。"""
-    step = _single_step(project)
+    step = _primary_step(project)
+    if train_spec is None:
+        _, train_spec = _standalone_spec(project)
+    engine_entry: dict[str, Any] = {
+        "name": step.backend,
+        "version": train_spec.engine_version,
+    }
+    if train_spec.engine_package != step.backend:
+        engine_entry["package"] = train_spec.engine_package
     return {
         "generator": {"name": "ftflow", "version": __version__},
         "templates": {"hash": template_hash()},
-        "engine": {"name": step.backend, "version": _engine_version(step.backend)},
+        "engine": engine_entry,
         "runtime": {
             "image": project.runtime.image,
             "image_digest": project.runtime.image_digest,
@@ -326,24 +421,41 @@ def locked_engine(project_dir: Path) -> tuple[str, str]:
 
 def render_files(project: Project) -> dict[str, str]:
     """按工程相对路径返回全部生成物内容；不读写磁盘。"""
+    adapter, train_spec = _standalone_spec(project)
     values = {
         "NAME": project.metadata.name,
         "VERSION": __version__,
         "GOAL": project.metadata.goal or "",
         **_recipe_values(project),
         **_distill_values(project),
+        **_train_script_values(train_spec),
     }
-    files = {
-        relative: _render((TEMPLATE_DIR / name).read_text(encoding="utf-8"), values, name)
-        for name, relative in TEMPLATES
-    }
+    raw_renderer = getattr(adapter, "render_standalone_recipe", None)
+    recipe_renderer = (
+        raw_renderer
+        if callable(raw_renderer) and train_spec.recipe_relpath != RECIPE_PATH
+        else None
+    )
+    files: dict[str, str] = {}
+    for name, relative in TEMPLATES:
+        if recipe_renderer is not None and relative in (TRAIN_RECIPE_PATH, RECIPE_PATH):
+            continue
+        files[relative] = _render((TEMPLATE_DIR / name).read_text(encoding="utf-8"), values, name)
+    if recipe_renderer is not None:
+        rendered_recipe = str(recipe_renderer(project.model_dump()))
+        files[TRAIN_RECIPE_PATH] = rendered_recipe
+        files[train_spec.recipe_relpath] = rendered_recipe
     pipeline = {
         "apiVersion": "ftflow/v1",
         "kind": "DataPipeline",
         "steps": [{"id": step.id, "with": step.params or {}} for step in project.data.pipeline],
     }
     files[PIPELINE_PATH] = yaml.safe_dump(pipeline, allow_unicode=True, sort_keys=False)
-    files[LOCK_PATH] = yaml.safe_dump(_lock(project), allow_unicode=True, sort_keys=False)
+    files[LOCK_PATH] = yaml.safe_dump(
+        _lock(project, train_spec), allow_unicode=True, sort_keys=False
+    )
+    if len(project.training.steps) > 1:
+        files[PIPELINE_STEPS_PATH] = _render_pipeline_steps(project.training.steps)
     return files
 
 
@@ -688,7 +800,7 @@ def selector_brief(project: Project, project_dir: Path) -> SelectorBrief:
     task 取唯一训练步（多段已被校验挡住）；goal 取 task.brief.goal，缺省退
     metadata.goal；code_heavy 本版没有识别口径，恒 False（03-selector §3 输入表）。
     """
-    step = _single_step(project)
+    step = _primary_step(project)
     brief = project.task.brief
     return SelectorBrief(
         task=step.task,
@@ -790,7 +902,7 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
             code=EXIT_CONFIG,
             hint="先 ftflow validate <name>",
         )
-    step = _single_step(project)
+    step = _primary_step(project)
     hyper = choice.hyperparams
     changes = [
         _change("/model/id", project.model.id, choice.model),
@@ -803,6 +915,12 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
         "backend": step.backend,
         "precision": choice.precision,
     }
+    if step.quant_scheme != "none":
+        new_step["quant_scheme"] = step.quant_scheme
+    if step.dpo is not None:
+        new_step["dpo"] = step.dpo.model_dump()
+    if step.grpo is not None:
+        new_step["grpo"] = step.grpo.model_dump()
     if hyper.rank is not None:
         new_step["lora"] = {
             "rank": hyper.rank,
@@ -859,12 +977,15 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
     )
     states = edits.classify_files(project_dir, project)
     adopted = set(adopted_files(project_dir))
+    trailing_steps = [
+        trailing.model_dump(exclude_none=True) for trailing in project.training.steps[1:]
+    ]
     patch_spec(
         project_dir,
         {
             "model": {**project.model.model_dump(), "id": choice.model},
             "training": {
-                "steps": [new_step],
+                "steps": [new_step, *trailing_steps],
                 "efficiency": efficiency,
                 "target": target,
                 "hyperparameters": {**training.hyperparameters, **recommended_hyper},
@@ -876,7 +997,7 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
     if not updated_errors:
         rendered = render_files(updated_project)
         fresh_baselines: dict[str, str] = {}
-        for relative in (RECIPE_PATH, TRAIN_RECIPE_PATH):
+        for relative in _recipe_relpaths(updated_project):
             if relative in adopted or states.get(relative) in edits.HAND_EDITED_STATES:
                 continue
             body = rendered.get(relative)
@@ -987,7 +1108,7 @@ def _apply_model_and_step_patch(
         model_raw["id"] = clean_id
     elif patch.model_source is not None and effective_source != "local":
         _validate_model_id_value(project.model.id, effective_source)
-    step = _single_step(project)
+    step = _primary_step(project)
     step_raw = updated_raw.setdefault("training", {}).setdefault("steps", [{}])[0]
     if patch.method is not None:
         changes.append(_change("/training/steps/0/method", step.method, patch.method))
@@ -1064,17 +1185,18 @@ def _check_recipe_conflicts(
     project: Project,
     drift_checker: Callable[[Path], Sequence[dict[str, Any]]] | None,
 ) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    recipe_files = frozenset(_recipe_relpaths(project))
     states = edits.classify_files(project_dir, project)
     adopted = set(adopted_files(project_dir))
     hand_edited = sorted(
-        rel for rel in RECIPE_FILES if states.get(rel) in edits.HAND_EDITED_STATES
+        rel for rel in recipe_files if states.get(rel) in edits.HAND_EDITED_STATES
     )
-    adopted_recipes = sorted(rel for rel in RECIPE_FILES if rel in adopted)
+    adopted_recipes = sorted(rel for rel in recipe_files if rel in adopted)
     raw_drifts = list(drift_checker(project_dir)) if drift_checker is not None else []
     recipe_drifts = [
         entry
         for entry in raw_drifts
-        if entry.get("file") in RECIPE_FILES
+        if entry.get("file") in recipe_files
         and (
             entry.get("file") in adopted
             or states.get(str(entry.get("file"))) != edits.FileState.SPEC_AHEAD
@@ -1134,7 +1256,7 @@ def _check_mps_and_warnings(
         profile is not None
         and profile.accelerator == "mps"
         and patch.method is None
-        and _single_step(updated_project).method == "qlora"
+        and _primary_step(updated_project).method == "qlora"
     ):
         return [MPS_QLORA_WARNING]
     return []
@@ -1148,9 +1270,10 @@ def _commit_visual_files(
     opts: ApplyConfigOptions,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     fresh_rendered = render_files(updated_project)
+    recipe_files = sorted(set(_recipe_relpaths(updated_project)))
     files_to_write = {
         "project.yaml": yaml.safe_dump(updated_raw, allow_unicode=True, sort_keys=False),
-        **{rel: fresh_rendered[rel] for rel in sorted(RECIPE_FILES) if rel in fresh_rendered},
+        **{rel: fresh_rendered[rel] for rel in recipe_files if rel in fresh_rendered},
     }
     reason = (
         "visual config update（覆盖配方手改）"
@@ -1179,9 +1302,10 @@ def _commit_visual_files(
 def _drift_after_summary(
     project_dir: Path,
     drift_checker: Callable[[Path], Sequence[dict[str, Any]]] | None,
+    recipe_files: Collection[str] = RECIPE_FILES,
 ) -> dict[str, Any]:
     after_raw = list(drift_checker(project_dir)) if drift_checker is not None else []
-    recipe_after = [entry for entry in after_raw if entry.get("file") in RECIPE_FILES]
+    recipe_after = [entry for entry in after_raw if entry.get("file") in recipe_files]
     return {"has_drift": bool(recipe_after), "count": len(recipe_after), "drifts": recipe_after}
 
 
@@ -1215,7 +1339,8 @@ def _write_visual_config_locked(
     regen_result, fresh_rendered = _commit_visual_files(
         root, name, updated_raw, updated_project, opts
     )
-    written_recipes = set(regen_result.get("written", [])) & RECIPE_FILES
+    updated_recipes = frozenset(_recipe_relpaths(updated_project))
+    written_recipes = set(regen_result.get("written", [])) & updated_recipes
     cleared_targets = sorted(
         written_recipes
         | (set(hand_edited) | set(adopted_recipes) if opts.force_overwrite else set())
@@ -1227,7 +1352,7 @@ def _write_visual_config_locked(
         "warnings": warnings,
         "edit_id": regen_result.get("edit_id"),
         "overwritten": cleared_targets,
-        "drift_after": _drift_after_summary(project_dir, opts.drift_checker),
+        "drift_after": _drift_after_summary(project_dir, opts.drift_checker, updated_recipes),
         "spec": updated_project.model_dump(mode="json"),
     }
 

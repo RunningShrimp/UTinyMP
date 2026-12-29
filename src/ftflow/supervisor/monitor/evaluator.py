@@ -13,7 +13,6 @@ tests/test_monitor.py（REQ-OPS-001）。
 
 from __future__ import annotations
 
-import fcntl
 import json
 import math
 import os
@@ -29,7 +28,7 @@ from typing import Any, Final, Literal
 from pydantic import Field
 
 from ftflow.adapters import llamafactory
-from ftflow.core import jobs, locks, logs, paths, runner, vram
+from ftflow.core import jobs, locks, logs, paths, platform_ops, runner, vram
 from ftflow.core.chat import Finding, FindingEvidence
 from ftflow.core.errors import FtwError
 from ftflow.core.hardware import load_cached
@@ -292,7 +291,7 @@ def _signal_lock(root: Path, job_id: str) -> Iterator[None]:
     lock_file.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        platform_ops.lock_fd(fd, shared=False, blocking=True)
         yield
     finally:
         os.close(fd)

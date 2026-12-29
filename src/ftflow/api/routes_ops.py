@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from ftflow import __version__
 from ftflow.api.common import (
     API_PREFIX,
     JOB_TERMINAL_EVENTS,
@@ -22,6 +23,7 @@ from ftflow.api.common import (
     PROBLEM_MEDIA_TYPE,
     AppContext,
     data_problem,
+    ftw_problem_response,
     idempotency_key,
     idempotent_lookup,
     job_payload,
@@ -39,8 +41,9 @@ from ftflow.api.routes_projects import (
     _safe_run_file,
     _sanitize_json_value,
 )
-from ftflow.core import hardware, jobs, locks, pipelines, runner
+from ftflow.core import autoresearch, hardware, jobs, locks, pipelines, runner
 from ftflow.core.errors import (
+    EXIT_APPROVAL,
     EXIT_CONFIG,
     EXIT_INTERNAL,
     EXIT_REMOTE_UNREACHABLE,
@@ -50,6 +53,11 @@ from ftflow.core.errors import (
 )
 from ftflow.deploy import dispatch, orchestrate
 from ftflow.supervisor import monitor, recovery, service
+
+DESKTOP_ACTIVE_JOBS_LIMIT = 20
+DESKTOP_R1_NOTICE = (
+    "退出桌面窗口仅关闭本地 Web 控制面，后台正在运行的训练/评测任务不受影响（R1）。"
+)
 
 
 class HealDecisionRequest(BaseModel):
@@ -247,7 +255,41 @@ def build_router(ctx: AppContext) -> APIRouter:
         """取消流水线（R1：只清租约与状态，绝不停止已在跑后台任务）。"""
         return _handle_cancel_pipeline(root, name, pipeline_id, request)
 
+    @router.get(f"{API_PREFIX}/desktop/status")
+    def desktop_status() -> JSONResponse:
+        """桌面壳只读状态接口（受 Bearer 中间件保护）。"""
+        return _handle_desktop_status(root)
+
+    _register_autoresearch_routes(router, root)
     return router
+
+
+def _handle_desktop_status(root: Path) -> JSONResponse:
+    """返回桌面壳只读状态快照（在跑任务最多返回 20 条，含 R1 安全退出说明）。"""
+    active = jobs.active_jobs(root)
+    summary = [
+        {
+            "id": job.id,
+            "project": job.project,
+            "kind": job.kind,
+            "status": job.status,
+        }
+        for job in active[:DESKTOP_ACTIVE_JOBS_LIMIT]
+    ]
+    return JSONResponse(
+        status_code=200,
+        content=scrub_obj(
+            root,
+            {
+                "ok": True,
+                "version": __version__,
+                "active_jobs_count": len(active),
+                "active_jobs": summary,
+                "r1_safe_quit": True,
+                "r1_notice": DESKTOP_R1_NOTICE,
+            },
+        ),
+    )
 
 
 def _replay_pipeline_response(
@@ -506,3 +548,221 @@ def _handle_heal_decision(
         return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
     return _execute_heal_decision(ctx, proj_dir, job_id, payload, request)
 
+
+def _ar_response(
+    root: Path,
+    session: autoresearch.AutoResearchSession,
+    *,
+    status_code: int = 200,
+    replayed: bool | None = None,
+) -> JSONResponse:
+    content: dict[str, Any] = {"session": scrub_obj(root, session.model_dump(mode="json"))}
+    if replayed is not None:
+        content["replayed"] = replayed
+    return JSONResponse(status_code=status_code, content=content)
+
+
+def _ar_replay(root: Path, request: Request, name: str, bound: str) -> JSONResponse:
+    try:
+        existing = autoresearch.get_autoresearch_session(root, name, bound)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    if existing is None:
+        return problem_response(request, 404, f"AutoResearch 会话不存在：{bound}")
+    return _ar_response(root, existing, status_code=200, replayed=True)
+
+
+def _handle_ar_plan(
+    root: Path, name: str, payload: autoresearch.AutoResearchPlanRequest, request: Request
+) -> JSONResponse:
+    project_dir(root, name)
+    try:
+        result = autoresearch.plan_autoresearch(root, name, payload)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    return JSONResponse(status_code=200, content=scrub_obj(root, result))
+
+
+def _handle_ar_list(root: Path, name: str, limit: int, request: Request) -> JSONResponse:
+    project_dir(root, name)
+    try:
+        items = autoresearch.list_autoresearch_sessions(root, name, limit=limit)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    rows = [scrub_obj(root, item.model_dump(mode="json")) for item in items]
+    return JSONResponse(status_code=200, content={"sessions": rows, "count": len(rows)})
+
+
+def _handle_ar_get(root: Path, name: str, run_id: str, request: Request) -> JSONResponse:
+    project_dir(root, name)
+    try:
+        session = autoresearch.get_autoresearch_session(root, name, run_id)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    if session is None:
+        return problem_response(request, 404, f"AutoResearch 会话不存在：{run_id}")
+    return _ar_response(root, session, status_code=200)
+
+
+def _handle_ar_create(
+    root: Path, name: str, payload: autoresearch.AutoResearchPlanRequest, request: Request
+) -> JSONResponse:
+    project_dir(root, name)
+    key = idempotency_key(request)
+    if not payload.confirm:
+        return ftw_problem_response(
+            root,
+            request,
+            FtwError(
+                "启动 Safe-AutoResearch 预算循环命中 R4 审批红线，需要显式确认",
+                code=EXIT_APPROVAL,
+                hint="请先调用 plan 预览预算与失败聚类，确认后传入 confirm=true",
+            ),
+        )
+    scope = f"autoresearch:create:{name}"
+    fp = jobs.request_fingerprint({"project": name, "payload": payload.model_dump(mode="json")})
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fp)
+    if found and bound is not None:
+        return _ar_replay(root, request, name, bound)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fp):
+        return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    try:
+        session = autoresearch.create_autoresearch_session(root, name, payload, actor="web")
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return ftw_problem_response(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, session.run_id)
+    return _ar_response(root, session, status_code=201, replayed=False)
+
+
+def _handle_ar_round(
+    root: Path,
+    name: str,
+    run_id: str,
+    payload: autoresearch.RoundOutcomeInput,
+    request: Request,
+) -> JSONResponse:
+    project_dir(root, name)
+    key = idempotency_key(request)
+    if not autoresearch.RUN_ID_RE.fullmatch(run_id):
+        return problem_response(
+            request, 422, f"非法的 AutoResearch run_id：{run_id}", code=EXIT_CONFIG
+        )
+    scope = f"autoresearch:round:{name}:{run_id}"
+    fp = jobs.request_fingerprint(
+        {"project": name, "run_id": run_id, "payload": payload.model_dump(mode="json")}
+    )
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fp)
+    if found and bound is not None:
+        return _ar_replay(root, request, name, bound)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fp):
+        return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    try:
+        session = autoresearch.record_round_outcome(root, name, run_id, payload)
+    except autoresearch.AutoResearchNotFoundError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return problem_response(request, 404, scrub(root, exc.message), code=exc.code)
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return ftw_problem_response(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, session.run_id)
+    return _ar_response(root, session, status_code=200, replayed=False)
+
+
+def _handle_ar_rollback(
+    root: Path,
+    name: str,
+    run_id: str,
+    payload: autoresearch.AutoResearchRollbackRequest,
+    request: Request,
+) -> JSONResponse:
+    project_dir(root, name)
+    key = idempotency_key(request)
+    if not autoresearch.RUN_ID_RE.fullmatch(run_id):
+        return problem_response(
+            request, 422, f"非法的 AutoResearch run_id：{run_id}", code=EXIT_CONFIG
+        )
+    if not payload.confirm:
+        return ftw_problem_response(
+            root,
+            request,
+            FtwError(
+                "回滚 AutoResearch 会话命中 R4 审批红线，需要显式确认",
+                code=EXIT_APPROVAL,
+                hint="请传入 confirm=true 后再执行",
+            ),
+        )
+    scope = f"autoresearch:rollback:{name}:{run_id}"
+    fp = jobs.request_fingerprint(
+        {"project": name, "run_id": run_id, "payload": payload.model_dump(mode="json")}
+    )
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fp)
+    if found and bound is not None:
+        return _ar_replay(root, request, name, bound)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fp):
+        return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    try:
+        session = autoresearch.rollback_autoresearch(root, name, run_id, payload, actor="web")
+    except autoresearch.AutoResearchNotFoundError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return problem_response(request, 404, scrub(root, exc.message), code=exc.code)
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return ftw_problem_response(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, session.run_id)
+    return _ar_response(root, session, status_code=200, replayed=False)
+
+
+def _register_autoresearch_routes(router: APIRouter, root: Path) -> None:
+    """注册 Safe-AutoResearch 有限预算过夜循环 REST 子路由。"""
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/autoresearch/plan")
+    def plan_autoresearch_route(
+        name: str, payload: autoresearch.AutoResearchPlanRequest, request: Request
+    ) -> JSONResponse:
+        return _handle_ar_plan(root, name, payload, request)
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/autoresearch")
+    def list_autoresearch_route(
+        name: str,
+        request: Request,
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    ) -> JSONResponse:
+        return _handle_ar_list(root, name, limit, request)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/autoresearch", status_code=201)
+    def create_autoresearch_route(
+        name: str, payload: autoresearch.AutoResearchPlanRequest, request: Request
+    ) -> JSONResponse:
+        return _handle_ar_create(root, name, payload, request)
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/autoresearch/{{run_id}}")
+    def get_autoresearch_route(name: str, run_id: str, request: Request) -> JSONResponse:
+        return _handle_ar_get(root, name, run_id, request)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/autoresearch/{{run_id}}/rounds")
+    def record_autoresearch_round_route(
+        name: str,
+        run_id: str,
+        payload: autoresearch.RoundOutcomeInput,
+        request: Request,
+    ) -> JSONResponse:
+        return _handle_ar_round(root, name, run_id, payload, request)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/autoresearch/{{run_id}}/rollback")
+    def rollback_autoresearch_route(
+        name: str,
+        run_id: str,
+        payload: autoresearch.AutoResearchRollbackRequest,
+        request: Request,
+    ) -> JSONResponse:
+        return _handle_ar_rollback(root, name, run_id, payload, request)

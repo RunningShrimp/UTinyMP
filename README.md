@@ -58,7 +58,7 @@ bitsandbytes 退 10 并提示 `--method lora`，引擎版本与 `ftflow.lock` �
 
 ```bash
 uv run ftflow export demo --to ./deliverable   # 拷出可交付目录（不带数据与产物）
-uv run ftflow import wrapped --from ./train.sh  # 接管已有训练脚本，原脚本不改
+uv run ftflow import wrapped --source ./train.sh  # 接管已有训练脚本，原脚本不改
 uv run ftflow pull demo --model                # 把模型下到 workspace 的 cache/models/
 uv run ftflow distill plan demo                 # 估算成本（不发请求）
 uv run ftflow distill run demo --limit 3        # 合成；无 key 时用 --fixture 回放
@@ -187,7 +187,7 @@ dev 模式（`pnpm -C web dev`）必须 `ftflow web --port 8010`：`web/vite.con
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `select [--target] [--apply]` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `up <name> [--target] [--eval] [--dry-run] [--yes]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `model export <name> [--format] [--adapter] [--out] [--quant] [--ollama-name] [--register] [--dry-run]` / `doctor [--target] [--fix] [--yes]` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `select [--target] [--apply]` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `up <name> [--target] [--eval] [--dry-run] [--yes]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `model export <name> [--format] [--adapter] [--out] [--quant] [--ollama-name] [--register] [--dry-run]` / `doctor [--target] [--fix] [--yes]` / `import <name> --source` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
 
 ## 开发
 

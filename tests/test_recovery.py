@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 import yaml
 
-from ftflow.core import generator, jobs
+from ftflow.core import generator, hardware, jobs
 from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
 from ftflow.core.workspace import init_workspace, new_project
@@ -1278,7 +1278,8 @@ def test_switch_model_option_cache_source_hf_local_and_fallback_params(
     assert sw_cached.download_gb == 0.0
     assert "缓存" in sw_cached.description
 
-    # 3) MPS 24GB（预算 14.4GB）排除 LoRA 超预算的 Qwen2.5-7B（16GB），选 Qwen3-4B（10GB）
+    # 3) MPS 24GB（预算 14.4GB）排除超预算的 Qwen2.5-7B（16GB）和视觉模型 gemma-4-E4B-it，
+    # 仅在 text 候选中选 <8B 最高分的 Qwen3.5-4B（4.0B，score 91，10GB，高于 Qwen3-4B 的 89）
     mps_24 = hardware.HardwareProfile(target="local", accelerator="mps", memory_gb=24)
     plan_mps = recovery.exhausted_plan(
         {"batch_size": 1, "grad_accum": 8},
@@ -1290,7 +1291,7 @@ def test_switch_model_option_cache_source_hf_local_and_fallback_params(
         ),
     )
     sw_mps = next(opt for opt in plan_mps.options if opt.id == "switch_model")
-    assert sw_mps.fixes[0].after == "Qwen/Qwen3-4B"
+    assert sw_mps.fixes[0].after == "Qwen/Qwen3.5-4B"
 
     # 4) model.source=hf 使用 candidate.hf_id（<3B 最大为 gemma-2-2b-it）
     plan_hf = recovery.exhausted_plan(
@@ -1612,3 +1613,120 @@ def test_decide_approval_rejects_crafted_local_switch_on_non_local_spec(tmp_path
     assert recovery.pending_approval(run_dir) is not None
     spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
     assert spec["model"] == {"id": "Qwen/Qwen3-8B", "source": "modelscope"}
+
+
+def test_switch_model_strictly_preserves_modality(tmp_path: Path) -> None:
+    """switch_model 严禁跨模态降级：text 只换 text，vision 只换 vision，最小视觉模型不降级。"""
+    step = {"method": "lora", "precision": "bf16", "lora": {"rank": 16, "alpha": 32}}
+    mps_24 = hardware.HardwareProfile(target="local", accelerator="mps", memory_gb=24)
+    root, _ = prepare(tmp_path)
+
+    def _switch(
+        model_id: str,
+        *,
+        source: str = "modelscope",
+        profile: hardware.HardwareProfile | None = None,
+    ) -> recovery.RecoveryOption | None:
+        plan = recovery.exhausted_plan(
+            {"batch_size": 1, "grad_accum": 8},
+            {"cutoff_len": 256},
+            ["oom"],
+            step_context=step,
+            context=recovery.PlanContext(
+                model_id=model_id, model_source=source, profile=profile, root=root
+            ),
+        )
+        return next((opt for opt in plan.options if opt.id == "switch_model"), None)
+
+    sw_text_mps = _switch("Qwen/Qwen3-8B", profile=mps_24)
+    assert sw_text_mps is not None and sw_text_mps.fixes[0].after == "Qwen/Qwen3.5-4B"
+    sw_text_hf = _switch("LLM-Research/Llama-3.2-3B-Instruct", source="hf")
+    assert sw_text_hf is not None and sw_text_hf.fixes[0].after == "google/gemma-2-2b-it"
+    sw_vl = _switch("Qwen/Qwen3-VL-8B-Instruct")
+    assert sw_vl is not None and sw_vl.fixes[0].after == "LLM-Research/gemma-4-E4B-it"
+    assert _switch("LLM-Research/gemma-4-E2B-it") is None
+
+
+def test_read_plan_context_modality_and_vision_vram_guard(tmp_path: Path) -> None:
+    """read_plan_context 透传合法模态；本地视觉模型与视觉塔显存预算校验生效。"""
+    root, project = prepare(tmp_path)
+    write_spec(
+        project,
+        model={"id": "/models/custom-vl-4b", "source": "local", "modality": "vision"},
+        training={
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
+            "hyperparameters": {"batch_size": 1, "grad_accum": 8, "lr": 1.0e-4, "epochs": 1},
+            "backend_options": {"cutoff_len": 256},
+        },
+    )
+    ctx_vl = recovery.read_plan_context(project, root=root)
+    assert ctx_vl.modality == "vision"
+    sw_local = recovery._switch_model_option("/models/custom-vl-4b", context=ctx_vl)
+    assert sw_local is not None
+    assert sw_local.fixes[-1].after == "LLM-Research/gemma-4-E2B-it"
+
+    spec_path = project / "project.yaml"
+    bad_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    bad_spec["model"] = {"id": "Qwen/Qwen3-8B", "source": "modelscope", "modality": ["vision"]}
+    spec_path.write_text(yaml.safe_dump(bad_spec, allow_unicode=True), encoding="utf-8")
+    assert recovery.read_plan_context(project, root=root).modality is None
+
+    # MPS 19GB → 预算 11.4GB：gemma-4-E4B-it 纯文本口径 11.0GB<=11.4，叠加视觉塔后 12.8GB>11.4；
+    # Qwen3-VL-4B-Instruct 叠加视觉塔后 11.8GB>11.4，因此回退到 gemma-4-E2B-it（8.4GB<=11.4）。
+    mps_19 = hardware.HardwareProfile(target="local", accelerator="mps", memory_gb=19)
+    budget = recovery.selector.budget_gb(mps_19)
+    assert budget is not None
+    assert (
+        recovery.selector.estimate_vram_gb(
+            4.5, "lora", options=recovery.selector.VramOptions(modality="vision")
+        )
+        > budget
+        >= recovery.selector.vram_est_gb(4.5, "lora")
+    )
+    sw_tight = recovery._switch_model_option(
+        "Qwen/Qwen3-VL-8B-Instruct",
+        context=recovery.PlanContext(
+            model_id="Qwen/Qwen3-VL-8B-Instruct", model_source="modelscope", profile=mps_19
+        ),
+    )
+    assert sw_tight is not None
+    assert sw_tight.fixes[0].after == "LLM-Research/gemma-4-E2B-it"
+
+
+def test_read_plan_context_defaults_and_catalog_modality_precedence(tmp_path: Path) -> None:
+    """覆盖缺失/text/非法字符串模态；已收录模型目录模态始终优先于 Spec 模态。"""
+    root, project = prepare(tmp_path)
+    spec_path = project / "project.yaml"
+    base_spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+
+    for raw_model, expected in (
+        ({"id": "Qwen/Qwen3-8B", "source": "modelscope"}, None),
+        ({"id": "Qwen/Qwen3-8B", "source": "modelscope", "modality": "text"}, "text"),
+        ({"id": "Qwen/Qwen3-8B", "source": "modelscope", "modality": "audio"}, None),
+    ):
+        updated = dict(base_spec)
+        updated["model"] = raw_model
+        spec_path.write_text(yaml.safe_dump(updated, allow_unicode=True), encoding="utf-8")
+        assert recovery.read_plan_context(project, root=root).modality == expected
+
+    # 已收录视觉模型即使收到默认/错误的 modality="text"，也不得跨模态降级到 text。
+    sw_vl = recovery._switch_model_option(
+        "Qwen/Qwen3-VL-8B-Instruct",
+        context=recovery.PlanContext(
+            model_id="Qwen/Qwen3-VL-8B-Instruct", model_source="modelscope", modality="text"
+        ),
+    )
+    assert sw_vl is not None and sw_vl.fixes[0].after == "LLM-Research/gemma-4-E4B-it"
+
+    # 已收录文本模型即使收到错误的 modality="vision"，也不得跨模态降级到 vision。
+    mps_24 = hardware.HardwareProfile(target="local", accelerator="mps", memory_gb=24)
+    sw_text = recovery._switch_model_option(
+        "Qwen/Qwen3-8B",
+        context=recovery.PlanContext(
+            model_id="Qwen/Qwen3-8B",
+            model_source="modelscope",
+            modality="vision",
+            profile=mps_24,
+        ),
+    )
+    assert sw_text is not None and sw_text.fixes[0].after == "Qwen/Qwen3.5-4B"

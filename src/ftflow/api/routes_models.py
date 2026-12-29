@@ -1,4 +1,4 @@
-"""双源模型缓存查询与后台流式拉取 API 子路由（REQ-ECO-002）。"""
+"""双源模型缓存查询、后台流式拉取、ROI 测算与 RFT 评分器预览 API 子路由（REQ-ECO-002）。"""
 
 from __future__ import annotations
 
@@ -21,8 +21,9 @@ from ftflow.api.common import (
     scrub_obj,
     valid_project,
 )
-from ftflow.core import jobs, models, paths, runner
+from ftflow.core import jobs, models, paths, rft_graders, roi, runner, upgrade_regression
 from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.spec import Strict
 from ftflow.supervisor import service
 
 ALLOWED_PULL_SOURCES = frozenset({"modelscope", "hf"})
@@ -46,6 +47,14 @@ class ModelPullRequest(BaseModel):
     model_id: str | None = Field(default=None, min_length=1, max_length=256)
     source: Literal["modelscope", "hf", "local", "http"] | None = None
     revision: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class RftGraderTestRequest(Strict):
+    """RFT 评分器批量试算请求体（禁 extra 字段，默认关闭 python_sandbox）。"""
+
+    spec: rft_graders.GraderSpec
+    samples: list[rft_graders.GraderSample] = Field(min_length=1, max_length=20)
+    allow_python_sandbox: bool = False
 
 
 def _safe_proj_dir(root: Path, name: str) -> Path:
@@ -178,8 +187,172 @@ def _dispatch_model_pull(
     return JSONResponse(status_code=202, content=scrub_obj(root, body))
 
 
+def _handle_rft_grader_test(
+    root: Path, payload: RftGraderTestRequest, request: Request
+) -> JSONResponse:
+    """处理 RFT 评分器 HTTP 试算请求（严禁 HTTP 端自授 python_sandbox 权限）。"""
+    if payload.allow_python_sandbox:
+        return ftw_problem_response(
+            root,
+            request,
+            FtwError(
+                "HTTP 接口禁用 python_sandbox 执行，请改用受控本地 CLI/容器执行",
+                code=EXIT_CONFIG,
+            ),
+        )
+    try:
+        report = rft_graders.evaluate_batch(
+            payload.spec,
+            payload.samples,
+            allow_python_sandbox=False,
+        )
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    return JSONResponse(
+        status_code=200,
+        content=scrub_obj(root, report.model_dump(mode="json")),
+    )
+
+
+def _handle_upgrade_plan(
+    root: Path,
+    name: str,
+    payload: upgrade_regression.UpgradePlanRequest,
+    request: Request,
+) -> JSONResponse:
+    try:
+        _safe_proj_dir(root, name)
+        plan = upgrade_regression.plan_model_upgrade(root, name, payload)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    return JSONResponse(status_code=200, content=scrub_obj(root, plan))
+
+
+def _replay_upgrade_report(
+    root: Path, name: str, bound_report_id: str, request: Request
+) -> JSONResponse:
+    try:
+        saved = upgrade_regression.get_upgrade_report(root, name, bound_report_id)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    if saved is None:
+        return problem_response(
+            request, 409, f"幂等键对应的回归报告已不存在：{bound_report_id}"
+        )
+    return JSONResponse(status_code=200, content=scrub_obj(root, {**saved, "replayed": True}))
+
+
+def _handle_upgrade_compare_saved(
+    root: Path,
+    name: str,
+    payload: upgrade_regression.UpgradeCompareRequest,
+    request: Request,
+) -> JSONResponse:
+    key = idempotency_key(request)
+    scope = f"upgrade_regression:{name}"
+    fp = jobs.request_fingerprint(payload.model_dump(mode="json"))
+    found, bound_id = idempotent_lookup(root, scope, key, fingerprint=fp)
+    if found and bound_id is not None:
+        return _replay_upgrade_report(root, name, bound_id, request)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fp):
+        return problem_response(request, 409, "同一 Idempotency-Key 的对比请求正在处理，稍后重试")
+    try:
+        report = upgrade_regression.compare_three_way(root, name, payload, actor="web")
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return ftw_problem_response(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    # 报告已落盘后再绑定幂等键，绑定失败也不释放，防止重复写报告。
+    jobs.idempotency_bind(root, scope, key, str(report["report_id"]))
+    return JSONResponse(status_code=201, content=scrub_obj(root, {**report, "replayed": False}))
+
+
+def _handle_upgrade_compare(
+    root: Path,
+    name: str,
+    payload: upgrade_regression.UpgradeCompareRequest,
+    request: Request,
+) -> JSONResponse:
+    try:
+        _safe_proj_dir(root, name)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    if not payload.save:
+        try:
+            report = upgrade_regression.compare_three_way(root, name, payload, actor="web")
+        except FtwError as exc:
+            return ftw_problem_response(root, request, exc)
+        return JSONResponse(status_code=200, content=scrub_obj(root, report))
+    return _handle_upgrade_compare_saved(root, name, payload, request)
+
+
+def _handle_upgrade_list(
+    root: Path, name: str, limit: int, request: Request
+) -> JSONResponse:
+    try:
+        _safe_proj_dir(root, name)
+        items = upgrade_regression.list_upgrade_reports(root, name, limit=limit)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    return JSONResponse(
+        status_code=200,
+        content=scrub_obj(root, {"items": items, "count": len(items)}),
+    )
+
+
+def _handle_upgrade_get(
+    root: Path, name: str, report_id: str, request: Request
+) -> JSONResponse:
+    try:
+        _safe_proj_dir(root, name)
+        report = upgrade_regression.get_upgrade_report(root, name, report_id)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    if report is None:
+        return problem_response(request, 404, f"回归报告不存在：{report_id}")
+    return JSONResponse(status_code=200, content=scrub_obj(root, report))
+
+
+def _register_upgrade_regression_routes(router: APIRouter, root: Path) -> None:
+    """注册基座换代只读规划、三方回归对比与报告查询路由（W5-2）。"""
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/upgrade-regression/plan")
+    def plan_upgrade_regression(
+        name: str,
+        payload: upgrade_regression.UpgradePlanRequest,
+        request: Request,
+    ) -> JSONResponse:
+        return _handle_upgrade_plan(root, name, payload, request)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/upgrade-regression/compare")
+    def compare_upgrade_regression(
+        name: str,
+        payload: upgrade_regression.UpgradeCompareRequest,
+        request: Request,
+    ) -> JSONResponse:
+        return _handle_upgrade_compare(root, name, payload, request)
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/upgrade-regression")
+    def list_upgrade_regression(
+        name: str,
+        request: Request,
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    ) -> JSONResponse:
+        return _handle_upgrade_list(root, name, limit, request)
+
+    @router.get(f"{API_PREFIX}/projects/{{name}}/upgrade-regression/{{report_id}}")
+    def get_upgrade_regression(
+        name: str,
+        report_id: str,
+        request: Request,
+    ) -> JSONResponse:
+        return _handle_upgrade_get(root, name, report_id, request)
+
+
 def build_router(ctx: AppContext) -> APIRouter:
-    """装配双源模型缓存查询与拉取子路由。"""
+    """装配双源模型缓存查询/拉取、ROI 测算、RFT 评分器预览与基座换代回归子路由。"""
     router = APIRouter()
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/models/cache")
@@ -198,4 +371,21 @@ def build_router(ctx: AppContext) -> APIRouter:
     ) -> JSONResponse:
         return _dispatch_model_pull(ctx.root, name, payload, request)
 
+    @router.post(f"{API_PREFIX}/roi/estimate")
+    def estimate_roi(payload: roi.RoiInput) -> JSONResponse:
+        """只读 ROI 测算：纯函数返回成本对比与决策建议，不写磁盘或调用外部服务。"""
+        result = roi.estimate_roi(payload)
+        return JSONResponse(status_code=200, content=result.model_dump(mode="json"))
+
+    @router.get(f"{API_PREFIX}/rft/graders/presets")
+    def get_rft_grader_presets() -> JSONResponse:
+        """返回内置 RFT 评分器预设列表（只读）。"""
+        return JSONResponse(status_code=200, content={"presets": rft_graders.list_presets()})
+
+    @router.post(f"{API_PREFIX}/rft/graders/test")
+    def test_rft_grader(payload: RftGraderTestRequest, request: Request) -> JSONResponse:
+        """试算声明式 RFT 评分器（HTTP 禁用 python_sandbox，FtwError 映射 Problem Details）。"""
+        return _handle_rft_grader_test(ctx.root, payload, request)
+
+    _register_upgrade_regression_routes(router, ctx.root)
     return router

@@ -30,7 +30,7 @@ from typing import Any
 
 import yaml
 
-from ftflow.core import jobs, locks, paths, ports, runner, vram
+from ftflow.core import jobs, locks, paths, platform_ops, ports, runner, vram
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.models import platform_cache, resolve_snapshot
 from ftflow.core.spec import load_project
@@ -275,7 +275,7 @@ def _train(ctx: Context, combo: Combo) -> dict[str, Any]:
                     stdout=handle,
                     stderr=subprocess.STDOUT,
                     check=False,
-                    pass_fds=ctx.fds,
+                    **platform_ops.popen_pass_fds_kwargs(ctx.fds),
                 )
     except BaseException:
         # Ctrl-C 或引擎起不来：任务不能留在 running（没人会再收它）。

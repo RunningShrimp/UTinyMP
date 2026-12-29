@@ -19,7 +19,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from ftflow.core import hardware
+from ftflow.core import hardware, platform_ops
 from ftflow.core.errors import EXIT_NO_RUNTIME, EXIT_PREFLIGHT, FtwError
 from ftflow.core.spec import Strict
 
@@ -404,7 +404,7 @@ def _safe_exists(path: Path) -> bool:
 
 def _detect_managed_venv() -> tuple[bool, str | None]:
     try:
-        managed_path = Path.home() / MANAGED_VENV_RELATIVE_PYTHON
+        managed_path = platform_ops.venv_executable(Path.home() / ".ftflow" / "venv", "python")
         if managed_path.is_file():
             return (True, str(managed_path))
     except (OSError, RuntimeError):

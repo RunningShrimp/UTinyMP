@@ -1,6 +1,6 @@
 """`ftflow web` 控制面 API 组合根（薄装配层）。
 
-读/写/远程/会话/数据/代码/执行七组路由分别落于独立 APIRouter 子模块；
+读/写/远程/会话/数据/代码/执行等十四组路由分别落于独立 APIRouter 子模块；
 本文件只保留应用装配、鉴权/关联 ID 中间件、全局异常映射与向后兼容导出。
 """
 
@@ -31,6 +31,7 @@ from ftflow.api import (
     routes_doctor,
     routes_export,
     routes_lifecycle,
+    routes_mcp,
     routes_models,
     routes_ops,
     routes_playground,
@@ -107,7 +108,7 @@ from ftflow.api.routes_targets import (
 )
 from ftflow.core import chat, hardware, importer, jobs, logs, pipelines, runner
 from ftflow.core.errors import EXIT_INTERNAL, EXIT_QUALITY_GATE, FtwError
-from ftflow.deploy import dispatch, orchestrate, remote
+from ftflow.deploy import dispatch, orchestrate, remote, remote_playground
 from ftflow.supervisor import daemon, service
 
 __all__ = [
@@ -298,7 +299,10 @@ def _stop_active_local_serve_jobs(root: Path) -> None:
     for job in jobs.active_jobs(root):
         if job.kind == runner.KIND_SERVE and not service.is_remote_job(job):
             with suppress(Exception):
-                service.stop_job(root, job.id)
+                if remote_playground.read_remote_meta(root, job.id) is not None:
+                    remote_playground.stop_remote_playground(root, job.id)
+                else:
+                    service.stop_job(root, job.id)
 
 
 def _pipeline_lifespan(root: Path, executors: planner.Executors) -> Any:
@@ -366,7 +370,7 @@ def create_app(
     executors: planner.Executors | None = None,
     chat_backend: planner.ChatBackend | None = None,
 ) -> FastAPI:
-    """装配控制面（鉴权、关联 ID 中间件、异常映射与九组子路由）。"""
+    """装配控制面（鉴权、关联 ID 中间件、异常映射与十四组子路由）。"""
     if token is not None and not token.strip():
         raise ValueError("token 不能为空字符串")
     guarded = token is not None
@@ -389,12 +393,13 @@ def create_app(
 
     @app.middleware("http")
     async def require_token(request: Request, call_next: Any) -> Any:
-        if guarded and request.url.path.startswith(API_PREFIX):
-            if request.url.path != f"{API_PREFIX}/health":
-                header = request.headers.get("authorization", "")
-                expected = f"Bearer {token}"
-                if not hmac.compare_digest(header.encode("utf-8"), expected.encode("utf-8")):
-                    return problem_response(request, 401, "未授权")
+        path = request.url.path
+        protected = path.startswith(API_PREFIX) or path == "/mcp" or path.startswith("/mcp/")
+        if guarded and protected and path != f"{API_PREFIX}/health":
+            header = request.headers.get("authorization", "")
+            expected = f"Bearer {token}"
+            if not hmac.compare_digest(header.encode("utf-8"), expected.encode("utf-8")):
+                return problem_response(request, 401, "未授权")
         return await call_next(request)
 
     @app.middleware("http")
@@ -455,6 +460,7 @@ def create_app(
         routes_export.build_router,
         routes_distill.build_router,
         routes_models.build_router,
+        routes_mcp.build_router,
     ):
         app.include_router(builder(ctx))
 

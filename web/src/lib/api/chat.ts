@@ -16,6 +16,7 @@ import {
   readNumber,
   readObject,
   readString,
+  resolveApiUrl,
   type JsonObject,
 } from "./client";
 import { parseTaskBrief, type TaskBrief } from "./projects";
@@ -597,7 +598,7 @@ export async function uploadConversationData(
   file: File,
 ): Promise<ChatUploadResult> {
   const response = await fetch(
-    `${BASE}/conversations/${encodeURIComponent(cid)}/uploads`,
+    resolveApiUrl(`${BASE}/conversations/${encodeURIComponent(cid)}/uploads`),
     {
       method: "POST",
       headers: {

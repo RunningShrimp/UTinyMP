@@ -178,7 +178,7 @@ export type ModelExportQuant = components["schemas"]["ModelExportRequest"]["quan
 
 export type ModelExportRequest = OptionalKeys<
   Omit<components["schemas"]["ModelExportRequest"], "dry_run">,
-  "adapter" | "quant" | "ollama_name" | "register"
+  "adapter" | "quant" | "ollama_name" | "register" | "target"
 >;
 
 export type ModelExportPreview = {
@@ -193,7 +193,8 @@ export type ModelExportPreview = {
   template_warning: string | null;
   output_dir: string;
   local_path: string;
-  git_ignored: boolean;
+  git_ignored: boolean | null;
+  target?: string | null;
   commands: string[];
   manifest_path: string;
   cli: string;
@@ -207,6 +208,7 @@ export type ModelExportStartResult = {
   output_dir?: string;
   template?: string;
   template_warning?: string | null;
+  target?: string | null;
   cli?: string;
 };
 
@@ -231,6 +233,9 @@ export type ModelExportItem = {
   local_path: string;
   ollama_command: string | null;
   files: ModelExportFile[];
+  remote_target?: string | null;
+  remote_job_id?: string | null;
+  remote_cleaned?: boolean;
 };
 
 function buildModelExportPayload(req: ModelExportRequest, dryRun: boolean): JsonObject {
@@ -244,6 +249,9 @@ function buildModelExportPayload(req: ModelExportRequest, dryRun: boolean): Json
     payload.ollama_name = req.ollama_name;
   }
   if (req.register !== undefined) payload.register = req.register;
+  if (req.target !== undefined && req.target.trim() !== "") {
+    payload.target = req.target.trim();
+  }
   return payload;
 }
 
@@ -278,7 +286,8 @@ export async function previewModelExport(
     template_warning: readString(obj, "template_warning"),
     output_dir: readString(obj, "output_dir") ?? "",
     local_path: readString(obj, "local_path") ?? "",
-    git_ignored: obj.git_ignored === true,
+    git_ignored: typeof obj.git_ignored === "boolean" ? obj.git_ignored : null,
+    ...("target" in obj ? { target: readString(obj, "target") } : {}),
     commands: readArray(obj, "commands").filter((item): item is string => typeof item === "string"),
     manifest_path: readString(obj, "manifest_path") ?? "",
     cli: readString(obj, "cli") ?? "",
@@ -311,6 +320,7 @@ export async function startModelExport(
     ...("template_warning" in obj
       ? { template_warning: readString(obj, "template_warning") }
       : {}),
+    ...("target" in obj ? { target: readString(obj, "target") } : {}),
     ...("cli" in obj ? { cli: readString(obj, "cli") ?? undefined } : {}),
   };
 }
@@ -342,6 +352,9 @@ function parseModelExportItem(value: unknown): ModelExportItem | null {
     local_path: readString(obj, "local_path") ?? "",
     ollama_command: readString(obj, "ollama_command"),
     files,
+    ...("remote_target" in obj ? { remote_target: readString(obj, "remote_target") } : {}),
+    ...("remote_job_id" in obj ? { remote_job_id: readString(obj, "remote_job_id") } : {}),
+    ...("remote_cleaned" in obj ? { remote_cleaned: obj.remote_cleaned === true } : {}),
   };
 }
 
@@ -402,6 +415,154 @@ export async function downloadExportFile(
     token,
     fallback,
   );
+}
+
+export type RemoteExportCleanupResult = {
+  ok: boolean;
+  export_id: string;
+  remote_target: string | null;
+  remote_job_id: string | null;
+  remote_cleaned: boolean;
+  removed_paths: string[];
+  freed_bytes: number;
+  audit_ref: string;
+};
+
+/** 确认清理远端导出的临时产物（POST /api/projects/{name}/model/exports/{export_id}/remote-cleanup）。 */
+export async function cleanupRemoteExport(
+  name: string,
+  exportId: string,
+  confirm: boolean,
+  token: string,
+  idempotencyKey?: string,
+): Promise<RemoteExportCleanupResult> {
+  const safeId = validateClientExportId(exportId);
+  const body = await postJson(
+    `/projects/${encodeURIComponent(name)}/model/exports/${encodeURIComponent(safeId)}/remote-cleanup`,
+    token,
+    { confirm },
+    idempotencyKey,
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("清理远端导出产物响应不合法");
+  return {
+    ok: obj.ok !== false,
+    export_id: readString(obj, "export_id") ?? safeId,
+    remote_target: readString(obj, "target") ?? readString(obj, "remote_target"),
+    remote_job_id: readString(obj, "remote_job_id"),
+    remote_cleaned:
+      "cleaned" in obj ? obj.cleaned === true : obj.remote_cleaned === true,
+    removed_paths: stringRows(obj, "removed_paths"),
+    freed_bytes: readFinite(obj, "freed_bytes") ?? 0,
+    audit_ref: readString(obj, "audit_ref") ?? "",
+  };
+}
+
+export type RoiCurrency = "CNY" | "USD";
+export type RoiApiPreset = "default" | "frontier" | "fast";
+export type RoiDeployMode = "local_ollama" | "cloud_gpu";
+export type RoiTaskType =
+  | "dynamic_knowledge_qa"
+  | "distill_small_model"
+  | "structured_tool_use"
+  | "domain_style_ocr"
+  | "other";
+export type RoiRecommendationType =
+  | "recommend_finetune"
+  | "try_prompt_rag_first"
+  | "marginal_roi";
+
+export type RoiEstimatePayload = {
+  monthly_requests: number;
+  avg_input_tokens: number;
+  avg_output_tokens: number;
+  currency?: RoiCurrency;
+  api_preset?: RoiApiPreset;
+  api_input_per_1m?: number | string | null;
+  api_output_per_1m?: number | string | null;
+  deploy_mode?: RoiDeployMode;
+  monthly_infra_cost?: number | string | null;
+  one_time_train_cost?: number | string;
+  task_type?: RoiTaskType;
+};
+
+export type RoiEstimateResult = {
+  currency: RoiCurrency;
+  recommendation: RoiRecommendationType;
+  monthly_api_cost: string;
+  monthly_self_hosted_cost: string;
+  monthly_savings: string;
+  one_time_train_cost: string;
+  payback_days: string | null;
+  annual_net_savings: string;
+  reasons: string[];
+  suggested_baseline: string;
+};
+
+function readDecimalString(obj: JsonObject, key: string): string | null {
+  const value = obj[key];
+  if (typeof value === "string") return value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+function buildRoiRequestBody(payload: RoiEstimatePayload): JsonObject {
+  const body: JsonObject = {
+    monthly_requests: payload.monthly_requests,
+    avg_input_tokens: payload.avg_input_tokens,
+    avg_output_tokens: payload.avg_output_tokens,
+  };
+  if (payload.currency !== undefined) body.currency = payload.currency;
+  if (payload.api_preset !== undefined) body.api_preset = payload.api_preset;
+  if (payload.api_input_per_1m !== undefined) body.api_input_per_1m = payload.api_input_per_1m;
+  if (payload.api_output_per_1m !== undefined) body.api_output_per_1m = payload.api_output_per_1m;
+  if (payload.deploy_mode !== undefined) body.deploy_mode = payload.deploy_mode;
+  if (payload.monthly_infra_cost !== undefined) {
+    body.monthly_infra_cost = payload.monthly_infra_cost;
+  }
+  if (payload.one_time_train_cost !== undefined) {
+    body.one_time_train_cost = payload.one_time_train_cost;
+  }
+  if (payload.task_type !== undefined) body.task_type = payload.task_type;
+  return body;
+}
+
+function parseRoiCurrency(raw: string | null): RoiCurrency {
+  if (raw === "USD") return "USD";
+  return "CNY";
+}
+
+function parseRoiRecommendation(raw: string | null): RoiRecommendationType {
+  if (raw === "recommend_finetune" || raw === "try_prompt_rag_first" || raw === "marginal_roi") {
+    return raw;
+  }
+  return "marginal_roi";
+}
+
+/** 测算微调 ROI 与是否建议微调（POST /api/roi/estimate，纯计算接口）。 */
+export async function estimateRoi(
+  payload: RoiEstimatePayload,
+  token: string,
+): Promise<RoiEstimateResult> {
+  const body = await postJsonWithoutIdempotency(
+    "/roi/estimate",
+    token,
+    buildRoiRequestBody(payload),
+  );
+  const obj = asObject(body);
+  if (!obj) throw new Error("ROI 测算响应不合法");
+  return {
+    currency: parseRoiCurrency(readString(obj, "currency")),
+    recommendation: parseRoiRecommendation(readString(obj, "recommendation")),
+    monthly_api_cost: readDecimalString(obj, "monthly_api_cost") ?? "0.00",
+    monthly_self_hosted_cost: readDecimalString(obj, "monthly_self_hosted_cost") ?? "0.00",
+    monthly_savings: readDecimalString(obj, "monthly_savings") ?? "0.00",
+    one_time_train_cost: readDecimalString(obj, "one_time_train_cost") ?? "0.00",
+    payback_days: readDecimalString(obj, "payback_days"),
+    annual_net_savings: readDecimalString(obj, "annual_net_savings") ?? "0.00",
+    reasons: stringRows(obj, "reasons"),
+    suggested_baseline: readString(obj, "suggested_baseline") ?? "",
+  };
 }
 
 
@@ -496,5 +657,3 @@ export async function startModelPull(
     replayed: obj.replayed === true,
   };
 }
-
-/** 获取已注册的公开数据集平台适配器清单（GET /api/datasets/hub/adapters）。 */

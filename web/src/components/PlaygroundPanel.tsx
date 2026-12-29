@@ -3,6 +3,7 @@ import type { FormEvent, KeyboardEvent } from "react";
 import {
   ApiError,
   EXIT_CODE_CONCURRENT,
+  appendDataSample,
   errorText,
   fetchAdapters,
   fetchPlaygroundTestSample,
@@ -13,11 +14,13 @@ import {
   stopPlayground,
   streamPlaygroundCompare,
   type AdapterInfo,
+  type DataSampleMessage,
   type PlaygroundBlockingJob,
   type PlaygroundChatMessage,
   type PlaygroundStartConflict,
   type PlaygroundStatus,
   type PlaygroundStreamEvent,
+  type Target,
 } from "../lib/api";
 import {
   parseBlindVoteExport,
@@ -49,6 +52,8 @@ export type PlaygroundPanelProps = {
   name: string;
   token: string;
   simpleMode?: boolean;
+  /** 可选远端算力目标列表；空数组时不渲染算力选择器且不发额外请求。 */
+  targets?: Target[];
   /** 试聊服务运行状态变化时回调父级（用于同步任务表与显存占用状态）。 */
   onStatusChange?: (running: boolean) => void;
   /** 阻塞任务日志快捷跳转（可选，用于 R6 409/17 冲突引导）。 */
@@ -56,6 +61,29 @@ export type PlaygroundPanelProps = {
   /** 401 鉴权失败时向上通知控制面更新令牌提示。 */
   onAuthError?: (error: unknown) => void;
 };
+
+function canAdoptTurn(turn: PlaygroundTurnRecord, blindMode: boolean): boolean {
+  if (blindMode && turn.hasAdapter && !turn.revealed) return false;
+  return (
+    !turn.streaming &&
+    turn.finetunedDone &&
+    !turn.finetunedError &&
+    turn.prompt.trim().length > 0 &&
+    turn.finetunedText.trim().length > 0
+  );
+}
+
+function buildAdoptMessages(turn: PlaygroundTurnRecord): DataSampleMessage[] {
+  const messages: DataSampleMessage[] = [];
+  if (turn.system && turn.system.trim()) {
+    messages.push({ role: "system", content: turn.system.trim() });
+  }
+  messages.push(
+    { role: "user", content: turn.prompt },
+    { role: "assistant", content: turn.finetunedText },
+  );
+  return messages;
+}
 
 function assertNever(value: never): never {
   throw new Error(`未处理的试聊状态：${String(value)}`);
@@ -129,6 +157,7 @@ export function PlaygroundPanel({
   name,
   token,
   simpleMode = true,
+  targets = [],
   onStatusChange,
   onOpenLog,
   onAuthError,
@@ -143,6 +172,7 @@ export function PlaygroundPanel({
 
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
   const [selectedAdapter, setSelectedAdapter] = useState("");
+  const [selectedTarget, setSelectedTarget] = useState("");
   const [mismatchConflict, setMismatchConflict] = useState<PlaygroundStartConflict | null>(null);
   const [blockingJob, setBlockingJob] = useState<PlaygroundBlockingJob | null>(null);
 
@@ -158,9 +188,17 @@ export function PlaygroundPanel({
   const [turns, setTurns] = useState<PlaygroundTurnRecord[]>([]);
   const [baseMessages, setBaseMessages] = useState<PlaygroundChatMessage[]>([]);
   const [finetunedMessages, setFinetunedMessages] = useState<PlaygroundChatMessage[]>([]);
+  const [adoptingTurnId, setAdoptingTurnId] = useState<string | null>(null);
+  const [adoptedTurns, setAdoptedTurns] = useState<Record<string, string>>({});
+  const [adoptErrors, setAdoptErrors] = useState<Record<string, string>>({});
+
+  const effectiveTarget = targets.some((item) => item.alias === selectedTarget)
+    ? selectedTarget
+    : "";
 
   const pollTimerRef = useRef<number | null>(null);
   const streamAbortRef = useRef<AbortController | null>(null);
+  const adoptIdempotencyKeysRef = useRef<Map<string, string>>(new Map());
   const epochRef = useRef(0);
   const pollEpochRef = useRef(0);
   const refreshEpochRef = useRef(0);
@@ -293,6 +331,10 @@ export function PlaygroundPanel({
     setTurns([]);
     setBaseMessages([]);
     setFinetunedMessages([]);
+    adoptIdempotencyKeysRef.current.clear();
+    setAdoptingTurnId(null);
+    setAdoptedTurns({});
+    setAdoptErrors({});
     setPrompt("");
     setSystemPrompt("");
     setSampleGold(null);
@@ -302,6 +344,7 @@ export function PlaygroundPanel({
     setBlockingJob(null);
     setAdapters([]);
     setSelectedAdapter("");
+    setSelectedTarget("");
     setSessionSeed(makeSessionSeed(name));
     setComparing(false);
     setError(null);
@@ -404,6 +447,7 @@ export function PlaygroundPanel({
     const started = await startPlayground(name, token, newIdempotencyKey(), {
       adapter: adapterChoice || undefined,
       idle_timeout_s: DEFAULT_IDLE_TIMEOUT_S,
+      target: effectiveTarget || undefined,
     });
     if (epochRef.current !== epoch) return;
     const cliPart = !simpleMode && started.cli ? ` · ${started.cli}` : "";
@@ -499,6 +543,10 @@ export function PlaygroundPanel({
       setTurns([]);
       setBaseMessages([]);
       setFinetunedMessages([]);
+      adoptIdempotencyKeysRef.current.clear();
+      setAdoptingTurnId(null);
+      setAdoptedTurns({});
+      setAdoptErrors({});
       setSessionSeed(makeSessionSeed(name));
       onStatusChangeRef.current?.(false);
       await runStartRequest(target, epoch);
@@ -770,9 +818,55 @@ export function PlaygroundPanel({
     setTurns([]);
     setBaseMessages([]);
     setFinetunedMessages([]);
+    adoptIdempotencyKeysRef.current.clear();
+    setAdoptingTurnId(null);
+    setAdoptedTurns({});
+    setAdoptErrors({});
     setSampleGold(null);
     setSessionSeed(makeSessionSeed(name));
     setNotice("已开启新对话并清空双路上下文。");
+  }
+
+  async function handleAdoptTurn(turn: PlaygroundTurnRecord): Promise<void> {
+    if (adoptingTurnId !== null || adoptedTurns[turn.id]) return;
+    const epoch = epochRef.current;
+    let idempotencyKey = adoptIdempotencyKeysRef.current.get(turn.id);
+    if (!idempotencyKey) {
+      idempotencyKey = newIdempotencyKey();
+      adoptIdempotencyKeysRef.current.set(turn.id, idempotencyKey);
+    }
+    setAdoptingTurnId(turn.id);
+    setAdoptErrors((prev) => {
+      const next = { ...prev };
+      delete next[turn.id];
+      return next;
+    });
+    try {
+      const res = await appendDataSample(
+        name,
+        {
+          messages: buildAdoptMessages(turn),
+          rebuild: false,
+          source_tag: "playground",
+        },
+        token,
+        idempotencyKey,
+      );
+      if (epochRef.current !== epoch) return;
+      adoptIdempotencyKeysRef.current.delete(turn.id);
+      const snapshotPart = res.snapshot ? `（快照：${res.snapshot}）` : "";
+      const feedback = `已加入训练集${snapshotPart}`;
+      setAdoptedTurns((prev) => ({ ...prev, [turn.id]: feedback }));
+      setNotice(`已采纳第 ${turn.index} 轮微调回答加入训练集${snapshotPart}。`);
+    } catch (caught) {
+      if (epochRef.current !== epoch) return;
+      if (caught instanceof ApiError && caught.status === 401) {
+        onAuthErrorRef.current?.(caught);
+      }
+      setAdoptErrors((prev) => ({ ...prev, [turn.id]: `采纳失败：${errorText(caught)}` }));
+    } finally {
+      if (epochRef.current === epoch) setAdoptingTurnId(null);
+    }
   }
 
   function handleVote(turnId: string, winner: BlindVoteWinner): void {
@@ -845,6 +939,23 @@ export function PlaygroundPanel({
         <span className={`pill ${badge.cls}`}>{badge.label}</span>
         <span className="spacer" />
         <div className="row-actions">
+          {targets.length > 0 ? (
+            <label className="inline-param">
+              <span className="muted small">运行算力</span>
+              <select
+                value={effectiveTarget}
+                onChange={(event) => setSelectedTarget(event.target.value)}
+                disabled={busyAction !== null || phase === "running" || phase === "starting"}
+              >
+                <option value="">本机</option>
+                {targets.map((target) => (
+                  <option key={target.alias} value={target.alias}>
+                    {target.alias}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <label className="inline-param">
             <span className="muted small">权重版本</span>
             <select
@@ -901,6 +1012,11 @@ export function PlaygroundPanel({
             <span className="chip">
               设备：<span className="mono">{status.device ?? "—"}</span>
             </span>
+            {status.target ? (
+              <span className="chip">
+                远端代理：<span className="mono">{status.target}</span>
+              </span>
+            ) : null}
             <span className="chip">
               微调权重：
               {status.adapter
@@ -963,7 +1079,7 @@ export function PlaygroundPanel({
       ) : null}
 
       {error ? (
-        <div className="notice error playground-alert">
+        <div className="notice error playground-alert" role="alert">
           <div>{error}</div>
           {blockingJob ? (
             <div className="export-panel-actions">
@@ -1046,7 +1162,7 @@ export function PlaygroundPanel({
                 type="number"
                 min={16}
                 max={4096}
-                step={32}
+                step={16}
                 value={maxTokens}
                 onChange={(event) => setMaxTokens(event.target.value)}
                 disabled={phase !== "running" || comparing}
@@ -1133,15 +1249,38 @@ export function PlaygroundPanel({
         </div>
       ) : (
         <div className="playground-turn-list">
-          {turns.map((turn) => (
-            <PlaygroundTurnView
-              key={turn.id}
-              turn={turn}
-              blindMode={blindMode}
-              onVote={handleVote}
-              onReveal={handleReveal}
-            />
-          ))}
+          {turns.map((turn) => {
+            const adoptable = canAdoptTurn(turn, blindMode);
+            const adoptedMsg = adoptedTurns[turn.id] ?? null;
+            const adoptErr = adoptErrors[turn.id] ?? null;
+            return (
+              <div key={turn.id} className="playground-turn-wrap">
+                <PlaygroundTurnView
+                  turn={turn}
+                  blindMode={blindMode}
+                  onVote={handleVote}
+                  onReveal={handleReveal}
+                />
+                {adoptable ? (
+                  <div className="export-panel-actions">
+                    <button
+                      type="button"
+                      disabled={adoptingTurnId !== null || Boolean(adoptedMsg)}
+                      onClick={() => void handleAdoptTurn(turn)}
+                    >
+                      {adoptingTurnId === turn.id ? "采纳中…" : "采纳微调回答加入训练集"}
+                    </button>
+                    {adoptedMsg ? <span className="badge ok">{adoptedMsg}</span> : null}
+                    {adoptErr ? (
+                      <span className="badge bad" role="alert">
+                        {adoptErr}
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       )}
     </section>

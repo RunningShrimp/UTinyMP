@@ -25,7 +25,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -104,6 +104,7 @@ class PlanContext:
 
     model_id: str | None = None
     model_source: str | None = None
+    modality: Literal["text", "vision"] | None = None
     profile: hardware.HardwareProfile | None = None
     root: Path | None = None
 
@@ -324,7 +325,8 @@ def _model_vram_fits(
     if budget is None:
         return True
     min_method = "lora" if profile.accelerator == "mps" else "qlora"
-    return selector.vram_est_gb(candidate.params_b, min_method) <= budget
+    opts = selector.VramOptions(modality=candidate.modality)
+    return selector.estimate_vram_gb(candidate.params_b, min_method, options=opts) <= budget
 
 
 def _lookup_catalog_entry(model_id: str) -> selector.CatalogModel | None:
@@ -373,25 +375,33 @@ def _switch_cache_info(
     return cached, download_gb, note
 
 
-def _switch_model_option(
-    current_model_id: str | None, *, context: PlanContext | None = None
-) -> RecoveryOption | None:
-    """从五系列目录挑选严格更小且满足硬件预算的最大模型；不自动下载。"""
-    if not current_model_id or not current_model_id.strip():
-        return None
-    ctx = context or PlanContext()
-    source = (ctx.model_source or "modelscope").strip() or "modelscope"
-    current_entry = _lookup_catalog_entry(current_model_id)
+def _resolve_modality(
+    ctx: PlanContext, current_entry: selector.CatalogModel | None
+) -> Literal["text", "vision"]:
+    """已收录模型以目录模态为准（防默认 text 覆盖视觉基座）；未收录时按 Spec/回退 text。"""
+    if current_entry is not None:
+        return current_entry.modality
+    return "vision" if ctx.modality == "vision" else "text"
+
+
+def _select_smaller_candidate(
+    current_model_id: str,
+    current_entry: selector.CatalogModel | None,
+    ctx: PlanContext,
+) -> tuple[selector.CatalogModel, float] | None:
     current_params = (
         current_entry.params_b
         if current_entry is not None
         else selector.params_b_of(current_model_id)
     )
     current_series = current_entry.series if current_entry is not None else None
+    current_modality = _resolve_modality(ctx, current_entry)
     candidates = [
         item
         for item in selector.MODEL_CATALOG
-        if item.params_b < current_params and _model_vram_fits(item, ctx.profile)
+        if item.modality == current_modality
+        and item.params_b < current_params
+        and _model_vram_fits(item, ctx.profile)
     ]
     if not candidates:
         return None
@@ -403,6 +413,22 @@ def _switch_model_option(
             item.chinese_score,
         ),
     )
+    return candidate, current_params
+
+
+def _switch_model_option(
+    current_model_id: str | None, *, context: PlanContext | None = None
+) -> RecoveryOption | None:
+    """从五系列目录挑选同模态、严格更小且满足硬件预算的最大模型；不自动下载。"""
+    if not current_model_id or not current_model_id.strip():
+        return None
+    ctx = context or PlanContext()
+    source = (ctx.model_source or "modelscope").strip() or "modelscope"
+    current_entry = _lookup_catalog_entry(current_model_id)
+    selected = _select_smaller_candidate(current_model_id, current_entry, ctx)
+    if selected is None:
+        return None
+    candidate, current_params = selected
     fixes = _switch_model_fixes(current_model_id, source, candidate)
     if fixes is None:
         return None
@@ -553,16 +579,23 @@ def read_plan_context(
     root: Path | None = None,
     profile: hardware.HardwareProfile | None = None,
 ) -> PlanContext:
-    """从 project.yaml 读取模型 ID 与来源，构造越界规划上下文。"""
+    """从 project.yaml 读取模型 ID、来源与模态，构造越界规划上下文。"""
     raw = _read_spec(project_dir)
     model = raw.get("model")
     if not isinstance(model, dict):
         return PlanContext(profile=profile, root=root)
     raw_id = model.get("id")
     raw_src = model.get("source")
+    raw_modality = model.get("modality")
+    modality: Literal["text", "vision"] | None = None
+    if raw_modality == "vision":
+        modality = "vision"
+    elif raw_modality == "text":
+        modality = "text"
     return PlanContext(
         model_id=raw_id if isinstance(raw_id, str) else None,
         model_source=raw_src if isinstance(raw_src, str) else None,
+        modality=modality,
         profile=profile,
         root=root,
     )

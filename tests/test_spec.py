@@ -137,21 +137,49 @@ def test_methods_accepted(method: str) -> None:
     assert validate_mapping(raw) == []
 
 
-def test_multi_step_training_is_rejected() -> None:
-    """多段串联本版不支持：宁可报错，也不让 plan 与产物各说各话。"""
-    raw = minimal()
-    raw["training"]["steps"] = [{"task": "sft"}, {"task": "sft"}]
-    errors = validate_mapping(raw)
+def test_multi_step_training_guardrails() -> None:
+    """ADR-0035：支持最多 3 步且禁止对齐（dpo/grpo）后回退 sft。"""
+    for steps in (
+        [{"task": "sft"}, {"task": "dpo"}],
+        [{"task": "sft"}, {"task": "grpo"}],
+        [{"task": "sft"}, {"task": "dpo"}, {"task": "grpo"}],
+        [{"task": "sft"}, {"task": "sft"}],
+    ):
+        raw = minimal()
+        raw["training"]["steps"] = steps
+        assert validate_mapping(raw) == [], steps
+
+    too_many = minimal()
+    too_many["training"]["steps"] = [{"task": "sft"}, {"task": "sft"}, {"task": "dpo"}, {"task": "grpo"}]
+    errors = validate_mapping(too_many)
     assert [e.loc for e in errors] == ["/training/steps"]
-    assert "多段串联" in errors[0].message
+    assert "3" in errors[0].message
+
+    grpo_to_sft = minimal()
+    grpo_to_sft["training"]["steps"] = [{"task": "grpo"}, {"task": "sft"}]
+    errors = validate_mapping(grpo_to_sft)
+    assert [e.loc for e in errors] == ["/training/steps/1/task"]
+    assert "sft" in errors[0].message
+
+    sft_dpo_sft = minimal()
+    sft_dpo_sft["training"]["steps"] = [{"task": "sft"}, {"task": "dpo"}, {"task": "sft"}]
+    errors = validate_mapping(sft_dpo_sft)
+    assert [e.loc for e in errors] == ["/training/steps/2/task"]
 
 
-def test_unsupported_task_is_rejected() -> None:
+@pytest.mark.parametrize("task", ["sft", "dpo", "grpo"])
+@pytest.mark.parametrize("backend", ["llamafactory", "unsloth_trl", "mlx"])
+def test_supported_tasks_and_backends_accepted(task: str, backend: str) -> None:
     raw = minimal()
-    raw["training"]["steps"] = [{"task": "grpo", "method": "qlora"}]
+    raw["training"]["steps"] = [{"task": task, "method": "qlora", "backend": backend}]
+    assert validate_mapping(raw) == []
+
+
+def test_unknown_task_is_rejected() -> None:
+    raw = minimal()
+    raw["training"]["steps"] = [{"task": "ppo", "method": "qlora"}]
     errors = validate_mapping(raw)
     assert [e.loc for e in errors] == ["/training/steps/0/task"]
-    assert "grpo" in errors[0].message
 
 
 def test_unknown_data_step_is_rejected() -> None:
@@ -220,13 +248,90 @@ def test_teacher_provider_anthropic_is_accepted() -> None:
     assert validate_mapping(raw) == []
 
 
-def test_unsupported_backend_is_rejected() -> None:
-    """首版仅支持 llamafactory，unsloth 在校验期指向 /training/steps/0/backend（EXT-08）。"""
+def test_legacy_unsloth_backend_is_rejected_with_migration_hint() -> None:
+    """旧写法 backend=unsloth 须拒退并提示迁移到 unsloth_trl（ADR-0035）。"""
     raw = minimal()
     raw["training"]["steps"] = [{"task": "sft", "method": "qlora", "backend": "unsloth"}]
     errors = validate_mapping(raw)
     assert [e.loc for e in errors] == ["/training/steps/0/backend"]
-    assert "unsloth" in errors[0].message and "M8" in errors[0].message
+    assert "unsloth_trl" in errors[0].message
+
+
+def test_m5_step_configs_quant_modality_and_modelscope_source() -> None:
+    """ADR-0035：DPO/GRPO 子配置对齐、grader_path 安全、quant_scheme、modality 与 modelscope 数据源。"""
+    raw = minimal(
+        data={
+            "sources": [{"id": "raw", "type": "modelscope", "path": "org/dataset"}],
+            "pipeline": [{"id": "inspect"}, {"id": "split"}],
+        },
+        model={"id": "Qwen/Qwen2.5-VL-7B-Instruct", "source": "modelscope", "modality": "vision"},
+        training={
+            "steps": [
+                {"task": "sft", "method": "lora", "backend": "mlx", "quant_scheme": "qat_int4"},
+                {
+                    "task": "dpo",
+                    "method": "lora",
+                    "backend": "unsloth_trl",
+                    "quant_scheme": "nvfp4",
+                    "dpo": {"beta": 0.2, "loss_type": "ipo", "ref_model": "base/ref"},
+                },
+                {
+                    "task": "grpo",
+                    "method": "qlora",
+                    "backend": "unsloth_trl",
+                    "quant_scheme": "mxfp4",
+                    "grpo": {
+                        "loss_type": "dr_grpo",
+                        "num_generations": 16,
+                        "beta": 0.0,
+                        "max_completion_length": 1024,
+                        "fp8_rollout": True,
+                        "grader_path": "graders/check.py",
+                    },
+                },
+            ]
+        },
+    )
+    assert validate_mapping(raw) == []
+
+    # 含 ..bar 的合法目录名不应误报为路径穿越。
+    ok_dot_name = minimal()
+    ok_dot_name["training"]["steps"] = [{"task": "grpo", "grpo": {"grader_path": "foo/..bar/check.py"}}]
+    assert validate_mapping(ok_dot_name) == []
+
+    # 子配置与 task 错位须精确指向子配置字段。
+    misaligned_dpo = minimal()
+    misaligned_dpo["training"]["steps"] = [{"task": "sft", "dpo": {"beta": 0.1}}]
+    assert [e.loc for e in validate_mapping(misaligned_dpo)] == ["/training/steps/0/dpo"]
+
+    misaligned_grpo = minimal()
+    misaligned_grpo["training"]["steps"] = [{"task": "dpo", "grpo": {"num_generations": 4}}]
+    assert [e.loc for e in validate_mapping(misaligned_grpo)] == ["/training/steps/0/grpo"]
+
+    # 不安全 grader_path 一律拒退。
+    for bad_path in ("", "   ", "/etc/passwd", " /abs.py", "a\\b.py", "../evil.py", "a/../b.py", "a\x00b.py"):
+        bad = minimal()
+        bad["training"]["steps"] = [{"task": "grpo", "grpo": {"grader_path": bad_path}}]
+        errors = validate_mapping(bad)
+        assert [e.loc for e in errors] == ["/training/steps/0/grpo/grader_path"], (bad_path, errors)
+
+    # 数值边界与非有限值拒绝。
+    invalid_bounds: list[tuple[dict[str, Any], str]] = [
+        ({"task": "dpo", "dpo": {"beta": 0}}, "/training/steps/0/dpo/beta"),
+        ({"task": "dpo", "dpo": {"beta": float("nan")}}, "/training/steps/0/dpo/beta"),
+        ({"task": "grpo", "grpo": {"num_generations": 1}}, "/training/steps/0/grpo/num_generations"),
+        ({"task": "grpo", "grpo": {"num_generations": 65}}, "/training/steps/0/grpo/num_generations"),
+        ({"task": "grpo", "grpo": {"beta": -0.01}}, "/training/steps/0/grpo/beta"),
+        ({"task": "grpo", "grpo": {"beta": float("inf")}}, "/training/steps/0/grpo/beta"),
+        ({"task": "grpo", "grpo": {"max_completion_length": 16}}, "/training/steps/0/grpo/max_completion_length"),
+        ({"task": "grpo", "grpo": {"max_completion_length": 20000}}, "/training/steps/0/grpo/max_completion_length"),
+        ({"task": "sft", "quant_scheme": "int2"}, "/training/steps/0/quant_scheme"),
+    ]
+    for step, expected_loc in invalid_bounds:
+        bad = minimal()
+        bad["training"]["steps"] = [step]
+        errors = validate_mapping(bad)
+        assert [e.loc for e in errors] == [expected_loc], (step, errors)
 
 
 def test_budget_legacy_usd_and_new_currency_variants() -> None:

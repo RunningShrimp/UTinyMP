@@ -17,8 +17,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RECIPE = "train/recipe.yaml"
-ENGINE_BIN = "llamafactory-cli"
-ENGINE_ENV = ("FTFLOW_LLAMAFACTORY", "LLAMAFACTORY_BIN")
+ENGINE_BIN = {{TRAIN_ENGINE_BIN}}
+ENGINE_ENV = {{TRAIN_ENGINE_ENV}}
+ENGINE_SUBCMD = {{TRAIN_SUBCMD}}
+ENGINE_LABEL = {{TRAIN_ENGINE_LABEL}}
 EXIT_CONFIG = 2
 EXIT_ENGINE = 7
 
@@ -44,8 +46,8 @@ def resolve_recipe(value: str) -> Path:
 
 
 def build_argv(recipe: Path) -> list[str]:
-    """引擎命令行：`<引擎> train <配方>`，配方用相对工程根的路径。"""
-    return [engine_command(), "train", recipe.relative_to(ROOT).as_posix()]
+    """引擎命令行：`<引擎> <子命令...> <配方>`，配方用相对工程根的路径。"""
+    return [engine_command(), *ENGINE_SUBCMD, recipe.relative_to(ROOT).as_posix()]
 
 
 def engine_available(binary: str) -> bool:
@@ -56,7 +58,7 @@ def engine_available(binary: str) -> bool:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="按配方启动 LLaMA-Factory 训练")
+    parser = argparse.ArgumentParser(description=f"按配方启动 {ENGINE_LABEL} 训练")
     parser.add_argument("--recipe", default=DEFAULT_RECIPE, help="配方路径（相对工程根）")
     parser.add_argument("--dry-run", action="store_true", help="只打印命令，不启动引擎")
     args = parser.parse_args()
@@ -78,9 +80,9 @@ def main() -> int:
     if args.dry_run:
         return 0
     if not engine_available(argv[0]):
+        hint = f"或用 {ENGINE_ENV[0]}=<路径> 指定" if ENGINE_ENV else "请确认已加入 PATH"
         print(
-            f"未找到训练引擎 {argv[0]}：装 LLaMA-Factory，"
-            f"或用 {ENGINE_ENV[0]}=<路径> 指定（退出码 {EXIT_ENGINE}）",
+            f"未找到训练引擎 {argv[0]}：装 {ENGINE_LABEL}，{hint}（退出码 {EXIT_ENGINE}）",
             file=sys.stderr,
         )
         return EXIT_ENGINE

@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Any
 
 from ftflow.adapters import container
-from ftflow.core import chat, jobs, locks, runner
+from ftflow.core import chat, jobs, locks, platform_ops, runner
 from ftflow.core.errors import EXIT_INTERNAL, FtwError
+from ftflow.deploy import remote_playground
 
 PID_DIR = "state/jobs"
 HEARTBEAT_DIR = "state/heartbeat"
@@ -42,6 +43,7 @@ CONTAINER_STOP_EXTRA_TIMEOUT_S = 30
 # 远端派发任务的 kind 后缀（deploy.dispatch.REMOTE_KIND = "train.remote"）：
 # 进程在远端容器里，本地没有 pid 文件是设计而非异常。
 REMOTE_KIND_SUFFIX = ".remote"
+_SIG_FORCE = getattr(signal, "SIGKILL", signal.SIGTERM)
 
 
 def is_remote_job(job: Any) -> bool:
@@ -69,78 +71,18 @@ def heartbeat_path(root: Path, job_id: str) -> Path:
 
 
 def _is_zombie(pid: int) -> bool:
-    """探测 pid 是否为 zombie（STAT 以 Z 开头）；ps 不可用时保守返回 False。"""
-    try:
-        completed = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=PS_TIMEOUT,
-            check=False,
-            start_new_session=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if completed.returncode != 0:
-        return False
-    stat_text = completed.stdout.strip()
-    return bool(stat_text) and stat_text.startswith("Z")
+    """探测 pid 是否为 zombie（STAT 以 Z 开头）；Windows 或 ps 不可用时返回 False。"""
+    return platform_ops.is_zombie(pid)
 
 
 def alive(pid: int) -> bool:
-    """os.kill(pid, 0) 并排除 zombie：进程在且非 Z 则 True；无权限也按存活算。"""
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return not _is_zombie(pid)
-
-
-def _group_only_zombies(pgid: int) -> bool:
-    """仅当 ps 明确查到组成员且全部为 Z 态时返回 True（其余保守返回 False）。"""
-    try:
-        completed = subprocess.run(
-            ["ps", "-eo", "pgid=,stat="],
-            capture_output=True,
-            text=True,
-            timeout=PS_TIMEOUT,
-            check=False,
-            start_new_session=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if completed.returncode != 0:
-        return False
-    saw_member = False
-    for line in completed.stdout.splitlines():
-        parts = line.split()
-        if len(parts) < 2 or not parts[0].isdigit():
-            continue
-        if int(parts[0]) != pgid:
-            continue
-        saw_member = True
-        if not parts[1].startswith("Z"):
-            return False
-    return saw_member
+    """跨平台探活并排除 zombie；无权限也按存活算。"""
+    return platform_ops.process_alive(pid)
 
 
 def group_alive(pgid: int) -> bool:
-    """进程组里还有活进程吗？信号 0 只探测，不杀任何进程（AGENTS R1）。"""
-    if pgid <= 0:
-        return False
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return not _group_only_zombies(pgid)
+    """进程组里还有活进程吗？只探测，不杀任何进程（AGENTS R1）。"""
+    return platform_ops.group_alive(pgid)
 
 
 def read_pid_file(root: Path, job_id: str) -> PidInfo | None:
@@ -183,11 +125,8 @@ def write_pid_file(root: Path, job_id: str, pid: int, pgid: int | None) -> None:
 
 
 def _child_pgid(child: subprocess.Popen[bytes]) -> int:
-    """worker 的进程组 id；start_new_session 让它自己当组长，pgid == pid。"""
-    try:
-        return os.getpgid(child.pid)
-    except (ProcessLookupError, OSError):
-        return child.pid
+    """worker 的进程组 id；Windows 或查询失败时回退为 child.pid。"""
+    return platform_ops.child_pgid(child.pid)
 
 
 def terminal_refs(job: jobs.Job, status: str) -> list[str]:
@@ -309,7 +248,12 @@ def start_detached(
             runner.write_credentials(project_dir, run, job_id, log_relative, attempt=1)
             runner.write_run_state(run.run_dir, job_id, "running", "starting")
         jobs.mark_running(root, job_id)
-        child = _spawn_worker(root, job_id, held.fds())
+        if sys.platform == "win32":
+            # Windows 不支持 pass_fds 继承锁 fd：spawn 前释放父锁，由 worker 按资源名重拿防自锁死。
+            held.release()
+            child = _spawn_worker(root, job_id, (), resources=resources)
+        else:
+            child = _spawn_worker(root, job_id, held.fds())
         if callable(getattr(child, "wait", None)):
             threading.Thread(
                 target=_reap_child,
@@ -322,7 +266,7 @@ def start_detached(
         except OSError as exc:
             # worker 已起但 pid 落不了盘：杀掉并落失败，别留一个无法 reap/stop 的 running。
             with contextlib.suppress(OSError):
-                _signal_group(_child_pgid(child), signal.SIGKILL)
+                _signal_group_force(_child_pgid(child))
             jobs.mark_finished(
                 root, job_id, runner.INTERNAL_EXIT, reason=f"写 pid 文件失败：{exc}"
             )
@@ -352,11 +296,19 @@ def _reap_child(child: Any) -> None:
         child.wait()
 
 
-def _spawn_worker(root: Path, job_id: str, fds: tuple[int, ...]) -> subprocess.Popen[bytes]:
+def _spawn_worker(
+    root: Path,
+    job_id: str,
+    fds: tuple[int, ...],
+    *,
+    resources: tuple[str, ...] = (),
+) -> subprocess.Popen[bytes]:
     """起后台 Worker；失败时把任务标失败并抛出可读错误。"""
     argv = [sys.executable, "-m", WORKER_MODULE, str(root), job_id]
     env = dict(os.environ)
     env["FTFLOW_LOCK_FDS"] = ",".join(str(fd) for fd in fds)
+    if sys.platform == "win32" and resources:
+        env["FTFLOW_LOCK_RESOURCES"] = json.dumps(list(resources))
     try:
         return subprocess.Popen(
             argv,
@@ -364,10 +316,10 @@ def _spawn_worker(root: Path, job_id: str, fds: tuple[int, ...]) -> subprocess.P
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            start_new_session=True,
             close_fds=True,
-            pass_fds=fds,
             env=env,
+            **platform_ops.popen_group_kwargs(),
+            **platform_ops.popen_pass_fds_kwargs(fds),
         )
     except OSError as exc:
         jobs.mark_finished(root, job_id, INTERNAL_EXIT)
@@ -511,6 +463,17 @@ def _sweep_stale_pids(root: Path, active_ids: set[str]) -> None:
             path.unlink(missing_ok=True)
 
 
+def _is_remote_playground_job(root: Path, job: jobs.Job) -> bool:
+    """远端 GPU Playground 仍使用 serve.http，靠元数据文件区分以免被本地 reap 误判死亡。"""
+    if job.kind != runner.KIND_SERVE:
+        return False
+    try:
+        return remote_playground.read_remote_meta(root, job.id) is not None
+    except FtwError:
+        # 元数据路径异常（如符号链接）时保守跳过，避免单条异常阻断全局 reap 或误杀。
+        return True
+
+
 def reap(root: Path) -> list[jobs.Job]:
     """把「进程已消失但仍是 running」的任务标 failed；顺带清理已结束任务的 pid 文件。
 
@@ -522,7 +485,7 @@ def reap(root: Path) -> list[jobs.Job]:
     active_ids = {job.id for job in active}
     reaped: list[jobs.Job] = []
     for job in active:
-        if job.status != "running" or is_remote_job(job):
+        if job.status != "running" or is_remote_job(job) or _is_remote_playground_job(root, job):
             # lost 或远端任务本地无 pid 文件属设计：reap 不越权（R1 同理）。
             continue
         finished = _reap_one(root, job)
@@ -533,8 +496,8 @@ def reap(root: Path) -> list[jobs.Job]:
 
 
 def group_members(pgid: int) -> list[int]:
-    """进程组里的 pid 列表；ps 不可用时返回空列表（拿不到就当没有别的成员）。"""
-    if pgid <= 0:
+    """进程组里的 pid 列表；Windows 或 ps 不可用时返回空列表。"""
+    if pgid <= 0 or sys.platform == "win32":
         return []
     try:
         completed = subprocess.run(
@@ -543,7 +506,7 @@ def group_members(pgid: int) -> list[int]:
             text=True,
             timeout=PS_TIMEOUT,
             check=False,
-            start_new_session=True,  # ps 自己不要落进被查的进程组
+            **platform_ops.popen_group_kwargs(),  # ps 自己不要落进被查的进程组
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -660,7 +623,7 @@ def stop_job(root: Path, job_id: str, grace_s: int = STOP_GRACE_S) -> dict[str, 
             time.sleep(STOP_POLL_S)
     forced = False
     if group_alive(pgid):
-        _signal_group(pgid, signal.SIGKILL)
+        _signal_group_force(pgid)
         forced = True
     # 宽限期内 worker 可能已抢先 mark_finished：cancel 只对未终态的任务做，
     # 撞上终态时如实注明 already_finished，status 回填库里真实终态（别让 CLI 报「已取消」）。
@@ -733,8 +696,21 @@ def _signal_group(pgid: int, sig: signal.Signals) -> None:
     if pgid <= 0:
         return
     try:
-        os.killpg(pgid, sig)
-    except (ProcessLookupError, PermissionError, OSError):
+        platform_ops.kill_process_group(pgid, force=(sig != signal.SIGTERM))
+    except (ProcessLookupError, PermissionError, OSError, ValueError):
+        pass
+
+
+def _signal_group_force(pgid: int) -> None:
+    """强制终止进程组；POSIX 复用 _signal_group 保持既有测试桩兼容，无 SIGKILL 平台直调强杀。"""
+    if hasattr(signal, "SIGKILL"):
+        _signal_group(pgid, _SIG_FORCE)
+        return
+    if pgid <= 0:
+        return
+    try:
+        platform_ops.kill_process_group(pgid, force=True)
+    except (ProcessLookupError, PermissionError, OSError, ValueError):
         pass
 
 

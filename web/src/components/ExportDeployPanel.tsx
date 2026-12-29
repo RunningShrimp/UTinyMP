@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApiError,
+  cleanupRemoteExport,
   downloadExportFile,
   errorText,
   fetchAdapters,
@@ -17,6 +18,7 @@ import {
   type ModelExportPreview,
   type ModelExportQuant,
   type ModelExportRequest,
+  type Target,
 } from "../lib/api";
 import { exportFormatLabel, quantOptionHint, templateFamilyBadge } from "../lib/domain_ui";
 import { formatBytes } from "../lib/format";
@@ -39,6 +41,7 @@ export type ExportDeployPanelProps = {
   name: string;
   token: string;
   simpleMode?: boolean;
+  targets?: Target[];
   onExportJobStarted?: (job: Job) => void;
   onOpenLog?: (jobId: string) => void;
   onAuthError?: (error: unknown) => void;
@@ -66,6 +69,7 @@ function buildExportRequest(opts: {
   quant: ModelExportQuant;
   ollamaName: string;
   registerOllama: boolean;
+  target: string;
 }): ModelExportRequest {
   const req: ModelExportRequest = { format: opts.format };
   if (opts.adapter.trim()) req.adapter = opts.adapter.trim();
@@ -74,6 +78,7 @@ function buildExportRequest(opts: {
     if (opts.ollamaName.trim()) req.ollama_name = opts.ollamaName.trim();
     req.register = opts.registerOllama;
   }
+  if (opts.target.trim()) req.target = opts.target.trim();
   return req;
 }
 
@@ -135,9 +140,12 @@ function ExportPreviewCard(props: {
         <strong>导出预检结果（尚未写入权重）</strong>
         <div className="judge-wins-row">
           <span className={badge.isFallback ? "badge warn" : "badge ok"}>{badge.label}</span>
-          <span className={preview.git_ignored ? "badge ok" : "badge warn"}>
-            {preview.git_ignored ? "已受 Git 忽略保护" : "未被 Git 忽略"}
-          </span>
+          {preview.target ? <span className="badge">远端：{preview.target}</span> : null}
+          {preview.git_ignored !== null ? (
+            <span className={preview.git_ignored ? "badge ok" : "badge warn"}>
+              {preview.git_ignored ? "已受 Git 忽略保护" : "未被 Git 忽略"}
+            </span>
+          ) : null}
         </div>
       </div>
 
@@ -197,13 +205,29 @@ function ExportPreviewCard(props: {
 function ExportHistoryCard(props: {
   item: ModelExportItem;
   downloadingKey: string | null;
+  confirmingCleanup: boolean;
+  cleaning: boolean;
   onDownload: (exportId: string, relPath: string) => void;
   onCopy: (text: string, label: string) => void;
+  onRequestCleanup: (exportId: string) => void;
+  onConfirmCleanup: (exportId: string) => void;
+  onCancelCleanup: () => void;
 }) {
-  const { item, downloadingKey, onDownload, onCopy } = props;
+  const {
+    item,
+    downloadingKey,
+    confirmingCleanup,
+    cleaning,
+    onDownload,
+    onCopy,
+    onRequestCleanup,
+    onConfirmCleanup,
+    onCancelCleanup,
+  } = props;
   const tplBadge = templateFamilyBadge(item.template ?? "", item.template_warning);
   const visibleFiles = item.files.filter((file) => isDownloadableExportFile(file.path));
   const guides = buildClientGuides(item);
+  const canCleanupRemote = Boolean(item.remote_target && !item.remote_cleaned);
 
   return (
     <article className="export-panel-item">
@@ -218,6 +242,12 @@ function ExportHistoryCard(props: {
           <span className={item.git_ignored ? "badge ok" : "badge warn"}>
             {item.git_ignored ? "Git 已忽略" : "未在 .gitignore"}
           </span>
+          {item.remote_target ? (
+            <span className="badge">远端：{item.remote_target}</span>
+          ) : null}
+          {item.remote_target && item.remote_cleaned ? (
+            <span className="badge ok">云端临时产物已清理</span>
+          ) : null}
           {item.cleaned_intermediate.length > 0 ? (
             <span className="badge ok">
               已清理中间文件：{item.cleaned_intermediate.join("、")}
@@ -226,6 +256,43 @@ function ExportHistoryCard(props: {
         </div>
         <span className="muted small mono">{item.created_at ?? ""}</span>
       </div>
+
+      {canCleanupRemote ? (
+        confirmingCleanup ? (
+          <div
+            className="inline-confirm"
+            role="alertdialog"
+            aria-label={`确认清理远端导出 ${item.export_id} 临时产物`}
+          >
+            <span className="inline-confirm-text small">
+              确认清理远端「<span className="mono">{item.remote_target}</span>」上本次导出的临时产物？
+            </span>
+            <div className="inline-confirm-actions">
+              <button
+                type="button"
+                className="danger"
+                disabled={cleaning}
+                onClick={() => onConfirmCleanup(item.export_id)}
+              >
+                {cleaning ? "清理中…" : "确认清理"}
+              </button>
+              <button type="button" disabled={cleaning} onClick={onCancelCleanup}>
+                取消
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="export-panel-actions">
+            <button
+              type="button"
+              disabled={cleaning}
+              onClick={() => onRequestCleanup(item.export_id)}
+            >
+              清理云端临时产物
+            </button>
+          </div>
+        )
+      ) : null}
 
       {tplBadge.warning ? (
         <div className="export-panel-warning">
@@ -331,12 +398,14 @@ export function ExportDeployPanel({
   name,
   token,
   simpleMode = false,
+  targets = [],
   onExportJobStarted,
   onOpenLog,
   onAuthError,
 }: ExportDeployPanelProps) {
   const [adapters, setAdapters] = useState<AdapterInfo[]>([]);
   const [selectedAdapter, setSelectedAdapter] = useState("");
+  const [selectedTarget, setSelectedTarget] = useState("");
   const [format, setFormat] = useState<ModelExportFormat>("gguf");
   const [quant, setQuant] = useState<ModelExportQuant>("q4_k_m");
   const [ollamaName, setOllamaName] = useState("");
@@ -349,11 +418,17 @@ export function ExportDeployPanel({
   const [previewing, setPreviewing] = useState(false);
   const [starting, setStarting] = useState(false);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const [confirmCleanupId, setConfirmCleanupId] = useState<string | null>(null);
+  const [cleaningId, setCleaningId] = useState<string | null>(null);
 
   const [preview, setPreview] = useState<ModelExportPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [jobNotice, setJobNotice] = useState<JobNotice | null>(null);
+
+  const effectiveTarget = targets.some((item) => item.alias === selectedTarget)
+    ? selectedTarget
+    : "";
 
   const epochRef = useRef(0);
   const previewEpochRef = useRef(0);
@@ -398,6 +473,7 @@ export function ExportDeployPanel({
     const epoch = epochRef.current;
     setAdapters([]);
     setSelectedAdapter("");
+    setSelectedTarget("");
     setLlamaStatus(null);
     setLlamaModalOpen(false);
     setExportsList([]);
@@ -408,6 +484,8 @@ export function ExportDeployPanel({
     setPreviewing(false);
     setStarting(false);
     setDownloadingKey(null);
+    setConfirmCleanupId(null);
+    setCleaningId(null);
     setOllamaName("");
     setRegisterOllama(false);
     void refreshAll(epoch);
@@ -437,6 +515,7 @@ export function ExportDeployPanel({
         quant,
         ollamaName,
         registerOllama,
+        target: effectiveTarget,
       });
       const result = await previewModelExport(name, token, req);
       if (epochRef.current !== epoch || previewEpochRef.current !== previewEpoch) return;
@@ -467,6 +546,7 @@ export function ExportDeployPanel({
         quant,
         ollamaName,
         registerOllama,
+        target: effectiveTarget,
       });
       const result = await startModelExport(name, token, req, newIdempotencyKey());
       if (epochRef.current !== epoch) return;
@@ -511,6 +591,34 @@ export function ExportDeployPanel({
       setError(`下载导出文件失败：${errorText(cause)}`);
     } finally {
       if (epochRef.current === epoch) setDownloadingKey(null);
+    }
+  }
+
+  async function handleConfirmCleanup(exportId: string): Promise<void> {
+    if (cleaningId !== null) return;
+    const epoch = epochRef.current;
+    setCleaningId(exportId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await cleanupRemoteExport(name, exportId, true, token);
+      if (epochRef.current !== epoch) return;
+      setConfirmCleanupId(null);
+      setExportsList((prev) =>
+        prev.map((item) =>
+          item.export_id === exportId
+            ? { ...item, remote_cleaned: res.remote_cleaned }
+            : item,
+        ),
+      );
+      setNotice(`已清理导出 ${exportId} 的云端临时产物。`);
+    } catch (cause) {
+      if (epochRef.current !== epoch) return;
+      forwardAuthError(cause, onAuthErrorRef.current);
+      setConfirmCleanupId(null);
+      setError(`清理云端临时产物失败：${errorText(cause)}`);
+    } finally {
+      if (epochRef.current === epoch) setCleaningId(null);
     }
   }
 
@@ -573,6 +681,28 @@ export function ExportDeployPanel({
             ))}
           </select>
         </div>
+
+        {targets.length > 0 ? (
+          <div className="export-panel-field">
+            <label htmlFor="ftflow-export-target">执行位置</label>
+            <select
+              id="ftflow-export-target"
+              value={effectiveTarget}
+              disabled={previewing || starting}
+              onChange={(event) => {
+                setSelectedTarget(event.target.value);
+                clearPreview();
+              }}
+            >
+              <option value="">本机</option>
+              {targets.map((target) => (
+                <option key={target.alias} value={target.alias}>
+                  {target.alias}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : null}
 
         <div className="export-panel-field">
           <label htmlFor="ftflow-export-format">导出格式</label>
@@ -662,7 +792,11 @@ export function ExportDeployPanel({
         </button>
       </div>
 
-      {error ? <div className="notice error">{error}</div> : null}
+      {error ? (
+        <div className="notice error" role="alert">
+          {error}
+        </div>
+      ) : null}
       {notice ? (
         <p className="banner ok-banner">
           <CheckCircleIcon size={14} /> {notice}
@@ -704,8 +838,17 @@ export function ExportDeployPanel({
               key={item.export_id}
               item={item}
               downloadingKey={downloadingKey}
+              confirmingCleanup={confirmCleanupId === item.export_id}
+              cleaning={cleaningId === item.export_id}
               onDownload={(exportId, relPath) => void handleDownload(exportId, relPath)}
               onCopy={(text, label) => copyToClipboard(text, label, setNotice)}
+              onRequestCleanup={(exportId) => {
+                setError(null);
+                setNotice(null);
+                setConfirmCleanupId(exportId);
+              }}
+              onConfirmCleanup={(exportId) => void handleConfirmCleanup(exportId)}
+              onCancelCleanup={() => setConfirmCleanupId(null)}
             />
           ))
         )}

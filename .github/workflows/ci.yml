@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  backend:
+  backend-static:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -30,7 +30,9 @@ jobs:
         run: uv run ruff check .
 
       - name: Run mypy type checks
-        run: uv run mypy
+        run: |
+          uv run mypy
+          uv run mypy scripts/export_openapi.py desktop/scripts/prepare_python_runtime.py
 
       - name: Run architecture fitness check
         run: bash scripts/fitness_check.sh
@@ -38,6 +40,7 @@ jobs:
       - name: Build wheel and verify bundled assets
         run: |
           set -euo pipefail
+          trap 'rm -rf /tmp/ftflow-dist' EXIT
           rm -rf /tmp/ftflow-dist
           uv build --wheel --out-dir /tmp/ftflow-dist
           uv run python - <<'PY'
@@ -50,6 +53,7 @@ jobs:
               sys.exit(f"Expected 1 wheel in /tmp/ftflow-dist, found {len(wheels)}: {wheels}")
           required = {
               "ftflow/assets/templates/project/project.yaml",
+              "ftflow/assets/templates/project/_runtime.py.tpl",
               "ftflow/assets/docker/ftflow-runtime.Dockerfile",
           }
           with zipfile.ZipFile(wheels[0]) as zf:
@@ -60,8 +64,44 @@ jobs:
           print(f"Verified bundled assets in {wheels[0].name}: {sorted(required)}")
           PY
 
-      - name: Run pytest suite
-        run: uv run pytest
+  backend-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Run pytest shard ${{ matrix.shard }}/3
+        env:
+          PYTEST_SHARD: "${{ matrix.shard }}"
+          PYTEST_SHARDS: "3"
+        run: |
+          uv run python - <<'PY'
+          import glob
+          import os
+          import subprocess
+          import sys
+
+          shard = int(os.environ["PYTEST_SHARD"])
+          total = int(os.environ["PYTEST_SHARDS"])
+          selected = sorted(glob.glob("tests/test_*.py"))[shard::total]
+          if not selected:
+              sys.exit(f"Empty pytest shard {shard}/{total}")
+          print(f"Running pytest shard {shard}/{total}: {len(selected)} files")
+          sys.exit(subprocess.call(["uv", "run", "pytest", *selected]))
+          PY
 
   web:
     runs-on: ubuntu-latest
@@ -92,3 +132,51 @@ jobs:
 
       - name: Run web hygiene check
         run: node web/scripts/check_hygiene.mjs
+
+  cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Run Ruff linter
+        run: uv run ruff check .
+
+      - name: Run cross-platform pytest subset
+        run: >-
+          uv run pytest
+          tests/test_xplat_core.py
+          tests/test_xplat_runtime.py
+          tests/test_lock.py
+          tests/test_verify.py
+          tests/test_core_foundation.py
+          tests/test_cli_compact_and_desktop.py
+
+  desktop-core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run pure-stdlib ftflow-desktop-core tests
+        run: cargo test --locked --manifest-path desktop/crates/ftflow-desktop-core/Cargo.toml

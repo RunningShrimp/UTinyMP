@@ -1,3 +1,4 @@
+import { AdvancedLabsPanel } from "../components/AdvancedLabsPanel";
 import { DataLabPanel } from "../components/DataLabPanel";
 import { DataReports } from "../components/DataReports";
 import { DevExportCard } from "../components/DevExportCard";
@@ -487,6 +488,7 @@ export function SimpleWorkspaceView(props: SimpleWorkspaceViewProps) {
           name={summary.name}
           token={token}
           simpleMode={true}
+          targets={deployState.targets}
           onStatusChange={handlers.onPlaygroundStatusChange}
           onOpenLog={jobsState.onOpenLogById}
           onAuthError={handlers.onChildAuthError}
@@ -499,6 +501,7 @@ export function SimpleWorkspaceView(props: SimpleWorkspaceViewProps) {
           projectName={summary.name}
           token={token}
           simpleMode={true}
+          targets={deployState.targets}
           onExportJobStarted={handlers.onExportJobStarted}
           onOpenLog={jobsState.onOpenLogById}
           onAuthError={handlers.onChildAuthError}
@@ -709,6 +712,7 @@ export function DeveloperWorkspaceView(props: WorkspaceSharedProps) {
         name={summary.name}
         token={token}
         simpleMode={false}
+        targets={deployState.targets}
         onStatusChange={handlers.onPlaygroundStatusChange}
         onOpenLog={jobsState.onOpenLogById}
         onAuthError={handlers.onChildAuthError}
@@ -718,6 +722,7 @@ export function DeveloperWorkspaceView(props: WorkspaceSharedProps) {
           projectName={summary.name}
           token={token}
           simpleMode={false}
+          targets={deployState.targets}
           onExportJobStarted={handlers.onExportJobStarted}
           onOpenLog={jobsState.onOpenLogById}
           onAuthError={handlers.onChildAuthError}
@@ -726,6 +731,12 @@ export function DeveloperWorkspaceView(props: WorkspaceSharedProps) {
       <DevExportCard
         name={summary.name}
         token={token}
+        onAuthError={handlers.onChildAuthError}
+      />
+      <AdvancedLabsPanel
+        name={summary.name}
+        token={token}
+        onDataChanged={handlers.onDataOrConfigChanged}
         onAuthError={handlers.onChildAuthError}
       />
       {renderSharedDistill(props)}
@@ -740,6 +751,7 @@ export type PlaygroundViewProps = {
   spec: Spec | null;
   token: string;
   isSimple: boolean;
+  targets?: Target[];
   onBackToWorkspace: () => void;
   onStatusChange: (running: boolean) => void;
   onOpenLog: (jobId: string) => void;
@@ -751,6 +763,7 @@ export function PlaygroundView({
   spec,
   token,
   isSimple,
+  targets = [],
   onBackToWorkspace,
   onStatusChange,
   onOpenLog,
@@ -774,6 +787,7 @@ export function PlaygroundView({
         name={summary.name}
         token={token}
         simpleMode={isSimple}
+        targets={targets}
         onStatusChange={onStatusChange}
         onOpenLog={onOpenLog}
         onAuthError={onAuthError}

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
@@ -21,6 +24,7 @@ from ftflow.api.common import (
     TARGET_ALIAS_RE,
     AppContext,
     FtwHTTPException,
+    conflict_problem,
     ftw_problem_response,
     idempotency_key,
     idempotent_lookup,
@@ -32,8 +36,16 @@ from ftflow.api.common import (
     target_failure,
 )
 from ftflow.core import hardware, jobs, paths, runtime_plan
-from ftflow.core.errors import ERROR_APPROVAL_REQUIRED, FtwError
-from ftflow.deploy import dispatch, remote
+from ftflow.core.errors import (
+    ERROR_APPROVAL_REQUIRED,
+    EXIT_APPROVAL,
+    EXIT_CONFIG,
+    EXIT_RUNTIME,
+    FtwError,
+    IdempotencyConflictError,
+)
+from ftflow.core.spec import Strict
+from ftflow.deploy import cloud_providers, dispatch, remote
 
 TARGET_USER_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$"
 _TARGET_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
@@ -431,11 +443,271 @@ def _register_runtime_plan_routes(router: APIRouter, root: Path) -> None:
         return JSONResponse(status_code=200, content=scrub_obj(root, payload))
 
 
+CLOUD_AUDIT_REL_PATH = "agent/audit/_cloud/events.jsonl"
+CLOUD_ACTOR_API = "api"
+
+
+@dataclass(frozen=True)
+class _CloudIdemSpec:
+    scope: str
+    payload: dict[str, Any]
+    initial_status: int
+
+
+class CloudProvisionRequest(cloud_providers.ProvisionPlanRequest):
+    """云 GPU 开机请求：在预估参数上叠加 R4 显式确认字段。"""
+
+    confirm: bool = False
+
+
+class CloudConfirmRequest(Strict):
+    """云 GPU 关机动作的 R4 显式确认体。"""
+
+    confirm: bool = False
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _cloud_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
+    """云 GPU 错误映射：未知供应商→404、R4 未确认→409/code=6、配置/SSRF→400。"""
+    if isinstance(exc, IdempotencyConflictError):
+        return conflict_problem(root, request, exc)
+    hint = scrub(root, exc.hint) if exc.hint else None
+    detail = scrub(root, exc.message)
+    if isinstance(exc, cloud_providers.UnknownProviderError):
+        return problem_response(request, 404, detail, code=exc.code, hint=hint)
+    if exc.code == EXIT_APPROVAL:
+        return problem_response(
+            request, 409, detail, type_uri=ERROR_APPROVAL_REQUIRED, code=exc.code, hint=hint
+        )
+    if exc.code == EXIT_CONFIG:
+        return problem_response(request, 400, detail, code=exc.code, hint=hint)
+    return ftw_problem_response(root, request, exc)
+
+
+def _append_cloud_audit(root: Path, record: dict[str, Any]) -> str:
+    """向工作区 agent/audit/_cloud/events.jsonl 追加脱敏审计行，拒绝软链链。"""
+    audit_path = root / CLOUD_AUDIT_REL_PATH
+    paths.assert_no_symlink_chain(audit_path, root)
+    line = (json.dumps(scrub_obj(root, record), ensure_ascii=False) + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        paths.assert_no_symlink_chain(audit_path, root)
+        fd = os.open(audit_path, flags, 0o600)
+        with os.fdopen(fd, "ab") as handle:
+            handle.write(line)
+            handle.flush()
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise FtwError(f"写入云 GPU 审计日志失败：{detail}", code=EXIT_RUNTIME) from None
+    return CLOUD_AUDIT_REL_PATH
+
+
+def _run_required_idempotent(
+    root: Path,
+    request: Request,
+    spec: _CloudIdemSpec,
+    action: Callable[[], tuple[JSONResponse, bool]],
+) -> JSONResponse:
+    """强制校验 Idempotency-Key；首次按 initial_status 返回，重放返回 200 且 replayed=True。"""
+    key = idempotency_key(request)
+    fingerprint = jobs.request_fingerprint(spec.payload)
+    found, bound = idempotent_lookup(root, spec.scope, key, fingerprint=fingerprint)
+    if found and bound is not None:
+        cached = scrub_obj(root, _decode_cached(bound))
+        cached["replayed"] = True
+        return JSONResponse(status_code=200, content=cached)
+    if found or not jobs.idempotency_claim(root, spec.scope, key, fingerprint=fingerprint):
+        return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    try:
+        response, release_on_error = action()
+    except BaseException:
+        jobs.idempotency_release(root, spec.scope, key)
+        raise
+    if response.status_code >= _HTTP_ERROR_THRESHOLD:
+        # 仅当远端变更尚未派发成功时才释放幂等键，避免审计写入失败后重试造成二次扣费。
+        if release_on_error:
+            jobs.idempotency_release(root, spec.scope, key)
+        return response
+    # Fail-safe：动作已完成，bind 失败也绝不释放幂等键，防止客户端重试导致重复开机或停机。
+    jobs.idempotency_bind(root, spec.scope, key, bytes(response.body).decode("utf-8"))
+    return response
+
+
+def _execute_cloud_provision(
+    root: Path, provider: str, payload: CloudProvisionRequest, request: Request
+) -> tuple[JSONResponse, bool]:
+    dispatched = False
+    try:
+        adapter = cloud_providers.get_adapter(provider)
+        plan_req = cloud_providers.ProvisionPlanRequest.model_validate(
+            payload.model_dump(exclude={"confirm"})
+        )
+        plan = adapter.plan_provision(plan_req)
+        if payload.confirm:
+            # 付费开机前先验审计路径无软链，避免开机成功后才发现审计不可落盘。
+            paths.assert_no_symlink_chain(root / CLOUD_AUDIT_REL_PATH, root)
+        instance = adapter.provision(plan_req, confirm=payload.confirm)
+        dispatched = True
+        audit_ref = _append_cloud_audit(
+            root,
+            {
+                "at": _utc_now_iso(),
+                "action": "cloud.provision",
+                "provider": provider.lower().strip(),
+                "offer_id": plan_req.offer_id,
+                "instance_id": instance.instance_id,
+                "estimated_cost": str(plan.estimated_cost),
+                "currency": plan.currency,
+                "actor": CLOUD_ACTOR_API,
+            },
+        )
+    except FtwError as exc:
+        return _cloud_failure(root, request, exc), not dispatched
+    body = {
+        "ok": True,
+        "replayed": False,
+        "instance": instance.model_dump(mode="json"),
+        "audit_ref": audit_ref,
+    }
+    return JSONResponse(status_code=201, content=scrub_obj(root, body)), False
+
+
+def _execute_cloud_stop(
+    root: Path, provider: str, instance_id: str, request: Request, *, confirm: bool
+) -> tuple[JSONResponse, bool]:
+    dispatched = False
+    try:
+        adapter = cloud_providers.get_adapter(provider)
+        if confirm:
+            paths.assert_no_symlink_chain(root / CLOUD_AUDIT_REL_PATH, root)
+        instance = adapter.stop_instance(instance_id, confirm=confirm)
+        dispatched = True
+        audit_ref = _append_cloud_audit(
+            root,
+            {
+                "at": _utc_now_iso(),
+                "action": "cloud.stop",
+                "provider": provider.lower().strip(),
+                "offer_id": None,
+                "instance_id": instance.instance_id,
+                "estimated_cost": None,
+                "currency": instance.currency,
+                "actor": CLOUD_ACTOR_API,
+            },
+        )
+    except FtwError as exc:
+        return _cloud_failure(root, request, exc), not dispatched
+    body = {
+        "ok": True,
+        "replayed": False,
+        "instance": instance.model_dump(mode="json"),
+        "audit_ref": audit_ref,
+    }
+    return JSONResponse(status_code=200, content=scrub_obj(root, body)), False
+
+
+def _register_cloud_read_routes(router: APIRouter, root: Path) -> None:
+    @router.get(f"{API_PREFIX}/cloud/providers")
+    def cloud_providers_list() -> dict[str, Any]:
+        return {"providers": cloud_providers.list_providers()}
+
+    @router.get(f"{API_PREFIX}/cloud/providers/{{provider}}/offers")
+    def cloud_offers_list(
+        provider: str,
+        request: Request,
+        min_vram_gb: Annotated[float | None, Query(gt=0)] = None,
+        min_reliability: Annotated[float, Query(ge=0.0, le=1.0)] = (
+            cloud_providers.DEFAULT_MIN_RELIABILITY
+        ),
+        max_price_per_hour: Annotated[Decimal | None, Query(ge=0)] = None,
+    ) -> JSONResponse:
+        try:
+            adapter = cloud_providers.get_adapter(provider)
+            offers = adapter.list_offers(
+                min_vram_gb=min_vram_gb,
+                min_reliability=min_reliability,
+                max_price_per_hour=max_price_per_hour,
+            )
+        except FtwError as exc:
+            return _cloud_failure(root, request, exc)
+        body = {
+            "provider": provider.lower().strip(),
+            "offers": [offer.model_dump(mode="json") for offer in offers],
+        }
+        return JSONResponse(status_code=200, content=scrub_obj(root, body))
+
+    @router.post(f"{API_PREFIX}/cloud/providers/{{provider}}/plan")
+    def cloud_provision_plan(
+        provider: str, payload: cloud_providers.ProvisionPlanRequest, request: Request
+    ) -> JSONResponse:
+        try:
+            plan = cloud_providers.get_adapter(provider).plan_provision(payload)
+        except FtwError as exc:
+            return _cloud_failure(root, request, exc)
+        return JSONResponse(status_code=200, content=scrub_obj(root, plan.model_dump(mode="json")))
+
+
+def _register_cloud_write_routes(router: APIRouter, root: Path) -> None:
+    @router.post(f"{API_PREFIX}/cloud/providers/{{provider}}/provision", status_code=201)
+    def cloud_provision(
+        provider: str, payload: CloudProvisionRequest, request: Request
+    ) -> JSONResponse:
+        spec = _CloudIdemSpec(
+            scope="cloud:provision",
+            payload={
+                "provider": provider.lower().strip(),
+                "body": payload.model_dump(mode="json"),
+            },
+            initial_status=201,
+        )
+        return _run_required_idempotent(
+            root,
+            request,
+            spec,
+            lambda: _execute_cloud_provision(root, provider, payload, request),
+        )
+
+    @router.post(f"{API_PREFIX}/cloud/providers/{{provider}}/instances/{{instance_id}}/stop")
+    def cloud_stop(
+        provider: str,
+        instance_id: str,
+        request: Request,
+        payload: CloudConfirmRequest | None = None,
+    ) -> JSONResponse:
+        confirm = bool(payload.confirm) if payload is not None else False
+        spec = _CloudIdemSpec(
+            scope="cloud:stop",
+            payload={
+                "provider": provider.lower().strip(),
+                "instance_id": instance_id,
+                "confirm": confirm,
+            },
+            initial_status=200,
+        )
+        return _run_required_idempotent(
+            root,
+            request,
+            spec,
+            lambda: _execute_cloud_stop(root, provider, instance_id, request, confirm=confirm),
+        )
+
+
+def _register_cloud_provider_routes(router: APIRouter, root: Path) -> None:
+    """注册云 GPU FinOps 供应商路由。"""
+    _register_cloud_read_routes(router, root)
+    _register_cloud_write_routes(router, root)
+
+
 def build_router(ctx: AppContext) -> APIRouter:
-    """装配远程目标路由。"""
+    """装配远程目标与云 GPU FinOps 路由。"""
     router = APIRouter()
     _register_registry_routes(router, ctx.root)
     _register_probe_routes(router, ctx.root)
     _register_agent_routes(router, ctx.root)
     _register_runtime_plan_routes(router, ctx.root)
+    _register_cloud_provider_routes(router, ctx.root)
     return router

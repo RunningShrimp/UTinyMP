@@ -198,7 +198,7 @@ def _notify_job_listeners(root: Path, cid: str, job_id: str, status: str) -> Non
 
 
 def deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
-    """deploy 卡片的预检六项（09 §3；M1 口径：METHOD/ENGINE/GPU 真查，其余标 n/a）。
+    """deploy 卡片的预检七项（09 §3；M1 口径：METHOD/ENGINE/GPU 真查，其余标 n/a）。
 
     n/a 项 ok=None：既不是过也不是不过，发布门禁仍由 ftflow audit/verify 把关
     （08 §5 #1/#2 的占位策略）。
@@ -219,7 +219,14 @@ def deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
     by_code: dict[str, runner.Check] = {}
     for check in checks:
         by_code.setdefault(check.code, check)
-    for code in ("METHOD", "ENGINE", "ENGINE_MISMATCH", "NO_ENGINE", "NO_GPU"):
+    for code in (
+        "METHOD",
+        "ENGINE",
+        "ENGINE_MISMATCH",
+        "NO_ENGINE",
+        "NO_GPU",
+        "TEMPLATE_PREFLIGHT",
+    ):
         found = by_code.get(code)
         if found is None:
             continue

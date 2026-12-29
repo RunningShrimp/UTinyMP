@@ -16,11 +16,13 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ftflow.core.errors import FtwError
+from ftflow.core import platform_ops, ports
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 # 引擎标识与配方路径属于适配器，不属于 core。
 KIND = "llamafactory"
@@ -30,6 +32,18 @@ ENV_BINARY = "FTFLOW_LLAMAFACTORY"
 VERSION_TIMEOUT_S = 10
 # QLoRA 的 4 位量化由 bitsandbytes 提供；缺它引擎会在跑到一半时才炸。
 QLORA_PACKAGE = "bitsandbytes"
+ENGINE_PACKAGE = "llamafactory"
+ENGINE_VERSION = "0.9.5"
+ENGINE_LABEL = "LLaMA-Factory"
+TRAIN_ENV_VARS: tuple[str, ...] = (ENV_BINARY, "LLAMAFACTORY_BIN")
+TRAIN_SUBCMD: tuple[str, ...] = ("train",)
+TRAIN_REQUIREMENTS: tuple[str, ...] = (
+    f"{ENGINE_PACKAGE}=={ENGINE_VERSION}",
+    "torch==2.15.0",
+    "transformers==5.6.0",
+    "peft==0.18.1",
+    'bitsandbytes==0.51.0; sys_platform == "linux"',
+)
 MODULE_CHECK_TIMEOUT_S = 30
 # 探测加速器与引擎安装状态的超时：只是问一句，不该卡住预检。
 PROBE_TIMEOUT_S = 20
@@ -62,11 +76,11 @@ def _file_stamp(path: str | None) -> tuple[str | None, int | None]:
 
 
 def _discover_train_venv_binary(start: Path | None = None) -> str | None:
-    """向上搜索 <dir>/.cache/train-venv/bin/llamafactory-cli，找到可执行文件即返回。"""
+    """向上搜索 <dir>/.cache/train-venv 下的 llamafactory-cli，找到可用文件即返回。"""
     base = (start or Path.cwd()).resolve()
     for root in (base, *base.parents):
-        candidate = root / TRAIN_VENV_BINARY
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        candidate = platform_ops.venv_executable(root / ".cache" / "train-venv", BINARY)
+        if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
             return str(candidate)
     return None
 
@@ -96,6 +110,30 @@ def binary() -> str:
 
 def recipe_path(project_dir: Path) -> Path:
     return project_dir / RECIPE_PATH
+
+
+def standalone_train_spec(
+    task: str = "sft", modality: str = "text"
+) -> ports.StandaloneTrainSpec:
+    """返回独立生成工程所需的 LLaMA-Factory CLI、配方路径与钉死依赖。"""
+    del modality
+    entry = ADAPTER_CAPABILITIES["task"].get(task)
+    if entry is None or not entry.supported:
+        raise FtwError(
+            f"{KIND} 不支持任务：{task}（可用：sft/dpo）",
+            code=EXIT_CONFIG,
+        )
+    return ports.StandaloneTrainSpec(
+        engine_name=KIND,
+        engine_package=ENGINE_PACKAGE,
+        engine_version=ENGINE_VERSION,
+        binary=BINARY,
+        env_vars=TRAIN_ENV_VARS,
+        train_subcmd=TRAIN_SUBCMD,
+        recipe_relpath=RECIPE_PATH,
+        train_requirements=TRAIN_REQUIREMENTS,
+        engine_label=ENGINE_LABEL,
+    )
 
 
 def train_argv(project_dir: Path, recipe: Path | None = None) -> list[str]:
@@ -294,20 +332,18 @@ class Capability:
     packages_note: str = field(default="")
 
 
-# 能力矩阵（03-selector §3）：本版仅 sft（R6）；QLoRA 需要 bitsandbytes；
-# 引擎本身对 cuda/mps/cpu 都能跑，方法×加速器的冲突在 UNSUPPORTED_COMBINATIONS。
+# 能力矩阵（03-selector §3 / ADR-0035）：已启用 sft 与 dpo，grpo 移至 unsloth_trl；
+# QLoRA 需要 bitsandbytes；引擎本身对 cuda/mps/cpu 都能跑，跨维冲突在 UNSUPPORTED_COMBINATIONS。
 ADAPTER_CAPABILITIES: dict[str, dict[str, Capability]] = {
     "task": {
         "sft": Capability(),
-        "dpo": Capability(
-            supported=False,
-            reason_template="本版 adapter 仅支持 sft：task={value} 走 ADR 另立里程碑"
-                            "（PRD §5.3 #1）",
-        ),
+        "dpo": Capability(),
         "grpo": Capability(
             supported=False,
-            reason_template="本版 adapter 仅支持 sft：task={value} 走 ADR 另立里程碑"
-                            "（PRD §5.3 #1）",
+            reason_template=(
+                "llamafactory 适配器不支持 grpo：task={value} 请转向 unsloth_trl 适配器"
+                "（ADR-0035）"
+            ),
         ),
     },
     "method": {
@@ -329,12 +365,27 @@ ADAPTER_CAPABILITIES: dict[str, dict[str, Capability]] = {
         "mps": Capability(),
         "cpu": Capability(),
     },
+    "modality": {
+        "text": Capability(),
+        "vision": Capability(),
+    },
     "backend": {
         KIND: Capability(),
         "unsloth": Capability(
             supported=False,
-            reason_template="backend={value} 排 M8 专项评估（efficient-training §2.3 P2），"
-                            "本版未接入",
+            reason_template="backend={value} 已统一为 unsloth_trl，由专属适配器承担（ADR-0035）",
+        ),
+        "unsloth_trl": Capability(
+            supported=False,
+            reason_template=(
+                "backend={value} 由专属 unsloth_trl 适配器承担，不由 llamafactory 处理（ADR-0035）"
+            ),
+        ),
+        "mlx": Capability(
+            supported=False,
+            reason_template=(
+                "backend={value} 由专属 mlx 适配器承担，不由 llamafactory 处理（ADR-0035）"
+            ),
         ),
     },
 }
@@ -483,7 +534,20 @@ def install_command(locked_version: str) -> str:
 # 或 eval_loss（eval 行），行里出现哪个键就收哪个键；收尾汇总行没有这两个键，不收。
 # tokens_per_s 在 LF 0.9.5 日志里尚未实测（#18）：解析不到就「缺」，监控侧不得用它
 # 触发告警，这里不做任何缺省补值。
-METRIC_KEYS = ("loss", "learning_rate", "epoch", "grad_norm", "eval_loss", "tokens_per_s")
+METRIC_KEYS = (
+    "loss",
+    "learning_rate",
+    "epoch",
+    "grad_norm",
+    "eval_loss",
+    "tokens_per_s",
+    "rewards/chosen",
+    "rewards/rejected",
+    "rewards/margins",
+    "reward",
+    "kl",
+    "clip_ratio",
+)
 # 报错行：平台要能说清「这次为什么挂了」。
 ERROR_MARKERS = ("Traceback (most recent call last)", "Error:", "error:", "Exception:")
 # OOM 的特征行：引擎分配显存时炸。

@@ -49,6 +49,9 @@ logger = logging.getLogger("ftflow.data_workbench")
 
 VALID_SPLITS = ("raw", "train", "valid", "test")
 VALID_ROLES = frozenset({"system", "user", "assistant"})
+VALID_SOURCE_TAGS = frozenset({"playground", "manual", "trace"})
+MAX_APPEND_MESSAGES = 64
+MAX_MESSAGE_CONTENT_CHARS = 8192
 RAW_REL_PATH = f"{importer.SOURCE_DIR}/{importer.TARGET}"
 LOCK_REL_PATH = f"{importer.SOURCE_DIR}/{importer.LOCK_FILE}"
 IMPORT_REPORT_REL_PATH = f"{importer.SOURCE_DIR}/{importer.REPORT}"
@@ -75,6 +78,16 @@ class SampleEdit:
     messages: list[dict[str, str]]
     actor: str = "web"
     rebuild: bool = True
+
+
+@dataclass(frozen=True)
+class SampleAppend:
+    """追加单条对话样本载荷（默认用于 Playground 反馈回流）。"""
+
+    messages: list[dict[str, str]]
+    actor: str = "web"
+    rebuild: bool = False
+    source_tag: str = "playground"
 
 
 @dataclass(frozen=True)
@@ -118,6 +131,23 @@ def _ensure_idle(root: Path, name: str) -> None:
         ids = ", ".join(job.id for job in active[:5])
         raise FtwError(
             f"工程 {name} 存在活跃任务（{ids}），暂不能修改数据",
+            code=EXIT_CONCURRENT,
+            hint="请等待当前任务结束或先停止任务（R1/R6）",
+        )
+
+
+def _ensure_can_append(root: Path, name: str, *, allow_serve: bool) -> None:
+    """追加守卫：不重建时放行 serve.http，仍拦截训练/构建/评测/导出等活跃任务。"""
+    if not allow_serve:
+        _ensure_idle(root, name)
+        return
+    blocking = [
+        job for job in jobs.active_project_jobs(root, name) if job.kind != runner.KIND_SERVE
+    ]
+    if blocking:
+        ids = ", ".join(job.id for job in blocking[:5])
+        raise FtwError(
+            f"工程 {name} 存在活跃任务（{ids}），暂不能追加样本",
             code=EXIT_CONCURRENT,
             hint="请等待当前任务结束或先停止任务（R1/R6）",
         )
@@ -668,6 +698,70 @@ def edit_sample_row(root: Path, name: str, edit: SampleEdit) -> dict[str, Any]:
         "rows": phase1.rows,
         "readiness": phase1.readiness,
         "profile_warning": phase1.profile_warning,
+        **phase2,
+        "audit_ref": phase1.audit_ref,
+    }
+
+
+def _validate_append_messages(messages: Any) -> list[dict[str, str]]:
+    cleaned = _validate_edit_messages(messages)
+    if len(cleaned) > MAX_APPEND_MESSAGES:
+        raise FtwError(f"messages 最多允许 {MAX_APPEND_MESSAGES} 条消息", code=EXIT_PARSE)
+    for idx, entry in enumerate(cleaned, 1):
+        if len(entry["content"]) > MAX_MESSAGE_CONTENT_CHARS:
+            raise FtwError(
+                f"messages[{idx}].content 超过上限（{MAX_MESSAGE_CONTENT_CHARS} 字符）",
+                code=EXIT_PARSE,
+            )
+    return cleaned
+
+
+def append_sample(root: Path, name: str, sample: SampleAppend) -> dict[str, Any]:
+    """追加单条对话样本至 raw.jsonl：校验 → 快照 → 原子写与审计 → 释放双锁 → 可选重建。"""
+    if not isinstance(sample.source_tag, str) or sample.source_tag not in VALID_SOURCE_TAGS:
+        allowed = " / ".join(sorted(VALID_SOURCE_TAGS))
+        raise FtwError(
+            f"不支持的 source_tag：{sample.source_tag!r}（仅允许 {allowed}）",
+            code=EXIT_PARSE,
+        )
+    cleaned_messages = _validate_append_messages(sample.messages)
+    project_dir = _project_path(root, name)
+    # rebuild=False 取共享工程锁以与 live serve.http 共存，edit:<name> 仍串行化追加写入。
+    proj_lock = (
+        runner.project_lock(name)
+        if sample.rebuild
+        else f"{locks.SHARED_PREFIX}{runner.project_lock(name)}"
+    )
+    with locks.acquire(root, (proj_lock, f"edit:{name}")):
+        _ensure_can_append(root, name, allow_serve=not sample.rebuild)
+        # 读 raw.jsonl 前先校验整条软链链，阻断悬空软链与越界读取。
+        raw_path = _precheck_phase1_paths(root, project_dir, name)
+        rows = _read_jsonl_strict(raw_path, root) if raw_path.exists() else []
+        new_rows = [*rows, {"messages": cleaned_messages}]
+        row_index = len(new_rows)
+        commit = _Phase1Commit(
+            new_rows=new_rows,
+            audit_record={
+                "action": "data.append_sample",
+                "actor": sample.actor,
+                "source_tag": sample.source_tag,
+                "row_index": row_index,
+            },
+        )
+        phase1 = _commit_phase1(root, project_dir, name, commit)
+    phase2 = (
+        _run_phase2_rebuild(root, project_dir, name, phase1.rows)
+        if sample.rebuild
+        else _no_rebuild()
+    )
+    return {
+        "ok": True,
+        "row_index": row_index,
+        "rows": phase1.rows,
+        "snapshot": phase1.snapshot,
+        "readiness": phase1.readiness,
+        "profile_warning": phase1.profile_warning,
+        "source_tag": sample.source_tag,
         **phase2,
         "audit_ref": phase1.audit_ref,
     }

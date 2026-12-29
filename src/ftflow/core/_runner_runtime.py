@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import yaml
 
-from ftflow.core import generator, models, ports
+from ftflow.core import generator, locks, models, platform_ops, ports
 from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, EXIT_PREFLIGHT, FtwError
 from ftflow.core.paths import assert_no_symlink_chain, workspace_root
@@ -235,15 +235,20 @@ def _gpu_locks(gpu: str) -> list[str]:
 def lock_resources(kind: str, project: str, gpu: str) -> tuple[str, ...]:
     """任务要拿的锁：同工程锁 + GPU 锁（GPU 类任务才拿；Linux+CUDA 下 serve 同受 R6 保护）。
 
+    serve.http 持 shared:project-<name> 与独占 serve-<name>：阻止第二台 serve 与独占任务，
+    但允许不触发重建的样本回流（rebuild=False）并发追加 raw.jsonl。
     顺序固定（先工程后 GPU），避免两个任务互相等锁。
     """
+    if kind == KIND_SERVE:
+        resources = [f"{locks.SHARED_PREFIX}{project_lock(project)}", f"serve-{project}"]
+        if platform.system() != "Darwin" and _engine().has_gpu() is True:
+            resources.extend(_gpu_locks(gpu))
+        return tuple(resources)
     resources = [project_lock(project)]
     if kind == KIND_MODEL_EXPORT:
         if platform.system() != "Darwin" and _engine().has_gpu() is not False:
             resources.extend(_gpu_locks(gpu))
     elif is_gpu_kind(kind):
-        resources.extend(_gpu_locks(gpu))
-    elif kind == KIND_SERVE and platform.system() != "Darwin" and _engine().has_gpu() is True:
         resources.extend(_gpu_locks(gpu))
     return tuple(resources)
 
@@ -379,13 +384,13 @@ def describe_model_pull(
 
 
 def eval_python(project_dir: Path) -> str:
-    """评测/服务解释器：FTFLOW_PYTHON 优先，其次探测 .cache/train-venv/bin/python。"""
+    """评测/服务解释器：FTFLOW_PYTHON 优先，其次探测 .cache/train-venv。"""
     override = os.environ.get(EVAL_PYTHON_ENV)
     if override:
         return override
     for base in (project_dir, *project_dir.parents):
-        candidate = base / TRAIN_VENV_PYTHON
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        candidate = platform_ops.venv_executable(base / ".cache" / "train-venv", "python")
+        if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
             return str(candidate)
     return sys.executable
 

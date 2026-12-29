@@ -16,6 +16,7 @@ Apple Silicon 的 bf16_supported=True 是推断口径（M 系 GPU 均支持 bf16
 
 from __future__ import annotations
 
+import ctypes
 import json
 import platform
 import re
@@ -95,9 +96,10 @@ def _now_iso() -> str:
 
 
 def _arch_of(machine: str) -> Literal["x86_64", "arm64", "unknown"]:
-    if machine in {"x86_64", "amd64"}:
+    lowered = machine.lower()
+    if lowered in {"x86_64", "amd64"}:
         return "x86_64"
-    if machine in {"arm64", "aarch64"}:
+    if lowered in {"arm64", "aarch64"}:
         return "arm64"
     return "unknown"
 
@@ -126,8 +128,46 @@ def _is_apple_silicon() -> bool:
     return sys.platform == "darwin" and platform.machine() == "arm64"
 
 
+class _MemoryStatusEx(ctypes.Structure):
+    """Win32 MEMORYSTATUSEX 结构体（固定 64 字节）。"""
+
+    _fields_ = [
+        ("dwLength", ctypes.c_uint32),
+        ("dwMemoryLoad", ctypes.c_uint32),
+        ("ullTotalPhys", ctypes.c_uint64),
+        ("ullAvailPhys", ctypes.c_uint64),
+        ("ullTotalPageFile", ctypes.c_uint64),
+        ("ullAvailPageFile", ctypes.c_uint64),
+        ("ullTotalVirtual", ctypes.c_uint64),
+        ("ullAvailVirtual", ctypes.c_uint64),
+        ("ullAvailExtendedVirtual", ctypes.c_uint64),
+    ]
+
+
+def _windows_memory_gb() -> int | None:
+    """通过 Win32 GlobalMemoryStatusEx 读取物理内存容量（GB）。"""
+    if sys.platform != "win32":
+        return None
+    from ctypes import wintypes
+
+    status = _MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(_MemoryStatusEx)
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        global_mem = kernel32.GlobalMemoryStatusEx
+        global_mem.argtypes = [ctypes.POINTER(_MemoryStatusEx)]
+        global_mem.restype = wintypes.BOOL
+        if not global_mem(ctypes.byref(status)):
+            return None
+    except (AttributeError, OSError):
+        return None
+    return int(status.ullTotalPhys) // (1024**3)
+
+
 def _memory_gb() -> int | None:
-    """系统内存（GB）：mac 用 sysctl hw.memsize，Linux 读 /proc/meminfo。"""
+    """系统内存（GB）：win32 走 GlobalMemoryStatusEx，mac 用 sysctl，Linux 读 /proc/meminfo。"""
+    if sys.platform == "win32":
+        return _windows_memory_gb()
     if sys.platform == "darwin":
         completed = _run(["sysctl", "-n", "hw.memsize"])
         if completed is not None and completed.returncode == 0:

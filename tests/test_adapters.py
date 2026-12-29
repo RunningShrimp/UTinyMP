@@ -7,14 +7,16 @@ import pytest
 from ftflow.adapters import llamafactory
 
 
-def test_task_dimension_only_sft() -> None:
-    """R6：本版仅 sft；dpo/grpo 拒且原因指向 ADR 里程碑。"""
+def test_task_dimension_sft_dpo_enabled_grpo_redirected() -> None:
+    """M5（ADR-0035）：llamafactory 支持 sft/dpo，grpo 拒绝并提示转向 unsloth_trl。"""
     tasks = llamafactory.ADAPTER_CAPABILITIES["task"]
     assert set(tasks) == {"sft", "dpo", "grpo"}
     assert tasks["sft"].supported is True
-    for task in ("dpo", "grpo"):
-        assert tasks[task].supported is False
-        assert "仅支持 sft" in llamafactory.capability_problem("task", task)
+    assert tasks["dpo"].supported is True
+    assert llamafactory.capability_problem("task", "dpo") is None
+    assert tasks["grpo"].supported is False
+    grpo_reason = llamafactory.capability_problem("task", "grpo")
+    assert grpo_reason is not None and "unsloth_trl" in grpo_reason
 
 
 def test_method_dimension_and_package_requirement() -> None:
@@ -25,12 +27,13 @@ def test_method_dimension_and_package_requirement() -> None:
     assert methods["qlora"].requires_packages == (llamafactory.QLORA_PACKAGE,)
 
 
-def test_precision_quantization_accelerator_dimensions() -> None:
-    """bf16/fp16、none/nf4、cuda/mps/cpu 都在表内且单维全支持。"""
+def test_precision_quantization_accelerator_modality_dimensions() -> None:
+    """bf16/fp16、none/nf4、cuda/mps/cpu、text/vision 都在表内且单维全支持。"""
     for dimension, values in (
         ("precision", {"bf16", "fp16"}),
         ("quantization", {"none", "nf4"}),
         ("accelerator", {"cuda", "mps", "cpu"}),
+        ("modality", {"text", "vision"}),
     ):
         entries = llamafactory.ADAPTER_CAPABILITIES[dimension]
         assert set(entries) == values
@@ -38,7 +41,7 @@ def test_precision_quantization_accelerator_dimensions() -> None:
 
 
 def test_backend_dimension_mps_combinations() -> None:
-    """qlora×mps 与 unsloth×mps 是仅有的两条跨维拒绝（03-selector §3 R2④）。"""
+    """qlora×mps 与 unsloth×mps 仍被跨维拒绝；其他后端标为不由 LF 承担。"""
     assert llamafactory.combination_problem(
         {"method": "qlora", "accelerator": "mps"}
     ) is not None
@@ -53,7 +56,29 @@ def test_backend_dimension_mps_combinations() -> None:
     ) is None
     backend = llamafactory.ADAPTER_CAPABILITIES["backend"]
     assert backend["llamafactory"].supported is True
-    assert backend["unsloth"].supported is False
+    for other in ("unsloth", "unsloth_trl", "mlx"):
+        assert backend[other].supported is False
+        assert llamafactory.capability_problem("backend", other) is not None
+
+
+def test_metric_keys_include_dpo_and_grpo_fields() -> None:
+    expected = {
+        "rewards/chosen",
+        "rewards/rejected",
+        "rewards/margins",
+        "reward",
+        "kl",
+        "clip_ratio",
+    }
+    assert expected.issubset(set(llamafactory.METRIC_KEYS))
+    row = (
+        "{'loss': 0.42, 'rewards/chosen': 1.2, 'rewards/rejected': -0.3, "
+        "'rewards/margins': 1.5, 'reward': 0.9, 'kl': 0.04, 'clip_ratio': 0.1}\n"
+    )
+    parsed = llamafactory.parse_metrics_text(row)
+    assert parsed["rewards/margins"] == 1.5
+    assert parsed["kl"] == 0.04
+    assert parsed["clip_ratio"] == 0.1
 
 
 def test_unknown_values_are_not_ours() -> None:

@@ -41,7 +41,15 @@ def test_fitness_check_script_passes() -> None:
 
 def test_fitness_check_allows_only_spec_engine_literals(tmp_path: Path) -> None:
     src = _seed_tree(tmp_path)
-    (src / "core" / "spec.py").write_text('ENGINE = "llamafactory"\nALT = \'unsloth\'\n', "utf-8")
+    (src / "core" / "spec.py").write_text(
+        'ENGINE = "llamafactory"\n'
+        "ALT = 'unsloth'\n"
+        'RL = "unsloth_trl"\n'
+        "RL_ALT = 'unsloth_trl'\n"
+        'APPLE = "mlx"\n'
+        "APPLE_ALT = 'mlx'\n",
+        "utf-8",
+    )
 
     result = _run_fitness(src)
 
@@ -64,6 +72,10 @@ def test_fitness_check_allows_only_spec_engine_literals(tmp_path: Path) -> None:
         ("core/new_mod.py", "ENGINE = 'llamafactory'\n"),
         ("core/new_mod.py", 'ENGINE = "unsloth"\n'),
         ("core/new_mod.py", "ENGINE = 'unsloth'\n"),
+        ("core/new_mod.py", 'ENGINE = "unsloth_trl"\n'),
+        ("core/new_mod.py", "ENGINE = 'unsloth_trl'\n"),
+        ("core/new_mod.py", 'ENGINE = "mlx"\n'),
+        ("core/new_mod.py", "ENGINE = 'mlx'\n"),
         ("deploy/remote.py", "from ftflow.agent.service import LOG_TAIL_LIMIT, build_hash\n"),
         ("deploy/remote.py", "from ftflow.agent.tools import run_tool\n"),
         ("deploy/remote.py", "import importlib\nimportlib.import_module('ftflow.agent.service')\n"),
