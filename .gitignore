@@ -41,6 +41,14 @@ mlruns/
 *.ckpt
 *.pt
 *.pth
+*.onnx
+*.parquet
+*.arrow
+*.h5
+*.npz
+*.msgpack
+*.db
+*.sqlite*
 
 # 日志
 logs/

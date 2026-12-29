@@ -305,7 +305,7 @@ flowchart TD
 
 本次需求梳理于 2026-12-26 通过 5 路只读研究子代理完整检索并核对了仓库以下文件：
 
-- **规范与基线文档**：`AGENTS.md`、`README.md`、`docs/temp.md`、`docs/spec/prd-v0.1.md`、`docs/spec/prd-v0.2.md`、`docs/spec/modules/README.md` 及 `00-platform.md` ~ `11-chat.md`、`docs/design/architecture.md`、`docs/design/agent-workflow/00-overview.md` ~ `10-plan-m1.md`、`docs/design-system/ftflow-console/MASTER.md`、`docs/guide/full-acceptance-matrix.md`、`examples/tutorial/README.md`。
+- **规范与基线文档**：`AGENTS.md`、`README.md`、`docs/spec/prd-v0.1.md`、`docs/spec/prd-v0.2.md`、`docs/spec/modules/README.md` 及 `00-platform.md` ~ `11-chat.md`、`docs/design/architecture.md`、`docs/design/agent-workflow/00-overview.md` ~ `10-plan-m1.md`、`docs/design-system/ftflow-console/MASTER.md`、`docs/guide/full-acceptance-matrix.md`、`examples/tutorial/README.md`。
 - **架构决策记录**：`docs/adr/0001-monolith-subprocess.md` ~ `docs/adr/0023-model-weight-export-and-env-doctor.md`。
 - **核心领域、模板与容器**：`pyproject.toml`、`scripts/fitness_check.sh`、`src/ftflow/core/` 全部文件、`templates/project/` 全部模板、`docker/ftflow-runtime.Dockerfile`、`docker/ftflow-train.Dockerfile`、`docker/ftflow-train-gpu.Dockerfile`。
 - **Agent 与 CLI**：`src/ftflow/agent/` 全部文件、`src/ftflow/cli/main.py`。

@@ -19,12 +19,53 @@ integration = pytest.mark.skipif(
 )
 
 
-def test_build_command_mounts_only_project(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("podman_path", "docker_path", "expected_bin", "expected_identity"),
+    [
+        ("/mock/podman", None, "/mock/podman", ["--userns=keep-id"]),
+        (None, "/mock/docker", "/mock/docker", ["--user", "1001:1002"]),
+    ],
+)
+def test_build_command_mounts_only_project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    podman_path: str | None,
+    docker_path: str | None,
+    expected_bin: str,
+    expected_identity: list[str],
+) -> None:
+    def fake_podman() -> str:
+        if podman_path is None:
+            raise FtwError("NO_CONTAINER_RUNTIME：未找到 podman", code=container.EXIT_NO_RUNTIME)
+        return podman_path
+
+    def fake_docker() -> str:
+        if docker_path is None:
+            raise FtwError("NO_CONTAINER_RUNTIME：未找到 docker", code=container.EXIT_NO_RUNTIME)
+        return docker_path
+
+    monkeypatch.setattr(container, "podman", fake_podman)
+    monkeypatch.setattr(container, "docker", fake_docker)
+    monkeypatch.setattr(container.os, "getuid", lambda: 1001, raising=False)
+    monkeypatch.setattr(container.os, "getgid", lambda: 1002, raising=False)
+
     argv = container.build_command(tmp_path)
+    assert argv[0] == expected_bin
     assert argv[1:3] == ["run", "--rm"]
+    assert argv[3 : 3 + len(expected_identity)] == expected_identity
+    assert argv.count("-v") == 1
     assert f"{tmp_path}:/work" in argv
     assert argv[-2:] == ["python", "build_data.py"]
     assert container.IMAGE in argv
+
+
+def test_build_command_fails_without_any_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(container.shutil, "which", lambda _name: None)
+    with pytest.raises(FtwError) as caught:
+        container.build_command(tmp_path)
+    assert caught.value.code == container.EXIT_NO_RUNTIME
 
 
 def test_dockerfile_for_follows_the_image_name() -> None:

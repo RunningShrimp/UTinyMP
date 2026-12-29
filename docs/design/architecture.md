@@ -5,7 +5,7 @@
 | 状态 | 设计基线，M1 起按此实现；变更走 ADR |
 | 对应产品 | [prd-v1.0.md](../spec/prd-v1.0.md)（现行）；[prd-v0.2.md](../spec/prd-v0.2.md)（历史基线） + [模块索引](../spec/modules/README.md) |
 | 覆盖范围 | v0.1 全部里程碑 M0–M7；M8（Unsloth）、M9（在线蒸馏）只标扩展点 |
-| 基线日期 | 2026-12-26（OQ-07 对齐现状） |
+| 基线日期 | 2026-12-28（对齐 Wave 1 现状与 ADR-0033） |
 | 图 | C4 上下文 / 容器 / 组件 + UML 类图 / ER / 时序 / 状态机 |
 
 PRD 说明「做什么」，本文说明「怎么做、为什么」。两者冲突时以 PRD 为准，并回改本文。
@@ -20,9 +20,9 @@ PRD 说明「做什么」，本文说明「怎么做、为什么」。两者冲�
 | --- | --- | --- | --- |
 | 1 | 可复现 | 同 Spec、同数据版本、同 seed，两次指标差 < 1%（NFR-02） | Spec 快照 + 命令凭证 + 数据指纹 |
 | 2 | 可追踪 | 任一产物能反查到 run → step → 输入哈希（NFR-09） | lineage 表 + 内容寻址缓存 |
-| 3 | 可移植 | 生成物离开平台仍能跑（NFR-01，G1–G5） | 生成物零平台依赖 |
-| 4 | 可离线 | 除模型下载外不依赖公网（NFR-03） | 本地 SQLite / 本地 MLflow / 本地缓存 |
-| 5 | 性能 | inspect 10 万行 < 10 s；build 1 GB < 5 min（NFR-07） | DuckDB + 流式 |
+| 3 | 可移植 | 生成物离开平台仍能跑（NFR-01，G1–G6） | 生成物零平台依赖、零内嵌 agent |
+| 4 | 可离线 | 除模型下载外不依赖公网（NFR-03） | 本地 SQLite（`jobs.db`/`chat.db`） / 本地缓存；MLflow file store 规划中（未落地） |
+| 5 | 性能 | inspect 10 万行 < 10 s；build 1 GB < 5 min（NFR-07） | DuckDB + 流式（DuckDB 规划中，未落地） |
 | 6 | 开发速度 | 单人可维护 | 模块化单体，不拆服务 |
 
 ## 2 架构决策
@@ -35,8 +35,8 @@ PRD 说明「做什么」，本文说明「怎么做、为什么」。两者冲�
 | D4 | 训练执行边界 | 宿主直跑 / 容器 | **容器为正式训练边界**，宿主只跑冒烟 | 环境可复现；与「生成物可迁移」一致 | macOS 容器无 MPS，冒烟走 host |
 | D5 | 状态写入 | 各处直接写库 / 单一入口 | **JobStore 是唯一写入口**，状态机校验迁移 | 避免出现「库说 failed、进程还在跑」 | 所有执行路径都要经过 JobManager |
 | D6 | 事件通道 | MQ / 表 + SSE | **事件表 + SSE**（本机单用户） | 零额外服务；断线重连可补发 | 高并发下要换消息总线（v0.2 再说） |
-| D7 | 元数据存储 | 直接 PostgreSQL / SQLite | **SQLite 默认，Repository 隔离**；服务化再换 PG | 本地零运维；接口不变 | 多用户并发写要迁移 |
-| D8 | 实验记录 | 自研表 / MLflow | **MLflow file store** | 复用成熟实现；离线可用 | 依赖 MLflow 的目录结构 |
+| D7 | 元数据存储 | 直接 PostgreSQL / SQLite | **SQLite 默认，Repository 隔离**；服务化再换 PG | 本地零运维；已落地 `state/jobs.db` 与 `state/chat.db`（PG 规划中，未落地） | 多用户并发写要迁移 |
+| D8 | 实验记录 | 自研表 / MLflow | **MLflow file store（规划中，未落地）** | 复用成熟实现；离线可用；当前以 `experiments/exp-NNN/*.json` 为准 | 依赖 MLflow 的目录结构 |
 | D9 | 生成物版本 | submodule / 独立仓库 | **每工程独立 git 仓库** | 工程可单独交付；平台不做 submodule 管理 | 跨工程复用靠 recipe，不靠 git |
 | D10 | 远端执行 | 远程 shell 拼命令 / 常驻 agent | **远端 `ftflow-agent` 常驻**，控制面只发 Spec | 断线可续；权限收敛；命令不拼串 | 多一套安装与升级 |
 | D11 | Agent 归属 | 生成工程内嵌 agent / 平台侧 Agent Plane | **Agent 只在平台控制面**；提案、审计、快照写 workspace 的 `agent/`；生成工程只运行与训练 | 生成物可脱离平台独立跑；Agent 改动出 diff | 已有工程不再自带对话入口 |
@@ -53,16 +53,16 @@ flowchart LR
   PLAT -->|SSH| REMOTE["远端服务器<br/>训练运行时"]
   PLAT -->|HTTPS| TEACHER["教师 API<br/>OpenAI 兼容"]
   PLAT -->|HTTPS| HUB["模型源<br/>ModelScope / HF"]
-  PLAT -->|本地文件| MLF["MLflow<br/>file store"]
+  PLAT -->|本地文件（规划中）| MLF["MLflow<br/>file store（未落地）"]
 ```
 
 | 外部系统 | 交互 | 失败时的降级 |
 | --- | --- | --- |
-| 训练机（Podman） | 起容器、挂载工程与缓存、收日志 | 预检失败退出码 16；不退回宿主直跑 |
-| 远端服务器（SSH） | 安装/升级 `ftflow-agent`、派发 Spec、回传事件 | 目标标 `unreachable`（退出码 13），任务保留可重派 |
+| 训练机（Podman / Docker） | 起容器、挂载工程与缓存、收日志（无嵌套容器云卡走托管隔离 venv，ADR-0033） | 预检失败退出码 10/16；不静默退回宿主直跑 |
+| 远端服务器（SSH） | 安装/升级 `ftflow-agent`、派发 Spec、回传事件与增量遥测（ADR-0032） | 目标标 `unreachable`（退出码 13），任务保留可重派 |
 | 教师 API | 批量合成思考数据、Judge | 重试 3 次后标失败（退出码 15），不阻塞其它样本 |
-| 模型源 | 拉基座模型 | 给镜像地址；不生成半成品 |
-| MLflow | 指标与 run 记录 | 写本地文件失败即告警，不阻断训练 |
+| 模型源 | 拉基座模型（ModelScope / HF 双源） | 给镜像地址；不生成半成品 |
+| MLflow（规划中，未落地） | 指标与 run 记录 | 写本地文件失败即告警，不阻断训练 |
 
 ## 4 容器视图（C4-L2）
 
@@ -76,25 +76,25 @@ flowchart TB
   subgraph P["控制面进程（单进程）"]
     API["api/<br/>FastAPI + 鉴权"]
     CORE["core/<br/>Spec · Compiler · Jobs · Lineage"]
-    AG["agent/<br/>LangGraph + MCP 工具"]
+    AG["agent/<br/>规划与提案（LangGraph + MCP 规划中，未落地）"]
     SUP["supervisor/<br/>daemon · 心跳 · 重启"]
   end
 
   subgraph E["本机执行"]
     RW["runtime/<br/>数据 / 评测 / 导出 Worker"]
-    CTR["训练容器<br/>Podman + CUDA"]
+    CTR["训练容器<br/>Podman / Docker + CUDA"]
   end
 
   subgraph R["远端执行"]
     RAG["ftflow-agent<br/>systemd --user"]
     RRT["runtime/<br/>同一份包"]
-    RCTR["训练容器"]
+    RCTR["训练容器 / 托管隔离 venv"]
   end
 
   subgraph S["存储"]
-    FS["文件系统<br/>workspace/ · 内容寻址 cache/"]
-    DB[("SQLite<br/>元数据与事件")]
-    ML["MLflow<br/>file store"]
+    FS["文件系统<br/>workspace/ · 内容寻址 cache/（LRU 规划中）"]
+    DB[("SQLite<br/>state/jobs.db + state/chat.db")]
+    ML["MLflow<br/>file store（规划中，未落地）"]
   end
 
   EXT["教师 API · 模型源"]
@@ -167,15 +167,15 @@ flowchart LR
 
 ### 5.2 端口（Protocol）
 
-core 只依赖接口，实现放 `infra/`、`runtime/`、`adapters/`：
+core 只依赖接口，规划中的实现放 `src/ftflow/infra/`（**规划中，未落地**）、`runtime/`、`adapters/`：
 
 | 端口 | 方法（语义） | 实现（实际路径） |
 | --- | --- | --- |
 | `SpecLoader` | `load(path) -> Project`、`validate(raw) -> list[SpecError]` | `src/ftflow/core/spec.py` |
 | `Compiler` | `compile(project) -> Plan` | `src/ftflow/core/compiler.py` |
-| `JobStore` | `create`、`transition(id, to)`、`get`、`list(run)` | `src/ftflow/core/jobs.py`（SQLite） |
+| `JobStore` | `create`、`transition(id, to)`、`get`、`list(run)` | `src/ftflow/core/jobs.py`（SQLite `state/jobs.db`） |
 | `EventBus` | `publish(event)`、`subscribe(run) -> Iterator` | `src/ftflow/core/jobs.py` 的 `job_events` 表；SSE 已实现：`/api/conversations/{cid}/events`、`/api/projects/{name}/jobs/{job_id}/events`、`/api/projects/{name}/jobs/{job_id}/logs` |
-| `ArtifactStore` | `put(bytes) -> hash`、`get(hash) -> Path`、`stat(hash)` | **未实现**（规划 `src/ftflow/infra/`） |
+| `ArtifactStore` | `put(bytes) -> hash`、`get(hash) -> Path`、`stat(hash)` | **规划中（未落地）**（目标路径 `src/ftflow/infra/`） |
 | `DatasetStore` | `register`、`resolve`、`fingerprint` | `src/ftflow/core/importer.py` 的 `sources.lock` |
 | `TargetStore` | `add`、`fingerprint`、`status` | `src/ftflow/deploy/remote.py` |
 | `BackendAdapter` | `probe()`、`plan(spec) -> Cmd`、`parse_log(line) -> Metric` | `src/ftflow/adapters/*` |
@@ -197,7 +197,7 @@ core 只依赖接口，实现放 `infra/`、`runtime/`、`adapters/`：
 | adapters | — | — | ✅ | — | — | — | — | — | — |
 | deploy | — | — | — | — | — | — | — | ✅ | — |
 
-规则：不允许反向 import；`core` 不 import `infra`；组合根（`src/ftflow/api/app.py`、`src/ftflow/cli/main.py`）是唯一装配点。
+规则：不允许反向 import；`core` 不 import `infra`（`src/ftflow/infra/` 规划中，未落地）；组合根（`src/ftflow/api/app.py`、`src/ftflow/cli/main.py`）是唯一装配点。现行 `scripts/fitness_check.sh` 棘轮仅允许两处历史遗留：`core/{doctor,model_export,overview,runner,sweep}.py → adapters` 与 `deploy/remote.py → ftflow.agent.service`（均标 `TODO(phase-2)`），禁止新增违规与任何 `deploy → supervisor` 依赖。
 
 ## 6 领域模型
 
@@ -419,14 +419,14 @@ sequenceDiagram
   participant SUP as supervisor
   participant CT as 训练容器
   participant AD as adapters
-  participant ML as MLflow
+  participant ML as MLflow（规划中，未落地）
 
   U->>CLI: ftflow run cs-bot --detach
   CLI->>JM: 预检（GPU / 镜像 / 磁盘 / 端口 / 并发）
   JM->>SUP: 建 job，写 state/
-  SUP->>CT: podman run（镜像 digest 锁定）
+  SUP->>CT: podman/docker run（镜像 digest 锁定）
   CT->>AD: 生成 CLI 参数并启动
-  AD-->>ML: loss / lr / gpu 指标
+  AD-->>ML: loss / lr / gpu 指标（现落 train.log 与 vram.json）
   SUP-->>JM: 心跳 + 日志 + 退出码
   JM->>JM: succeeded / failed（人工 retry 才回 queued）
   JM-->>U: run 状态 + 产物登记（退出码 0 / 9）
@@ -458,7 +458,7 @@ sequenceDiagram
   C->>C: 写本地 JobStore（queued→running→succeeded/failed）
 ```
 
-约束：控制面只发声明式 Spec，不拼 shell；远端只跑训练运行时，不装控制面；版本不匹配拒绝派发（退出码 18）。平台不持有远端进程（R1）：断线时远端继续跑，联系不上超过 60 秒本地标 `lost`（仍算在跑，不重复启动），重连后用 `ftflow target collect` 补收并落终态；事件增量补发未做（ADR-0005、AGENTS §1.3）。
+约束：控制面只发声明式 Spec，不拼 shell；远端只跑训练运行时，不装控制面；版本不匹配拒绝派发（退出码 18）。平台不持有远端进程（R1）：断线时远端继续跑，联系不上超过 60 秒本地标 `lost`（仍算在跑，不重复启动），重连后用 `ftflow target collect` 补收并落终态；detached 远端任务的字节/行边界增量日志与 VRAM 遥测已通过 `GET /jobs/{id}/telemetry` 实现（ADR-0032）。
 
 ### 7.5 离线蒸馏
 
@@ -494,12 +494,16 @@ stateDiagram-v2
   running --> succeeded: exit 0
   running --> failed: exit != 0
   running --> cancelled: stop / sigterm
+  running --> lost: remote unreachable (>60s)
+  lost --> succeeded: collect exit 0
+  lost --> failed: collect exit != 0
+  lost --> cancelled: stop
   failed --> queued: 人工 retry（记审计）
   succeeded --> [*]
   cancelled --> [*]
 ```
 
-规则：`failed` 不是自动重试入口；自动重试只发生在 supervisor 层（≤3 次），且不改 Spec。
+规则：`failed` 不是自动重试入口；自动重试只发生在 supervisor 层（≤3 次），且不改 Spec。`lost` 在调度与并发锁语义下仍算「在跑」（不重复启动），重连回收拿到真实退出码后可落终态（`core/jobs.py`）。
 
 ### 8.2 Run 状态
 
@@ -604,7 +608,7 @@ HTTP 错误统一采用 Problem Details（RFC 9457）：必填 `type`、`title`�
 | 9 | `EXIT_RUNTIME`（别名 `EXIT_INTERNAL`） | 内部/运行失败（含 OOM） | 500 | `urn:ftflow:error:internal` | 仅限未预期故障或运行时崩溃 |
 | 10 | `EXIT_PREFLIGHT` | 起跑/部署预检不过 | ~~412~~ → 422（远端空间不足 507，2026-12-03，ADR-0021） | `urn:ftflow:error:validation` | 附 `checks[]` 字段级清单 |
 | 11 | `EXIT_LEAK` | 评测集泄漏/缺分片（R2） | 409 | `urn:ftflow:error:conflict` | fail-closed 阻断 |
-| 12 | `EXIT_VERIFY` | 生成物契约 G1–G5 破坏 | 422 | `urn:ftflow:error:validation` | — |
+| 12 | `EXIT_VERIFY` | 生成物契约 G1–G6 破坏 | 422 | `urn:ftflow:error:validation` | — |
 | 13 | `EXIT_REMOTE_UNREACHABLE` | 远端主机不可达 | ~~504~~ → 502（2026-12-03，ADR-0021） | `urn:ftflow:error:upstream` | 统一收口 502 |
 | 14 | `EXIT_BUDGET` | 蒸馏预算超限 | ~~402~~ → 422（2026-12-03，ADR-0021） | `urn:ftflow:error:validation` | 避免 402 非标语义 |
 | 15 | `EXIT_TEACHER` | 教师 API 调用失败 | 502 | `urn:ftflow:error:upstream` | — |
@@ -625,29 +629,38 @@ HTTP 错误统一采用 Problem Details（RFC 9457）：必填 `type`、`title`�
   projects/<name>/       # 每个工程一个 git 仓库（见 §6.7 of AGENTS）
   cache/<kind>/<hash>/   # 内容寻址：数据集、中间产物、蒸馏 trace
   registry/              # 模型与 adapter 登记（json）
-  runs/<run_id>/         # 平台侧索引：spec 快照、事件游标
-  state/                 # supervisor：pid、心跳、重启计数、容器 ID
+  runs/<run_id>/         # 规划中（未落地）：平台侧索引、spec 快照、事件游标
+  state/                 # supervisor：pid、心跳、重启计数、容器 ID、jobs.db、chat.db
   targets/<name>/        # ssh 配置、主机指纹、agent 版本与状态
   images/                # 镜像引用与 digest
-  mlruns/                # MLflow file store
-  ftflow.db              # SQLite
+  mlruns/                # 规划中（未落地）：MLflow file store
+  ftflow.db              # 规划中（未落地）：目标统一 SQLite 索引（现行已拆为 state/jobs.db 与 state/chat.db）
 ```
 
 ### 10.2 SQLite 表
 
+**已落地（现行实现）**：
+
+| 数据库 | 表 | 说明 |
+| --- | --- | --- |
+| `state/jobs.db`（`core/jobs.py`） | `jobs`、`job_events`、`idempotency`、`pipelines` | 任务状态机（含 `lost`）、事件流、幂等键与持久化流水线 |
+| `state/chat.db`（`core/chat.py`） | `conversations`、`messages`、`approvals`、`chat_events` | 会话状态、消息、审批记录与 SSE 审计事件日志 |
+
+**目标 Schema（11 张表 `ftflow.db`）— 规划中（未落地）**：
+
 | 表 | 关键列 | 说明 |
 | --- | --- | --- |
-| `projects` | id, name, path, spec_hash | 工程索引 |
-| `runs` | id, project_id, idx, state, data_hash | 每次执行 |
-| `jobs` | id, run_id, kind, state, attempts | 调度单位 |
-| `steps` | id, job_id, name, state, inputs_hash | 管线节点 |
-| `datasets` / `dataset_versions` | id, project_id, name / version, hash, rows | 不可变版本 |
-| `artifacts` | id, run_id, kind, sha256, bytes | 产物登记 |
-| `experiments` | id, run_id, mlflow_run_id | MLflow 映射 |
-| `approvals` | id, project_id, action, state, decided_at | 审批留痕 |
-| `targets` | id, name, host, fingerprint, agent_version | 远程目标 |
-| `events` | id, run_id, seq, type, payload | 事件流 |
-| `cache_entries` | key, kind, path, bytes, last_hit_at | 缓存索引与淘汰 |
+| `projects` | id, name, path, spec_hash | 工程索引（规划中，未落地） |
+| `runs` | id, project_id, idx, state, data_hash | 每次执行（规划中，未落地） |
+| `jobs` | id, run_id, kind, state, attempts | 目标统一表（现行见 `state/jobs.db`） |
+| `steps` | id, job_id, name, state, inputs_hash | 管线节点（规划中，未落地） |
+| `datasets` / `dataset_versions` | id, project_id, name / version, hash, rows | 不可变版本（现行以 `datasets/processed/vNNN/dataset.yaml` 与 `sources.lock` 为准） |
+| `artifacts` | id, run_id, kind, sha256, bytes | 产物登记（规划中，未落地） |
+| `experiments` | id, run_id, mlflow_run_id | MLflow 映射（规划中，未落地） |
+| `approvals` | id, project_id, action, state, decided_at | 目标统一表（现行会话审批见 `state/chat.db`） |
+| `targets` | id, name, host, fingerprint, agent_version | 远程目标（现行由 `deploy/remote.py` 文件登记） |
+| `events` | id, run_id, seq, type, payload | 目标统一表（现行见 `job_events` / `chat_events`） |
+| `cache_entries` | key, kind, path, bytes, last_hit_at | 缓存索引与 LRU 淘汰（规划中，未落地） |
 
 事务边界：一次状态迁移 + 一条事件同事务写；跨表不写长事务。
 
@@ -655,7 +668,7 @@ HTTP 错误统一采用 Problem Details（RFC 9457）：必填 `type`、`title`�
 
 - 键：`sha256(kind + step 配置 + 输入版本哈希 + 工具/镜像版本)`。
 - 命中：直接用已登记路径，不重算；命中需 10 s 内返回（NFR-04）。
-- 淘汰：按 `last_hit_at` LRU，保留每个数据集最近 3 个版本；删除只删 cache 目录，不删工程内产物。
+- 淘汰（**规划中，未落地**）：按 `last_hit_at` LRU，保留每个数据集最近 3 个版本；删除只删 cache 目录，不删工程内产物。
 
 ## 11 部署视图
 
@@ -703,24 +716,24 @@ flowchart LR
 
 | 面 | 内容 | 落点 |
 | --- | --- | --- |
-| 日志 | 结构化 JSON：`ts`、`level`、`run_id`、`step`、`event`、`correlation_id` | `runs/<id>/logs/*.jsonl` |
-| 事件 | §9.3 全部事件 | `events` 表 + SSE |
-| 指标 | loss/lr/gpu/吞吐 | MLflow + `metrics.csv`（工程内） |
-| 血缘 | run → step → 输入哈希 → 产物 | `lineage` 表 |
-| 命令凭证 | 完整命令 + 版本 + git head | `experiments/exp-<NNN>/command.txt` |
+| 日志 | 结构化 JSON：`ts`、`level`、`run_id`、`step`、`event`、`correlation_id` | `runs/<id>/logs/*.jsonl`（**规划中，未落地**；现行落 `state/jobs/<id>.log` / `experiments/exp-<NNN>/train.log`） |
+| 事件 | §9.3 全部事件 | `job_events` / `chat_events` 表 + SSE（统一 `events` 表规划中，未落地） |
+| 指标 | loss/lr/gpu/吞吐 | MLflow + `metrics.csv`（**均规划中，未落地**；现行解析引擎日志并采样 `vram.json`） |
+| 血缘 | run → step → 输入哈希 → 产物 | `lineage` 表（**规划中，未落地**） |
+| 命令凭证 | 完整命令 + 版本 + git head | `experiments/exp-<NNN>/cmd.json`（及不可变快照 `cmd-attempt-N.json`） |
 
 ## 14 性能与容量
 
 | 项 | 目标 | 手段 |
 | --- | --- | --- |
-| 10 万行 / 1 GB inspect | < 10 s | DuckDB 直接扫文件，不载入内存 |
+| 10 万行 / 1 GB inspect | < 10 s | DuckDB 直接扫文件，不载入内存（**DuckDB 规划中，未落地**） |
 | 1 GB build | < 5 min | 流式管道 + 单遍多指标 |
 | > 2 GB 输入 | 峰值内存 < 2 GB | 分块 + 溢写 |
-| 0.5B QLoRA 冒烟 | MPS 峰值 < 8 GB | 4bit + cutoff 1024（NFR-06） |
+| 0.5B 本地冒烟（macOS MPS） | 仅跑 LoRA（**禁 QLoRA / 无 bitsandbytes**），MPS 峰值按统一内存预算控制 | `cutoff_len` 受控；QLoRA 4-bit 仅 Linux + NVIDIA 验证（AGENTS §5.3 #6） |
 | 事件延迟 | < 2 s | 落表即推 |
 | 并发 | 同工程 1 个 run；GPU 串行 | 并发锁 + GPU 锁表（R6） |
 
-容量估算：单 workspace 数百工程；单 run 事件 ~10³；缓存按 LRU 控制在上限内（默认 50 GB，可配）。
+容量估算：单 workspace 数百工程；单 run 事件 ~10³；缓存按 LRU 控制在上限内（默认 50 GB，**LRU 淘汰规划中，未落地**）。
 
 ## 15 里程碑映射
 
@@ -731,7 +744,7 @@ flowchart LR
 | M2 | `src/ftflow/core/{jobs,runner,locks}.py`、`src/ftflow/supervisor/`、容器执行、`src/ftflow/adapters/llamafactory.py` | 0.5B 10 步；`--detach` 断终端不中断；重启 3 次生效 | 部分：本机 MPS 10 步与「重启 3 次」有测试与代码支撑，真实训练机未跑 |
 | M3 | `templates/project/{eval.py.tpl,serve/app.py.tpl}`、`src/ftflow/core/{audit,report}.py` | 基座对比报告；`/health` 200 | 已达成（代码路径成立，真实模型前向待训练机复验） |
 | M4 | `src/ftflow/core/{importer,sweep}.py`、`templates/project/train/` | 导入脚本可跑；2×1 对比报告 | 已达成（`import --from` 包装 + sweep 对比表） |
-| M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 已达成（2026-11-17 复核）：目标登记、探测、agent 安装自启、版本握手与代码指纹升级、任务派发与产物回收、主机指纹钉死、断线心跳（last_contact/lost/collect）、远端容器派发、真实训练镜像（CPU+GPU）与真实远端机（gpu198）真训练全链路验通（ADR-0005/0009/0010/0011/0013）；GPU 容器训练已验（2026-11-16，0.633 s/步）；事件回填已实现（chat 终态对账 + daemon 终态事件补发）；遗留 P2：detached 远端任务的实时信号流（回收前本地日志不更新） |
+| M5 | `src/ftflow/deploy/{remote,dispatch}.py`、`ftflow-agent` | 远端装好 agent 并跑完一次训练 | 已达成（2026-11-17 复核；ADR-0032/0033 补齐）：目标登记、探测、agent 安装自启与原子升级、代码指纹升级、任务派发与产物回收、主机指纹钉死、断线心跳（last_contact/lost/collect）、Podman/Docker 双引擎容器派发与无嵌套容器托管隔离 venv、detached 远端实时增量遥测（`/jobs/{id}/telemetry`）、真实训练镜像（CPU+GPU）与真实远端机（gpu198）真训练全链路验通（GPU 容器训练 0.633 s/步） |
 | M6 | `src/ftflow/runtime/distill.py`、`templates/project/distill/` | 20 条合成 + 入训冒烟；成本报告可查 | 已达成（2026-11-17 复核）：引擎、缓存续跑、质量闸门、打包已实现并有测试；真实教师 API 已验（MiniMax-M3.1-Flash 经 Anthropic 兼容网关：plan 真实定价 → run 2 样本 HTTP 200 / 通过率 1.0 / $0.0005 → status → build v002 落数据集；单价取自官方定价页并写入 teacher.yaml pricing 段） |
 | M7 | `web/`、`src/ftflow/api/app.py` | 主路径全在页面点通，e2e 通过 | 已达成（2026-11-17 浏览器真机点验）：控制面读写 API（分页 + Problem Details + 令牌守卫）、写操作（构建/起训/审批，11d）、SSE 日志与对话视图均渲染真实数据；点验抓出并修复审批卡状态显示 bug（恢复历史会话把已批准卡渲染成「待决策」——详情接口补 approvals 状态表，前端据此渲染） |
 
@@ -743,20 +756,30 @@ M1 开工前的三项已裁决并落 ADR；其余按表中时点冻结。
 | --- | --- | --- | --- |
 | [ADR-0001](../adr/0001-monolith-subprocess.md) | 模块化单体与子进程边界（D1） | 全局 | 已接受 2026-11-03 |
 | [ADR-0002](../adr/0002-container-boundary.md) | 容器为训练边界 + GPU 用 CDI（D4 / Q1） | 执行 | 已接受 2026-11-03 |
-| [ADR-0003](../adr/0003-artifact-contract.md) | 生成物契约 G1–G5 与 `verify --standalone`（D9 / §3.6） | 交付 | 已接受 2026-11-03 |
+| [ADR-0003](../adr/0003-artifact-contract.md) | 生成物契约 G1–G6 与 `verify --standalone`（D9 / §3.6） | 交付 | 已接受 2026-11-03（G6 见 ADR-0004） |
 | [ADR-0004](../adr/0004-agent-platform-side.md) | Agent 在平台侧，生成工程只运行与训练 | 生成物 | 已接受 2026-11-04 |
 | [ADR-0005](../adr/0005-remote-dispatch-protocol.md) | 远端派发协议：agent 起任务，平台只发指令与回收 | 远程 | 已接受 2026-11-05 |
-| ADR-0006 | 事件表 + SSE（D6） | GUI 实时性 | M2 前 |
-| ADR-0007 | 元数据 SQLite → PostgreSQL 的切换条件（D7） | 服务化 | M5 前 |
-| ADR-0008 | MLflow file store 作为唯一实验记录（D8） | 评测/交付 | M3 前 |
+| ADR-0006 | 事件表 + SSE（D6） | GUI 实时性 | 已被 ADR-0014/0019 落地覆盖 |
+| ADR-0007 | 元数据 SQLite → PostgreSQL 的切换条件（D7） | 服务化 | 规划中（未落地） |
+| ADR-0008 | MLflow file store 作为唯一实验记录（D8） | 评测/交付 | 规划中（未落地） |
 | [ADR-0009](../adr/0009-host-key-pinning.md) | 主机指纹钉死：平台自管 known_hosts，首次连接人工确认 | 远程 | 已接受 2026-11-05 |
 | [ADR-0010](../adr/0010-agent-code-fingerprint.md) | agent 代码指纹：版本号不变也发现代码漂移 | 远程 | 已接受 2026-11-06 |
 | [ADR-0011](../adr/0011-remote-container-dispatch.md) | 远端容器派发：镜像在目标机上构建、digest 跨机钉死 | 远程 | 已接受 2026-11-06 |
 | [ADR-0012](../adr/0012-gpu-device-bind-fallback.md) | CDI 用不了时退回显式设备绑定 | 远程 | 已接受 2026-11-06 |
 | [ADR-0013](../adr/0013-train-image-and-cpu-remote-training.md) | 真实训练镜像与远端 CPU 训练 | 远程 | 已接受 2026-11-06 |
-| [ADR-0014](../adr/0014-chat-session-store-and-sse.md) ~ [ADR-0025](../adr/0025-m1b-onboarding-settings-doctor-lifecycle.md) | 会话存储/SSE、任务简报、planner LLM、编辑回路、数据切分、信号流、远端漂移、错误码、新手引导、权重导出与体检、M1-A 运行时硬化（ADR-0024）、M1-B 设置中心/体检/生命周期底座（ADR-0025）；索引见 [`docs/adr/`](../adr/) | 全局 | 已落地（至 2026-12-26） |
+| [ADR-0014](../adr/0014-chat-session-store-and-sse.md) ~ [ADR-0023](../adr/0023-model-weight-export-and-env-doctor.md) | 会话存储/SSE、任务简报、planner LLM、编辑回路、数据切分、信号流、远端漂移、错误码、新手引导、权重导出与体检；索引见 [`docs/adr/`](../adr/) | 全局 | 已落地 |
+| [ADR-0024](../adr/0024-m1a-runtime-and-ui-hardening.md) | M1-A 运行时与 UI 关键断点清零（架构硬化） | 全局 | 已落地 |
+| [ADR-0025](../adr/0025-m1b-onboarding-settings-doctor-lifecycle.md) | M1-B 新手引导、设置中心、环境体检与项目生命周期底座 | 入门/运维 | 已落地 |
+| [ADR-0026](../adr/0026-m1c-data-workbench-and-visual-selector.md) | M1-C 数据工作台、Excel 多 Sheet 导入与可视化选型配置 | 数据/选型 | 已落地 |
+| [ADR-0027](../adr/0027-m1d-persistent-pipeline-and-recovery.md) | M1-D 持久化一键流水线、实时监控曲线与崩溃自愈闭环 | 运行/监控 | 已落地 |
+| [ADR-0028](../adr/0028-m1e-eval-compare-and-export.md) | M1-E 评测对比与 LLM Judge、流式双路试聊及模型导出/独立工程验收 | 评测/导出 | 已落地 |
+| [ADR-0029](../adr/0029-m2a-two-stage-distill-and-budget.md) | M2-A 两阶段 AI 合成数据/蒸馏工作台与币种、定价、Judge 预算修复 | 蒸馏 | 已落地 |
+| [ADR-0030](../adr/0030-m2b-dual-source-hub-and-datasets.md) | M2-B 双源模型进度下载与可扩展公开数据集工作台 | 生态/数据 | 已落地 |
+| [ADR-0031](../adr/0031-m2c-chat-assistant-and-cards.md) | M2-C 对话助手闭环、硬件选型/远端部署绑定、嵌入卡片与延迟深链 | 对话/UI | 已落地 |
+| [ADR-0032](../adr/0032-m3a-cloud-targets-and-telemetry.md) | M3-A 自租云卡接入向导、一次性公钥引导、原子升级与 detached 实时遥测 | 远程/遥测 | 已落地 |
+| [ADR-0033](../adr/0033-m3b-dynamic-runtime-engines.md) | M3-B 双容器引擎抽象、动态 CUDA 选型与无嵌套容器托管隔离 venv 执行方案 | 执行/容器 | 已落地 |
 | Q1 | ~~Podman GPU 映射用 CDI 还是 `--device`~~ → CDI（ADR-0002） | 训练机兼容 | 已裁决 2026-11-03 |
-| Q2 | 容器内写 MLflow 用挂载还是 sidecar | 指标落盘 | M3 首日 |
-| Q3 | 远端 agent 升级的原子性（旧进程退出时机） | 远程可用性 | M5 首日 |
+| Q2 | 容器内写 MLflow 用挂载还是 sidecar | 指标落盘 | 规划中（随 ADR-0008） |
+| Q3 | ~~远端 agent 升级的原子性~~ → 原子替换与回滚（ADR-0032） | 远程可用性 | 已落地 |
 | Q4 | ~~GUI 实时日志用 SSE 还是 WebSocket~~ → SSE（ADR-0014/0019） | 前端实现 | 已落地 |
-| Q5 | 缓存淘汰参数（默认 50 GB / 每数据集 3 版） | 磁盘水位 | M1 末 |
+| Q5 | 缓存淘汰参数（默认 50 GB / 每数据集 3 版） | 磁盘水位 | 规划中（未落地） |

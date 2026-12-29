@@ -2,7 +2,7 @@
 
 Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程，并负责执行、托管、远程、蒸馏与对比。
 
-- 产品定义：[docs/spec/modules/README.md](docs/spec/modules/README.md)（模块索引）；全量基线 `docs/spec/prd-v0.2.md`
+- 产品定义：[docs/spec/modules/README.md](docs/spec/modules/README.md)（模块索引）；现行基线 [docs/spec/prd-v1.0.md](docs/spec/prd-v1.0.md)（历史基线 `docs/spec/prd-v0.2.md`）
 - 技术架构：[docs/design/architecture.md](docs/design/architecture.md)
 - 工程规则：[AGENTS.md](AGENTS.md)
 
@@ -187,7 +187,7 @@ dev 模式（`pnpm -C web dev`）必须 `ftflow web --port 8010`：`web/vite.con
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `select [--target] [--apply]` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `select [--target] [--apply]` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `up <name> [--target] [--eval] [--dry-run] [--yes]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `model export <name> [--format] [--adapter] [--out] [--quant] [--ollama-name] [--register] [--dry-run]` / `doctor [--target] [--fix] [--yes]` / `import <name> --source|--from` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
 
 ## 开发
 

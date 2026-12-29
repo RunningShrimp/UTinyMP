@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Verify lockfile consistency
+        run: uv lock --check
+
+      - name: Run Ruff linter
+        run: uv run ruff check .
+
+      - name: Run mypy type checks
+        run: uv run mypy
+
+      - name: Run architecture fitness check
+        run: bash scripts/fitness_check.sh
+
+      - name: Run pytest suite
+        run: uv run pytest
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install locked web dependencies
+        run: pnpm -C web install --frozen-lockfile
+
+      - name: Build web console (includes tsc --noEmit)
+        run: pnpm -C web build
+
+      - name: Run web self-check scripts
+        run: |
+          set -euo pipefail
+          for script in web/scripts/check_*.mjs; do
+            echo "Running ${script}"
+            node "${script}"
+          done

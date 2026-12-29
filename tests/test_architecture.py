@@ -2,20 +2,83 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "fitness_check.sh"
 
 
-def test_fitness_check_script_passes() -> None:
-    """门禁脚本自身要绿：分层被破坏时这里就红。"""
-    result = subprocess.run(
+def _run_fitness(src_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    if src_dir is not None:
+        env["FTFLOW_FITNESS_SRC_DIR"] = str(src_dir)
+    return subprocess.run(
         ["bash", str(SCRIPT)],
         capture_output=True,
         text=True,
         check=False,
+        env=env,
     )
 
+
+def _seed_tree(base: Path) -> Path:
+    src = base / "ftflow"
+    (src / "core").mkdir(parents=True)
+    (src / "deploy").mkdir(parents=True)
+    return src
+
+
+def test_fitness_check_script_passes() -> None:
+    """门禁脚本自身要绿：分层被破坏时这里就红。"""
+    result = _run_fitness()
+
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_fitness_check_allows_legacy_ratchet_entries(tmp_path: Path) -> None:
+    src = _seed_tree(tmp_path)
+    for name in ("doctor.py", "model_export.py", "overview.py", "runner.py", "sweep.py"):
+        (src / "core" / name).write_text("from ftflow.adapters import llamafactory\n", "utf-8")
+    (src / "core" / "spec.py").write_text('ENGINE = "llamafactory"\nALT = \'unsloth\'\n', "utf-8")
+    (src / "deploy" / "remote.py").write_text(
+        "from ftflow.agent.service import LOG_TAIL_LIMIT, build_hash\n", "utf-8"
+    )
+
+    result = _run_fitness(src)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "content"),
+    [
+        ("core/new_mod.py", "from ftflow.adapters import llamafactory\n"),
+        ("core/sub/doctor.py", "from ftflow.adapters import container\n"),
+        ("core/new_mod.py", "import importlib\nimportlib.import_module('ftflow.adapters.x')\n"),
+        ("core/new_mod.py", "from ftflow.api import app\n"),
+        ("core/new_mod.py", "from ..runtime import distill\n"),
+        ("core/new_mod.py", "ENGINE = 'llamafactory'\n"),
+        ("core/new_mod.py", 'ENGINE = "unsloth"\n'),
+        ("core/new_mod.py", "ENGINE = 'unsloth'\n"),
+        ("deploy/remote.py", "from ftflow.agent.tools import run_tool\n"),
+        ("deploy/remote.py", "import importlib\nimportlib.import_module('ftflow.agent.service')\n"),
+        ("deploy/dispatch.py", "from ftflow.agent.service import build_hash\n"),
+        ("deploy/dispatch.py", "from ftflow.supervisor import daemon\n"),
+        ("deploy/remote.py", "import importlib\nimportlib.import_module(\"ftflow.supervisor\")\n"),
+        ("deploy/remote.py", "from ..supervisor import service\n"),
+    ],
+)
+def test_fitness_check_rejects_violations(tmp_path: Path, rel_path: str, content: str) -> None:
+    src = _seed_tree(tmp_path)
+    target = src / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+
+    result = _run_fitness(src)
+
+    assert result.returncode != 0, f"expected failure for {rel_path}: {content}"
+
