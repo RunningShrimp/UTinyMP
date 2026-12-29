@@ -925,6 +925,21 @@ def _attach_status_fields(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _clean_systemctl_state(active: subprocess.CompletedProcess[str]) -> str:
+    """清洗 systemctl --user is-active 输出，过滤 setlocale/LC_ALL 噪声。"""
+    out = (active.stdout or "").strip()
+    if out:
+        return out
+    lines = [
+        line.strip()
+        for line in (active.stderr or "").splitlines()
+        if line.strip()
+        and "setlocale:" not in line
+        and "LC_ALL: cannot change locale" not in line
+    ]
+    return lines[-1] if lines else "inactive"
+
+
 def status(root: Path, alias: str) -> dict[str, Any]:
     """远端 agent 的运行状态；连不上时按 PRD 退 13，不假装「没在跑」。"""
     ensure_host_key(root, alias, accept_new=False)
@@ -932,14 +947,14 @@ def status(root: Path, alias: str) -> dict[str, Any]:
     # 单元归谁管要问 systemd 本人：登记里可能压根没写 unit，
     # 照登记判断会把 systemd 管的 agent 误当成 nohup 杀掉再降级。
     active = _run(ssh_argv(target, f"systemctl --user is-active {UNIT_NAME}"))
-    state = (active.stdout or "").strip() or (active.stderr or "").strip()
-    systemd_managed = state == "active"
+    raw_state = (active.stdout or "").strip()
+    systemd_managed = raw_state == "active"
     if target.get("unit") == "systemd" and not systemd_managed:
         return _attach_status_fields(
             {
                 "alias": alias, "running": False, "installed": True, "pid": 0,
                 "port": target.get("agent_port", 0), "version": target.get("version"),
-                "unit": "systemd", "state": state,
+                "unit": "systemd", "state": _clean_systemctl_state(active),
             }
         )
     completed = _run(ssh_argv(target, f"{AGENT_LAUNCHER} --status"))
@@ -958,7 +973,9 @@ def status(root: Path, alias: str) -> dict[str, Any]:
     payload = _parse_json(completed.stdout, "状态查询")
     payload["alias"] = alias
     payload["unit"] = "systemd" if systemd_managed else "nohup"
-    payload["state"] = state
+    payload["state"] = (
+        raw_state if systemd_managed else ("running" if payload.get("running") else "stopped")
+    )
     return _attach_status_fields(payload)
 
 

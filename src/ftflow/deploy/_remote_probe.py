@@ -53,11 +53,64 @@ PROBE_SCRIPT = (
 ENV_PROBE_FIELD_COUNT = 22
 _UID_GID_RE = re.compile(r"[0-9]+:[0-9]+")
 
+# 共享 Python 候选列表：先查 PATH 版本化解释器，再查常见云卡 conda/mamba 环境。
+_PYTHON_CANDIDATES = (
+    'python3.13 python3.12 python3.11 python3 '
+    '/opt/homebrew/bin/python3 /usr/local/bin/python3 '
+    '"$HOME"/miniconda3/envs/*/bin/python "$HOME"/anaconda3/envs/*/bin/python '
+    '/opt/conda/envs/*/bin/python /usr/local/miniconda3/envs/*/bin/python '
+    '/usr/local/anaconda3/envs/*/bin/python '
+    '"$HOME"/miniconda3/bin/python "$HOME"/anaconda3/bin/python '
+    '/opt/conda/bin/python /usr/local/miniconda3/bin/python '
+    '/usr/local/anaconda3/bin/python'
+)
+
+_ENV_PYTHON_DETECT = (
+    'py="$(command -v python3 2>/dev/null || true)"; '
+    'py_ok=no; '
+    'if [ -n "$py" ]; then '
+    '_pv="$("$py" -c \'import sys;print("%d.%d"%sys.version_info[:2])\' 2>/dev/null)" || _pv=""; '
+    'case "$_pv" in 3.1[1-9]|3.[2-9][0-9]) py_ok=yes;; esac; '
+    'fi; '
+    'if [ "$py_ok" != "yes" ]; then '
+    f'for _p in {_PYTHON_CANDIDATES}; do '
+    'case "$_p" in '
+    '/*) [ -f "$_p" ] && [ -x "$_p" ] || continue;; '
+    '*) command -v "$_p" >/dev/null 2>&1 || continue;; '
+    'esac; '
+    '_pv="$("$_p" -c \'import sys;print("%d.%d"%sys.version_info[:2])\' 2>/dev/null)" || continue; '
+    'case "$_pv" in 3.1[1-9]|3.[2-9][0-9]) '
+    'case "$_p" in '
+    '/*) py="$_p";; '
+    '*) py="$(command -v "$_p" 2>/dev/null || printf \'%s\' "$_p")";; '
+    'esac; '
+    'break;; esac; '
+    'done; fi; '
+)
+
+_CONTAINER_DETECT_SCRIPT = (
+    'inc=no; '
+    'if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then inc=yes; '
+    'elif [ -r /proc/1/cgroup ] && '
+    "grep -Eq 'docker|kubepods|containerd|libpod|lxc' /proc/1/cgroup 2>/dev/null; then inc=yes; "
+    'fi; '
+    '_p1=""; '
+    'if [ -r /proc/1/comm ]; then IFS= read -r _p1 < /proc/1/comm || true; fi; '
+    'if [ "$inc" = "no" ] && [ -n "$_p1" ]; then '
+    'case "$_p1" in tini|dumb-init|docker-init|catatonit) inc=yes;; esac; '
+    'fi; '
+    'if [ "$inc" = "no" ] && [ "$os_s" = "Linux" ] && [ -r /proc/mounts ] && [ -n "$_p1" ]; then '
+    'case "$_p1" in systemd|init) ;; '
+    '*) if awk \'$2=="/" && $3=="overlay"{found=1} END{exit !found}\' '
+    '/proc/mounts 2>/dev/null; then inc=yes; fi;; '
+    'esac; fi; '
+)
+
 # 独立环境探测脚本：保留 PROBE_SCRIPT 4/7 字段格式不变，供 probe_environment 单次 SSH 采集。
 # 自由文本字段统一经 tr '\r\n|' '   ' 清洗，避免破坏管道分隔。
 ENV_PROBE_SCRIPT = (
-    'py="$(command -v python3 2>/dev/null || true)"; '
-    'os_s="$(uname -s 2>/dev/null | tr \'\\r\\n|\' \'   \' | tr -d \' \')"; '
+    _ENV_PYTHON_DETECT
+    + 'os_s="$(uname -s 2>/dev/null | tr \'\\r\\n|\' \'   \' | tr -d \' \')"; '
     'arch_s="$(uname -m 2>/dev/null | tr \'\\r\\n|\' \'   \' | tr -d \' \')"; '
     'smi_l=""; gpu_n=0; '
     'if command -v nvidia-smi >/dev/null 2>&1; then '
@@ -97,9 +150,8 @@ ENV_PROBE_SCRIPT = (
     'if command -v timeout >/dev/null 2>&1; then '
     'timeout 5 docker info >/dev/null 2>&1 && dk_w=yes; '
     'else docker info >/dev/null 2>&1 && dk_w=yes; fi; fi; '
-    'inc=no; '
-    'if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then inc=yes; fi; '
-    'py_v=""; t_v=""; t_c=""; '
+    + _CONTAINER_DETECT_SCRIPT
+    + 'py_v=""; t_v=""; t_c=""; '
     'if [ -n "$py" ]; then '
     'py_v="$("$py" -V 2>&1 | head -1 | tr \'\\r\\n|\' \'   \')"; '
     't_info="$("$py" -c "import torch; '
@@ -143,12 +195,14 @@ PREFLIGHT_SCRIPT = (
 # 远端 python3 常是系统自带的 3.9（macOS）或 3.8（老 Linux），直接用它会在 import 阶段炸。
 # 逐个候选试，第一个 >=3.11 的胜出；都不满足就明确报错，不猜。
 PYTHON_DETECT_SCRIPT = (
-    'for p in python3.13 python3.12 python3.11 python3 '
-    '/opt/homebrew/bin/python3 /usr/local/bin/python3; do '
-    'if command -v "$p" >/dev/null 2>&1; then '
+    f'for p in {_PYTHON_CANDIDATES}; do '
+    'case "$p" in '
+    '/*) [ -f "$p" ] && [ -x "$p" ] || continue;; '
+    '*) command -v "$p" >/dev/null 2>&1 || continue;; '
+    'esac; '
     'v=$("$p" -c \'import sys;print("%d.%d"%sys.version_info[:2])\' 2>/dev/null) || continue; '
     'case "$v" in 3.1[1-9]|3.[2-9][0-9]) echo "$p|$v"; exit 0;; esac; '
-    'fi; done; echo "none"; exit 0'
+    'done; echo "none"; exit 0'
 )
 
 UNIT_NAME = "ftflow-agent.service"

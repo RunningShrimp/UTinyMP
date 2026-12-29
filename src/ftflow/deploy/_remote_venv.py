@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 from typing import Any
 
@@ -113,6 +114,190 @@ def _managed_venv_torch_args(plan: runtime_plan.ExecutionPlan) -> list[str]:
     return [torch_spec]
 
 
+_AWK_REP = (
+    "function rep(s,o,n, r,i,l){"
+    'l=length(o); if(l==0) return s; r=""; '
+    "while((i=index(s,o))>0){r=r substr(s,1,i-1) n; s=substr(s,i+l)} "
+    "return r s} "
+)
+_AWK_QUOTE_PROG = (
+    _AWK_REP
+    + 'BEGIN{sq=sprintf("%c",39); esc=sq sprintf("%c",92) sq sq; '
+    'printf "%s", rep(ENVIRON["FTFLOW_V"],sq,esc)}'
+)
+_AWK_LINE2_PROG = (
+    _AWK_REP
+    + 'BEGIN{printf "%s", rep(rep(ENVIRON["FTFLOW_L2"],'
+    'ENVIRON["FTFLOW_STAGE"],ENVIRON["FTFLOW_TARGET"]),'
+    'ENVIRON["FTFLOW_STAGE_Q"],ENVIRON["FTFLOW_TARGET_Q"])}'
+)
+_AWK_ACTIVATE_PROG = (
+    _AWK_REP
+    + 'BEGIN{s=ENVIRON["FTFLOW_STAGE"]; t=ENVIRON["FTFLOW_TARGET"]; '
+    'sq=ENVIRON["FTFLOW_STAGE_Q"]; tq=ENVIRON["FTFLOW_TARGET_Q"]; '
+    'sn=ENVIRON["FTFLOW_STAGE_NAME"]; tn=ENVIRON["FTFLOW_TARGET_NAME"]} '
+    "{print rep(rep(rep($0,s,t),sq,tq),sn,tn)}"
+)
+_AWK_VERIFY_ACTIVATE_PROG = (
+    'BEGIN{s=ENVIRON["FTFLOW_STAGE"]; sq=ENVIRON["FTFLOW_STAGE_Q"]; '
+    'sn=ENVIRON["FTFLOW_STAGE_NAME"]} '
+    "index($0,s)>0 || index($0,sq)>0 || index($0,sn)>0 {found=1; exit} "
+    "END{exit !found}"
+)
+_MAGIC_CHECK = 'magic="$(dd if="$f" bs=1 count=2 2>/dev/null | od -An -tx1 | tr -d \' \\t\\r\\n\')"'
+_PARSE_SHEBANG = (
+    'after_bang="${l1#\\#!}"; '
+    'ws="${after_bang%%[! \t]*}"; '
+    'trimmed="${after_bang#"$ws"}"'
+)
+
+
+def _reloc_header_script() -> str:
+    return (
+        "command -v dd >/dev/null 2>&1 && command -v od >/dev/null 2>&1 "
+        "|| { printf 'missing dd/od for venv relocation\\n' >&2; exit 1; } && "
+        f'stage_q="$(FTFLOW_V="$stage" awk {shlex.quote(_AWK_QUOTE_PROG)})" && '
+        f'target_q="$(FTFLOW_V="$target" awk {shlex.quote(_AWK_QUOTE_PROG)})" && '
+        'stage_prompt="(${stage##*/})" && target_prompt="(${target##*/})"'
+    )
+
+
+def _reloc_shebang_script() -> str:
+    return (
+        'for f in "$stage/bin/"*; do '
+        '[ -f "$f" ] && [ ! -L "$f" ] || continue; '
+        f"{_MAGIC_CHECK}; "
+        '[ "$magic" = "2321" ] || continue; '
+        'IFS= read -r l1 < "$f" || [ -n "$l1" ] || continue; '
+        f"{_PARSE_SHEBANG}; "
+        'reloc=0; '
+        'case "$trimmed" in '
+        '"$stage/"*) '
+        'cp -p "$f" "$f.reloc" || exit 1; '
+        'printf \'#!%s%s%s\\n\' "$ws" "$target" "${trimmed#"$stage"}" > "$f.reloc" || exit 1; '
+        'tail -n +2 "$f" >> "$f.reloc" || exit 1; '
+        'reloc=1;; '
+        '"/bin/sh"|"/bin/sh "*|"/bin/sh\t"*) '
+        'l2="$(sed -n \'2{p;q;}\' "$f")" || exit 1; '
+        'case "$l2" in '
+        '"\'\'\'exec\' "*"$stage/"*|"\'\'\'exec\' "*"$stage_q/"*) '
+        'nl2="$(FTFLOW_L2="$l2" FTFLOW_STAGE="$stage/" FTFLOW_TARGET="$target/" '
+        'FTFLOW_STAGE_Q="$stage_q/" FTFLOW_TARGET_Q="$target_q/" '
+        f'awk {shlex.quote(_AWK_LINE2_PROG)})" || exit 1; '
+        'cp -p "$f" "$f.reloc" || exit 1; '
+        'printf \'%s\\n%s\\n\' "$l1" "$nl2" > "$f.reloc" || exit 1; '
+        'tail -n +3 "$f" >> "$f.reloc" || exit 1; '
+        'reloc=1;; '
+        'esac;; '
+        'esac; '
+        'if [ "$reloc" = "1" ]; then mv "$f.reloc" "$f" || exit 1; fi; '
+        'done'
+    )
+
+
+def _reloc_activate_script() -> str:
+    return (
+        'for af in activate activate.csh activate.fish Activate.ps1; do '
+        'f="$stage/bin/$af"; '
+        '[ -f "$f" ] && [ ! -L "$f" ] || continue; '
+        'cp -p "$f" "$f.reloc" || exit 1; '
+        'FTFLOW_STAGE="$stage" FTFLOW_TARGET="$target" '
+        'FTFLOW_STAGE_Q="$stage_q" FTFLOW_TARGET_Q="$target_q" '
+        'FTFLOW_STAGE_NAME="$stage_prompt" FTFLOW_TARGET_NAME="$target_prompt" '
+        f'awk {shlex.quote(_AWK_ACTIVATE_PROG)} "$f" > "$f.reloc" || exit 1; '
+        'mv "$f.reloc" "$f" || exit 1; '
+        'done'
+    )
+
+
+def _reloc_verify_script() -> str:
+    return (
+        'for f in "$stage/bin/"*; do '
+        '[ -f "$f" ] && [ ! -L "$f" ] || continue; '
+        f"{_MAGIC_CHECK}; "
+        '[ "$magic" = "2321" ] || continue; '
+        'IFS= read -r l1 < "$f" || [ -n "$l1" ] || continue; '
+        f"{_PARSE_SHEBANG}; "
+        'case "$trimmed" in '
+        '"$stage/"*) printf \'unrelocated shebang in %s\\n\' "$f" >&2; exit 1;; '
+        '"/bin/sh"|"/bin/sh "*|"/bin/sh\t"*) '
+        'l2="$(sed -n \'2{p;q;}\' "$f")" || exit 1; '
+        'case "$l2" in '
+        '*"$stage/"*|*"$stage_q/"*) '
+        'printf \'unrelocated sh wrapper in %s\\n\' "$f" >&2; exit 1;; '
+        'esac;; '
+        'esac; '
+        'done && '
+        'for af in activate activate.csh activate.fish Activate.ps1; do '
+        'f="$stage/bin/$af"; '
+        '[ -f "$f" ] && [ ! -L "$f" ] || continue; '
+        'rc=0; '
+        'FTFLOW_STAGE="$stage" FTFLOW_STAGE_Q="$stage_q" FTFLOW_STAGE_NAME="$stage_prompt" '
+        f'awk {shlex.quote(_AWK_VERIFY_ACTIVATE_PROG)} "$f" || rc=$?; '
+        'case "$rc" in '
+        '0) printf \'unrelocated activate script in %s\\n\' "$f" >&2; exit 1;; '
+        '1) ;; *) exit "$rc";; '
+        'esac; '
+        'done'
+    )
+
+
+def _relocation_script() -> str:
+    """将 staging 路径改写为 target 路径（POSIX sh，跳过符号链接与二进制，改后 fail-closed）。"""
+    return " && ".join(
+        (
+            _reloc_header_script(),
+            _reloc_shebang_script(),
+            _reloc_activate_script(),
+            _reloc_verify_script(),
+        )
+    )
+
+
+def _build_bootstrap_cmd(python_bin: str, torch_args: list[str], packages: tuple[str, ...]) -> str:
+    stage_pip = '"$stage/bin/pip"'
+    torch_cmd = f"{stage_pip} install --no-cache-dir " + " ".join(
+        shlex.quote(tok) for tok in torch_args
+    )
+    pkgs_cmd = f"{stage_pip} install --no-cache-dir " + " ".join(
+        shlex.quote(pkg) for pkg in packages
+    )
+    return (
+        'mkdir -p "$HOME/.ftflow" && '
+        'stage="$HOME/.ftflow/venv.staging.$$" && '
+        'target="$HOME/.ftflow/venv" && '
+        'backup="$HOME/.ftflow/venv.backup.$$" && '
+        'had_backup=0 && '
+        'trap \'rc=$?; '
+        'if [ "$had_backup" = "1" ] && [ ! -e "$target" ] && [ ! -L "$target" ] '
+        '&& { [ -e "$backup" ] || [ -L "$backup" ]; }; then '
+        'mv "$backup" "$target" || true; fi; '
+        'rm -rf "$stage"; exit $rc\' EXIT && '
+        'trap \'exit 130\' INT && trap \'exit 143\' TERM && '
+        'rm -rf "$stage" "$backup" && '
+        f'{python_bin} -m venv "$stage" && '
+        f"{torch_cmd} && "
+        f"{pkgs_cmd} && "
+        f"{_relocation_script()} && "
+        'touch "$stage/.ftflow-venv-ready" && '
+        'if [ -e "$target" ] || [ -L "$target" ]; then '
+        'had_backup=1 && mv "$target" "$backup"; fi && '
+        'if mv "$stage" "$target"; then '
+        'if [ "$had_backup" -eq 1 ]; then rm -rf "$backup"; fi; '
+        'else rc=$?; '
+        'if [ "$had_backup" -eq 1 ]; then mv "$backup" "$target"; fi; '
+        'exit "$rc"; fi && '
+        'trap - EXIT INT TERM'
+    )
+
+
+def _disable_control_master(argv: list[str]) -> list[str]:
+    """在长耗时 SSH 调用首位禁用复用（OpenSSH 同名 -o 先到先赢），避免阻塞并行短探测。"""
+    if not argv or os.path.basename(argv[0]) != "ssh":
+        return argv
+    return [argv[0], "-o", "ControlMaster=no", "-o", "ControlPath=none", *argv[1:]]
+
+
 def ensure_remote_managed_venv(
     target: dict[str, Any],
     plan: runtime_plan.ExecutionPlan,
@@ -132,40 +317,10 @@ def ensure_remote_managed_venv(
         else MANAGED_VENV_PACKAGES
     )
     python_bin = shlex.quote(str(target.get("python") or "python3"))
-    stage_pip = '"$stage/bin/pip"'
-    torch_cmd = f"{stage_pip} install --no-cache-dir " + " ".join(
-        shlex.quote(tok) for tok in torch_args
+    bootstrap_cmd = _build_bootstrap_cmd(python_bin, torch_args, packages)
+    argv = _disable_control_master(
+        ssh_argv(target, bootstrap_cmd, known_hosts_fn=hooks.known_hosts_path)
     )
-    pkgs_cmd = f"{stage_pip} install --no-cache-dir " + " ".join(
-        shlex.quote(pkg) for pkg in packages
-    )
-    bootstrap_cmd = (
-        'mkdir -p "$HOME/.ftflow" && '
-        'stage="$HOME/.ftflow/venv.staging.$$" && '
-        'target="$HOME/.ftflow/venv" && '
-        'backup="$HOME/.ftflow/venv.backup.$$" && '
-        'had_backup=0 && '
-        'trap \'rc=$?; '
-        'if [ "$had_backup" = "1" ] && [ ! -e "$target" ] && [ ! -L "$target" ] '
-        '&& { [ -e "$backup" ] || [ -L "$backup" ]; }; then '
-        'mv "$backup" "$target" || true; fi; '
-        'rm -rf "$stage"; exit $rc\' EXIT && '
-        'trap \'exit 130\' INT && trap \'exit 143\' TERM && '
-        'rm -rf "$stage" "$backup" && '
-        f'{python_bin} -m venv "$stage" && '
-        f"{torch_cmd} && "
-        f"{pkgs_cmd} && "
-        'touch "$stage/.ftflow-venv-ready" && '
-        'if [ -e "$target" ] || [ -L "$target" ]; then '
-        'had_backup=1 && mv "$target" "$backup"; fi && '
-        'if mv "$stage" "$target"; then '
-        'if [ "$had_backup" -eq 1 ]; then rm -rf "$backup"; fi; '
-        'else rc=$?; '
-        'if [ "$had_backup" -eq 1 ]; then mv "$backup" "$target"; fi; '
-        'exit "$rc"; fi && '
-        'trap - EXIT INT TERM'
-    )
-    argv = ssh_argv(target, bootstrap_cmd, known_hosts_fn=hooks.known_hosts_path)
     completed = hooks.run(argv, timeout=IMAGE_BUILD_TIMEOUT)
     if completed.returncode != 0:
         _raise_if_ssh_255("远端引导托管隔离 venv 失败", completed)

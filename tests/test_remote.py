@@ -3885,3 +3885,509 @@ def test_managed_venv_trap_restores_backup_when_terminated_mid_swap(
     assert not (old_venv / ".ftflow-venv-ready").exists()
     assert not list((home / ".ftflow").glob("venv.staging.*"))
     assert not list((home / ".ftflow").glob("venv.backup.*"))
+
+
+def test_managed_venv_relocates_scripts_activate_preserves_binary_and_disables_mux(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 1：改写 #! 脚本、sh wrapper 与 activate*（含 prompt），保留 ELF，禁用 mux。"""
+    import sys
+
+    from ftflow.core import runtime_plan
+
+    home = tmp_path / "home"
+    home.mkdir()
+    elf_bytes = b"\x7fELF\x00\x01\x02" + b"payload-venv.staging-keep\x00\xff"
+    elf_literal = repr(elf_bytes)
+    fake_py = tmp_path / "fake_py"
+    fake_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        f'  {shlex.quote(sys.executable)} -m venv --without-pip "$3" || exit $?\n'
+        '  stage_name="${3##*/}"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/pip"\n'
+        '  chmod 755 "$3/bin/pip"\n'
+        '  printf "#!%s/bin/python\\nprint(\\"RELOC_OK\\")\\n" "$3" > "$3/bin/console-ok"\n'
+        '  chmod 755 "$3/bin/console-ok"\n'
+        '  printf "#! %s/bin/python\\nprint(\\"SPACE_BANG_OK\\")\\n" "$3" '
+        '> "$3/bin/space-bang-ok"\n'
+        '  chmod 755 "$3/bin/space-bang-ok"\n'
+        '  printf "#!%s/bin/python\\nprint(\\"PRIV_OK\\")\\n" "$3" > "$3/bin/priv-ok"\n'
+        '  chmod 700 "$3/bin/priv-ok"\n'
+        '  printf "#!%s/bin/python\\nprint(\\"NONEXEC_OK\\")\\n" "$3" > "$3/bin/nonexec-ok"\n'
+        '  chmod 644 "$3/bin/nonexec-ok"\n'
+        '  ln -s console-ok "$3/bin/link-ok"\n'
+        '  : > "$3/bin/empty-file"\n'
+        '  printf "#!/bin/sh\\n\'\'\'exec\' \'%s/bin/python\' \\"\\$0\\" \\"\\$@\\"\\n'
+        '\' \'\'\'\\nprint(\\"LONG_OK\\")\\n" "$3" > "$3/bin/long-ok"\n'
+        '  chmod 755 "$3/bin/long-ok"\n'
+        '  printf "#!/bin/sh -e\\n\'\'\'exec\' \'%s/bin/python\' \\"\\$0\\" \\"\\$@\\"\\n'
+        '\' \'\'\'\\nprint(\\"FLAG_WRAPPER_OK\\")\\n" "$3" > "$3/bin/flag-wrapper-ok"\n'
+        '  chmod 755 "$3/bin/flag-wrapper-ok"\n'
+        '  printf "VIRTUAL_ENV=\\"%s\\"\\nVIRTUAL_ENV_PROMPT=\'(%s) \'\\n" "$3" "$stage_name" '
+        '>> "$3/bin/activate"\n'
+        '  printf "setenv VIRTUAL_ENV \\"%s\\"\\nset prompt = \\"(%s) \\$prompt\\"\\n" '
+        '"$3" "$stage_name" >> "$3/bin/activate.csh"\n'
+        '  printf "set -gx VIRTUAL_ENV \\"%s\\"\\nprintf \\"(%s) \\"\\n" '
+        '"$3" "$stage_name" >> "$3/bin/activate.fish"\n'
+        '  printf "\\$env:VIRTUAL_ENV = \\"%s\\"\\n" "$3" > "$3/bin/Activate.ps1"\n'
+        f'  {shlex.quote(sys.executable)} -c '
+        f'"import pathlib; pathlib.Path(\'$3/bin/elf-tool\').write_bytes({elf_literal})" '
+        '|| exit $?\n'
+        '  chmod 755 "$3/bin/elf-tool"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "python": str(fake_py)}
+    plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        python_executable=".ftflow/venv/bin/python",
+        needs_venv_bootstrap=True,
+    )
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(home))
+    seen_argvs: list[list[str]] = []
+
+    def run_local(argv, timeout=None):
+        seen_argvs.append(list(argv))
+        cp = subprocess.run(
+            ["sh", "-c", argv[-1]],
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_local)
+    py_path = remote.ensure_remote_managed_venv(target, plan, disk_free_gb=20)
+    target_dir = home / ".ftflow" / "venv"
+    assert py_path == f"{target_dir}/bin/python"
+    assert len(seen_argvs) == 1
+    boot_argv = seen_argvs[0]
+    assert boot_argv[0] == "ssh"
+    opts = _options(boot_argv)
+    assert "ControlMaster=no" in opts and "ControlPath=none" in opts
+    assert opts.index("ControlMaster=no") < opts.index("ControlMaster=auto")
+    assert opts.index("ControlPath=none") < opts.index(f"ControlPath={remote.SSH_CONTROL_PATH}")
+    from ftflow.deploy._remote_venv import _disable_control_master
+
+    abs_ssh = _disable_control_master(["/usr/bin/ssh", "-o", "ControlMaster=auto"])
+    assert abs_ssh[:5] == ["/usr/bin/ssh", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
+    assert _disable_control_master(["scp", "a", "b"]) == ["scp", "a", "b"]
+
+    for name, expected_out in (
+        ("console-ok", "RELOC_OK"),
+        ("space-bang-ok", "SPACE_BANG_OK"),
+        ("priv-ok", "PRIV_OK"),
+        ("long-ok", "LONG_OK"),
+        ("flag-wrapper-ok", "FLAG_WRAPPER_OK"),
+    ):
+        cp = subprocess.run(
+            [str(target_dir / "bin" / name)], capture_output=True, text=True, check=False
+        )
+        assert cp.returncode == 0 and cp.stdout.strip() == expected_out, (name, cp.stderr)
+    assert ((target_dir / "bin" / "priv-ok").stat().st_mode & 0o777) == 0o700
+    assert (target_dir / "bin" / "link-ok").is_symlink()
+    assert (target_dir / "bin" / "empty-file").read_bytes() == b""
+    nonexec = target_dir / "bin" / "nonexec-ok"
+    assert (nonexec.stat().st_mode & 0o777) == 0o644
+    assert f"#!{target_dir}/bin/python" in nonexec.read_text(encoding="utf-8")
+    for act_name in ("activate", "activate.csh", "activate.fish", "Activate.ps1"):
+        content = (target_dir / "bin" / act_name).read_text(encoding="utf-8")
+        assert str(target_dir) in content
+        assert "venv.staging" not in content
+        if act_name != "Activate.ps1":
+            assert "(venv)" in content
+    assert (target_dir / "bin" / "elf-tool").read_bytes() == elf_bytes
+
+    # 含空格、正则元字符与单引号的 $HOME（o'brien (a+b)）。
+    special_home = tmp_path / "o'brien (a+b)"
+    special_home.mkdir()
+    special_py = tmp_path / "special_py"
+    special_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        '  mkdir -p "$3/bin"\n'
+        '  stage_name="${3##*/}"\n'
+        "  stage_q=$(printf '%s' \"$3\" | sed \"s/'/'\\\\\\\\''/g\")\n"
+        '  printf "#!/bin/sh\\necho QUOTE_PY_OK\\n" > "$3/bin/python"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/pip"\n'
+        '  printf "#!/bin/sh -e\\n\'\'\'exec\' \'%s/bin/python\' \\"\\$0\\" \\"\\$@\\"\\n'
+        '\' \'\'\'\\n" "$stage_q" > "$3/bin/quote-wrap"\n'
+        '  printf "VIRTUAL_ENV=\'%s\'\\nVIRTUAL_ENV_PROMPT=\'(%s) \'\\n" '
+        '"$stage_q" "$stage_name" > "$3/bin/activate"\n'
+        '  printf "set -gx VIRTUAL_ENV \\"%s\\"\\nprintf \\"(%s) \\"\\n" '
+        '"$3" "$stage_name" > "$3/bin/activate.fish"\n'
+        '  chmod 755 "$3/bin/python" "$3/bin/pip" "$3/bin/quote-wrap"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    special_py.chmod(0o755)
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(special_home))
+
+    def run_special(argv, timeout=None):
+        cp = subprocess.run(
+            ["sh", "-c", argv[-1]],
+            env={"HOME": str(special_home), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_special)
+    special_target = {"host": "h", "user": "u", "port": 22, "key": None, "python": str(special_py)}
+    remote.ensure_remote_managed_venv(special_target, plan, disk_free_gb=20)
+    special_venv = special_home / ".ftflow" / "venv"
+    q_cp = subprocess.run(
+        [str(special_venv / "bin" / "quote-wrap")], capture_output=True, text=True, check=False
+    )
+    assert q_cp.returncode == 0 and q_cp.stdout.strip() == "QUOTE_PY_OK", q_cp.stderr
+    act_q = (special_venv / "bin" / "activate").read_text(encoding="utf-8")
+    assert str(special_venv).replace("'", "'\\''") in act_q
+    assert "(venv)" in act_q and "venv.staging" not in act_q
+    fish_q = (special_venv / "bin" / "activate.fish").read_text(encoding="utf-8")
+    assert str(special_venv) in fish_q and "(venv)" in fish_q and "venv.staging" not in fish_q
+
+    # 缺少 od 时必须 fail-closed（不得放过重定位与校验）。
+    import shutil
+
+    no_od_bin = tmp_path / "no_od_bin"
+    no_od_bin.mkdir()
+    for tool in ("mkdir", "rm", "mv", "cp", "chmod", "dd", "awk", "sed", "tail", "tr", "touch"):
+        found = shutil.which(tool)
+        if found:
+            (no_od_bin / tool).symlink_to(found)
+    no_od_home = tmp_path / "no_od_home"
+    no_od_home.mkdir()
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(no_od_home))
+
+    def run_no_od(argv, timeout=None):
+        cp = subprocess.run(
+            ["/bin/sh", "-c", argv[-1]],
+            env={"HOME": str(no_od_home), "PATH": str(no_od_bin)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_no_od)
+    with pytest.raises(FtwError) as missing_od:
+        remote.ensure_remote_managed_venv(special_target, plan, disk_free_gb=20)
+    assert missing_od.value.code == remote.EXIT_ENV_PRECHECK
+    assert "missing dd/od" in missing_od.value.message
+    assert not (no_od_home / ".ftflow" / "venv").exists()
+    assert not list((no_od_home / ".ftflow").glob("venv.staging.*"))
+
+    # Fail-closed：未改写的 #!/bin/sh line 2 引用 $stage/ 时必须失败并清理 staging。
+    bad_home = tmp_path / "bad_home"
+    bad_home.mkdir()
+    bad_py = tmp_path / "bad_py"
+    bad_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        '  mkdir -p "$3/bin"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/pip"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/python"\n'
+        '  printf "#!/bin/sh\\necho %s/bin/python\\n" "$3" > "$3/bin/broken"\n'
+        '  chmod 755 "$3/bin/pip" "$3/bin/python" "$3/bin/broken"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    bad_py.chmod(0o755)
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(bad_home))
+
+    def run_bad(argv, timeout=None):
+        cp = subprocess.run(
+            ["sh", "-c", argv[-1]],
+            env={"HOME": str(bad_home), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_bad)
+    bad_target = {"host": "h", "user": "u", "port": 22, "key": None, "python": str(bad_py)}
+    with pytest.raises(FtwError) as caught:
+        remote.ensure_remote_managed_venv(bad_target, plan, disk_free_gb=20)
+    assert caught.value.code == remote.EXIT_ENV_PRECHECK
+    assert "unrelocated sh wrapper" in caught.value.message
+    assert not (bad_home / ".ftflow" / "venv").exists()
+    assert not list((bad_home / ".ftflow").glob("venv.staging.*"))
+
+
+def test_python_detect_and_env_probe_discover_conda_python(tmp_path: Path) -> None:
+    """Fix 3：PATH 的 python3 为 3.10 时，探测脚本发现 $HOME/miniconda3/envs/py312/bin/python。"""
+    import shutil
+
+    shell = shutil.which("dash") or "/bin/sh"
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    sys_py = fake_bin / "python3"
+    sys_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-V" ]; then echo "Python 3.10.12"; exit 0; fi\n'
+        'if [ "$1" = "-c" ]; then\n'
+        '  case "$2" in *version_info*) echo "3.10"; exit 0;; *) exit 1;; esac\n'
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    sys_py.chmod(0o755)
+    # 屏蔽宿主 PATH 上的 python3.11–3.13，确保探测一路回落到 conda 环境候选。
+    for shadowed in ("python3.13", "python3.12", "python3.11"):
+        stub = fake_bin / shadowed
+        stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        stub.chmod(0o755)
+    conda_py = home / "miniconda3" / "envs" / "py312" / "bin" / "python"
+    conda_py.parent.mkdir(parents=True)
+    conda_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-V" ]; then echo "Python 3.12.7"; exit 0; fi\n'
+        'if [ "$1" = "-c" ]; then\n'
+        '  case "$2" in *version_info*) echo "3.12"; exit 0;; *) exit 1;; esac\n'
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    conda_py.chmod(0o755)
+    env = {"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin"}
+    absent = str(tmp_path / "absent")
+
+    def isolate_host_candidates(script: str) -> str:
+        for prefix in (
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/opt/conda",
+            "/usr/local/miniconda3",
+            "/usr/local/anaconda3",
+        ):
+            script = script.replace(prefix, f"{absent}{prefix}")
+        return script
+
+    detect_script = isolate_host_candidates(remote.PYTHON_DETECT_SCRIPT)
+    probe_script = isolate_host_candidates(remote.ENV_PROBE_SCRIPT)
+
+    detect_cp = subprocess.run(
+        [shell, "-c", detect_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert detect_cp.returncode == 0
+    assert detect_cp.stdout.strip() == f"{conda_py}|3.12"
+
+    probe_cp = subprocess.run(
+        [shell, "-c", probe_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe_cp.returncode == 0
+    parsed = remote._parse_env_probe(probe_cp.stdout)
+    assert parsed.python_executable == str(conda_py)
+    assert parsed.python_version == "Python 3.12.7"
+
+    # 无 >=3.11 候选时，PYTHON_DETECT_SCRIPT 报 none，ENV_PROBE_SCRIPT 回退到 3.10 python3。
+    conda_py.unlink()
+    detect_none = subprocess.run(
+        [shell, "-c", detect_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert detect_none.returncode == 0 and detect_none.stdout.strip() == "none"
+    probe_fb = subprocess.run(
+        [shell, "-c", probe_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe_fb.returncode == 0
+    parsed_fb = remote._parse_env_probe(probe_fb.stdout)
+    assert parsed_fb.python_executable == str(sys_py)
+    assert parsed_fb.python_version == "Python 3.10.12"
+
+
+@pytest.mark.parametrize(
+    ("os_s", "dockerenv", "cgroup", "comm", "mounts", "expected"),
+    [
+        ("Linux", False, "", "tini\n", "ext4 / ext4 rw 0 0\n", "yes"),
+        ("Linux", False, "", "tini", "ext4 / ext4 rw 0 0\n", "yes"),
+        ("Linux", False, "", "dumb-init\n", "ext4 / ext4 rw 0 0\n", "yes"),
+        ("Linux", False, "", "docker-init\n", "ext4 / ext4 rw 0 0\n", "yes"),
+        ("Linux", False, "", "catatonit\n", "ext4 / ext4 rw 0 0\n", "yes"),
+        ("Linux", False, "", "supervisord\n", "overlay / overlay rw 0 0\n", "yes"),
+        ("Linux", False, "", "systemd\n", "overlay / overlay rw 0 0\n", "no"),
+        ("Linux", False, "", "init\n", "overlay / overlay rw 0 0\n", "no"),
+        (
+            "Linux",
+            False,
+            "",
+            "supervisord\n",
+            "ext4 / ext4 rw 0 0\noverlay /var/lib/docker overlay rw 0 0\n",
+            "no",
+        ),
+        ("Linux", False, "", "supervisord\n", "ext4 / ext4 rw 0 0\n", "no"),
+        ("Linux", False, "0::/system.slice/containerd-abc123.scope\n", "systemd\n", "", "yes"),
+        ("Linux", True, "", "systemd\n", "ext4 / ext4 rw 0 0\n", "yes"),
+        ("Darwin", False, "", "supervisord\n", "overlay / overlay rw 0 0\n", "no"),
+    ],
+)
+def test_env_probe_container_detection_cases(
+    tmp_path: Path,
+    os_s: str,
+    dockerenv: bool,
+    cgroup: str,
+    comm: str,
+    mounts: str,
+    expected: str,
+) -> None:
+    """Fix 4：容器实例探测覆盖 cgroup、tini 族 PID 1 与 Linux overlay 根挂载组合。"""
+    import shutil
+
+    from ftflow.deploy._remote_probe import _CONTAINER_DETECT_SCRIPT
+
+    shell = shutil.which("dash") or "/bin/sh"
+    dockerenv_p = tmp_path / ".dockerenv"
+    containerenv_p = tmp_path / ".containerenv"
+    cgroup_p = tmp_path / "cgroup"
+    comm_p = tmp_path / "comm"
+    mounts_p = tmp_path / "mounts"
+    if dockerenv:
+        dockerenv_p.write_text("", encoding="utf-8")
+    cgroup_p.write_text(cgroup, encoding="utf-8")
+    comm_p.write_text(comm, encoding="utf-8")
+    mounts_p.write_text(mounts, encoding="utf-8")
+    script = (
+        _CONTAINER_DETECT_SCRIPT.replace("/.dockerenv", str(dockerenv_p))
+        .replace("/run/.containerenv", str(containerenv_p))
+        .replace("/proc/1/cgroup", str(cgroup_p))
+        .replace("/proc/1/comm", str(comm_p))
+        .replace("/proc/mounts", str(mounts_p))
+    )
+    cp = subprocess.run(
+        [shell, "-c", f'os_s={shlex.quote(os_s)}; {script}printf "%s" "$inc"'],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cp.returncode == 0, cp.stderr
+    assert cp.stdout == expected
+
+
+def test_status_sanitizes_systemctl_stderr_for_nohup_and_systemd(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 5：nohup 状态报 running/stopped；systemd 非活跃清洗 setlocale 噪声。"""
+    remote.add_remote(workspace, "cloud", "10.0.0.9", "root")
+    _pin_remote(workspace, tmp_path, monkeypatch, "cloud", host="10.0.0.9")
+    noisy_stderr = (
+        "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)\n"
+        "Failed to connect to bus: No such file or directory\n"
+    )
+    data = remote._read(workspace)
+    data["cloud"]["unit"] = "nohup"
+    remote._write(workspace, data)
+
+    def fake_nohup(is_running: bool):
+        def _fake(argv, timeout=None):
+            if "is-active" in argv[-1]:
+                return SimpleNamespace(returncode=1, stdout="", stderr=noisy_stderr)
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(
+                    {
+                        "running": is_running,
+                        "pid": 42 if is_running else 0,
+                        "port": 41234,
+                        "version": ftflow.__version__,
+                        "build": remote.local_build(),
+                    }
+                ),
+                stderr="",
+            )
+
+        return _fake
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_nohup(True))
+    running_payload = remote.status(workspace, "cloud")
+    assert running_payload["unit"] == "nohup"
+    assert running_payload["state"] == "running"
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_nohup(False))
+    stopped_payload = remote.status(workspace, "cloud")
+    assert stopped_payload["unit"] == "nohup"
+    assert stopped_payload["state"] == "stopped"
+
+    data["cloud"]["unit"] = "systemd"
+    remote._write(workspace, data)
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda _argv, timeout=None: SimpleNamespace(returncode=1, stdout="", stderr=noisy_stderr),
+    )
+    sysd_err = remote.status(workspace, "cloud")
+    assert sysd_err["unit"] == "systemd"
+    assert sysd_err["state"] == "Failed to connect to bus: No such file or directory"
+    assert "setlocale" not in sysd_err["state"]
+
+    locale_only = "bash: warning: setlocale: LC_ALL: cannot change locale (en_US.UTF-8)\n"
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda _argv, timeout=None: SimpleNamespace(returncode=1, stdout="", stderr=locale_only),
+    )
+    sysd_locale = remote.status(workspace, "cloud")
+    assert sysd_locale["state"] == "inactive"
+
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda _argv, timeout=None: SimpleNamespace(
+            returncode=3, stdout="inactive\n", stderr=locale_only
+        ),
+    )
+    assert remote.status(workspace, "cloud")["state"] == "inactive"
+
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda _argv, timeout=None: SimpleNamespace(
+            returncode=3, stdout="failed\n", stderr=locale_only
+        ),
+    )
+    assert remote.status(workspace, "cloud")["state"] == "failed"
+
+    def fake_sysd_active(argv, timeout=None):
+        if "is-active" in argv[-1]:
+            return SimpleNamespace(returncode=0, stdout="active\n", stderr=locale_only)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "running": True,
+                    "pid": 7,
+                    "port": 41234,
+                    "version": ftflow.__version__,
+                    "build": remote.local_build(),
+                }
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_sysd_active)
+    sysd_ok = remote.status(workspace, "cloud")
+    assert sysd_ok["unit"] == "systemd" and sysd_ok["state"] == "active"
+
