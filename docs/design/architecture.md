@@ -197,7 +197,7 @@ core 只依赖接口，规划中的实现放 `src/ftflow/infra/`（**规划中�
 | adapters | — | — | ✅ | — | — | — | — | — | — |
 | deploy | — | — | — | — | — | — | — | ✅ | — |
 
-规则：不允许反向 import；`core` 不 import `infra`（`src/ftflow/infra/` 规划中，未落地）；组合根（`src/ftflow/api/app.py`、`src/ftflow/cli/main.py`）是唯一装配点。现行 `scripts/fitness_check.sh` 棘轮仅允许两处历史遗留：`core/{doctor,model_export,overview,runner,sweep}.py → adapters` 与 `deploy/remote.py → ftflow.agent.service`（均标 `TODO(phase-2)`），禁止新增违规与任何 `deploy → supervisor` 依赖。
+规则：不允许反向 import；`core` 不 import `infra`（`src/ftflow/infra/` 规划中，未落地）；组合根（`src/ftflow/api/app.py`、`src/ftflow/cli/main.py`）是唯一装配点。现行 `scripts/fitness_check.sh` 为零棘轮门禁：原历史遗留（`core → adapters` 及原 `core/overview.py`，现已并入 `core/workspace.py`；原 `deploy/remote.py → ftflow.agent.service`，已迁为 `deploy/remote_agent.py`）均已清零；禁止任何 `core → api/supervisor/runtime/agent/deploy/cli/adapters`、`deploy → supervisor/agent` 依赖及 `core/` 非 `spec.py` 引擎字面量。
 
 ## 6 领域模型
 

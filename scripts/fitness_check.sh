@@ -23,24 +23,20 @@ reverse_re="(^|[[:space:]])(from|import)[[:space:]]+(ftflow\.|\.\.)(api|supervis
 reverse=$(scan_dir "$core_dir" "$reverse_re")
 [ -z "$reverse" ] || { echo "$reverse"; fail "core 反向依赖 api/supervisor/runtime/agent/deploy/cli"; }
 
-# TODO(phase-2): 存量 core -> adapters 耦合棘轮白名单；收口到端口/适配器边界后逐项移除。
 adapters_re="(^|[[:space:]])(from|import)[[:space:]]+(ftflow\.|\.\.)adapters([[:space:].]|$)|from[[:space:]]+ftflow[[:space:]]+import[[:space:]]+.*\badapters\b|import_module\([[:space:]]*['\"]ftflow\.adapters"
-core_adapters=$(scan_dir "$core_dir" "$adapters_re" \
-  | grep -vE '^\./(doctor|model_export|overview|runner|sweep)\.py:' || true)
-[ -z "$core_adapters" ] || { echo "$core_adapters"; fail "core 新增反向依赖 adapters（仅允许 5 个历史遗留文件）"; }
+core_adapters=$(scan_dir "$core_dir" "$adapters_re")
+[ -z "$core_adapters" ] || { echo "$core_adapters"; fail "core 反向依赖 adapters"; }
 
 deploy_sup_re="(^|[[:space:]])(from|import)[[:space:]]+(ftflow\.|\.\.)supervisor([[:space:].]|$)|from[[:space:]]+ftflow[[:space:]]+import[[:space:]]+.*\bsupervisor\b|import_module\([[:space:]]*['\"]ftflow\.supervisor"
 deploy_sup=$(scan_dir "$deploy_dir" "$deploy_sup_re")
 [ -z "$deploy_sup" ] || { echo "$deploy_sup"; fail "deploy 反向依赖 supervisor"; }
 
-# TODO(phase-2): 仅允许 deploy/remote.py 复用 ftflow.agent.service 常量/哈希，待下沉到公共模块后移除。
 deploy_agent_re="(^|[[:space:]])(from|import)[[:space:]]+(ftflow\.|\.\.)agent([[:space:].]|$)|from[[:space:]]+ftflow[[:space:]]+import[[:space:]]+.*\bagent\b|import_module\([[:space:]]*['\"]ftflow\.agent"
-deploy_agent=$(scan_dir "$deploy_dir" "$deploy_agent_re" \
-  | grep -vE '^\./remote\.py:[0-9]+:[[:space:]]*(from[[:space:]]+ftflow\.agent\.service[[:space:]]+import[[:space:]]|import[[:space:]]+ftflow\.agent\.service([[:space:]]|$))' || true)
-[ -z "$deploy_agent" ] || { echo "$deploy_agent"; fail "deploy 新增反向依赖 agent（仅允许 deploy/remote.py 导入 ftflow.agent.service）"; }
+deploy_agent=$(scan_dir "$deploy_dir" "$deploy_agent_re")
+[ -z "$deploy_agent" ] || { echo "$deploy_agent"; fail "deploy 反向依赖 agent"; }
 
 engines=$(scan_dir "$core_dir" "'(llamafactory|unsloth)'|\"(llamafactory|unsloth)\"" \
   | grep -vE '^\./spec\.py:' || true)
 [ -z "$engines" ] || { echo "$engines"; fail "core 内出现引擎名字面量（分支风险）"; }
 
-echo "fitness check 通过：core 无新增反向依赖/adapters 越界、deploy 无 supervisor/新增 agent 依赖、core 无引擎字面量"
+echo "fitness check 通过：core 无反向依赖/adapters 越界、deploy 无 supervisor/agent 依赖、core 无引擎字面量"

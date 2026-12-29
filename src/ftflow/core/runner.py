@@ -24,28 +24,36 @@ import time
 from collections import deque
 from collections.abc import Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
 import yaml
 
-from ftflow.adapters import container, llamafactory
-from ftflow.core import generator, jobs, locks, models, vram
+from ftflow.core import generator, jobs, locks, models, ports, vram
 from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, EXIT_PREFLIGHT, FtwError
 from ftflow.core.paths import assert_no_symlink_chain, workspace_root
 from ftflow.core.spec import load_project
 
+
+def _engine() -> Any:
+    return ports.get_engine_adapter()
+
+
+def _container() -> Any:
+    return ports.get_container_runtime()
+
+
 KIND_BUILD = "data.build"
 KIND_BUILD_CONTAINER = "data.build.container"
-KIND_TRAIN = f"train.{llamafactory.KIND}"
-KIND_TRAIN_CONTAINER = f"train.{llamafactory.KIND}.container"
+KIND_TRAIN = f"train.{_engine().KIND}"
+KIND_TRAIN_CONTAINER = f"train.{_engine().KIND}.container"
 # 远端派发的训练：跑在目标机上，本机不持有进程（deploy/dispatch.py）。
 KIND_TRAIN_REMOTE = "train.remote"
 # sweep 的每个组合也算一次训练：占 GPU 锁、引擎与超时口径都跟训练一样。
-KIND_SWEEP = f"train.sweep.{llamafactory.KIND}"
+KIND_SWEEP = f"train.sweep.{_engine().KIND}"
 KIND_EVAL = "eval.compare"
 KIND_SERVE = "serve.http"
 KIND_DISTILL = "distill.run"
@@ -97,7 +105,7 @@ class RuntimeSettings:
     mode: str = "host"
     engine: Literal["podman", "docker"] = "podman"
     mode_explicit: bool = False
-    image: str = container.IMAGE
+    image: str = field(default_factory=lambda: str(_container().IMAGE))
     image_digest: str | None = None
     gpu: str = "all"
     model_source: str = "modelscope"
@@ -178,7 +186,7 @@ def runtime_settings(project_dir: Path) -> RuntimeSettings:
         mode=mode,
         engine=runtime.engine,
         mode_explicit=mode_explicit,
-        image=runtime.image or container.IMAGE,
+        image=runtime.image or _container().IMAGE,
         image_digest=runtime.image_digest,
         gpu=runtime.gpu,
         model_source=project.model.source,
@@ -237,11 +245,11 @@ def lock_resources(kind: str, project: str, gpu: str) -> tuple[str, ...]:
     """
     resources = [project_lock(project)]
     if kind == KIND_MODEL_EXPORT:
-        if platform.system() != "Darwin" and llamafactory.has_gpu() is not False:
+        if platform.system() != "Darwin" and _engine().has_gpu() is not False:
             resources.extend(_gpu_locks(gpu))
     elif is_gpu_kind(kind):
         resources.extend(_gpu_locks(gpu))
-    elif kind == KIND_SERVE and platform.system() != "Darwin" and llamafactory.has_gpu() is True:
+    elif kind == KIND_SERVE and platform.system() != "Darwin" and _engine().has_gpu() is True:
         resources.extend(_gpu_locks(gpu))
     return tuple(resources)
 
@@ -255,12 +263,13 @@ def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, li
     if not use_container:
         return KIND_BUILD, f"{sys.executable} build_data.py", [sys.executable, "build_data.py"]
     settings = runtime_settings(project_dir)
-    engine = container.detect_engine(settings.engine)
-    if not container.image_exists(settings.image_ref(), engine=engine):
+    runtime = _container()
+    engine = runtime.detect_engine(settings.engine)
+    if not runtime.image_exists(settings.image_ref(), engine=engine):
         raise FtwError(
             f"运行镜像不存在：{settings.image_ref()}", hint="先运行 ftflow image build"
         )
-    argv = container.build_command(project_dir, settings.image_ref(), settings.gpu, engine=engine)
+    argv = runtime.build_command(project_dir, settings.image_ref(), settings.gpu, engine=engine)
     return KIND_BUILD_CONTAINER, " ".join(argv), argv
 
 
@@ -280,9 +289,10 @@ def container_options(
     settings: RuntimeSettings,
     job_id: str | None = None,
     *,
-    engine: container.ContainerEngine | None = None,
-) -> container.ContainerTrainOptions:
+    engine: Literal["podman", "docker"] | None = None,
+) -> Any:
     """容器训练选项：模型来源、工作区缓存、容器名、机密变量名、非机密 env 与引擎。"""
+    runtime = _container()
     ws_root = _optional_workspace_root(project_dir)
     forward_env: tuple[str, ...] = ()
     extra_env: tuple[tuple[str, str], ...] = ()
@@ -291,8 +301,8 @@ def container_options(
         forward_env = tuple(sorted(secret_env.keys()))
     resolved_engine = engine
     if resolved_engine is None and settings.mode == "container":
-        resolved_engine = container.detect_engine(settings.engine)
-    return container.ContainerTrainOptions(
+        resolved_engine = runtime.detect_engine(settings.engine)
+    return runtime.ContainerTrainOptions(
         model_source=settings.model_source,
         cache_dir=models.platform_cache(project_dir),
         name=container_name(job_id) if job_id else None,
@@ -305,10 +315,12 @@ def container_options(
 def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
     """训练命令：runtime.mode=container 走容器，host 直接调引擎 CLI（AGENTS R11）。"""
     settings = runtime_settings(project_dir)
+    adapter = _engine()
     if settings.mode == "container":
-        engine = container.detect_engine(settings.engine)
-        recipe = llamafactory.recipe_path(project_dir)
-        argv = container.train_command(
+        runtime = _container()
+        engine = runtime.detect_engine(settings.engine)
+        recipe = adapter.recipe_path(project_dir)
+        argv = runtime.train_command(
             project_dir,
             recipe,
             settings.image_ref(),
@@ -316,7 +328,7 @@ def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
             options=container_options(project_dir, settings, engine=engine),
         )
         return KIND_TRAIN_CONTAINER, " ".join(argv), argv
-    argv = llamafactory.train_argv(project_dir)
+    argv = adapter.train_argv(project_dir)
     return KIND_TRAIN, " ".join(argv), argv
 
 
@@ -475,9 +487,10 @@ def _ps_container_ids(binary: str) -> dict[str, str]:
 def running_container_ids() -> dict[str, str]:
     """查询 podman 与 docker 在跑的容器：容器名 → 容器 ID；不可用就跳过（不猜）。"""
     table: dict[str, str] = {}
-    for engine in container.ENGINE_ORDER:
+    runtime = _container()
+    for engine in runtime.ENGINE_ORDER:
         try:
-            binary = container.runtime_binary(engine)
+            binary = runtime.runtime_binary(engine)
         except FtwError:
             continue
         for name, cid in _ps_container_ids(binary).items():
@@ -624,7 +637,7 @@ def _apply_model_snapshot(
         relative = snapshot.resolve().relative_to(cache_dir.resolve())
     except ValueError:
         return
-    recipe["model_name_or_path"] = f"{container.CACHE_DIR}/{relative.as_posix()}"
+    recipe["model_name_or_path"] = f"{_container().CACHE_DIR}/{relative.as_posix()}"
 
 
 def _apply_method(recipe: dict[str, Any], method: str) -> None:
@@ -650,9 +663,10 @@ def write_run_recipe(
     副本里还落两件事：模型 id 解析成本地快照、--method 覆盖微调方式。
     """
     opts = options or RunOptions()
-    source = llamafactory.recipe_path(project_dir)
+    adapter = _engine()
+    source = adapter.recipe_path(project_dir)
     if not source.is_file():
-        raise FtwError(f"缺少训练配方：{llamafactory.RECIPE_PATH}", hint="先 ftflow regenerate")
+        raise FtwError(f"缺少训练配方：{adapter.RECIPE_PATH}", hint="先 ftflow regenerate")
     recipe = _read_recipe(source)
     if not recipe:
         raise FtwError(f"训练配方不是映射：{source.name}", hint="检查 recipes/ 下的 yaml")
@@ -683,15 +697,16 @@ def _train_argv(
     """训练命令：容器模式走容器，host 模式直接调引擎 CLI。"""
     opts = options or RunOptions()
     if settings.mode == "container":
-        engine = container.detect_engine(settings.engine)
-        return container.train_command(
+        runtime = _container()
+        engine = runtime.detect_engine(settings.engine)
+        return runtime.train_command(
             project_dir,
             recipe,
             settings.image_ref(),
             settings.gpu,
             options=container_options(project_dir, settings, opts.job_id, engine=engine),
         )
-    return llamafactory.train_argv(project_dir, recipe)
+    return _engine().train_argv(project_dir, recipe)
 
 
 def _effective_method(project_dir: Path, override: str | None) -> str | None:
@@ -700,13 +715,14 @@ def _effective_method(project_dir: Path, override: str | None) -> str | None:
     引擎读的是配方副本，不是 Spec——手改过配方时，Spec 里的方式已经不准了，
     拿它去预检会误拦（Spec 说 qlora、配方里已改成 lora）。
     """
+    adapter = _engine()
     if override:
         finetuning_type, quantization_bit = generator.recipe_method(override)
         recipe: dict[str, Any] = {"finetuning_type": finetuning_type}
         if quantization_bit is not None:
             recipe["quantization_bit"] = quantization_bit
-        return llamafactory.method_of_recipe(recipe)
-    return llamafactory.method_of_recipe(_read_recipe(llamafactory.recipe_path(project_dir)))
+        return adapter.method_of_recipe(recipe)
+    return adapter.method_of_recipe(_read_recipe(adapter.recipe_path(project_dir)))
 
 
 def _method_check(project_dir: Path, options: RunOptions) -> Check:
@@ -715,10 +731,11 @@ def _method_check(project_dir: Path, options: RunOptions) -> Check:
     别等引擎跑到一半才炸——qlora 缺 bitsandbytes 这类问题，几分钟起步的
     训练跑到量化那步才报错，白等（PRD US-RUN-004 预检）。
     """
+    adapter = _engine()
     method = _effective_method(project_dir, options.method)
     if not method:
         return Check("METHOD", True, "认不出微调方式，跳过方法预检")
-    problem = llamafactory.method_problem(method)
+    problem = adapter.method_problem(method)
     if not problem:
         return Check("METHOD", True, f"微调方式 {method} 在当前环境里可用")
     return Check(
@@ -726,7 +743,7 @@ def _method_check(project_dir: Path, options: RunOptions) -> Check:
         False,
         problem,
         hint=(
-            f"装 {llamafactory.QLORA_PACKAGE}（CUDA 轮子），"
+            f"装 {adapter.QLORA_PACKAGE}（CUDA 轮子），"
             f"或改用 lora：ftflow train {project_dir.name} --method lora"
         ),
     )
@@ -734,23 +751,24 @@ def _method_check(project_dir: Path, options: RunOptions) -> Check:
 
 def _engine_check(project_dir: Path) -> Check:
     """引擎检查：版本要与工程钉的一致，对不上就拒并给安装命令。"""
+    adapter = _engine()
     name, locked = generator.locked_engine(project_dir)
-    status, message = llamafactory.version_status(name, locked)
+    status, message = adapter.version_status(name, locked)
     if status == "mismatch":
-        return Check("ENGINE_MISMATCH", False, message, llamafactory.install_command(locked))
+        return Check("ENGINE_MISMATCH", False, message, adapter.install_command(locked))
     if status == "missing":
         return Check(
             "NO_ENGINE",
             False,
             message,
-            "在训练环境安装 LLaMA-Factory，或设置 FTFLOW_LLAMAFACTORY 指向可执行文件",
+            f"在训练环境安装 {adapter.KIND}，或设置 {adapter.ENV_BINARY} 指向可执行文件",
         )
     return Check("ENGINE", True, message)
 
 
 def _gpu_check(options: RunOptions) -> Check:
     """没有加速器就别起跑：CPU 冒烟要显式 --allow-cpu（PRD §10.4 退出码 10）。"""
-    available = llamafactory.has_gpu()
+    available = _engine().has_gpu()
     if available is None:
         return Check("NO_GPU", True, "查不到加速器信息，跳过 GPU 检查")
     if available:
@@ -846,7 +864,8 @@ def _git_state(project_dir: Path) -> dict[str, Any]:
 def _engine_info(kind: str) -> dict[str, Any]:
     """引擎名与版本：训练用引擎适配器，其余是工程内的生成脚本。"""
     if kind.startswith("train."):
-        return {"name": llamafactory.KIND, "version": llamafactory.version()}
+        adapter = _engine()
+        return {"name": adapter.KIND, "version": adapter.version()}
     return {"name": "python", "version": platform.python_version()}
 
 
@@ -896,7 +915,7 @@ def _is_local_model_path(project_dir: Path, path: str) -> bool:
     """判定配方模型路径在本机是否存在；容器 /cache/... 按工作区缓存校验并防穿越。"""
     if not path:
         return False
-    cache_prefix = f"{container.CACHE_DIR}/"
+    cache_prefix = f"{_container().CACHE_DIR}/"
     if path.startswith(cache_prefix):
         cache_dir = models.platform_cache(project_dir)
         if cache_dir is None:
@@ -1116,7 +1135,7 @@ def write_error_report(
     """
     secrets = _secret_values_for_project(project_dir) if secret_values is None else secret_values
     clean_output = ws_settings.scrub_secrets(output, secrets)
-    reason = llamafactory.diagnose(clean_output)
+    reason = _engine().diagnose(clean_output)
     peak = vram.read_peak(run_dir / vram.FILE_NAME)
     checkpoint = _latest_checkpoint(project_dir, run_dir)
     raw_suggestions = _oom_suggestions(project_dir) if reason["code"] == "OOM" else []
@@ -1212,7 +1231,7 @@ def job_metrics(root: Path, source: MetricSource) -> dict[str, Any]:
     metrics: dict[str, Any] = {"phase": source.status}
     path = root / source.log_path if source.log_path else None
     if path is not None and path.is_file():
-        metrics.update(llamafactory.parse_metrics(path))
+        metrics.update(_engine().parse_metrics(path))
     peak = vram.read_peak(root / "projects" / source.project / source.run_dir / vram.FILE_NAME)
     if peak is not None:
         metrics["vram_mib"] = peak
@@ -1289,7 +1308,7 @@ def job_series(root: Path, source: MetricSource) -> dict[str, Any]:
         except FtwError:
             safe_log = None
         if safe_log is not None:
-            rows = llamafactory.parse_metric_rows(safe_log)
+            rows = _engine().parse_metric_rows(safe_log)
     extracted = _extract_metric_series(rows)
     return {
         "loss": extracted["loss"],
@@ -1644,7 +1663,7 @@ def _latest_checkpoint(project_dir: Path, run_dir: Path | None) -> Path | None:
 def _apply_resume(project_dir: Path, run_dir: Path, checkpoint: Path) -> None:
     """把续训起点写进本次运行的配方：只加 resume_from_checkpoint，不改超参。"""
     recipe_path = run_dir / "recipe.yaml"
-    recipe = _read_recipe(recipe_path) or _read_recipe(llamafactory.recipe_path(project_dir))
+    recipe = _read_recipe(recipe_path) or _read_recipe(_engine().recipe_path(project_dir))
     recipe["resume_from_checkpoint"] = relative_path(checkpoint, project_dir)
     recipe_path.write_text(
         yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False), encoding="utf-8"
@@ -1703,7 +1722,7 @@ def _resume_plan(project_dir: Path, job: jobs.Job) -> ResumePlan:
     recorded = previous.get("recipe")
     recorded = recorded if isinstance(recorded, dict) else {}
     # 只有训练才有配方可比；数据构建/评测没有超参，不做配置兼容性判断。
-    current = _read_recipe(llamafactory.recipe_path(project_dir)) if _is_train(job.kind) else {}
+    current = _read_recipe(_engine().recipe_path(project_dir)) if _is_train(job.kind) else {}
     # 没有基线（老任务没有 cmd.json）就无从比对，不拿「没记录」当「配置变了」。
     differing = _hyperparameter_diff(recorded, current) if recorded else []
     if "model_name_or_path" in differing and _model_unchanged(previous, current):

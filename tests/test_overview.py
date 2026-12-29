@@ -9,7 +9,7 @@ import pytest
 import yaml
 
 from ftflow.cli.main import main
-from ftflow.core import jobs, overview, registry
+from ftflow.core import jobs, registry, workspace
 
 EXIT_OK = 0
 EXIT_CONFIG = 2
@@ -56,7 +56,7 @@ def test_show_detects_template_drift(demo: Path) -> None:
         yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
 
-    drift = overview.lock_drift(demo)["drift"]
+    drift = workspace.lock_drift(demo)["drift"]
 
     assert any("模板 hash" in item for item in drift)
 
@@ -68,7 +68,7 @@ def test_show_missing_project_exits_2(demo: Path) -> None:
 
 def test_show_data_fingerprint_matches_registry(demo: Path) -> None:
     """概览里的数据指纹与登记表用的是同一套口径。"""
-    assert overview.project_overview(demo.parent.parent, "demo")["data"] == (
+    assert workspace.project_overview(demo.parent.parent, "demo")["data"] == (
         registry.data_fingerprint(demo)
     )
 
@@ -83,7 +83,7 @@ def test_overview_recent_runs_uses_sql_project_filter_and_single_pass_fingerprin
         jobs.create_job(
             root, f"job-other-{idx:03d}", "other", "data.build", "cmd", f"state/logs/o{idx}.log"
         )
-    runs = overview._recent_runs(root, "demo")
+    runs = workspace._recent_runs(root, "demo")
     assert [row["id"] for row in runs] == ["job-demo-1"]
 
     train = demo / "datasets" / "validated" / "train.jsonl"

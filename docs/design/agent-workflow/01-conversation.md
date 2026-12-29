@@ -15,7 +15,7 @@
 | 前端骨架（单页 `App.tsx`、`lib/api.ts`、`MetricChart.tsx`） | `web/src/` | 新增 Chat 视图的挂载点 |
 | workspace 目录契约（`WORKSPACE_DIRS` 已含 `agent`） | `src/ftflow/core/workspace.py` | 会话持久化新增 `state/chat.db` |
 
-注意：`src/ftflow/agent/service.py` 是 deploy 域的**远端常驻 agent**，与本设计的对话 planner 无关，新增模块命名避开 "service"。
+注意：远端常驻 agent 已迁至 `src/ftflow/deploy/remote_agent.py`（原 `src/ftflow/agent/service.py` 已移除），与本设计的对话 planner 无关；新增模块命名仍避开 "service"。
 
 新建：`src/ftflow/core/chat.py`（会话 Repository + 状态机）、`src/ftflow/agent/planner.py`（编排）、`src/ftflow/agent/tools.py`（结构化工具注册表）、API 五条路由、CLI `chat` 子命令、`web/src/components/ChatView.tsx`。
 

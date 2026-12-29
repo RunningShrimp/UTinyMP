@@ -280,3 +280,39 @@ def test_budget_legacy_usd_and_new_currency_variants() -> None:
     for budget, expected_loc in invalid_cases:
         errors = validate_mapping(minimal(distill={"budget": budget}))
         assert [e.loc for e in errors] == [expected_loc], (budget, errors)
+
+
+def test_load_project_validates_once_and_patch_spec_atomic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """load_project 仅调用一次 Project.model_validate；patch_spec 经 atomic_write_text 落盘。"""
+    from ftflow.core import spec as spec_mod
+
+    spec_path = tmp_path / "project.yaml"
+    spec_path.write_text(yaml.safe_dump(minimal(), allow_unicode=True), encoding="utf-8")
+    calls = 0
+    orig_validate = spec_mod.Project.model_validate
+
+    @classmethod  # type: ignore[misc]
+    def _counting_validate(cls: type[spec_mod.Project], obj: Any, **kw: Any) -> spec_mod.Project:
+        nonlocal calls
+        calls += 1
+        return orig_validate.__func__(cls, obj, **kw)  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(spec_mod.Project, "model_validate", _counting_validate)
+    project, errors = spec_mod.load_project(spec_path)
+    assert errors == []
+    assert project.metadata.name == "demo"
+    assert calls == 1
+
+    written: list[Path] = []
+    orig_atomic = spec_mod.atomic_write_text
+
+    def _spy_atomic(path: Path, content: str, *, mode: int | None = None) -> None:
+        written.append(path)
+        orig_atomic(path, content, mode=mode)
+
+    monkeypatch.setattr(spec_mod, "atomic_write_text", _spy_atomic)
+    spec_mod.patch_spec(tmp_path, {"metadata": {"goal": "更新后的目标"}})
+    assert written == [spec_path]
+

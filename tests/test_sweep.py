@@ -22,7 +22,7 @@ MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
 
 @pytest.fixture(autouse=True)
 def fake_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("ftflow.core.sweep.llamafactory.binary", lambda: "llamafactory-cli")
+    monkeypatch.setattr(llamafactory, "binary", lambda: "llamafactory-cli")
 
 
 def make(tmp_path: Path) -> Path:

@@ -28,8 +28,7 @@ from typing import Any
 
 import yaml
 
-from ftflow.adapters import llamafactory
-from ftflow.core import jobs, llama_cpp, locks, models, paths, runner
+from ftflow.core import jobs, llama_cpp, locks, models, paths, ports, runner
 from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_CONFIG, EXIT_PREFLIGHT, FtwError
 from ftflow.core.export import EXIT_EXPORT
@@ -37,6 +36,10 @@ from ftflow.core.paths import PROJECT_NAME_PATTERN
 from ftflow.core.spec import Project, load_project
 
 EXPORT_FORMATS: tuple[str, ...] = ("merged", "gguf", "ollama")
+
+
+def _engine() -> Any:
+    return ports.get_engine_adapter()
 QUANT_OPTIONS: tuple[str, ...] = ("q4_k_m", "q8_0", "f16")
 MANIFEST_NAME = "export_manifest.json"
 DEFAULT_EXPORTS_DIR = "artifacts/exports"
@@ -527,10 +530,11 @@ def _build_plan(root: Path, name: str, options: ExportOptions) -> _ExportPlan:
 
 
 def _plan_preview_commands(plan: _ExportPlan) -> list[str]:
+    adapter = _engine()
     try:
-        merge_argv = llamafactory.export_command(plan.recipe_path)
+        merge_argv = adapter.export_command(plan.recipe_path)
     except FtwError:
-        merge_argv = [llamafactory.BINARY, "export", str(plan.recipe_path)]
+        merge_argv = [adapter.BINARY, "export", str(plan.recipe_path)]
     commands = [shlex.join(merge_argv)]
     if plan.fmt in ("gguf", "ollama"):
         convert_tool = _find_llama_cpp_tool(CONVERT_SCRIPT, root=plan.root)
@@ -591,7 +595,7 @@ def _resolve_gguf_steps(plan: _ExportPlan) -> list[_StepCommand]:
 
 def _resolve_execution_steps(plan: _ExportPlan) -> tuple[list[_StepCommand], _StepCommand | None]:
     try:
-        merge_argv = llamafactory.export_command(plan.recipe_path)
+        merge_argv = _engine().export_command(plan.recipe_path)
     except FtwError as exc:
         raise FtwError(exc.message, code=EXIT_PREFLIGHT, hint=exc.hint) from exc
     steps: list[_StepCommand] = [_StepCommand(argv=merge_argv, cwd=plan.project_dir)]
@@ -696,7 +700,8 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 def _write_export_inputs(plan: _ExportPlan, artifacts: _ExportArtifacts) -> None:
     plan.destination.mkdir(parents=True, exist_ok=True)
     plan.merged_dir.mkdir(parents=True, exist_ok=True)
-    recipe = llamafactory.render_export_recipe(
+    adapter = _engine()
+    recipe = adapter.render_export_recipe(
         model_path=plan.model_path,
         adapter_path=str(plan.adapter_path),
         export_dir=str(plan.merged_dir),
@@ -721,7 +726,7 @@ def _write_export_inputs(plan: _ExportPlan, artifacts: _ExportArtifacts) -> None
             "output_dir": str(plan.destination),
             "commands": artifacts.display_commands,
             "argv_steps": [step.argv for step in artifacts.all_steps],
-            "engine": {"name": llamafactory.KIND, "version": llamafactory.version()},
+            "engine": {"name": adapter.KIND, "version": adapter.version()},
             "git_commit": artifacts.git_commit,
             "log_path": artifacts.log_relative,
             "created_at": artifacts.created_at,

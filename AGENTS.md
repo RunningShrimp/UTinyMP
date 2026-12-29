@@ -45,7 +45,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 语言 | Python（`src/ftflow/`）；TypeScript（`web/`） | `ls src/ftflow` |
 | 构建与依赖 | `uv sync --frozen`、`uv lock --check`（35 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
 | 测试 | 全量基线 `uv run pytest`：~~1301~~ → 1359 passed、2 failed（VM 基线）+ 1 时序抖动、1 skipped（2026-12-27，容器需 `FTFLOW_CONTAINER=1`）；2026-12-28 已复跑 `test_architecture.py`、`test_container.py` | 重跑看 passed/failed/skipped |
-| 静态检查与 CI | `uv run ruff check .`、`uv run mypy`、`pnpm -C web build`（含 `tsc --noEmit`）、`scripts/fitness_check.sh`（棘轮：5 个历史 `core→adapters`、仅 `deploy/remote.py→ftflow.agent.service`、禁 `deploy→supervisor`、禁 `core/` 单双引号引擎字面量）；CI 见 `.github/workflows/ci.yml` | 重跑看退出码 0 |
+| 静态检查与 CI | `uv run ruff check .`、`uv run mypy`、`pnpm -C web build`（含 `tsc --noEmit`）、`scripts/fitness_check.sh`（零棘轮：禁 `core→api/supervisor/runtime/agent/deploy/cli/adapters`、禁 `deploy→supervisor/agent`、禁 `core/` 非 `spec.py` 引擎字面量；远端 agent 已迁至 `deploy/remote_agent.py`）；CI 见 `.github/workflows/ci.yml` | 重跑看退出码 0 |
 | 运行与退出码 | `uv run ftflow <子命令>`（见 `README.md`、`--help`）；21 退出码（唯一真源 `core/errors.py`）：0 OK / 2 CONFIG / 3 PARSE / 4 SOURCE / 5 QUALITY_GATE / 6 APPROVAL / 7 RECOVERY / 8 EXPORT / 9 RUNTIME / 10 PREFLIGHT / 11 LEAK / 12 VERIFY / 13 REMOTE_UNREACHABLE / 14 BUDGET / 15 TEACHER / 16 CONTAINER / 17 CONCURRENT / 18 FINGERPRINT / 30 CONVERSATION_NOT_FOUND / 31 INVALID_STATE / 32 APPROVAL_DECIDED | 对照 `ALL_EXIT_CODES` |
 | 本机环境 | 开发基线 macOS arm64 / M4 / 24 GB（python 3.15.1 / node 26.12.0 / uv 0.13.1）；CI Linux Node 22 / Python 3.12 | `python3 --version`、`node -v` |
 | 运行镜像 | `ftflow-runtime:0.1`（`pyyaml==6.0.3`）；`ftflow-train:0.1`（torch 2.15.0 CPU + LLaMA-Factory 0.9.5）；`ftflow-train-gpu:0.1`（CUDA 13 默认，build-arg 可切 cu118/121/124/130，ADR-0033）；非 root 运行（`--userns=keep-id` / `--user uid:gid`）；digest 钉进 `runtime.image_digest` | `ftflow image build [name]` |
@@ -146,7 +146,7 @@ projects/               生成物（不入库，独立 git 仓库）
 
 | # | 当 | 做 | 判据 | 检查 |
 | --- | --- | --- | --- | --- |
-| 1 | 写 import | 依赖朝内：web→api→core；agent/supervisor→core；adapters/runtime 实现 core 接口；api 组合根装配 | 无新增反向依赖（历史棘轮见 `scripts/fitness_check.sh`） | `bash scripts/fitness_check.sh` |
+| 1 | 写 import | 依赖朝内：web→api→core；agent/supervisor→core；adapters/runtime 实现 core 接口；api 组合根装配 | 无反向依赖（零棘轮，规则见 `scripts/fitness_check.sh`） | `bash scripts/fitness_check.sh` |
 | 2 | core 需外部能力 | core 定义 Protocol，外层实现 | core 无框架 import | `grep -rn "fastapi\|sqlalchemy" src/ftflow/core/` 为空 |
 | 3 | runtime 读项目数据 | 读 Spec 或事件载荷，不读 API DB 表 | 无跨平面直连 | code review |
 | 4 | 新建目录/层 | 先改 §3.1 再建目录 | 树与仓一致 | `find . -maxdepth 2 -type d` |

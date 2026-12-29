@@ -79,8 +79,8 @@ flowchart TB
 
 - 依赖方向只朝内：web→api→core；agent/supervisor→core；deploy→core；api→agent/deploy 仅在 `create_app` 组合根内发生。新增模块未引入任何新跨层边。
 - core 无框架 import：`core/jobs.py` 仅 stdlib（sqlite3）；新增 `chat.py`/`edits.py`/`drift.py`/`selector.py`/`hardware.py` 只用 pydantic + stdlib；`grep -rn "fastapi\|sqlalchemy" src/ftflow/core/` 保持为空（fitness check 现有判据）。
-- 既有唯一跨目录引用是 `deploy/remote.py` 引 `agent/service.build_hash`（远端 agent 代码指纹），属既有事实，本设计不新增同类边。
-- 命名避让：`agent/service.py` 是远端常驻 agent，本设计新建模块避开 "service"（01 稿已约定）。
+- 依赖门禁（零棘轮）：原 `deploy/remote.py → ftflow.agent.service.build_hash` 跨层引用已随远端 agent 迁至 `deploy/remote_agent.py`（同层引用 `ftflow.deploy.remote_agent.build_hash`）而清零；原 `core/overview.py` 亦已并入 `core/workspace.py`，`scripts/fitness_check.sh` 现行强制零棘轮。
+- 命名避让：远端常驻 agent 现位于 `deploy/remote_agent.py`（原 `agent/service.py` 已移除），本设计新建模块避开 "service"（01 稿已约定）。
 
 ## 2 目录树增量（叠加在 AGENTS §3.1 树上）
 

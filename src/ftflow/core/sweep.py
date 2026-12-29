@@ -30,13 +30,16 @@ from typing import Any
 
 import yaml
 
-from ftflow.adapters import llamafactory
-from ftflow.core import jobs, locks, paths, runner, vram
+from ftflow.core import jobs, locks, paths, ports, runner, vram
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.models import platform_cache, resolve_snapshot
 from ftflow.core.spec import load_project
 
 SWEEPS_DIR = "experiments/sweeps"
+
+
+def _engine() -> Any:
+    return ports.get_engine_adapter()
 RESULT_FILE = "result.json"
 REPORT_FILE = "report.md"
 COMMANDS_FILE = "cmd.json"
@@ -138,10 +141,11 @@ def _resolve_model(project_dir: Path, model: str, source: str) -> str:
 
 def _preflight(project_dir: Path, combo: Combo) -> str | None:
     """这个组合在当前训练环境里跑不起来就说清楚；没问题返回 None。"""
-    method = llamafactory.method_of_recipe(_source_recipe(project_dir, combo.recipe))
+    adapter = _engine()
+    method = adapter.method_of_recipe(_source_recipe(project_dir, combo.recipe))
     if method is None:
         return None
-    return llamafactory.method_problem(method)
+    return adapter.method_problem(method)
 
 
 def _write_recipe(project_dir: Path, combo: Combo, model_path: str) -> Path:
@@ -174,7 +178,7 @@ def _write_credentials(
         "path": path,
         "local": local,
     }
-    payload["method"] = llamafactory.method_of_recipe(payload["recipe"])
+    payload["method"] = _engine().method_of_recipe(payload["recipe"])
     payload["job_id"] = job_id
     payload["log_path"] = log_relative
     (combo.exp_dir / COMMANDS_FILE).write_text(
@@ -243,7 +247,7 @@ def _train(ctx: Context, combo: Combo) -> dict[str, Any]:
     """跑一个组合：登记任务，落 recipe.yaml、cmd.json、summary.json 与 train.log。"""
     model_path = _resolve_model(ctx.project_dir, combo.model, ctx.source)
     recipe_file = _write_recipe(ctx.project_dir, combo, model_path)
-    argv = [llamafactory.binary(), "train", str(recipe_file)]
+    argv = [_engine().binary(), "train", str(recipe_file)]
     job_id = jobs.next_id()
     log_relative = runner.relative_path(combo.exp_dir / "train.log", ctx.root)
     jobs.create_job(
@@ -419,7 +423,7 @@ def run(
     sweep_dir = project_dir / SWEEPS_DIR / key
     sweep_dir.mkdir(parents=True, exist_ok=True)
     # 整轮都要 GPU：没有卡就别占着工程锁空跑（PRD §10.4 退出码 10）。
-    if llamafactory.has_gpu() is False:
+    if _engine().has_gpu() is False:
         raise FtwError(
             "NO_GPU：没有可用 GPU（CUDA 与 Apple MPS 都不可用）",
             code=runner.PREFLIGHT_EXIT,

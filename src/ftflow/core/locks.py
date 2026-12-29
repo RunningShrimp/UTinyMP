@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -17,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ftflow.core.errors import EXIT_CONCURRENT, EXIT_CONFIG, EXIT_RUNTIME, FtwError
+from ftflow.core.platform_ops import lock_fd
 
 LOCK_DIR = "state/locks"
 CONCURRENT_EXIT = EXIT_CONCURRENT
@@ -83,18 +83,28 @@ class ResourceLock:
             self._acquire_one(base / f"{canonical}.lock", canonical, is_shared)
         return self
 
+    def _close_quietly(self, handle: int | None) -> None:
+        if handle is not None:
+            try:
+                os.close(handle)
+            except OSError:
+                pass
+
     def _acquire_one(self, path: Path, canonical: str, is_shared: bool) -> None:
         handle: int | None = None
-        flag = (fcntl.LOCK_SH if is_shared else fcntl.LOCK_EX) | fcntl.LOCK_NB
         try:
             handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
-            fcntl.flock(handle, flag)
+            lock_fd(handle, shared=is_shared)
+        except BlockingIOError as exc:
+            self._close_quietly(handle)
+            self.release()
+            raise FtwError(
+                f"资源被占用：{canonical}",
+                code=EXIT_CONCURRENT,
+                hint="同工程或同一 GPU 上已有任务在跑，先 stop 它或等它结束",
+            ) from exc
         except OSError as exc:
-            if handle is not None:
-                try:
-                    os.close(handle)
-                except OSError:
-                    pass
+            self._close_quietly(handle)
             self.release()
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 raise FtwError(

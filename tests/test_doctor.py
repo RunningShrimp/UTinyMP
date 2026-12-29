@@ -243,17 +243,11 @@ def test_active_jobs_catches_running_beyond_200_limit(
         doctor.apply_fixes(root, checks, options=doctor.FixOptions(yes=True))
     assert caught.value.code == EXIT_CONCURRENT
 
-    # 兼容 monkeypatch jobs.list_jobs 的 200 行回退分支
-    assert doctor.JOBS_SCAN_LIMIT == 200
-    seen_limits: list[int] = []
-
-    def _fake_list_jobs(_ws: Path, limit: int = 20) -> list[jobs.Job]:
-        seen_limits.append(limit)
-        return []
-
-    monkeypatch.setattr(jobs, "list_jobs", _fake_list_jobs)
+    # _running_jobs 直接委托 jobs.active_jobs，不再维护 _DEFAULT_LIST_JOBS 测试钩子
+    assert not hasattr(doctor, "_DEFAULT_LIST_JOBS")
+    assert [job.id for job in doctor._running_jobs(root)] == [running_id]
+    monkeypatch.setattr(jobs, "active_jobs", lambda _ws: [])
     assert doctor._running_jobs(root) == []
-    assert seen_limits == [200]
 
 
 def test_in_workspace_and_external_cache_root(
@@ -554,3 +548,17 @@ def test_doctor_runtime_plan_reports_cuda_too_old(
     assert plan_check.severity == "error"
     assert "10" in plan_check.detail
     assert "11.8" in plan_check.fix_cmd
+
+
+def test_apply_fixes_acquires_doctor_fix_lock(tmp_path: Path) -> None:
+    """apply_fixes 实际执行修复前须持有 doctor-fix 锁，锁冲突退码 17 且不落审计。"""
+    from ftflow.core import locks
+
+    root = _make_workspace_missing_dirs(tmp_path)
+    checks = doctor.run_checks(root)
+    with locks.acquire(root, (doctor.DOCTOR_FIX_LOCK,)):
+        with pytest.raises(FtwError) as caught:
+            doctor.apply_fixes(root, checks, options=doctor.FixOptions(yes=True))
+    assert caught.value.code == EXIT_CONCURRENT
+    assert not (root / "agent" / "audit" / "doctor.jsonl").exists()
+

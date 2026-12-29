@@ -453,3 +453,9 @@ def test_execute_scrubs_credentials_jobs_db_and_error_input_summary(tmp_path: Pa
         root / "state" / "jobs.db",
     ):
         assert secret.encode("utf-8") not in path.read_bytes(), path.name
+
+
+def test_locks_module_has_no_top_level_fcntl_import() -> None:
+    """locks.py 须经 platform_ops.lock_fd 加锁，自身不持有顶层 fcntl 绑定。"""
+    assert "fcntl" not in vars(locks)
+

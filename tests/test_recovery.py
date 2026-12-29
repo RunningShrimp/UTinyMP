@@ -421,7 +421,7 @@ def test_worker_heals_oom_inside_whitelist(
         project,
         runtime={"mode": "host", "restart": {"max": 1, "backoff_s": [0]}},
         training={
-            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
             "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
             "backend_options": {"cutoff_len": 1024},
         },
@@ -479,7 +479,7 @@ def test_worker_stops_for_approval_when_whitelist_exhausted(
         project,
         runtime={"mode": "host", "restart": {"max": 3, "backoff_s": [0]}},
         training={
-            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
             "hyperparameters": {
                 "batch_size": 1,
                 "grad_accum": recovery.MAX_GRAD_ACCUM,
