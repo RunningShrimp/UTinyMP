@@ -1040,13 +1040,15 @@ def test_playground_lock_names_and_blocker_match_shared_gpu_locks(
 
     _set_gpu(demo_dir, "0")
     assert routes_playground._playground_lock_names(demo_dir, "demo") == (
-        "project-demo",
+        "shared:project-demo",
+        "serve-demo",
         "shared:gpu-all",
         "gpu-0",
     )
     _set_gpu(demo_dir, "0,1")
     assert routes_playground._playground_lock_names(demo_dir, "demo") == (
-        "project-demo",
+        "shared:project-demo",
+        "serve-demo",
         "shared:gpu-all",
         "gpu-0",
         "gpu-1",

@@ -26,11 +26,13 @@ from ftflow.api.common import (
     project_dir,
     relative_loc,
     scrub_obj,
+    target_failure,
 )
 from ftflow.core import export, jobs, llama_cpp, model_export, paths, sweep, verify
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.export import EXIT_EXPORT
 from ftflow.core.spec import load_project
+from ftflow.deploy import remote_export
 from ftflow.supervisor import service
 
 EXPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -67,7 +69,25 @@ class ModelExportRequest(BaseModel):
     quant: Literal["q4_k_m", "q8_0", "f16"] = "q4_k_m"
     ollama_name: str = Field(default="", max_length=128)
     register_ollama: bool = Field(default=False, alias="register")
+    target: str = Field(default="", max_length=64)
     dry_run: bool = False
+
+
+class RemoteCleanupRequest(BaseModel):
+    """远端导出工作目录清理请求（R4 审批门：confirm=true）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    confirm: bool = False
+
+
+class RemoteCollectRequest(BaseModel):
+    """远端导出产物回收请求（target/export_id 可省，缺省读本地 remote.json）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: str = Field(default="", max_length=64)
+    export_id: str = Field(default="", max_length=128)
 
 
 class VerifyRequest(BaseModel):
@@ -114,6 +134,21 @@ def _validate_rel_filename(raw: str) -> str:
     if not parts:
         raise HTTPException(status_code=400, detail="非法的文件路径")
     return "/".join(parts)
+
+
+def _read_sidecar_state(export_dir: Path, proj_dir: Path) -> dict[str, Any]:
+    state_path = export_dir / remote_export.REMOTE_EXPORT_STATE_FILENAME
+    try:
+        resolved = paths.assert_no_symlink_chain(state_path, proj_dir)
+    except FtwError:
+        return {}
+    if not resolved.is_file():
+        return {}
+    try:
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _read_manifest_json(export_dir: Path, proj_dir: Path) -> dict[str, Any] | None:
@@ -173,6 +208,14 @@ def _export_entry(
         if fmt == "ollama"
         else None
     )
+    state = _read_sidecar_state(export_dir, proj_dir)
+    remote_target = state.get("remote_target") or manifest.get("remote_target") or None
+    remote_job_id = state.get("remote_job_id") or manifest.get("remote_job_id") or None
+    remote_cleaned = bool(
+        state["remote_cleaned"]
+        if "remote_cleaned" in state
+        else manifest.get("remote_cleaned", False)
+    )
     return {
         "export_id": export_dir.name,
         "base_model": manifest.get("base_model"),
@@ -187,6 +230,9 @@ def _export_entry(
         "created_at": manifest.get("created_at"),
         "local_path": relative_loc(root, str(export_dir)),
         "ollama_command": ollama_cmd,
+        "remote_target": remote_target,
+        "remote_job_id": remote_job_id,
+        "remote_cleaned": remote_cleaned,
         "files": _safe_manifest_files(manifest.get("files")),
     }
 
@@ -420,9 +466,158 @@ def _dispatch_model_export(
     )
 
 
+def _remote_export_options(payload: ModelExportRequest) -> remote_export.RemoteExportOptions:
+    return remote_export.RemoteExportOptions(
+        fmt=payload.format,
+        adapter=payload.adapter,
+        quant=payload.quant,
+        ollama_name=payload.ollama_name,
+        register=payload.register_ollama,
+        dry_run=payload.dry_run,
+    )
+
+
+def _dispatch_remote_model_export(
+    root: Path,
+    name: str,
+    payload: ModelExportRequest,
+    target_alias: str,
+    request: Request,
+) -> JSONResponse:
+    key = idempotency_key(request)
+    scope = f"model_export:{name}"
+    fp = jobs.request_fingerprint(payload.model_dump(by_alias=True))
+    found, bound_job_id = idempotent_lookup(root, scope, key, fingerprint=fp)
+    if found and bound_job_id is not None:
+        return JSONResponse(
+            status_code=200,
+            content={"job": job_payload(root, name, bound_job_id), "replayed": True},
+        )
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fp):
+        return problem_response(request, 409, "同一 Idempotency-Key 的导出请求正在处理，稍后重试")
+    try:
+        opts = _remote_export_options(payload)
+        job, preview = remote_export.dispatch_remote_export(root, name, target_alias, opts)
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return target_failure(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, job.id)
+    body = {
+        "job": job.to_dict(),
+        "replayed": False,
+        "command": preview["cli"],
+        "export_id": preview["export_id"],
+        "output_dir": preview["output_dir"],
+        "template": preview["template"],
+        "template_warning": preview.get("template_warning"),
+        "cli": preview["cli"],
+        "target": preview["target"],
+    }
+    return JSONResponse(status_code=202, content=scrub_obj(root, body))
+
+
+def _replay_json_response(
+    root: Path, bound: str, fallback: dict[str, Any]
+) -> JSONResponse:
+    try:
+        cached = json.loads(bound)
+    except json.JSONDecodeError:
+        cached = fallback
+    if not isinstance(cached, dict):
+        cached = fallback
+    return JSONResponse(status_code=200, content=scrub_obj(root, {**cached, "replayed": True}))
+
+
+def _handle_remote_collect(
+    root: Path,
+    name: str,
+    job_id: str,
+    payload: RemoteCollectRequest,
+    request: Request,
+) -> JSONResponse:
+    key = idempotency_key(request)
+    scope = f"model_export:{name}"
+    fp = jobs.request_fingerprint(
+        {"action": "remote-collect", "job_id": job_id, **payload.model_dump()}
+    )
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fp)
+    if found and bound is not None:
+        return _replay_json_response(root, bound, {"ok": True, "remote_job_id": job_id})
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fp):
+        return problem_response(request, 409, "同一 Idempotency-Key 的回收请求正在处理，稍后重试")
+    try:
+        default_alias, default_export_id = remote_export.resolve_collect_defaults(
+            root, name, job_id
+        )
+        target_alias = payload.target.strip() or default_alias
+        export_id = payload.export_id.strip() or default_export_id
+        if not target_alias or not export_id:
+            raise FtwError(
+                f"缺少回收目标或 export_id：{job_id}",
+                code=EXIT_CONFIG,
+                hint="请传入 target/export_id，或确认本地 remote.json 存在",
+            )
+        result = remote_export.collect_remote_export(root, name, job_id, target_alias, export_id)
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return target_failure(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, json.dumps(result, ensure_ascii=False))
+    return JSONResponse(status_code=200, content=scrub_obj(root, {**result, "replayed": False}))
+
+
+def _handle_remote_cleanup(
+    root: Path,
+    name: str,
+    export_id: str,
+    payload: RemoteCleanupRequest,
+    request: Request,
+) -> JSONResponse:
+    key = idempotency_key(request)
+    scope = f"model_export:{name}"
+    fp = jobs.request_fingerprint(
+        {"action": "remote-cleanup", "export_id": export_id, **payload.model_dump()}
+    )
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fp)
+    if found and bound is not None:
+        return _replay_json_response(
+            root, bound, {"ok": True, "export_id": export_id, "cleaned": True}
+        )
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fp):
+        return problem_response(request, 409, "同一 Idempotency-Key 的清理请求正在处理，稍后重试")
+    try:
+        result = remote_export.cleanup_remote_export(
+            root, name, export_id, confirm=payload.confirm
+        )
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return target_failure(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, json.dumps(result, ensure_ascii=False))
+    return JSONResponse(status_code=200, content=scrub_obj(root, result))
+
+
 def _handle_model_export_post(
     root: Path, name: str, payload: ModelExportRequest, request: Request
 ) -> JSONResponse:
+    target_alias = payload.target.strip()
+    if target_alias:
+        if payload.dry_run:
+            try:
+                preview = remote_export.preview_remote_export(
+                    root, name, target_alias, _remote_export_options(payload)
+                )
+            except FtwError as exc:
+                return target_failure(root, request, exc)
+            return JSONResponse(status_code=200, content=scrub_obj(root, preview))
+        return _dispatch_remote_model_export(root, name, payload, target_alias, request)
     opts = model_export.ExportOptions(
         fmt=payload.format,
         adapter=payload.adapter,
@@ -489,6 +684,40 @@ def _register_model_export_routes(router: APIRouter, ctx: AppContext) -> None:
             media_type="application/octet-stream",
             headers=_attachment_headers(target.name),
         )
+
+    _register_remote_export_routes(router, ctx)
+
+
+def _register_remote_export_routes(router: APIRouter, ctx: AppContext) -> None:
+    @router.post(f"{API_PREFIX}/projects/{{name}}/model/exports/{{job_id}}/collect")
+    def collect_remote_model_export(
+        name: str,
+        job_id: str,
+        request: Request,
+        payload: RemoteCollectRequest | None = None,
+    ) -> JSONResponse:
+        try:
+            _safe_proj_dir(ctx.root, name)
+            safe_job_id = remote_export.validate_job_id(job_id)
+        except FtwError as exc:
+            return target_failure(ctx.root, request, exc)
+        return _handle_remote_collect(
+            ctx.root, name, safe_job_id, payload or RemoteCollectRequest(), request
+        )
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/model/exports/{{export_id}}/remote-cleanup")
+    def cleanup_remote_model_export(
+        name: str,
+        export_id: str,
+        payload: RemoteCleanupRequest,
+        request: Request,
+    ) -> JSONResponse:
+        try:
+            _safe_proj_dir(ctx.root, name)
+            safe_id = _validate_export_id(export_id)
+        except FtwError as exc:
+            return target_failure(ctx.root, request, exc)
+        return _handle_remote_cleanup(ctx.root, name, safe_id, payload, request)
 
 
 def _register_verify_archive_routes(router: APIRouter, ctx: AppContext) -> None:

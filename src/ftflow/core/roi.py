@@ -28,6 +28,8 @@ DAYS_PER_MONTH = Decimal("30")
 MONTHS_PER_YEAR = Decimal("12")
 MONEY_QUANT = Decimal("0.01")
 DAYS_QUANT = Decimal("0.1")
+# 限制金额上限防止超大有限 Decimal 在 quantize() 时触发 InvalidOperation。
+MAX_MONEY_AMOUNT = Decimal("1000000000")
 
 # 2026 年参考估算单价（单位：每百万 token）；仅作缺省估算，不代表供应商实时报价。
 DEFAULT_API_PRICES: dict[tuple[Currency, ApiPreset], tuple[Decimal, Decimal]] = {
@@ -75,11 +77,19 @@ class RoiInput(BaseModel):
     avg_output_tokens: int = Field(ge=1, le=1_000_000)
     currency: Currency = "CNY"
     api_preset: ApiPreset = "default"
-    api_input_per_1m: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
-    api_output_per_1m: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+    api_input_per_1m: Decimal | None = Field(
+        default=None, ge=0, le=MAX_MONEY_AMOUNT, allow_inf_nan=False
+    )
+    api_output_per_1m: Decimal | None = Field(
+        default=None, ge=0, le=MAX_MONEY_AMOUNT, allow_inf_nan=False
+    )
     deploy_mode: DeployMode = "local_ollama"
-    monthly_infra_cost: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
-    one_time_train_cost: Decimal = Field(default=Decimal("0"), ge=0, allow_inf_nan=False)
+    monthly_infra_cost: Decimal | None = Field(
+        default=None, ge=0, le=MAX_MONEY_AMOUNT, allow_inf_nan=False
+    )
+    one_time_train_cost: Decimal = Field(
+        default=Decimal("0"), ge=0, le=MAX_MONEY_AMOUNT, allow_inf_nan=False
+    )
     task_type: TaskType = "distill_small_model"
 
     @field_validator(
@@ -153,23 +163,30 @@ def _compute_payback_days(monthly_savings: Decimal, one_time_train_cost: Decimal
     return _round_days((one_time_train_cost * DAYS_PER_MONTH) / monthly_savings)
 
 
+def _cost_notes(payload: RoiInput) -> list[str]:
+    used_default_price = payload.api_input_per_1m is None or payload.api_output_per_1m is None
+    notes = [
+        "单价含内置参考估算值（2026 口径），正式立项请以实际账单或供应商报价覆盖。"
+        if used_default_price
+        else "已使用自定义 API 单价进行精确测算。"
+    ]
+    if payload.monthly_infra_cost is None:
+        notes.append("自建月度固定成本仍使用 2026 参考估算值，正式立项请以实际部署成本覆盖。")
+    return notes
+
+
 def _build_decision(
     payload: RoiInput,
     monthly_savings: Decimal,
     payback_days: Decimal | None,
 ) -> tuple[RecommendationType, list[str], str]:
     currency = payload.currency
-    used_default_price = payload.api_input_per_1m is None or payload.api_output_per_1m is None
-    price_note = (
-        "单价含内置参考估算值（2026 口径），正式立项请以实际账单或供应商报价覆盖。"
-        if used_default_price
-        else "已使用自定义 API 单价进行精确测算。"
-    )
+    cost_notes = _cost_notes(payload)
     if payload.task_type == "dynamic_knowledge_qa":
         reasons = [
             _TASK_REASON_TEXT[payload.task_type],
             f"即使按成本测算月度净差额为 {monthly_savings} {currency}，仍应优先验证知识检索方案。",
-            price_note,
+            *cost_notes,
         ]
         baseline = (
             "先搭建上下文工程（Context Engineering）+ RAG 基线"
@@ -182,7 +199,7 @@ def _build_decision(
             f"当前月度自建成本不低于 API 支出（月度净节省 {monthly_savings} {currency}），"
             "单纯靠调用成本无法回本。",
             "若无严格离线隐私合规或硬性延迟 SLA 要求，过早微调会增加维护与升级负担。",
-            price_note,
+            *cost_notes,
         ]
         baseline = (
             "暂缓微调，保留 API + 提示词/缓存优化基线；"
@@ -194,7 +211,7 @@ def _build_decision(
     reasons = [
         _TASK_REASON_TEXT[payload.task_type],
         f"按当前用量月均节省 {monthly_savings} {currency}，{payback_text}。",
-        price_note,
+        *cost_notes,
     ]
     baseline = (
         "先固定小型只读评测集并记录基座提示词基线分，再用低成本 LoRA/QLoRA 实验对比准确率、"

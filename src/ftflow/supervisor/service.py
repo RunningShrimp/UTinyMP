@@ -25,6 +25,7 @@ from typing import Any
 from ftflow.adapters import container
 from ftflow.core import chat, jobs, locks, runner
 from ftflow.core.errors import EXIT_INTERNAL, FtwError
+from ftflow.deploy import remote_playground
 
 PID_DIR = "state/jobs"
 HEARTBEAT_DIR = "state/heartbeat"
@@ -511,6 +512,17 @@ def _sweep_stale_pids(root: Path, active_ids: set[str]) -> None:
             path.unlink(missing_ok=True)
 
 
+def _is_remote_playground_job(root: Path, job: jobs.Job) -> bool:
+    """远端 GPU Playground 仍使用 serve.http，靠元数据文件区分以免被本地 reap 误判死亡。"""
+    if job.kind != runner.KIND_SERVE:
+        return False
+    try:
+        return remote_playground.read_remote_meta(root, job.id) is not None
+    except FtwError:
+        # 元数据路径异常（如符号链接）时保守跳过，避免单条异常阻断全局 reap 或误杀。
+        return True
+
+
 def reap(root: Path) -> list[jobs.Job]:
     """把「进程已消失但仍是 running」的任务标 failed；顺带清理已结束任务的 pid 文件。
 
@@ -522,7 +534,7 @@ def reap(root: Path) -> list[jobs.Job]:
     active_ids = {job.id for job in active}
     reaped: list[jobs.Job] = []
     for job in active:
-        if job.status != "running" or is_remote_job(job):
+        if job.status != "running" or is_remote_job(job) or _is_remote_playground_job(root, job):
             # lost 或远端任务本地无 pid 文件属设计：reap 不越权（R1 同理）。
             continue
         finished = _reap_one(root, job)

@@ -188,14 +188,15 @@ def _tracking_recipe_lines(tracking: TrackingSpec) -> list[str]:
     if tracking.provider == "swanlab":
         lines = ["use_swanlab: true"]
         if tracking.project:
-            lines.append(f"swanlab_project: {_scalar(tracking.project)}")
+            # 始终加双引号，避免 "123"/"1.0"/"true"/"null" 被 YAML 解析成非字符串。
+            lines.append(f"swanlab_project: {json.dumps(tracking.project, ensure_ascii=False)}")
         if tracking.mode == "local":
             lines.append("swanlab_mode: local")
         return lines
     if tracking.provider == "trackio":
         lines = ["report_to: trackio"]
         if tracking.project:
-            lines.append(f"run_name: {_scalar(tracking.project)}")
+            lines.append(f"run_name: {json.dumps(tracking.project, ensure_ascii=False)}")
         return lines
     if tracking.provider == "mlflow":
         return ["report_to: mlflow"]
@@ -204,13 +205,52 @@ def _tracking_recipe_lines(tracking: TrackingSpec) -> list[str]:
     return []
 
 
+def _recipe_extra_lines(
+    project: Project, step: TrainingStep, finetuning_type: str, quantization_bit: int | None
+) -> list[str]:
+    """拼装量化、精度、LoRA、效率开关、调度器与追踪的配方附加行。"""
+    hyper, options = project.training.hyperparameters, project.training.backend_options
+    efficiency = project.training.efficiency
+    extra: list[str] = []
+    if quantization_bit is not None:
+        extra.append(f"quantization_bit: {quantization_bit}")
+    if step.precision in ("bf16", "fp16"):
+        extra.append(f"{step.precision}: true")
+    if finetuning_type == "lora":
+        # 远端真机实测（2026-11-16 gpu198）：参数名是 lora_target，lora_target_modules
+        # 会被 HfArgumentParser 拒收（exit 9）；`all` 表示全部线性层。
+        mods = step.lora.target_modules
+        target = "all" if mods == "all_linear" else ", ".join(TARGET_MODULES[mods])
+        extra.extend([
+            f"lora_rank: {step.lora.rank}",
+            f"lora_alpha: {step.lora.alpha}",
+            f"lora_target: {target}",
+        ])
+    if efficiency.liger:
+        extra.append("enable_liger_kernel: true")
+    if efficiency.flash_attn:
+        extra.append("flash_attn: fa2")
+    if efficiency.packing:
+        extra.extend(["packing: true", "neat_packing: true"])
+    if efficiency.offload_optimizer and finetuning_type == "full":
+        extra.append("optim: adamw_8bit")
+    if "max_steps" in options:
+        extra.append(f"max_steps: {int(options['max_steps'])}")
+    if hyper.get("scheduler") is not None:
+        extra.append(f"lr_scheduler_type: {_scalar(str(hyper['scheduler']))}")
+    if hyper.get("warmup_ratio") is not None:
+        extra.append(f"warmup_ratio: {_scalar(float(hyper['warmup_ratio']))}")
+    extra.extend(_tracking_recipe_lines(project.training.tracking))
+    return extra
+
+
 def _recipe_values(project: Project) -> dict[str, str]:
     """把 Spec 的超参与引擎配置翻成配方模板的占位符值。
 
     引擎私有参数从 backend_options 取；配方结构在模板里，参数在这里，两者不重叠。
     11a 选型字段（03-selector §4）也在这里进配方：
     - precision → bf16/fp16 二选一互斥；None = 引擎默认，不写；
-    - lora.rank/alpha/target_modules → lora_rank/lora_alpha/lora_target_modules
+    - lora.rank/alpha/target_modules → lora_rank/lora_alpha/lora_target
       （仅 finetuning_type=lora 时有效，全参不挂 adapter）；
     - efficiency → true 才进配方，false/None = 引擎默认；adamw_8bit 仅全参
       （LoRA 的优化器状态不在基座权重上，8bit 化无意义）；
@@ -222,40 +262,7 @@ def _recipe_values(project: Project) -> dict[str, str]:
     hyper = project.training.hyperparameters
     options = project.training.backend_options
     finetuning_type, quantization_bit = recipe_method(step.method)
-    extra: list[str] = []
-    if quantization_bit is not None:
-        extra.append(f"quantization_bit: {quantization_bit}")
-    if step.precision == "bf16":
-        extra.append("bf16: true")
-    elif step.precision == "fp16":
-        extra.append("fp16: true")
-    if finetuning_type == "lora":
-        extra.append(f"lora_rank: {step.lora.rank}")
-        extra.append(f"lora_alpha: {step.lora.alpha}")
-        # LLaMA-Factory 的参数名是 lora_target（逗号分隔字符串）；`all` 关键字
-        # 就是「全部线性层」语义（远端真机实测：lora_target_modules 会被
-        # HfArgumentParser 拒收，exit 9——2026-11-16 gpu198 实测）。
-        if step.lora.target_modules == "all_linear":
-            extra.append("lora_target: all")
-        else:
-            extra.append(f"lora_target: {', '.join(TARGET_MODULES[step.lora.target_modules])}")
-    efficiency = project.training.efficiency
-    if efficiency.liger:
-        extra.append("enable_liger_kernel: true")
-    if efficiency.flash_attn:
-        extra.append("flash_attn: fa2")
-    if efficiency.packing:
-        extra.append("packing: true")
-        extra.append("neat_packing: true")
-    if efficiency.offload_optimizer and finetuning_type == "full":
-        extra.append("optim: adamw_8bit")
-    if "max_steps" in options:
-        extra.append(f"max_steps: {int(options['max_steps'])}")
-    if "scheduler" in hyper and hyper["scheduler"] is not None:
-        extra.append(f"lr_scheduler_type: {_scalar(str(hyper['scheduler']))}")
-    if "warmup_ratio" in hyper and hyper["warmup_ratio"] is not None:
-        extra.append(f"warmup_ratio: {_scalar(float(hyper['warmup_ratio']))}")
-    extra.extend(_tracking_recipe_lines(project.training.tracking))
+    extra = _recipe_extra_lines(project, step, finetuning_type, quantization_bit)
     return {
         "RECIPE_MODEL": _scalar(project.model.id),
         "RECIPE_STAGE": _scalar(step.task),

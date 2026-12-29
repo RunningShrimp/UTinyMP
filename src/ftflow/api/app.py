@@ -107,7 +107,7 @@ from ftflow.api.routes_targets import (
 )
 from ftflow.core import chat, hardware, importer, jobs, logs, pipelines, runner
 from ftflow.core.errors import EXIT_INTERNAL, EXIT_QUALITY_GATE, FtwError
-from ftflow.deploy import dispatch, orchestrate, remote
+from ftflow.deploy import dispatch, orchestrate, remote, remote_playground
 from ftflow.supervisor import daemon, service
 
 __all__ = [
@@ -298,7 +298,10 @@ def _stop_active_local_serve_jobs(root: Path) -> None:
     for job in jobs.active_jobs(root):
         if job.kind == runner.KIND_SERVE and not service.is_remote_job(job):
             with suppress(Exception):
-                service.stop_job(root, job.id)
+                if remote_playground.read_remote_meta(root, job.id) is not None:
+                    remote_playground.stop_remote_playground(root, job.id)
+                else:
+                    service.stop_job(root, job.id)
 
 
 def _pipeline_lifespan(root: Path, executors: planner.Executors) -> Any:

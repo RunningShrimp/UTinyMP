@@ -2,7 +2,7 @@ import { Fragment } from "react";
 import { AutoPipelineBar } from "../components/AutoPipelineBar";
 import { ExportDeployPanel } from "../components/ExportDeployPanel";
 import { JobMonitorSection } from "../components/JobMonitorSection";
-import type { Job } from "../lib/api";
+import type { Job, Target } from "../lib/api";
 import { jobStatusLabel } from "../lib/domain_ui";
 import {
   ACTION_LABELS,
@@ -312,6 +312,7 @@ export type ExportStepCardProps = {
   projectName: string;
   token: string;
   simpleMode: boolean;
+  targets?: Target[];
   onExportJobStarted: (job: Job) => void;
   onOpenLog: (jobId: string) => void;
   onAuthError: (caught: unknown) => void;
@@ -321,6 +322,7 @@ export function ExportStepCard({
   projectName,
   token,
   simpleMode,
+  targets = [],
   onExportJobStarted,
   onOpenLog,
   onAuthError,
@@ -330,6 +332,7 @@ export function ExportStepCard({
       name={projectName}
       token={token}
       simpleMode={simpleMode}
+      targets={targets}
       onExportJobStarted={onExportJobStarted}
       onOpenLog={onOpenLog}
       onAuthError={onAuthError}

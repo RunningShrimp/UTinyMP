@@ -9,6 +9,7 @@ import {
   postJson,
   postJsonWithoutIdempotency,
   readArray,
+  readFinite,
   readNumber,
   readObject,
   readString,
@@ -53,6 +54,7 @@ export async function runEvaluation(
 export type StartPlaygroundOptions = {
   adapter?: string;
   idle_timeout_s?: number;
+  target?: string;
 };
 
 export type StartPlaygroundResult = {
@@ -64,6 +66,8 @@ export type StartPlaygroundResult = {
   idle_timeout_s: number;
   replayed: boolean;
   cli: string;
+  target?: string | null;
+  remote_job_id?: string | null;
 };
 
 export type PlaygroundStatus = {
@@ -79,6 +83,8 @@ export type PlaygroundStatus = {
   endpoint_url?: string | null;
   curl_snippet?: string | null;
   python_snippet?: string | null;
+  target?: string | null;
+  remote_job_id?: string | null;
 };
 
 export type PlaygroundComparePayload = {
@@ -130,6 +136,8 @@ export async function startPlayground(
   const payload: Record<string, unknown> = {};
   if (options?.adapter) payload.adapter = options.adapter;
   if (options?.idle_timeout_s !== undefined) payload.idle_timeout_s = options.idle_timeout_s;
+  const target = options?.target?.trim();
+  if (target) payload.target = target;
   const body = await postJson(
     `/projects/${encodeURIComponent(name)}/playground/start`,
     token,
@@ -148,6 +156,8 @@ export async function startPlayground(
     idle_timeout_s: readNumber(obj, "idle_timeout_s") ?? 0,
     replayed: obj.replayed === true,
     cli: readString(obj, "cli") ?? "",
+    ...("target" in obj ? { target: readString(obj, "target") } : {}),
+    ...("remote_job_id" in obj ? { remote_job_id: readString(obj, "remote_job_id") } : {}),
   };
 }
 
@@ -172,6 +182,8 @@ export async function getPlaygroundStatus(
     ...("endpoint_url" in obj ? { endpoint_url: readString(obj, "endpoint_url") } : {}),
     ...("curl_snippet" in obj ? { curl_snippet: readString(obj, "curl_snippet") } : {}),
     ...("python_snippet" in obj ? { python_snippet: readString(obj, "python_snippet") } : {}),
+    ...("target" in obj ? { target: readString(obj, "target") } : {}),
+    ...("remote_job_id" in obj ? { remote_job_id: readString(obj, "remote_job_id") } : {}),
   };
 }
 
@@ -281,11 +293,15 @@ export type EvaluationJudgeReport = {
   base_url: string;
   model: string;
   blind: boolean;
+  dual_order?: boolean;
   seed: number;
   requested_samples: number;
   judged_count: number;
   failed_count: number;
   wins: EvaluationJudgeWins;
+  position_consistency_rate?: number | null;
+  inconsistent_count?: number;
+  self_preference_warning?: string | null;
   stopped_reason: string | null;
   created_at: string;
   results: EvaluationJudgeSampleResult[];
@@ -389,11 +405,21 @@ export function parseEvaluationJudgeReport(value: unknown): EvaluationJudgeRepor
     base_url: readString(obj, "base_url") ?? "",
     model: readString(obj, "model") ?? "",
     blind: obj.blind === true,
+    ...("dual_order" in obj ? { dual_order: obj.dual_order === true } : {}),
     seed: readNumber(obj, "seed") ?? 0,
     requested_samples: readNumber(obj, "requested_samples") ?? 0,
     judged_count: readNumber(obj, "judged_count") ?? 0,
     failed_count: readNumber(obj, "failed_count") ?? 0,
     wins: parseJudgeWins(obj.wins),
+    ...("position_consistency_rate" in obj
+      ? { position_consistency_rate: readFinite(obj, "position_consistency_rate") }
+      : {}),
+    ...("inconsistent_count" in obj
+      ? { inconsistent_count: readFinite(obj, "inconsistent_count") ?? 0 }
+      : {}),
+    ...("self_preference_warning" in obj
+      ? { self_preference_warning: readString(obj, "self_preference_warning") }
+      : {}),
     stopped_reason: readString(obj, "stopped_reason"),
     created_at: readString(obj, "created_at") ?? "",
     results: readArray(obj, "results")
@@ -444,6 +470,7 @@ export async function fetchAdapters(name: string, token: string): Promise<Adapte
 export type EvalJudgeOptions = {
   max_samples?: number;
   blind?: boolean;
+  dualOrder?: boolean;
 };
 
 export type EvalJudgePlan = {
@@ -457,6 +484,8 @@ export type EvalJudgePlan = {
   sample_count: number;
   max_samples: number;
   blind: boolean;
+  dual_order?: boolean;
+  estimated_calls?: number;
   estimated_input_tokens: number;
   estimated_output_tokens: number;
   estimated_total_tokens: number;
@@ -469,10 +498,14 @@ export type EvalJudgeRunResult = {
   provider: string;
   model: string;
   blind: boolean;
+  dual_order?: boolean;
   seed: number;
   judged_count: number;
   failed_count: number;
   wins: EvaluationJudgeWins;
+  position_consistency_rate?: number | null;
+  inconsistent_count?: number;
+  self_preference_warning?: string | null;
   stopped_reason: string | null;
   audit_ref: string;
   replayed: boolean;
@@ -488,6 +521,7 @@ export async function planEvalJudge(
   const payload: JsonObject = { dry_run: true };
   if (opts.max_samples !== undefined) payload.max_samples = opts.max_samples;
   if (opts.blind !== undefined) payload.blind = opts.blind;
+  if (opts.dualOrder !== undefined) payload.dual_order = opts.dualOrder;
   const body = await postJsonWithoutIdempotency(
     `/projects/${encodeURIComponent(name)}/eval/judge`,
     token,
@@ -506,6 +540,8 @@ export async function planEvalJudge(
     sample_count: readNumber(obj, "sample_count") ?? 0,
     max_samples: readNumber(obj, "max_samples") ?? 0,
     blind: obj.blind !== false,
+    ...("dual_order" in obj ? { dual_order: obj.dual_order === true } : {}),
+    ...("estimated_calls" in obj ? { estimated_calls: readFinite(obj, "estimated_calls") ?? 0 } : {}),
     estimated_input_tokens: readNumber(obj, "estimated_input_tokens") ?? 0,
     estimated_output_tokens: readNumber(obj, "estimated_output_tokens") ?? 0,
     estimated_total_tokens: readNumber(obj, "estimated_total_tokens") ?? 0,
@@ -523,6 +559,7 @@ export async function runEvalJudge(
   const payload: JsonObject = { dry_run: false, confirm: true };
   if (opts.max_samples !== undefined) payload.max_samples = opts.max_samples;
   if (opts.blind !== undefined) payload.blind = opts.blind;
+  if (opts.dualOrder !== undefined) payload.dual_order = opts.dualOrder;
   const body = await postJson(
     `/projects/${encodeURIComponent(name)}/eval/judge`,
     token,
@@ -537,10 +574,20 @@ export async function runEvalJudge(
     provider: readString(obj, "provider") ?? "",
     model: readString(obj, "model") ?? "",
     blind: obj.blind === true,
+    ...("dual_order" in obj ? { dual_order: obj.dual_order === true } : {}),
     seed: readNumber(obj, "seed") ?? 0,
     judged_count: readNumber(obj, "judged_count") ?? 0,
     failed_count: readNumber(obj, "failed_count") ?? 0,
     wins: parseJudgeWins(obj.wins),
+    ...("position_consistency_rate" in obj
+      ? { position_consistency_rate: readFinite(obj, "position_consistency_rate") }
+      : {}),
+    ...("inconsistent_count" in obj
+      ? { inconsistent_count: readFinite(obj, "inconsistent_count") ?? 0 }
+      : {}),
+    ...("self_preference_warning" in obj
+      ? { self_preference_warning: readString(obj, "self_preference_warning") }
+      : {}),
     stopped_reason: readString(obj, "stopped_reason"),
     audit_ref: readString(obj, "audit_ref") ?? "",
     replayed: obj.replayed === true,
@@ -558,13 +605,15 @@ export type PlaygroundBlockingJob = {
 };
 
 export type PlaygroundStartConflict = {
-  kind: "adapter_mismatch" | "blocking_job" | "conflict";
+  kind: "adapter_mismatch" | "target_mismatch" | "blocking_job" | "conflict";
   detail: string;
   hint: string | null;
   code: number | null;
   blocking_job: PlaygroundBlockingJob | null;
   current_adapter: string | null;
   requested_adapter: string | null;
+  current_target: string | null;
+  requested_target: string | null;
   job_id: string | null;
 };
 
@@ -580,16 +629,23 @@ function parseBlockingJob(value: unknown): PlaygroundBlockingJob | null {
   };
 }
 
-/** 解析 POST /playground/start 返回的 409 冲突载荷（R6 阻塞任务 / adapter 版本不一致）。 */
+/** 解析 POST /playground/start 返回的 409 冲突载荷（R6 阻塞任务 / target 或 adapter 不一致）。 */
 export function parsePlaygroundStartConflict(error: unknown): PlaygroundStartConflict | null {
   if (!(error instanceof ApiError) || error.status !== 409) return null;
   const extra = error.extra;
   const blockingJob = extra ? parseBlockingJob(extra.blocking_job) : null;
   const currentAdapter = extra ? readString(extra, "current_adapter") : null;
   const requestedAdapter = extra ? readString(extra, "requested_adapter") : null;
+  const currentTarget = extra ? readString(extra, "current_target") : null;
+  const requestedTarget = extra ? readString(extra, "requested_target") : null;
+  const hasTargetMismatch =
+    currentTarget !== null ||
+    requestedTarget !== null ||
+    (extra !== null && ("current_target" in extra || "requested_target" in extra));
   const jobId = extra ? readString(extra, "job_id") : null;
-  const kind: PlaygroundStartConflict["kind"] =
-    currentAdapter !== null || requestedAdapter !== null
+  const kind: PlaygroundStartConflict["kind"] = hasTargetMismatch
+    ? "target_mismatch"
+    : currentAdapter !== null || requestedAdapter !== null
       ? "adapter_mismatch"
       : blockingJob !== null || (extra !== null && "blocking_job" in extra)
         ? "blocking_job"
@@ -602,6 +658,8 @@ export function parsePlaygroundStartConflict(error: unknown): PlaygroundStartCon
     blocking_job: blockingJob,
     current_adapter: currentAdapter,
     requested_adapter: requestedAdapter,
+    current_target: currentTarget,
+    requested_target: requestedTarget,
     job_id: jobId,
   };
 }

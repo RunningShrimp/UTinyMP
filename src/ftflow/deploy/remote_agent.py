@@ -23,6 +23,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,7 @@ import ftflow
 STATE_FILE = "agent.json"
 TOKEN_FILE = "agent.token"
 JOBS_DIR = "jobs"
+RUNS_DIR = "runs"
 LOCKS_DIR = "locks"
 GPU_LOCK_FILE = "gpu.lock"
 GPU_OWNER_FILE = "gpu.owner"
@@ -46,6 +48,7 @@ VRAM_FILE_NAME = "vram.json"
 VRAM_SAMPLES_FILE_NAME = "vram_samples.jsonl"
 VRAM_JSON_MAX_BYTES = 65_536
 GPU_BUSY_EXIT_CODE = 17
+CLEANUP_MAX_PATHS = 200
 # 日志尾巴上限：控制面只带最后一段回来，本地留个现场就够。
 LOG_TAIL_LIMIT = 200_000
 # POST 请求体上限：防止恶意或异常请求耗尽内存（SEC-04）。
@@ -88,6 +91,10 @@ class GpuBusyError(RuntimeError):
     def __init__(self, message: str, blocking_job_id: str = "") -> None:
         super().__init__(message)
         self.blocking_job_id = blocking_job_id
+
+
+class JobBusyError(RuntimeError):
+    """任务仍在运行，拒绝执行破坏性清理（R1，对应退出码 17 / HTTP 409）。"""
 
 
 def _now() -> str:
@@ -1363,6 +1370,117 @@ def _manifest_row(path: Path, workdir: Path) -> dict[str, Any]:
     }
 
 
+def _is_job_busy_locked(job: dict[str, Any], job_id: str) -> bool:
+    """在持有 _STATE_LOCK 时判定任务是否仍活跃（R1：在跑任务拒绝清理）。"""
+    if job_id in _JOB_LOCK_FDS:
+        return True
+    proc = _PROCS.get(job_id)
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                return True
+        except Exception:
+            return True
+    if job.get("status") == "running":
+        try:
+            pid = int(job.get("pid") or 0)
+        except (ValueError, TypeError):
+            return True
+        return _pid_alive(pid)
+    return False
+
+
+def _validate_cleanup_target(state_dir: Path, job_id: str, job: dict[str, Any]) -> Path:
+    """严格限域清理路径至 <state_dir.parent>/runs/<job_id>，拒绝软链与越界 workdir。"""
+    parent = state_dir.parent
+    if state_dir.is_symlink() or parent.is_symlink():
+        raise ValueError("agent 状态目录或其父目录不能是符号链接")
+    runs_dir = parent / RUNS_DIR
+    if runs_dir.is_symlink():
+        raise ValueError("runs 目录不能是符号链接")
+    candidate = runs_dir / job_id
+    if candidate.is_symlink():
+        raise ValueError("任务运行目录不能是符号链接")
+    runs_root = runs_dir.resolve()
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(runs_root) or resolved == runs_root:
+        raise ValueError(f"任务运行目录越界：{candidate}")
+    raw_workdir = str(job.get("workdir") or "").strip()
+    if raw_workdir:
+        wd_path = Path(raw_workdir).expanduser()
+        if ".." in wd_path.parts or wd_path.is_symlink():
+            raise ValueError(f"任务 workdir 非法或包含符号链接：{raw_workdir}")
+        try:
+            wd_resolved = wd_path.resolve()
+        except OSError as exc:
+            raise ValueError(f"任务 workdir 无法解析：{raw_workdir}") from exc
+        if wd_resolved != resolved:
+            raise ValueError(f"任务 workdir 与预期运行目录不匹配：{raw_workdir}")
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError(f"任务运行路径不是目录：{resolved}")
+    return resolved
+
+
+def _collect_cleanup_stats(
+    resolved: Path, max_paths: int = CLEANUP_MAX_PATHS
+) -> tuple[list[str], int]:
+    """不跟随符号链接遍历待清理目录，累计普通文件字节并收集有限相对路径。"""
+    removed_paths: list[str] = []
+    freed_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
+        current = Path(dirpath)
+        rel_dir = current.relative_to(resolved)
+        dirnames.sort()
+        for fname in sorted(filenames):
+            fpath = current / fname
+            rel = (rel_dir / fname).as_posix() if rel_dir.parts else fname
+            try:
+                st = fpath.lstat()
+                if stat.S_ISREG(st.st_mode):
+                    freed_bytes += st.st_size
+            except OSError:
+                pass
+            if len(removed_paths) < max_paths:
+                removed_paths.append(rel)
+    return removed_paths, freed_bytes
+
+
+def cleanup_job_artifacts(state_dir: Path, job_id: str) -> dict[str, Any]:
+    """清理已结束远端任务的运行目录（R1 活跃拒绝、严格 runs 限域、幂等）。"""
+    safe_id = _validate_job_id(job_id)
+    with _STATE_LOCK:
+        job = read_job(state_dir, safe_id)
+        if not job:
+            raise FileNotFoundError(f"job 不存在：{safe_id}")
+        if _is_job_busy_locked(job, safe_id):
+            raise JobBusyError(f"任务仍在运行，拒绝清理：{safe_id}")
+    resolved = _validate_cleanup_target(state_dir, safe_id, job)
+    if not resolved.exists():
+        removed_paths: list[str] = []
+        freed_bytes = 0
+        updates: dict[str, Any] = {
+            "cleaned": True,
+            "cleaned_at": job.get("cleaned_at") or _now(),
+            "cleaned_freed_bytes": int(job.get("cleaned_freed_bytes") or 0),
+        }
+    else:
+        removed_paths, freed_bytes = _collect_cleanup_stats(resolved)
+        shutil.rmtree(resolved)
+        updates = {
+            "cleaned": True,
+            "cleaned_at": _now(),
+            "cleaned_freed_bytes": freed_bytes,
+        }
+    _update_job_fields(state_dir, safe_id, updates)
+    return {
+        "ok": True,
+        "job_id": safe_id,
+        "cleaned": True,
+        "removed_paths": removed_paths,
+        "freed_bytes": freed_bytes,
+    }
+
+
 class _Server(ThreadingHTTPServer):
     """带状态目录与认证令牌的 HTTP 服务。"""
 
@@ -1497,6 +1615,31 @@ class _Handler(BaseHTTPRequestHandler):
             return None
         return payload
 
+    def _handle_job_post(self, state_dir: Path, parts: list[str]) -> None:
+        try:
+            job_id = _validate_job_id(parts[1])
+        except ValueError as exc:
+            self._send(400, {"error": str(exc)})
+            return
+        if parts[2] == "stop":
+            self._send(200, stop_job(state_dir, job_id))
+            return
+        if parts[2] == "cleanup":
+            try:
+                result = cleanup_job_artifacts(state_dir, job_id)
+            except FileNotFoundError as exc:
+                self._send(404, {"error": str(exc)})
+                return
+            except JobBusyError as exc:
+                self._send(409, {"error": str(exc), "code": GPU_BUSY_EXIT_CODE})
+                return
+            except (ValueError, OSError) as exc:
+                self._send(400, {"error": str(exc)})
+                return
+            self._send(200, result)
+            return
+        self._send(404, {"error": "not found"})
+
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         path = self.path.partition("?")[0]
         if not self._check_request(path):
@@ -1524,13 +1667,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(202, job)
             return
         parts = path.strip("/").split("/")
-        if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "stop":
-            try:
-                job_id = _validate_job_id(parts[1])
-            except ValueError as exc:
-                self._send(400, {"error": str(exc)})
-                return
-            self._send(200, stop_job(state_dir, job_id))
+        if len(parts) == 3 and parts[0] == "jobs":
+            self._handle_job_post(state_dir, parts)
             return
         self._send(404, {"error": "not found"})
 

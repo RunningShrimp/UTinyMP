@@ -115,7 +115,7 @@ def test_generator_zero_drift_when_tracking_none() -> None:
     [
         (
             {"provider": "swanlab", "project": "my-exp", "mode": "local"},
-            ["use_swanlab: true", "swanlab_project: my-exp", "swanlab_mode: local"],
+            ["use_swanlab: true", 'swanlab_project: "my-exp"', "swanlab_mode: local"],
         ),
         (
             {"provider": "swanlab", "mode": "local"},
@@ -123,11 +123,11 @@ def test_generator_zero_drift_when_tracking_none() -> None:
         ),
         (
             {"provider": "swanlab", "project": "cloud-exp", "mode": "cloud"},
-            ["use_swanlab: true", "swanlab_project: cloud-exp"],
+            ["use_swanlab: true", 'swanlab_project: "cloud-exp"'],
         ),
         (
             {"provider": "trackio", "project": "trk-1"},
-            ["report_to: trackio", "run_name: trk-1"],
+            ["report_to: trackio", 'run_name: "trk-1"'],
         ),
         (
             {"provider": "trackio"},

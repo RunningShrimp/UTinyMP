@@ -1076,6 +1076,7 @@ export function App() {
             spec={spec}
             token={token}
             isSimple={isSimple}
+            targets={targets}
             onBackToWorkspace={() => setView("workspace")}
             onStatusChange={handlePlaygroundStatusChange}
             onOpenLog={handleOpenLog}

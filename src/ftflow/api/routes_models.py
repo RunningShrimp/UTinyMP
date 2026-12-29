@@ -21,7 +21,7 @@ from ftflow.api.common import (
     scrub_obj,
     valid_project,
 )
-from ftflow.core import jobs, models, paths, runner
+from ftflow.core import jobs, models, paths, roi, runner
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.supervisor import service
 
@@ -197,5 +197,11 @@ def build_router(ctx: AppContext) -> APIRouter:
         request: Request,
     ) -> JSONResponse:
         return _dispatch_model_pull(ctx.root, name, payload, request)
+
+    @router.post(f"{API_PREFIX}/roi/estimate")
+    def estimate_roi(payload: roi.RoiInput) -> JSONResponse:
+        """只读 ROI 测算：纯函数返回成本对比与决策建议，不写磁盘或调用外部服务。"""
+        result = roi.estimate_roi(payload)
+        return JSONResponse(status_code=200, content=result.model_dump(mode="json"))
 
     return router

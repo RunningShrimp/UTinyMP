@@ -219,7 +219,14 @@ def deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
     by_code: dict[str, runner.Check] = {}
     for check in checks:
         by_code.setdefault(check.code, check)
-    for code in ("METHOD", "ENGINE", "ENGINE_MISMATCH", "NO_ENGINE", "NO_GPU"):
+    for code in (
+        "METHOD",
+        "ENGINE",
+        "ENGINE_MISMATCH",
+        "NO_ENGINE",
+        "NO_GPU",
+        "TEMPLATE_PREFLIGHT",
+    ):
         found = by_code.get(code)
         if found is None:
             continue

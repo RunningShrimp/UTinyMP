@@ -593,6 +593,7 @@ _EXACT_PROJECT_SCOPE_PREFIXES = (
     "collect:",
     "plan:create:",
     "data:search:",
+    "data:append:",
     "data:delete:",
     "data:dedupe:",
     "data:tutorial:",

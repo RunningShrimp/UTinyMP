@@ -116,6 +116,7 @@ class EvalJudgeRequest(BaseModel):
         le=eval_report.MAX_JUDGE_SAMPLES,
     )
     blind: bool = True
+    dual_order: bool = False
 
 
 class RunRequest(BaseModel):
@@ -839,10 +840,14 @@ def _judge_compact_ref(report: dict[str, Any], audit_ref: str) -> dict[str, Any]
         "provider": report["provider"],
         "model": report["model"],
         "blind": report["blind"],
+        "dual_order": report.get("dual_order", False),
         "seed": report["seed"],
         "judged_count": report["judged_count"],
         "failed_count": report["failed_count"],
         "wins": report["wins"],
+        "position_consistency_rate": report.get("position_consistency_rate"),
+        "inconsistent_count": report.get("inconsistent_count", 0),
+        "self_preference_warning": report.get("self_preference_warning"),
         "stopped_reason": report["stopped_reason"],
         "audit_ref": audit_ref,
     }
@@ -898,7 +903,10 @@ def _execute_eval_judge(
     paths.assert_no_symlink_chain(audit_path.parent, root)
     paths.assert_no_symlink_chain(audit_path, root)
     opts = eval_report.JudgeRunOptions(
-        confirm=req.confirm, max_samples=req.max_samples, blind=req.blind
+        confirm=req.confirm,
+        max_samples=req.max_samples,
+        blind=req.blind,
+        dual_order=req.dual_order,
     )
     report = eval_report.run_eval_judge(root, proj_path, opts=opts)
     audit_record = scrub_obj(
@@ -908,6 +916,7 @@ def _execute_eval_judge(
             "actor": "web",
             "max_samples": req.max_samples,
             "blind": req.blind,
+            "dual_order": req.dual_order,
             "provider": report["provider"],
             "model": report["model"],
             "status": report["status"],
@@ -1268,7 +1277,11 @@ def build_router(ctx: AppContext) -> APIRouter:
         if req.dry_run:
             try:
                 plan = eval_report.plan_eval_judge(
-                    root, proj_path, max_samples=req.max_samples, blind=req.blind
+                    root,
+                    proj_path,
+                    max_samples=req.max_samples,
+                    blind=req.blind,
+                    dual_order=req.dual_order,
                 )
             except FtwError as exc:
                 return ftw_problem_response(root, request, exc)

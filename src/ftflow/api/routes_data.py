@@ -146,6 +146,27 @@ class SampleEditRequest(BaseModel):
     rebuild: bool = True
 
 
+class DataMessageInput(BaseModel):
+    """单条对话消息输入（禁 extra 字段，角色限 system/user/assistant）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: Literal["system", "user", "assistant"]
+    content: str = Field(min_length=1, max_length=data_workbench.MAX_MESSAGE_CONTENT_CHARS)
+
+
+class DataSampleAppendRequest(BaseModel):
+    """追加单条对话样本请求体（Playground 反馈回流，禁 extra 字段）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    messages: list[DataMessageInput] = Field(
+        min_length=1, max_length=data_workbench.MAX_APPEND_MESSAGES
+    )
+    rebuild: bool = False
+    source_tag: Literal["playground", "manual", "trace"] = "playground"
+
+
 class SampleDeleteRequest(BaseModel):
     """批量删除样本（用 list[Any] 防止 Pydantic 把布尔值静默转成整数 1）。"""
 
@@ -1356,8 +1377,36 @@ def _register_workbench_read_routes(router: APIRouter, root: Path) -> None:
         return JSONResponse(status_code=200, content=scrub_obj(root, body))
 
 
+def _append_sample_response(
+    root: Path, name: str, payload: DataSampleAppendRequest, request: Request
+) -> JSONResponse:
+    _checked_project_dir(root, name)
+    scope = f"data:append:{name}"
+    payload_dict = payload.model_dump()
+    key, replay = _replay_or_claim_json(root, request, scope, payload_dict)
+    if replay is not None:
+        return replay
+    sample = data_workbench.SampleAppend(
+        messages=payload_dict["messages"],
+        actor="web",
+        rebuild=payload.rebuild,
+        source_tag=payload.source_tag,
+    )
+    try:
+        raw_body = scrub_obj(root, data_workbench.append_sample(root, name, sample))
+        body = {**raw_body, "replayed": False}
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return ftw_problem_response(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
+    return JSONResponse(status_code=201, content=body)
+
+
 def _register_workbench_write_routes(router: APIRouter, root: Path) -> None:
-    """挂载数据工作台写路由（全部持幂等键，异常释放认领并脱敏）。"""
+    """挂载数据工作台编辑/删除/去重写路由（全部持幂等键，异常释放认领并脱敏）。"""
 
     @router.patch(f"{API_PREFIX}/projects/{{name}}/data/samples/{{row_index}}")
     def edit_data_sample(
@@ -1410,5 +1459,11 @@ def _register_workbench_routes(router: APIRouter, root: Path) -> None:
     """挂载数据工作台读写路由（REQ-DATA-202, REQ-DATA-203 / ADR-0026）。"""
     _register_workbench_read_routes(router, root)
     _register_workbench_write_routes(router, root)
+
+    @router.post(f"{API_PREFIX}/projects/{{name}}/data/samples", status_code=201)
+    def append_data_sample(
+        name: str, payload: DataSampleAppendRequest, request: Request
+    ) -> JSONResponse:
+        return _append_sample_response(root, name, payload, request)
 
 
