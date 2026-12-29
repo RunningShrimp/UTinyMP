@@ -885,6 +885,48 @@
       "title": "Thinking",
       "type": "object"
     },
+    "TrackingSpec": {
+      "additionalProperties": false,
+      "description": "实验追踪透传配置：默认 none 保持生成配方零漂移。",
+      "properties": {
+        "provider": {
+          "default": "none",
+          "enum": [
+            "none",
+            "swanlab",
+            "trackio",
+            "mlflow",
+            "wandb"
+          ],
+          "title": "Provider",
+          "type": "string"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Project"
+        },
+        "mode": {
+          "default": "local",
+          "enum": [
+            "local",
+            "cloud"
+          ],
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "title": "TrackingSpec",
+      "type": "object"
+    },
     "TrainingSpec": {
       "additionalProperties": false,
       "properties": {
@@ -920,6 +962,9 @@
           ],
           "default": null,
           "title": "Target"
+        },
+        "tracking": {
+          "$ref": "#/$defs/TrackingSpec"
         }
       },
       "required": [

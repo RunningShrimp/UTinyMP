@@ -216,6 +216,14 @@ class TrainingStep(Strict):
     lora: LoraSpec = Field(default_factory=LoraSpec)
 
 
+class TrackingSpec(Strict):
+    """实验追踪透传配置：默认 none 保持生成配方零漂移。"""
+
+    provider: Literal["none", "swanlab", "trackio", "mlflow", "wandb"] = "none"
+    project: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    mode: Literal["local", "cloud"] = "local"
+
+
 class TrainingSpec(Strict):
     steps: list[TrainingStep] = Field(min_length=1)
     backend_options: dict[str, Any] = Field(default_factory=dict)
@@ -224,6 +232,7 @@ class TrainingSpec(Strict):
     # target 记选型依据的目标机 alias，None = 本机。
     efficiency: EfficiencySpec = Field(default_factory=EfficiencySpec)
     target: str | None = None
+    tracking: TrackingSpec = Field(default_factory=TrackingSpec)
 
 
 class JudgeSpec(Strict):

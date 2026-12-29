@@ -24,7 +24,7 @@ from typing import Any
 
 import yaml
 
-from ftflow.core import generator, jobs, locks, vram
+from ftflow.core import generator, jobs, locks, template_guard, vram
 from ftflow.core import settings as ws_settings
 from ftflow.core._runner_metrics import (
     ERROR_LOG_TAIL_CHARS,
@@ -193,6 +193,7 @@ __all__ = [
     "runtime_settings",
     "serve_argv",
     "subprocess",
+    "template_check",
     "timeout_for_kind",
     "timestamp",
     "write_credentials",
@@ -314,16 +315,34 @@ def _gpu_check(options: RunOptions) -> Check:
     )
 
 
-def preflight(project_dir: Path, options: RunOptions | None = None) -> list[Check]:
-    """起跑前预检：方法、引擎、GPU 三项（PRD US-RUN-004）。
+def template_check(project_dir: Path) -> Check:
+    """模板与特殊 token 体检：阻断 eos==pad 等致命问题，提醒级问题仅透出提示。"""
+    audit = template_guard.audit_project_template(project_dir)
+    if not audit.ok:
+        first = next(item for item in audit.findings if item.severity == "error")
+        return Check(code="TEMPLATE_PREFLIGHT", ok=False, message=first.message, hint=first.hint)
+    if audit.findings:
+        codes = ", ".join(item.code for item in audit.findings)
+        return Check(
+            code="TEMPLATE_PREFLIGHT",
+            ok=True,
+            message=f"模板检查通过（{len(audit.findings)} 条提醒：{codes}）",
+            hint=audit.findings[0].hint,
+        )
+    return Check(code="TEMPLATE_PREFLIGHT", ok=True, message="模板与特殊 token 检查通过", hint="")
 
-    顺序按「便宜且致命」排：先看方法与引擎，再看硬件。
+
+def preflight(project_dir: Path, options: RunOptions | None = None) -> list[Check]:
+    """起跑前预检：方法、引擎、GPU、模板与特殊 token 四项（PRD US-RUN-004）。
+
+    顺序按「便宜且致命」排：先看方法与引擎，再看硬件与模板。
     """
     opts = options or RunOptions()
     return [
         _method_check(project_dir, opts),
         _engine_check(project_dir),
         _gpu_check(opts),
+        template_check(project_dir),
     ]
 
 

@@ -58,6 +58,7 @@ from ftflow.core.selector import (
 from ftflow.core.spec import (
     SUPPORTED_TASKS,
     Project,
+    TrackingSpec,
     TrainingStep,
     load_project,
     patch_spec,
@@ -180,6 +181,29 @@ def recipe_method(method: str) -> tuple[str, int | None]:
     return "lora", None
 
 
+def _tracking_recipe_lines(tracking: TrackingSpec) -> list[str]:
+    """实验追踪配置 → 配方附加行；provider=none 返回空列表以保持旧工程零漂移。"""
+    if tracking.provider == "none":
+        return []
+    if tracking.provider == "swanlab":
+        lines = ["use_swanlab: true"]
+        if tracking.project:
+            lines.append(f"swanlab_project: {_scalar(tracking.project)}")
+        if tracking.mode == "local":
+            lines.append("swanlab_mode: local")
+        return lines
+    if tracking.provider == "trackio":
+        lines = ["report_to: trackio"]
+        if tracking.project:
+            lines.append(f"run_name: {_scalar(tracking.project)}")
+        return lines
+    if tracking.provider == "mlflow":
+        return ["report_to: mlflow"]
+    if tracking.provider == "wandb":
+        return ["report_to: wandb"]
+    return []
+
+
 def _recipe_values(project: Project) -> dict[str, str]:
     """把 Spec 的超参与引擎配置翻成配方模板的占位符值。
 
@@ -231,6 +255,7 @@ def _recipe_values(project: Project) -> dict[str, str]:
         extra.append(f"lr_scheduler_type: {_scalar(str(hyper['scheduler']))}")
     if "warmup_ratio" in hyper and hyper["warmup_ratio"] is not None:
         extra.append(f"warmup_ratio: {_scalar(float(hyper['warmup_ratio']))}")
+    extra.extend(_tracking_recipe_lines(project.training.tracking))
     return {
         "RECIPE_MODEL": _scalar(project.model.id),
         "RECIPE_STAGE": _scalar(step.task),

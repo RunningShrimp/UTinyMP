@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from ftflow.core import fs, llm_client, paths, settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_PREFLIGHT, FtwError
 
@@ -41,6 +43,7 @@ WINNER_VALUES = frozenset({"A", "B", "tie"})
 MIN_JUDGE_SCORE = 1.0
 MAX_JUDGE_SCORE = 5.0
 MAX_SEED = 2**31 - 1
+MAX_PROJECT_SPEC_BYTES = 2 * 1024 * 1024
 FILE_MODE = 0o644
 MAX_SAMPLES = 3
 MAX_LINES = 60
@@ -51,6 +54,19 @@ METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("loss", "损失值 (Loss)", "lower", "越低越好：衡量模型对标准答案的预测误差。"),
     ("ppl", "困惑度 (PPL)", "lower", "越低越好：反映模型生成标准答案时的不确定性。"),
     ("char_f1", "字符 F1", "higher", "越高越好：衡量模型回答与标准答案的字符重合度。"),
+)
+
+# 同家族自偏好偏差风险检测（arXiv 2410.21819）使用显式关键字匹配。
+# deepseek 必须排在 qwen/llama 之前，以对齐 model_export.py（覆盖 R1-Distill-*）。
+MODEL_FAMILIES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("deepseek", ("deepseek",)),
+    ("qwen", ("qwen",)),
+    ("llama", ("llama",)),
+    ("gemma", ("gemma",)),
+    ("glm", ("glm", "chatglm")),
+    ("claude", ("claude",)),
+    ("gpt", ("gpt",)),
+    ("mistral", ("mistral", "mixtral")),
 )
 
 JUDGE_SYSTEM_PROMPT = (
@@ -78,6 +94,7 @@ class JudgeRunOptions:
     blind: bool = True
     http_post: JudgeHttpPost | None = None
     seed: int | None = None
+    dual_order: bool = False
 
 
 @dataclass(frozen=True)
@@ -98,6 +115,20 @@ class _JudgeTarget:
     api_key: str
     extra_scrub: tuple[str, ...]
     http_post: JudgeHttpPost | None
+
+
+@dataclass(frozen=True)
+class _JudgeLoopConfig:
+    blind: bool
+    seed: int
+    dual_order: bool = False
+
+
+@dataclass(frozen=True)
+class _JudgeReportMeta:
+    seed: int
+    requested: int
+    self_preference_warning: str | None = None
 
 
 def _finite_float(value: Any) -> float | None:
@@ -398,13 +429,16 @@ def _resolve_judge_slot(root: Path) -> tuple[settings.LlmSlotSettings, str]:
     return clean_slot, api_key
 
 
-def _estimate_judge_tokens(pairs: list[_SamplePair]) -> tuple[int, int]:
+def _estimate_judge_tokens(
+    pairs: list[_SamplePair], *, dual_order: bool = False
+) -> tuple[int, int]:
     total_chars = sum(
         len(p.prompt) + len(p.gold) + len(p.base_answer) + len(p.finetuned_answer) for p in pairs
     )
     est_in = int(total_chars / CHARS_PER_TOKEN) + len(pairs) * PROMPT_OVERHEAD_TOKENS
     est_out = len(pairs) * EST_OUTPUT_TOKENS_PER_SAMPLE
-    return est_in, est_out
+    factor = 2 if dual_order else 1
+    return est_in * factor, est_out * factor
 
 
 def plan_eval_judge(
@@ -413,13 +447,14 @@ def plan_eval_judge(
     *,
     max_samples: int = DEFAULT_JUDGE_SAMPLES,
     blind: bool = True,
+    dual_order: bool = False,
 ) -> dict[str, Any]:
     """零联网预估平台侧 LLM Judge 成本与配置状态（绝不返回 API Key）。"""
     safe_max = _validate_max_samples(max_samples)
     pairs = _load_evaluation_pairs(root, project_dir)
     slot, api_key = _resolve_judge_slot(root)
     selected = pairs[:safe_max]
-    est_in, est_out = _estimate_judge_tokens(selected)
+    est_in, est_out = _estimate_judge_tokens(selected, dual_order=dual_order)
     return {
         "requires_confirm": True,
         "configured": True,
@@ -431,6 +466,8 @@ def plan_eval_judge(
         "sample_count": len(selected),
         "max_samples": safe_max,
         "blind": blind,
+        "dual_order": dual_order,
+        "estimated_calls": len(selected) * (2 if dual_order else 1),
         "estimated_input_tokens": est_in,
         "estimated_output_tokens": est_out,
         "estimated_total_tokens": est_in + est_out,
@@ -601,6 +638,114 @@ def _judge_one_sample(
     }
 
 
+def _detect_model_family(model_name: str) -> str | None:
+    lowered = model_name.strip().lower()
+    if not lowered:
+        return None
+    for family, tokens in MODEL_FAMILIES:
+        if any(token in lowered for token in tokens):
+            return family
+    return None
+
+
+def detect_self_preference_warning(judge_model: str, base_model_id: str | None) -> str | None:
+    """当裁判模型与基座模型属于同一模型家族时返回自偏好偏差告警。"""
+    if not judge_model or not base_model_id:
+        return None
+    judge_family = _detect_model_family(judge_model)
+    base_family = _detect_model_family(base_model_id)
+    if judge_family is not None and judge_family == base_family:
+        return (
+            f"裁判模型与基座模型同属 {judge_family} 家族，"
+            "存在自偏好偏差风险（arXiv 2410.21819），建议切换跨家族模型作为裁判。"
+        )
+    return None
+
+
+def _read_base_model_id(root: Path, project_dir: Path) -> str | None:
+    """安全读取 project.yaml 的 model.id；缺失、超限、越界或格式非法时返回 None。"""
+    spec_path = project_dir / "project.yaml"
+    try:
+        paths.assert_no_symlink_chain(spec_path, root)
+        if not spec_path.is_file():
+            return None
+        if spec_path.stat().st_size > MAX_PROJECT_SPEC_BYTES:
+            return None
+        with spec_path.open("rb") as fh:
+            raw_bytes = fh.read(MAX_PROJECT_SPEC_BYTES + 1)
+        if len(raw_bytes) > MAX_PROJECT_SPEC_BYTES:
+            return None
+        raw = yaml.safe_load(raw_bytes.decode("utf-8"))
+    except (FtwError, OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    model_sec = raw.get("model")
+    if not isinstance(model_sec, dict):
+        return None
+    model_id = model_sec.get("id")
+    if not isinstance(model_id, str):
+        return None
+    return model_id.strip() or None
+
+
+def _merge_dual_reasons(reason1: str, reason2: str, *, consistent: bool) -> str:
+    if not consistent:
+        prefix = "双序判定不一致（存在位置偏差，已降级为平局）"
+        if not reason1 and not reason2:
+            return prefix
+        return f"{prefix}｜正序：{reason1 or '无'}；反序：{reason2 or '无'}"
+    if reason1 and reason2 and reason1 != reason2:
+        return f"正序：{reason1}；反序：{reason2}"
+    return reason1 or reason2
+
+
+def _dual_order_error(index: int, error: str, passes: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        **_sample_error(index, False, error),
+        "position_consistent": None,
+        "passes": passes,
+    }
+
+
+def _judge_dual_order_sample(
+    target: _JudgeTarget,
+    pair: _SamplePair,
+    per_timeout: float,
+) -> dict[str, Any]:
+    """正反双序评审同一样本：消除位置偏差，结论不一致时降级为平局。"""
+    started = time.monotonic()
+    pass1_timeout = max(MIN_REQUEST_TIMEOUT_S, per_timeout / 2.0)
+    pass1 = _judge_one_sample(target, pair, False, pass1_timeout)
+    if pass1["status"] != "ok":
+        return _dual_order_error(pair.index, str(pass1["error"]), [pass1])
+    elapsed = max(0.0, time.monotonic() - started)
+    pass2_timeout = per_timeout - elapsed
+    if pass2_timeout < MIN_REQUEST_TIMEOUT_S:
+        pass2 = _sample_error(pair.index, True, "双序评审剩余超时预算不足，已跳过反序请求")
+        return _dual_order_error(pair.index, str(pass2["error"]), [pass1, pass2])
+    pass2 = _judge_one_sample(target, pair, True, pass2_timeout)
+    if pass2["status"] != "ok":
+        return _dual_order_error(pair.index, str(pass2["error"]), [pass1, pass2])
+    score_base = round((pass1["score_base"] + pass2["score_base"]) / 2, 2)
+    score_ft = round((pass1["score_finetuned"] + pass2["score_finetuned"]) / 2, 2)
+    consistent = pass1["winner"] == pass2["winner"]
+    winner = pass1["winner"] if consistent else "tie"
+    raw_winner = pass1["raw_winner"] if consistent else "tie"
+    return {
+        "index": pair.index,
+        "status": "ok",
+        "winner": winner,
+        "raw_winner": raw_winner,
+        "swapped": False,
+        "score_base": score_base,
+        "score_finetuned": score_ft,
+        "reason": _merge_dual_reasons(pass1["reason"], pass2["reason"], consistent=consistent),
+        "position_consistent": consistent,
+        "passes": [pass1, pass2],
+    }
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any], boundary: Path) -> None:
     paths.assert_no_symlink_chain(path.parent, boundary)
     paths.assert_no_symlink_chain(path, boundary)
@@ -610,10 +755,9 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], boundary: Path) -> N
 def _execute_judge_loop(
     target: _JudgeTarget,
     selected: list[_SamplePair],
-    blind: bool,
-    seed: int,
+    config: _JudgeLoopConfig,
 ) -> tuple[list[dict[str, Any]], dict[str, int], str | None]:
-    rng = random.Random(seed)  # noqa: S311 - 仅用于盲测 A/B 顺序洗牌，非安全场景
+    rng = random.Random(config.seed)  # noqa: S311 - 仅用于盲测 A/B 顺序洗牌，非安全场景
     results: list[dict[str, Any]] = []
     wins = {"base": 0, "finetuned": 0, "tie": 0}
     stopped_reason: str | None = None
@@ -626,8 +770,11 @@ def _execute_judge_loop(
         per_timeout = min(
             JUDGE_PER_SAMPLE_TIMEOUT_S, max(MIN_REQUEST_TIMEOUT_S, JUDGE_TOTAL_TIMEOUT_S - elapsed)
         )
-        swapped = rng.choice((False, True)) if blind else False
-        outcome = _judge_one_sample(target, pair, swapped, per_timeout)
+        if config.dual_order:
+            outcome = _judge_dual_order_sample(target, pair, per_timeout)
+        else:
+            swapped = rng.choice((False, True)) if config.blind else False
+            outcome = _judge_one_sample(target, pair, swapped, per_timeout)
         results.append(outcome)
         if outcome["status"] == "ok":
             wins[outcome["winner"]] += 1
@@ -637,13 +784,23 @@ def _execute_judge_loop(
 def _assemble_judge_report(
     target: _JudgeTarget,
     opts: JudgeRunOptions,
-    seed: int,
-    requested: int,
+    meta: _JudgeReportMeta,
     outcome: tuple[list[dict[str, Any]], dict[str, int], str | None],
 ) -> dict[str, Any]:
     results, wins, stopped_reason = outcome
     judged_count = sum(1 for item in results if item["status"] == "ok")
     failed_count = sum(1 for item in results if item["status"] == "error")
+    consistent_count = sum(
+        1 for item in results if item["status"] == "ok" and item.get("position_consistent") is True
+    )
+    inconsistent_count = sum(
+        1 for item in results if item["status"] == "ok" and item.get("position_consistent") is False
+    )
+    consistency_rate = (
+        round(consistent_count / judged_count, 4)
+        if opts.dual_order and judged_count > 0
+        else None
+    )
     status = (
         "failed"
         if judged_count == 0
@@ -656,11 +813,15 @@ def _assemble_judge_report(
         "base_url": settings.scrub_secrets(target.slot.base_url, target.extra_scrub),
         "model": settings.scrub_secrets(target.slot.model, target.extra_scrub),
         "blind": opts.blind,
-        "seed": seed,
-        "requested_samples": requested,
+        "dual_order": opts.dual_order,
+        "seed": meta.seed,
+        "requested_samples": meta.requested,
         "judged_count": judged_count,
         "failed_count": failed_count,
         "wins": wins,
+        "position_consistency_rate": consistency_rate,
+        "inconsistent_count": inconsistent_count,
+        "self_preference_warning": meta.self_preference_warning,
         "stopped_reason": stopped_reason,
         "created_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "results": results,
@@ -698,8 +859,11 @@ def run_eval_judge(
     )
     seed = opts.seed if opts.seed is not None else random.SystemRandom().randint(0, MAX_SEED)
     selected = pairs[:safe_max]
-    outcome = _execute_judge_loop(target, selected, opts.blind, seed)
-    report = _assemble_judge_report(target, opts, seed, len(selected), outcome)
+    warning = detect_self_preference_warning(slot.model, _read_base_model_id(root, project_dir))
+    config = _JudgeLoopConfig(blind=opts.blind, seed=seed, dual_order=opts.dual_order)
+    outcome = _execute_judge_loop(target, selected, config)
+    meta = _JudgeReportMeta(seed=seed, requested=len(selected), self_preference_warning=warning)
+    report = _assemble_judge_report(target, opts, meta, outcome)
     _atomic_write_json(output_path, report, root)
     return report
 

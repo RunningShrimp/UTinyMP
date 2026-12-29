@@ -17,18 +17,22 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import math
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Callable
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Protocol
 
 import ftflow
 
@@ -54,6 +58,21 @@ ORPHAN_STOP_GRACE_S = 2.0
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 CONTAINER_BINARIES = frozenset({"podman", "docker"})
+DEFAULT_CACHE_CANDIDATES: tuple[str, ...] = ("/root/autodl-tmp", "/workspace")
+CACHE_SUBDIRS: dict[str, str] = {
+    "HF_HOME": "hf",
+    "MODELSCOPE_CACHE": "modelscope",
+    "HF_DATASETS_CACHE": "hf-datasets",
+    "PIP_CACHE_DIR": "pip",
+}
+FINOPS_CACHE_DIRNAME = "ftflow-cache"
+ALLOWED_POST_JOB_ACTIONS: frozenset[str] = frozenset({"none", "shutdown_after_idle"})
+DEFAULT_IDLE_GRACE_MINUTES = 15.0
+MAX_IDLE_GRACE_MINUTES = 1440.0
+MIN_RUNTIME_MINUTES = 0.001
+MAX_RUNTIME_MINUTES = 10080.0
+FINOPS_POLL_INTERVAL_S = 1.0
+FINOPS_SHUTDOWN_TIMEOUT_S = 15
 
 # 保护 _PROCS 与 _JOB_LOCK_FDS 的模块级互斥锁，确保 close-once 与线程安全。
 _STATE_LOCK = threading.Lock()
@@ -207,6 +226,8 @@ def _running_jobs_count(state_dir: Path) -> int:
     exited_ids: set[str] = set()
     with _STATE_LOCK:
         procs_snapshot = list(_PROCS.items())
+        # 纳管尚未完成 _spawn_job_process / owner 登记的在途任务，消除空闲关机 TOCTOU。
+        inflight_ids = set(_JOB_LOCK_FDS.keys())
     for job_id, process in procs_snapshot:
         try:
             if process.poll() is None:
@@ -215,6 +236,7 @@ def _running_jobs_count(state_dir: Path) -> int:
                 exited_ids.add(job_id)
         except Exception:
             continue
+    live_ids.update(inflight_ids)
     directory = state_dir / JOBS_DIR
     if directory.is_dir():
         for path in directory.glob("*.json"):
@@ -291,6 +313,240 @@ def _job_env(spec: dict[str, Any]) -> dict[str, str]:
     if prefix:
         env["PATH"] = f"{prefix}{os.pathsep}{os.environ.get('PATH', '')}"
     return env
+
+
+def detect_cache_root(
+    candidates: tuple[str, ...] = DEFAULT_CACHE_CANDIDATES,
+) -> Path | None:
+    """探测大容量数据盘缓存根：按顺序选首个存在、非软链且可写的真实目录。"""
+    for raw in candidates:
+        if not raw or not raw.strip():
+            continue
+        path = Path(raw)
+        try:
+            if (
+                not path.is_symlink()
+                and path.exists()
+                and path.is_dir()
+                and os.access(path, os.W_OK | os.X_OK)
+            ):
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def build_finops_env(
+    spec_env: dict[str, str],
+    base_env: dict[str, str],
+    *,
+    cache_root: Path | None = None,
+) -> dict[str, str]:
+    """构建 FinOps 环境覆盖字典（叠加在 base_env 之上）。
+
+    仅在 spec_env 与 base_env 均未显式定义时注入 HF_HUB_DISABLE_XET=1；
+    仅在 cache_root 非空且非软链、且两边均无非空设置时重定向缓存子目录；
+    若 spec_env 把某缓存键设为空串而 base_env 已有非空值，则移除覆盖以保留宿主路径。
+    """
+    overlay = dict(spec_env)
+    if "HF_HUB_DISABLE_XET" not in spec_env and "HF_HUB_DISABLE_XET" not in base_env:
+        overlay["HF_HUB_DISABLE_XET"] = "1"
+    valid_cache_root = cache_root is not None and not cache_root.is_symlink()
+    for env_key, subdir in CACHE_SUBDIRS.items():
+        if spec_env.get(env_key):
+            continue
+        if base_env.get(env_key):
+            overlay.pop(env_key, None)
+            continue
+        if valid_cache_root and cache_root is not None:
+            overlay[env_key] = str(cache_root / FINOPS_CACHE_DIRNAME / subdir)
+    return overlay
+
+
+def _validate_minutes(
+    value: Any, *, field: str, min_value: float, max_value: float
+) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} 必须是数值")
+    try:
+        num = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{field} 必须是有限数值") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{field} 必须是有限数值")
+    if num < min_value or num > max_value:
+        raise ValueError(f"{field} 超出允许范围 [{min_value}, {max_value}]：{num}")
+    return num
+
+
+def parse_finops_policy(spec: dict[str, Any]) -> dict[str, Any]:
+    """解析并严格校验任务 FinOps 策略（超时止损与空闲自动关机）。"""
+    raw_action = spec.get("post_job_action", "none")
+    action = "none" if raw_action is None else raw_action
+    if not isinstance(action, str) or action not in ALLOWED_POST_JOB_ACTIONS:
+        raise ValueError(f"非法 post_job_action：{action!r}")
+    raw_idle = spec.get("idle_grace_minutes")
+    if raw_idle is None:
+        idle_grace = DEFAULT_IDLE_GRACE_MINUTES
+    else:
+        idle_grace = _validate_minutes(
+            raw_idle,
+            field="idle_grace_minutes",
+            min_value=0.0,
+            max_value=MAX_IDLE_GRACE_MINUTES,
+        )
+    raw_max_rt = spec.get("max_runtime_minutes")
+    max_rt = (
+        None
+        if raw_max_rt is None
+        else _validate_minutes(
+            raw_max_rt,
+            field="max_runtime_minutes",
+            min_value=MIN_RUNTIME_MINUTES,
+            max_value=MAX_RUNTIME_MINUTES,
+        )
+    )
+    return {
+        "post_job_action": action,
+        "idle_grace_minutes": float(idle_grace),
+        "max_runtime_minutes": float(max_rt) if max_rt is not None else None,
+    }
+
+
+def _default_shutdown() -> bool:
+    """调用系统 shutdown -h now（优先 /usr/bin/shutdown）；缺失或失败返回 False。"""
+    candidate = Path("/usr/bin/shutdown")
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        binary: str | None = str(candidate)
+    else:
+        binary = shutil.which("shutdown")
+    if not binary:
+        return False
+    try:
+        completed = subprocess.run(
+            [binary, "-h", "now"],
+            shell=False,
+            check=False,
+            capture_output=True,
+            timeout=FINOPS_SHUTDOWN_TIMEOUT_S,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return completed.returncode == 0
+
+
+def _mutate_job(
+    state_dir: Path, job_id: str, mutator: Callable[[dict[str, Any]], None]
+) -> dict[str, Any]:
+    """在 _STATE_LOCK 下原子读改写 jobs/<id>.json，避免并发状态更新互相覆盖。"""
+    with _STATE_LOCK:
+        latest = read_job(state_dir, job_id)
+        if not latest:
+            return {}
+        mutator(latest)
+        _write_job(state_dir, job_id, latest)
+        return latest
+
+
+def _update_job_fields(
+    state_dir: Path, job_id: str, updates: dict[str, Any]
+) -> dict[str, Any]:
+    """在 _STATE_LOCK 下重读最新记录并合并指定字段（保留既有 finished_at）。"""
+
+    def _apply(latest: dict[str, Any]) -> None:
+        for key, value in updates.items():
+            if key == "finished_at" and latest.get("finished_at"):
+                continue
+            latest[key] = value
+
+    return _mutate_job(state_dir, job_id, _apply)
+
+
+def _record_finops_event(
+    state_dir: Path, job_id: str, event: str, **extra: Any
+) -> None:
+    """在 _STATE_LOCK 下更新 FinOps 最新事件字段并追加至 finops_events 历史列表。"""
+
+    def _apply(latest: dict[str, Any]) -> None:
+        at = _now()
+        latest["finops_event"] = event
+        latest["finops_event_at"] = at
+        latest.update(extra)
+        history = latest.get("finops_events")
+        entries: list[dict[str, Any]] = list(history) if isinstance(history, list) else []
+        entries.append({"event": event, "at": at, **extra})
+        latest["finops_events"] = entries
+
+    _mutate_job(state_dir, job_id, _apply)
+
+
+class _PollableProcess(Protocol):
+    def poll(self) -> int | None: ...
+
+
+@dataclass(frozen=True)
+class _FinopsDeps:
+    """_watch_finops 的可注入依赖（便于单测隔离系统 shutdown 与时间流逝）。"""
+
+    shutdown_fn: Callable[[], bool] = _default_shutdown
+    sleep_fn: Callable[[float], None] = time.sleep
+    clock_fn: Callable[[], float] = time.monotonic
+    poll_interval_s: float = FINOPS_POLL_INTERVAL_S
+
+
+def _watch_finops_runtime(
+    state_dir: Path,
+    job_id: str,
+    process: _PollableProcess,
+    max_runtime_minutes: float | None,
+    deps: _FinopsDeps,
+) -> None:
+    max_runtime_s = (
+        float(max_runtime_minutes) * 60.0 if max_runtime_minutes is not None else None
+    )
+    started = deps.clock_fn()
+    while process.poll() is None:
+        if max_runtime_s is None:
+            deps.sleep_fn(max(0.0, deps.poll_interval_s))
+            continue
+        elapsed = deps.clock_fn() - started
+        if elapsed >= max_runtime_s:
+            stop_job(state_dir, job_id)
+            _record_finops_event(
+                state_dir, job_id, "max_runtime_exceeded", elapsed_s=round(elapsed, 3)
+            )
+            return
+        deps.sleep_fn(min(max(0.0, deps.poll_interval_s), max_runtime_s - elapsed))
+
+
+def _watch_finops(
+    state_dir: Path,
+    job_id: str,
+    process: _PollableProcess,
+    policy: dict[str, Any],
+    *,
+    deps: _FinopsDeps | None = None,
+) -> None:
+    """监控任务超时止损与完成后空闲自动关机（R1：关机前复查无在跑任务）。"""
+    resolved = deps or _FinopsDeps()
+    _watch_finops_runtime(
+        state_dir, job_id, process, policy.get("max_runtime_minutes"), resolved
+    )
+    if policy.get("post_job_action") != "shutdown_after_idle":
+        return
+    grace_s = float(policy.get("idle_grace_minutes", DEFAULT_IDLE_GRACE_MINUTES)) * 60.0
+    if grace_s > 0:
+        resolved.sleep_fn(grace_s)
+    running = _running_jobs_count(state_dir)
+    if running > 0:
+        _record_finops_event(
+            state_dir, job_id, "idle_shutdown_aborted_busy", running_jobs=running
+        )
+        return
+    shutdown_ok = bool(resolved.shutdown_fn())
+    _record_finops_event(
+        state_dir, job_id, "idle_shutdown_triggered", shutdown_ok=shutdown_ok
+    )
 
 
 def _exit_file(state_dir: Path, job_id: str) -> Path:
@@ -547,7 +803,11 @@ def _spawn_job_process(
     """校验日志路径无 symlink 并拉起独立进程组；经 pass_fds 让子进程继承 gpu.lock。"""
     workdir = Path(str(spec.get("workdir") or ".")).expanduser()
     command = [str(part) for part in spec["command"]]
-    env = {**os.environ, **_job_env(spec)}
+    base_env = dict(os.environ)
+    env = {
+        **base_env,
+        **build_finops_env(_job_env(spec), base_env, cache_root=detect_cache_root()),
+    }
     jobs_dir = state_dir / JOBS_DIR
     if state_dir.is_symlink() or jobs_dir.is_symlink():
         raise ValueError("日志目录包含符号链接")
@@ -581,7 +841,7 @@ def _spawn_job_process(
 def _spawn_with_gpu_lock(
     state_dir: Path, job_id: str, spec: dict[str, Any], exclusive_gpu: bool
 ) -> subprocess.Popen[bytes]:
-    """按需抢占 gpu.lock、前置校验 gpu.owner 非软链、拉起子进程并登记 owner。"""
+    """按需抢占 gpu.lock、前置校验 gpu.owner 非软链、拉起子进程并登记 _PROCS/owner。"""
     # 必须在以 "wb" 打开 log_path 之前抢占 gpu.lock，确保被拒 409 不截断既有日志。
     lock_fd = _acquire_gpu_lock(state_dir, job_id) if exclusive_gpu else None
     try:
@@ -591,16 +851,41 @@ def _spawn_with_gpu_lock(
             if not _assert_no_symlink_segments(_gpu_owner_path(state_dir), state_dir):
                 raise ValueError("gpu.owner 包含符号链接")
         process = _spawn_job_process(state_dir, job_id, spec, lock_fd)
+        # 在释放 _JOB_LOCK_FDS 之前登记 _PROCS，消除空闲关机检查的 TOCTOU 窗口。
+        with _STATE_LOCK:
+            _PROCS[job_id] = process
         if lock_fd is not None:
             try:
                 _write_gpu_owner_atomic(state_dir, job_id, process.pid)
             except BaseException:
                 _terminate_orphan_process(process)
+                with _STATE_LOCK:
+                    if _PROCS.get(job_id) is process:
+                        _PROCS.pop(job_id, None)
                 raise
         return process
     finally:
         if lock_fd is not None:
             _close_job_lock_fd(job_id)
+
+
+def _start_finops_watcher(
+    state_dir: Path,
+    job_id: str,
+    process: _PollableProcess,
+    policy: dict[str, Any],
+) -> None:
+    if (
+        policy["max_runtime_minutes"] is None
+        and policy["post_job_action"] != "shutdown_after_idle"
+    ):
+        return
+    threading.Thread(
+        target=_watch_finops,
+        args=(state_dir, job_id, process, policy),
+        daemon=True,
+        name=f"finops-{job_id}",
+    ).start()
 
 
 def start_job(state_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
@@ -610,24 +895,17 @@ def start_job(state_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
     if not job_id or not isinstance(command, list) or not command:
         raise ValueError("任务需要 id 与 command")
     _validate_job_id(job_id)
+    # 策略校验必须在抢占 GPU 锁、创建目录和截断日志之前 fail-fast。
+    policy = parse_finops_policy(spec)
     workdir = Path(str(spec.get("workdir") or ".")).expanduser()
     workdir.mkdir(parents=True, exist_ok=True)
     # 仅显式 False 关闭 GPU 独占锁，缺失或 null 均保持 fail-safe 加锁。
     exclusive_gpu = spec.get("exclusive_gpu") is not False
     process = _spawn_with_gpu_lock(state_dir, job_id, spec, exclusive_gpu)
-    with _STATE_LOCK:
-        _PROCS[job_id] = process
     # GPU 任务的显存采样：spec 带 run_dir（相对 workdir）才起线程；
     # 逐段拒绝 symlink 且越出 workdir 直接不采（§2.4 #4）。
     run_relative = str(spec.get("run_dir") or "")
     safe_run_dir = _safe_run_dir(workdir, run_relative) if run_relative else None
-    if safe_run_dir is not None:
-        threading.Thread(
-            target=_watch_vram,
-            args=(process, workdir / safe_run_dir),
-            daemon=True,
-            name=f"vram-{job_id}",
-        ).start()
     payload = {
         "id": job_id,
         "kind": str(spec.get("kind") or ""),
@@ -640,9 +918,27 @@ def start_job(state_dir: Path, spec: dict[str, Any]) -> dict[str, Any]:
         "exit_code": None,
         "started_at": _now(),
         "finished_at": None,
+        "finops": policy,
     }
+    # 先落盘 jobs/<id>.json，确保 FinOps 监控线程写入事件或超时停任务时能读到记录。
     _write_job(state_dir, job_id, payload)
+    if safe_run_dir is not None:
+        threading.Thread(
+            target=_watch_vram,
+            args=(process, workdir / safe_run_dir),
+            daemon=True,
+            name=f"vram-{job_id}",
+        ).start()
+    _start_finops_watcher(state_dir, job_id, process, policy)
     return payload
+
+
+def _terminal_updates(code: int, payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": "succeeded" if code == 0 else "failed",
+        "exit_code": code,
+        "finished_at": payload.get("finished_at") or _now(),
+    }
 
 
 def job_status(state_dir: Path, job_id: str) -> dict[str, Any]:
@@ -659,10 +955,8 @@ def job_status(state_dir: Path, job_id: str) -> dict[str, Any]:
             payload["status"] = "running"
             payload["exit_code"] = None
         else:
-            payload["status"] = "succeeded" if code == 0 else "failed"
-            payload["exit_code"] = code
-            payload["finished_at"] = payload.get("finished_at") or _now()
-            _write_job(state_dir, job_id, payload)
+            updates = _terminal_updates(code, payload)
+            payload = _update_job_fields(state_dir, job_id, updates) or {**payload, **updates}
             _cleanup_gpu_owner(state_dir, job_id, pid)
             with _STATE_LOCK:
                 if _PROCS.get(job_id) is process:
@@ -680,10 +974,8 @@ def job_status(state_dir: Path, job_id: str) -> dict[str, Any]:
             if code is None:
                 payload["status"] = "lost"
             else:
-                payload["status"] = "succeeded" if code == 0 else "failed"
-                payload["exit_code"] = code
-                payload["finished_at"] = payload.get("finished_at") or _now()
-                _write_job(state_dir, job_id, payload)
+                updates = _terminal_updates(code, payload)
+                payload = _update_job_fields(state_dir, job_id, updates) or {**payload, **updates}
             _cleanup_gpu_owner(state_dir, job_id, pid)
     return payload
 
@@ -834,10 +1126,8 @@ def stop_job(state_dir: Path, job_id: str) -> dict[str, Any]:
                     code = reaped_code if reaped_code is not None else (
                         -int(signal.SIGKILL) if forced else -int(signal.SIGTERM)
                     )
-                payload["status"] = "succeeded" if code == 0 else "failed"
-                payload["exit_code"] = code
-                payload["finished_at"] = payload.get("finished_at") or _now()
-                _write_job(state_dir, job_id, payload)
+                updates = _terminal_updates(code, payload)
+                payload = _update_job_fields(state_dir, job_id, updates) or {**payload, **updates}
                 _cleanup_gpu_owner(state_dir, job_id, pid)
                 return payload
     return job_status(state_dir, job_id) or payload

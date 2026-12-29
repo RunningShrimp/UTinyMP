@@ -6,9 +6,9 @@
 | 项 | 取值 |
 | --- | --- |
 | 负责人 | rs（单人 + AI 审查） |
-| 基线日期 | 2026-12-28 |
+| 基线日期 | 2026-12-29 |
 | 适用范围 | 仓库全部代码、测试、文档、配置与 `templates/`；首期 Python 控制面 + CLI + web + SSH 远端 agent |
-| 项目定位 | Agent-native 微调工程生成与执行平台：生成可独立运行的训练工程，调度/托管/SSH 远端执行、蒸馏与对比；Agent 规划诊断，Runtime 执行 |
+| 项目定位 | 双轮驱动：保留小白 Web 引导，主轴为外部 Coding Agent 安全执行内核（`SKILL.md` / 精简 `/mcp`）+ G1–G6 独立工程交付 + 自租云卡管家；Agent 规划诊断，Runtime 执行 |
 | 本文件预算 | ≤400 行 / <32 KiB（目标 ≤360 行 / <30 KiB） |
 
 ## 0 怎么用与冲突裁决
@@ -41,22 +41,22 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项 | 取值 | 复核方式 |
 | --- | --- | --- |
 | 项目名 | model_train_framework（版本 0.1.0，未打 tag） | `uv run ftflow --version` |
-| 技术栈 | Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54 · React 19.3 + TS 5.9 + Vite 8.3（`web/`）· LLaMA-Factory 0.9.5（Unsloth 顺延 M8）· Podman/Docker 双引擎（ADR-0033）· OpenSSH · SQLite（`state/jobs.db`/`chat.db` 已落地）；计划：MLflow file store | `uv run python -V`、`node -v` |
+| 技术栈 | Python 3.12（uv）· Pydantic v2 · PyYAML · FastAPI 0.162 + uvicorn 0.54 · React 19.3 + TS 5.9 + Vite 8.3（`web/`）· LLaMA-Factory 0.9.5（~~Unsloth 顺延 M8~~ → M5 规划 Unsloth+TRL 与 Apple Silicon MLX，2026-12-29，LLaMA-Factory 无原生 GRPO/MLX/QAT）· Podman/Docker 双引擎（ADR-0033）· OpenSSH · SQLite（`state/jobs.db`/`chat.db` 已落地）；~~计划：MLflow file store~~ → 内置 `exp-NNN` 真源 + 配方可选透传 SwanLab/Trackio（2026-12-29，MLflow 3.x File Store 废弃且依赖 61 包） | `uv run python -V`、`node -v` |
 | 语言 | Python（`src/ftflow/`）；TypeScript（`web/`） | `ls src/ftflow` |
-| 构建与依赖 | `uv sync --frozen`、`uv lock --check`（35 包，退出码 0）；`uv build` 未验证 | 重跑看退出码 |
+| 构建与依赖 | `uv sync --frozen`、`uv lock --check`（35 包，退出码 0）；~~`uv build` 未验证~~ → CI 已验 wheel 与资源打包（2026-12-29，见 `.github/workflows/ci.yml`） | 重跑看退出码 |
 | 测试 | 全量基线 `uv run pytest`：~~1301~~ → 1359 passed、2 failed（VM 基线）+ 1 时序抖动、1 skipped（2026-12-27，容器需 `FTFLOW_CONTAINER=1`）；2026-12-28 已复跑 `test_architecture.py`、`test_container.py` | 重跑看 passed/failed/skipped |
 | 静态检查与 CI | `uv run ruff check .`、`uv run mypy`、`pnpm -C web build`（含 `tsc --noEmit`）、`scripts/fitness_check.sh`（零棘轮：禁 `core→api/supervisor/runtime/agent/deploy/cli/adapters`、禁 `deploy→supervisor/agent`、禁 `core/` 非 `spec.py` 引擎字面量；远端 agent 已迁至 `deploy/remote_agent.py`）；CI 见 `.github/workflows/ci.yml` | 重跑看退出码 0 |
 | 运行与退出码 | `uv run ftflow <子命令>`（见 `README.md`、`--help`）；21 退出码（唯一真源 `core/errors.py`）：0 OK / 2 CONFIG / 3 PARSE / 4 SOURCE / 5 QUALITY_GATE / 6 APPROVAL / 7 RECOVERY / 8 EXPORT / 9 RUNTIME / 10 PREFLIGHT / 11 LEAK / 12 VERIFY / 13 REMOTE_UNREACHABLE / 14 BUDGET / 15 TEACHER / 16 CONTAINER / 17 CONCURRENT / 18 FINGERPRINT / 30 CONVERSATION_NOT_FOUND / 31 INVALID_STATE / 32 APPROVAL_DECIDED | 对照 `ALL_EXIT_CODES` |
 | 本机环境 | 开发基线 macOS arm64 / M4 / 24 GB（python 3.15.1 / node 26.12.0 / uv 0.13.1）；CI Linux Node 22 / Python 3.12 | `python3 --version`、`node -v` |
 | 运行镜像 | `ftflow-runtime:0.1`（`pyyaml==6.0.3`）；`ftflow-train:0.1`（torch 2.15.0 CPU + LLaMA-Factory 0.9.5）；`ftflow-train-gpu:0.1`（CUDA 13 默认，build-arg 可切 cu118/121/124/130，ADR-0033）；非 root 运行（`--userns=keep-id` / `--user uid:gid`）；digest 钉进 `runtime.image_digest` | `ftflow image build [name]` |
-| 训练环境 | 正式训练 Linux + NVIDIA 单机；macOS 仅 MPS ≤1B LoRA（禁 QLoRA，`.cache/modelscope` 存 Qwen2.5-0.5B） | `docs/guide/local-training-smoke.md` |
+| 训练环境 | 正式训练 Linux + NVIDIA 单机；macOS 现状 MPS ~~≤1B LoRA~~ → 宿主 LoRA（按统一内存预算估算，禁 QLoRA，`.cache/modelscope` 存 Qwen2.5-0.5B；2026-12-29，对齐 PRD §8.3 #8）；M5 规划原生 MLX Adapter 取代 MPS（解锁统一内存 QLoRA/VLM，2026-12-29） | `docs/guide/local-training-smoke.md` |
 | uv 缓存 | 沙箱需设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` | `uv python list` |
 | 远端派发 | agent 绑 127.0.0.1 经 ssh urllib 调；失联 60s 标 `lost`、重连补收；指纹钉 `~/.ftflow/known_hosts`（变退 18）；代码指纹与原子升级回滚（ADR-0010/0032）；无嵌套容器云卡走 `managed_venv`（ADR-0033）；detached 字节/行边界增量遥测 `/jobs/{id}/telemetry` 已落地（ADR-0032） | ssh 跑 `ftflow train --target` |
 | 对话闭环 | chat 全回合链真机已通（2026-11-17）；send 做终态对账；REPL `/approve` 批准，部署 L3 不代批 | `docs/guide/chat-e2e.md` |
-| M1/M2/M3 底座 | 体检/5步（ADR-0025）；数据台（ADR-0026）；监控自愈（ADR-0027）；评测/导出（ADR-0028）；两阶段合成/多币种（ADR-0029）；双源拉取/数据集（ADR-0030）；对话助手/卡片深链（ADR-0031）；云卡向导/原子升级/detached 遥测（ADR-0032）；Podman/Docker 双引擎/动态 CUDA/`managed_venv`（ADR-0033） | 单测与 `node web/scripts/check_*.mjs` |
+| M1/M2/M3 底座 | 体检/5步（ADR-0025）；数据台（ADR-0026）；监控自愈（ADR-0027）；评测/导出（ADR-0028）；两阶段合成/多币种（ADR-0029）；双源拉取/数据集（ADR-0030）；对话助手/卡片深链（ADR-0031）；云卡向导/原子升级/detached 遥测（ADR-0032）；Podman/Docker 双引擎/动态 CUDA/`managed_venv`（ADR-0033）；M3-C（`REQ-CLOUD-004`/`REQ-EVAL-103`）待落地 | 单测、Vitest 与 `node web/scripts/check_hygiene.mjs` |
 
 ### 1.2 门禁四档
-完整命令见 `docs/guide/gates.md`。提交前必过：构建+静态检查、测试（退出码 0）、`scripts/fitness_check.sh`（退出码 0）；改 `web/` 加前端构建与 `check_*.mjs`。按改动加跑：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。未跑档写「未验证」并进 §1.3。
+完整命令见 `docs/guide/gates.md`。提交前必过：构建+静态检查、测试（退出码 0）、`scripts/fitness_check.sh`（退出码 0）；改 `web/` 加前端构建与 `node web/scripts/check_hygiene.mjs`。按改动加跑：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。未跑档写「未验证」并进 §1.3。
 
 ### 1.3 待验证区
 格式：`项 — 现状 — 复核方式 — 期限`。验证完搬入 §1.1/§1.2 并删除。
@@ -64,6 +64,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
 | llama.cpp 在线摘要 | GitHub API 403，内置 SHA-256 为空（fail-closed 退 10）；离线用 `FTFLOW_LLAMA_CPP_DIR` | 联网录入真实摘要后跑 `test_llama_cpp.py` | 联网核验前 |
+| M3-A/B 真实云卡 GPU 端到端闭环 | 仅无 GPU VM 离线验证，cu118/121/124、Docker --gpus、managed_venv 与遥测未真机跑通 | 在 AutoDL 与 Runpod 实测 `ftflow train --target` 并附日志 | 阶段 0 验收前 |
 
 ## 2 不可妥协底线
 
@@ -128,7 +129,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 ## 3 架构契约
 
 ### 3.1 分层与依赖方向
-控制面 `web/` + `src/ftflow/{api,core,supervisor}`，执行面 `src/ftflow/{runtime,adapters}`，支撑层 `src/ftflow/deploy`；`templates/` 属平台本体，`projects/` 为生成物。**规划中（未落地）**：`src/ftflow/infra/`（PG/MLflow）。
+控制面 `web/` + `src/ftflow/{api,core,supervisor}`，执行面 `src/ftflow/{runtime,adapters}`，支撑层 `src/ftflow/deploy`；`templates/` 与 `skills/` 属平台本体，`projects/` 为生成物。**规划中（未落地）**：`src/ftflow/infra/`（PG；~~MLflow~~ 已改为内置 `exp-NNN` 真源 + 配方可选透传 SwanLab/Trackio，2026-12-29）。
 
 ```text
 web/                    React GUI（TS）：只经 HTTP API 调控制面
@@ -140,6 +141,7 @@ src/ftflow/supervisor/  守护进程：daemon、容器启停、心跳、重启�
 src/ftflow/runtime/     执行面：蒸馏 Worker（distill.py）；只消费 Spec 与事件
 src/ftflow/adapters/    适配器：llamafactory、container（Podman/Docker）；固定 CLI/独立进程
 src/ftflow/deploy/      远程部署：SSH、目标登记、agent 安装与派发；不持训练进程
+skills/                 外部 Coding Agent 技能文档（agentskills.io SKILL.md）
 templates/              生成器模板：工程骨架、脚本、recipe、蒸馏配置
 projects/               生成物（不入库，独立 git 仓库）
 ```
@@ -228,10 +230,10 @@ projects/               生成物（不入库，独立 git 仓库）
 | --- | --- | --- | --- |
 | 1 | 加方法/引擎 | 首版 SFT/LoRA/QLoRA + 单机；GRPO/DPO/多节点另立 ADR | 不进首版 spec |
 | 2 | 抽插件抽象 | 第二个 adapter 前不抽 SPI，第三个再抽 | 无空转抽象 |
-| 3 | 实验追踪 | 复用 MLflow（规划中），不自研 tracking 表 | 无自研 tracking 表 |
+| 3 | 实验追踪 | ~~复用 MLflow（规划中）~~ → 内置 `exp-NNN` 真源 + 配方可选透传 SwanLab/Trackio（2026-12-29），不自研 tracking 表 | 无自研 tracking 表 |
 | 4 | 重型编排 | 先轻量 DAG Runner；Dagster 需数据资产证据 | 有理由 |
 | 5 | 拆服务/K8s | 先模块化单体；拆分须规模/隔离证据 | 有数据支撑 |
-| 6 | macOS 本机 | 单测/API/GUI/CLI + ≤1B LoRA（禁 QLoRA）；NVIDIA 显存结论仅 Linux 训练机 | 日志标明硬件 |
+| 6 | macOS 本机 | 单测/API/GUI/CLI + ~~≤1B LoRA~~ → 宿主 LoRA（现行 MPS 按统一内存估算禁 QLoRA；M5 切 MLX 解锁 QLoRA，2026-12-29）；NVIDIA 显存结论仅 Linux 训练机 | 日志标明硬件 |
 
 ## 6 过程与产物
 
