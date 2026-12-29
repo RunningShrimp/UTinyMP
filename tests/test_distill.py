@@ -21,6 +21,18 @@ JUDGE_MODEL = "judge-model"
 KEY_ENV = "TEST_TEACHER_KEY"
 
 
+@pytest.fixture(autouse=True)
+def _stub_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """离线测试默认把占位域名解析到公开示例 IP，避免依赖外网或弱化 fail-closed 校验。"""
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+    )
+
+
 # --- 测试脚手架 ---------------------------------------------------------------
 
 
@@ -892,7 +904,29 @@ def test_build_to_training_writes_sharegpt_splits(
 ) -> None:
     """build --to-training 写 datasets/validated 三个分片与 tags（US-DISTILL-006）。"""
     monkeypatch.setenv(KEY_ENV, "sk-test-secret")
-    _install(monkeypatch, _queue([_teacher_payload()]))
+    topics = (
+        "订单如何申请退货",
+        "忘记登录密码怎么办",
+        "电子发票在哪里下载",
+        "配送延迟怎么申请补偿",
+        "会员积分多久过期",
+        "如何修改收货地址",
+        "支付失败扣款未到账",
+        "优惠券为什么无法叠加",
+        "企业采购如何对公转账",
+        "商品破损怎么理赔",
+        "如何注销账号并清理数据",
+        "人工客服工作时间是几点",
+    )
+    seeds = [{"id": f"s{index}", "input": topic} for index, topic in enumerate(topics)]
+    payloads = [
+        _teacher_payload(
+            content=f"最终答案 {index}",
+            reasoning=f"先这样想，再那样想（步骤 {index}）",
+        )
+        for index in range(12)
+    ]
+    _install(monkeypatch, _queue(payloads))
     project = _project(
         tmp_path,
         teacher=_teacher(),
@@ -900,7 +934,7 @@ def test_build_to_training_writes_sharegpt_splits(
             "enabled": True,
             "tasks": {"path": "distill/tasks/seeds.jsonl", "limit": 12},
         },
-        seeds=_seeds(12),
+        seeds=seeds,
     )
     distill.run(project, limit=12)
     result = distill.package_dataset(project, "v001", to_training=True)
@@ -908,7 +942,8 @@ def test_build_to_training_writes_sharegpt_splits(
     assert training["splits"] == {"train": 10, "valid": 1, "test": 1}
     validated = project / "datasets" / "validated"
     row = json.loads((validated / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert row["messages"][1]["content"].startswith("<think>先这样想，再那样想</think>")
+    assert row["messages"][1]["content"].startswith("<think>先这样想，再那样想（步骤 ")
+    assert "</think>\n最终答案 " in row["messages"][1]["content"]
     info = json.loads((validated / "dataset_info.json").read_text(encoding="utf-8"))
     assert info["train"]["tags"]["role_tag"] == "role"
     assert info["train"]["file_name"] == "train.jsonl"
@@ -984,12 +1019,27 @@ def test_run_closes_owned_client_and_keeps_injected_client_open(
     monkeypatch.setenv(KEY_ENV, "sk-close-check")
     closed: list[str] = []
 
+    from contextlib import nullcontext
+
     class _TrackingClient:
         def __init__(self, label: str) -> None:
             self.label = label
 
         def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> Any:
             return httpx.Response(200, json=_teacher_payload())
+
+        def stream(
+            self,
+            _method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json: dict[str, Any],
+            timeout: float,
+            follow_redirects: bool,
+        ) -> Any:
+            assert follow_redirects is False
+            return nullcontext(self.post(url, headers=headers, json=json))
 
         def close(self) -> None:
             closed.append(self.label)
@@ -1126,7 +1176,9 @@ def test_distill_teacher_and_judge_isolated_and_scrubbed(
     local_proj.mkdir(parents=True)
     _project(
         local_proj,
-        teacher=_teacher(judge={"base_url": "http://127.0.0.1:11434/v1"}),
+        teacher=_teacher(
+            judge={"provider": "ollama", "base_url": "http://127.0.0.1:11434/v1"}
+        ),
         distill_section={
             "enabled": True,
             "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
@@ -1227,7 +1279,7 @@ def test_distill_secret_scope_fail_closed_and_parse_judge_scrub(
     )
     proj1 = ws1 / "projects" / "demo"
     proj1.mkdir(parents=True)
-    teacher_no_env = _teacher(judge={"base_url": "http://127.0.0.1:11434/v1"})
+    teacher_no_env = _teacher(judge={"base_url": "http://judge.invalid/v1"})
     teacher_no_env.pop("api_key_env", None)
     _project(
         proj1,
@@ -1812,7 +1864,9 @@ def test_judge_base_url_validated_and_trust_env_isolated(
     p_c2l.mkdir()
     _project(
         p_c2l,
-        teacher=_teacher(judge={"base_url": "http://127.0.0.1:11434/v1"}),
+        teacher=_teacher(
+            judge={"provider": "ollama", "base_url": "http://127.0.0.1:11434/v1"}
+        ),
         distill_section={
             "enabled": True,
             "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
@@ -2332,3 +2386,636 @@ def test_parse_price_number_rejects_overflow_int() -> None:
             {"input_per_million": 10**400}, "input_per_million", "test"
         )
     assert exc.value.code == distill.EXIT_CONFIG
+
+
+# --- Wave 1 回归测试：实时预算/Decimal/安全关停/SSRF/解析与卫生 ----------------
+
+
+def test_runtime_budget_abort_usd_cny_and_tokens_stop_further_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """运行期实际花费/token 超预算：置位中止、停止后续教师/评委调用、保留 trace/report 并退 14。"""
+    monkeypatch.setenv(KEY_ENV, "sk-budget-rt")
+
+    # 1) USD 超预算：预估放行（max_tokens=100），实际每条返回 1000 token 触发超限。
+    p_usd = tmp_path / "usd"
+    p_usd.mkdir()
+    _project(
+        p_usd,
+        teacher=_teacher(
+            provider="deepseek",
+            params={"max_tokens": 100},
+            pricing={
+                "input_per_million": 100.0,
+                "output_per_million": 100.0,
+                "currency": "USD",
+                "source": "test",
+                "verified_on": "2026-12-28",
+            },
+        ),
+        distill_section={"enabled": True, "budget": {"usd": 0.15, "on_exceed": "stop"}},
+        seeds=_seeds(4),
+    )
+    calls_usd = _install(
+        monkeypatch, _queue([_teacher_payload(tokens_in=500, tokens_out=500)])
+    )
+    with pytest.raises(FtwError) as exc_usd:
+        distill.run(p_usd, limit=4, concurrency=1)
+    assert exc_usd.value.code == distill.EXIT_BUDGET == 14
+    # 第 1 条花 0.10 <= 0.15；第 2 条花 0.10 -> 累计 0.20 > 0.15，第 3/4 条不得发出。
+    assert len(calls_usd) == 2
+    rows_usd = _rows(p_usd)
+    assert len([r for r in rows_usd if r["status"] == "ok"]) == 2
+    assert all(
+        "预算超限" in str(r["error"]) for r in rows_usd if r["status"] == "failed"
+    )
+    report_usd = json.loads((p_usd / distill.REPORT_FILE).read_text(encoding="utf-8"))
+    assert report_usd["done"] == 2
+    assert report_usd["costs_by_currency"]["USD"] == 0.2
+
+    # 2) CNY 超预算同样硬停。
+    p_cny = tmp_path / "cny"
+    p_cny.mkdir()
+    _project(
+        p_cny,
+        teacher=_teacher(
+            provider="qwen",
+            params={"max_tokens": 100},
+            pricing={
+                "input_per_million": 100.0,
+                "output_per_million": 100.0,
+                "currency": "CNY",
+                "source": "test",
+                "verified_on": "2026-12-28",
+            },
+        ),
+        distill_section={
+            "enabled": True,
+            "budget": {"limit": 0.12, "currency": "CNY", "on_exceed": "stop"},
+        },
+        seeds=_seeds(3),
+    )
+    calls_cny = _install(
+        monkeypatch, _queue([_teacher_payload(tokens_in=500, tokens_out=500)])
+    )
+    with pytest.raises(FtwError) as exc_cny:
+        distill.run(p_cny, limit=3, concurrency=1)
+    assert exc_cny.value.code == distill.EXIT_BUDGET == 14
+    assert len(calls_cny) == 2
+    report_cny = json.loads((p_cny / distill.REPORT_FILE).read_text(encoding="utf-8"))
+    assert report_cny["costs_by_currency"]["CNY"] == 0.2
+
+    # 3) Token 上限在教师调用后立即拦截评委调用，且不把未判定的 eval=None 覆写为已完成。
+    p_tok = tmp_path / "tok"
+    p_tok.mkdir()
+    _project(
+        p_tok,
+        teacher=_teacher(provider="deepseek", params={"max_tokens": 50}),
+        distill_section={
+            "enabled": True,
+            "budget": {"tokens": 800, "on_exceed": "ask"},
+            "verify": {"judge": {"enabled": True, "model": JUDGE_MODEL}},
+        },
+        seeds=_seeds(3),
+    )
+    calls_tok = _install(
+        monkeypatch,
+        _by_model(
+            _teacher_payload(tokens_in=500, tokens_out=400),
+            _judge_payload(0.95, "should-not-run"),
+        ),
+    )
+    with pytest.raises(FtwError) as exc_tok:
+        distill.run(p_tok, limit=3, concurrency=1, approve=False)
+    assert exc_tok.value.code == distill.EXIT_BUDGET == 14
+    assert len(calls_tok) == 1
+    cache_files = list((p_tok / "distill" / "cache").glob("*.json"))
+    assert len(cache_files) == 1
+    assert json.loads(cache_files[0].read_text(encoding="utf-8"))["eval"] is None
+
+
+def test_budget_on_exceed_ask_with_approve_allows_run_while_stop_stays_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """on_exceed=ask + approve=True 放行预估与运行期超限；on_exceed=stop 仍强制退 14。"""
+    monkeypatch.setenv(KEY_ENV, "sk-ask-approve")
+    _install(monkeypatch, _queue([_teacher_payload(tokens_in=200, tokens_out=200)]))
+
+    p_ask = tmp_path / "ask"
+    p_ask.mkdir()
+    _project(
+        p_ask,
+        teacher=_teacher(params={"max_tokens": 200}),
+        distill_section={
+            "enabled": True,
+            "budget": {"usd": 0.000001, "on_exceed": "ask"},
+        },
+        seeds=_seeds(2),
+    )
+    with pytest.raises(FtwError) as unapproved:
+        distill.run(p_ask, limit=2, concurrency=1, approve=False)
+    assert unapproved.value.code == distill.EXIT_APPROVAL == 6
+
+    summary = distill.run(p_ask, limit=2, concurrency=1, approve=True)
+    assert summary["done"] == 2
+
+    p_stop = tmp_path / "stop"
+    p_stop.mkdir()
+    _project(
+        p_stop,
+        teacher=_teacher(params={"max_tokens": 200}),
+        distill_section={
+            "enabled": True,
+            "budget": {"usd": 0.000001, "on_exceed": "stop"},
+        },
+        seeds=_seeds(1),
+    )
+    with pytest.raises(FtwError) as stopped:
+        distill.run(p_stop, limit=1, concurrency=1, approve=True)
+    assert stopped.value.code == distill.EXIT_BUDGET == 14
+
+
+def test_decimal_accounting_avoids_float_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0.1 + 0.1 + 0.1 == 0.3：Decimal 记账不因浮点尾差误触预算超限。"""
+    monkeypatch.setenv(KEY_ENV, "sk-decimal")
+    _install(monkeypatch, _queue([_teacher_payload(tokens_in=500_000, tokens_out=500_000)]))
+    project = _project(
+        tmp_path,
+        teacher=_teacher(
+            params={"max_tokens": 100},
+            pricing={
+                "input_per_million": 0.1,
+                "output_per_million": 0.1,
+                "currency": "USD",
+                "source": "test",
+                "verified_on": "2026-12-28",
+            },
+        ),
+        distill_section={"enabled": True, "budget": {"usd": 0.3, "on_exceed": "stop"}},
+        seeds=_seeds(3),
+    )
+    summary = distill.run(project, limit=3, concurrency=1)
+    assert summary["done"] == 3
+    assert summary["costs_by_currency"]["USD"] == 0.3
+    agg = distill._aggregate_costs(
+        [
+            {"currency": "USD", "cost": 0.1, "status": "ok"},
+            {"currency": "USD", "cost": 0.2, "status": "ok"},
+        ]
+    )
+    assert agg["costs_by_currency"]["USD"] == 0.3
+
+
+def test_sleep_wakes_on_abort_and_execute_waits_for_inflight_before_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_sleep 收到 abort 立即唤醒；_execute 退出前等在途线程收尾，防止 client 早关。"""
+    import threading
+    import time
+
+    abort = threading.Event()
+    timer = threading.Timer(0.05, abort.set)
+    timer.start()
+    started = time.monotonic()
+    distill._sleep(10.0, abort)
+    elapsed = time.monotonic() - started
+    timer.cancel()
+    assert elapsed < 1.0
+
+    monkeypatch.setenv(KEY_ENV, "sk-shutdown")
+    events: list[str] = []
+    in_second = threading.Event()
+    release_second = threading.Event()
+
+    from contextlib import nullcontext
+
+    class _SlowClient:
+        def __init__(self) -> None:
+            self._calls = 0
+            self._lock = threading.Lock()
+
+        def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> Any:
+            with self._lock:
+                self._calls += 1
+                idx = self._calls
+            if idx == 1:
+                assert in_second.wait(timeout=2.0)
+                return httpx.Response(429, headers={"Retry-After": "999"}, json={})
+            in_second.set()
+            release_second.wait(timeout=0.3)
+            events.append("worker_done")
+            return httpx.Response(200, json=_teacher_payload())
+
+        def stream(
+            self,
+            _method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json: dict[str, Any],
+            timeout: float,
+            follow_redirects: bool,
+        ) -> Any:
+            assert follow_redirects is False
+            return nullcontext(self.post(url, headers=headers, json=json))
+
+        def close(self) -> None:
+            events.append("client_closed")
+
+    monkeypatch.setattr(distill, "_build_client", lambda _cfg: _SlowClient())
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(2))
+    with pytest.raises(FtwError) as exc:
+        distill.run(project, limit=2, concurrency=2)
+    release_second.set()
+    assert exc.value.code == distill.EXIT_TEACHER
+    assert events == ["worker_done", "client_closed"]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://169.254.169.254/latest/meta-data",
+        "http://[fe80::1]/v1",
+        "http://[::ffff:169.254.169.254]/v1",
+        "http://224.0.0.1/v1",
+        "http://[ff02::1]/v1",
+        "http://0.0.0.0/v1",
+        "http://[::]/v1",
+        "http://10.0.0.1/v1",
+        "http://172.16.0.1/v1",
+        "http://192.168.1.1/v1",
+        "http://127.0.0.1:8000/v1",
+        "http://localhost:8000/v1",
+        "http://[::1]:8000/v1",
+    ],
+)
+def test_ssrf_blocks_metadata_private_and_non_local_loopback(
+    bad_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非本地 provider 与无 provider 评委均拒绝 metadata/链路本地/私网/组播/未指定/回环。"""
+    import dataclasses
+
+    monkeypatch.setenv(KEY_ENV, "sk-ssrf")
+    p_teacher = tmp_path / "t"
+    p_teacher.mkdir()
+    _project(p_teacher, teacher=_teacher(provider="deepseek", base_url=bad_url))
+    with pytest.raises(FtwError) as exc_t:
+        distill.load_teacher(p_teacher)
+    assert exc_t.value.code == distill.EXIT_CONFIG == 2
+
+    p_ok = tmp_path / "ok"
+    p_ok.mkdir()
+    _project(p_ok, teacher=_teacher(provider="deepseek", base_url="http://teacher.invalid/v1"))
+    ok_cfg = distill.load_teacher(p_ok)
+    with pytest.raises(FtwError) as exc_build:
+        distill._build_client(dataclasses.replace(ok_cfg, base_url=bad_url))
+    assert exc_build.value.code == distill.EXIT_CONFIG == 2
+
+    ctx = distill.RunContext(
+        project_dir=p_ok,
+        cfg=ok_cfg,
+        prompt=distill._load_prompt(p_ok),
+        trace_path=p_ok / "t.jsonl",
+        fixture=None,
+        client=None,
+        client_injected=True,
+    )
+    with pytest.raises(FtwError) as exc_judge:
+        distill._judge_http_client(ctx, None, bad_url)
+    assert exc_judge.value.code == distill.EXIT_CONFIG == 2
+
+
+def test_ssrf_dns_and_allowed_local_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DNS 解析指向 metadata 被拒；ollama/vllm 允许回环 127.0.0.1/localhost/[::1]。"""
+    import socket
+
+    for idx, (provider, url) in enumerate(
+        [
+            ("ollama", "http://127.0.0.1:11434/v1"),
+            ("ollama", "http://localhost:11434/v1"),
+            ("vllm", "http://[::1]:8000/v1"),
+        ]
+    ):
+        proj = tmp_path / f"local_{idx}"
+        proj.mkdir()
+        _project(proj, teacher=_teacher(provider=provider, base_url=url, api_key_env=None))
+        cfg = distill.load_teacher(proj)
+        assert cfg.base_url == url
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 0))],
+    )
+    proj_dns = tmp_path / "dns_rebind"
+    proj_dns.mkdir()
+    _project(proj_dns, teacher=_teacher(provider="deepseek", base_url="https://rebind.example/v1"))
+    with pytest.raises(FtwError) as exc_dns:
+        distill.load_teacher(proj_dns)
+    assert exc_dns.value.code == distill.EXIT_CONFIG == 2
+
+
+def test_retry_after_handles_naive_http_date() -> None:
+    """无时区 HTTP 日期不抛 TypeError：过去日期返 0，未来日期返正秒数。"""
+    from datetime import UTC, datetime, timedelta
+
+    past = httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00"})
+    assert distill._retry_after(past) == 0.0
+
+    future_str = (datetime.now(UTC) + timedelta(seconds=30)).strftime("%a, %d %b %Y %H:%M:%S")
+    future = httpx.Response(429, headers={"Retry-After": future_str})
+    wait = distill._retry_after(future)
+    assert 0.0 < wait <= 35.0
+
+
+def test_cache_key_sensitive_to_provider_thinking_and_prompt(tmp_path: Path) -> None:
+    """provider、thinking_mode、prompt.system、prompt.template 任一变化均换缓存键。"""
+    import dataclasses
+
+    project = _project(tmp_path, teacher=_teacher(api_key_env=None))
+    cfg = distill.load_teacher(project)
+    prompt = distill.PromptTemplate(version="v1", system="sys-a", template="{input}")
+    base = distill._cache_key("hello", cfg, prompt)
+
+    assert distill._cache_key("hello", dataclasses.replace(cfg, provider="openai"), prompt) != base
+    assert (
+        distill._cache_key("hello", dataclasses.replace(cfg, thinking_mode="answer_only"), prompt)
+        != base
+    )
+    assert (
+        distill._cache_key("hello", cfg, dataclasses.replace(prompt, system="sys-b")) != base
+    )
+    assert (
+        distill._cache_key("hello", cfg, dataclasses.replace(prompt, template="Q: {input}")) != base
+    )
+
+
+@pytest.mark.parametrize(
+    "raw_content",
+    [
+        '{"score": NaN, "reason": "bad"}',
+        '{"score": Infinity, "reason": "bad"}',
+        '{"score": -Infinity, "reason": "bad"}',
+        '{"score": 1.5, "reason": "too high"}',
+        '{"score": -0.1, "reason": "too low"}',
+        '{"score": true, "reason": "bool"}',
+    ],
+)
+def test_parse_judge_rejects_non_finite_and_out_of_range_scores(raw_content: str) -> None:
+    result = distill._parse_judge(raw_content)
+    assert result["score"] == 0.0
+    assert result["reason"]
+
+
+def test_atomic_write_cache_executable_scrub_and_dead_helpers_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """原子写缓存不留 .tmp、失败不破坏旧缓存；可执行证据脱敏；死辅助函数已删除。"""
+    import os
+
+    secret = "sk-exec-evidence-secret-99"
+    monkeypatch.setenv(KEY_ENV, secret)
+    project = _project(tmp_path, teacher=_teacher(), seeds=_seeds(1))
+    cfg = distill.load_teacher(project)
+    ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=distill._load_prompt(project),
+        trace_path=project / "t.jsonl",
+        fixture=None,
+        client=None,
+    )
+    distill._write_cache(ctx, "abc123", {"ok": 1})
+    cache_dir = project / distill.CACHE_DIR
+    assert list(cache_dir.glob("*.tmp")) == []
+    assert json.loads((cache_dir / "abc123.json").read_text(encoding="utf-8")) == {"ok": 1}
+
+    def boom_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", boom_replace)
+    with pytest.raises(OSError, match="disk full"):
+        distill._write_cache(ctx, "abc123", {"ok": 2})
+    assert list(cache_dir.glob("*.tmp")) == []
+    assert json.loads((cache_dir / "abc123.json").read_text(encoding="utf-8")) == {"ok": 1}
+
+    seed = {
+        "id": "s1",
+        "input": "q",
+        "verify": {"command": ["python3", "-c", f"print('{secret}')"]},
+    }
+    verdict, evidence = distill._run_executable(ctx, seed, {"input": "q", "content": "a"})
+    assert verdict == "pass"
+    assert secret not in evidence
+
+    assert not hasattr(distill, "_jaccard")
+    assert not hasattr(distill, "_is_duplicate")
+
+
+@pytest.mark.parametrize(
+    "dns_behavior",
+    [
+        "oserror",
+        "empty",
+        "malformed_ip",
+    ],
+)
+def test_ssrf_dns_failure_empty_and_malformed_ip_fail_closed(
+    dns_behavior: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DNS 解析异常、空结果或非法 IP 均 fail-closed 抛 EXIT_CONFIG=2。"""
+    import socket
+
+    def fake_getaddrinfo(*_a: Any, **_kw: Any) -> list[Any]:
+        if dns_behavior == "oserror":
+            raise socket.gaierror(-2, "Name or service not known")
+        if dns_behavior == "empty":
+            return []
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("not-an-ip", 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    project = _project(
+        tmp_path, teacher=_teacher(provider="deepseek", base_url="https://x.invalid/v1")
+    )
+    with pytest.raises(FtwError) as exc:
+        distill.load_teacher(project)
+    assert exc.value.code == distill.EXIT_CONFIG == 2
+
+
+def test_request_headers_omits_empty_bearer_when_api_key_env_unset_or_blank(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """配置了 api_key_env 但环境变量缺失或全空白时，不发送空 Authorization: Bearer 头。"""
+    project = _project(tmp_path, teacher=_teacher(api_key_env="UNSET_TEACHER_KEY"))
+    cfg = distill.load_teacher(project)
+    ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=distill._load_prompt(project),
+        trace_path=project / "t.jsonl",
+        fixture=None,
+        client=None,
+    )
+
+    monkeypatch.delenv("UNSET_TEACHER_KEY", raising=False)
+    headers_unset = distill._request_headers(ctx, None, use_teacher_auth=True)
+    assert "Authorization" not in headers_unset
+
+    monkeypatch.setenv("UNSET_TEACHER_KEY", "   ")
+    headers_blank = distill._request_headers(ctx, None, use_teacher_auth=True)
+    assert "Authorization" not in headers_blank
+
+    monkeypatch.setenv("UNSET_TEACHER_KEY", "sk-real-key")
+    headers_set = distill._request_headers(ctx, None, use_teacher_auth=True)
+    assert headers_set["Authorization"] == "Bearer sk-real-key"
+
+
+def test_post_json_rejects_oversized_content_length_and_chunked_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_post_json 流式限长：超限 Content-Length 与无头 chunked 流均立即拒收且不重试。"""
+    cap = 100 * 1024
+    monkeypatch.setattr(distill, "MAX_RESPONSE_BYTES", cap)
+    project = _project(tmp_path, teacher=_teacher(api_key_env=None))
+    cfg = distill.load_teacher(project)
+    prompt = distill._load_prompt(project)
+
+    class _BoomStream(httpx.SyncByteStream):
+        def __iter__(self) -> Any:
+            raise AssertionError("Content-Length 超限时绝不能读取响应体")
+
+    cl_calls = 0
+
+    def _cl_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal cl_calls
+        cl_calls += 1
+        return httpx.Response(
+            200,
+            headers={"Content-Length": str(cap + 1)},
+            stream=_BoomStream(),
+        )
+
+    cl_ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=prompt,
+        trace_path=project / "t.jsonl",
+        fixture=None,
+        client=httpx.Client(transport=httpx.MockTransport(_cl_handler)),
+    )
+    cl_outcome = distill._post_json(cl_ctx, {"ok": True})
+    assert cl_outcome.body is None
+    assert "超过大小上限" in (cl_outcome.error or "")
+    assert cl_calls == 1
+
+    chunks_read = 0
+
+    class _ChunkedStream(httpx.SyncByteStream):
+        def __iter__(self) -> Any:
+            nonlocal chunks_read
+            for _ in range(10):
+                chunks_read += 1
+                yield b"x" * (64 * 1024)
+
+    chunk_calls = 0
+
+    def _chunk_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal chunk_calls
+        chunk_calls += 1
+        return httpx.Response(200, stream=_ChunkedStream())
+
+    chunk_ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=prompt,
+        trace_path=project / "t.jsonl",
+        fixture=None,
+        client=httpx.Client(transport=httpx.MockTransport(_chunk_handler)),
+    )
+    chunk_outcome = distill._post_json(chunk_ctx, {"ok": True})
+    assert chunk_outcome.body is None
+    assert "超过大小上限" in (chunk_outcome.error or "")
+    assert chunk_calls == 1
+    assert chunks_read == 2
+
+
+def test_post_json_handles_gzip_response_and_preserves_retry_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gzip 响应经 iter_bytes 解压后不再触发 DecodingError，且 Retry-After 等头完整保留。"""
+    import gzip
+
+    from ftflow.core import llm_client
+
+    project = _project(tmp_path, teacher=_teacher(api_key_env=None))
+    cfg = distill.load_teacher(project)
+    prompt = distill._load_prompt(project)
+    expected = _teacher_payload(content="gzip ok")
+    compressed_ok = gzip.compress(json.dumps(expected).encode("utf-8"))
+    compressed_429 = gzip.compress(json.dumps({"error": "rate limit"}).encode("utf-8"))
+    attempts = 0
+
+    def _gzip_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(
+                429,
+                content=compressed_429,
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Encoding": "gzip",
+                    "Content-Length": str(len(compressed_429)),
+                    "Retry-After": "1",
+                    "X-Trace-Id": "t-429",
+                },
+            )
+        return httpx.Response(
+            200,
+            content=compressed_ok,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Encoding": "gzip",
+                "Content-Length": str(len(compressed_ok)),
+                "X-Trace-Id": "t-200",
+            },
+        )
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(distill, "_sleep", lambda s: sleeps.append(s))
+
+    with httpx.Client(transport=httpx.MockTransport(_gzip_handler)) as client:
+        status, resp_headers, raw = llm_client.stream_post_response(
+            client,
+            llm_client.StreamPostSpec(
+                url="http://teacher.invalid/v1/chat/completions",
+                payload={"ok": True},
+                headers={"Content-Type": "application/json"},
+            ),
+        )
+        assert status == 429
+        lower_keys = {k.lower() for k in resp_headers}
+        assert "content-encoding" not in lower_keys
+        assert "content-length" not in lower_keys
+        assert {k.lower(): v for k, v in resp_headers.items()}["retry-after"] == "1"
+        assert {k.lower(): v for k, v in resp_headers.items()}["x-trace-id"] == "t-429"
+        assert json.loads(raw.decode("utf-8")) == {"error": "rate limit"}
+
+    attempts = 0
+    ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=prompt,
+        trace_path=project / "t.jsonl",
+        fixture=None,
+        client=httpx.Client(transport=httpx.MockTransport(_gzip_handler)),
+    )
+    outcome = distill._post_json(ctx, {"ok": True})
+    assert outcome.error is None
+    assert outcome.body == expected
+    assert sleeps == [1.0]
+    assert attempts == 2

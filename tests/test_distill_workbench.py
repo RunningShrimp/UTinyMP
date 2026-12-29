@@ -23,6 +23,17 @@ from ftflow.core.errors import (
 from ftflow.core.workspace import init_workspace, new_project
 
 
+@pytest.fixture(autouse=True)
+def _stub_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+
 @pytest.fixture()
 def ws(tmp_path: Path) -> Path:
     init_workspace(tmp_path, "ws")
@@ -658,3 +669,29 @@ def test_plan_seed_generation_treats_whitespace_api_key_as_missing(ws: Path) -> 
     plan = dwb.plan_seed_generation(ws, "demo", dwb.SeedGenOptions(goal="客服", count=3))
     assert plan["has_api_key"] is False
     assert any("API Key" in w for w in plan["warnings"])
+
+
+def test_generate_seeds_blocks_ssrf_targets(ws: Path) -> None:
+    opts = dwb.SeedGenOptions(goal="客服", count=1, confirm=True)
+    settings_path = ws / "state" / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    for provider, bad_url in (
+        ("ollama", "http://169.254.169.254/latest/meta-data"),
+        ("openai", "http://127.0.0.1:11434/v1"),
+    ):
+        # 直接落盘绕过 save-time 校验，验证 generate_seeds 运行时 SSRF 防线。
+        settings_path.write_text(
+            json.dumps(
+                {
+                    "distill_teacher": {
+                        "provider": provider,
+                        "base_url": bad_url,
+                        "model": "m",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(FtwError) as caught:
+            dwb.generate_seeds(ws, "demo", opts)
+        assert caught.value.code == EXIT_CONFIG

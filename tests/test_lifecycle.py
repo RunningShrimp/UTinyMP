@@ -16,7 +16,6 @@ from ftflow.core import (
     jobs,
     lifecycle,
     locks,
-    overview,
     paths,
     registry,
     runner,
@@ -84,14 +83,14 @@ def test_display_name_validation_and_golden_schema(tmp_path: Path) -> None:
     golden = json.loads(Path("tests/golden/project_schema.json").read_text(encoding="utf-8"))
     assert spec.Project.model_json_schema() == golden
     # templates/project/* 冻结不变：hash 稳定且新建工程零模板漂移。
-    assert overview.lock_drift(proj)["drift"] == []
+    assert workspace.lock_drift(proj)["drift"] == []
     assert len(paths.template_hash()) == 16
 
 
 def test_legacy_chat_db_migration_runs_ensure_columns_before_index(tmp_path: Path) -> None:
-    root = _init_ws(tmp_path)
+    root = tmp_path / "ws"
     db_path = chat.store_path(root)
-    db_path.unlink(missing_ok=True)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db_path)
     conn.execute(
         """
@@ -116,7 +115,6 @@ def test_legacy_chat_db_migration_runs_ensure_columns_before_index(tmp_path: Pat
     conn.commit()
     conn.close()
 
-    chat._INITIALIZED_CHAT_DBS.discard(db_path.resolve())
     got = chat.get_conversation(root, "conv-old-1")
     assert got.project == "demo"
     assert [c.id for c in chat.list_conversations(root)] == ["conv-old-1"]
@@ -150,7 +148,6 @@ def test_legacy_jobs_db_migration_and_filters(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
-    jobs._INITIALIZED_DBS.discard(db_path.resolve())
     assert [j.id for j in jobs.active_project_jobs(root, "demo")] == ["job-old-1"]
     archived = jobs.archive_project_jobs(
         root, "demo", "trash-20261226-120000-abcdef", "2026-12-26"
@@ -192,7 +189,7 @@ def test_rename_no_self_deadlock_zero_drift_and_staged_clone(
     # 若 rename 预持 edit:demo 锁，flock 非重入必触发 EXIT_CONCURRENT。
     renamed = lifecycle.rename_display_name(root, "demo", "新客服助手")
     assert renamed["display_name"] == "新客服助手"
-    assert overview.lock_drift(proj)["drift"] == []
+    assert workspace.lock_drift(proj)["drift"] == []
     assert spec.load_project(proj / "project.yaml")[0].metadata.display_name == "新客服助手"
 
     with locks.acquire(root, ("edit:demo",)):

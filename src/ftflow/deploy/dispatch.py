@@ -25,7 +25,7 @@ from typing import Any, Literal
 
 import ftflow
 from ftflow.adapters import container
-from ftflow.core import jobs, locks, paths, runner, runtime_plan
+from ftflow.core import fs, jobs, locks, paths, runner, runtime_plan
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.spec import load_project
 from ftflow.deploy import remote
@@ -272,9 +272,7 @@ def _write_remote_note(run_dir: Path, note: _RemoteNote) -> None:
         "execution_plan": note.execution_plan,
         "created_at": runner.timestamp(),
     }
-    (run_dir / "remote.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    fs.atomic_write_json(run_dir / "remote.json", payload)
 
 
 def _write_log(root: Path, log_relative: str, text: str) -> None:
@@ -594,11 +592,20 @@ def dispatch_train(
     return _wait_and_collect(root, project_dir, target, job_id, run, log_relative)
 
 
-def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
-    """重连远端任务：远端跑完了就把日志与产物收回来（detach 之后的补收）。
+def _write_collect_log(root: Path, log_relative: str, text: str) -> None:
+    """回收尾部日志时不得用较短的 LOG_TAIL 快照截断本地已流式落盘的更长日志。"""
+    path = root / log_relative
+    incoming = text.encode("utf-8")
+    if path.is_file():
+        try:
+            if path.stat().st_size > len(incoming):
+                return
+        except OSError:
+            pass
+    _write_log(root, log_relative, text)
 
-    联系不上时按「上次联系」算断线时长：超过 60 秒就标 lost，保留最后日志。
-    """
+
+def _collect_locked(root: Path, alias: str, job_id: str) -> dict[str, Any]:
     target = remote.get_remote(root, alias)
     job = jobs.get_job(root, job_id)
     project_dir = root / "projects" / job.project
@@ -631,7 +638,7 @@ def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
         return {"job_id": job_id, "status": "running", "exit_code": None, "files": []}
     exit_code = _exit_code(status)
     # 日志先拉回来：本地指标与折线都从它算。
-    _write_log(root, job.log_path, remote.job_log(target, job_id, LOG_TAIL))
+    _write_collect_log(root, job.log_path, remote.job_log(target, job_id, LOG_TAIL))
     fetched = _collect(
         root, project_dir, target, job_id, run, job.log_path,
         exit_code, runner.elapsed_seconds(job.started_at),
@@ -644,12 +651,17 @@ def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
     }
 
 
-def stop_remote(root: Path, alias: str, job_id: str) -> dict[str, Any]:
-    """停远端任务：agent 先 SIGTERM 进程组，宽限到了再强杀；产物尽量回收。
+def collect(root: Path, alias: str, job_id: str) -> dict[str, Any]:
+    """重连远端任务：远端跑完了就把日志与产物收回来（detach 之后的补收）。
 
-    远端联系不上或未能确认远端已停时：标 lost（保持 R6 同卡独占封锁，避免放行
-    第二个任务撞同一 GPU），绝不标 cancelled；仅当确认远端已停才标 cancelled。
+    联系不上时按「上次联系」算断线时长：超过 60 秒就标 lost，保留最后日志。
     """
+    job = jobs.get_job(root, job_id)
+    with locks.acquire(root, (f"remote_sync-{job.id}",)):
+        return _collect_locked(root, alias, job.id)
+
+
+def _stop_remote_locked(root: Path, alias: str, job_id: str) -> dict[str, Any]:
     target = remote.get_remote(root, alias)
     job = jobs.get_job(root, job_id)
     project_dir = root / "projects" / job.project
@@ -680,6 +692,17 @@ def stop_remote(root: Path, alias: str, job_id: str) -> dict[str, Any]:
     return {"job_id": job_id, "remote": result, "files": fetched}
 
 
+def stop_remote(root: Path, alias: str, job_id: str) -> dict[str, Any]:
+    """停远端任务：agent 先 SIGTERM 进程组，宽限到了再强杀；产物尽量回收。
+
+    远端联系不上或未能确认远端已停时：标 lost（保持 R6 同卡独占封锁，避免放行
+    第二个任务撞同一 GPU），绝不标 cancelled；仅当确认远端已停才标 cancelled。
+    """
+    job = jobs.get_job(root, job_id)
+    with locks.acquire(root, (f"remote_sync-{job.id}",)):
+        return _stop_remote_locked(root, alias, job.id)
+
+
 def _validate_relative_path(raw: str, label: str) -> Path:
     if not raw or "\x00" in raw:
         raise FtwError(f"{label} 非法：{raw!r}", code=EXIT_CONFIG)
@@ -705,20 +728,8 @@ def _validate_job_paths(root: Path, job: jobs.Job) -> tuple[Path, Path | None]:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """原子写 JSON：同目录 mkstemp + fsync + os.replace，异常清理临时文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    """原子写 JSON：复用 core.fs.atomic_write_json（拒软链 + mkstemp + fsync + replace）。"""
+    fs.atomic_write_json(path, payload)
 
 
 def _apply_delta_bytes(path: Path, text: str, *, truncated: bool) -> None:
@@ -957,7 +968,7 @@ def _drain_trailing_log(
         if stalled:
             break
     tail_text = remote.job_log(target, job.id, LOG_TAIL)
-    _apply_delta_bytes(log_path, tail_text, truncated=True)
+    _write_collect_log(root, job.log_path, tail_text)
     cursor["log_offset"] = max(cursor["log_offset"], last_size)
 
 

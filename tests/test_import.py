@@ -18,21 +18,6 @@ from ftflow.core.errors import FtwError
 from ftflow.core.spec import load_project
 from ftflow.core.workspace import init_workspace, new_project
 
-SCRIPT = """#!/bin/bash
-set -euo pipefail
-export HF_TOKEN=real-token-must-not-be-copied
-MODEL_NAME_OR_PATH=Qwen/Qwen2.5-0.5B-Instruct
-DATA_DIR=data/train.jsonl
-python -m llamafactory.cli train \\
-  --dataset_dir $DATA_DIR \\
-  --model_name_or_path $MODEL_NAME_OR_PATH \\
-  --learning_rate 2e-5 \\
-  --num_train_epochs 3 \\
-  --per_device_train_batch_size 2 \\
-  --gradient_accumulation_steps 4 \\
-  --lora_rank 8
-"""
-
 
 def make(tmp_path: Path) -> Path:
     init_workspace(tmp_path, "ws")
@@ -182,122 +167,6 @@ def test_import_keeps_project_yaml_valid(tmp_path: Path) -> None:
     assert errors == []
 
 
-def test_wrap_script_creates_wrapper_project(tmp_path: Path) -> None:
-    """US-IMPORT-001：接已有脚本，原脚本一字不改。"""
-    init_workspace(tmp_path, "ws")
-    script = tmp_path / "train.sh"
-    script.write_text(SCRIPT, encoding="utf-8")
-    before = hashlib.sha256(script.read_bytes()).hexdigest()
-
-    project = tmp_path / "projects" / "wrapped"
-    meta = importer.wrap_script(project, script)
-
-    assert hashlib.sha256(script.read_bytes()).hexdigest() == before
-    assert (project / "train" / "original_train.sh").is_file()
-    assert (project / "train" / "train.py").is_file()
-    assert meta["sha256"] == before
-    assert meta["detected"]["model"] == "Qwen/Qwen2.5-0.5B-Instruct"
-    assert meta["detected"]["hyperparameters"]["lr"] == 2e-05
-    assert meta["detected"]["hyperparameters"]["epochs"] == 3
-    assert meta["detected"]["hyperparameters"]["batch_size"] == 2
-    assert meta["detected"]["hyperparameters"]["grad_accum"] == 4
-    assert meta["detected"]["backend_options"]["lora_rank"] == 8
-
-
-def test_wrap_script_writes_spec_and_env_example(tmp_path: Path) -> None:
-    init_workspace(tmp_path, "ws")
-    script = tmp_path / "train.sh"
-    script.write_text(SCRIPT, encoding="utf-8")
-    project = tmp_path / "projects" / "wrapped"
-    importer.wrap_script(project, script)
-
-    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
-    assert spec["model"]["id"] == "Qwen/Qwen2.5-0.5B-Instruct"
-    assert spec["training"]["hyperparameters"]["epochs"] == 3
-    _, errors = load_project(project / "project.yaml")
-    assert errors == []
-
-    env_example = (project / ".env.example").read_text(encoding="utf-8")
-    assert "HF_TOKEN" in env_example
-    assert "real-token-must-not-be-copied" not in env_example
-
-
-def test_wrap_script_rejects_missing_script(tmp_path: Path) -> None:
-    init_workspace(tmp_path, "ws")
-    project = tmp_path / "projects" / "wrapped"
-    with pytest.raises(FtwError) as caught:
-        importer.wrap_script(project, tmp_path / "nope.sh")
-    assert caught.value.code == 4
-
-
-def test_wrap_script_rejects_unsafe_script_name(tmp_path: Path) -> None:
-    """文件名要能安全拼进包装器模板：含引号的脚本名直接拒绝，不产出语法坏的 train.py。"""
-    init_workspace(tmp_path, "ws")
-    script = tmp_path / 'in"j.sh'
-    script.write_text(SCRIPT, encoding="utf-8")
-    project = tmp_path / "projects" / "wrapped"
-    with pytest.raises(FtwError) as caught:
-        importer.wrap_script(project, script)
-    assert caught.value.code == 4
-    assert "字母、数字、点、下划线" in (caught.value.hint or "")
-    assert not (project / "train" / "train.py").exists()
-
-
-def test_wrap_script_accepts_safe_special_names(tmp_path: Path) -> None:
-    """合法字符（点、下划线、连字符）照常通过：包装器里的字面量要能 parse。"""
-    init_workspace(tmp_path, "ws")
-    script = tmp_path / "my_train-v2.final.sh"
-    script.write_text(SCRIPT, encoding="utf-8")
-    project = tmp_path / "projects" / "wrapped"
-    importer.wrap_script(project, script)
-    wrapper = (project / "train" / "train.py").read_text(encoding="utf-8")
-    compile(wrapper, "train.py", "exec")
-    assert "original_my_train-v2.final.sh" in wrapper
-
-
-def test_wrap_script_reports_missing_fields(tmp_path: Path) -> None:
-    """解析不到的字段要如实记下来，不能瞎填。"""
-    init_workspace(tmp_path, "ws")
-    script = tmp_path / "plain.sh"
-    script.write_text("#!/bin/bash\necho hi\n", encoding="utf-8")
-    project = tmp_path / "projects" / "wrapped"
-    meta = importer.wrap_script(project, script)
-    assert meta["detected"] == {}
-    assert "model" in meta["not_detected"]
-    spec = yaml.safe_load((project / "project.yaml").read_text(encoding="utf-8"))
-    assert spec["model"]["id"] == "Qwen/Qwen2.5-0.5B-Instruct"
-
-
-def test_wrap_script_accepts_root_and_name(tmp_path: Path) -> None:
-    """CLI 的调用形态：wrap_script(root, name, script)。"""
-    init_workspace(tmp_path, "ws")
-    script = tmp_path / "train.sh"
-    script.write_text(SCRIPT, encoding="utf-8")
-    meta = importer.wrap_script(tmp_path, "wrapped", script)
-    project = tmp_path / "projects" / "wrapped"
-    assert meta["project"] == str(project)
-    assert meta["original_sha256"] == hashlib.sha256(script.read_bytes()).hexdigest()
-    assert (project / "train" / "original_train.sh").is_file()
-
-
-def test_wrap_script_forwards_exit_code(tmp_path: Path) -> None:
-    """包装器只是转发：原脚本的输出与退出码要原样传出来。"""
-    init_workspace(tmp_path, "ws")
-    script = tmp_path / "train.sh"
-    script.write_text("#!/bin/bash\necho hello-from-original\nexit 3\n", encoding="utf-8")
-    project = tmp_path / "projects" / "wrapped"
-    importer.wrap_script(project, script)
-    result = subprocess.run(
-        [sys.executable, "train/train.py"],
-        cwd=project,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 3
-    assert "hello-from-original" in result.stdout
-
-
 # --- build_data.py 模板：坏行与清洗分开计数（PRD §12、US-DATA-003） ---
 
 
@@ -398,6 +267,63 @@ def test_import_sharegpt_alpaca_and_chinese_aliases_and_profile_p95(tmp_path: Pa
         assert field["tokens"]["p95"] >= field["tokens"]["p50"]
     p95_total = generator._profile_p95_tokens(project)
     assert p95_total is not None and p95_total > 0
+
+
+def test_streaming_profile_raw_sha256_and_bounded_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """流式画像按原始字节算 SHA-256，蓄水池与预览严格有界，写入走原子文件。"""
+    project = make(tmp_path)
+    raw = project / "datasets" / "source" / "raw.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        json.dumps(
+            {
+                "messages": [
+                    {"role": "user", "content": f"问题编号 {i:03d}，请解释什么是微调？"},
+                    {"role": "assistant", "content": f"回答编号 {i:03d}，微调是指在基座上续训。"},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        for i in range(60)
+    ]
+    lines.append(lines[0])
+    payload_bytes = ("\n".join(lines) + "\n").encode("utf-8")
+    raw.write_bytes(payload_bytes)
+    monkeypatch.setattr(profile, "RESERVOIR_SIZE", 16)
+
+    prof = profile.generate_profile(project)
+    assert prof["rows"] == 61
+    assert prof["source_sha256"] == hashlib.sha256(payload_bytes).hexdigest()
+    assert len(prof["preview"]) == profile.PREVIEW_ROWS == 50
+    assert prof["quality"]["duplicate_rows"] == 1
+    assert (project / "reports" / "profile.json").read_text(encoding="utf-8").endswith("\n")
+    assert (project / "reports" / "generation.md").is_file()
+
+
+def test_profile_rejects_symlink_and_oversized_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """profile.py 拒绝工程内软链数据源，且单行超限 fail-closed 退 EXIT_PARSE。"""
+    project = make(tmp_path)
+    raw = project / "datasets" / "source" / "raw.jsonl"
+    raw.parent.mkdir(parents=True, exist_ok=True)
+    real_inside = project / "datasets" / "source" / "real.jsonl"
+    real_inside.write_text(
+        '{"messages": [{"role": "user", "content": "你好"}]}\n', encoding="utf-8"
+    )
+    raw.symlink_to(real_inside)
+    with pytest.raises(FtwError) as sym_err:
+        profile.generate_profile(project)
+    assert sym_err.value.code == 2
+
+    raw.unlink()
+    raw.write_text(json.dumps({"text": "x" * 100}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(profile, "MAX_LINE_BYTES", 64)
+    with pytest.raises(FtwError) as line_err:
+        profile.generate_profile(project)
+    assert line_err.value.code == 3
 
 
 # --- ADR-0022：上传预览（preview_upload）与显式列映射（run_import mapping） ---

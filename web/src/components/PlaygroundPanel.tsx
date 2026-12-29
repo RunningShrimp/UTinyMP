@@ -19,13 +19,13 @@ import {
   type PlaygroundStatus,
   type PlaygroundStreamEvent,
 } from "../lib/api";
-import { resolvePlaygroundPhase } from "../lib/m1a_fixes";
 import {
   parseBlindVoteExport,
+  resolvePlaygroundPhase,
   shuffleBlindOrder,
   type BlindVoteTurnInput,
   type BlindVoteWinner,
-} from "../lib/m1e_helpers";
+} from "../lib/domain_ui";
 import {
   AlertTriangleIcon,
   DownloadIcon,
@@ -164,6 +164,7 @@ export function PlaygroundPanel({
   const epochRef = useRef(0);
   const pollEpochRef = useRef(0);
   const refreshEpochRef = useRef(0);
+  const idleCheckInFlightRef = useRef(false);
   const phaseRef = useRef<PlaygroundPhase>("loading");
   phaseRef.current = phase;
   const onStatusChangeRef = useRef(onStatusChange);
@@ -361,11 +362,13 @@ export function PlaygroundPanel({
   useEffect(() => {
     if (phase !== "running" || idleTimeoutS <= 0 || lastActivityAt === null) return;
     const epoch = epochRef.current;
+    idleCheckInFlightRef.current = false;
     const timer = window.setInterval(() => {
       const current = Date.now();
       setNowMs(current);
       const elapsedS = Math.floor((current - lastActivityAt) / 1000);
-      if (elapsedS >= idleTimeoutS + 2) {
+      if (elapsedS >= idleTimeoutS + 2 && !idleCheckInFlightRef.current) {
+        idleCheckInFlightRef.current = true;
         void getPlaygroundStatus(name, token)
           .then((next) => {
             if (epochRef.current !== epoch) return;
@@ -383,10 +386,18 @@ export function PlaygroundPanel({
               onAuthErrorRef.current?.(caught);
             }
             // 静默忽略后台检查偶发抖动
+          })
+          .finally(() => {
+            if (epochRef.current === epoch) {
+              idleCheckInFlightRef.current = false;
+            }
           });
       }
     }, 1000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      idleCheckInFlightRef.current = false;
+    };
   }, [phase, idleTimeoutS, lastActivityAt, name, token]);
 
   async function runStartRequest(adapterChoice: string, epoch: number): Promise<void> {

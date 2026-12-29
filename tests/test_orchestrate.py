@@ -226,6 +226,8 @@ def test_preflight_remote_container_skips_local_runner_preflight(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """PERF-08：远端容器模式绝不调用本机 _runner_preflight_checks。"""
+    from ftflow.core import runtime_plan
+
     spec_path = workspace / "projects" / "demo" / "project.yaml"
     spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
     spec["runtime"] = {"mode": "container", "image": "ftflow-train:0.1", "gpu": "all"}
@@ -236,13 +238,22 @@ def test_preflight_remote_container_skips_local_runner_preflight(
     def boom(_project: Path) -> list[runner.Check]:
         raise AssertionError("远端容器模式不应调用本机 _runner_preflight_checks")
 
+    env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="RTX 4090",
+        podman_working=True,
+        source="remote",
+    )
     monkeypatch.setattr(orchestrate, "_runner_preflight_checks", boom)
+    monkeypatch.setattr(remote, "probe_environment", lambda _r, _a: env)
     monkeypatch.setattr(
-        orchestrate, "_check_hardware_remote", lambda *_a: runner.Check("HARDWARE", True, "ok")
+        remote, "get_remote", lambda _r, _a: {"host": "10.0.0.5", "user": "rs", "port": 22}
     )
-    monkeypatch.setattr(
-        orchestrate, "_check_image", lambda *_a: runner.Check("IMAGE_DIGEST", True, "ok")
-    )
+    monkeypatch.setattr(remote, "gpu_plan", lambda *_a, **_k: ["--device", "nvidia.com/gpu=all"])
+    monkeypatch.setattr(remote, "ensure_remote_image", lambda *_a, **_k: "sha256:ok")
     monkeypatch.setattr(
         orchestrate,
         "_check_model_reachable",
@@ -254,6 +265,7 @@ def test_preflight_remote_container_skips_local_runner_preflight(
     assert by_code["METHOD"].ok and "容器模式" in by_code["METHOD"].message
     assert by_code["ENGINE"].ok and "容器模式" in by_code["ENGINE"].message
     assert by_code["HARDWARE"].ok
+    assert by_code["IMAGE_DIGEST"].ok
 
 
 def test_deploy_preflight_failure_attaches_checks_to_exception(
@@ -497,9 +509,12 @@ def test_preflight_remote_docker_forwards_engine_and_build_args(
     assert seen["build_args"]["TORCH_INDEX_URL"] == "https://download.pytorch.org/whl/cu124"
 
 
-def test_legacy_remote_checks_use_default_gpu_image(
+def test_probe_remote_plan_uses_default_gpu_image(
     workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """经真实 _probe_remote_plan 路径验证未显式指定 image 时默认选 ftflow-train-gpu:0.1。"""
+    from ftflow.core import runtime_plan
+
     project_dir = workspace / "projects" / "demo"
     spec_path = project_dir / "project.yaml"
     spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
@@ -507,26 +522,108 @@ def test_legacy_remote_checks_use_default_gpu_image(
     spec_path.write_text(
         yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
     )
+    env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="RTX 4090",
+        docker_working=True,
+        source="remote",
+    )
     seen: dict[str, str] = {}
+    monkeypatch.setattr(remote, "probe_environment", lambda _r, _a: env)
     monkeypatch.setattr(
         remote, "get_remote", lambda _r, _a: {"host": "10.0.0.5", "user": "rs", "port": 22}
     )
-    monkeypatch.setattr(remote, "probe", lambda _r, _a: {"gpu": "RTX 4090"})
-    monkeypatch.setattr(
-        remote,
-        "gpu_plan",
-        lambda _t, image, _gpu: seen.setdefault("gpu_image", image) and ["--gpus", "all"],
-    )
-    monkeypatch.setattr(
-        remote,
-        "ensure_remote_image",
-        lambda _t, image, _digest="": seen.setdefault("img_image", image) and "sha256:abcd",
-    )
-    hw = orchestrate._check_hardware_remote(workspace, "dk", project_dir)
-    img = orchestrate._check_image(workspace, "dk", project_dir)
+
+    def fake_gpu_plan(_t: Any, image: str, _gpu: str, *, engine: str = "podman") -> list[str]:
+        seen["gpu_image"] = image
+        return ["--gpus", "all"]
+
+    def fake_ensure(
+        _t: Any, image: str, _digest: str = "", *, engine: str = "podman", build_args: Any = None
+    ) -> str:
+        seen["img_image"] = image
+        return "sha256:abcd"
+
+    monkeypatch.setattr(remote, "gpu_plan", fake_gpu_plan)
+    monkeypatch.setattr(remote, "ensure_remote_image", fake_ensure)
+
+    settings = runner.runtime_settings(project_dir)
+    state = orchestrate._probe_remote_plan(workspace, "dk", project_dir, settings)
+    hw = orchestrate._check_hardware_with_plan(state)
+    img = orchestrate._check_image_with_plan(state)
     assert hw.ok and img.ok
     assert seen == {
         "gpu_image": "ftflow-train-gpu:0.1",
         "img_image": "ftflow-train-gpu:0.1",
     }
     assert "ftflow-train-gpu:0.1" in img.message
+
+
+def test_preflight_remote_host_mode_uses_remote_env_not_local_runner(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """远端 host 模式严禁调用本机 _runner_preflight_checks，按探测到的 TargetEnvironment 校验。"""
+    from ftflow.core import runtime_plan
+
+    project_dir = workspace / "projects" / "demo"
+    spec_path = project_dir / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec["runtime"] = {"mode": "host", "gpu": "all"}
+    spec["training"]["steps"][0]["method"] = "qlora"
+    spec_path.write_text(
+        yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        orchestrate,
+        "_runner_preflight_checks",
+        lambda _p: (_ for _ in ()).throw(AssertionError("远端 host 不应调用本机预检")),
+    )
+    monkeypatch.setattr(
+        orchestrate,
+        "_check_model_reachable",
+        lambda *_a: runner.Check("MODEL_REACHABLE", True, "ok"),
+    )
+
+    # 1. CUDA 宿主且引擎/torch/CUDA 兼容 -> METHOD 与 ENGINE 均通过。
+    ready_env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="RTX 4090",
+        python_executable="/usr/bin/python3",
+        torch_version="2.6.0",
+        torch_cuda_version="12.4",
+        engine_cli_present=True,
+        source="remote",
+    )
+    monkeypatch.setattr(remote, "probe_environment", lambda _r, _a: ready_env)
+    ok_checks = {c.code: c for c in orchestrate.preflight_deploy(workspace, "demo", "box")}
+    assert ok_checks["METHOD"].ok
+    assert ok_checks["ENGINE"].ok
+    assert ok_checks["HARDWARE"].ok
+    assert ok_checks["IMAGE_DIGEST"].ok
+
+    # 2. 缺 llamafactory-cli -> ENGINE 失败。
+    no_cli_env = ready_env.model_copy(update={"engine_cli_present": False})
+    monkeypatch.setattr(remote, "probe_environment", lambda _r, _a: no_cli_env)
+    no_cli_checks = {c.code: c for c in orchestrate.preflight_deploy(workspace, "demo", "box")}
+    assert no_cli_checks["ENGINE"].ok is False
+
+    # 3. PyTorch CUDA 与驱动不兼容 -> ENGINE 失败。
+    bad_cuda_env = ready_env.model_copy(update={"torch_cuda_version": "13.0"})
+    monkeypatch.setattr(remote, "probe_environment", lambda _r, _a: bad_cuda_env)
+    bad_cuda_checks = {c.code: c for c in orchestrate.preflight_deploy(workspace, "demo", "box")}
+    assert bad_cuda_checks["ENGINE"].ok is False
+
+    # 4. 非 CUDA 宿主跑 qlora -> METHOD 失败。
+    mps_env = ready_env.model_copy(
+        update={"os_name": "Darwin", "accelerator": "mps", "cuda_max_version": None}
+    )
+    monkeypatch.setattr(remote, "probe_environment", lambda _r, _a: mps_env)
+    mps_checks = {c.code: c for c in orchestrate.preflight_deploy(workspace, "demo", "box")}
+    assert mps_checks["METHOD"].ok is False
+    assert "qlora" in mps_checks["METHOD"].message

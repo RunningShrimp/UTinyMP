@@ -323,3 +323,32 @@ def test_g4_validates_pep508_markers_and_strips_for_lock(tmp_path: Path) -> None
     g4_errors = [i for i in check_g4(project) if i.is_error]
     assert any("依赖被注释掉，视为未钉死" in i.message for i in g4_errors)
 
+
+def test_g4_excludes_local_runtime_module_but_flags_third_party(tmp_path: Path) -> None:
+    """工程根 _runtime.py 被导入时不触发 G4 缺依赖；未钉住的第三方包仍被拦截。"""
+    from ftflow.core.verify import check_g4
+
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    project = new_project(root, "demo", "客服问答", None)
+    (project / "_runtime.py").write_text("VALUE = 1\n", encoding="utf-8")
+    eval_py = project / "eval.py"
+    eval_py.write_text(
+        "from _runtime import VALUE\n" + eval_py.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    train_py = project / "train" / "train.py"
+    train_py.write_text(
+        "import _runtime\n" + train_py.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    assert not [i for i in check_g4(project) if i.is_error]
+
+    eval_py.write_text(
+        "import definitely_unpinned_pkg\n" + eval_py.read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    g4_errors = [i for i in check_g4(project) if i.is_error]
+    assert any("definitely_unpinned_pkg" in i.message for i in g4_errors)
+
+

@@ -8,10 +8,8 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import random
 import re
-import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,9 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-import httpx
-
-from ftflow.core import paths, settings
+from ftflow.core import fs, llm_client, paths, settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_PREFLIGHT, FtwError
 
 EVALUATION_REL_PATH = "reports/evaluation.json"
@@ -38,14 +34,18 @@ CHARS_PER_TOKEN = 2.0
 PROMPT_OVERHEAD_TOKENS = 180
 EST_OUTPUT_TOKENS_PER_SAMPLE = 96
 MAX_ERROR_CHARS = 240
-ANTHROPIC_PROVIDER = "anthropic"
-ANTHROPIC_VERSION = "2023-06-01"
+ANTHROPIC_PROVIDER = llm_client.ANTHROPIC_PROVIDER
+ANTHROPIC_VERSION = llm_client.ANTHROPIC_VERSION
 EVAL_JUDGE_SLOT = "eval_judge"
 WINNER_VALUES = frozenset({"A", "B", "tie"})
 MIN_JUDGE_SCORE = 1.0
 MAX_JUDGE_SCORE = 5.0
 MAX_SEED = 2**31 - 1
 FILE_MODE = 0o644
+MAX_SAMPLES = 3
+MAX_LINES = 60
+CLIP = 60
+NA = "n/a"
 
 METRIC_SPECS: tuple[tuple[str, str, str, str], ...] = (
     ("loss", "损失值 (Loss)", "lower", "越低越好：衡量模型对标准答案的预测误差。"),
@@ -97,7 +97,7 @@ class _JudgeTarget:
     slot: settings.LlmSlotSettings
     api_key: str
     extra_scrub: tuple[str, ...]
-    http_post: JudgeHttpPost
+    http_post: JudgeHttpPost | None
 
 
 def _finite_float(value: Any) -> float | None:
@@ -456,54 +456,6 @@ def _build_judge_prompt(pair: _SamplePair, cand_a: str, cand_b: str) -> str:
     )
 
 
-def _build_request_args(
-    slot: settings.LlmSlotSettings, api_key: str, user_prompt: str
-) -> tuple[str, dict[str, str], dict[str, Any]]:
-    base = slot.base_url.rstrip("/")
-    if slot.provider.lower() == ANTHROPIC_PROVIDER:
-        headers = {"anthropic-version": ANTHROPIC_VERSION, "Content-Type": "application/json"}
-        if api_key:
-            headers["x-api-key"] = api_key
-        body: dict[str, Any] = {
-            "model": slot.model,
-            "max_tokens": JUDGE_MAX_TOKENS,
-            "system": JUDGE_SYSTEM_PROMPT,
-            "messages": [{"role": "user", "content": user_prompt}],
-        }
-        return f"{base}/v1/messages", headers, body
-    headers = {"Content-Type": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-    body = {
-        "model": slot.model,
-        "max_tokens": JUDGE_MAX_TOKENS,
-        "messages": [
-            {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-    }
-    return f"{base}/chat/completions", headers, body
-
-
-def _extract_response_text(provider: str, payload: dict[str, Any]) -> str:
-    if provider.lower() == ANTHROPIC_PROVIDER:
-        blocks = payload.get("content")
-        if not isinstance(blocks, list):
-            return ""
-        texts = [
-            str(block.get("text") or "")
-            for block in blocks
-            if isinstance(block, dict) and block.get("type") == "text"
-        ]
-        return "\n".join(item for item in texts if item)
-    choices = payload.get("choices")
-    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-        message = choices[0].get("message")
-        if isinstance(message, dict):
-            return str(message.get("content") or "")
-    return str(payload.get("content") or "")
-
-
 def _scrub_error_text(raw: str, extra_scrub: tuple[str, ...]) -> str:
     return settings.scrub_secrets(raw, extra_scrub)[:MAX_ERROR_CHARS]
 
@@ -544,10 +496,14 @@ def _sample_error(index: int, swapped: bool, error: str) -> dict[str, Any]:
     return {"index": index, "status": "error", "error": error, "swapped": swapped}
 
 
-def _post_judge_verdict(
-    target: _JudgeTarget, prompt: str, timeout_s: float
+def _call_injected_post(
+    target: _JudgeTarget,
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    timeout_s: float,
 ) -> dict[str, Any] | str:
-    url, headers, body = _build_request_args(target.slot, target.api_key, prompt)
+    assert target.http_post is not None
     try:
         resp = target.http_post(
             url, headers=headers, json=body, timeout=timeout_s, follow_redirects=False
@@ -566,9 +522,47 @@ def _post_judge_verdict(
         return _scrub_error_text(f"响应非 JSON：{exc}", target.extra_scrub)
     if not isinstance(raw_json, dict):
         return "响应体非对象"
-    return _parse_verdict(
-        _extract_response_text(target.slot.provider, raw_json), target.extra_scrub
+    return raw_json
+
+
+def _post_judge_verdict(
+    target: _JudgeTarget, prompt: str, timeout_s: float
+) -> dict[str, Any] | str:
+    url, headers, body = llm_client.build_chat_request(
+        llm_client.ChatRequestSpec(
+            provider=target.slot.provider,
+            base_url=target.slot.base_url,
+            model=target.slot.model,
+            api_key=target.api_key,
+            prompt=prompt,
+            system=JUDGE_SYSTEM_PROMPT,
+            max_tokens=JUDGE_MAX_TOKENS,
+        )
     )
+    if target.http_post is None:
+        try:
+            status, raw_json = llm_client.post_json(
+                url,
+                body,
+                headers=headers,
+                timeout_s=timeout_s,
+                trust_env=llm_client.should_trust_env(target.slot.provider, target.slot.base_url),
+            )
+        except Exception as exc:  # noqa: BLE001 - 单条超时或网络失败转为样本错误记录
+            return _scrub_error_text(str(exc) or type(exc).__name__, target.extra_scrub)
+        if not (200 <= status < 300):
+            raw_err = str(raw_json.get("error_text") or json.dumps(raw_json, ensure_ascii=False))
+            return _scrub_error_text(f"HTTP {status}: {raw_err}", target.extra_scrub)
+    else:
+        injected = _call_injected_post(target, url, headers, body, timeout_s)
+        if isinstance(injected, str):
+            return injected
+        raw_json = injected
+    try:
+        content = llm_client.extract_chat_text(target.slot.provider, raw_json)
+    except FtwError as exc:
+        return _scrub_error_text(exc.message, target.extra_scrub)
+    return _parse_verdict(content, target.extra_scrub)
 
 
 def _judge_one_sample(
@@ -610,28 +604,7 @@ def _judge_one_sample(
 def _atomic_write_json(path: Path, payload: dict[str, Any], boundary: Path) -> None:
     paths.assert_no_symlink_chain(path.parent, boundary)
     paths.assert_no_symlink_chain(path, boundary)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(tmp_path, FILE_MODE)
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
+    fs.atomic_write_json(path, payload, mode=FILE_MODE)
 
 
 def _execute_judge_loop(
@@ -710,12 +683,18 @@ def run_eval_judge(
             code=EXIT_APPROVAL,
             hint="请先 dry_run=true 预估成本，再传入 confirm=true",
         )
+    llm_client.validate_endpoint_url(
+        slot.base_url,
+        provider=slot.provider,
+        label="eval_judge.base_url",
+        allow_dns_resolve=(opts.http_post is None),
+    )
     output_path = project_dir / EVAL_JUDGE_REL_PATH
     paths.assert_no_symlink_chain(output_path.parent, root)
     paths.assert_no_symlink_chain(output_path, root)
     extra = tuple(v for v in (api_key, *settings.secret_values_for_scrub(root)) if v)
     target = _JudgeTarget(
-        slot=slot, api_key=api_key, extra_scrub=extra, http_post=opts.http_post or httpx.post
+        slot=slot, api_key=api_key, extra_scrub=extra, http_post=opts.http_post
     )
     seed = opts.seed if opts.seed is not None else random.SystemRandom().randint(0, MAX_SEED)
     selected = pairs[:safe_max]
@@ -723,3 +702,120 @@ def run_eval_judge(
     report = _assemble_judge_report(target, opts, seed, len(selected), outcome)
     _atomic_write_json(output_path, report, root)
     return report
+
+
+# --- Markdown 评测报告渲染（自 core/report.py 合并，US-EVAL-002） ---------------
+
+
+def _clip(text: str) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= CLIP else text[: CLIP - 1] + "…"
+
+
+def _num(value: Any, digits: int) -> str:
+    """指标取值；没有就写 n/a，不写 0.0000（0 会被当成「测出来是 0」）。"""
+    if value is None:
+        return NA
+    try:
+        return f"{float(value):.{digits}f}"
+    except (TypeError, ValueError):
+        return NA
+
+
+def _delta(before: Any, after: Any, digits: int = 4) -> str:
+    if before is None or after is None:
+        return f"{_num(before, digits)} → {_num(after, digits)}"
+    change = float(after) - float(before)
+    sign = "+" if change >= 0 else ""
+    return f"{float(before):.{digits}f} → {float(after):.{digits}f}（{sign}{change:.{digits}f}）"
+
+
+def _samples(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = payload.get("samples")
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+
+def _sample_lines(base: dict[str, Any], tuned: dict[str, Any], limit: int) -> list[str]:
+    """失败样例：有微调结果才对比两栏，否则只列基座（别把基座输出写成微调输出）。"""
+    source = tuned if tuned else base
+    samples = _samples(source)
+    ranked = sorted(enumerate(samples), key=lambda pair: pair[1].get("f1", 0.0))[:limit]
+    if not ranked:
+        return []
+    title = "失败样例" if tuned else "基座样例"
+    base_samples = _samples(base)
+    lines = ["", f"## {title}（F1 最低 {len(ranked)} 条）", ""]
+    for rank, (index, sample) in enumerate(ranked, 1):
+        lines.append(f"{rank}. 问：{_clip(sample.get('prompt', ''))}")
+        lines.append(f"   - 参考：{_clip(sample.get('gold', ''))}")
+        if tuned:
+            base_answer = base_samples[index].get("answer", "") if index < len(base_samples) else ""
+            lines.append(f"   - 基座：{_clip(base_answer)}")
+            lines.append(f"   - 微调：{_clip(sample.get('answer', ''))}")
+        else:
+            lines.append(f"   - 基座：{_clip(sample.get('answer', ''))}")
+    return lines
+
+
+def _build(data: dict[str, Any], name: str, sample_limit: int) -> list[str]:
+    base = data.get("base") or {}
+    tuned = data.get("finetuned") or {}
+    rows = data.get("rows", 0)
+    lines = [
+        f"# 评测报告：{name}",
+        "",
+        f"- 生成时间：{data.get('created_at', '未知')}",
+        f"- 设备：{data.get('device', '未知')}；测试样本：{rows}",
+        "",
+        "## 结论",
+    ]
+    if tuned:
+        lines.append(f"- loss {_delta(base.get('loss'), tuned.get('loss'))}，越低越好。")
+        lines.append(
+            f"- PPL {_num(base.get('ppl'), 2)} → {_num(tuned.get('ppl'), 2)}，越低越好。"
+        )
+        lines.append(
+            f"- 字符 F1 {_delta(base.get('char_f1'), tuned.get('char_f1'))}，越高越好。"
+        )
+    else:
+        lines.append("- 只评测了基座：没有 adapter，无法给出对比。")
+    if rows < LOW_SAMPLE_THRESHOLD:
+        lines.append(f"- 样本仅 {rows} 条，差值不具统计意义，只能判断链路是否通。")
+
+    lines += [
+        "",
+        "## 指标",
+        "",
+        "| 版本 | loss | PPL | 字符 F1 |",
+        "| --- | --- | --- | --- |",
+        "| 基座 | {} | {} | {} |".format(
+            _num(base.get("loss"), 4), _num(base.get("ppl"), 2), _num(base.get("char_f1"), 4)
+        ),
+    ]
+    if tuned:
+        lines.append(
+            "| 微调 | {} | {} | {} |".format(
+                _num(tuned.get("loss"), 4), _num(tuned.get("ppl"), 2), _num(tuned.get("char_f1"), 4)
+            )
+        )
+    lines += _sample_lines(base, tuned, sample_limit)
+    lines += [
+        "",
+        "## 边界",
+        "- 指标来自本机评测脚本，样本与解码参数见 reports/evaluation.json。",
+        "",
+    ]
+    return lines
+
+
+def render_report(project_dir: Path) -> str:
+    """渲染评测报告；样例太多时逐级少给几条，保证不超过 MAX_LINES 行。"""
+    path = project_dir / EVALUATION_REL_PATH
+    if not path.is_file():
+        raise FtwError(f"缺少评测报告：{path.name}", hint="先跑 ftflow eval <name>")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for limit in range(MAX_SAMPLES, -1, -1):
+        lines = _build(data, project_dir.name, limit)
+        if len(lines) <= MAX_LINES:
+            return "\n".join(lines)
+    return "\n".join(_build(data, project_dir.name, 0)[:MAX_LINES])

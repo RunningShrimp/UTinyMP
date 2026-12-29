@@ -461,7 +461,7 @@ def test_list_conversations_foreign_keys_and_db_rebuild(tmp_path: Path) -> None:
     assert len(chat.list_conversations(tmp_path, limit=1)) == 1
 
     # PRAGMA foreign_keys=ON 必须生效
-    connection = chat._connect(tmp_path)
+    connection = chat.connect(tmp_path)
     try:
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     finally:
@@ -679,3 +679,203 @@ def test_conversation_snapshot_consistent_and_missing_cid(workspace: Path) -> No
     assert [a.approval_id for a in approvals] == [card.approval_id]
     assert latest_seq == chat.latest_event_seq(root, conv.id)
     assert latest_seq >= 3
+
+
+def test_chat_indexes_updated_at_listener_dedup_and_deploy_card_race(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = workspace
+    conv, _ = chat.create(root, "活跃度", "首条消息")
+    conn = chat.connect(root)
+    try:
+        indexes = {
+            name
+            for (name,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        conn.execute(
+            "UPDATE conversations SET updated_at = '2026-01-01T00:00:00+00:00' WHERE id = ?",
+            (conv.id,),
+        )
+    finally:
+        conn.close()
+    assert "idx_approvals_status_expires" in indexes
+
+    chat.append_message(root, conv.id, "assistant", "text", {"text": "回复"})
+    assert chat.get_conversation(root, conv.id).updated_at != "2026-01-01T00:00:00+00:00"
+
+    conn = chat.connect(root)
+    conn.execute(
+        "UPDATE conversations SET updated_at = '2026-01-02T00:00:00+00:00' WHERE id = ?",
+        (conv.id,),
+    )
+    conn.close()
+    card = chat.create_approval(
+        root,
+        conv.id,
+        ApprovalKind.DEPLOY.value,
+        {"project": "demo", "target": "local"},
+        summary="部署卡",
+        expires_at=_future_iso(30),
+    )
+    assert chat.get_conversation(root, conv.id).updated_at != "2026-01-02T00:00:00+00:00"
+
+    conn = chat.connect(root)
+    conn.execute(
+        "UPDATE conversations SET updated_at = '2026-01-03T00:00:00+00:00' WHERE id = ?",
+        (conv.id,),
+    )
+    conn.close()
+    chat.decide_approval(root, conv.id, card.approval_id, "approve")
+    assert chat.get_conversation(root, conv.id).updated_at != "2026-01-03T00:00:00+00:00"
+
+    # Listener dedup
+    def _dummy_listener(r: Path, c: str, j: str, s: str) -> None:
+        return None
+
+    before_len = len(chat._JOB_LISTENERS)
+    chat.register_job_listener(_dummy_listener)
+    chat.register_job_listener(_dummy_listener)
+    try:
+        assert len(chat._JOB_LISTENERS) == before_len + 1
+    finally:
+        chat._JOB_LISTENERS.remove(_dummy_listener)
+
+    # Concurrent _create_deploy_card produces exactly one card
+    barrier = threading.Barrier(2)
+    monkeypatch.setattr(chat, "deploy_preflight_payload", lambda r, p: [])
+    results: list[str] = []
+
+    def _create() -> None:
+        barrier.wait()
+        rec = chat._create_deploy_card(root, conv.id, "demo-race")
+        results.append(rec.approval_id)
+
+    t1 = threading.Thread(target=_create)
+    t2 = threading.Thread(target=_create)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert len(results) == 2 and results[0] == results[1]
+    assert len(chat.list_approvals(root, conv.id, kind=ApprovalKind.DEPLOY.value)) == 2
+
+
+def test_list_conversations_keyset_cursor_both_directions_and_invalid(workspace: Path) -> None:
+    from ftflow.core import sqlite_store
+
+    root = workspace
+    created = [chat.create(root, f"c{idx}", f"诉求{idx}")[0] for idx in range(4)]
+    ids_sorted = sorted(item.id for item in created)
+    conn = chat.connect(root)
+    try:
+        # 前三条故意同秒 updated_at，验证 (updated_at, id) 复合游标无漏无重
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id IN (?, ?, ?)",
+            ("2026-12-28T01:00:00+00:00", ids_sorted[0], ids_sorted[1], ids_sorted[2]),
+        )
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+            ("2026-12-28T02:00:00+00:00", ids_sorted[3]),
+        )
+    finally:
+        conn.close()
+
+    expected_desc = [ids_sorted[3], ids_sorted[2], ids_sorted[1], ids_sorted[0]]
+    p1_desc = chat.list_conversations(root, limit=2, ascending=False)
+    assert [c.id for c in p1_desc] == expected_desc[:2]
+    cur_desc = sqlite_store.encode_cursor(
+        {"updated_at": p1_desc[-1].updated_at, "id": p1_desc[-1].id}
+    )
+    p2_desc = chat.list_conversations(root, limit=2, ascending=False, cursor=cur_desc)
+    assert [c.id for c in p2_desc] == expected_desc[2:]
+
+    expected_asc = list(reversed(expected_desc))
+    p1_asc = chat.list_conversations(root, limit=2, ascending=True)
+    assert [c.id for c in p1_asc] == expected_asc[:2]
+    cur_asc = sqlite_store.encode_cursor(
+        {"updated_at": p1_asc[-1].updated_at, "id": p1_asc[-1].id}
+    )
+    p2_asc = chat.list_conversations(root, limit=2, ascending=True, cursor=cur_asc)
+    assert [c.id for c in p2_asc] == expected_asc[2:]
+
+    assert chat.count_conversations(root) == 4
+    for bad_cursor in ("", "not-valid-cursor!", sqlite_store.encode_cursor({"id": "only-id"})):
+        with pytest.raises(FtwError) as exc:
+            chat.list_conversations(root, cursor=bad_cursor)
+        assert exc.value.code == EXIT_CONFIG
+
+
+def test_expire_approvals_bumps_updated_at(workspace: Path) -> None:
+    """expire_approvals 仅推进受影响会话的 updated_at，不改会话状态。"""
+    root = workspace
+    affected, _ = chat.create(root, "过期审批", "首条消息")
+    untouched, _ = chat.create(root, "未受影响", "首条消息")
+    past = (datetime.now(UTC) - timedelta(minutes=5)).isoformat(timespec="seconds")
+    for name in ("demo", "demo-2"):
+        chat.create_approval(
+            root,
+            affected.id,
+            ApprovalKind.DEPLOY.value,
+            {"project": name, "target": "local"},
+            summary=f"即将过期 {name}",
+            expires_at=past,
+        )
+    chat.create_approval(
+        root,
+        untouched.id,
+        ApprovalKind.DEPLOY.value,
+        {"project": "demo-3", "target": "local"},
+        summary="未过期",
+        expires_at=_future_iso(30),
+    )
+
+    conn = chat.connect(root)
+    try:
+        conn.execute(
+            "UPDATE conversations SET updated_at = '2026-01-01T00:00:00+00:00' WHERE id IN (?, ?)",
+            (affected.id, untouched.id),
+        )
+    finally:
+        conn.close()
+
+    assert chat.expire_approvals(root) == 2
+    affected_after = chat.get_conversation(root, affected.id)
+    assert affected_after.updated_at != "2026-01-01T00:00:00+00:00"
+    assert affected_after.state == "drafting"
+    assert chat.get_conversation(root, untouched.id).updated_at == "2026-01-01T00:00:00+00:00"
+
+
+def test_on_job_terminal_bumps_updated_at(workspace: Path) -> None:
+    """on_job_terminal 首次写入 stage 消息时推进 updated_at；幂等重放不改 updated_at。"""
+    root = workspace
+    terminal, _ = chat.create(root, "终态回填", "首条消息")
+    _walk(root, terminal.id, "running")
+    job_id = "job-20261228-120000-aa01"
+    chat.set_job(root, terminal.id, job_id)
+
+    conn = chat.connect(root)
+    try:
+        conn.execute(
+            "UPDATE conversations SET updated_at = '2026-01-02T00:00:00+00:00' WHERE id = ?",
+            (terminal.id,),
+        )
+    finally:
+        conn.close()
+
+    assert chat.on_job_terminal(root, job_id, "succeeded", summary="done") is not None
+    assert chat.get_conversation(root, terminal.id).updated_at != "2026-01-02T00:00:00+00:00"
+
+    conn = chat.connect(root)
+    try:
+        conn.execute(
+            "UPDATE conversations SET updated_at = '2026-01-03T00:00:00+00:00' WHERE id = ?",
+            (terminal.id,),
+        )
+    finally:
+        conn.close()
+
+    assert chat.on_job_terminal(root, job_id, "succeeded", summary="done") is None
+    assert chat.get_conversation(root, terminal.id).updated_at == "2026-01-03T00:00:00+00:00"
+

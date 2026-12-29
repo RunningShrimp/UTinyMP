@@ -13,7 +13,7 @@ import {
   type Metrics,
   type RecoveryState,
 } from "../lib/api";
-import { computeEpochProgress, healthMeta, jobStatusLabel } from "../lib/m1d_helpers";
+import { computeEpochProgress, healthMeta, jobStatusLabel } from "../lib/domain_ui";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import { HealApprovalCard, HealResultBanner } from "./HealApprovalCard";
 import { AlertTriangleIcon, RefreshIcon, XCircleIcon } from "./Icons";

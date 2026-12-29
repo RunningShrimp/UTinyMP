@@ -61,23 +61,15 @@ from ftflow.api.common import (
     SESSION_PROBLEM_TYPES,
     SORT_FIELDS,
     AppContext,
-    conflict_problem,
-    data_problem,
     ftw_problem_response,
-    idempotent_lookup,
     logger,
-    problem_body,
     problem_response,
-    project_dir,
     scrub,
-    scrub_obj,
-    target_failure,
 )
 from ftflow.api.routes_chat import (
     ApprovalDecisionRequest,
     ChatMessageRequest,
     ConversationCreateRequest,
-    stream_chat_events,
 )
 from ftflow.api.routes_code import (
     DriftResolveRequest,
@@ -96,7 +88,6 @@ from ftflow.api.routes_data import (
 from ftflow.api.routes_ops import (
     DeployRequest,
     HealDecisionRequest,
-    stream_job_signals,
 )
 from ftflow.api.routes_playground import (
     PlaygroundCompareRequest,
@@ -108,7 +99,6 @@ from ftflow.api.routes_projects import (
     DistillRunRequest,
     EvalRequest,
     RunRequest,
-    stream_log,
 )
 from ftflow.api.routes_targets import (
     TargetAddRequest,
@@ -119,19 +109,6 @@ from ftflow.core import chat, hardware, importer, jobs, logs, pipelines, runner
 from ftflow.core.errors import EXIT_INTERNAL, EXIT_QUALITY_GATE, FtwError
 from ftflow.deploy import dispatch, orchestrate, remote
 from ftflow.supervisor import daemon, service
-
-# 向后兼容别名：保持既有测试对 ftflow.api.app 内部函数与模块对象的直接访问。
-_idempotent_lookup = idempotent_lookup
-_stream_log = stream_log
-_stream_chat_events = stream_chat_events
-_stream_job_signals = stream_job_signals
-_data_problem = data_problem
-_target_failure = target_failure
-_scrub = scrub
-_scrub_obj = scrub_obj
-_project_dir = project_dir
-_problem_body = problem_body
-_conflict_problem = conflict_problem
 
 __all__ = [
     "API_PREFIX",
@@ -315,6 +292,15 @@ async def _pipeline_loop(
             logger.warning("pipeline worker tick failed: %s", scrub(root, str(exc)))
 
 
+def _stop_active_local_serve_jobs(root: Path) -> None:
+    if not jobs.store_path(root).is_file():
+        return
+    for job in jobs.active_jobs(root):
+        if job.kind == runner.KIND_SERVE and not service.is_remote_job(job):
+            with suppress(Exception):
+                service.stop_job(root, job.id)
+
+
 def _pipeline_lifespan(root: Path, executors: planner.Executors) -> Any:
     pipe_exec = _build_pipeline_executors(executors)
 
@@ -330,6 +316,7 @@ def _pipeline_lifespan(root: Path, executors: planner.Executors) -> Any:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+            await asyncio.to_thread(_stop_active_local_serve_jobs, root)
 
     return lifespan
 
@@ -380,6 +367,8 @@ def create_app(
     chat_backend: planner.ChatBackend | None = None,
 ) -> FastAPI:
     """装配控制面（鉴权、关联 ID 中间件、异常映射与九组子路由）。"""
+    if token is not None and not token.strip():
+        raise ValueError("token 不能为空字符串")
     guarded = token is not None
     if executors is None:
         executors = planner.Executors(
@@ -400,7 +389,7 @@ def create_app(
 
     @app.middleware("http")
     async def require_token(request: Request, call_next: Any) -> Any:
-        if token and request.url.path.startswith(API_PREFIX):
+        if guarded and request.url.path.startswith(API_PREFIX):
             if request.url.path != f"{API_PREFIX}/health":
                 header = request.headers.get("authorization", "")
                 expected = f"Bearer {token}"

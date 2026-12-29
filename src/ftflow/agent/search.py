@@ -74,8 +74,8 @@ DEFAULT_LIMIT = 20
 SEARCH_ID_PATTERN = re.compile(r"^candidates-\d{8}-\d{6}-[0-9a-f]{4}$")
 # ModelScope 检索附带的 HuggingFace 提示（保持既有兼容性契约锁）。
 HF_NOTE = (
-    "HuggingFace 检索未接入（目标机连不上 huggingface.co，通路未验证）；"
-    "下载以 ModelScope 镜像优先"
+    "HuggingFace 检索已接入（source=hf）；"
+    "若目标机访问 huggingface.co 受限，下载建议以 ModelScope 镜像优先"
 )
 
 # 四维权重（02-data §3）：任务匹配 > 许可证 > 规模 > 质量信号。

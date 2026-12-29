@@ -8,8 +8,9 @@ from pathlib import Path
 import pytest
 
 from ftflow.cli.main import main
-from ftflow.core import audit, report
-from ftflow.core.errors import FtwError
+from ftflow.core import audit
+from ftflow.core import eval_report as report
+from ftflow.core.errors import EXIT_CONFIG, EXIT_LEAK, EXIT_OK, EXIT_PARSE, FtwError
 from ftflow.core.workspace import init_workspace, new_project
 
 
@@ -419,3 +420,191 @@ def test_match_all_no_exact_short_circuit_and_find_all_overlaps_gt_50(tmp_path: 
     }
     full = audit.find_all_overlaps(splits)
     assert len(full) == 60
+
+
+def test_short_cjk_bigram_fallback_detects_near_dups_only(tmp_path: Path) -> None:
+    """短中文文本（<8 字）退回 2-gram Jaccard >= 0.75，并避免误伤低重叠问句。"""
+    project = make(tmp_path)
+    write_all(project, ["什么是LoRA"], ["发货要多久"], ["什么是LoRA模型"])
+    res1 = audit.audit_overlaps(project)
+    assert res1["ok"] is False
+    assert res1["exit_code"] == EXIT_LEAK
+    assert res1["overlaps"][0]["kind"] == "near"
+
+    write_all(project, ["如何退款"], ["发货要多久"], ["如何退款啊"])
+    res2 = audit.audit_overlaps(project)
+    assert res2["ok"] is False
+    assert res2["overlaps"][0]["kind"] == "near"
+
+    write_all(project, ["如何退款", "什么是LoRA"], ["发货要多久"], ["如何退货", "什么是QLoRA"])
+    res3 = audit.audit_overlaps(project)
+    assert res3["ok"] is True
+    assert res3["exit_code"] == EXIT_OK
+
+
+def test_assistant_answer_exact_overlap_detected_across_formats(tmp_path: Path) -> None:
+    """长 assistant 回答（>=24 字符）跨分片完全一致时必须标为 answer_exact。"""
+    project = make(tmp_path)
+    long_ans = "请在订单详情页面点击申请售后并上传开箱照片完成审核流程"
+    assert len(long_ans) >= audit.ANSWER_MIN_CHARS
+    (project / "datasets" / "validated" / "train.jsonl").write_text(
+        json.dumps(
+            {
+                "messages": [
+                    {"role": "user", "content": "商品破损怎么索赔"},
+                    {"role": "assistant", "content": long_ans},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    write_rows(project, "valid", ["发货大概需要多久"])
+    (project / "datasets" / "validated" / "test.jsonl").write_text(
+        json.dumps(
+            {
+                "conversations": [
+                    {"from": "human", "value": "包裹损坏如何申请理赔"},
+                    {"from": "gpt", "value": long_ans},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    res = audit.audit_overlaps(project)
+    assert res["ok"] is False
+    assert res["exit_code"] == EXIT_LEAK
+    assert res["overlaps"][0]["kind"] == "answer_exact"
+
+    # 短回答（<24 字符）即使完全相同也不误报。
+    short_ans = "好的，马上处理"
+    (project / "datasets" / "validated" / "train.jsonl").write_text(
+        json.dumps({"instruction": "帮我取消订单", "output": short_ans}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (project / "datasets" / "validated" / "test.jsonl").write_text(
+        json.dumps({"prompt": "修改收货地址", "response": short_ans}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    res_short = audit.audit_overlaps(project)
+    assert res_short["ok"] is True
+    assert res_short["exit_code"] == EXIT_OK
+
+    # Alpaca output vs 中文字段 回答
+    (project / "datasets" / "validated" / "train.jsonl").write_text(
+        json.dumps({"instruction": "如何开发票", "output": long_ans}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    (project / "datasets" / "validated" / "test.jsonl").write_text(
+        json.dumps({"问题": "电子发票在哪下载", "回答": long_ans}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    res_mix = audit.audit_overlaps(project)
+    assert res_mix["ok"] is False
+    assert res_mix["overlaps"][0]["kind"] == "answer_exact"
+
+
+def test_audit_rejects_symlinked_split(tmp_path: Path) -> None:
+    """datasets/validated/*.jsonl 符号链接必须被拒绝。"""
+    project = make(tmp_path)
+    write_all(project, ["退款怎么处理"], ["发货要多久"], ["发票可以重开吗"])
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text(
+        json.dumps({"messages": [{"role": "user", "content": "外部数据"}]}, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    train_path = project / "datasets" / "validated" / "train.jsonl"
+    train_path.unlink()
+    train_path.symlink_to(outside)
+    with pytest.raises(FtwError) as err:
+        audit.audit_overlaps(project)
+    assert err.value.code == EXIT_CONFIG
+
+
+def test_prefix_filter_catches_boilerplate_shingle_counterexample(tmp_path: Path) -> None:
+    """Reviewer 反例：>512 行共享 9 个 8-gram + 1 个罕见失配 8-gram（J=9/11）必须检出。"""
+    base = "abcdefghijklmnop"  # 16 字符 -> 9 个共享 8-gram
+    boilerplate = [
+        {"messages": [{"role": "user", "content": f"{base}zz{i:04d}"}]} for i in range(520)
+    ]
+    unrelated_idx = len(boilerplate)
+    target_idx = unrelated_idx + 1
+    test_rows = [
+        *boilerplate,
+        {"messages": [{"role": "user", "content": "12345678jklmnopx"}]},
+        {"messages": [{"role": "user", "content": f"{base}y"}]},
+    ]
+    train_row = {"messages": [{"role": "user", "content": f"{base}x"}]}
+    project = make(tmp_path)
+    (project / "datasets" / "validated" / "train.jsonl").write_text(
+        json.dumps(train_row, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    write_rows(project, "valid", ["发货要多久"])
+    (project / "datasets" / "validated" / "test.jsonl").write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in test_rows),
+        encoding="utf-8",
+    )
+    index = audit.PromptIndex([audit.build_prompt(r) for r in test_rows])
+    candidates = index._candidates(audit.build_prompt(train_row))
+    assert {unrelated_idx, target_idx}.issubset(candidates)
+    res = audit.audit_overlaps(project)
+    assert res["ok"] is False
+    assert res["exit_code"] == EXIT_LEAK
+    assert res["overlaps"][0]["test_row"] == target_idx
+    assert res["overlaps"][0]["kind"] == "near"
+    assert audit._exit_code([], [], [{"line": 1, "message": "err"}]) == EXIT_PARSE
+
+
+def test_prefix_filter_catches_cjk_bigram_boilerplate_counterexample(tmp_path: Path) -> None:
+    """短中文反例：>512 行共享 5 个 2-gram + 1 个罕见失配 2-gram（J=5/6>=0.75）必须检出。"""
+    base = "什么是微调技"  # 6 字 -> 5 个共享 2-gram
+    boilerplate = [
+        {"messages": [{"role": "user", "content": f"{base}款{i:03d}"}]} for i in range(520)
+    ]
+    target_idx = len(boilerplate) + 1
+    test_rows = [
+        *boilerplate,
+        {"messages": [{"role": "user", "content": "一二三四五技啊"}]},
+        {"messages": [{"role": "user", "content": base}]},
+    ]
+    train_row = {"messages": [{"role": "user", "content": f"{base}啊"}]}
+    project = make(tmp_path)
+    (project / "datasets" / "validated" / "train.jsonl").write_text(
+        json.dumps(train_row, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    write_rows(project, "valid", ["发货要多久"])
+    (project / "datasets" / "validated" / "test.jsonl").write_text(
+        "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in test_rows),
+        encoding="utf-8",
+    )
+    res = audit.audit_overlaps(project)
+    assert res["ok"] is False
+    assert res["exit_code"] == EXIT_LEAK
+    assert res["overlaps"][0]["test_row"] == target_idx
+    assert res["overlaps"][0]["kind"] == "near"
+
+
+def test_prefix_filter_isolates_punctuation_variants() -> None:
+    """多变体隔离：一个标点变体里的罕见 shingle 不能掩盖另一变体的近重复命中。"""
+    shared = "abcdefghij klmnopqrs "
+    boilerplate = [
+        {"messages": [{"role": "user", "content": f"{shared}z{i:04d}"}]} for i in range(520)
+    ]
+    # v0（删标点）与 unrelated 共享罕见 shingle "fghijklm"；v1（标点换空格）与 target J=14/16。
+    unrelated = {"messages": [{"role": "user", "content": "00000000fghijklm"}]}
+    target = {"messages": [{"role": "user", "content": f"{shared}y"}]}
+    target_idx = len(boilerplate) + 1
+    test_rows = [*boilerplate, unrelated, target]
+    left = audit.build_prompt(
+        {"messages": [{"role": "user", "content": "abcdefghij,klmnopqrs,x"}]}
+    )
+    index = audit.PromptIndex([audit.build_prompt(r) for r in test_rows])
+    assert target_idx in index._candidates(left)
+    found = index.match(left)
+    assert found is not None
+    assert found[0] == target_idx
+    assert found[1] == "near"

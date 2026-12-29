@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import jobs, workspace
+from ftflow.core import jobs, sqlite_store, workspace
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -221,7 +221,7 @@ def create_pipeline(
     current_step, steps = _initial_steps(mode)
     pipeline_id = next_id()
     now = _now()
-    with jobs._transaction(root) as connection:
+    with jobs.transaction(root) as connection:
         active = connection.execute(
             "SELECT id FROM pipelines WHERE project = ? AND status IN ('queued', 'running')"
             " AND archived_at IS NULL LIMIT 1",
@@ -252,11 +252,25 @@ def create_pipeline(
     return _to_record(row)
 
 
+def _decode_keyset_cursor(cursor: str) -> tuple[str, str]:
+    payload = sqlite_store.decode_cursor(cursor)
+    created_at = payload.get("created_at")
+    entity_id = payload.get("id")
+    if (
+        not isinstance(created_at, str)
+        or not created_at
+        or not isinstance(entity_id, str)
+        or not entity_id
+    ):
+        raise FtwError("无效的分页游标", code=EXIT_CONFIG)
+    return created_at, entity_id
+
+
 def get_pipeline(root: Path, project: str, pipeline_id: str) -> PipelineRecord | None:
     """读取单条未归档流水线；jobs.db 不存在时返回 None 且零建库副作用。"""
     if not jobs.store_path(root).is_file():
         return None
-    connection = jobs._connect(root)
+    connection = jobs.connect(root)
     try:
         row = connection.execute(
             "SELECT * FROM pipelines WHERE project = ? AND id = ? AND archived_at IS NULL",
@@ -267,16 +281,25 @@ def get_pipeline(root: Path, project: str, pipeline_id: str) -> PipelineRecord |
     return _to_record(row) if row is not None else None
 
 
-def list_pipelines(root: Path, project: str, *, limit: int = 20) -> list[PipelineRecord]:
-    """按工程列出未归档流水线（最新在前）；库不存在时直返空表。"""
+def list_pipelines(
+    root: Path, project: str, *, limit: int = 20, cursor: str | None = None
+) -> list[PipelineRecord]:
+    """按工程列出未归档流水线（最新在前，支持 keyset 游标）；库不存在时直返空表。"""
+    clauses = ["project = ?", "archived_at IS NULL"]
+    params: list[object] = [project]
+    if cursor is not None:
+        cursor_created, cursor_id = _decode_keyset_cursor(cursor)
+        clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+        params.extend((cursor_created, cursor_created, cursor_id))
     if not jobs.store_path(root).is_file():
         return []
-    connection = jobs._connect(root)
+    params.append(limit)
+    connection = jobs.connect(root)
     try:
         rows = connection.execute(
-            "SELECT * FROM pipelines WHERE project = ? AND archived_at IS NULL"
-            " ORDER BY created_at DESC, rowid DESC LIMIT ?",
-            (project, limit),
+            f"SELECT * FROM pipelines WHERE {' AND '.join(clauses)}"
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
+            tuple(params),
         ).fetchall()
     finally:
         connection.close()
@@ -287,7 +310,7 @@ def active_project_pipelines(root: Path, project: str) -> list[PipelineRecord]:
     """查询指定工程全部活跃流水线（queued/running）；库不存在时直返空表。"""
     if not jobs.store_path(root).is_file():
         return []
-    connection = jobs._connect(root)
+    connection = jobs.connect(root)
     try:
         rows = connection.execute(
             "SELECT * FROM pipelines WHERE project = ? AND status IN ('queued', 'running')"
@@ -304,7 +327,7 @@ def cancel_pipeline(root: Path, project: str, pipeline_id: str) -> PipelineRecor
     if not jobs.store_path(root).is_file():
         raise PipelineNotFoundError(f"流水线不存在：{pipeline_id}", code=EXIT_CONFIG)
     now = _now()
-    with jobs._transaction(root) as connection:
+    with jobs.transaction(root) as connection:
         row = connection.execute(
             "SELECT * FROM pipelines WHERE project = ? AND id = ? AND archived_at IS NULL",
             (project, pipeline_id),
@@ -341,7 +364,7 @@ def archive_project_pipelines(
     """将指定工程未归档流水线标为已归档，返回被归档的 pipeline_id 列表。"""
     if not jobs.store_path(root).is_file():
         return []
-    with jobs._transaction(root) as connection:
+    with jobs.transaction(root) as connection:
         rows = connection.execute(
             "SELECT id FROM pipelines WHERE project = ? AND archived_at IS NULL",
             (project,),
@@ -360,18 +383,18 @@ def restore_project_pipelines(root: Path, trash_id: str) -> int:
     """按 trash_id 恢复归档流水线。"""
     if not jobs.store_path(root).is_file():
         return 0
-    return jobs._write(
-        root,
-        "UPDATE pipelines SET archived_at = NULL, trash_id = NULL WHERE trash_id = ?",
-        (trash_id,),
-    )
+    with jobs.transaction(root) as connection:
+        return connection.execute(
+            "UPDATE pipelines SET archived_at = NULL, trash_id = NULL WHERE trash_id = ?",
+            (trash_id,),
+        ).rowcount
 
 
 def mark_project_pipelines_purged(root: Path, trash_id: str) -> list[str]:
     """彻底删除回收站时清空 trash_id，保留 archived_at 防止同 slug 复活旧记录。"""
     if not jobs.store_path(root).is_file():
         return []
-    with jobs._transaction(root) as connection:
+    with jobs.transaction(root) as connection:
         rows = connection.execute(
             "SELECT id FROM pipelines WHERE trash_id = ?",
             (trash_id,),
@@ -389,7 +412,7 @@ def _claim_next(root: Path, candidate_id: str, owner: str) -> PipelineRecord | N
     """短 BEGIN IMMEDIATE 事务原子抢占候选行；未抢到返回 None。"""
     now = _now()
     until = _now_plus(CLAIM_LEASE_S)
-    with jobs._transaction(root) as connection:
+    with jobs.transaction(root) as connection:
         changed = connection.execute(
             "UPDATE pipelines SET status = 'running', claim_owner = ?, claim_until = ?,"
             " updated_at = ? WHERE id = ? AND archived_at IS NULL"
@@ -412,12 +435,12 @@ def _update_claimed(root: Path, pipeline_id: str, owner: str, fields: dict[str, 
     payload.setdefault("updated_at", _now())
     assignments = ", ".join(f"{column} = ?" for column in payload)
     params = (*payload.values(), pipeline_id, owner)
-    changed = jobs._write(
-        root,
-        f"UPDATE pipelines SET {assignments} WHERE id = ? AND status = 'running'"
-        " AND claim_owner = ?",
-        params,
-    )
+    with jobs.transaction(root) as connection:
+        changed = connection.execute(
+            f"UPDATE pipelines SET {assignments} WHERE id = ? AND status = 'running'"
+            " AND claim_owner = ? AND archived_at IS NULL",
+            params,
+        ).rowcount
     return changed == 1
 
 
@@ -464,7 +487,7 @@ class _LeaseHeartbeat:
 def _list_candidates(root: Path, *, include_remote: bool) -> list[str]:
     now = _now()
     target_clause = "" if include_remote else " AND target = 'local'"
-    connection = jobs._connect(root)
+    connection = jobs.connect(root)
     try:
         rows = connection.execute(
             "SELECT id FROM pipelines WHERE archived_at IS NULL"
@@ -560,7 +583,7 @@ def _step_recommend(
         executors.apply_recommend(root, record.project, record.target)
     steps = _parse_steps(record.steps_json)
     steps["recommend"] = "done"
-    _update_claimed(
+    if not _update_claimed(
         root,
         record.id,
         owner,
@@ -572,7 +595,9 @@ def _step_recommend(
             "claim_owner": None,
             "claim_until": None,
         },
-    )
+    ):
+        logger.warning("pipeline %s lost lease after recommend", record.id)
+        return
 
 
 def _apply_build_outcome(
@@ -589,7 +614,9 @@ def _apply_build_outcome(
             "claim_owner": None,
             "claim_until": None,
         }
-        _update_claimed(root, record.id, owner, fields)
+        if not _update_claimed(root, record.id, owner, fields):
+            logger.warning("pipeline %s lost lease after build succeeded", record.id)
+            return
     elif job.status == "cancelled":
         steps["build"] = "cancelled"
         fields = {
@@ -601,15 +628,21 @@ def _apply_build_outcome(
             "claim_until": None,
             "finished_at": _now(),
         }
-        _update_claimed(root, record.id, owner, fields)
+        if not _update_claimed(root, record.id, owner, fields):
+            logger.warning("pipeline %s lost lease after build cancelled", record.id)
+            return
     elif job.status in ("failed", "lost"):
         code = job.exit_code if job.exit_code else EXIT_INTERNAL
         detail = f"数据构建{job.status}（{job.id}）"
-        _fail_claimed(root, record, owner, (code, detail, "查看构建任务日志", None))
+        if not _fail_claimed(root, record, owner, (code, detail, "查看构建任务日志", None)):
+            logger.warning("pipeline %s lost lease after build %s", record.id, job.status)
+            return
     else:
-        _update_claimed(
+        if not _update_claimed(
             root, record.id, owner, {"step_state": "idle", "claim_owner": None, "claim_until": None}
-        )
+        ):
+            logger.warning("pipeline %s lost lease while releasing build poll", record.id)
+            return
 
 
 def _poll_build_job(root: Path, record: PipelineRecord, owner: str, job_id: str) -> None:
@@ -638,7 +671,7 @@ def _step_build(
         job = executors.start_build(root, record.project)
     steps = _parse_steps(record.steps_json)
     steps["build"] = "running"
-    _update_claimed(
+    if not _update_claimed(
         root,
         record.id,
         owner,
@@ -650,7 +683,9 @@ def _step_build(
             "claim_owner": None,
             "claim_until": None,
         },
-    )
+    ):
+        logger.warning("pipeline %s lost lease after starting build job %s", record.id, job.id)
+        return
 
 
 def _step_audit(
@@ -664,7 +699,7 @@ def _step_audit(
         raise FtwError(message, code=code, hint="先修复数据分片重叠或缺失再运行训练")
     steps = _parse_steps(record.steps_json)
     steps["audit"] = "done"
-    _update_claimed(
+    if not _update_claimed(
         root,
         record.id,
         owner,
@@ -676,7 +711,9 @@ def _step_audit(
             "claim_owner": None,
             "claim_until": None,
         },
-    )
+    ):
+        logger.warning("pipeline %s lost lease after audit", record.id)
+        return
 
 
 def _finish_train_succeeded(
@@ -684,7 +721,7 @@ def _finish_train_succeeded(
 ) -> None:
     steps = _parse_steps(record.steps_json)
     steps["train"] = "done"
-    _update_claimed(
+    if not _update_claimed(
         root,
         record.id,
         owner,
@@ -698,7 +735,9 @@ def _finish_train_succeeded(
             "claim_until": None,
             "finished_at": _now(),
         },
-    )
+    ):
+        logger.warning("pipeline %s lost lease after starting train job %s", record.id, job_id)
+        return
 
 
 def _handle_remote_rejection(
@@ -727,12 +766,13 @@ def _step_train(
         return
     dispatch_train = executors.dispatch_train
     if dispatch_train is None:
-        _update_claimed(
+        if not _update_claimed(
             root,
             record.id,
             owner,
             {"step_state": "idle", "claim_owner": None, "claim_until": None},
-        )
+        ):
+            logger.warning("pipeline %s lost lease while deferring remote train", record.id)
         return
     if not _mark_step_dispatching(root, record, owner, "train"):
         return

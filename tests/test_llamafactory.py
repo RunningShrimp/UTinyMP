@@ -181,3 +181,29 @@ def test_install_command_uses_the_engine_interpreter(
     assert llamafactory.install_command("0.9.5") == (
         "/opt/train/bin/python -m pip install llamafactory==0.9.5"
     )
+
+
+def test_engine_python_parses_shebang_with_256_byte_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """engine_python 只读前 256 字节并用 shlex.split 解析 env python3 与绝对路径 shebang。"""
+    script = tmp_path / "llamafactory-cli"
+    script.write_bytes(b"#!/usr/bin/env python3\n" + b"\xff" * 4096)
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(script))
+    monkeypatch.setattr(
+        llamafactory.shutil, "which", lambda name: "/usr/bin/python3" if name == "python3" else None
+    )
+    assert llamafactory.engine_python() == "/usr/bin/python3"
+
+    script.write_bytes(b"#!/usr/bin/env -S python3\nprint('hi')\n")
+    assert llamafactory.engine_python() == "/usr/bin/python3"
+
+    script.write_bytes(b"#!/opt/venv/bin/python3.12 -s\nprint('hi')\n")
+    assert llamafactory.engine_python() == "/opt/venv/bin/python3.12"
+
+    script.write_bytes(b"#!/bin/sh\nexit 0\n")
+    assert llamafactory.engine_python() is None
+
+    script.write_bytes(b"#!/usr/bin/env 'unterminated\n")
+    assert llamafactory.engine_python() is None
+

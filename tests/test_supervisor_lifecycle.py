@@ -67,7 +67,7 @@ def test_heartbeat_is_written_while_job_runs(tmp_path: Path) -> None:
 
     finished = wait_finished(root, job.id)
     assert finished.status == "succeeded"
-    assert not service.heartbeat_path(root, job.id).exists()
+    assert wait_for(lambda: not service.heartbeat_path(root, job.id).exists(), timeout=5.0)
 
 
 def test_restart_policy_retries_with_backoff(tmp_path: Path) -> None:
@@ -475,18 +475,22 @@ def test_stop_job_stops_container_before_signalling_group(
     trace = tmp_path / "trace.log"
     ready = tmp_path / "ready"
     script = (
-        "import pathlib, signal, sys, time\n"
+        "import os, pathlib, signal, sys, time\n"
         "def on_term(*_):\n"
-        "    with open(sys.argv[1], 'a') as fh: fh.write('sigterm\\n')\n"
+        "    with open(sys.argv[1], 'a') as fh:\n"
+        "        fh.write('sigterm\\n')\n"
+        "        fh.flush()\n"
         "    raise SystemExit(0)\n"
         "signal.signal(signal.SIGTERM, on_term)\n"
-        "pathlib.Path(sys.argv[2]).write_text('ok')\n"
+        "tmp = pathlib.Path(sys.argv[2] + '.tmp')\n"
+        "tmp.write_text('ok', encoding='utf-8')\n"
+        "os.replace(tmp, sys.argv[2])\n"
         "time.sleep(60)\n"
     )
     child = subprocess.Popen(
         [sys.executable, "-c", script, str(trace), str(ready)], start_new_session=True
     )
-    assert wait_for(ready.is_file, timeout=5)
+    assert wait_for(ready.is_file, timeout=10)
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake = fake_bin / "podman"
@@ -835,3 +839,47 @@ def test_stop_job_stops_docker_container_with_time_flag(
     assert lines[0] == f"docker stop --time 5 {runner.container_name(job_id)}"
     assert lines[1] == "sigterm"
     assert jobs.get_job(root, job_id).status == "cancelled"
+
+
+def test_zombie_detection_and_detached_worker_reaped(tmp_path: Path) -> None:
+    """僵尸进程不被 alive()/group_alive() 误判为存活；start_detached 自动回收退出的 worker。"""
+    # 1. 未 wait 的已退出子进程（Z 态）：alive 与 group_alive 均应返回 False
+    zombie = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+    try:
+        assert wait_for(lambda: service._is_zombie(zombie.pid), timeout=5)
+        assert service.alive(zombie.pid) is False
+        assert service.group_alive(zombie.pid) is False
+    finally:
+        zombie.wait(timeout=5)
+
+    # 2. start_detached 退出的 worker 被后台守护线程 wait 回收，不滞留僵尸进程
+    root, project = prepare(tmp_path)
+    (project / "build_data.py").write_text("print('fast ok')\n", encoding="utf-8")
+    job = service.start_detached(root, "demo", "data.build", "python build_data.py")
+    info = service.read_pid_file(root, job.id)
+    assert info is not None
+    finished = wait_finished(root, job.id)
+    assert finished.status == "succeeded"
+    assert wait_for(lambda: not service.alive(info.pid), timeout=5)
+    assert not service._is_zombie(info.pid)
+    if Path("/proc").is_dir():
+        # Double-check kernel proc table no longer has the pid at all (wait() reaped it).
+        assert wait_for(lambda: not Path(f"/proc/{info.pid}").exists(), timeout=5)
+
+
+def test_heartbeat_stop_without_unlink_keeps_file_until_unlink(tmp_path: Path) -> None:
+    """stop(unlink=False) 仅停止并回收心跳线程，保留文件直到显式 unlink()。"""
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    hb = worker._Heartbeat(root, job_id, os.getpid(), os.getpgrp())
+    path = service.heartbeat_path(root, job_id)
+    hb.start()
+    try:
+        assert wait_for(path.is_file, timeout=5.0)
+        hb.stop(unlink=False)
+        assert not hb._thread.is_alive()
+        assert path.is_file()
+    finally:
+        hb.unlink()
+    assert not path.exists()
+    hb.unlink()  # 重复 unlink 应幂等

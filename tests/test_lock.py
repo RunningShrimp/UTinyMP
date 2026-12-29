@@ -283,3 +283,179 @@ def test_lock_follows_child_process(tmp_path: Path) -> None:
             time.sleep(0.05)
     else:
         raise AssertionError("子进程退出后锁没有被释放")
+
+
+def test_gpu_lock_matrix_and_locks_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R6 锁矩阵：all 冲突 0/0,1；0,1 冲突 1；0 与 1 可并行；none 无 GPU 锁；异常路径释放 fd。"""
+    import errno
+    import fcntl
+
+    from ftflow.core.errors import EXIT_CONCURRENT, EXIT_CONFIG, EXIT_RUNTIME
+
+    root = tmp_path / "ws"
+    make_project(root)
+    assert runner.lock_resources(runner.KIND_TRAIN, "demo", "all") == ("project-demo", "gpu-all")
+    assert runner.lock_resources(runner.KIND_TRAIN, "demo", "0") == (
+        "project-demo",
+        "shared:gpu-all",
+        "gpu-0",
+    )
+    assert runner.lock_resources(runner.KIND_TRAIN, "demo", "1,0,1") == (
+        "project-demo",
+        "shared:gpu-all",
+        "gpu-0",
+        "gpu-1",
+    )
+    assert runner.lock_resources(runner.KIND_TRAIN, "demo", "none") == ("project-demo",)
+    assert runner.lock_resources(runner.KIND_TRAIN, "demo", "") == ("project-demo",)
+
+    # all 与 0 / 0,1 冲突
+    with locks.acquire(root, ("gpu-all",)):
+        for spec in (("shared:gpu-all", "gpu-0"), ("shared:gpu-all", "gpu-0", "gpu-1")):
+            with pytest.raises(FtwError) as caught:
+                with locks.acquire(root, spec):
+                    pass
+            assert caught.value.code == EXIT_CONCURRENT
+
+    # 0 与 1 可并行；0,1 与 1 冲突；重复资源同时请求共享与独占时保留独占
+    with locks.acquire(root, ("shared:gpu-all", "gpu-0")):
+        with locks.acquire(root, ("shared:gpu-all", "gpu-1")):
+            with pytest.raises(FtwError) as caught_overlap:
+                with locks.acquire(root, ("shared:gpu-all", "gpu-0", "gpu-1")):
+                    pass
+            assert caught_overlap.value.code == EXIT_CONCURRENT
+
+    with locks.acquire(root, ("gpu-0", "shared:gpu-0")):
+        with pytest.raises(FtwError) as caught_ex:
+            with locks.acquire(root, ("shared:gpu-0",)):
+                pass
+        assert caught_ex.value.code == EXIT_CONCURRENT
+
+    # 非法锁资源名抛 EXIT_CONFIG
+    for bad in ("", ".", "..", "../x", "a/b", "a\\b", "bad\x00name", "shared:../x"):
+        with pytest.raises(FtwError) as caught_bad:
+            locks.lock_path(root, bad)
+        assert caught_bad.value.code == EXIT_CONFIG
+
+    # 部分拿锁后遇到非 EAGAIN OSError：抛 EXIT_RUNTIME，关闭已拿 fd 且不留假占用
+    real_flock = fcntl.flock
+    calls = {"n": 0}
+
+    def fail_second_flock(fd: int, op: int) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError(errno.EIO, "synthetic io error")
+        real_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", fail_second_flock)
+    lock_obj = locks.ResourceLock(root=root, resources=("bbb", "aaa"))
+    with pytest.raises(FtwError) as caught_io:
+        lock_obj.acquire()
+    assert caught_io.value.code == EXIT_RUNTIME
+    assert lock_obj.fds() == ()
+    monkeypatch.setattr(fcntl, "flock", real_flock)
+    with locks.acquire(root, ("aaa", "bbb")):
+        pass
+
+
+def test_execute_and_resume_mark_failed_on_interrupt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """mark_running 后若遇异常或 KeyboardInterrupt，任务与状态必须落 failed，不留僵尸 running。"""
+    root = tmp_path / "ws"
+    project = make_project(root)
+    write_rows(project)
+
+    def boom_stream(*_args: object, **_kwargs: object) -> tuple[str, int]:
+        raise KeyboardInterrupt("simulated ctrl-c")
+
+    monkeypatch.setattr(runner, "_stream_to_log", boom_stream)
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_build(root, project, "demo")
+    job = jobs.list_jobs(root)[0]
+    assert job.status == "failed"
+    assert job.exit_code == runner.INTERNAL_EXIT
+    status = json.loads((project / str(job.run_dir) / "status.json").read_text(encoding="utf-8"))
+    assert status["status"] == "failed"
+
+    def boom_resume(*_args: object, **_kwargs: object) -> tuple[str, int]:
+        raise RuntimeError("boom in resume")
+
+    monkeypatch.setattr(runner, "_stream_to_log", boom_resume)
+    with pytest.raises(RuntimeError):
+        runner.resume_job(root, project, job.id)
+    assert jobs.get_job(root, job.id).status == "failed"
+
+
+def test_stream_to_log_kills_process_group_on_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_stream_to_log 在独立会话起子进程，超时时 SIGKILL 整个进程组（含孙进程）。"""
+    import os
+    import time
+
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "pathlib.Path(sys.argv[1]).write_text(str(child.pid))\n"
+        "time.sleep(60)\n"
+    )
+    monkeypatch.setattr(runner, "timeout_for_kind", lambda _kind: 1)
+    log_path = tmp_path / "timeout.log"
+    tail, code = runner._stream_to_log(
+        [__import__("sys").executable, "-c", script, str(pid_file)],
+        tmp_path,
+        runner.KIND_BUILD,
+        log_path,
+    )
+    assert code == runner.INTERNAL_EXIT
+    assert "超时" in tail
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        try:
+            os.kill(grandchild_pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        raise AssertionError(f"孙进程 {grandchild_pid} 未被进程组清理")
+
+
+def test_execute_scrubs_credentials_jobs_db_and_error_input_summary(tmp_path: Path) -> None:
+    """write_credentials、jobs.db 与 error.json(含 input_summary) 均不得残留机密明文。"""
+    from ftflow.core import settings as ws_settings
+
+    root = tmp_path / "ws"
+    project = make_project(root)
+    secret = "super-secret-value-xyz-123"
+    ws_settings.update_settings(
+        root,
+        ws_settings.SettingsPatch(hub=ws_settings.HubPatch(hf_token=secret)),
+    )
+    job = runner.execute(
+        root,
+        project,
+        "demo",
+        runner.KIND_BUILD,
+        f"cmd {secret}",
+        [__import__("sys").executable, "-c", f"import sys; print('{secret}'); sys.exit(1)"],
+    )
+    assert job.status == "failed"
+    run_dir = project / str(job.run_dir)
+    for path in (
+        run_dir / "cmd.json",
+        run_dir / "cmd-attempt-1.json",
+        run_dir / "error.json",
+        root / "state" / "jobs.db",
+    ):
+        assert secret.encode("utf-8") not in path.read_bytes(), path.name
+
+
+def test_locks_module_has_no_top_level_fcntl_import() -> None:
+    """locks.py 须经 platform_ops.lock_fd 加锁，自身不持有顶层 fcntl 绑定。"""
+    assert "fcntl" not in vars(locks)
+

@@ -21,8 +21,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from ftflow.adapters import llamafactory
-from ftflow.core import hardware, jobs, models, runtime_plan, selector, settings
+from ftflow.core import hardware, jobs, locks, models, ports, runtime_plan, selector, settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONCURRENT, EXIT_PREFLIGHT, FtwError
 from ftflow.core.paths import WORKSPACE_CACHE_DIR, WORKSPACE_FILE
 
@@ -43,7 +42,11 @@ WHITELIST_WORKSPACE_DIRS: tuple[str, ...] = (
 )
 CRITICAL_WORKSPACE_DIRS = frozenset({"state", "projects"})
 AUDIT_REL_PATH = Path("agent") / "audit" / "doctor.jsonl"
-_DEFAULT_LIST_JOBS = jobs.list_jobs
+DOCTOR_FIX_LOCK = "doctor-fix"
+
+
+def _engine() -> Any:
+    return ports.get_engine_adapter()
 
 
 @dataclass(frozen=True)
@@ -269,8 +272,8 @@ def _check_runtime_plan(
     return DoctorCheck("runtime_plan", True, "info", "；".join(parts))
 
 
-def _check_hardware() -> DoctorCheck:
-    profile = hardware.collect_local()
+def _check_hardware(hw_profile: hardware.HardwareProfile | None = None) -> DoctorCheck:
+    profile = hw_profile if hw_profile is not None else hardware.collect_local()
     disk_gb = profile.disk_free_gb
     disk_text = f"可用磁盘 {disk_gb} GB" if disk_gb is not None else "可用磁盘未知"
     low_disk = disk_gb is not None and disk_gb < MIN_DISK_FREE_GB
@@ -304,20 +307,21 @@ def _check_hardware() -> DoctorCheck:
 
 
 def _check_train_engine() -> DoctorCheck:
-    if llamafactory.engine_present():
-        ver = llamafactory.version()
+    adapter = _engine()
+    if adapter.engine_present():
+        ver = adapter.version()
         return DoctorCheck(
             "train_engine",
             True,
             "info",
-            f"训练引擎 {llamafactory.KIND} 可用（版本 {ver or '未知'}）",
+            f"训练引擎 {adapter.KIND} 可用（版本 {ver or '未知'}）",
         )
     return DoctorCheck(
         "train_engine",
         False,
         "warn",
-        f"未检测到训练引擎命令 {llamafactory.BINARY}",
-        fix_cmd=f"在训练环境安装 {llamafactory.KIND}，或设置 {llamafactory.ENV_BINARY}",
+        f"未检测到训练引擎命令 {adapter.BINARY}",
+        fix_cmd=f"在训练环境安装 {adapter.KIND}，或设置 {adapter.ENV_BINARY}",
         auto_fixable=False,
     )
 
@@ -494,13 +498,7 @@ def plan_fixes(root: Path, checks: list[DoctorCheck]) -> list[dict[str, Any]]:
 
 def _running_jobs(root: Path) -> list[jobs.Job]:
     """查询在跑任务（含 lost：远端失联仍算在跑，AGENTS §3.4 #2）；无 jobs.db 避免副作用。"""
-    if jobs.list_jobs is _DEFAULT_LIST_JOBS:
-        return jobs.active_jobs(root)
-    return [
-        job
-        for job in jobs.list_jobs(root, limit=JOBS_SCAN_LIMIT)
-        if job.status in {"running", "lost"}
-    ]
+    return jobs.active_jobs(root)
 
 
 def _execute_fix_item(root: Path, item: dict[str, Any]) -> tuple[int, str]:
@@ -546,6 +544,18 @@ def _build_audit_record(
     return record
 
 
+def _assert_no_running_jobs(root: Path) -> None:
+    running = _running_jobs(root)
+    if not running:
+        return
+    ids = ", ".join(job.id for job in running[:5])
+    raise FtwError(
+        f"存在在跑任务（{ids}），拒绝执行环境修复",
+        code=EXIT_CONCURRENT,
+        hint="存在在跑任务，禁止 doctor --fix 改动运行环境（R1/R7）",
+    )
+
+
 def apply_fixes(
     root: Path,
     checks: list[DoctorCheck],
@@ -554,15 +564,7 @@ def apply_fixes(
 ) -> dict[str, Any]:
     """受 R1/R7 在跑保护与 R4 审批门保护的白名单环境修复，写审计并返回前后对比。"""
     opts = options if options is not None else FixOptions()
-    running = _running_jobs(root)
-    if running:
-        ids = ", ".join(job.id for job in running[:5])
-        raise FtwError(
-            f"存在在跑任务（{ids}），拒绝执行环境修复",
-            code=EXIT_CONCURRENT,
-            hint="存在在跑任务，禁止 doctor --fix 改动运行环境（R1/R7）",
-        )
-
+    _assert_no_running_jobs(root)
     plan = plan_fixes(root, checks)
     if plan and not opts.yes:
         raise FtwError(
@@ -574,11 +576,15 @@ def apply_fixes(
     approved_by = opts.approved_by or f"{opts.actor}:--yes"
     audit_path = root / AUDIT_REL_PATH
     applied: list[dict[str, Any]] = []
-    for item in plan:
-        exit_code, error = _execute_fix_item(root, item)
-        record = _build_audit_record(item, opts.actor, approved_by, exit_code, error)
-        _append_audit_record(audit_path, record)
-        applied.append(record)
+    if plan:
+        # 仅在确需落盘时加锁（拒绝路径保持零磁盘副作用），并在锁内复核在跑任务防 TOCTOU。
+        with locks.acquire(root, (DOCTOR_FIX_LOCK,)):
+            _assert_no_running_jobs(root)
+            for item in plan:
+                exit_code, error = _execute_fix_item(root, item)
+                record = _build_audit_record(item, opts.actor, approved_by, exit_code, error)
+                _append_audit_record(audit_path, record)
+                applied.append(record)
 
     after = run_checks(root, target=opts.target, remote_check_fn=opts.remote_check_fn)
     return {

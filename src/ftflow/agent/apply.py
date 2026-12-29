@@ -35,11 +35,17 @@ from typing import Any, TextIO
 
 import yaml
 
-from ftflow.core import audit, confirm, runner
+from ftflow.core import audit, runner
 from ftflow.core.errors import EXIT_CONFIG, EXIT_LEAK, FtwError
 from ftflow.core.generator import PIPELINE_PATH, render_files
+from ftflow.core.paths import assert_no_symlink_chain
 from ftflow.core.spec import Project, validate_mapping
-from ftflow.core.workspace import agent_audit_path, agent_home, agent_snapshot_root
+from ftflow.core.workspace import (
+    agent_audit_path,
+    agent_home,
+    agent_snapshot_root,
+    workspace_root,
+)
 
 PROPOSAL_KINDS = frozenset({"CleaningProposal", "SplitProposal"})
 KIND_CLEANING = "CleaningProposal"
@@ -52,6 +58,7 @@ SNAPSHOT_DIRS = ("datasets/validated",)
 # 构建或泄漏审计失败时自动回滚的文件与目录，确保泄漏数据不留在生效目录。
 RESTORE_FILES = (SPEC_PATH, PIPELINE_PATH)
 RESTORE_DIRS = ("datasets/validated",)
+AFFIRMATIONS = frozenset({"y", "yes", "是", "好"})
 
 
 def _now() -> str:
@@ -212,9 +219,32 @@ def _print_plan(out: TextIO, plan: ApplyPlan) -> None:
     out.write(f"预计影响 {plan.impact_rows} 行；需审批：{approval}\n")
 
 
+def _confirm_tty(
+    prompt: str,
+    *,
+    yes: bool = False,
+    stream_in: TextIO | None = None,
+    stream_out: TextIO | None = None,
+) -> bool:
+    """破坏性/不可逆动作交互确认；非交互环境未传 --yes 时抛 EXIT_CONFIG。"""
+    out = stream_out if stream_out is not None else sys.stdout
+    if yes:
+        out.write("已用 --yes 批准执行\n")
+        return True
+    source = stream_in if stream_in is not None else sys.stdin
+    if not source.isatty():
+        raise FtwError(
+            "非交互环境不能确认执行：加 --yes 显式批准",
+            code=EXIT_CONFIG,
+        )
+    out.write(prompt)
+    out.flush()
+    return source.readline().strip().lower() in AFFIRMATIONS
+
+
 def _confirm(options: ApplyOptions) -> bool:
-    """人确认才动手；确认逻辑与 CLI 共用同一处（core/confirm.py）。"""
-    return confirm.confirm(
+    """人确认才动手；非交互环境须显式 --yes。"""
+    return _confirm_tty(
         options.prompt,
         yes=options.yes,
         stream_in=options.stream_in,
@@ -250,7 +280,7 @@ def _snapshot(project_dir: Path, plan: ApplyPlan) -> str:
         source = project_dir / relative
         if source.is_dir():
             shutil.copytree(source, target / relative, dirs_exist_ok=True)
-    return target.resolve().as_posix()
+    return target.relative_to(workspace_root(project_dir)).as_posix()
 
 
 def _write_spec(project_dir: Path, plan: ApplyPlan) -> None:
@@ -357,19 +387,25 @@ def leakage_summary(result: dict[str, Any]) -> dict[str, Any]:
 
 def _restore_from_snapshot(project_dir: Path, snapshot_dir: Path) -> None:
     """构建或泄漏审计失败时从快照恢复 project.yaml、管线与 datasets/validated/。"""
+    ws_root = workspace_root(project_dir)
+    assert_no_symlink_chain(snapshot_dir, ws_root)
     for relative in RESTORE_FILES:
         backed = snapshot_dir / relative
         if backed.is_file():
+            assert_no_symlink_chain(backed, snapshot_dir)
             target = project_dir / relative
+            assert_no_symlink_chain(target, project_dir)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(backed, target)
     for relative in RESTORE_DIRS:
         target_dir = project_dir / relative
         backed_dir = snapshot_dir / relative
-        if target_dir.exists():
+        if target_dir.exists() or target_dir.is_symlink():
+            assert_no_symlink_chain(target_dir, project_dir)
             shutil.rmtree(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         if backed_dir.is_dir():
+            assert_no_symlink_chain(backed_dir, snapshot_dir)
             shutil.copytree(backed_dir, target_dir, dirs_exist_ok=True)
 
 
@@ -398,7 +434,7 @@ def execute_apply(
     # execute 内部拿锁后还会再查一次，这里只是把失败提前到任何写盘动作之前。
     runner.reject_concurrent(root, project_dir.name)
     snapshot = _snapshot(project_dir, plan)
-    snapshot_dir = Path(snapshot)
+    snapshot_dir = root / snapshot
     try:
         _write_spec(project_dir, plan)
         kind, command, argv = runner.describe_build(project_dir, False)

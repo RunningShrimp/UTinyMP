@@ -384,3 +384,104 @@ def test_job_detail_blocks_cross_project_run_dir_leaf_symlinks_and_sanitizes_jso
             "ok",
             "任务已结束，未发现指标异常",
         )
+
+
+def test_sse_logs_path_confinement_scrubbing_and_disconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SSE /logs 拒绝越界/软链/绝对路径；流输出与报错脱敏；断连时立即退出。"""
+    import asyncio
+
+    root, _ = _prepare(tmp_path, monkeypatch)
+    secret = "sk-sse-secret-value-112233"
+    settings.update_settings(
+        root, settings.SettingsPatch(chat_llm=settings.LlmSlotPatch(api_key=secret))
+    )
+    job = _make_job(
+        root,
+        "job-sse-scrub",
+        log_text=f"root={root} token={secret}\n",
+    )
+    jobs.mark_finished(root, job.id, 0)
+
+    outside = tmp_path / "outside-sse.log"
+    outside.write_text("OUTSIDE SECRET", encoding="utf-8")
+    jobs.create_job(root, "job-sse-abs", "demo", "train", "cmd", str(outside))
+    os.symlink(outside, root / "state" / "logs" / "job-sse-sym.log")
+    jobs.create_job(
+        root, "job-sse-sym", "demo", "train", "cmd", "state/logs/job-sse-sym.log"
+    )
+    (root / "state" / "secrets.json").parent.mkdir(parents=True, exist_ok=True)
+    jobs.create_job(root, "job-sse-sec", "demo", "train", "cmd", "state/secrets.json")
+
+    client = _make_client(root)
+    with client.stream("GET", f"/api/projects/demo/jobs/{job.id}/logs") as resp:
+        assert resp.status_code == 200
+        body = "".join(resp.iter_text())
+    assert secret not in body
+    assert str(root) not in body
+    assert str(root.resolve()) not in body
+    assert '"type": "done"' in body
+
+    for bad_id in ("job-sse-abs", "job-sse-sym", "job-sse-sec"):
+        assert client.get(f"/api/projects/demo/jobs/{bad_id}/logs").status_code == 404
+
+    # OSError 错误帧也必须脱敏
+    live = _make_job(root, "job-sse-err", log_text="ok\n")
+
+    def boom(_path: Path, _pos: int) -> tuple[str, int]:
+        raise OSError(f"boom at {root} key={secret}")
+
+    monkeypatch.setattr(routes_projects.logs, "read_new", boom)
+
+    async def collect_err() -> list[str]:
+        agen = routes_projects.stream_log(root, live.id, root / live.log_path)
+        try:
+            return [item async for item in agen]
+        finally:
+            await agen.aclose()
+
+    err_frames = asyncio.run(collect_err())
+    assert len(err_frames) == 1
+    assert secret not in err_frames[0]
+    assert str(root) not in err_frames[0]
+
+    # 客户端已断开时不再读取日志，立即结束流
+    class _DisconnectedReq:
+        async def is_disconnected(self) -> bool:
+            return True
+
+    async def collect_disconnected() -> list[str]:
+        agen = routes_projects.stream_log(
+            root, live.id, root / live.log_path, request=_DisconnectedReq()  # type: ignore[arg-type]
+        )
+        try:
+            return [item async for item in agen]
+        finally:
+            await agen.aclose()
+
+    assert asyncio.run(collect_disconnected()) == []
+
+
+def test_job_metrics_fast_handles_truncated_log_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """超过 64 KiB 截断日志时，不把尾窗点数当总 steps，也不算倒退 epoch_index/ETA。"""
+    from ftflow.api import common
+
+    root, _ = _prepare(tmp_path, monkeypatch)
+    pad = "x" * 1024
+    # 构造 >64 KiB 日志：前部含多轮 epoch，尾部只留最后几条
+    lines = [f"{pad} {{'loss': '2.0', 'epoch': '0.9'}}\n" for _ in range(70)]
+    lines.append("{'loss': '0.8', 'epoch': '0.2'}\n")
+    job = _make_job(root, "job-trunc", log_text="".join(lines))
+
+    metrics = common.job_metrics_fast(root, "demo", job, total_epochs=3)
+    assert metrics["metrics_truncated"] is True
+    assert "steps" not in metrics
+    assert "epoch_index" not in metrics
+    assert metrics["eta_s"] is None
+    assert metrics["loss"] == pytest.approx(0.8)
+    assert metrics["epoch"] == pytest.approx(0.2)
+    assert "elapsed_s" in metrics
+

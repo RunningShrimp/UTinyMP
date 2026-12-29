@@ -1,7 +1,8 @@
 """工作区设置中心与 0600 本地机密库（REQ-ONB-003，严格叶模块）。
 
-仅依赖标准库、Pydantic、`core/errors.py` 与 `core/paths.py`，供
-`models` / `doctor` / `runner` / `distill` / `planner` / `api` 共用，避免循环依赖。
+仅依赖标准库、Pydantic、`core/errors.py`、`core/fs.py`、`core/llm_client.py`、
+`core/locks.py` 与 `core/paths.py`，供 `models` / `doctor` / `runner` / `distill` /
+`planner` / `api` 共用，避免循环依赖。
 """
 
 from __future__ import annotations
@@ -10,7 +11,6 @@ import json
 import os
 import re
 import stat
-import tempfile
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ftflow.core import fs, llm_client, locks
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.paths import WORKSPACE_CACHE_DIR
 
@@ -36,9 +37,9 @@ SCRUB_PLACEHOLDER = "***"
 PROBE_TIMEOUT_S = 10.0
 PROBE_MAX_DETAIL_CHARS = 200
 PROBE_MAX_TOKENS = 1
-ANTHROPIC_PROVIDER = "anthropic"
-ANTHROPIC_VERSION = "2023-06-01"
-ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+ANTHROPIC_PROVIDER = llm_client.ANTHROPIC_PROVIDER
+ANTHROPIC_VERSION = llm_client.ANTHROPIC_VERSION
+ALLOWED_URL_SCHEMES = llm_client.ALLOWED_URL_SCHEMES
 SLOT_NAMES: tuple[str, ...] = ("chat_llm", "distill_teacher", "eval_judge")
 
 HF_TOKEN_ENV = "HF_TOKEN"
@@ -49,6 +50,15 @@ MODELSCOPE_ENDPOINT_ENV = "MODELSCOPE_ENDPOINT"
 BEARER_RE = re.compile(r"(Bearer\s+)\S+", re.IGNORECASE)
 SK_TOKEN_RE = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
 HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{8,}")
+X_API_KEY_RE = re.compile(
+    r"""((?:["']?)x-api-key(?:["']?)\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
+    re.IGNORECASE,
+)
+MODELSCOPE_TOKEN_RE = re.compile(
+    r"""((?:["']?)MODELSCOPE_API_TOKEN(?:["']?)\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
+    re.IGNORECASE,
+)
+LOCAL_PROBE_PROVIDERS = llm_client.LOCAL_PROVIDERS
 HOSTNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]*(?::(\d{1,5}))?$")
 MAX_PORT = 65535
 
@@ -252,7 +262,7 @@ def mask_secret(value: str) -> str:
 
 
 def scrub_secrets(text: str, extra_values: Iterable[str] = ()) -> str:
-    """擦除已知密钥原文（长度 >= 4）与常见 Bearer/sk-/hf_ 凭据模式。"""
+    """擦除已知密钥原文（长度 >= 4）与常见 Bearer/sk-/hf_/x-api-key/MODELSCOPE_API_TOKEN 模式。"""
     if not text:
         return text
     cleaned = text
@@ -266,6 +276,8 @@ def scrub_secrets(text: str, extra_values: Iterable[str] = ()) -> str:
     cleaned = BEARER_RE.sub(rf"\1{SCRUB_PLACEHOLDER}", cleaned)
     cleaned = SK_TOKEN_RE.sub(f"sk-{SCRUB_PLACEHOLDER}", cleaned)
     cleaned = HF_TOKEN_RE.sub(f"hf_{SCRUB_PLACEHOLDER}", cleaned)
+    cleaned = X_API_KEY_RE.sub(rf"\1{SCRUB_PLACEHOLDER}", cleaned)
+    cleaned = MODELSCOPE_TOKEN_RE.sub(rf"\1{SCRUB_PLACEHOLDER}", cleaned)
     return cleaned
 
 
@@ -282,23 +294,7 @@ def _read_json_file(path: Path, label: str) -> dict[str, Any]:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any], *, mode: int | None = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.is_symlink():
-        raise FtwError(f"{path.name} 不能是符号链接", code=EXIT_CONFIG)
-    encoded = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if mode is not None:
-            os.chmod(tmp_path, mode)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    fs.atomic_write_json(path, payload, mode=mode)
 
 
 def _check_and_fix_secrets_mode(path: Path) -> str | None:
@@ -479,6 +475,13 @@ def apply_slot_patch(
             api_key = ""
         elif patch.api_key is not None:
             api_key = _validate_text(patch.api_key, "api_key")
+    if base_url:
+        llm_client.validate_endpoint_url(
+            base_url,
+            provider=provider,
+            label="base_url",
+            allow_dns_resolve=False,
+        )
     updated = LlmSlotSettings(provider=provider, base_url=base_url, model=model)
     return updated, api_key
 
@@ -517,8 +520,7 @@ def _apply_hub_patch(
     return HubSettings(hf_mirror=hf_mirror, modelscope_domain=ms_domain), secrets_dirty
 
 
-def update_settings(root: Path, patch: SettingsPatch) -> dict[str, Any]:
-    """按三态语义更新设置与机密库，机密库原子写入且强制权限 0600。"""
+def _update_settings_locked(root: Path, patch: SettingsPatch) -> dict[str, Any]:
     current = load_settings(root)
     current_secrets = load_secrets(root)
     settings_data = current.model_dump()
@@ -557,60 +559,49 @@ def update_settings(root: Path, patch: SettingsPatch) -> dict[str, Any]:
     return public_settings_view(root)
 
 
-def _probe_request_args(req: EndpointProbe) -> tuple[str, dict[str, str], dict[str, Any]]:
-    base = req.base_url.rstrip("/")
-    if req.provider.strip().lower() == ANTHROPIC_PROVIDER:
-        headers = {"anthropic-version": ANTHROPIC_VERSION, "Content-Type": "application/json"}
-        if req.api_key:
-            headers["x-api-key"] = req.api_key
-        body: dict[str, Any] = {
-            "model": req.model,
-            "max_tokens": PROBE_MAX_TOKENS,
-            "system": "ping",
-            "messages": [{"role": "user", "content": "ping"}],
-        }
-        return f"{base}/v1/messages", headers, body
-    headers = {"Content-Type": "application/json"}
-    if req.api_key:
-        headers["Authorization"] = f"Bearer {req.api_key}"
-    body = {
-        "model": req.model,
-        "max_tokens": PROBE_MAX_TOKENS,
-        "messages": [{"role": "user", "content": "ping"}],
-    }
-    return f"{base}/chat/completions", headers, body
+def update_settings(root: Path, patch: SettingsPatch) -> dict[str, Any]:
+    """按三态语义在 settings 锁下更新设置与机密库，机密库原子写入且强制权限 0600。"""
+    with locks.acquire(root, ("settings",)):
+        return _update_settings_locked(root, patch)
 
 
 def probe_endpoint(req: EndpointProbe) -> dict[str, Any]:
     """探测 LLM 端点连通性（OpenAI / Anthropic）；错误细节先全量脱敏再截断。"""
-    import httpx
-
     validated_url = validate_url(req.base_url, "base_url")
     provider = _validate_text(req.provider, "provider")
     model = _validate_text(req.model, "model")
     if not provider or not validated_url or not model:
         return {"ok": False, "latency_ms": 0, "detail": "请先填写 provider、base_url 与 model"}
-    url, headers, body = _probe_request_args(
-        EndpointProbe(
-            slot=req.slot,
+    llm_client.validate_endpoint_url(validated_url, provider=provider, label="base_url")
+    is_anthropic = provider.strip().lower() == ANTHROPIC_PROVIDER
+    url, headers, body = llm_client.build_chat_request(
+        llm_client.ChatRequestSpec(
             provider=provider,
             base_url=validated_url,
             model=model,
             api_key=req.api_key,
-            timeout_s=req.timeout_s,
-            extra_scrub=req.extra_scrub,
+            prompt="ping",
+            system="ping" if is_anthropic else "",
+            max_tokens=PROBE_MAX_TOKENS,
         )
     )
     extra = tuple(value for value in (req.api_key, *req.extra_scrub) if value)
     started = time.monotonic()
     try:
-        response = httpx.post(url, headers=headers, json=body, timeout=req.timeout_s)
+        status, resp_body = llm_client.post_json(
+            url,
+            body,
+            headers=headers,
+            timeout_s=req.timeout_s,
+            trust_env=llm_client.should_trust_env(provider, validated_url),
+        )
     except Exception as exc:
         latency_ms = int((time.monotonic() - started) * 1000)
         detail = scrub_secrets(str(exc) or type(exc).__name__, extra)[:PROBE_MAX_DETAIL_CHARS]
         return {"ok": False, "latency_ms": latency_ms, "detail": detail}
     latency_ms = int((time.monotonic() - started) * 1000)
-    if response.status_code < 400:
-        return {"ok": True, "latency_ms": latency_ms, "detail": f"HTTP {response.status_code}"}
-    tail = scrub_secrets(response.text or "", extra)[:PROBE_MAX_DETAIL_CHARS]
-    return {"ok": False, "latency_ms": latency_ms, "detail": f"HTTP {response.status_code}: {tail}"}
+    if status < 400:
+        return {"ok": True, "latency_ms": latency_ms, "detail": f"HTTP {status}"}
+    raw_err = str(resp_body.get("error_text") or json.dumps(resp_body, ensure_ascii=False))
+    tail = scrub_secrets(raw_err, extra)[:PROBE_MAX_DETAIL_CHARS]
+    return {"ok": False, "latency_ms": latency_ms, "detail": f"HTTP {status}: {tail}"}

@@ -410,3 +410,63 @@ def test_runner_eval_python_discovers_workspace_train_venv(
     monkeypatch.delenv("FTFLOW_PYTHON", raising=False)
     _, _, argv = runner.describe_eval(project)
     assert argv[0] == str(venv_py)
+
+
+def test_jobs_indexes_cursor_archived_guards_human_retry_and_scope(tmp_path: Path) -> None:
+    from ftflow.core import sqlite_store
+
+    jobs.create_job(tmp_path, "job-c1", "alpha", "data.build", "c1", "state/logs/c1.log")
+    jobs.create_job(tmp_path, "job-c2", "alpha", "data.build", "c2", "state/logs/c2.log")
+    jobs.create_job(tmp_path, "job-c3", "alpha", "data.build", "c3", "state/logs/c3.log")
+    conn = jobs.connect(tmp_path)
+    try:
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        indexes = {
+            name
+            for (name,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_%'"
+            )
+        }
+        for idx, jid in enumerate(("job-c1", "job-c2", "job-c3")):
+            conn.execute(
+                "UPDATE jobs SET created_at = ? WHERE id = ?",
+                (f"2026-12-28T00:00:0{idx}+00:00", jid),
+            )
+    finally:
+        conn.close()
+    assert {"idx_jobs_archived_created", "idx_jobs_status_archived"} <= indexes
+
+    page1 = jobs.list_jobs(tmp_path, limit=2)
+    assert [j.id for j in page1] == ["job-c3", "job-c2"]
+    cur = sqlite_store.encode_cursor({"created_at": page1[-1].created_at, "id": page1[-1].id})
+    page2 = jobs.list_jobs(tmp_path, limit=2, cursor=cur)
+    assert [j.id for j in page2] == ["job-c1"]
+    proj_page2 = jobs.list_project_jobs(tmp_path, "alpha", limit=2, cursor=cur)
+    assert [j.id for j in proj_page2] == ["job-c1"]
+
+    jobs.mark_running(tmp_path, "job-c1")
+    jobs.mark_finished(tmp_path, "job-c1", 5)
+    assert jobs.last_event(tmp_path, "job-c1")["to_status"] == "failed"
+    with pytest.raises(FtwError):
+        jobs.retry(tmp_path, "job-c1", actor=jobs.ACTOR_SYSTEM)
+    assert jobs.retry(tmp_path, "job-c1", actor=jobs.ACTOR_HUMAN).status == "queued"
+
+    # Archived jobs cannot be mutated by state transitions
+    jobs.archive_project_jobs(tmp_path, "alpha", "trash-1", "2026-12-28T01:00:00+00:00")
+    for fn in (
+        lambda: jobs.mark_running(tmp_path, "job-c1"),
+        lambda: jobs.mark_finished(tmp_path, "job-c1", 0),
+        lambda: jobs.mark_lost(tmp_path, "job-c1", "lost"),
+        lambda: jobs.retry(tmp_path, "job-c1", actor=jobs.ACTOR_HUMAN),
+        lambda: jobs.cancel(tmp_path, "job-c1", "stop"),
+    ):
+        with pytest.raises(FtwError):
+            fn()
+
+    # recommend:apply: scope is cleared for matching slug only
+    jobs.idempotency_claim(tmp_path, "recommend:apply:alpha", "k1")
+    jobs.idempotency_claim(tmp_path, "recommend:apply:beta", "k2")
+    assert jobs.clear_project_idempotency(tmp_path, "alpha") == 1
+    assert jobs.idempotency_lookup(tmp_path, "recommend:apply:alpha", "k1") == (False, None)
+    assert jobs.idempotency_lookup(tmp_path, "recommend:apply:beta", "k2") == (True, None)
+

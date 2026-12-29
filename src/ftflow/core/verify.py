@@ -205,7 +205,7 @@ def _imported_modules(path: Path) -> set[str]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             modules.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             modules.add(node.module)
     return modules
 
@@ -468,10 +468,25 @@ def _third_party_imports(project_dir: Path) -> set[str]:
     return names
 
 
+def _local_module_names(project_dir: Path) -> set[str]:
+    """工程根下的本地 Python 模块与包名（如 _runtime.py → _runtime），不计入第三方依赖。"""
+    names: set[str] = set()
+    for path in _python_files(project_dir):
+        rel = path.relative_to(project_dir)
+        if len(rel.parts) == 1 and path.stem != "__init__":
+            names.add(path.stem)
+        elif len(rel.parts) == 2 and rel.name == "__init__.py":
+            names.add(rel.parts[0])
+    return names
+
+
 def _coverage_issues(project_dir: Path, pinned: dict[str, str]) -> list[Issue]:
     """工程代码 import 的第三方包必须被 requirements 钉住，否则 G4 是空的。"""
+    local_modules = _local_module_names(project_dir)
     missing = []
     for name in sorted(_third_party_imports(project_dir)):
+        if name in local_modules:
+            continue
         package = IMPORT_TO_REQUIREMENT.get(name, name)
         if package not in pinned:
             missing.append(package)

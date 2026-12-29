@@ -24,6 +24,7 @@ from ftflow.api.common import (
     job_payload,
     problem_response,
     project_dir,
+    relative_loc,
     scrub_obj,
 )
 from ftflow.core import export, jobs, llama_cpp, model_export, paths, sweep, verify
@@ -158,7 +159,9 @@ def _safe_manifest_files(raw_files: Any) -> list[dict[str, Any]]:
     return safe
 
 
-def _export_entry(proj_dir: Path, export_dir: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+def _export_entry(
+    root: Path, proj_dir: Path, export_dir: Path, manifest: dict[str, Any]
+) -> dict[str, Any]:
     try:
         model_export.assert_not_tracked_by_git(export_dir)
         git_ignored = True
@@ -182,13 +185,13 @@ def _export_entry(proj_dir: Path, export_dir: Path, manifest: dict[str, Any]) ->
         "git_ignored": git_ignored,
         "git_commit": manifest.get("git_commit"),
         "created_at": manifest.get("created_at"),
-        "local_path": str(export_dir),
+        "local_path": relative_loc(root, str(export_dir)),
         "ollama_command": ollama_cmd,
         "files": _safe_manifest_files(manifest.get("files")),
     }
 
 
-def _list_exports(proj_dir: Path) -> list[dict[str, Any]]:
+def _list_exports(root: Path, proj_dir: Path) -> list[dict[str, Any]]:
     exports_root = proj_dir / model_export.DEFAULT_EXPORTS_DIR
     if not exports_root.is_dir() or exports_root.is_symlink():
         return []
@@ -199,7 +202,7 @@ def _list_exports(proj_dir: Path) -> list[dict[str, Any]]:
             continue
         manifest = _read_manifest_json(entry, proj_dir)
         if manifest is not None:
-            items.append(_export_entry(proj_dir, entry, manifest))
+            items.append(_export_entry(root, proj_dir, entry, manifest))
     items.sort(
         key=lambda x: (str(x.get("created_at") or ""), str(x.get("export_id") or "")),
         reverse=True,
@@ -465,10 +468,10 @@ def _register_model_export_routes(router: APIRouter, ctx: AppContext) -> None:
     def list_model_exports(name: str, request: Request) -> JSONResponse:
         try:
             proj_dir = _safe_proj_dir(ctx.root, name)
-            items = _list_exports(proj_dir)
+            items = _list_exports(ctx.root, proj_dir)
         except FtwError as exc:
             return ftw_problem_response(ctx.root, request, exc)
-        return JSONResponse(status_code=200, content={"exports": items})
+        return JSONResponse(status_code=200, content=scrub_obj(ctx.root, {"exports": items}))
 
     @router.get(
         f"{API_PREFIX}/projects/{{name}}/model/exports/{{export_id}}/files/{{filename:path}}"

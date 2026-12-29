@@ -13,6 +13,7 @@ import os
 import stat
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -81,6 +82,22 @@ def wait_finished(root: Path, job_id: str, timeout: float = 30.0) -> jobs.Job:
             return job
         time.sleep(0.05)
     return jobs.get_job(root, job_id)
+
+
+def wait_terminal_signals(
+    root: Path,
+    job_id: str,
+    *,
+    expected_count: int,
+    timeout: float = 5.0,
+) -> list[dict[str, Any]]:
+    """等待 worker 完成 mark_finished 后的收尾落盘与终态信号写入。"""
+    deadline = time.time() + timeout
+    signals = monitor.read_signals(root, job_id)
+    while len(signals) < expected_count and time.time() < deadline:
+        time.sleep(0.05)
+        signals = monitor.read_signals(root, job_id)
+    return signals
 
 
 def test_detect_oom_finds_evidence_only() -> None:
@@ -404,7 +421,7 @@ def test_worker_heals_oom_inside_whitelist(
         project,
         runtime={"mode": "host", "restart": {"max": 1, "backoff_s": [0]}},
         training={
-            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
             "hyperparameters": {"batch_size": 8, "grad_accum": 4, "lr": 1.0e-4, "epochs": 1},
             "backend_options": {"cutoff_len": 1024},
         },
@@ -433,7 +450,7 @@ def test_worker_heals_oom_inside_whitelist(
     assert any("白名单自愈" in (event["reason"] or "") for event in events)
 
     # ADR-0021 §2 / ADR-0027：worker 落盘自愈、重试与终态 job.failed 信号且均通过载荷校验
-    signals = monitor.read_signals(root, job.id)
+    signals = wait_terminal_signals(root, job.id, expected_count=3)
     assert [row["event"] for row in signals] == [
         monitor.EVENT_HEAL_APPLIED,
         monitor.EVENT_RETRY,
@@ -462,7 +479,7 @@ def test_worker_stops_for_approval_when_whitelist_exhausted(
         project,
         runtime={"mode": "host", "restart": {"max": 3, "backoff_s": [0]}},
         training={
-            "steps": [{"task": "sft", "method": "qlora", "backend": "llamafactory"}],
+            "steps": [{"task": "sft", "method": "lora", "backend": "llamafactory"}],
             "hyperparameters": {
                 "batch_size": 1,
                 "grad_accum": recovery.MAX_GRAD_ACCUM,
@@ -497,7 +514,7 @@ def test_worker_stops_for_approval_when_whitelist_exhausted(
     assert options["cutoff_len"] == recovery.MIN_CUTOFF_LEN
 
     # ADR-0021 §2 / ADR-0027：停下等审批发射 approval_required + 终态 job.failed，不发射 retry
-    signals = monitor.read_signals(root, job.id)
+    signals = wait_terminal_signals(root, job.id, expected_count=2)
     assert [row["event"] for row in signals] == [
         monitor.EVENT_HEAL_APPROVAL,
         monitor.EVENT_JOB_FAILED,
@@ -1430,7 +1447,7 @@ def test_worker_caps_oom_auto_heal_at_two_and_ignores_retries(
         item for item in payload["attempts"] if item["action"] == "requires_approval"
     )
     assert approval["options"]
-    signals = monitor.read_signals(root, job.id)
+    signals = wait_terminal_signals(root, job.id, expected_count=6)
     assert [row["event"] for row in signals] == [
         monitor.EVENT_HEAL_APPLIED,
         monitor.EVENT_RETRY,

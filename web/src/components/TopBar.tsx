@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { Health } from "../lib/api";
-import { shouldShowTokenPrompt, type ThemeMode } from "../lib/m1b_helpers";
+import { shouldShowTokenPrompt, type ThemeMode } from "../lib/domain_ui";
 import {
   CpuIcon,
   HomeIcon,

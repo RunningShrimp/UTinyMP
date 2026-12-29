@@ -12,7 +12,6 @@ import importlib.util
 import json
 import os
 import queue
-import re
 import signal
 import sys
 import threading
@@ -25,7 +24,7 @@ from typing import Any, Literal
 try:
     import torch
     import yaml
-    from fastapi import FastAPI, HTTPException, Request
+    from fastapi import FastAPI, HTTPException
     from fastapi.responses import JSONResponse, StreamingResponse
     from peft import PeftModel
     from pydantic import BaseModel, Field
@@ -59,8 +58,21 @@ MAX_MESSAGES = 64
 MAX_CONTENT_CHARS = 8192
 IDLE_CHECK_INTERVAL_S = 5.0
 STREAM_TOKEN_TIMEOUT_SECONDS = 60.0
-QUANT_BITS_4BIT = 4
-PRIMARY_CUDA_DEVICE = 0
+
+
+def _load_runtime() -> Any:
+    path = ROOT / "_runtime.py"
+    spec = importlib.util.spec_from_file_location("_ftflow_project_runtime", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载项目运行时模块：{path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_runtime = _load_runtime()
+QUANT_BITS_4BIT = _runtime.QUANT_BITS_4BIT
+PRIMARY_CUDA_DEVICE = _runtime.PRIMARY_CUDA_DEVICE
 
 app = FastAPI(title="ftflow serve")
 STATE: dict[str, Any] = {
@@ -124,13 +136,49 @@ def start_idle_watchdog(
     return thread
 
 
-@app.middleware("http")
-async def limit_body_size(request: Request, call_next: Any) -> Any:
-    """按 Content-Length 拦超大请求体；拦不住就交给 Pydantic 的字段上限。"""
-    length = request.headers.get("content-length")
-    if length and length.isdigit() and int(length) > MAX_BODY_BYTES:
-        return JSONResponse({"error": "请求体过大"}, status_code=413)
-    return await call_next(request)
+class BodySizeLimitMiddleware:
+    """按 Content-Length 与实际流式字节数拦超大请求体（兼容 Transfer-Encoding: chunked）。"""
+
+    def __init__(self, asgi_app: Any) -> None:
+        self.app = asgi_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in scope.get("headers") or ()}
+        raw_len = headers.get(b"content-length", b"").decode("latin-1").strip()
+        if raw_len.isascii() and raw_len.isdigit() and int(raw_len) > MAX_BODY_BYTES:
+            await JSONResponse({"error": "请求体过大"}, status_code=413)(scope, receive, send)
+            return
+        body = bytearray()
+        more_body = True
+        while more_body:
+            message = await receive()
+            if message.get("type") != "http.request":
+                if message.get("type") == "http.disconnect":
+                    return
+                await self.app(scope, receive, send)
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > MAX_BODY_BYTES:
+                await JSONResponse({"error": "请求体过大"}, status_code=413)(scope, receive, send)
+                return
+            more_body = bool(message.get("more_body", False))
+        cached = bytes(body)
+        sent = False
+
+        async def _replay() -> dict[str, Any]:
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": cached, "more_body": False}
+
+        await self.app(scope, _replay, send)
+
+
+app.add_middleware(BodySizeLimitMiddleware)
 
 
 @app.get("/health")
@@ -145,15 +193,11 @@ def health() -> dict[str, Any]:
     }
 
 
-def chat_template(tokenizer: Any, messages: list[dict], add_generation_prompt: bool) -> list[int]:
-    # transformers 5 默认返回 BatchEncoding，显式要 list[int]（与 eval.py 保持一致）。
-    ids = tokenizer.apply_chat_template(
-        messages,
-        tokenize=True,
-        add_generation_prompt=add_generation_prompt,
-        return_dict=False,
-    )
-    return [int(token) for token in ids]
+def chat_template(
+    tokenizer: Any, messages: list[dict[str, Any]], add_generation_prompt: bool
+) -> list[int]:
+    ids: list[int] = _runtime.chat_template(tokenizer, messages, add_generation_prompt)
+    return ids
 
 
 def _resolve_adapter_ctx(model: Any, request: ChatRequest) -> tuple[Any, str]:
@@ -339,16 +383,14 @@ def chat_completions(request: ChatRequest) -> Any:
     }
 
 
+def _is_safe_adapter_dir(adapter: Path, root_resolved: Path) -> bool:
+    return bool(_runtime.is_safe_adapter_dir(adapter, root_resolved))
+
+
 def newest_adapter(base: Path) -> Path | None:
-    """编号最大且真有 adapter_config.json 的 exp-NNN（与平台 newest_adapter 同口径）。"""
-    best: tuple[int, Path] | None = None
-    for entry in base.iterdir():
-        match = re.fullmatch(r"exp-(\d+)", entry.name)
-        if match and entry.is_dir() and (entry / "adapter_config.json").is_file():
-            number = int(match.group(1))
-            if best is None or number > best[0]:
-                best = (number, entry)
-    return best[1] if best else None
+    """编号最大且真有 adapter_config.json 的 exp-NNN（拒绝越界与软链）。"""
+    result: Path | None = _runtime.newest_adapter(base, ROOT)
+    return result
 
 
 def resolve_adapter(explicit: str = "") -> Path | None:
@@ -372,219 +414,33 @@ def resolve_adapter(explicit: str = "") -> Path | None:
 
 def resolve_recipe() -> Path:
     """优先读 train/recipe.yaml，不存在再回退 recipes/llamafactory_sft.yaml。"""
-    if TRAIN_RECIPE.is_file():
-        return TRAIN_RECIPE
-    return FALLBACK_RECIPE
-
-
-def _snapshot_mtime(path: Path) -> float:
-    try:
-        return path.stat().st_mtime
-    except OSError:
-        return 0.0
-
-
-def _newest_snapshot(snapshots: Path, require_config: bool = False) -> Path | None:
-    if not snapshots.is_dir():
-        return None
-    candidates = [child for child in snapshots.iterdir() if child.is_dir()]
-    if not candidates:
-        return None
-    with_config = [child for child in candidates if (child / "config.json").is_file()]
-    if require_config:
-        return max(with_config, key=_snapshot_mtime) if with_config else None
-    return max(with_config or candidates, key=_snapshot_mtime)
+    return Path(_runtime.resolve_recipe(ROOT))
 
 
 def _read_workspace_cache_root(ws_dir: Path) -> Path | None:
-    """只读工作区 state 下 settings.json 的 cache_root，拒绝软链与越界路径。"""
-    state_dir = ws_dir / "state"
-    settings_path = state_dir / "settings.json"
-    if ws_dir.is_symlink() or state_dir.is_symlink() or settings_path.is_symlink():
-        return None
-    if not settings_path.is_file():
-        return None
-    try:
-        raw = json.loads(settings_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return None
-    configured = raw.get("cache_root", "") if isinstance(raw, dict) else ""
-    if not isinstance(configured, str):
-        return None
-    configured = configured.strip()
-    if not configured or ".." in Path(configured).parts:
-        return None
-    candidate = Path(configured).expanduser()
-    try:
-        if candidate.is_absolute():
-            return candidate.resolve()
-        ws_resolved = ws_dir.resolve()
-        resolved = (ws_dir / candidate).resolve()
-        return resolved if resolved.is_relative_to(ws_resolved) else None
-    except (OSError, ValueError, RuntimeError):
-        return None
+    return _runtime.read_workspace_cache_root(ws_dir)
 
 
-def _append_unique(items: list[tuple[Path, str]], seen: set[str], path: Path, kind: str) -> None:
-    try:
-        key = f"{kind}:{path.resolve()}"
-    except (OSError, ValueError, RuntimeError):
-        key = f"{kind}:{path}"
-    if key in seen:
-        return
-    seen.add(key)
-    items.append((path, kind))
-
-
-def _candidate_cache_roots() -> list[tuple[Path, str]]:
-    items: list[tuple[Path, str]] = []
-    seen: set[str] = set()
-    if ROOT.parent.name == "projects":
-        ws_dir = ROOT.parent.parent
-        configured = _read_workspace_cache_root(ws_dir)
-        if configured is not None:
-            _append_unique(items, seen, configured, "workspace")
-        _append_unique(items, seen, ws_dir / "cache", "workspace")
-    ms_env = os.environ.get("MODELSCOPE_CACHE", "").strip()
-    if ms_env:
-        _append_unique(items, seen, Path(ms_env).expanduser(), "ms")
-    _append_unique(items, seen, Path.home() / ".cache" / "modelscope", "ms")
-    hf_hub_env = os.environ.get("HF_HUB_CACHE", "").strip()
-    if hf_hub_env:
-        _append_unique(items, seen, Path(hf_hub_env).expanduser(), "hf")
-    hf_home_env = os.environ.get("HF_HOME", "").strip()
-    if hf_home_env:
-        _append_unique(items, seen, Path(hf_home_env).expanduser() / "hub", "hf")
-    _append_unique(items, seen, Path.home() / ".cache" / "huggingface" / "hub", "hf")
-    return items
-
-
-def _safe_direct_candidate(
-    cache_root: Path, root_resolved: Path, sub: tuple[str, ...], model_id: str
-) -> Path | None:
-    candidate = cache_root.joinpath(*sub, model_id)
-    try:
-        candidate.resolve().relative_to(root_resolved)
-    except (OSError, ValueError, RuntimeError):
-        return None
-    return candidate if (candidate / "config.json").is_file() else None
-
-
-def _find_model_in_root(
-    cache_root: Path, model_id: str, slug: str, *, require_config: bool, kind: str = "workspace"
-) -> Path | None:
-    if kind == "hf":
-        return _newest_snapshot(
-            cache_root / f"models--{slug}" / "snapshots", require_config=require_config
-        )
-    snapshot = _newest_snapshot(
-        cache_root / "models" / slug / "snapshots", require_config=require_config
-    )
-    if snapshot is not None:
-        return snapshot
-    if kind == "workspace":
-        hf_snap = _newest_snapshot(
-            cache_root / "hf" / "hub" / f"models--{slug}" / "snapshots",
-            require_config=require_config,
-        )
-        if hf_snap is not None:
-            return hf_snap
-    if not require_config or not model_id or model_id.startswith("/") or "\\" in model_id:
-        return None
-    if len(model_id) >= 2 and model_id[0].isalpha() and model_id[1] == ":":
-        return None
-    parts = Path(model_id).parts
-    if not parts or ".." in parts:
-        return None
-    try:
-        root_resolved = cache_root.resolve()
-    except (OSError, ValueError, RuntimeError):
-        return None
-    for sub in (("hub", "models"), ("hub",), ("models",), ()):
-        candidate = _safe_direct_candidate(cache_root, root_resolved, sub, model_id)
-        if candidate is not None:
-            return candidate
-    return None
+_append_unique = _runtime._append_unique
+_find_model_in_root = _runtime._find_model_in_root
+_safe_direct_candidate = _runtime._safe_direct_candidate
 
 
 def _resolve_model_path(model_id: str) -> str:
-    """优先解析工作区缓存与本地双源缓存，不依赖平台包（G1）。"""
-    local = Path(model_id)
-    if local.is_dir():
-        return str(local)
-    roots = _candidate_cache_roots()
-    slug = model_id.replace("/", "--")
-    for require_config in (True, False):
-        for cache_root, kind in roots:
-            found = _find_model_in_root(
-                cache_root, model_id, slug, require_config=require_config, kind=kind
-            )
-            if found is not None:
-                return str(found)
-    return model_id
+    return str(_runtime.resolve_model_path(model_id, ROOT))
 
 
 def _select_dtype(device: str, recipe: dict[str, Any]) -> Any:
-    """按设备与配方选择推理精度，CPU 固定 float32。"""
-    if device == "cpu":
-        return getattr(torch, "float32", None)
-    if recipe.get("bf16"):
-        return getattr(torch, "bfloat16", None)
-    if recipe.get("fp16"):
-        return getattr(torch, "float16", None)
-    if device == "cuda":
-        is_bf16 = getattr(torch.cuda, "is_bf16_supported", None)
-        if callable(is_bf16) and is_bf16():
-            return getattr(torch, "bfloat16", None)
-        return getattr(torch, "float16", None)
-    if device == "mps":
-        return getattr(torch, "float16", None)
-    return getattr(torch, "float32", None)
+    return _runtime.select_dtype(torch, device, recipe)
 
 
 def _load_quant_config(device: str, recipe: dict[str, Any], compute_dtype: Any) -> Any | None:
-    """仅在 CUDA 且配方指定 quantization_bit 为 4 或 '4' 时启用 NF4；缺包时告警并回退。"""
-    if device != "cuda" or recipe.get("quantization_bit") not in (
-        QUANT_BITS_4BIT,
-        str(QUANT_BITS_4BIT),
-    ):
-        return None
-    try:
-        spec = importlib.util.find_spec("bitsandbytes")
-    except (ImportError, ValueError):
-        spec = None
-    if spec is None:
-        print(
-            "警告：配方要求 4-bit 量化但未安装 bitsandbytes，回退为非量化加载",
-            file=sys.stderr,
-            flush=True,
-        )
-        return None
-    try:
-        from transformers import BitsAndBytesConfig
-    except ImportError as exc:
-        print(
-            f"警告：无法导入 BitsAndBytesConfig（{exc}），回退为非量化加载",
-            file=sys.stderr,
-            flush=True,
-        )
-        return None
-    return BitsAndBytesConfig(
-        load_in_4bit=True,
-        bnb_4bit_quant_type="nf4",
-        bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=compute_dtype,
-    )
+    return _runtime.load_quant_config(device, recipe, compute_dtype)
 
 
 def _build_load_options(device: str, recipe: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-    compute_dtype = _select_dtype(device, recipe)
-    quant_config = _load_quant_config(device, recipe, compute_dtype)
-    kwargs: dict[str, Any] = {"trust_remote_code": True, "dtype": compute_dtype}
-    if quant_config is not None:
-        kwargs["quantization_config"] = quant_config
-        kwargs["device_map"] = {"": PRIMARY_CUDA_DEVICE}
-    return kwargs, quant_config is not None
+    result: tuple[dict[str, Any], bool] = _runtime.build_load_options(torch, device, recipe)
+    return result
 
 
 def load(recipe_path: Path | None = None, explicit_adapter: str = "") -> tuple[str, str]:

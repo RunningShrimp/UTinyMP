@@ -33,6 +33,7 @@ from ftflow.agent.tools import (
 )
 from ftflow.api.common import (
     API_PREFIX,
+    PROBLEM_MEDIA_TYPE,
     AppContext,
     data_problem,
     ftw_problem_response,
@@ -70,6 +71,7 @@ from ftflow.core.errors import (
 
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 MAX_UPLOAD_ENV = "FTFLOW_MAX_UPLOAD_BYTES"
+MAX_UPLOAD_FILENAME_CHARS = 255
 UPLOAD_TTL_SECONDS = 24 * 3600
 ALLOWED_UPLOAD_EXTENSIONS = frozenset({".jsonl", ".json", ".csv", ".xlsx"})
 ALLOWED_HUB_SOURCES = frozenset({"modelscope", "hf"})
@@ -245,8 +247,8 @@ def _effective_max_upload_bytes(request: Request) -> int:
 
 
 def _cleanup_stale_uploads(upload_root: Path) -> None:
-    """清理超过 24 小时未确认的上传暂存目录，避免磁盘堆积（ADR-0022 §2）。"""
-    if not upload_root.is_dir():
+    """清理超过 24 小时未确认的上传暂存目录（跳过符号链接与非 upl-* 目录）。"""
+    if upload_root.is_symlink() or not upload_root.is_dir():
         return
     cutoff = time.time() - UPLOAD_TTL_SECONDS
     try:
@@ -254,7 +256,7 @@ def _cleanup_stale_uploads(upload_root: Path) -> None:
     except OSError:
         return
     for entry in entries:
-        if not entry.is_dir() or not UPLOAD_ID_PATTERN.fullmatch(entry.name):
+        if entry.is_symlink() or not entry.is_dir() or not UPLOAD_ID_PATTERN.fullmatch(entry.name):
             continue
         try:
             if entry.stat().st_mtime < cutoff:
@@ -264,17 +266,27 @@ def _cleanup_stale_uploads(upload_root: Path) -> None:
 
 
 def _validate_upload_filename(request: Request) -> tuple[str, str]:
-    """校验 X-Filename 头：拦截路径穿越（400）与非白名单扩展名（422）。"""
-    raw_header = request.headers.get("x-filename", "").strip()
+    """校验 X-Filename 头：拦截路径穿越/控制字符/过长名（400）与非白名单扩展名（422）。"""
+    raw_full = request.headers.get("x-filename", "")
+    raw_header = raw_full.strip()
     if not raw_header:
         raise HTTPException(status_code=400, detail="上传文件必须提供 X-Filename 请求头")
-    decoded = unquote(raw_header).strip()
-    for text in (raw_header, decoded):
-        if ".." in text or "/" in text or "\\" in text or "\x00" in text:
-            raise HTTPException(status_code=400, detail="X-Filename 包含非法路径字符")
-    safe_name = Path(decoded).name
+    decoded_full = unquote(raw_full)
+    for text in (raw_full, decoded_full):
+        if (
+            ".." in text
+            or "/" in text
+            or "\\" in text
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+        ):
+            raise HTTPException(status_code=400, detail="X-Filename 包含非法字符")
+    safe_name = Path(decoded_full.strip()).name
     if not safe_name or safe_name in {".", ".."}:
         raise HTTPException(status_code=400, detail="X-Filename 不合法")
+    if len(safe_name) > MAX_UPLOAD_FILENAME_CHARS:
+        raise HTTPException(
+            status_code=400, detail="X-Filename 文件名过长（最多 255 个字符）"
+        )
     ext = Path(safe_name).suffix.lower()
     if ext not in ALLOWED_UPLOAD_EXTENSIONS:
         raise HTTPException(
@@ -282,6 +294,92 @@ def _validate_upload_filename(request: Request) -> tuple[str, str]:
             detail=f"不支持的文件扩展名：{ext or '无后缀'}（仅支持 .jsonl / .json / .csv / .xlsx）",
         )
     return safe_name, ext
+
+
+def _rmtree_quiet(path: Path) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def _prepare_data_upload_root(root: Path, name: str) -> Path:
+    """逐级校验工程上传目录无符号链接后清理过期暂存（禁止在校验前 resolve）。"""
+    agent_dir = root / "agent"
+    uploads_dir = agent_dir / "uploads"
+    upload_root = uploads_dir / name
+    for path in (agent_dir, uploads_dir, upload_root):
+        paths.assert_no_symlink_chain(path, root)
+    _cleanup_stale_uploads(upload_root)
+    return upload_root
+
+
+def _prepare_upload_staging_dir(root: Path, staging_dir: Path, dest_path: Path) -> None:
+    """校验暂存目录与目标文件无软链后再建目录。"""
+    paths.assert_no_symlink_chain(staging_dir, root)
+    paths.assert_no_symlink_chain(dest_path, root)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _write_upload_meta(staging_dir: Path, safe_name: str) -> None:
+    (staging_dir / UPLOAD_META_FILE).write_text(
+        json.dumps({"filename": safe_name}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+
+async def _stream_upload_async(
+    request: Request,
+    staging_dir: Path,
+    dest_path: Path,
+    max_bytes: int,
+) -> tuple[int, JSONResponse | None]:
+    """全异步线程池流式落盘：超限返 413、空体返 422，任何失败均关闭句柄并清理目录。"""
+    total_bytes = 0
+    handle: Any = await asyncio.to_thread(dest_path.open, "wb")
+    try:
+        async for chunk in request.stream():
+            if not chunk:
+                continue
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                await asyncio.to_thread(handle.close)
+                handle = None
+                await asyncio.to_thread(_rmtree_quiet, staging_dir)
+                return total_bytes, problem_response(
+                    request, 413, f"上传文件超过上限（{max_bytes} 字节）"
+                )
+            await asyncio.to_thread(handle.write, chunk)
+    except BaseException:
+        if handle is not None:
+            await asyncio.to_thread(handle.close)
+            handle = None
+        await asyncio.to_thread(_rmtree_quiet, staging_dir)
+        raise
+    finally:
+        if handle is not None:
+            await asyncio.to_thread(handle.close)
+    if total_bytes == 0:
+        await asyncio.to_thread(_rmtree_quiet, staging_dir)
+        return 0, problem_response(request, 422, "上传文件不能为空", code=EXIT_PARSE)
+    return total_bytes, None
+
+
+async def _finalize_upload_async(
+    root: Path,
+    staging_dir: Path,
+    dest_path: Path,
+    safe_name: str,
+    request: Request,
+) -> tuple[dict[str, Any] | None, JSONResponse | None]:
+    """线程池预览上传数据并写 meta.json；任何异常均清理暂存目录。"""
+    try:
+        preview = await asyncio.to_thread(importer.preview_upload, dest_path)
+        await asyncio.to_thread(_write_upload_meta, staging_dir, safe_name)
+    except FtwError as exc:
+        await asyncio.to_thread(_rmtree_quiet, staging_dir)
+        return None, await asyncio.to_thread(ftw_problem_response, root, request, exc)
+    except BaseException:
+        await asyncio.to_thread(_rmtree_quiet, staging_dir)
+        raise
+    return preview, None
 
 
 def _find_staged_source(root: Path, staging_dir: Path) -> tuple[Path | None, str]:
@@ -678,7 +776,7 @@ def build_router(ctx: AppContext) -> APIRouter:
                 sum(known_sizes) if len(known_sizes) == len(plan.sizes) else None
             )
             body["hint"] = "确认成本后带 yes=true 重试"
-            return JSONResponse(status_code=409, content=body)
+            return JSONResponse(status_code=409, content=body, media_type=PROBLEM_MEDIA_TYPE)
         try:
             result = tools.run_tool(
                 TOOL_DATA_COLLECT,
@@ -752,58 +850,41 @@ def build_router(ctx: AppContext) -> APIRouter:
     @router.post(f"{API_PREFIX}/projects/{{name}}/data/upload")
     async def upload_data(name: str, request: Request) -> JSONResponse:
         """零新依赖原始流式上传并预览（ADR-0022 §2）：不碰 datasets/，超限即删并返 413。"""
-        project_dir(root, name)
+        await asyncio.to_thread(project_dir, root, name)
         safe_name, ext = _validate_upload_filename(request)
-        upload_root = (root / "agent" / "uploads" / name).resolve()
-        _cleanup_stale_uploads(upload_root)
+        try:
+            upload_root = await asyncio.to_thread(_prepare_data_upload_root, root, name)
+        except FtwError as exc:
+            return await asyncio.to_thread(ftw_problem_response, root, request, exc)
         max_bytes = _effective_max_upload_bytes(request)
         content_length = request.headers.get("content-length", "").strip()
-        if content_length.isdigit() and int(content_length) > max_bytes:
+        if (
+            content_length.isascii()
+            and content_length.isdigit()
+            and int(content_length) > max_bytes
+        ):
             return problem_response(
                 request, 413, f"上传文件超过上限（{max_bytes} 字节）"
             )
         upload_id = f"upl-{uuid.uuid4().hex[:12]}"
-        staging_dir = (upload_root / upload_id).resolve()
-        dest_path = (staging_dir / f"source{ext}").resolve()
-        if not staging_dir.is_relative_to(upload_root) or not dest_path.is_relative_to(staging_dir):
-            return problem_response(request, 400, "上传暂存路径不合法")
-        staging_dir.mkdir(parents=True, exist_ok=True)
-        total_bytes = 0
+        staging_dir = upload_root / upload_id
+        dest_path = staging_dir / f"source{ext}"
         try:
-            with dest_path.open("wb") as handle:
-                async for chunk in request.stream():
-                    if not chunk:
-                        continue
-                    total_bytes += len(chunk)
-                    if total_bytes > max_bytes:
-                        handle.close()
-                        shutil.rmtree(staging_dir, ignore_errors=True)
-                        return problem_response(
-                            request, 413, f"上传文件超过上限（{max_bytes} 字节）"
-                        )
-                    handle.write(chunk)
-        except BaseException:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
-        if total_bytes == 0:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            return problem_response(request, 422, "上传文件不能为空", code=EXIT_PARSE)
-        try:
-            preview = await asyncio.to_thread(importer.preview_upload, dest_path)
-            (staging_dir / UPLOAD_META_FILE).write_text(
-                json.dumps({"filename": safe_name}, ensure_ascii=False),
-                encoding="utf-8",
-            )
+            await asyncio.to_thread(_prepare_upload_staging_dir, root, staging_dir, dest_path)
         except FtwError as exc:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            return ftw_problem_response(root, request, exc)
-        except BaseException:
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            raise
-        return JSONResponse(
-            status_code=200,
-            content={"upload_id": upload_id, "filename": safe_name, **preview},
+            return await asyncio.to_thread(ftw_problem_response, root, request, exc)
+        _total_bytes, stream_err = await _stream_upload_async(
+            request, staging_dir, dest_path, max_bytes
         )
+        if stream_err is not None:
+            return stream_err
+        preview, fin_err = await _finalize_upload_async(
+            root, staging_dir, dest_path, safe_name, request
+        )
+        if fin_err is not None or preview is None:
+            return fin_err or problem_response(request, 500, "上传预览失败")
+        body = {"upload_id": upload_id, "filename": safe_name, **preview}
+        return JSONResponse(status_code=200, content=await asyncio.to_thread(scrub_obj, root, body))
 
     @router.get(f"{API_PREFIX}/data/templates/{{fmt}}")
     def download_data_template(fmt: str, request: Request) -> Response:

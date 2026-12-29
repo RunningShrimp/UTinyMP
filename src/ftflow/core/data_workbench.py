@@ -171,21 +171,20 @@ def _validate_edit_messages(messages: Any) -> list[dict[str, str]]:
     return cleaned
 
 
-def _atomic_write_text(path: Path, text: str, boundary: Path) -> None:
+def _atomic_write_bytes(path: Path, content: bytes, boundary: Path) -> None:
     lifecycle.assert_no_symlink_chain(path, boundary)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
+            mode="wb",
             dir=path.parent,
             prefix=f".{path.name}.",
             suffix=".tmp",
             delete=False,
         ) as handle:
             tmp_path = Path(handle.name)
-            handle.write(text)
+            handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, FILE_MODE)
@@ -194,6 +193,10 @@ def _atomic_write_text(path: Path, text: str, boundary: Path) -> None:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _atomic_write_text(path: Path, text: str, boundary: Path) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"), boundary)
 
 
 def _read_optional_json(path: Path, boundary: Path) -> Any:
@@ -861,6 +864,107 @@ def _dedupe_phase1(
     return phase1, removed_count, cluster_count, kept_rows, phase1.rows
 
 
+def _snapshot_test_split(
+    project_dir: Path, root: Path
+) -> tuple[bytes, audit.PromptIndex] | None:
+    test_path = project_dir / audit.VALIDATED_DIR / "test.jsonl"
+    lifecycle.assert_no_symlink_chain(test_path, root)
+    if not test_path.is_file():
+        return None
+    raw_bytes = test_path.read_bytes()
+    prompts: list[audit.Prompt] = []
+    for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            prompts.append(audit.build_prompt(parsed))
+    return raw_bytes, audit.PromptIndex(prompts)
+
+
+def _restore_test_split(project_dir: Path, root: Path, raw_bytes: bytes) -> None:
+    test_path = project_dir / audit.VALIDATED_DIR / "test.jsonl"
+    lifecycle.assert_no_symlink_chain(test_path, root)
+    if not test_path.is_file() or test_path.read_bytes() != raw_bytes:
+        _atomic_write_bytes(test_path, raw_bytes, root)
+
+
+def _filter_split_against_test(
+    path: Path, root: Path, test_index: audit.PromptIndex
+) -> int:
+    lifecycle.assert_no_symlink_chain(path, root)
+    if not path.is_file():
+        return 0
+    kept_lines: list[bytes] = []
+    removed = 0
+    for raw_line in path.read_bytes().splitlines():
+        text = raw_line.decode("utf-8", errors="replace").strip()
+        if not text:
+            continue
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            kept_lines.append(raw_line + b"\n")
+            continue
+        if isinstance(parsed, dict) and test_index.match(audit.build_prompt(parsed)) is not None:
+            removed += 1
+            continue
+        kept_lines.append(raw_line + b"\n")
+    if removed > 0:
+        _atomic_write_bytes(path, b"".join(kept_lines), root)
+    return removed
+
+
+def _refresh_data_quality_counts(project_dir: Path, root: Path) -> None:
+    report_path = project_dir / DATA_QUALITY_REL_PATH
+    report = _read_optional_json(report_path, root)
+    if not isinstance(report, dict):
+        return
+    splits: dict[str, int] = {}
+    hashes: dict[str, str] = {}
+    for split_name in audit.SPLITS:
+        path = project_dir / audit.VALIDATED_DIR / f"{split_name}.jsonl"
+        lifecycle.assert_no_symlink_chain(path, root)
+        if not path.is_file():
+            splits[split_name] = 0
+            hashes[split_name] = hashlib.sha256(b"").hexdigest()[:16]
+            continue
+        data = path.read_bytes()
+        splits[split_name] = sum(1 for line in data.splitlines() if line.strip())
+        hashes[split_name] = hashlib.sha256(data).hexdigest()[:16]
+    report["splits"] = splits
+    report["hashes"] = hashes
+    report["kept_rows"] = sum(splits.values())
+    _atomic_write_text(report_path, json.dumps(report, ensure_ascii=False, indent=2), root)
+
+
+def _reconcile_dedupe_with_frozen_test(
+    project_dir: Path,
+    root: Path,
+    test_index: audit.PromptIndex,
+    phase2: dict[str, Any],
+) -> dict[str, Any]:
+    if not phase2.get("rebuilt"):
+        return phase2
+    try:
+        _check_validated_symlinks(project_dir, root)
+        for split_name in ("train", "valid"):
+            split_path = project_dir / audit.VALIDATED_DIR / f"{split_name}.jsonl"
+            _filter_split_against_test(split_path, root, test_index)
+        _refresh_data_quality_counts(project_dir, root)
+        leakage = audit.audit_overlaps(project_dir, require_splits=True)
+        _write_leakage_report(project_dir, root, leakage)
+    except FtwError as exc:
+        return _rebuild_error(exc.code, exc.message, exc.hint)
+    except (OSError, UnicodeDecodeError) as exc:
+        return _rebuild_error(EXIT_PARSE, f"泄漏审计读取失败：{exc}")
+    return {"rebuilt": True, "rebuild_error": None, "leakage": leakage}
+
+
 def auto_dedupe_project(
     root: Path,
     name: str,
@@ -876,11 +980,19 @@ def auto_dedupe_project(
         )
         if phase1 is None:
             return _no_op_dedupe_result(root, name, opts.actor, row_count)
-    phase2 = (
-        _run_phase2_rebuild(root, project_dir, name, phase1.rows)
-        if opts.rebuild
-        else _no_rebuild()
-    )
+        test_snapshot = _snapshot_test_split(project_dir, root) if opts.rebuild else None
+    if opts.rebuild:
+        try:
+            phase2 = _run_phase2_rebuild(root, project_dir, name, phase1.rows)
+        finally:
+            if test_snapshot is not None:
+                _restore_test_split(project_dir, root, test_snapshot[0])
+        if test_snapshot is not None:
+            phase2 = _reconcile_dedupe_with_frozen_test(
+                project_dir, root, test_snapshot[1], phase2
+            )
+    else:
+        phase2 = _no_rebuild()
     return {
         "ok": True,
         "removed_count": removed_count,

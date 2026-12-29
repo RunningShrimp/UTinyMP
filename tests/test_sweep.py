@@ -22,7 +22,7 @@ MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
 
 @pytest.fixture(autouse=True)
 def fake_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("ftflow.core.sweep.llamafactory.binary", lambda: "llamafactory-cli")
+    monkeypatch.setattr(llamafactory, "binary", lambda: "llamafactory-cli")
 
 
 def make(tmp_path: Path) -> Path:
@@ -377,3 +377,28 @@ def test_retry_on_sweep_job_points_back_to_sweep(
         runner.resume_job(tmp_path, project, summary["combos"][0]["job_id"])
     assert caught.value.code == 7
     assert "sweep" in (caught.value.hint or "")
+
+
+def test_sweep_rejects_traversal_and_symlinked_recipes(tmp_path: Path) -> None:
+    """plan() 与 _source_recipe() 拒绝穿越配方名、软链配方与软链 recipes 目录。"""
+    from ftflow.core.errors import EXIT_CONFIG
+
+    project = make(tmp_path)
+    for bad_name in ("", ".", "..", "../secret", "sub/r", "sub\\r", "a..b", "bad\x00name"):
+        with pytest.raises(FtwError) as exc_plan:
+            sweep.plan(project, ["m"], [bad_name])
+        assert exc_plan.value.code == EXIT_CONFIG
+        with pytest.raises(FtwError) as exc_src:
+            sweep._source_recipe(project, bad_name)
+        assert exc_src.value.code == EXIT_CONFIG
+
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("model_name_or_path: evil\n", encoding="utf-8")
+    link = project / "recipes" / "evil.yaml"
+    link.symlink_to(outside)
+    with pytest.raises(FtwError) as exc_link:
+        sweep.plan(project, ["m"], ["evil"])
+    assert exc_link.value.code == EXIT_CONFIG
+    with pytest.raises(FtwError) as exc_src_link:
+        sweep._source_recipe(project, "evil")
+    assert exc_src_link.value.code == EXIT_CONFIG

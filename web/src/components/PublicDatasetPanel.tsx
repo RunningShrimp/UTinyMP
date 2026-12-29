@@ -14,12 +14,9 @@ import {
   type DatasetSearchSource,
   type LeakageReport,
 } from "../lib/api";
-import {
-  formatBytes,
-  hubSourceLabel,
-  isLicenseDeniedClient,
-  normalizeLicenseClient,
-} from "../lib/m2b_helpers";
+import { hubSourceLabel } from "../lib/domain_ui";
+import { formatBytes } from "../lib/format";
+import { isLicenseDeniedClient, normalizeLicenseClient } from "../lib/validation";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import {
   AlertTriangleIcon,

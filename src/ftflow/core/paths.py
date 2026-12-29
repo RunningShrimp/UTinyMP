@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.fs import package_asset_dir
 
 WORKSPACE_FILE = "ftflow.yaml"
 WORKSPACE_CACHE_DIR: str = "cache"
@@ -16,8 +17,9 @@ PROJECT_NAME_PATTERN = re.compile(r"^[a-z][a-z0-9-]{1,38}$")
 # 生成期间的临时目录前缀：写完再原子改名，避免留下半成品工程（US-GEN-001）。
 TEMP_PROJECT_PREFIX = ".tmp-"
 
-TEMPLATE_DIR = Path(__file__).resolve().parents[3] / "templates" / "project"
+TEMPLATE_DIR = package_asset_dir("templates") / "project"
 PIPELINE_PATH = "pipelines/data_pipeline.yaml"
+# TODO(phase-3): 将配方文件名下沉到 EngineAdapter 端口，移除此处引擎命名约定。
 RECIPE_PATH = "recipes/llamafactory_sft.yaml"
 TRAIN_RECIPE_PATH = "train/recipe.yaml"
 TEACHER_PATH = "distill/teacher.yaml"

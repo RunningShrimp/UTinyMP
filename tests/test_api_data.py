@@ -550,7 +550,11 @@ def test_g_chat_004_confirmed_split_applies_and_audits(demo: Path) -> None:
             "yes": True,
             "idempotency_key": f"apply-{proposal_id}",
         },
-        approval={"status": "approved", "kind": "split"},
+        approval={
+            "status": "approved",
+            "kind": "split",
+            "payload": {"project": "demo", "proposal_id": proposals.SPLIT_PROPOSAL},
+        },
         executors={"root": root},
     )
     assert result["leakage"]["ok"] is True
@@ -599,7 +603,11 @@ def test_g_chat_004_overlap_injection_fails_closed(demo: Path) -> None:
                 "yes": True,
                 "idempotency_key": "apply-overlap",
             },
-            approval={"status": "approved", "kind": "split"},
+            approval={
+                "status": "approved",
+                "kind": "split",
+                "payload": {"project": "dup", "proposal_id": proposals.SPLIT_PROPOSAL},
+            },
             executors={"root": root},
         )
     assert caught.value.code == 11  # fail-closed：HTTP 侧映射 409 conflict（09 §7）
@@ -694,17 +702,16 @@ def _make_fake_hub_adapter(
 
 
 def test_hub_adapters_lists_four_entries(demo: Path) -> None:
-    """GET /api/datasets/hub/adapters 返回 4 项（opendatalab/kaggle available=False）。"""
+    """GET /api/datasets/hub/adapters 返回 2 个已实现适配器（占位槽已移除）。"""
     client = _client(demo.parent.parent)
     resp = client.get("/api/datasets/hub/adapters")
     assert resp.status_code == 200
     adapters = resp.json()["adapters"]
-    assert len(adapters) == 4
+    assert len(adapters) == 2
     by_id = {item["id"]: item for item in adapters}
+    assert set(by_id) == {"modelscope", "hf"}
     assert by_id["modelscope"]["available"] is True
     assert by_id["hf"]["available"] is True
-    assert by_id["opendatalab"]["available"] is False
-    assert by_id["kaggle"]["available"] is False
 
 
 def test_hub_preview_validations_and_license_denied(
@@ -1080,3 +1087,52 @@ def test_hub_import_multifile_warning_and_audit_fields(
     audit_row = _audit_lines(root, "demo")[-1]
     assert audit_row["action"] == "data.hub_import"
     assert audit_row["license"] == "MIT" and audit_row["imported_file"] == "train.jsonl"
+
+
+def test_data_upload_rejects_symlink_root_control_chars_overlong_and_skips_stale_symlink(
+    demo: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    import os
+    import time
+
+    from ftflow.api import routes_data
+
+    root = demo.parent.parent
+    client = _client(root)
+    outside = tmp_path_factory.mktemp("outside-data-upload")
+
+    upload_root = root / "agent" / "uploads" / "demo"
+    upload_root.parent.mkdir(parents=True, exist_ok=True)
+    upload_root.symlink_to(outside)
+
+    sym_resp = client.post(
+        "/api/projects/demo/data/upload",
+        content=b'{"prompt":"q","response":"a"}\n',
+        headers={"X-Filename": "a.jsonl"},
+    )
+    assert sym_resp.status_code == 422
+    assert list(outside.iterdir()) == []
+
+    upload_root.unlink()
+    upload_root.mkdir(parents=True)
+
+    # _cleanup_stale_uploads 跳过软链目录，不删外部目标
+    sentinel = outside / "keep.txt"
+    sentinel.write_text("alive", encoding="utf-8")
+    stale_sym = upload_root / "upl-000000000099"
+    stale_sym.symlink_to(outside)
+    old_ts = time.time() - 25 * 3600
+    os.utime(outside, (old_ts, old_ts))
+    routes_data._cleanup_stale_uploads(upload_root)
+    assert stale_sym.is_symlink()
+    assert sentinel.is_file()
+
+    # 控制字符（原始 URL 编码）与 >255 字符文件名 → 400
+    for evil in ("bad%07.jsonl", "bad%7f.jsonl", ("a" * 252) + ".jsonl"):
+        resp = client.post(
+            "/api/projects/demo/data/upload",
+            content=b'{"prompt":"q","response":"a"}\n',
+            headers={"X-Filename": evil},
+        )
+        assert resp.status_code == 400, evil
+

@@ -16,6 +16,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -67,8 +68,27 @@ def heartbeat_path(root: Path, job_id: str) -> Path:
     return root / HEARTBEAT_DIR / f"{job_id}.json"
 
 
+def _is_zombie(pid: int) -> bool:
+    """探测 pid 是否为 zombie（STAT 以 Z 开头）；ps 不可用时保守返回 False。"""
+    try:
+        completed = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=PS_TIMEOUT,
+            check=False,
+            start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if completed.returncode != 0:
+        return False
+    stat_text = completed.stdout.strip()
+    return bool(stat_text) and stat_text.startswith("Z")
+
+
 def alive(pid: int) -> bool:
-    """os.kill(pid, 0)：进程在则 True；无权限也按存活算。"""
+    """os.kill(pid, 0) 并排除 zombie：进程在且非 Z 则 True；无权限也按存活算。"""
     if pid <= 0:
         return False
     try:
@@ -77,7 +97,35 @@ def alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    return True
+    return not _is_zombie(pid)
+
+
+def _group_only_zombies(pgid: int) -> bool:
+    """仅当 ps 明确查到组成员且全部为 Z 态时返回 True（其余保守返回 False）。"""
+    try:
+        completed = subprocess.run(
+            ["ps", "-eo", "pgid=,stat="],
+            capture_output=True,
+            text=True,
+            timeout=PS_TIMEOUT,
+            check=False,
+            start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if completed.returncode != 0:
+        return False
+    saw_member = False
+    for line in completed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        if int(parts[0]) != pgid:
+            continue
+        saw_member = True
+        if not parts[1].startswith("Z"):
+            return False
+    return saw_member
 
 
 def group_alive(pgid: int) -> bool:
@@ -92,7 +140,7 @@ def group_alive(pgid: int) -> bool:
         return True
     except OSError:
         return False
-    return True
+    return not _group_only_zombies(pgid)
 
 
 def read_pid_file(root: Path, job_id: str) -> PidInfo | None:
@@ -262,6 +310,13 @@ def start_detached(
             runner.write_run_state(run.run_dir, job_id, "running", "starting")
         jobs.mark_running(root, job_id)
         child = _spawn_worker(root, job_id, held.fds())
+        if callable(getattr(child, "wait", None)):
+            threading.Thread(
+                target=_reap_child,
+                args=(child,),
+                name=f"ftflow-reap-{job_id}",
+                daemon=True,
+            ).start()
         try:
             write_pid_file(root, job_id, child.pid, _child_pgid(child))
         except OSError as exc:
@@ -289,6 +344,12 @@ def name_container(argv: list[str], job_id: str) -> list[str]:
         return argv
     index = argv.index("run") if "run" in argv else 0
     return argv[: index + 1] + ["--name", runner.container_name(job_id)] + argv[index + 1 :]
+
+
+def _reap_child(child: Any) -> None:
+    """守护线程等待 detached worker 退出，及时回收避免在常驻进程下滞留僵尸进程。"""
+    with contextlib.suppress(OSError, ValueError):
+        child.wait()
 
 
 def _spawn_worker(root: Path, job_id: str, fds: tuple[int, ...]) -> subprocess.Popen[bytes]:

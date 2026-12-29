@@ -7,6 +7,7 @@ docs/adr/0016-planner-llm-provider.md 三条件分界。
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -437,10 +438,13 @@ def test_anthropic_messages_payload_and_response(monkeypatch: pytest.MonkeyPatch
     captured: dict[str, Any] = {}
     secret = "sk-ant-test-key-123456"
 
-    def fake_post(url: str, **kwargs: Any) -> httpx.Response:
-        captured["url"] = url
-        captured["headers"] = kwargs["headers"]
-        captured["json"] = kwargs["json"]
+    seen_streams: list[dict[str, Any]] = []
+    real_client = httpx.Client
+
+    def fake_handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["headers"] = dict(request.headers)
+        captured["json"] = json.loads(request.content.decode("utf-8"))
         return httpx.Response(
             200,
             json={
@@ -457,7 +461,23 @@ def test_anthropic_messages_payload_and_response(monkeypatch: pytest.MonkeyPatch
             },
         )
 
-    monkeypatch.setattr(httpx, "post", fake_post)
+    class _MockClient(real_client):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["transport"] = httpx.MockTransport(fake_handler)
+            super().__init__(*args, **kwargs)
+
+        def stream(self, method: str, url: Any, **kwargs: Any) -> Any:
+            seen_streams.append(dict(kwargs))
+            return super().stream(method, url, **kwargs)
+
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    monkeypatch.setattr(httpx, "Client", _MockClient)
     endpoint = LlmEndpoint(
         provider="anthropic",
         model="claude-test",
@@ -471,6 +491,7 @@ def test_anthropic_messages_payload_and_response(monkeypatch: pytest.MonkeyPatch
     assert captured["url"] == "https://anthropic.invalid/v1/messages"
     assert captured["headers"]["x-api-key"] == secret
     assert captured["headers"]["anthropic-version"] == "2023-06-01"
+    assert seen_streams[0]["follow_redirects"] is False
     assert "system" in captured["json"]
     assert captured["json"]["messages"][0]["role"] == "user"
     assert all(msg["role"] != "system" for msg in captured["json"]["messages"])
@@ -741,3 +762,138 @@ def test_m2c_no_duplicate_data_branch_card_on_followup(tmp_path: Any) -> None:
         if card["kind"] == "data_branch"
     ]
     assert len(data_cards) == 1
+
+
+def test_wave1_confirm_guard_rejects_questions_uncertainty_and_negation() -> None:
+    backend = RuleChatBackend()
+    for text in (
+        "可以吗？",
+        "确认?",
+        "这样确认对不对",
+        "能否确认一下",
+        "是否可以批准",
+        "怎么确认呢",
+        "确认什么",
+        "这样好不好",
+        "这样行么",
+        "这样 ok 吗",
+        "不确定，先看看",
+        "不确认",
+        "不同意",
+        "暂不批准",
+    ):
+        turn = backend.turn(ChatState.BRIEFING, dict(ALL_FIVE), ASK_HISTORY, text)
+        assert ACTION_CONFIRM_BRIEF not in turn.actions, text
+        assert turn.intent != INTENT_CONFIRM, text
+
+    for text in ("确认", "批准", "确认简报", "确认，可以", "ok"):
+        turn = backend.turn(ChatState.BRIEFING, dict(ALL_FIVE), ASK_HISTORY, text)
+        assert turn.intent == INTENT_CONFIRM, text
+        assert ACTION_CONFIRM_BRIEF in turn.actions, text
+
+    llm = LlmChatBackend(
+        provider="p",
+        model="m",
+        fallback=backend,
+        caller=lambda _p: '{"intent": "confirm", "slot_updates": {}, "reply": "确定吗？"}',
+    )
+    llm_q = llm.turn(ChatState.BRIEFING, dict(ALL_FIVE), ASK_HISTORY, "这样确认可以吗？")
+    assert ACTION_CONFIRM_BRIEF not in llm_q.actions
+
+
+def test_wave1_edit_intent_blocked_in_non_editable_states() -> None:
+    from ftflow.agent import planner
+
+    rule = RuleChatBackend()
+    called = False
+
+    def _edit_llm(_prompt: str) -> str:
+        nonlocal called
+        called = True
+        return '{"intent": "edit_code", "slot_updates": {}, "reply": "should be blocked"}'
+
+    llm = LlmChatBackend(provider="p", model="m", fallback=rule, caller=_edit_llm)
+    assert ChatState.STAGING not in planner._CODE_EDIT_BLOCKED_STATES
+    for text in ("把 epochs 改成 5", "给 eval.py 加指标"):
+        staging_rule = rule.turn(ChatState.STAGING, dict(ALL_FIVE), ASK_HISTORY, text)
+        assert staging_rule.intent == INTENT_EDIT
+        assert staging_rule.actions
+        staging_llm = llm.turn(ChatState.STAGING, dict(ALL_FIVE), ASK_HISTORY, text)
+        assert staging_llm.intent == INTENT_EDIT
+        assert staging_llm.actions
+    unrouted_staging = llm.turn(ChatState.STAGING, dict(ALL_FIVE), ASK_HISTORY, "帮我调得更稳一点")
+    assert unrouted_staging.intent == INTENT_EDIT
+    assert BRIEF_KEY not in unrouted_staging.slot_updates
+
+    for locked in planner._CODE_EDIT_BLOCKED_STATES:
+        for text in ("把 epochs 改成 5", "给 eval.py 加指标"):
+            rule_turn = rule.turn(locked, dict(ALL_FIVE), ASK_HISTORY, text)
+            assert rule_turn.intent != INTENT_EDIT, (locked, text)
+            assert rule_turn.actions == (), (locked, text)
+            llm_turn = llm.turn(locked, dict(ALL_FIVE), ASK_HISTORY, text)
+            assert llm_turn.actions == (), (locked, text)
+            assert llm_turn.slot_updates == {}, (locked, text)
+            assert llm_turn.reply == rule_turn.reply, (locked, text)
+    assert called
+    assert not hasattr(planner, "_parse_llm_payload")
+
+
+def test_wave1_http_complete_omits_empty_bearer_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    from ftflow.agent.planner import LlmEndpoint, _http_complete
+
+    monkeypatch.delenv("EMPTY_TEST_OPENAI_KEY", raising=False)
+    captured_headers: dict[str, str] = {}
+
+    real_client = httpx.Client
+
+    def _fake_handler(request: httpx.Request) -> httpx.Response:
+        captured_headers.update(dict(request.headers))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"intent":"off_topic","reply":"hi"}'}}]},
+        )
+
+    class _MockClient(real_client):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["transport"] = httpx.MockTransport(_fake_handler)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", _MockClient)
+    endpoint = LlmEndpoint(
+        provider="ollama",
+        model="local-model",
+        base_url="http://127.0.0.1:11434/v1",
+        api_key_env="EMPTY_TEST_OPENAI_KEY",
+    )
+    _http_complete(endpoint, "hello")
+    assert "authorization" not in {k.lower() for k in captured_headers}
+
+
+def test_http_complete_blocks_ssrf_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """planner._http_complete 必须在发请求前拦截元数据地址、非本地回环与 DNS 重绑定。"""
+    import socket
+
+    from ftflow.agent.planner import LlmEndpoint, _http_complete
+    from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+    for provider, bad_url in (
+        ("ollama", "http://169.254.169.254/latest/meta-data"),
+        ("openai", "http://127.0.0.1:11434/v1"),
+    ):
+        endpoint = LlmEndpoint(provider=provider, model="m", base_url=bad_url)
+        with pytest.raises(FtwError) as caught:
+            _http_complete(endpoint, "hello")
+        assert caught.value.code == EXIT_CONFIG
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))],
+    )
+    rebind = LlmEndpoint(provider="openai", model="m", base_url="https://rebind.invalid/v1")
+    with pytest.raises(FtwError) as caught_dns:
+        _http_complete(rebind, "hello")
+    assert caught_dns.value.code == EXIT_CONFIG
+

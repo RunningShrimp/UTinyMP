@@ -13,6 +13,7 @@ from __future__ import annotations
 import ast
 import os
 import re
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass, field
@@ -32,6 +33,7 @@ QLORA_PACKAGE = "bitsandbytes"
 MODULE_CHECK_TIMEOUT_S = 30
 # 探测加速器与引擎安装状态的超时：只是问一句，不该卡住预检。
 PROBE_TIMEOUT_S = 20
+SHEBANG_READ_BYTES = 256
 TRAIN_VENV_BINARY = Path(".cache") / "train-venv" / "bin" / BINARY
 _PROBE_CACHE_MAX = 64
 _VERSION_CACHE: dict[tuple[Any, ...], str | None] = {}
@@ -206,7 +208,7 @@ def version() -> str | None:
 
 
 def engine_python() -> str | None:
-    """引擎解释器：llamafactory-cli 的 shebang 就是它所在的 python。
+    """引擎解释器：仅读取 llamafactory-cli 前 256 字节并用 shlex.split 解析 shebang。
 
     拿不到就返回 None（预检只做能确认的事，不猜）。
     """
@@ -214,13 +216,28 @@ def engine_python() -> str | None:
     if resolved is None:
         return None
     try:
-        first = Path(resolved).read_text(encoding="utf-8", errors="replace").splitlines()[0]
-    except (OSError, IndexError):
+        with Path(resolved).open("rb") as handle:
+            head = handle.read(SHEBANG_READ_BYTES)
+    except OSError:
         return None
+    lines = head.decode("utf-8", errors="replace").splitlines()
+    first = lines[0] if lines else ""
     if not first.startswith("#!"):
         return None
-    shebang = first[2:].strip()
-    return shebang if "python" in shebang else None
+    try:
+        parts = shlex.split(first[2:].strip())
+    except ValueError:
+        return None
+    if not parts:
+        return None
+    if parts[0].endswith("/env") or parts[0] == "env":
+        idx = 1
+        while idx < len(parts) and parts[idx].startswith("-"):
+            idx += 1
+        if idx >= len(parts) or "python" not in parts[idx]:
+            return None
+        return shutil.which(parts[idx])
+    return parts[0] if "python" in parts[0] else None
 
 
 def _has_module(interpreter: str, module: str) -> bool | None:

@@ -11,7 +11,7 @@ import {
   type RecoveryState,
   type RerunError,
 } from "../lib/api";
-import { formatDownloadSize } from "../lib/m1d_helpers";
+import { formatDownloadSize } from "../lib/format";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import { AlertTriangleIcon, CheckCircleIcon, InfoIcon, XIcon } from "./Icons";
 

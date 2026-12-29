@@ -98,13 +98,68 @@ def test_recommend_apply_writes_spec_and_returns_diff(workspace: Path) -> None:
     assert validate_mapping(raw) == []  # 写完必须仍然合法
 
 
-def test_recommend_apply_is_idempotent(workspace: Path) -> None:
+def test_recommend_apply_is_idempotent(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.core import generator
+
+    calls = 0
+    real_apply = generator.apply_recommendation
+
+    def spy_apply(*args: object, **kwargs: object) -> dict[str, object]:
+        nonlocal calls
+        calls += 1
+        return real_apply(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(generator, "apply_recommendation", spy_apply)
     client = TestClient(create_app(workspace))
     headers = {"Idempotency-Key": "rec-idem"}
     first = client.post("/api/projects/demo/recommend/apply", headers=headers).json()
     assert first["spec_diff"]["changes"]
+    assert calls == 1
+
+    # 同键重放：不重复执行 apply_recommendation，返回首次结果并标记 replayed=True
     second = client.post("/api/projects/demo/recommend/apply", headers=headers).json()
-    assert second["spec_diff"]["changes"] == []  # 同值重放：diff 为空
+    assert second["replayed"] is True
+    assert second["spec_diff"] == first["spec_diff"]
+    assert calls == 1
+
+    # 同键异体（换 target）：409 冲突
+    conflict = client.post(
+        "/api/projects/demo/recommend/apply?target=lab", headers=headers
+    )
+    assert conflict.status_code == 409
+    assert calls == 1
+
+    # 换新键再应用：Spec 已更新，diff 为空
+    fresh = client.post(
+        "/api/projects/demo/recommend/apply", headers={"Idempotency-Key": "rec-idem-2"}
+    ).json()
+    assert fresh["spec_diff"]["changes"] == []
+    assert calls == 2
+
+
+def test_recommend_apply_releases_key_on_failure(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = workspace / "projects" / "demo" / "project.yaml"
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    original_task = raw["training"]["steps"][0]["task"]
+    raw["training"]["steps"][0]["task"] = "dpo"
+    path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+
+    client = TestClient(create_app(workspace))
+    headers = {"Idempotency-Key": "rec-retry"}
+    denied = client.post("/api/projects/demo/recommend/apply", headers=headers)
+    assert denied.status_code == 422
+
+    # 失败释放键后，修好 Spec 可用同一键重试成功
+    raw["training"]["steps"][0]["task"] = original_task
+    path.write_text(yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    retried = client.post("/api/projects/demo/recommend/apply", headers=headers)
+    assert retried.status_code == 200
+    assert retried.json()["applied"] is True
+
 
 
 def test_recommend_missing_project_is_404(workspace: Path) -> None:

@@ -59,6 +59,11 @@ def _patch_http(monkeypatch: pytest.MonkeyPatch, routes: dict[str, bytes]) -> No
         )
         return _FakeHttpResponse(routes[url])
 
+    monkeypatch.setattr(
+        collect.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", 0))],
+    )
     monkeypatch.setattr(collect, "_open_url", _fake_open)
 
 
@@ -265,6 +270,11 @@ def test_collect_http_rejects_redirect_to_loopback(
         opener = urllib.request.build_opener(_RedirectToLoopback(), collect._SafeRedirectHandler())
         return opener.open(request_or_url, timeout=timeout)
 
+    monkeypatch.setattr(
+        collect.socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(2, 1, 6, "", ("93.184.216.34", 0))],
+    )
     monkeypatch.setattr(collect, "_open_url", _open_with_redirect)
     manifest = _write_manifest(
         demo,
@@ -1032,3 +1042,101 @@ def test_collect_hf_clears_stale_target_before_download(
     collect._collect_hf(spec, target, 1024, demo)
     assert not stale.exists()
     assert (target / "fresh.jsonl").is_file()
+
+
+def test_collect_http_dns_failure_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """DNS 解析 OSError 必须 fail-closed 抛 EXIT_SOURCE，不得放行未知主机。"""
+
+    def _dns_fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("temporary failure in name resolution")
+
+    monkeypatch.setattr(collect.socket, "getaddrinfo", _dns_fail)
+    with pytest.raises(FtwError) as caught:
+        collect._validate_http_source("https://unresolvable.example/data.jsonl")
+    assert caught.value.code == EXIT_SOURCE
+
+
+def test_collect_http_rejects_symlink_destination(
+    demo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_collect_http 拒绝向符号链接目录或符号链接文件写入下载内容。"""
+    url = "https://example.com/remote.jsonl"
+    _patch_http(monkeypatch, {url: b'{"ok": true}\n'})
+    spec = collect.SourceSpec(id="sym_http", type="http", origin=url, url=url)
+
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("KEEP", encoding="utf-8")
+    target = demo / collect.SOURCE_DIR / "sym_http"
+    target.mkdir(parents=True)
+    (target / "remote.jsonl").symlink_to(outside)
+    with pytest.raises(FtwError) as file_err:
+        collect._collect_http(spec, target, 1024)
+    assert file_err.value.code == EXIT_CONFIG
+    assert outside.read_text(encoding="utf-8") == "KEEP"
+
+    sym_dir = demo / collect.SOURCE_DIR / "sym_dir"
+    sym_dir.symlink_to(tmp_path)
+    with pytest.raises(FtwError) as dir_err:
+        collect._collect_http(spec, sym_dir, 1024)
+    assert dir_err.value.code == EXIT_CONFIG
+
+
+def test_collect_approve_permits_download_above_size_limit(
+    demo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """approve=True 时允许突破 2 GiB 默认阈值下载，且未审批时仍退 6。"""
+    monkeypatch.setattr(collect, "SIZE_LIMIT_BYTES", 10)
+    url = "https://example.com/large.jsonl"
+    body = b'{"msg": "01234567890123456789"}\n'
+    _patch_http(monkeypatch, {url: body})
+    manifest = _write_manifest(
+        demo,
+        [{"id": "big_http", "type": "http", "url": url, "license": "MIT"}],
+    )
+    with pytest.raises(FtwError) as denied:
+        collect.collect_sources(demo, manifest, approve=False)
+    assert denied.value.code == EXIT_APPROVAL
+
+    payload = collect.collect_sources(demo, manifest, approve=True)
+    assert payload["approval_required"] is True
+    assert payload["approved"] is True
+    saved = demo / collect.SOURCE_DIR / "big_http" / "large.jsonl"
+    assert saved.read_bytes() == body
+
+    # 显式传入更高的 max_bytes 时，超过该上限仍拦（用新 URL 避开前一步下载缓存）
+    url2 = "https://example.com/too-large.jsonl"
+    _patch_http(monkeypatch, {url2: body})
+    manifest2 = _write_manifest(
+        demo,
+        [{"id": "too_big_http", "type": "http", "url": url2, "license": "MIT"}],
+    )
+    with pytest.raises(FtwError) as cap_err:
+        collect.collect_sources(demo, manifest2, approve=True, max_bytes=15)
+    assert cap_err.value.code == EXIT_APPROVAL
+
+    # approve=True 未传 max_bytes 时使用有限上限 APPROVED_SIZE_LIMIT_BYTES（50 GiB），而非无限
+    assert collect.APPROVED_SIZE_LIMIT_BYTES == 50 * 1024 * 1024 * 1024
+    assert (
+        collect._download_limit(True, None, collect.SIZE_LIMIT_BYTES)
+        == collect.APPROVED_SIZE_LIMIT_BYTES
+    )
+    assert (
+        collect._download_limit(True, 60 * 1024**3, collect.SIZE_LIMIT_BYTES) == 60 * 1024**3
+    )
+    with pytest.raises(FtwError) as absurd_err:
+        collect._download_limit(
+            True, collect.MAX_APPROVED_BYTES + 1, collect.SIZE_LIMIT_BYTES
+        )
+    assert absurd_err.value.code == EXIT_CONFIG
+
+    monkeypatch.setattr(collect, "APPROVED_SIZE_LIMIT_BYTES", 15)
+    url3 = "https://example.com/over-approved-cap.jsonl"
+    _patch_http(monkeypatch, {url3: body})
+    manifest3 = _write_manifest(
+        demo,
+        [{"id": "over_cap_http", "type": "http", "url": url3, "license": "MIT"}],
+    )
+    with pytest.raises(FtwError) as over_cap_err:
+        collect.collect_sources(demo, manifest3, approve=True)
+    assert over_cap_err.value.code == EXIT_APPROVAL
+

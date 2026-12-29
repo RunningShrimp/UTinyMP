@@ -1,0 +1,387 @@
+/* ---- M3-A 算力与云卡面板（TargetsPanel，仅主题令牌）---- */
+
+.cloud-m3a-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.cloud-m3a-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.cloud-m3a-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.cloud-m3a-status-summary {
+  margin: var(--space-1) 0 0;
+  overflow-wrap: anywhere;
+}
+
+.cloud-m3a-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-bottom: var(--space-3);
+}
+
+.cloud-m3a-section-head h3 {
+  margin: 0;
+}
+
+.cloud-m3a-ssh-row,
+.cloud-m3a-password-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
+}
+
+.cloud-m3a-ssh-row input,
+.cloud-m3a-password-row input {
+  flex: 1 1 280px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: var(--font-ui);
+  transition: border-color 0.2s ease;
+}
+
+.cloud-m3a-ssh-row input {
+  font-family: var(--font-mono);
+}
+
+.cloud-m3a-ssh-row input:focus,
+.cloud-m3a-password-row input:focus,
+.cloud-m3a-field input:focus {
+  border-color: var(--accent);
+}
+
+.cloud-m3a-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-3);
+  align-items: end;
+  margin-top: var(--space-3);
+}
+
+.cloud-m3a-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cloud-m3a-field input {
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text);
+  transition: border-color 0.2s ease;
+}
+
+.cloud-m3a-field input.short {
+  max-width: 120px;
+}
+
+.cloud-m3a-hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+  color: var(--muted);
+}
+
+.cloud-m3a-hint.error {
+  color: var(--bad);
+}
+
+.cloud-m3a-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+
+.cloud-m3a-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.cloud-m3a-mode-toggle {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.cloud-m3a-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+button.cloud-m3a-badge {
+  cursor: pointer;
+}
+
+.cloud-m3a-badge-ok {
+  background: var(--ok-weak);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+.cloud-m3a-badge-warn {
+  background: var(--warn-weak);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+}
+
+.cloud-m3a-badge-muted {
+  background: var(--panel-2);
+  color: var(--muted);
+  border-color: var(--line-strong);
+}
+
+.cloud-m3a-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-2) var(--space-4);
+}
+
+.cloud-m3a-alert-warn {
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius);
+  background: var(--warn-weak);
+  color: var(--text);
+  padding: var(--space-3) var(--space-4);
+}
+
+.cloud-m3a-alert-warn .cloud-m3a-title {
+  color: var(--warn);
+}
+
+.cloud-m3a-alert-danger {
+  border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
+  border-left: 3px solid var(--bad);
+  border-radius: var(--radius);
+  background: var(--bad-weak);
+  color: var(--text);
+  padding: var(--space-3) var(--space-4);
+}
+
+.cloud-m3a-alert-danger .cloud-m3a-title {
+  color: var(--bad);
+}
+
+@media (max-width: 768px) {
+  .cloud-m3a-header,
+  .cloud-m3a-section-head,
+  .cloud-m3a-ssh-row,
+  .cloud-m3a-password-row,
+  .cloud-m3a-mode-toggle {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cloud-m3a-grid,
+  .cloud-m3a-detail-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .cloud-m3a-field input.short {
+    max-width: none;
+  }
+}
+
+/* ---- M3-B 动态运行方案卡片（TargetsPanel，仅主题令牌）---- */
+
+.cloud-m3b-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.cloud-m3b-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cloud-m3b-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.cloud-m3b-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cloud-m3b-select {
+  min-width: 140px;
+  padding: 5px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  transition: border-color 0.2s ease;
+}
+
+.cloud-m3b-select:focus {
+  border-color: var(--accent);
+}
+
+.cloud-m3b-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.cloud-m3b-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.cloud-m3b-badge-ok {
+  background: var(--ok-weak);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+}
+
+.cloud-m3b-badge-warn {
+  background: var(--warn-weak);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+}
+
+.cloud-m3b-badge-muted {
+  background: var(--panel-2);
+  color: var(--muted);
+  border-color: var(--line-strong);
+}
+
+.cloud-m3b-badge.mono {
+  font-family: var(--font-mono);
+}
+
+.cloud-m3b-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: var(--space-2) var(--space-4);
+}
+
+.cloud-m3b-bootstrap {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius);
+  background: var(--warn-weak);
+  color: var(--text);
+  padding: var(--space-3) var(--space-4);
+}
+
+.cloud-m3b-bootstrap .small {
+  margin: 0;
+}
+
+.cloud-m3b-bootstrap svg {
+  color: var(--warn);
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.cloud-m3b-error {
+  border: 1px solid color-mix(in srgb, var(--bad) 35%, transparent);
+  border-left: 3px solid var(--bad);
+  border-radius: var(--radius);
+  background: var(--bad-weak);
+  color: var(--bad);
+  padding: var(--space-3) var(--space-4);
+  margin: 0;
+}
+
+.cloud-m3b-empty {
+  margin: 0;
+}
+
+.cloud-m3b-reasons {
+  margin: 0;
+  padding-left: var(--space-5);
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+@media (max-width: 768px) {
+  .cloud-m3b-head,
+  .cloud-m3b-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cloud-m3b-select {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .cloud-m3b-grid {
+    grid-template-columns: 1fr;
+  }
+}

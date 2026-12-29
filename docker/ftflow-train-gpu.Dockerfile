@@ -8,6 +8,8 @@ ARG INSTALL_FLASH_ATTN=0
 
 # 默认 PyPI torch==2.15.0 打包 CUDA 13 用户态库（宿主驱动 ≥ CUDA 13 实测）；
 # 可通过 build-arg 切换受白名单约束的 cu118/cu121/cu124/cu130 index-url（ADR-0033）。
+# torchvision/torchaudio/torchdata 不硬编码未核验版本，避免切换 TORCH_VERSION/index-url
+# 时与 torch 失配；由同一索引源按兼容约束自动解析伴生轮子。
 RUN if [ -n "$TORCH_INDEX_URL" ]; then \
         pip install --no-cache-dir --index-url "$TORCH_INDEX_URL" "torch==${TORCH_VERSION}" torchvision torchaudio torchdata; \
     else \
@@ -26,6 +28,8 @@ RUN pip install --no-cache-dir bitsandbytes==0.51.0 liger-kernel==0.8.6 \
         pip install --no-cache-dir --no-build-isolation --only-binary=flash-attn flash-attn==2.8.3; \
     fi
 
+# 非 root 运行约定：控制面启动容器时传 --userns=keep-id（Podman）或 --user uid:gid（Docker），
+# 镜像本身不假设 root 写入权限；工程与模型缓存通过挂载点传入。
 ENV TOKENIZERS_PARALLELISM=false \
     WANDB_DISABLED=true
 

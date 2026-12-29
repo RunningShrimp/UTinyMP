@@ -122,13 +122,17 @@ class _Heartbeat:
     def phase(self, phase: str) -> None:
         self._phase = phase
 
-    def stop(self) -> None:
+    def stop(self, *, unlink: bool = True) -> None:
         self._stop.set()
         self._thread.join(timeout=HEARTBEAT_INTERVAL_S)
         if self._thread.is_alive():
             # 线程正卡在一次写入里：unlink 后它再 replace 就会留下「新鲜」心跳，
             # 让 daemon 误以为任务还活着；再等一轮让它退出再删。
             self._thread.join(timeout=HEARTBEAT_INTERVAL_S)
+        if unlink:
+            self.unlink()
+
+    def unlink(self) -> None:
         self._path.unlink(missing_ok=True)
 
     def _loop(self) -> None:
@@ -877,6 +881,9 @@ def main(args: list[str]) -> int:
     except OSError:
         exit_code = INTERNAL_EXIT
     finally:
+        # 先停心跳线程但保留文件：避免 mark_finished 前删文件造成长任务被 reap 误判失联，
+        # 也防止 unlink 后心跳线程补写残留文件。
+        heartbeat.stop(unlink=False)
         finished = False
         try:
             jobs.mark_finished(root, job_id, exit_code)
@@ -884,6 +891,8 @@ def main(args: list[str]) -> int:
         except FtwError:
             pass  # 已被 reap/cancel 收尾，不再重复迁移状态或覆盖已取消摘要
         finally:
+            heartbeat.unlink()
+            service.pid_path(root, job_id).unlink(missing_ok=True)
             if finished:
                 _write_run_artifacts(root, job, exit_code, started)
                 if exit_code != 0 and run is not None:
@@ -896,8 +905,6 @@ def main(args: list[str]) -> int:
                 _emit_worker_terminal_signal(root, job, exit_code)
             with contextlib.suppress(Exception):
                 service.notify_job_terminal(root, job_id)
-            heartbeat.stop()
-            service.pid_path(root, job_id).unlink(missing_ok=True)
     return exit_code
 
 

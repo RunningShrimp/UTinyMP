@@ -1,10 +1,9 @@
-"""导入：把外部数据登记进工程，或把已有训练脚本接进来。
+"""导入：把外部数据登记进工程。
 
 - `run_import`：jsonl / json / csv / xlsx → chat JSONL 落 `datasets/source/raw.jsonl`，
   写 `datasets/source/sources.lock`（路径、大小、sha256、时间）与版本快照，
   旧数据不覆盖就消失（AGENTS §2.3）。校验失败的行走报告、不静默丢弃。
   对应 US-DATA-001（登记来源）、US-DATA-003（字段映射与转换）与 ADR-0026。
-- `wrap_script`：把已有 `train.sh` 接进工程，原脚本一字不改（US-IMPORT-001）。
 """
 
 from __future__ import annotations
@@ -16,27 +15,27 @@ import io
 import json
 import math
 import os
-import posixpath
-import re
 import shutil
 import time
 import zipfile
-import zlib
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree as ET
 
 import openpyxl
 import yaml
 from openpyxl.utils.exceptions import InvalidFileException
 
-from ftflow.core import workspace
-from ftflow.core.errors import EXIT_INTERNAL, EXIT_PARSE, EXIT_SOURCE, FtwError
-from ftflow.core.spec import validate_mapping
+from ftflow.core.errors import EXIT_PARSE, EXIT_SOURCE, FtwError
+from ftflow.core.fs import atomic_write_text, sha256_file
+from ftflow.core.xlsx_guard import (
+    XLSX_MAX_CELL_BYTES,
+    check_cell_bytes,
+    validate_xlsx_archive,
+)
 
 SOURCE_DIR = "datasets/source"
 TARGET = "raw.jsonl"
@@ -44,8 +43,6 @@ REPORT = "import.json"
 LOCK_FILE = "sources.lock"
 SNAPSHOT_PREFIX = "v"
 PROJECT_YAML = "project.yaml"
-WRAPPER_META = "train/wrapper.json"
-ENV_EXAMPLE = ".env.example"
 SUPPORTED_FORMATS = ("jsonl", "json", "csv", "xlsx")
 MAPPING_KEYS = frozenset({"prompt", "response", "system"})
 CHAT_FIELDS = ("messages", "conversations")
@@ -58,62 +55,9 @@ PREVIEW_MAX_ROWS_LIMIT = 200
 PREVIEW_MAX_CELL_CHARS = 200
 PREVIEW_MAX_NESTED_ITEMS = 20
 PREVIEW_MAX_NESTED_KEYS = 50
-XLSX_MAX_MEMBERS = 1000
-XLSX_MAX_UNCOMPRESSED_BYTES = 150 * 1024 * 1024
-XLSX_MAX_MEMBER_BYTES = 100 * 1024 * 1024
-XLSX_RATIO_FLOOR_BYTES = 4096
-XLSX_MAX_COMPRESSION_RATIO = 100
 XLSX_MAX_SHEETS = 50
 XLSX_MAX_COLUMNS = 128
 XLSX_MAX_ROWS = 200_000
-XLSX_MAX_CELL_BYTES = 1024 * 1024
-XLSX_CONTENT_TYPES_MAX_BYTES = 2 * 1024 * 1024
-XLSX_RELS_MAX_BYTES = 2 * 1024 * 1024
-XLSX_CONTENT_TYPES_NAME = "[content_types].xml"
-XLSX_WORKBOOK_NAME = "xl/workbook.xml"
-XLSX_WORKBOOK_RELS_NAME = "xl/_rels/workbook.xml.rels"
-XLSX_REL_ID_ATTR = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
-XLSX_XML_EXTENSIONS = frozenset({".xml", ".rels"})
-XLSX_BINARY_MEDIA_EXTENSIONS = frozenset(
-    {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".ico", ".tif", ".tiff", ".bin"}
-)
-XLSX_BINARY_PREFIX_SKIP = frozenset(b" \t\r\n\x00\xef\xbb\xbf\xff\xfe")
-XLSX_BINARY_MAGIC_PREFIX_BYTES = 12
-XLSX_EBCDIC_XML_PREFIX = b"\x4c\x6f\xa7\x94"
-XLSX_WIDE_BOMS = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")
-XLSX_IMAGE_MAGIC: dict[str, tuple[bytes, ...]] = {
-    ".png": (b"\x89PNG\r\n\x1a\n",),
-    ".jpg": (b"\xff\xd8\xff",),
-    ".jpeg": (b"\xff\xd8\xff",),
-    ".gif": (b"GIF87a", b"GIF89a"),
-    ".bmp": (b"BM",),
-    ".ico": (b"\x00\x00\x01\x00",),
-    ".tif": (b"II*\x00", b"MM\x00*"),
-    ".tiff": (b"II*\x00", b"MM\x00*"),
-}
-XLSX_BINARY_REL_TYPES = frozenset(
-    {
-        "image",
-        "printersettings",
-        "thumbnail",
-        "oleobject",
-        "package",
-        "audio",
-        "video",
-        "media",
-        "control",
-        "activex",
-    }
-)
-XLSX_FILE_TYPE_MASK = 0o170000
-XLSX_SYMLINK_MODE = 0o120000
-XLSX_XML_PREFIX_BYTES = 256
-XLSX_XML_OVERLAP_BYTES = 64
-XLSX_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
-XLSX_WIDE_ENCODING_RE = re.compile(
-    rb'encoding\s*=\s*["\']?\s*(?:utf-?16|utf-?32|ucs-?[24])',
-    re.IGNORECASE,
-)
 READINESS_MIN_ROWS = 3
 READINESS_RECOMMENDED_ROWS = 20
 REJECTED_SAMPLE_LIMIT = 20
@@ -157,89 +101,6 @@ SHAREGPT_ROLES = {
     "assistant": "assistant",
     "system": "system",
 }
-EXIT_RUNTIME = EXIT_INTERNAL
-
-# 脚本里常见的写法：key=value、--key value、--key=value。
-MODEL_KEYS = (
-    "model_name_or_path",
-    "pretrained_model_name_or_path",
-    "MODEL_ID",
-    "BASE_MODEL",
-    "model",
-)
-DATA_KEYS = (
-    "dataset_dir",
-    "dataset",
-    "train_file",
-    "data_path",
-    "data_dir",
-)
-HYPER_KEYS: dict[str, tuple[str, ...]] = {
-    "lr": ("learning_rate", "lr", "LR"),
-    "epochs": ("num_train_epochs", "epochs", "EPOCHS"),
-    "batch_size": ("per_device_train_batch_size", "batch_size", "BATCH_SIZE"),
-    "grad_accum": ("gradient_accumulation_steps", "grad_accum", "GRAD_ACCUM"),
-}
-BACKEND_KEYS: dict[str, tuple[str, ...]] = {
-    "lora_rank": ("lora_rank", "LORA_R"),
-    "cutoff_len": ("cutoff_len", "CUTOFF_LEN"),
-    "max_steps": ("max_steps", "MAX_STEPS"),
-}
-ENV_USE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
-ENV_ASSIGN = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", re.MULTILINE)
-# 包装器模板靠字面替换拼脚本名：名字先卡死在安全字符集里，才能同时当文件名与 Python 字面量。
-SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-
-WRAPPER_TEMPLATE = '''#!/usr/bin/env python3
-"""包装器：以子进程方式跑原训练脚本，透传输出与退出码。
-
-只依赖标准库；不 import ftflow（生成物契约 G1）。
-原脚本按原名放在同目录，本文件不改动它。
-"""
-
-from __future__ import annotations
-
-import os
-import subprocess
-import sys
-from pathlib import Path
-
-ROOT = Path(__file__).resolve().parent.parent
-# __SCRIPT_NAME__ 由导入器用 repr() 填入合法字符串字面量，本模板不改这一行的形态。
-DEFAULT_SCRIPT = ROOT / "train" / __SCRIPT_NAME__
-EXIT_CONFIG = 2
-
-
-def pick_script() -> Path:
-    if len(sys.argv) > 1:
-        return Path(sys.argv[1]).expanduser().resolve()
-    return DEFAULT_SCRIPT
-
-
-def command_for(script: Path) -> list[str]:
-    if script.suffix == ".sh":
-        return ["bash", str(script)]
-    if script.suffix == ".py":
-        return [sys.executable, str(script)]
-    return [str(script)]
-
-
-def main() -> int:
-    script = pick_script()
-    if not script.is_file():
-        print(f"找不到原脚本：{script}", file=sys.stderr)
-        return EXIT_CONFIG
-    completed = subprocess.run(
-        command_for(script), cwd=str(ROOT), env=dict(os.environ), check=False
-    )
-    return completed.returncode
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
-'''
-
-
 @dataclass(frozen=True)
 class ImportOptions:
     """导入可选参数（收口参数个数，保持 run_import 签名 ≤5 参）。"""
@@ -649,399 +510,13 @@ def _iter_csv(path: Path) -> Iterator[dict[str, Any]]:
         raise FtwError(f"{path.name} CSV 解析失败：{exc}", code=EXIT_PARSE) from exc
 
 
-@dataclass
-class _XmlScanState:
-    prefix: bytearray
-    byte_tail: bytes
-    text_tail: str
-    decoder: codecs.IncrementalDecoder
-    header_checked: bool = False
-
-
-def _reject_wide_xml_prefix(name: str, prefix: bytes) -> None:
-    if prefix.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
-        raise FtwError(f"不支持 UTF-32 编码的 xlsx XML 成员：{name}", code=EXIT_PARSE)
-    if prefix.startswith((b"\xff\xfe", b"\xfe\xff")):
-        raise FtwError(f"不支持 UTF-16 编码的 xlsx XML 成员：{name}", code=EXIT_PARSE)
-    if b"\x00" in prefix:
-        raise FtwError(f"xlsx XML 成员含非法空字节（疑似宽字节编码）：{name}", code=EXIT_PARSE)
-    if XLSX_WIDE_ENCODING_RE.search(prefix):
-        raise FtwError(f"不支持 UTF-16/UTF-32 声明的 xlsx XML 成员：{name}", code=EXIT_PARSE)
-
-
-def _check_xml_chunk(name: str, chunk: bytes, state: _XmlScanState) -> None:
-    if not state.header_checked:
-        need = XLSX_XML_PREFIX_BYTES - len(state.prefix)
-        if need > 0:
-            state.prefix.extend(chunk[:need])
-        _reject_wide_xml_prefix(name, bytes(state.prefix))
-        if len(state.prefix) >= XLSX_XML_PREFIX_BYTES:
-            state.header_checked = True
-    combined_bytes = (state.byte_tail + chunk).lower()
-    if b"<!doctype" in combined_bytes or b"<!entity" in combined_bytes:
-        raise FtwError(f"xlsx 包含不安全 XML 声明（DTD/实体）：{name}", code=EXIT_PARSE)
-    state.byte_tail = combined_bytes[-XLSX_XML_OVERLAP_BYTES:]
-    try:
-        decoded = state.decoder.decode(chunk, final=False)
-    except UnicodeDecodeError as exc:
-        raise FtwError(
-            f"xlsx XML 成员不是合法 UTF-8：{name}（{exc.reason}）", code=EXIT_PARSE
-        ) from exc
-    combined_text = (state.text_tail + decoded).casefold()
-    if "<!doctype" in combined_text or "<!entity" in combined_text:
-        raise FtwError(f"xlsx 包含不安全 XML 声明（DTD/实体）：{name}", code=EXIT_PARSE)
-    state.text_tail = combined_text[-XLSX_XML_OVERLAP_BYTES:]
-
-
-def _flush_xml_state(name: str, state: _XmlScanState) -> None:
-    if not state.header_checked:
-        _reject_wide_xml_prefix(name, bytes(state.prefix))
-    try:
-        decoded = state.decoder.decode(b"", final=True)
-    except UnicodeDecodeError as exc:
-        raise FtwError(
-            f"xlsx XML 成员 UTF-8 结尾截断：{name}（{exc.reason}）", code=EXIT_PARSE
-        ) from exc
-    combined_text = (state.text_tail + decoded).casefold()
-    if "<!doctype" in combined_text or "<!entity" in combined_text:
-        raise FtwError(f"xlsx 包含不安全 XML 声明（DTD/实体）：{name}", code=EXIT_PARSE)
-
-
-def _check_xlsx_member_info(info: zipfile.ZipInfo, seen: set[str]) -> str:
-    name = info.filename
-    raw_parts = name.split("/")
-    parts = raw_parts[:-1] if name.endswith("/") else raw_parts
-    if (
-        "\x00" in name
-        or "\\" in name
-        or name.startswith("/")
-        or XLSX_DRIVE_PREFIX_RE.match(name)
-        or any(part in ("..", ".", "") for part in parts)
-    ):
-        raise FtwError(f"xlsx 包含非法成员路径：{name}", code=EXIT_PARSE)
-    norm_key = posixpath.normpath(name).casefold()
-    if norm_key in seen:
-        raise FtwError(f"xlsx 包含重复成员名：{name}", code=EXIT_PARSE)
-    seen.add(norm_key)
-    if info.flag_bits & 0x1:
-        raise FtwError(
-            "不支持加密的 xlsx 文件",
-            code=EXIT_PARSE,
-            hint="请先在表格软件中移除密码保护后再上传",
-        )
-    if ((info.external_attr >> 16) & XLSX_FILE_TYPE_MASK) == XLSX_SYMLINK_MODE:
-        raise FtwError(f"xlsx 包含符号链接成员：{name}", code=EXIT_PARSE)
-    base = norm_key.rsplit("/", 1)[-1]
-    norm_parts = norm_key.split("/")
-    if (
-        ("vbaproject" in base and base.endswith(".bin"))
-        or norm_parts[:2] == ["xl", "macrosheets"]
-        or base.endswith(".xlm")
-    ):
-        raise FtwError(
-            f"不支持包含宏的 xlsx 文件：{name}",
-            code=EXIT_PARSE,
-            hint="请另存为不含宏的标准 .xlsx 文件",
-        )
-    if info.file_size > XLSX_MAX_MEMBER_BYTES:
-        raise FtwError(f"xlsx 成员声明体积超过上限：{name}", code=EXIT_PARSE)
-    return norm_key
-
-
-def _is_xml_content_type(content_type: str) -> bool:
-    media = content_type.split(";", 1)[0].strip().casefold()
-    return (
-        media.endswith("+xml")
-        or media in ("application/xml", "text/xml")
-        or media.startswith(("application/xml-", "text/xml-"))
-    )
-
-
-def _validate_content_types_xml(data: bytes) -> None:
-    try:
-        ct_root = ET.fromstring(data)
-    except ET.ParseError as exc:
-        raise FtwError(f"xlsx [Content_Types].xml 解析失败：{exc}", code=EXIT_PARSE) from exc
-    for elem in ct_root.iter():
-        tag = elem.tag.rsplit("}", 1)[-1].casefold()
-        if not _is_xml_content_type(elem.attrib.get("ContentType") or ""):
-            continue
-        if tag == "override":
-            part = (elem.attrib.get("PartName") or "").strip()
-            if posixpath.splitext(part)[1].casefold() not in XLSX_XML_EXTENSIONS:
-                raise FtwError(
-                    f"xlsx 不允许非 .xml/.rels 部件声明 XML 类型：{part}", code=EXIT_PARSE
-                )
-        elif tag == "default":
-            ext_raw = (elem.attrib.get("Extension") or "").strip().lstrip(".").casefold()
-            ext = f".{ext_raw}" if ext_raw else ""
-            if ext not in XLSX_XML_EXTENSIONS:
-                raise FtwError(
-                    f"xlsx 不允许非 .xml/.rels 扩展名声明 XML 类型：{ext_raw!r}", code=EXIT_PARSE
-                )
-
-
-@dataclass
-class _BinaryScanState:
-    ext: str
-    prefix: bytearray
-    magic_checked: bool = False
-    saw_non_ws: bool = False
-
-
-@dataclass
-class _XlsxArchiveState:
-    archive_size: int
-    total_bytes: int = 0
-    workbook_xml: bytes | None = None
-    workbook_rels: dict[str, tuple[str, str | None, str]] | None = None
-
-
-def _reject_binary_xml_prefix(name: str, prefix: bytes) -> None:
-    if prefix.startswith(XLSX_WIDE_BOMS):
-        raise FtwError(f"xlsx 二进制成员含宽字节 BOM：{name}", code=EXIT_PARSE)
-    if prefix.startswith(XLSX_EBCDIC_XML_PREFIX):
-        raise FtwError(f"xlsx 二进制成员含 EBCDIC XML 声明：{name}", code=EXIT_PARSE)
-
-
-def _check_binary_magic(name: str, ext: str, prefix: bytes, *, final: bool) -> bool:
-    if ext == ".webp":
-        if len(prefix) < XLSX_BINARY_MAGIC_PREFIX_BYTES:
-            if final or (len(prefix) >= 4 and prefix[:4] != b"RIFF"):
-                raise FtwError(f"xlsx 图片文件头与扩展名不符：{name}", code=EXIT_PARSE)
-            return False
-        if prefix[:4] != b"RIFF" or prefix[8:12] != b"WEBP":
-            raise FtwError(f"xlsx 图片文件头与扩展名不符：{name}", code=EXIT_PARSE)
-        return True
-    magics = XLSX_IMAGE_MAGIC.get(ext)
-    if magics is None:
-        return True
-    max_len = max(len(magic) for magic in magics)
-    if len(prefix) < max_len:
-        if final or not any(magic.startswith(prefix) for magic in magics):
-            raise FtwError(f"xlsx 图片文件头与扩展名不符：{name}", code=EXIT_PARSE)
-        return False
-    if not any(prefix.startswith(magic) for magic in magics):
-        raise FtwError(f"xlsx 图片文件头与扩展名不符：{name}", code=EXIT_PARSE)
-    return True
-
-
-def _check_binary_chunk(name: str, chunk: bytes, state: _BinaryScanState) -> None:
-    need = XLSX_BINARY_MAGIC_PREFIX_BYTES - len(state.prefix)
-    if need > 0:
-        state.prefix.extend(chunk[:need])
-        prefix = bytes(state.prefix)
-        _reject_binary_xml_prefix(name, prefix)
-        if not state.magic_checked:
-            state.magic_checked = _check_binary_magic(name, state.ext, prefix, final=False)
-    if not state.saw_non_ws:
-        for byte in chunk:
-            if byte in XLSX_BINARY_PREFIX_SKIP:
-                continue
-            state.saw_non_ws = True
-            if byte == 0x3C:
-                raise FtwError(f"xlsx 二进制成员含 XML 起始标记：{name}", code=EXIT_PARSE)
-            break
-
-
-def _flush_binary_state(name: str, state: _BinaryScanState) -> None:
-    prefix = bytes(state.prefix)
-    _reject_binary_xml_prefix(name, prefix)
-    if not state.magic_checked:
-        _check_binary_magic(name, state.ext, prefix, final=True)
-
-
-def _validate_rels_xml(data: bytes, name: str) -> dict[str, tuple[str, str | None, str]]:
-    try:
-        rels_root = ET.fromstring(data)
-    except ET.ParseError as exc:
-        raise FtwError(f"xlsx 关系文件解析失败：{name}（{exc}）", code=EXIT_PARSE) from exc
-    parsed: dict[str, tuple[str, str | None, str]] = {}
-    for elem in rels_root.iter():
-        if elem.tag.rsplit("}", 1)[-1].casefold() != "relationship":
-            continue
-        rel_id = (elem.attrib.get("Id") or "").strip()
-        raw_mode = elem.attrib.get("TargetMode")
-        if raw_mode is not None and raw_mode not in ("Internal", "External"):
-            raise FtwError(f"xlsx 关系文件 {name} 含非法 TargetMode：{raw_mode!r}", code=EXIT_PARSE)
-        rel_type = (elem.attrib.get("Type") or "").strip().rstrip("/").rsplit("/", 1)[-1].casefold()
-        raw_target = (elem.attrib.get("Target") or "").strip()
-        if rel_id and rel_id in parsed:
-            raise FtwError(f"xlsx 关系文件 {name} 含重复关系 ID：{rel_id!r}", code=EXIT_PARSE)
-        if raw_mode == "External":
-            if rel_type != "hyperlink":
-                raise FtwError(
-                    f"xlsx 关系文件 {name} 禁止非超链接使用外部目标：{rel_type!r}", code=EXIT_PARSE
-                )
-            if rel_id:
-                parsed[rel_id] = (rel_type, raw_mode, raw_target)
-            continue
-        cleaned = unquote(raw_target.split("#", 1)[0].split("?", 1)[0]).strip()
-        if not cleaned or "\x00" in cleaned or "\\" in cleaned or urlsplit(cleaned).scheme:
-            raise FtwError(f"xlsx 关系文件 {name} 含非法目标：{raw_target!r}", code=EXIT_PARSE)
-        if rel_type not in XLSX_BINARY_REL_TYPES:
-            if posixpath.splitext(cleaned)[1].casefold() not in XLSX_XML_EXTENSIONS:
-                raise FtwError(
-                    f"xlsx 关系文件 {name} 指向非 .xml/.rels 目标：{raw_target!r}", code=EXIT_PARSE
-                )
-        if rel_id:
-            parsed[rel_id] = (rel_type, raw_mode, cleaned)
-    return parsed
-
-
-def _validate_workbook_sheets(
-    workbook_data: bytes, workbook_rels: dict[str, tuple[str, str | None, str]]
-) -> None:
-    try:
-        wb_root = ET.fromstring(workbook_data)
-    except ET.ParseError as exc:
-        raise FtwError(f"xlsx xl/workbook.xml 解析失败：{exc}", code=EXIT_PARSE) from exc
-    for elem in wb_root.iter():
-        if elem.tag.rsplit("}", 1)[-1].casefold() != "sheet":
-            continue
-        rid = (elem.attrib.get(XLSX_REL_ID_ATTR) or "").strip()
-        entry = workbook_rels.get(rid)
-        if entry is None:
-            raise FtwError(f"xlsx 工作表引用了不存在的关系：{rid!r}", code=EXIT_PARSE)
-        rel_type, raw_mode, target = entry
-        if (
-            raw_mode == "External"
-            or rel_type != "worksheet"
-            or posixpath.splitext(target)[1].casefold() != ".xml"
-        ):
-            raise FtwError(f"xlsx 工作表关系目标不合法：{rid!r} -> {target!r}", code=EXIT_PARSE)
-
-
-def _check_xlsx_stream_limits(
-    name: str, member_bytes: int, total_bytes: int, ratio_denom: int
-) -> None:
-    if member_bytes > XLSX_MAX_MEMBER_BYTES:
-        raise FtwError(f"xlsx 成员解压体积超过上限：{name}", code=EXIT_PARSE)
-    if total_bytes > XLSX_MAX_UNCOMPRESSED_BYTES:
-        raise FtwError("xlsx 解压总体积超过上限", code=EXIT_PARSE)
-    if (
-        member_bytes > XLSX_RATIO_FLOOR_BYTES
-        and member_bytes > ratio_denom * XLSX_MAX_COMPRESSION_RATIO
-    ):
-        raise FtwError(
-            f"xlsx 成员压缩比异常（疑似炸弹）：{name}",
-            code=EXIT_PARSE,
-            hint="请确认文件由正常表格软件导出",
-        )
-
-
-def _should_scan_xlsx_xml(info: zipfile.ZipInfo, norm_key: str) -> bool:
-    if info.is_dir():
-        return False
-    ext = posixpath.splitext(norm_key)[1].casefold()
-    return ext not in XLSX_BINARY_MEDIA_EXTENSIONS
-
-
-def _xlsx_meta_limit(info: zipfile.ZipInfo, norm_key: str) -> int:
-    if norm_key == XLSX_CONTENT_TYPES_NAME:
-        return XLSX_CONTENT_TYPES_MAX_BYTES
-    if not info.is_dir() and (norm_key.endswith(".rels") or norm_key == XLSX_WORKBOOK_NAME):
-        return XLSX_RELS_MAX_BYTES
-    return 0
-
-
-def _finalize_xlsx_meta(name: str, norm_key: str, data: bytes, state: _XlsxArchiveState) -> None:
-    if norm_key == XLSX_CONTENT_TYPES_NAME:
-        _validate_content_types_xml(data)
-    elif norm_key == XLSX_WORKBOOK_NAME:
-        state.workbook_xml = data
-    else:
-        parsed_rels = _validate_rels_xml(data, name)
-        if norm_key == XLSX_WORKBOOK_RELS_NAME:
-            state.workbook_rels = parsed_rels
-
-
-def _stream_validate_xlsx_member(
-    zf: zipfile.ZipFile, info: zipfile.ZipInfo, state: _XlsxArchiveState
-) -> None:
-    name = info.filename
-    norm_key = posixpath.normpath(name).casefold()
-    meta_limit = _xlsx_meta_limit(info, norm_key)
-    meta_buf = bytearray() if meta_limit > 0 else None
-    xml_state = (
-        _XmlScanState(bytearray(), b"", "", codecs.getincrementaldecoder("utf-8")())
-        if _should_scan_xlsx_xml(info, norm_key)
-        else None
-    )
-    bin_state = (
-        _BinaryScanState(posixpath.splitext(norm_key)[1].casefold(), bytearray())
-        if not info.is_dir() and xml_state is None
-        else None
-    )
-    ratio_denom = max(min(info.compress_size, state.archive_size), 1)
-    member_bytes = 0
-    with zf.open(info, "r") as member:
-        while True:
-            chunk = member.read(READ_CHUNK_BYTES)
-            if not chunk:
-                break
-            member_bytes += len(chunk)
-            state.total_bytes += len(chunk)
-            _check_xlsx_stream_limits(name, member_bytes, state.total_bytes, ratio_denom)
-            if xml_state is not None:
-                _check_xml_chunk(name, chunk, xml_state)
-            elif bin_state is not None:
-                _check_binary_chunk(name, chunk, bin_state)
-            if meta_buf is not None:
-                if len(meta_buf) + len(chunk) > meta_limit:
-                    raise FtwError(f"xlsx 元数据 XML 体积超过上限：{name}", code=EXIT_PARSE)
-                meta_buf.extend(chunk)
-    if xml_state is not None:
-        _flush_xml_state(name, xml_state)
-    elif bin_state is not None:
-        _flush_binary_state(name, bin_state)
-    if meta_buf is not None:
-        _finalize_xlsx_meta(name, norm_key, bytes(meta_buf), state)
-
-
 def _validate_xlsx_archive(path: Path) -> None:
-    """在交给 openpyxl 打开前，流式校验 ZIP 容器安全性、真实解压体积与 XML/XXE。"""
-    if not zipfile.is_zipfile(path):
-        raise FtwError(
-            f"{path.name} 不是合法的 .xlsx（ZIP）文件",
-            code=EXIT_PARSE,
-            hint="请上传标准 .xlsx 工作簿文件",
-        )
-    state = _XlsxArchiveState(archive_size=max(path.stat().st_size, 1))
-    try:
-        with zipfile.ZipFile(path, "r") as zf:
-            infos = zf.infolist()
-            if len(infos) > XLSX_MAX_MEMBERS:
-                raise FtwError(f"xlsx 成员数超过上限（{XLSX_MAX_MEMBERS}）", code=EXIT_PARSE)
-            seen: set[str] = set()
-            total_header_bytes = 0
-            for info in infos:
-                _check_xlsx_member_info(info, seen)
-                total_header_bytes += max(info.file_size, 0)
-                if total_header_bytes > XLSX_MAX_UNCOMPRESSED_BYTES:
-                    raise FtwError("xlsx 成员声明总体积超过上限", code=EXIT_PARSE)
-                _stream_validate_xlsx_member(zf, info, state)
-        if state.workbook_xml is not None:
-            _validate_workbook_sheets(state.workbook_xml, state.workbook_rels or {})
-    except FtwError:
-        raise
-    except (
-        zipfile.BadZipFile,
-        zipfile.LargeZipFile,
-        RuntimeError,
-        zlib.error,
-        EOFError,
-        OSError,
-    ) as exc:
-        raise FtwError(f"{path.name} xlsx 容器损坏或不受支持：{exc}", code=EXIT_PARSE) from exc
+    """在交给 openpyxl 打开前，委托 core.xlsx_guard 流式校验容器与 XML/XXE。"""
+    validate_xlsx_archive(path)
 
 
 def _check_cell_bytes(text: str) -> str:
-    if len(text) > XLSX_MAX_CELL_BYTES or (
-        len(text) * 4 > XLSX_MAX_CELL_BYTES and len(text.encode("utf-8")) > XLSX_MAX_CELL_BYTES
-    ):
-        raise FtwError(f"xlsx 单元格内容超过上限（{XLSX_MAX_CELL_BYTES} 字节）", code=EXIT_PARSE)
-    return text
+    return check_cell_bytes(text, max_bytes=XLSX_MAX_CELL_BYTES, error_code=EXIT_PARSE)
 
 
 def _coerce_xlsx_cell(value: Any) -> str:
@@ -1547,17 +1022,11 @@ def preview_upload(
 
 
 def _write_yaml_atomic(path: Path, payload: dict[str, Any]) -> None:
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(yaml.safe_dump(payload, allow_unicode=True, sort_keys=False), encoding="utf-8")
-    os.replace(temp, path)
+    atomic_write_text(path, yaml.safe_dump(payload, allow_unicode=True, sort_keys=False))
 
 
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(65536), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return sha256_file(path, chunk_size=READ_CHUNK_BYTES)
 
 
 def read_sources_lock(project_dir: Path) -> list[dict[str, Any]]:
@@ -1916,222 +1385,3 @@ def run_import(
     return _finalize_import(project_dir, target, meta)
 
 
-def _search(text: str, keys: tuple[str, ...]) -> str | None:
-    """在脚本文本里找 key=value 或 --key value 形式的值。
-
-    键名忽略大小写（MODEL_ID 与 model_id 都是常见写法），但取值必须是字面量：
-    形如 $VAR 的引用不算解析出来，宁可留默认值也不猜。
-    """
-    for key in keys:
-        pattern = (
-            rf"(?:--{re.escape(key)}[=\s]+|(?:^|\s){re.escape(key)}\s*[=:]\s*)"
-            r"[\"']?([^\s\"'#]+)"
-        )
-        for match in re.finditer(pattern, text, re.MULTILINE | re.IGNORECASE):
-            value = match.group(1)
-            if value.startswith("$"):
-                continue
-            return value
-    return None
-
-
-def _as_number(value: str) -> Any:
-    try:
-        return int(value)
-    except ValueError:
-        pass
-    try:
-        return float(value)
-    except ValueError:
-        return value
-
-
-def parse_script(script_path: Path) -> tuple[dict[str, Any], list[str]]:
-    """尽力解析脚本里的模型、数据路径与超参；解析不到的留空，不瞎猜。
-
-    返回 (解析到的字段, 没解析到的字段名)。
-    """
-    text = script_path.read_text(encoding="utf-8", errors="replace")
-    model = _search(text, MODEL_KEYS)
-    data_path = _search(text, DATA_KEYS)
-    hyperparameters: dict[str, Any] = {}
-    backend_options: dict[str, Any] = {}
-    for target, keys in HYPER_KEYS.items():
-        found = _search(text, keys)
-        if found is not None:
-            hyperparameters[target] = _as_number(found)
-    for target, keys in BACKEND_KEYS.items():
-        found = _search(text, keys)
-        if found is not None:
-            backend_options[target] = _as_number(found)
-    detected: dict[str, Any] = {}
-    if model:
-        detected["model"] = model
-    if data_path:
-        detected["data_path"] = data_path
-    if hyperparameters:
-        detected["hyperparameters"] = hyperparameters
-    if backend_options:
-        detected["backend_options"] = backend_options
-    missing: list[str] = []
-    if model is None:
-        missing.append("model")
-    if data_path is None:
-        missing.append("data_path")
-    missing += [f"hyperparameters.{key}" for key in HYPER_KEYS if key not in hyperparameters]
-    missing += [f"backend_options.{key}" for key in BACKEND_KEYS if key not in backend_options]
-    return detected, missing
-
-
-def _env_names(script_path: Path) -> list[str]:
-    """脚本用到的环境变量名（只有名字，没有值）。"""
-    text = script_path.read_text(encoding="utf-8", errors="replace")
-    names: set[str] = set()
-    for match in ENV_USE.finditer(text):
-        names.add(match.group(1) or match.group(2))
-    for match in ENV_ASSIGN.finditer(text):
-        name = match.group(1)
-        if name.isupper():
-            names.add(name)
-    return sorted(names)
-
-
-def _write_env_example(project_dir: Path, names: list[str]) -> Path:
-    """写 .env.example：只列变量名，绝不写真实值（AGENTS §2.1 #1）。"""
-    lines = [
-        "# 由 ftflow import --from 生成：这里只有变量名，没有真实值。",
-        "# 复制成 .env 再填值；.env 不要提交（AGENTS §2.1 #1）。",
-    ]
-    lines += [f"{name}=" for name in names]
-    path = project_dir / ENV_EXAMPLE
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
-
-
-def _map_data_path(project_dir: Path, value: str) -> str | None:
-    """脚本里的数据路径只有落在工程内且存在时才写进 Spec（绝对路径会被 verify 判越界）。"""
-    candidate = Path(value)
-    if candidate.is_absolute() or ".." in candidate.parts:
-        return None
-    if not (project_dir / candidate).exists():
-        return None
-    return candidate.as_posix()
-
-
-def _apply_detected(raw: dict[str, Any], detected: dict[str, Any], project_dir: Path) -> None:
-    """把解析到的模型/数据/超参写进 Spec；没解析到的字段保持原样。"""
-    model = detected.get("model")
-    if model:
-        spec_model = raw.get("model")
-        if isinstance(spec_model, dict):
-            spec_model["id"] = model
-    training = raw.get("training")
-    if isinstance(training, dict):
-        hyperparameters = training.get("hyperparameters")
-        if not isinstance(hyperparameters, dict):
-            hyperparameters = {}
-            training["hyperparameters"] = hyperparameters
-        hyperparameters.update(detected.get("hyperparameters") or {})
-        options = training.get("backend_options")
-        if not isinstance(options, dict):
-            options = {}
-            training["backend_options"] = options
-        options.update(detected.get("backend_options") or {})
-    data_path = detected.get("data_path")
-    if data_path:
-        mapped = _map_data_path(project_dir, data_path)
-        if mapped:
-            _set_raw_source(raw, mapped)
-
-
-def _ensure_skeleton(project_dir: Path) -> None:
-    """工程不存在就按目录契约建一个：复用 workspace 的生成流程，产物与 ftflow new 一致。"""
-    if (project_dir / PROJECT_YAML).is_file():
-        return
-    if project_dir.parent.name != "projects":
-        raise FtwError(
-            f"包装工程要放在 <workspace>/projects/<name>：{project_dir}",
-            hint="先 ftflow init，再 ftflow import <name> --from ./train.sh",
-        )
-    workspace.new_project(project_dir.parent.parent, project_dir.name, goal=None, model=None)
-
-
-def _validated_script_name(script_file: Path) -> str:
-    """脚本名进包装器模板前先校验：含引号等字符会拼出语法坏的 train.py（EXIT_SOURCE=4）。"""
-    name = script_file.name
-    if not SCRIPT_NAME_RE.fullmatch(name):
-        raise FtwError(
-            f"脚本名不安全：{name!r}",
-            code=EXIT_SOURCE,
-            hint="脚本名只允许字母、数字、点、下划线与连字符；改名后再 ftflow import --from",
-        )
-    return name
-
-
-def wrap_script(
-    project_dir: Path, script_path: Path | str, script: Path | None = None
-) -> dict[str, Any]:
-    """把已有训练脚本接进工程（US-IMPORT-001）。
-
-    两种调用都支持：
-    - wrap_script(project_dir, script_path)   —— 直接给工程目录
-    - wrap_script(root, name, script_path)    —— 给 workspace 根与工程名
-
-    原脚本一字不改：复制进 train/ 并核对前后哈希；工程内的 train/train.py
-    只是转发器。解析出的模型/数据/超参写进 project.yaml，解析不到就留默认值。
-    """
-    if script is not None:
-        project_dir = Path(project_dir) / "projects" / str(script_path)
-        script_file = Path(script)
-    else:
-        script_file = Path(script_path)
-    if not script_file.is_file():
-        raise FtwError(f"脚本不存在：{script_file}", code=EXIT_SOURCE)
-    # 坏名字在建工程之前就拒绝：不留半个骨架，也不产生语法坏的包装器。
-    _validated_script_name(script_file)
-    before = _sha256_file(script_file)
-    _ensure_skeleton(project_dir)
-    manifest = project_dir / PROJECT_YAML
-    raw = yaml.safe_load(manifest.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        raise FtwError(f"project.yaml 不是映射：{manifest}", code=EXIT_PARSE)
-    detected, missing = parse_script(script_file)
-    _apply_detected(raw, detected, project_dir)
-    errors = validate_mapping(raw)
-    if errors:
-        raise FtwError(
-            f"包装后的 project.yaml 校验失败：{errors[0]}",
-            hint="检查从脚本解析出的字段，或手工改 project.yaml",
-        )
-    _write_yaml_atomic(manifest, raw)
-
-    target = project_dir / "train" / f"original_{script_file.name}"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(script_file, target)
-    after = _sha256_file(script_file)
-    if before != after:
-        raise FtwError("原脚本哈希发生变化，已中止包装", code=EXIT_RUNTIME)
-
-    # 校验已保证名字安全；repr() 是双保险，保证插入的一定是合法 Python 字面量。
-    (project_dir / "train" / "train.py").write_text(
-        WRAPPER_TEMPLATE.replace("__SCRIPT_NAME__", repr(target.name)), encoding="utf-8"
-    )
-    env_names = _env_names(script_file)
-    _write_env_example(project_dir, env_names)
-    meta = {
-        "project": str(project_dir),
-        "script": str(target.relative_to(project_dir)),
-        "origin": str(script_file),
-        "sha256": before,
-        "original_sha256": before,
-        "wrapper": "train/train.py",
-        "env_example": ENV_EXAMPLE,
-        "detected": detected,
-        "not_detected": missing,
-        "env_names": env_names,
-        "wrapped_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-    }
-    (project_dir / WRAPPER_META).write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-    return meta

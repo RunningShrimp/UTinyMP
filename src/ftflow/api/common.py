@@ -86,6 +86,7 @@ CONVERSATION_SORT_FIELDS = ("updated_at", "-updated_at")
 JOB_TERMINAL_EVENTS = ("job.finished", "job.failed", "job.lost")
 
 # Problem Details 的错误分类：type 用稳定 URN 指明错误类别（RFC 9457 §3.1）。
+PROBLEM_MEDIA_TYPE = "application/problem+json"
 PROBLEM_TYPES: dict[int, str] = {
     400: "urn:ftflow:error:bad-request",
     401: "urn:ftflow:error:unauthorized",
@@ -250,7 +251,7 @@ def problem_response(
     )
     if hint:
         body["hint"] = hint
-    return JSONResponse(status_code=status, content=body)
+    return JSONResponse(status_code=status, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def conflict_problem(root: Path, request: Request, exc: IdempotencyConflictError) -> JSONResponse:
@@ -258,7 +259,7 @@ def conflict_problem(root: Path, request: Request, exc: IdempotencyConflictError
     body = problem_body(409, scrub(root, exc.message), request.url.path, code=exc.code)
     if exc.hint:
         body["hint"] = scrub(root, exc.hint)
-    return JSONResponse(status_code=409, content=body)
+    return JSONResponse(status_code=409, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def ftw_problem_response(root: Path, request: Request, exc: FtwError) -> JSONResponse:
@@ -285,7 +286,7 @@ def ftw_problem_response(root: Path, request: Request, exc: FtwError) -> JSONRes
     approval_id = getattr(exc, "approval_id", None)
     if approval_id:
         body["approval_id"] = approval_id
-    return JSONResponse(status_code=status, content=body)
+    return JSONResponse(status_code=status, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def data_problem(root: Path, request: Request, exc: FtwError) -> JSONResponse:
@@ -314,7 +315,7 @@ def target_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
         body = problem_body(404, message, request.url.path, code=code)
         if exc.hint:
             body["hint"] = scrub(root, exc.hint)
-        return JSONResponse(status_code=404, content=body)
+        return JSONResponse(status_code=404, content=body, media_type=PROBLEM_MEDIA_TYPE)
     if code == getattr(remote, "EXIT_ENV_PRECHECK", EXIT_PREFLIGHT):
         message = scrub(root, str(exc))
         body = problem_body(
@@ -322,7 +323,7 @@ def target_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
         )
         if exc.hint:
             body["hint"] = scrub(root, exc.hint)
-        return JSONResponse(status_code=507, content=body)
+        return JSONResponse(status_code=507, content=body, media_type=PROBLEM_MEDIA_TYPE)
     return ftw_problem_response(root, request, exc)
 
 
@@ -330,10 +331,19 @@ def target_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
 
 
 def project_dir(root: Path, name: str) -> Path:
-    """解析工程目录并校验边界：拒绝路径穿越（如 ..）与不存在工程（404）。"""
-    base = (root / "projects").resolve()
+    """解析工程目录并校验边界：拒绝路径穿越（404）、软链逃逸（404/422）与不存在工程（404）。"""
+    if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
+        raise HTTPException(status_code=404, detail=f"工程不存在：{name}")
+    projects_root = root / "projects"
+    assert_no_symlink_chain(projects_root, root)
+    base = projects_root.resolve()
+    candidate = projects_root / name
     target = (base / name).resolve()
-    if not target.is_relative_to(base) or not (target / "project.yaml").is_file():
+    if not target.is_relative_to(base) or target == base:
+        raise HTTPException(status_code=404, detail=f"工程不存在：{name}")
+    assert_no_symlink_chain(candidate, projects_root)
+    assert_no_symlink_chain(target / "project.yaml", target)
+    if not (target / "project.yaml").is_file():
         raise HTTPException(status_code=404, detail=f"工程不存在：{name}")
     return target
 
@@ -609,15 +619,26 @@ def job_metrics_fast(
         metrics["vram_mib"] = peak
     if is_terminal and not job.kind.startswith("train"):
         return _sanitize_metrics(metrics)
+    truncated = False
     log_path = _safe_under(root, root, job.log_path)
     if log_path is not None and log_path.is_file():
-        tail_text, _ = logs.read_tail_text(log_path)
+        tail_text, truncated = logs.read_tail_text(log_path)
         if tail_text:
-            metrics.update(llamafactory.parse_metrics_text(tail_text))
+            parsed = llamafactory.parse_metrics_text(tail_text)
+            if truncated:
+                parsed.pop("steps", None)
+                parsed.pop("epoch_index", None)
+            metrics.update(parsed)
+    if truncated:
+        metrics["metrics_truncated"] = True
     if isinstance(metrics.get("error"), str):
         metrics["error"] = scrub(root, metrics["error"])
     metrics = _sanitize_metrics(metrics)
-    _update_eta(metrics, job, safe_epochs, is_terminal)
+    if not truncated or is_terminal:
+        _update_eta(metrics, job, safe_epochs, is_terminal)
+    else:
+        metrics["elapsed_s"] = round(runner.elapsed_seconds(job.started_at), 1)
+        metrics["eta_s"] = None
     return _sanitize_metrics(metrics)
 
 

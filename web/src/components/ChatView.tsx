@@ -29,8 +29,8 @@ import {
   type ConversationSummary,
 } from "../lib/api";
 import { CHAT_TERMINAL_STATES, openConversationEvents } from "../lib/chat";
-import { shouldReloadCreatedConversation } from "../lib/m1a_fixes";
-import { shouldReopenStream, type DeepLinkSpec } from "../lib/m2c_helpers";
+import { shouldReloadCreatedConversation, shouldReopenStream } from "../lib/domain_ui";
+import type { DeepLinkSpec } from "../lib/validation";
 import {
   ChatContextBar,
   ChatEmbeddedCards,

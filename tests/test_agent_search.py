@@ -229,7 +229,7 @@ def test_deny_license_excluded_and_counted(workspace: Path) -> None:
 
 
 def test_huggingface_layer_is_interface_only(workspace: Path) -> None:
-    """HF 只留接口位：modelscope 检索的清单里带未验证说明，不发起 HF 请求。"""
+    """modelscope 检索的清单仍附带 HuggingFace 提示，且不再误标为未接入。"""
     result = search.search(
         workspace,
         query="x",
@@ -238,6 +238,7 @@ def test_huggingface_layer_is_interface_only(workspace: Path) -> None:
         modelscope_resolver=lambda q, _limit: [],
     )
     assert any("HuggingFace" in note for note in result["notes"])
+    assert all("未接入" not in note for note in result["notes"])
 
 
 # --- 勾选 → collect.yaml（现有收集清单格式） ------------------------------------

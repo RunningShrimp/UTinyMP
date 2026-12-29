@@ -144,18 +144,22 @@ def test_gpu_args_docker_on_linux_and_non_linux() -> None:
 
 def test_normalize_digest_strips_repo_prefix_and_rejects_invalid() -> None:
     full = "a" * 64
+    upper = "A1B2" * 16
     assert container.normalize_digest(f"reg.io/org/img@sha256:{full}\n") == f"sha256:{full}"
-    assert container.normalize_digest("sha256:deadbeef") == "sha256:deadbeef"
-    assert container.normalize_digest("sha256:ABCD") == "sha256:abcd"
+    assert container.normalize_digest(f"sha256:{full}") == f"sha256:{full}"
+    assert container.normalize_digest(f"sha256:{upper}") == f"sha256:{upper.lower()}"
     for invalid in (
         "",
         "   \n",
-        "@sha256:deadbeef",
-        "a@b@sha256:deadbeef",
+        "@sha256:" + full,
+        "a@b@sha256:" + full,
         "repo@md5:1234",
         "sha256:",
+        "sha256:deadbeef",
+        "sha256:ABCD",
         "sha256:nothex",
         "sha256:abc def",
+        f"sha256:{'a' * 63}",
         f"sha256:{'a' * 65}",
     ):
         assert container.normalize_digest(invalid) is None
@@ -178,12 +182,16 @@ def test_image_exists_uses_engine_subcommand(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_image_digest_uses_engine_format_and_normalizes(monkeypatch: pytest.MonkeyPatch) -> None:
+    digest_a = "1" * 64
+    digest_b = "b" * 64
+    digest_f = "f" * 64
     responses = [
-        (0, "sha256:1234abcd\n"),
-        (0, "docker.io/library/ftflow-train@sha256:deadbeef\n"),
-        (0, f"sha256:{'f' * 64}\n"),
+        (0, f"sha256:{digest_a}\n"),
+        (0, f"docker.io/library/ftflow-train@sha256:{digest_b}\n"),
+        (0, f"sha256:{digest_f}\n"),
+        (0, "sha256:deadbeef\n"),
         (0, "not-a-digest\n"),
-        (1, "sha256:deadbeef\n"),
+        (1, f"sha256:{digest_b}\n"),
     ]
     calls: list[list[str]] = []
 
@@ -196,9 +204,10 @@ def test_image_digest_uses_engine_format_and_normalizes(monkeypatch: pytest.Monk
     monkeypatch.setattr(container, "docker", lambda: "/usr/bin/docker")
     monkeypatch.setattr(container.subprocess, "run", fake_run)
 
-    assert container.image_digest("ftflow-runtime:0.1", engine="podman") == "sha256:1234abcd"
-    assert container.image_digest("ftflow-train:0.1", engine="docker") == "sha256:deadbeef"
-    assert container.image_digest("ftflow-train:0.1", engine="docker") == f"sha256:{'f' * 64}"
+    assert container.image_digest("ftflow-runtime:0.1", engine="podman") == f"sha256:{digest_a}"
+    assert container.image_digest("ftflow-train:0.1", engine="docker") == f"sha256:{digest_b}"
+    assert container.image_digest("ftflow-train:0.1", engine="docker") == f"sha256:{digest_f}"
+    assert container.image_digest("ftflow-train:0.1", engine="docker") is None
     assert container.image_digest("ftflow-train:0.1", engine="docker") is None
     assert container.image_digest("ftflow-train:0.1", engine="docker") is None
     assert "{{.Digest}}" in calls[0]

@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Verify lockfile consistency
+        run: uv lock --check
+
+      - name: Run Ruff linter
+        run: uv run ruff check .
+
+      - name: Run mypy type checks
+        run: uv run mypy
+
+      - name: Run architecture fitness check
+        run: bash scripts/fitness_check.sh
+
+      - name: Build wheel and verify bundled assets
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/ftflow-dist
+          uv build --wheel --out-dir /tmp/ftflow-dist
+          uv run python - <<'PY'
+          import pathlib
+          import sys
+          import zipfile
+
+          wheels = list(pathlib.Path("/tmp/ftflow-dist").glob("ftflow-*.whl"))
+          if len(wheels) != 1:
+              sys.exit(f"Expected 1 wheel in /tmp/ftflow-dist, found {len(wheels)}: {wheels}")
+          required = {
+              "ftflow/assets/templates/project/project.yaml",
+              "ftflow/assets/docker/ftflow-runtime.Dockerfile",
+          }
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          missing = sorted(required - names)
+          if missing:
+              sys.exit(f"Wheel {wheels[0].name} missing required assets: {missing}")
+          print(f"Verified bundled assets in {wheels[0].name}: {sorted(required)}")
+          PY
+
+      - name: Run pytest suite
+        run: uv run pytest
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install locked web dependencies
+        run: pnpm -C web install --frozen-lockfile
+
+      - name: Build web console (includes tsc --noEmit)
+        run: pnpm -C web build
+
+      - name: Run web tests
+        run: pnpm -C web test
+
+      - name: Run web hygiene check
+        run: node web/scripts/check_hygiene.mjs

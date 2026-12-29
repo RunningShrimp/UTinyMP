@@ -286,7 +286,11 @@ def test_code_apply_requires_yes(tmp_path: Path) -> None:
                 "yes": False,
                 "idempotency_key": "k1",
             },
-            approval={"status": "approved", "kind": "code"},
+            approval={
+                "status": "approved",
+                "kind": "code",
+                "payload": {"project": "demo", "proposal_id": "code-v1-" + "0" * 16},
+            },
             executors={"root": root},
         )
     assert denied.value.code == EXIT_APPROVAL
@@ -474,3 +478,30 @@ def test_apply_proposal_multi_file_atomic_commit_and_rollback(tmp_path: Path) ->
         check=True,
     ).stdout.strip()
     assert not log_out.startswith("feat: apply（" + second_prop["proposal_id"])
+
+
+def test_code_proposals_rejects_bad_project_slug_and_symlinks(tmp_path: Path) -> None:
+    root, project = make(tmp_path)
+    for bad_name in ("../escape", "BadCase", "a/b", "."):
+        with pytest.raises(FtwError) as slug_err:
+            code_proposals.proposal_dir(root, bad_name)
+        assert slug_err.value.code == EXIT_CONFIG
+        with pytest.raises(FtwError) as req_err:
+            code_proposals._require_project_dir(root, bad_name)
+        assert req_err.value.code == EXIT_CONFIG
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("# secret\n", encoding="utf-8")
+    eval_path = project / "eval.py"
+    eval_path.unlink()
+    eval_path.symlink_to(outside)
+    with pytest.raises(FtwError) as sym_err:
+        code_proposals.propose_code_change(root, "demo", "给 eval.py 加指标", files=["eval.py"])
+    assert sym_err.value.code == EXIT_CONFIG
+
+    sym_proj = root / "projects" / "sym-proj"
+    sym_proj.symlink_to(project)
+    with pytest.raises(FtwError) as proj_err:
+        code_proposals._require_project_dir(root, "sym-proj")
+    assert proj_err.value.code == EXIT_CONFIG
+

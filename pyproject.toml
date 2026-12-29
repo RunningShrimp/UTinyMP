@@ -34,6 +34,10 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/ftflow"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"templates" = "ftflow/assets/templates"
+"docker" = "ftflow/assets/docker"
+
 [tool.uv]
 package = true
 

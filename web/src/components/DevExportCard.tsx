@@ -10,7 +10,8 @@ import {
   type SweepSummary,
   type VerifyProjectResult,
 } from "../lib/api";
-import { sanitizeLocalCliArg, verifyCheckLabel } from "../lib/m1e_helpers";
+import { verifyCheckLabel } from "../lib/domain_ui";
+import { sanitizeLocalCliArg } from "../lib/validation";
 import {
   CheckCircleIcon,
   CopyIcon,

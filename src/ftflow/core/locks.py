@@ -8,21 +8,56 @@
 
 from __future__ import annotations
 
-import fcntl
+import errno
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ftflow.core.errors import FtwError
+from ftflow.core.errors import EXIT_CONCURRENT, EXIT_CONFIG, EXIT_RUNTIME, FtwError
+from ftflow.core.platform_ops import lock_fd
 
 LOCK_DIR = "state/locks"
-CONCURRENT_EXIT = 17
+CONCURRENT_EXIT = EXIT_CONCURRENT
+SHARED_PREFIX = "shared:"
+
+
+def _validate_resource(resource: str) -> tuple[str, bool]:
+    """解析可选 shared: 前缀并拒绝路径分隔符、..、空名与空字节。"""
+    is_shared = resource.startswith(SHARED_PREFIX)
+    canonical = resource[len(SHARED_PREFIX) :] if is_shared else resource
+    if (
+        not canonical
+        or canonical in (".", "..")
+        or "/" in canonical
+        or "\\" in canonical
+        or ".." in canonical
+        or "\x00" in canonical
+    ):
+        raise FtwError(
+            f"非法的锁资源名：{resource!r}",
+            code=EXIT_CONFIG,
+            hint="锁资源名不能包含路径分隔符、.. 或空字节",
+        )
+    return canonical, is_shared
+
+
+def _normalize_resources(resources: tuple[str, ...]) -> tuple[tuple[str, bool], ...]:
+    """去重并按规范名排序（同一资源同时请求独占与共享时保留独占）。"""
+    modes: dict[str, bool] = {}
+    for resource in resources:
+        canonical, is_shared = _validate_resource(resource)
+        if canonical in modes:
+            modes[canonical] = modes[canonical] and is_shared
+        else:
+            modes[canonical] = is_shared
+    return tuple(sorted(modes.items(), key=lambda item: item[0]))
 
 
 def lock_path(root: Path, resource: str) -> Path:
-    return root / LOCK_DIR / f"{resource}.lock"
+    canonical, _ = _validate_resource(resource)
+    return root / LOCK_DIR / f"{canonical}.lock"
 
 
 @dataclass
@@ -34,21 +69,55 @@ class ResourceLock:
     _fds: list[int] = field(default_factory=list)
 
     def acquire(self) -> ResourceLock:
+        normalized = _normalize_resources(self.resources)
         base = self.root / LOCK_DIR
-        base.mkdir(parents=True, exist_ok=True)
-        for resource in self.resources:
-            handle = os.open(lock_path(self.root, resource), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise FtwError(
+                f"创建锁目录失败：{exc}",
+                code=EXIT_RUNTIME,
+                hint="检查 state/locks 目录权限与磁盘空间",
+            ) from exc
+        for canonical, is_shared in normalized:
+            self._acquire_one(base / f"{canonical}.lock", canonical, is_shared)
+        return self
+
+    def _close_quietly(self, handle: int | None) -> None:
+        if handle is not None:
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
                 os.close(handle)
+            except OSError:
+                pass
+
+    def _acquire_one(self, path: Path, canonical: str, is_shared: bool) -> None:
+        handle: int | None = None
+        try:
+            handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+            lock_fd(handle, shared=is_shared)
+        except BlockingIOError as exc:
+            self._close_quietly(handle)
+            self.release()
+            raise FtwError(
+                f"资源被占用：{canonical}",
+                code=EXIT_CONCURRENT,
+                hint="同工程或同一 GPU 上已有任务在跑，先 stop 它或等它结束",
+            ) from exc
+        except OSError as exc:
+            self._close_quietly(handle)
+            self.release()
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 raise FtwError(
-                    f"资源被占用：{resource}",
-                    code=CONCURRENT_EXIT,
+                    f"资源被占用：{canonical}",
+                    code=EXIT_CONCURRENT,
                     hint="同工程或同一 GPU 上已有任务在跑，先 stop 它或等它结束",
                 ) from exc
-            self._fds.append(handle)
-        return self
+            raise FtwError(
+                f"获取资源锁失败：{canonical}（{exc}）",
+                code=EXIT_RUNTIME,
+                hint="检查 state/locks 目录权限、磁盘空间或文件系统是否支持 flock",
+            ) from exc
+        self._fds.append(handle)
 
     def fds(self) -> tuple[int, ...]:
         """已持有的 fd；交给子进程继承，锁随子进程存活而保持。"""

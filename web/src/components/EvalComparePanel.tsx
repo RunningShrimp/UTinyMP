@@ -18,7 +18,8 @@ import {
   type EvalJudgePlan,
   type Job,
 } from "../lib/api";
-import { formatJudgeScore, metricDirectionMeta } from "../lib/m1e_helpers";
+import { metricDirectionMeta } from "../lib/domain_ui";
+import { formatJudgeScore } from "../lib/format";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,

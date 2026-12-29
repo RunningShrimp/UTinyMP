@@ -31,7 +31,7 @@ import {
   type LeakageReport,
   type Reports,
 } from "../lib/api";
-import { readinessBadge, templateFormats } from "../lib/m1c_helpers";
+import { readinessBadge, templateFormats } from "../lib/domain_ui";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import {
   AlertTriangleIcon,

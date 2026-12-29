@@ -21,6 +21,40 @@ SECRET_KEY = "sk-judge-secret-key-987654321"
 ANTHROPIC_KEY = "sk-ant-secret-key-1122334455"
 
 
+@pytest.fixture(autouse=True)
+def _stub_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """离线测试默认把占位域名解析到公开示例 IP，避免依赖外网或弱化 SSRF 校验。"""
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+
+
+_REAL_HTTPX_CLIENT = httpx.Client
+
+
+def _mock_httpx_client(
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Any,
+    *,
+    seen_streams: list[dict[str, Any]] | None = None,
+) -> None:
+    class _MockClient(_REAL_HTTPX_CLIENT):  # type: ignore[misc]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["transport"] = httpx.MockTransport(handler)
+            super().__init__(*args, **kwargs)
+
+        def stream(self, method: str, url: Any, **kwargs: Any) -> Any:
+            if seen_streams is not None:
+                seen_streams.append({"method": method, "url": str(url), **kwargs})
+            return super().stream(method, url, **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", _MockClient)
+
+
 def _make_workspace(tmp_path: Path) -> tuple[Path, Path]:
     init_workspace(tmp_path, "ws")
     proj_dir = new_project(tmp_path, "demo", "客服售后", None)
@@ -266,8 +300,14 @@ def test_eval_judge_openai_blind_partial_audit_replay_and_secret_scrub(
 
     calls: list[dict[str, Any]] = []
 
-    def _stub_post(url: str, **kwargs: Any) -> httpx.Response:
-        calls.append({"url": url, **kwargs})
+    def _stub_handler(request: httpx.Request) -> httpx.Response:
+        calls.append(
+            {
+                "url": str(request.url),
+                "headers": dict(request.headers),
+                "json": json.loads(request.content.decode("utf-8")),
+            }
+        )
         idx = len(calls)
         if idx == 1:
             return _openai_resp('{"winner": "A", "score_a": 5, "score_b": 2, "reason": "更好"}')
@@ -276,7 +316,8 @@ def test_eval_judge_openai_blind_partial_audit_replay_and_secret_scrub(
             return _openai_resp(f'{{"winner": "Z", "reason": "leak {SECRET_KEY}"}}')
         return _openai_resp(f"bad gateway {SECRET_KEY}", status_code=500)
 
-    monkeypatch.setattr(httpx, "post", _stub_post)
+    seen_streams: list[dict[str, Any]] = []
+    _mock_httpx_client(monkeypatch, _stub_handler, seen_streams=seen_streams)
     client = TestClient(create_app(root))
     resp = client.post(
         "/api/projects/demo/eval/judge",
@@ -294,10 +335,10 @@ def test_eval_judge_openai_blind_partial_audit_replay_and_secret_scrub(
 
     # 验证 follow_redirects=False、Authorization 与数据边界防注入
     assert len(calls) == 3
-    for call in calls:
+    for call, stream_kw in zip(calls, seen_streams, strict=True):
         assert call["url"] == "https://judge.example.com/v1/chat/completions"
-        assert call["follow_redirects"] is False
-        assert call["headers"]["Authorization"] == f"Bearer {SECRET_KEY}"
+        assert stream_kw["follow_redirects"] is False
+        assert call["headers"]["authorization"] == f"Bearer {SECRET_KEY}"
         user_msg = call["json"]["messages"][1]["content"]
         assert "<candidate_a>" in user_msg and "</candidate_a>" in user_msg
         assert "<candidate_b>" in user_msg and "</candidate_b>" in user_msg
@@ -365,22 +406,45 @@ def test_eval_judge_anthropic_empty_key_and_all_fail_502(
     """Anthropic 协议、空 api_key 省略鉴权头（本机 Ollama/vLLM）以及全部失败返 502。"""
     root, proj_dir = _make_workspace(tmp_path)
     _write_evaluation(proj_dir, _sample_evaluation(2))
+    # 1) Anthropic 云端空 key -> 省略鉴权头；直接落盘以验证运行时 SSRF 拦截回环地址。
+    settings_path = root / "state" / "settings.json"
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    settings_path.write_text(
+        json.dumps(
+            {
+                "eval_judge": {
+                    "provider": "anthropic",
+                    "base_url": "http://127.0.0.1:11434",
+                    "model": "qwen2.5",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = TestClient(create_app(root))
+    blocked_loop = client.post(
+        "/api/projects/demo/eval/judge",
+        json={"dry_run": False, "confirm": True, "max_samples": 1, "blind": False},
+        headers={"Idempotency-Key": "judge-ant-loop-blocked"},
+    )
+    assert blocked_loop.status_code == 422
+    assert blocked_loop.json()["code"] == EXIT_CONFIG
+
     _configure_judge(
         root,
         provider="anthropic",
-        base_url="http://127.0.0.1:11434",
-        model="qwen2.5",
+        base_url="https://anth.example.com",
+        model="claude-test",
         api_key="",
     )
-
     calls: list[dict[str, Any]] = []
+    seen_streams: list[dict[str, Any]] = []
 
-    def _ok_anthropic(url: str, **kwargs: Any) -> httpx.Response:
-        calls.append({"url": url, **kwargs})
+    def _ok_anthropic(request: httpx.Request) -> httpx.Response:
+        calls.append({"url": str(request.url), "headers": dict(request.headers)})
         return _anthropic_resp('{"winner": "tie", "score_a": 4, "score_b": 4, "reason": "一致"}')
 
-    monkeypatch.setattr(httpx, "post", _ok_anthropic)
-    client = TestClient(create_app(root))
+    _mock_httpx_client(monkeypatch, _ok_anthropic, seen_streams=seen_streams)
     resp = client.post(
         "/api/projects/demo/eval/judge",
         json={"dry_run": False, "confirm": True, "max_samples": 1, "blind": False},
@@ -388,18 +452,39 @@ def test_eval_judge_anthropic_empty_key_and_all_fail_502(
     )
     assert resp.status_code == 200
     assert resp.json()["status"] == "succeeded"
-    assert calls[0]["url"] == "http://127.0.0.1:11434/v1/messages"
-    assert calls[0]["follow_redirects"] is False
+    assert calls[0]["url"] == "https://anth.example.com/v1/messages"
+    assert seen_streams[0]["follow_redirects"] is False
     assert "x-api-key" not in calls[0]["headers"]
-    assert "Authorization" not in calls[0]["headers"]
+    assert "authorization" not in calls[0]["headers"]
+
+    # 2) 本地 Ollama 回环空 key -> 放行且省略鉴权头。
+    _configure_judge(
+        root,
+        provider="ollama",
+        base_url="http://127.0.0.1:11434/v1",
+        model="qwen2.5",
+        api_key="",
+    )
+    _mock_httpx_client(
+        monkeypatch,
+        lambda _req: _openai_resp(
+            '{"winner": "tie", "score_a": 4, "score_b": 4, "reason": "一致"}'
+        ),
+    )
+    local_ok = client.post(
+        "/api/projects/demo/eval/judge",
+        json={"dry_run": False, "confirm": True, "max_samples": 1, "blind": False},
+        headers={"Idempotency-Key": "judge-ollama-ok"},
+    )
+    assert local_ok.status_code == 200
 
     # 全部样本失败 -> 落盘 status="failed" 且返回 502 Problem Details
     _configure_judge(root, provider="anthropic", api_key=ANTHROPIC_KEY)
 
-    def _fail_anthropic(url: str, **kwargs: Any) -> httpx.Response:
+    def _fail_anthropic(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError(f"boom {ANTHROPIC_KEY}")
 
-    monkeypatch.setattr(httpx, "post", _fail_anthropic)
+    _mock_httpx_client(monkeypatch, _fail_anthropic)
     failed = client.post(
         "/api/projects/demo/eval/judge",
         json={"dry_run": False, "confirm": True, "max_samples": 2, "blind": False},
@@ -764,11 +849,11 @@ def test_eval_judge_audit_symlink_precheck_blocks_before_llm(
     _configure_judge(root)
     called: list[str] = []
 
-    def _fail_post(url: str, **kwargs: Any) -> httpx.Response:
-        called.append(url)
+    def _fail_handler(request: httpx.Request) -> httpx.Response:
+        called.append(str(request.url))
         raise AssertionError("must not call LLM when audit path is symlinked")
 
-    monkeypatch.setattr(httpx, "post", _fail_post)
+    _mock_httpx_client(monkeypatch, _fail_handler)
     client = TestClient(create_app(root))
 
     outside_file = tmp_path / "outside.jsonl"
@@ -872,10 +957,9 @@ def test_eval_judge_handles_400_digit_score_overflow_without_500(
     _write_evaluation(proj_dir, _sample_evaluation(1))
     _configure_judge(root)
     huge_int = "9" * 400
-    monkeypatch.setattr(
-        httpx,
-        "post",
-        lambda *a, **kw: _openai_resp(
+    _mock_httpx_client(
+        monkeypatch,
+        lambda _req: _openai_resp(
             f'{{"winner":"A","score_a":{huge_int},"score_b":3,"reason":"overflow"}}'
         ),
     )
@@ -914,12 +998,12 @@ def test_eval_judge_stray_ftflow_yaml_does_not_bypass_audit_symlink_check(
 
     http_calls = 0
 
-    def _fail_post(*args: Any, **kwargs: Any) -> httpx.Response:
+    def _fail_handler(request: httpx.Request) -> httpx.Response:
         nonlocal http_calls
         http_calls += 1
         raise AssertionError("must not call LLM when workspace audit path is symlinked")
 
-    monkeypatch.setattr(httpx, "post", _fail_post)
+    _mock_httpx_client(monkeypatch, _fail_handler)
     client = TestClient(create_app(root))
     resp = client.post(
         "/api/projects/demo/eval/judge",
@@ -929,3 +1013,25 @@ def test_eval_judge_stray_ftflow_yaml_does_not_bypass_audit_symlink_check(
     assert resp.status_code == 422
     assert resp.json()["code"] == EXIT_CONFIG
     assert http_calls == 0
+
+
+def test_merged_render_report_matches_contract(tmp_path: Path) -> None:
+    """core/report.py 合并进 eval_report.py 后保持行数上限、n/a 与低样本提示。"""
+    _, proj_dir = _make_workspace(tmp_path)
+    with pytest.raises(eval_report.FtwError):
+        eval_report.render_report(proj_dir)
+
+    _write_evaluation(proj_dir, _sample_evaluation(3))
+    md = eval_report.render_report(proj_dir)
+    assert "# 评测报告：demo" in md
+    assert len(md.splitlines()) <= eval_report.MAX_LINES
+    assert "不具统计意义" in md
+    assert "失败样例" in md
+
+    _write_evaluation(
+        proj_dir,
+        {"rows": 35, "base": {"loss": None, "ppl": None, "char_f1": None, "samples": []}},
+    )
+    base_only = eval_report.render_report(proj_dir)
+    assert "n/a" in base_only
+    assert "不具统计意义" not in base_only

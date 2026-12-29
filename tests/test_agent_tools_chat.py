@@ -191,12 +191,17 @@ def test_ext04_train_stop_rejects_brief_and_plain_deploy_cards() -> None:
         {"status": "approved", "kind": "deploy"},
         {"status": "approved", "kind": "deploy", "payload": {"project": "demo"}},
         {"status": "pending", "kind": "deploy", "payload": {"action": "stop"}},
+        {"status": "approved", "kind": "deploy", "payload": {"action": "stop", "job_id": JOB_ID}},
     ):
         with pytest.raises(FtwError) as caught:
             run_tool(TOOL_TRAIN_STOP, dict(stop_params), approval=bad_card)
         assert caught.value.code == EXIT_APPROVAL
     # 合法停止卡通过审批门到达 handler（缺 root 时按配置错返回而非码 6）
-    valid_stop_card = {"status": "approved", "kind": "deploy", "payload": {"action": "stop"}}
+    valid_stop_card = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {"action": "stop", "job_id": JOB_ID, "project": "demo"},
+    }
     with pytest.raises(FtwError) as reached:
         run_tool(TOOL_TRAIN_STOP, dict(stop_params), approval=valid_stop_card)
     assert reached.value.code != EXIT_APPROVAL
@@ -218,7 +223,11 @@ def test_ext10_code_propose_preserves_awaiting_edit_and_status(
 
 def test_req_m1_005_l3_approved_reaches_handler() -> None:
     """approved 卡片放行档位门禁后落到真 handler（T-M1-12）；缺 root 时显式失败。"""
-    approved_deploy = {"status": "approved", "kind": "deploy"}
+    approved_deploy = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {"project": "demo", "target": "local"},
+    }
     with pytest.raises(FtwError) as reached:
         run_tool(TOOL_TRAIN_DEPLOY, dict(DEPLOY_PARAMS), approval=approved_deploy)
     assert reached.value.code != EXIT_APPROVAL
@@ -1612,3 +1621,282 @@ def test_runtime_plan_scrubs_nested_tuples_and_skips_options_with_exec_fn(
     )
     assert remote_res["target"] == "gpu1"
     assert str(workspace) not in repr(remote_res)
+
+
+def test_wave1_approval_bindings_for_all_l3_and_collect_tools(
+    workspace: Path, demo: Path
+) -> None:
+    from ftflow.agent.tools import TOOL_CODE_APPLY, TOOL_DATA_APPLY, TOOL_DATA_COLLECT
+
+    # train.deploy：缺 key / None / 空串 / 不符均拒
+    for bad_payload in (
+        {},
+        {"action": "train", "project": "demo"},
+        {"action": "train", "target": "local"},
+        {"action": "train", "project": None, "target": "local"},
+        {"action": "train", "project": "", "target": "local"},
+        {"action": "train", "project": "other", "target": "local"},
+        {"action": "train", "project": "demo", "target": None},
+        {"action": "train", "project": "demo", "target": ""},
+        {"action": "train", "project": "demo", "target": "gpu198"},
+    ):
+        with pytest.raises(FtwError) as caught:
+            run_tool(
+                TOOL_TRAIN_DEPLOY,
+                {"project": "demo", "target": "local", "idempotency_key": "td-bind"},
+                approval={"status": "approved", "kind": "deploy", "payload": bad_payload},
+            )
+        assert caught.value.code == EXIT_APPROVAL
+
+    # code.generate：带 project 时须匹配
+    with pytest.raises(FtwError) as cg_err:
+        run_tool(
+            TOOL_CODE_GENERATE,
+            {"project": "demo", "spec": _mapping(), "idempotency_key": "cg-bind"},
+            approval={"status": "approved", "kind": "brief", "payload": {"project": "other"}},
+        )
+    assert cg_err.value.code == EXIT_APPROVAL
+
+    # train.stop：job_id 与 project 均必填且匹配
+    _fabricate_job(workspace, "demo", None, ["running"])
+    for bad_stop in (
+        {"action": "stop"},
+        {"action": "stop", "job_id": JOB_ID},
+        {"action": "stop", "job_id": "other-job", "project": "demo"},
+        {"action": "stop", "job_id": None, "project": "demo"},
+        {"action": "stop", "job_id": JOB_ID, "project": "other"},
+        {"action": "stop", "job_id": JOB_ID, "project": ""},
+    ):
+        with pytest.raises(FtwError) as stop_err:
+            run_tool(
+                TOOL_TRAIN_STOP,
+                {"job_id": JOB_ID, "idempotency_key": "ts-bind"},
+                approval={"status": "approved", "kind": "deploy", "payload": bad_stop},
+                executors={"root": workspace},
+            )
+        assert stop_err.value.code == EXIT_APPROVAL
+
+    # code.apply 与 data.apply：project 与 proposal_id 均必填且匹配
+    prop_id = "code-v1-" + "a" * 16
+    for bad_code in (
+        {},
+        {"project": "demo"},
+        {"proposal_id": prop_id},
+        {"project": "other", "proposal_id": prop_id},
+        {"project": "demo", "proposal_id": "code-v1-" + "b" * 16},
+        {"project": None, "proposal_id": prop_id},
+    ):
+        with pytest.raises(FtwError) as code_err:
+            run_tool(
+                TOOL_CODE_APPLY,
+                {
+                    "project": "demo",
+                    "proposal_id": prop_id,
+                    "yes": True,
+                    "idempotency_key": "ca-bind",
+                },
+                approval={"status": "approved", "kind": "code", "payload": bad_code},
+            )
+        assert code_err.value.code == EXIT_APPROVAL
+
+    for bad_split in (
+        {},
+        {"project": "demo"},
+        {"proposal_id": "split-v1.yaml"},
+        {"project": "other", "proposal_id": "split-v1.yaml"},
+        {"project": "demo", "proposal_id": "split-v2.yaml"},
+        {"project": "demo", "proposal_id": ""},
+    ):
+        with pytest.raises(FtwError) as split_err:
+            run_tool(
+                TOOL_DATA_APPLY,
+                {
+                    "project": "demo",
+                    "proposal_id": "split-v1.yaml",
+                    "yes": True,
+                    "idempotency_key": "da-bind",
+                },
+                approval={"status": "approved", "kind": "split", "payload": bad_split},
+            )
+        assert split_err.value.code == EXIT_APPROVAL
+
+    # data.collect：带 project/manifest_ref 的审批卡不符时退 6
+    manifest = demo / "datasets" / "source" / "collect.yaml"
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    seed = demo / "datasets" / "seed" / "paid.jsonl"
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.write_text('{"a": 1}\n', encoding="utf-8")
+    manifest.write_text(
+        yaml.safe_dump(
+            {
+                "sources": [
+                    {
+                        "id": "paid",
+                        "type": "local",
+                        "path": "datasets/seed/paid.jsonl",
+                        "paid": True,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    for bad_collect in (
+        {},
+        {"project": "demo"},
+        {"manifest_ref": "datasets/source/collect.yaml"},
+        {"project": "other", "manifest_ref": "datasets/source/collect.yaml"},
+        {"project": "demo", "manifest_ref": "datasets/source/other.yaml"},
+    ):
+        with pytest.raises(FtwError) as col_err:
+            run_tool(
+                TOOL_DATA_COLLECT,
+                {
+                    "project": "demo",
+                    "manifest_ref": "datasets/source/collect.yaml",
+                    "idempotency_key": "dc-bind",
+                },
+                approval={"status": "approved", "kind": "collect", "payload": bad_collect},
+                executors={"root": workspace},
+            )
+        assert col_err.value.code == EXIT_APPROVAL
+
+
+def test_wave1_manifest_ref_and_job_logs_path_containment(
+    workspace: Path, demo: Path, tmp_path: Path
+) -> None:
+    from ftflow.agent.tools import TOOL_DATA_COLLECT
+
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("sources: []\n", encoding="utf-8")
+    sym_manifest = demo / "datasets" / "source" / "sym.yaml"
+    sym_manifest.parent.mkdir(parents=True, exist_ok=True)
+    sym_manifest.symlink_to(outside)
+
+    for bad_ref in ("/etc/passwd", str(outside), "../../ftflow.yaml", "datasets/source/sym.yaml"):
+        with pytest.raises(FtwError) as col_err:
+            run_tool(
+                TOOL_DATA_COLLECT,
+                {"project": "demo", "manifest_ref": bad_ref, "idempotency_key": "dc-path"},
+                executors={"root": workspace},
+            )
+        assert col_err.value.code == EXIT_CONFIG
+
+    # job.logs 拒绝越界/绝对/软链路径，保留 state/logs 与 runs 合法路径
+    secret = tmp_path / "host-secret.log"
+    secret.write_text("secret\n", encoding="utf-8")
+    sym_log = workspace / "state" / "logs" / "sym.log"
+    sym_log.parent.mkdir(parents=True, exist_ok=True)
+    sym_log.symlink_to(secret)
+    for idx, bad_log in enumerate(
+        (str(secret), "../../etc/passwd", "state/logs/../../ftflow.yaml", "state/logs/sym.log")
+    ):
+        jid = f"job-20261113-100000-b{idx:02d}x"
+        jobs.create_job(workspace, jid, "demo", "train", "echo", bad_log)
+        with pytest.raises(FtwError) as log_err:
+            run_tool(TOOL_JOB_LOGS, {"job_id": jid}, executors={"root": workspace})
+        assert log_err.value.code == EXIT_CONFIG
+
+    ok_log = workspace / "state" / "logs" / "ok.log"
+    ok_log.write_text("all good\n", encoding="utf-8")
+    ok_jid = "job-20261113-100000-ok01"
+    jobs.create_job(workspace, ok_jid, "demo", "train", "echo", "state/logs/ok.log")
+    res = run_tool(TOOL_JOB_LOGS, {"job_id": ok_jid}, executors={"root": workspace})
+    assert res["text"] == "all good\n"
+
+
+def test_wave1_idempotency_released_on_unexpected_exception(
+    workspace: Path, demo: Path, fake_engine: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.agent import apply as apply_module
+    from ftflow.agent import code_proposals as cp_module
+    from ftflow.agent.tools import (
+        EXEC_STOP_JOB,
+        TOOL_CODE_APPLY,
+        TOOL_DATA_APPLY,
+    )
+
+    # train.deploy
+    monkeypatch.setenv("FTFLOW_LLAMAFACTORY", str(fake_engine))
+
+    def _boom_start(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("boom-start")
+
+    with pytest.raises(RuntimeError, match="boom-start"):
+        run_tool(
+            TOOL_TRAIN_DEPLOY,
+            {"project": "demo", "target": "local", "idempotency_key": "rel-td"},
+            approval={
+                "status": "approved",
+                "kind": "deploy",
+                "payload": {"project": "demo", "target": "local"},
+            },
+            executors={"root": workspace, EXEC_START_DETACHED: _boom_start},
+        )
+    assert jobs.idempotency_lookup(workspace, "deploy:demo:local", "rel-td") == (False, None)
+
+    # train.stop
+    _fabricate_job(workspace, "demo", None, ["line"])
+
+    def _boom_stop(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("boom-stop")
+
+    with pytest.raises(RuntimeError, match="boom-stop"):
+        run_tool(
+            TOOL_TRAIN_STOP,
+            {"job_id": JOB_ID, "idempotency_key": "rel-ts"},
+            approval={
+                "status": "approved",
+                "kind": "deploy",
+                "payload": {"action": "stop", "job_id": JOB_ID, "project": "demo"},
+            },
+            executors={"root": workspace, EXEC_STOP_JOB: _boom_stop},
+        )
+    assert jobs.idempotency_lookup(workspace, f"stop:{JOB_ID}", "rel-ts") == (False, None)
+
+    # code.apply
+    prop_id = "code-v1-" + "c" * 16
+
+    def _boom_code(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("boom-code")
+
+    monkeypatch.setattr(cp_module, "apply_proposal", _boom_code)
+    with pytest.raises(RuntimeError, match="boom-code"):
+        run_tool(
+            TOOL_CODE_APPLY,
+            {"project": "demo", "proposal_id": prop_id, "yes": True, "idempotency_key": "rel-ca"},
+            approval={
+                "status": "approved",
+                "kind": "code",
+                "payload": {"project": "demo", "proposal_id": prop_id},
+            },
+            executors={"root": workspace},
+        )
+    assert jobs.idempotency_lookup(workspace, f"apply_code:demo:{prop_id}", "rel-ca") == (
+        False,
+        None,
+    )
+
+    # data.apply
+    def _boom_data(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("boom-data")
+
+    monkeypatch.setattr(apply_module, "plan_apply", _boom_data)
+    with pytest.raises(RuntimeError, match="boom-data"):
+        run_tool(
+            TOOL_DATA_APPLY,
+            {
+                "project": "demo",
+                "proposal_id": "split-v1.yaml",
+                "yes": True,
+                "idempotency_key": "rel-da",
+            },
+            approval={
+                "status": "approved",
+                "kind": "split",
+                "payload": {"project": "demo", "proposal_id": "split-v1.yaml"},
+            },
+            executors={"root": workspace},
+        )
+    assert jobs.idempotency_lookup(workspace, "apply:demo:split-v1.yaml", "rel-da") == (False, None)
+

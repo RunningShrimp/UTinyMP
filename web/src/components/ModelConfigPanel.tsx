@@ -19,18 +19,15 @@ import {
   type SchedulerKind,
   type TrainingStep,
 } from "../lib/api";
+import { PRESET_NOTE, presetLabel, presetMeta } from "../lib/domain_ui";
+import { formatEtaMinutes, formatHeadroom } from "../lib/format";
 import {
   ALLOWED_METHODS,
   ALLOWED_MODEL_SOURCES,
   ALLOWED_PRECISIONS,
   ALLOWED_SCHEDULERS,
-  PRESET_NOTE,
-  formatEtaMinutes,
-  formatHeadroom,
-  presetLabel,
-  presetMeta,
   validateConfigDraft,
-} from "../lib/m1c_helpers";
+} from "../lib/validation";
 import { DriftConflictModal } from "./DriftConflictModal";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import { ModelCatalogModal, type ModelCatalogSelection } from "./ModelCatalogModal";

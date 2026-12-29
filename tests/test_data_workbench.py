@@ -435,3 +435,72 @@ def test_profile_failure_is_non_fatal_and_unicode_errors_map_to_parse(
         )
     assert caught_utf8.value.code == EXIT_PARSE
 
+
+def test_auto_dedupe_rebuild_preserves_test_jsonl_and_clears_overlap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2：auto_dedupe_project(rebuild=True) 必须逐字节保留 test.jsonl 并剔除 train/valid 重叠。"""
+    test_prompt = "商品出现质量问题怎么申请七天无理由退货退款？"
+    raw_rows = [
+        _chat_row(test_prompt, "旧回答"),
+        _chat_row(test_prompt, "测试集对应回答"),
+        *[
+            _chat_row(f"独立的客服售后咨询编号 {100 + i}，请说明办理流程与时效要求")
+            for i in range(10)
+        ],
+    ]
+    root, project_dir = _setup_project(tmp_path, raw_rows)
+    test_path = project_dir / "datasets" / "validated" / "test.jsonl"
+    test_path.parent.mkdir(parents=True, exist_ok=True)
+    # 故意保留非 sort_keys 格式与额外空白，验证逐字节恢复而非重序列化。
+    frozen_bytes = (
+        json.dumps(
+            {
+                "messages": [
+                    {"role": "user", "content": test_prompt},
+                    {"role": "assistant", "content": "冻结测试标准答案"},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        + "  \n"
+    ).encode("utf-8")
+    test_path.write_bytes(frozen_bytes)
+    sha_before = hashlib.sha256(frozen_bytes).hexdigest()
+
+    result = data_workbench.auto_dedupe_project(
+        root, "demo", options=data_workbench.MutationOptions(confirm=True, rebuild=True)
+    )
+    assert result["ok"] is True
+    assert result["rebuilt"] is True
+    assert result["removed_count"] == 1
+    assert hashlib.sha256(test_path.read_bytes()).hexdigest() == sha_before
+    assert result["leakage"]["ok"] is True
+    assert result["leakage"]["overlaps"] == []
+
+    leakage_disk = json.loads(
+        (project_dir / "reports" / "leakage.json").read_text(encoding="utf-8")
+    )
+    assert leakage_disk["ok"] is True
+
+    dq = json.loads((project_dir / "reports" / "data_quality.json").read_text(encoding="utf-8"))
+    for split_name in ("train", "valid", "test"):
+        data = (project_dir / "datasets" / "validated" / f"{split_name}.jsonl").read_bytes()
+        assert dq["splits"][split_name] == sum(1 for ln in data.splitlines() if ln.strip())
+        assert dq["hashes"][split_name] == hashlib.sha256(data).hexdigest()[:16]
+
+    # 即使阶段 2 重建中途改写了 test.jsonl 后失败，finally 也必须逐字节恢复。
+    raw2_rows = [_chat_row(test_prompt, "重复1"), *raw_rows]
+    _write_jsonl(project_dir / "datasets" / "source" / "raw.jsonl", raw2_rows)
+
+    def mutating_fail_rebuild(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        test_path.write_bytes(b'{"tampered": true}\n')
+        return {"rebuilt": False, "rebuild_error": {"code": 9, "message": "boom"}, "leakage": None}
+
+    monkeypatch.setattr(data_workbench, "_run_phase2_rebuild", mutating_fail_rebuild)
+    res_fail = data_workbench.auto_dedupe_project(
+        root, "demo", options=data_workbench.MutationOptions(confirm=True, rebuild=True)
+    )
+    assert res_fail["rebuilt"] is False
+    assert hashlib.sha256(test_path.read_bytes()).hexdigest() == sha_before
+

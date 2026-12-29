@@ -16,10 +16,8 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ftflow.core.errors import FtwError
-
-# PRD §10.4：8 = 导出失败。源工程不在、目标目录已占用都归这一类。
-EXIT_EXPORT = 8
+from ftflow.core.errors import EXIT_EXPORT, FtwError
+from ftflow.core.paths import assert_no_symlink_chain
 
 # 不进包的一级目录：数据、产物、运行记录、缓存与轨迹。
 EXCLUDED_DIRS = (
@@ -76,9 +74,25 @@ def _excluded(rel: Path) -> bool:
     return is_excluded(rel)
 
 
+def _reject_symlink(path: Path, project_dir: Path, rel: Path) -> None:
+    if path.is_symlink():
+        raise FtwError(f"导出拒绝符号链接：{rel.as_posix()}", code=EXIT_EXPORT)
+    try:
+        assert_no_symlink_chain(path, project_dir)
+    except FtwError as exc:
+        raise FtwError(exc.message, code=EXIT_EXPORT, hint=exc.hint) from exc
+
+
 def export_project(project_dir: Path, target: Path) -> ExportResult:
-    """把工程拷到 target；target 已存在且非空则拒绝，不覆盖。"""
-    if not (project_dir / "project.yaml").is_file():
+    """把工程拷到 target；target 已存在且非空或遇符号链接则拒绝，不覆盖。"""
+    if project_dir.is_symlink():
+        raise FtwError(f"导出拒绝符号链接工程目录：{project_dir}", code=EXIT_EXPORT)
+    if target.is_symlink():
+        raise FtwError(f"导出拒绝符号链接目标目录：{target}", code=EXIT_EXPORT)
+    manifest = project_dir / "project.yaml"
+    if manifest.is_symlink():
+        raise FtwError("导出拒绝符号链接：project.yaml", code=EXIT_EXPORT)
+    if not manifest.is_file():
         raise FtwError(
             f"不是生成的工程：{project_dir}",
             code=EXIT_EXPORT,
@@ -91,19 +105,24 @@ def export_project(project_dir: Path, target: Path) -> ExportResult:
             hint="换一个目标目录，或先清空它",
         )
 
-    included: list[str] = []
+    to_copy: list[tuple[Path, Path]] = []
     skipped: list[str] = []
-    target.mkdir(parents=True, exist_ok=True)
     for path in sorted(project_dir.rglob("*")):
         rel = path.relative_to(project_dir)
-        if not path.is_file():
-            continue
         if is_excluded(rel):
-            skipped.append(str(rel))
+            if path.is_file():
+                skipped.append(str(rel))
             continue
+        _reject_symlink(path, project_dir, rel)
+        if path.is_file():
+            to_copy.append((path, rel))
+
+    included: list[str] = []
+    target.mkdir(parents=True, exist_ok=True)
+    for path, rel in to_copy:
         dest = target / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, dest)
+        shutil.copy2(path, dest, follow_symlinks=False)
         included.append(str(rel))
 
     return ExportResult(

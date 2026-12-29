@@ -194,3 +194,45 @@ def test_req_m1_004_revise_with_full_slots_reissues_card(workspace: Path) -> Non
     )
     assert "loss < 1.5" in loaded["goal"]
     assert conversation.brief == loaded
+
+
+def test_wave1_briefing_question_does_not_self_approve(workspace: Path) -> None:
+    cid = _new_conversation(workspace, ALL_FIVE)
+    _handle(workspace, cid, ALL_FIVE)
+    _handle(workspace, cid, "这样可以确认吗？")
+    assert chat.get_conversation(workspace, cid).state == "briefing"
+    assert _approval_rows(workspace, cid)[0]["status"] == "pending"
+
+    _handle(workspace, cid, "确认简报")
+    assert chat.get_conversation(workspace, cid).state == "approved"
+    assert _approval_rows(workspace, cid)[0]["status"] == "approved"
+
+
+def test_wave1_plans_dir_state_save_and_resolve_source(workspace: Path, tmp_path: Path) -> None:
+    import pytest
+
+    from ftflow.agent import planner
+    from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+    for bad_project in ("../etc", "BadName", "a/b"):
+        with pytest.raises(FtwError) as caught:
+            planner.plans_dir(workspace, bad_project)
+        assert caught.value.code == EXIT_CONFIG
+
+    cid = _new_conversation(workspace, ALL_FIVE)
+    planner._save_planner_state(workspace, cid, {"slots": {"base_model": "Qwen2.5-0.5B"}})
+    state_file = workspace / "agent" / "chat" / cid / planner.PLANNER_STATE_NAME
+    assert json.loads(state_file.read_text(encoding="utf-8"))["slots"]["base_model"] == (
+        "Qwen2.5-0.5B"
+    )
+    assert list(state_file.parent.glob(".*.tmp")) == []
+
+    outside = tmp_path / "ext.jsonl"
+    outside.write_text('{"a": 1}\n', encoding="utf-8")
+    link = workspace / "data-link.jsonl"
+    link.symlink_to(outside)
+    for bad_path in ("data-link.jsonl", "../escape.jsonl", str(link)):
+        with pytest.raises(FtwError) as src_err:
+            planner._resolve_source(workspace, bad_path)
+        assert src_err.value.code == EXIT_CONFIG
+

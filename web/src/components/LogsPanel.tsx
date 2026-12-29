@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ApiError, downloadJobLog, errorText, streamJobLogs } from "../lib/api";
-import { filterLogLines, isErrorLogLine } from "../lib/m1d_helpers";
+import { filterLogLines, isErrorLogLine } from "../lib/domain_ui";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import { DownloadIcon, XIcon } from "./Icons";
 

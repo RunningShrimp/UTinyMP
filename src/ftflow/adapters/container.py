@@ -17,7 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.errors import EXIT_CONFIG, EXIT_CONTAINER, FtwError
+from ftflow.core.fs import package_asset_dir
 
 ContainerEngine = Literal["podman", "docker"]
 ENGINE_ORDER: tuple[ContainerEngine, ...] = ("podman", "docker")
@@ -37,12 +38,12 @@ ALLOWED_FLASH_ATTN_FLAGS: frozenset[str] = frozenset({"0", "1"})
 GPU_BUILD_DOCKERFILE_STEM = "ftflow-train-gpu"
 _TORCH_VERSION_RE = re.compile(r"[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:\+[a-z0-9]+)?")
 _UID_GID_RE = re.compile(r"[0-9]+:[0-9]+")
-_DIGEST_RE = re.compile(r"sha256:[0-9a-fA-F]{1,64}")
+_DIGEST_RE = re.compile(r"sha256:[0-9a-fA-F]{64}")
 
 IMAGE = "ftflow-runtime:0.1"
-DOCKER_DIR = Path(__file__).resolve().parents[3] / "docker"
+DOCKER_DIR = package_asset_dir("docker")
 BUILD_TIMEOUT = 900
-EXIT_NO_RUNTIME = 16
+EXIT_NO_RUNTIME = EXIT_CONTAINER
 WORK_DIR = "/work"
 CACHE_DIR = "/cache"
 # 训练镜像里引擎二进制的位置；可用 FTFLOW_TRAIN_BINARY 覆盖。

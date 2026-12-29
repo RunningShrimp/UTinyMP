@@ -91,7 +91,7 @@ def _set_stale_claim(
     current_step: str = "build",
 ) -> None:
     past = (datetime.now(UTC) - timedelta(seconds=300)).isoformat(timespec="seconds")
-    conn = jobs._connect(root)
+    conn = jobs.connect(root)
     try:
         conn.execute(
             "UPDATE pipelines SET status = ?, current_step = ?, step_state = ?,"
@@ -308,7 +308,7 @@ def test_lease_heartbeat_renews_during_long_step(tmp_path: Path) -> None:
     assert claimed is not None
     initial_until = claimed.claim_until
 
-    conn = jobs._connect(root)
+    conn = jobs.connect(root)
     try:
         conn.execute(
             "UPDATE pipelines SET claim_until = ? WHERE id = ?",
@@ -334,7 +334,7 @@ def test_advance_pipelines_r2_r4_r6_duck_typed_checks_and_remote_skip(tmp_path: 
     pipe_r2 = pipelines.create_pipeline(root, "demo", mode="build")
     build_ok = _fake_job(root, "demo", "data.build")
     jobs.mark_finished(root, build_ok.id, 0)
-    conn = jobs._connect(root)
+    conn = jobs.connect(root)
     conn.execute(
         "UPDATE pipelines SET current_step='audit', build_job_id=? WHERE id=?",
         (build_ok.id, pipe_r2.id),
@@ -351,7 +351,7 @@ def test_advance_pipelines_r2_r4_r6_duck_typed_checks_and_remote_skip(tmp_path: 
 
     # R4: EXIT_APPROVAL -> paused
     pipe_r4 = pipelines.create_pipeline(root, "demo", mode="build")
-    conn = jobs._connect(root)
+    conn = jobs.connect(root)
     conn.execute("UPDATE pipelines SET current_step='train' WHERE id=?", (pipe_r4.id,))
     conn.close()
 
@@ -368,7 +368,7 @@ def test_advance_pipelines_r2_r4_r6_duck_typed_checks_and_remote_skip(tmp_path: 
     # R6 + duck-typed .checks -> failed with deploy_checks_json
     pipelines.cancel_pipeline(root, "demo", pipe_r4.id)
     pipe_r6 = pipelines.create_pipeline(root, "demo", mode="build")
-    conn = jobs._connect(root)
+    conn = jobs.connect(root)
     conn.execute("UPDATE pipelines SET current_step='train' WHERE id=?", (pipe_r6.id,))
     conn.close()
 
@@ -421,7 +421,7 @@ def test_advance_pipelines_r2_r4_r6_duck_typed_checks_and_remote_skip(tmp_path: 
 def test_cancel_pipeline_rejects_terminal_state(tmp_path: Path) -> None:
     root = _ws(tmp_path)
     pipe = pipelines.create_pipeline(root, "demo", mode="build")
-    conn = jobs._connect(root)
+    conn = jobs.connect(root)
     conn.execute(
         "UPDATE pipelines SET status='succeeded', finished_at=? WHERE id=?",
         ("2026-12-26T00:00:00+00:00", pipe.id),
@@ -556,7 +556,7 @@ def test_create_pipeline_canonicalizes_local_casing(tmp_path: Path) -> None:
 
     p2 = pipelines.create_pipeline(root, "demo", mode="build", target="  LOCAL  ")
     assert p2.target == "local"
-    conn = jobs._connect(root)
+    conn = jobs.connect(root)
     conn.execute("UPDATE pipelines SET current_step='train' WHERE id=?", (p2.id,))
     conn.close()
     started: list[str] = []
@@ -578,7 +578,7 @@ def test_step_train_remote_without_dispatcher_skips_mark_dispatching(
 ) -> None:
     root = _ws(tmp_path)
     pipe = pipelines.create_pipeline(root, "demo", mode="build", target="gpu1")
-    conn = jobs._connect(root)
+    conn = jobs.connect(root)
     conn.execute("UPDATE pipelines SET current_step='train' WHERE id=?", (pipe.id,))
     conn.close()
     claimed = pipelines._claim_next(root, pipe.id, "owner-1")
@@ -664,3 +664,47 @@ def test_create_pipeline_rejects_invalid_project_name(tmp_path: Path) -> None:
             pipelines.create_pipeline(root, bad_name, mode="build")
 
 
+def test_list_pipelines_cursor_pagination(tmp_path: Path) -> None:
+    from ftflow.core import sqlite_store
+
+    root = _ws(tmp_path)
+    created: list[pipelines.PipelineRecord] = []
+    for _ in range(3):
+        rec = pipelines.create_pipeline(root, "demo", mode="build")
+        created.append(rec)
+        pipelines.cancel_pipeline(root, "demo", rec.id)
+    conn = jobs.connect(root)
+    try:
+        for idx, rec in enumerate(created):
+            conn.execute(
+                "UPDATE pipelines SET created_at = ? WHERE id = ?",
+                (f"2026-12-28T00:00:0{idx}+00:00", rec.id),
+            )
+    finally:
+        conn.close()
+
+    first_page = pipelines.list_pipelines(root, "demo", limit=2)
+    assert [r.id for r in first_page] == [created[2].id, created[1].id]
+    cursor = sqlite_store.encode_cursor(
+        {"created_at": first_page[-1].created_at, "id": first_page[-1].id}
+    )
+    second_page = pipelines.list_pipelines(root, "demo", limit=2, cursor=cursor)
+    assert [r.id for r in second_page] == [created[0].id]
+    with pytest.raises(FtwError):
+        pipelines.list_pipelines(root, "demo", cursor="not-valid-base64!")
+
+
+def test_step_handlers_abort_cleanly_on_lease_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    root = _ws(tmp_path)
+    pipe = pipelines.create_pipeline(root, "demo", mode="recommend")
+    claimed = pipelines._claim_next(root, pipe.id, "owner-1")
+    assert claimed is not None
+
+    monkeypatch.setattr(pipelines, "_update_claimed", lambda *args, **kwargs: False)
+    with caplog.at_level("WARNING"):
+        pipelines._step_recommend(root, claimed, "owner-1", _make_executors())
+        pipelines._step_audit(root, claimed, "owner-1", _make_executors())
+        pipelines._finish_train_succeeded(root, claimed, "owner-1", "job-x")
+    assert caplog.text.count("lost lease") >= 3

@@ -15,12 +15,13 @@ from typing import Any
 import yaml
 
 import ftflow
-from ftflow.core import chat, jobs, vcs
+from ftflow.core import chat, generator, jobs, ports, registry, vcs
 from ftflow.core.errors import FtwError
 from ftflow.core.generator import generate_files
 from ftflow.core.paths import (
     PROJECT_NAME_PATTERN,
     TEMP_PROJECT_PREFIX,
+    TEMPLATE_DIR,
     WORKSPACE_CACHE_DIR,
     WORKSPACE_FILE,
     agent_home,
@@ -55,11 +56,9 @@ PROJECT_DIRS = (
     "artifacts/exports",
     "reports",
 )
-TEMPLATE_YAML = Path(__file__).resolve().parents[3] / "templates" / "project" / "project.yaml"
-TEMPLATE_GITIGNORE = Path(__file__).resolve().parents[3] / "templates" / "project" / "gitignore"
-TEMPLATE_PRE_COMMIT = (
-    Path(__file__).resolve().parents[3] / "templates" / "project" / "hooks" / "pre-commit"
-)
+TEMPLATE_YAML = TEMPLATE_DIR / "project.yaml"
+TEMPLATE_GITIGNORE = TEMPLATE_DIR / "gitignore"
+TEMPLATE_PRE_COMMIT = TEMPLATE_DIR / "hooks" / "pre-commit"
 
 # git 不可用时的提示文件名；失败原因一并写进去，不吞错误。
 GIT_NOTE_FILE = "GIT-SETUP-FAILED.txt"
@@ -469,3 +468,110 @@ def list_project_status(root: Path) -> list[dict[str, Any]]:
         health = project_health(project_dir, valid=row["status"] == "ok")
         rows.append({**row, **health, "last_run": latest.get(row["name"], "-")})
     return rows
+
+
+# 剩余空间低于这个数就当危险：训练写 checkpoint 时会直接撑爆磁盘。
+LOW_DISK_BYTES = 10 * 1024**3
+RECENT_RUNS = 5
+
+
+def _spec_summary(project_dir: Path) -> dict[str, Any]:
+    """Spec 摘要：目标、任务/方法/后端、模型与关键超参。"""
+    project, errors = load_project(project_dir / "project.yaml")
+    if errors:
+        return {"valid": False, "error": str(errors[0])}
+    step = project.training.steps[0]
+    return {
+        "valid": True,
+        "name": project.metadata.name,
+        "display_name": project.metadata.display_name,
+        "version": project.metadata.version,
+        "goal": project.metadata.goal,
+        "task": step.task,
+        "method": step.method,
+        "backend": step.backend,
+        "model": project.model.id,
+        "hyperparameters": project.training.hyperparameters,
+    }
+
+
+def lock_drift(project_dir: Path) -> dict[str, Any]:
+    """锁文件与当前环境的漂移：生成器版本、模板 hash、引擎版本。"""
+    lock_path = project_dir / "ftflow.lock"
+    if not lock_path.is_file():
+        return {"present": False, "drift": [], "note": "锁文件缺失"}
+    try:
+        payload = yaml.safe_load(lock_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {"present": False, "drift": [], "note": "锁文件无法解析"}
+    if not isinstance(payload, dict):
+        return {"present": False, "drift": [], "note": "锁文件无法解析"}
+    drift: list[str] = []
+    locked_generator = str((payload.get("generator") or {}).get("version", ""))
+    if locked_generator and locked_generator != ftflow.__version__:
+        drift.append(f"生成器 {locked_generator} → 当前 {ftflow.__version__}")
+    locked_hash = str((payload.get("templates") or {}).get("hash", ""))
+    current_hash = generator.template_hash()
+    if locked_hash and locked_hash != current_hash:
+        drift.append(f"模板 hash {locked_hash} → 当前 {current_hash}")
+    engine = payload.get("engine") or {}
+    engine_name = str(engine.get("name", ""))
+    locked_version = str(engine.get("version") or "")
+    # 引擎比对交给端口适配器：core 里不反向 import adapters。
+    status, message = ports.get_engine_adapter().version_status(engine_name, locked_version)
+    note = message if status in {"missing", "unknown"} else ""
+    if status == "mismatch":
+        drift.append(message)
+    return {"present": True, "lock": payload, "drift": drift, "note": note}
+
+
+def _recent_runs(root: Path, name: str) -> list[dict[str, Any]]:
+    """最近几个 run（SQL 下推按工程过滤）。"""
+    rows = jobs.list_project_jobs(root, name, limit=RECENT_RUNS)
+    return [
+        {
+            "id": job.id,
+            "kind": job.kind,
+            "status": job.status,
+            "exit_code": job.exit_code,
+            "started_at": job.started_at,
+            "finished_at": job.finished_at,
+        }
+        for job in rows
+    ]
+
+
+def _disk(root: Path) -> dict[str, Any]:
+    """可用磁盘：剩余低于 10 GB 就标警告并给清理建议。"""
+    try:
+        usage = shutil.disk_usage(root)
+    except OSError:
+        return {"available": False, "low": False}
+    low = usage.free < LOW_DISK_BYTES
+    return {
+        "available": True,
+        "free_bytes": usage.free,
+        "total_bytes": usage.total,
+        "low": low,
+        "suggestion": (
+            "清理 workspace 的 cache/ 与工程的旧 experiments/（只增不删，别删还在跑的实验）"
+            if low
+            else ""
+        ),
+    }
+
+
+def project_overview(root: Path, name: str) -> dict[str, Any]:
+    """工程概览：Spec、数据版本、最近 run、锁文件漂移与磁盘。"""
+    project_dir = root / "projects" / name
+    if not (project_dir / "project.yaml").is_file():
+        raise FtwError(f"工程不存在：{name}", hint="用 ftflow list 查看已有工程")
+    return {
+        "name": name,
+        "spec": _spec_summary(project_dir),
+        "data": registry.data_fingerprint(project_dir),
+        "runs": _recent_runs(root, name),
+        "lock": lock_drift(project_dir),
+        "disk": _disk(root),
+        "health": project_health(project_dir),
+    }

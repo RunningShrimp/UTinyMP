@@ -13,6 +13,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ftflow.core.errors import FtwError
+from ftflow.core.fs import atomic_write_text
 
 
 class SpecError(BaseModel):
@@ -476,19 +477,26 @@ def patch_spec(project_dir: Path, sections: dict[str, dict[str, Any]]) -> Path:
             raise FtwError(
                 f"改动落不进 Spec：{errors[0].message}", code=2, hint=f"位置 {errors[0].loc}"
             )
-        path.write_text(
-            yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
-        )
+        atomic_write_text(path, yaml.safe_dump(raw, allow_unicode=True, sort_keys=False))
         return path
+
+
+def _validate_project_mapping(raw: dict[str, Any]) -> tuple[Project, list[SpecError]]:
+    """单次校验并返回 Project 与全部错误（避免 load_project 重复 model_validate）。"""
+    try:
+        project = Project.model_validate(raw)
+    except ValidationError as exc:
+        return _default_project(), [
+            SpecError(loc=_loc(err["loc"]), message=str(err["msg"])) for err in exc.errors()
+        ]
+    errors = _semantic_errors(project)
+    return (project if not errors else _default_project()), errors
 
 
 def validate_mapping(raw: dict[str, Any]) -> list[SpecError]:
     """校验一个已解析的 project.yaml；返回全部错误，不在第一条停下。"""
-    try:
-        project = Project.model_validate(raw)
-    except ValidationError as exc:
-        return [SpecError(loc=_loc(err["loc"]), message=str(err["msg"])) for err in exc.errors()]
-    return _semantic_errors(project)
+    _, errors = _validate_project_mapping(raw)
+    return errors
 
 
 def _default_project() -> Project:
@@ -518,6 +526,4 @@ def load_project(path: Path) -> tuple[Project, list[SpecError]]:
         return _default_project(), [SpecError(loc=str(path), message=f"读取失败: {exc}")]
     if not isinstance(raw, dict):
         return _default_project(), [SpecError(loc=str(path), message="顶层必须是映射")]
-    errors = validate_mapping(raw)
-    project = Project.model_validate(raw) if not errors else _default_project()
-    return project, errors
+    return _validate_project_mapping(raw)

@@ -18,6 +18,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ftflow.api import app as app_module
+from ftflow.api import routes_chat
 from ftflow.api.app import create_app
 from ftflow.core import chat
 from ftflow.core.workspace import init_workspace
@@ -91,7 +92,7 @@ def _collect_first_chunks(agen: Any, count: int) -> list[str]:
 
 def test_stream_replays_appended_frames_in_seq_order(workspace: Path) -> None:
     cid = _conversation_with_messages(workspace)
-    chunks = _collect_first_chunks(app_module._stream_chat_events(workspace, cid, 0), 1)
+    chunks = _collect_first_chunks(routes_chat.stream_chat_events(workspace, cid, 0), 1)
     frames = _frames(chunks[0])  # 全量重放一次性补完：一个 chunk 装下全部历史帧
     appended = [data for name, _, data in frames if name == "chat.message.appended"]
     assert len(appended) == 3
@@ -111,10 +112,10 @@ def test_stream_replays_appended_frames_in_seq_order(workspace: Path) -> None:
 
 def test_stream_resumes_after_last_event_id_without_duplicates(workspace: Path) -> None:
     cid = _conversation_with_messages(workspace)
-    chunks = _collect_first_chunks(app_module._stream_chat_events(workspace, cid, 0), 1)
+    chunks = _collect_first_chunks(routes_chat.stream_chat_events(workspace, cid, 0), 1)
     seen_ids = [frame_id for _, frame_id, _ in _frames(chunks[0])]
     cursor = 2  # 客户端已收到前两个事件（G-CHAT-006 断线场景代置）
-    chunks = _collect_first_chunks(app_module._stream_chat_events(workspace, cid, cursor), 1)
+    chunks = _collect_first_chunks(routes_chat.stream_chat_events(workspace, cid, cursor), 1)
     resumed_ids = [frame_id for _, frame_id, _ in _frames(chunks[0])]
     # 只补缺口：恰好是游标之后的那段，升序不重复、不与已收区间重叠
     assert resumed_ids == [frame_id for frame_id in seen_ids if frame_id > cursor]
@@ -161,7 +162,7 @@ def test_stream_emits_ping_heartbeat(
 ) -> None:
     monkeypatch.setattr(app_module, "LOG_PING_SECONDS", 0.2)  # 心跳间隔可按模块常量缩紧
     cid = _conversation_with_messages(workspace)
-    chunks = _collect_first_chunks(app_module._stream_chat_events(workspace, cid, 0), 2)
+    chunks = _collect_first_chunks(routes_chat.stream_chat_events(workspace, cid, 0), 2)
     assert _frames(chunks[0])  # 第一段是历史补发
     assert chunks[1] == ": ping\n\n"  # 空闲超过间隔后的心跳注释帧
 
@@ -176,7 +177,7 @@ def test_stream_reconnect_last_event_id_backfills_gap_then_resumes_increment(
 ) -> None:
     cid = _conversation_with_messages(workspace)
     # 第一段连接：读完全量重放后客户端主动断开（aclose），记下已读最大帧 id
-    chunks = _collect_first_chunks(app_module._stream_chat_events(workspace, cid, 0), 1)
+    chunks = _collect_first_chunks(routes_chat.stream_chat_events(workspace, cid, 0), 1)
     seen_ids = [frame_id for _, frame_id, _ in _frames(chunks[0])]
     assert seen_ids
     cursor = max(seen_ids)
@@ -184,7 +185,7 @@ def test_stream_reconnect_last_event_id_backfills_gap_then_resumes_increment(
     chat.append_message(workspace, cid, "assistant", "text", {"text": "断线期间落库的消息"})
 
     async def reconnect() -> tuple[str, str]:
-        agen = app_module._stream_chat_events(workspace, cid, cursor)
+        agen = routes_chat.stream_chat_events(workspace, cid, cursor)
         try:
             gap_chunk = await agen.__anext__()
             # 补发已到位，此刻在连接存活期间再落一条 → 应从增量轮询收到（补完转增量）
@@ -224,7 +225,7 @@ def test_reopened_conversation_replays_done_event_without_closing(
     _, terminal, cursor = routes_chat._collect_chat_events(workspace, cid, 0)
     assert terminal is False
     assert cursor > 0
-    chunks = _collect_first_chunks(app_module._stream_chat_events(workspace, cid, 0), 2)
+    chunks = _collect_first_chunks(routes_chat.stream_chat_events(workspace, cid, 0), 2)
     replayed = _frames(chunks[0])
     assert any(
         name == "chat.state.changed" and data["to_state"] == "done"
@@ -248,3 +249,68 @@ def test_sse_message_appended_scrubs_secrets(workspace: Path) -> None:
         data for name, _, data in _frames(text) if name == "chat.message.appended"
     ]
     assert appended and "sk-" in appended[-1]["content"]["text"]
+
+
+def test_stream_chat_events_stops_when_disconnected(workspace: Path) -> None:
+    cid = _conversation_with_messages(workspace)
+
+    class _DisconnectedReq:
+        async def is_disconnected(self) -> bool:
+            return True
+
+    async def collect() -> list[str]:
+        agen = routes_chat.stream_chat_events(
+            workspace, cid, 0, request=_DisconnectedReq()  # type: ignore[arg-type]
+        )
+        try:
+            return [chunk async for chunk in agen]
+        finally:
+            await agen.aclose()
+
+    assert asyncio.run(collect()) == []
+
+
+def test_api_conversations_keyset_cursor_pagination(workspace: Path) -> None:
+    created = [chat.create(workspace, f"api-{idx}", f"诉求{idx}")[0] for idx in range(4)]
+    ids_sorted = sorted(item.id for item in created)
+    conn = chat.connect(workspace)
+    try:
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id IN (?, ?, ?)",
+            ("2026-12-28T01:00:00+00:00", ids_sorted[0], ids_sorted[1], ids_sorted[2]),
+        )
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+            ("2026-12-28T02:00:00+00:00", ids_sorted[3]),
+        )
+    finally:
+        conn.close()
+
+    client = TestClient(create_app(workspace))
+    expected_desc = [ids_sorted[3], ids_sorted[2], ids_sorted[1], ids_sorted[0]]
+    first = client.get("/api/conversations?limit=2&sort=-updated_at")
+    assert first.status_code == 200
+    body1 = first.json()
+    assert body1["total"] == 4 and body1["count"] == 2 and body1["next_cursor"]
+    assert [row["id"] for row in body1["conversations"]] == expected_desc[:2]
+
+    second = client.get(
+        f"/api/conversations?limit=2&sort=-updated_at&cursor={body1['next_cursor']}"
+    )
+    assert second.status_code == 200
+    body2 = second.json()
+    assert body2["total"] == 4 and body2["count"] == 2 and body2["next_cursor"] is None
+    assert [row["id"] for row in body2["conversations"]] == expected_desc[2:]
+
+    expected_asc = list(reversed(expected_desc))
+    asc1 = client.get("/api/conversations?limit=2&sort=updated_at").json()
+    asc2 = client.get(
+        f"/api/conversations?limit=2&sort=updated_at&cursor={asc1['next_cursor']}"
+    ).json()
+    assert [row["id"] for row in asc1["conversations"]] == expected_asc[:2]
+    assert [row["id"] for row in asc2["conversations"]] == expected_asc[2:]
+    assert asc2["next_cursor"] is None
+
+    bad = client.get("/api/conversations?cursor=not-valid-base64!")
+    assert bad.status_code == 422
+    assert "application/problem+json" in bad.headers["content-type"]

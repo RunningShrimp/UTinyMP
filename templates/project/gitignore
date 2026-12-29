@@ -11,5 +11,17 @@ checkpoint*/
 *.safetensors
 *.bin
 *.pt
+*.pth
+*.gguf
 *.ckpt
+*.onnx
+*.parquet
+*.arrow
+*.h5
+*.npz
+*.msgpack
+*.db
+*.sqlite*
 .env
+.env.*
+!.env.example

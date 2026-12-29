@@ -30,8 +30,6 @@ from ftflow.api.common import (
     MAX_PAGE_SIZE,
     AppContext,
     cap_bytes,
-    decode_cursor,
-    encode_cursor,
     ftw_problem_response,
     idempotency_key,
     idempotent_lookup,
@@ -43,12 +41,15 @@ from ftflow.api.common import (
 )
 from ftflow.api.routes_data import (
     ALLOWED_UPLOAD_EXTENSIONS,
+    MAX_UPLOAD_FILENAME_CHARS,
     UPLOAD_ID_PATTERN,
-    UPLOAD_META_FILE,
     UPLOAD_TTL_SECONDS,
     _effective_max_upload_bytes,
+    _finalize_upload_async,
+    _prepare_upload_staging_dir,
+    _stream_upload_async,
 )
-from ftflow.core import chat, importer, jobs, paths, settings
+from ftflow.core import chat, jobs, paths, settings, sqlite_store
 from ftflow.core.chat import (
     EVENT_APPROVAL_REQUESTED,
     EVENT_MESSAGE_APPENDED,
@@ -57,16 +58,12 @@ from ftflow.core.chat import (
 from ftflow.core.errors import (
     EXIT_CONVERSATION_NOT_FOUND,
     EXIT_INVALID_STATE,
-    EXIT_PARSE,
     EXIT_PREFLIGHT,
     FtwError,
 )
 
 logger = logging.getLogger("ftflow.api.chat")
 
-# 会话列表扫描上限：core.chat.list_conversations 走 SQL LIMIT，此处给分页足够窗口。
-MAX_CONVERSATIONS_SCAN = 1000
-MAX_UPLOAD_FILENAME_CHARS = 255
 _CID_RE = re.compile(chat.CID_PATTERN, re.ASCII)
 _LOCAL_TARGET: dict[str, Any] = {"alias": "local", "label": "本机", "kind": "local"}
 _TRAIN_DEPLOY_ACTIONS = (None, "", "train")
@@ -305,34 +302,6 @@ def _prepare_chat_upload_root(root: Path, cid: str) -> Path:
     return upload_root
 
 
-async def _stream_upload_to_file(
-    request: Request, staging_dir: Path, dest_path: Path, max_bytes: int
-) -> tuple[int, JSONResponse | None]:
-    """流式落盘上传字节流：超限返 413、空体返 422，任何失败均清理 staging_dir。"""
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    total_bytes = 0
-    try:
-        with dest_path.open("wb") as handle:
-            async for chunk in request.stream():
-                if not chunk:
-                    continue
-                total_bytes += len(chunk)
-                if total_bytes > max_bytes:
-                    handle.close()
-                    shutil.rmtree(staging_dir, ignore_errors=True)
-                    return total_bytes, problem_response(
-                        request, 413, f"上传文件超过上限（{max_bytes} 字节）"
-                    )
-                handle.write(chunk)
-    except BaseException:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
-    if total_bytes == 0:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        return 0, problem_response(request, 422, "上传文件不能为空", code=EXIT_PARSE)
-    return total_bytes, None
-
-
 async def _finalize_chat_upload(
     root: Path,
     staging_dir: Path,
@@ -340,19 +309,8 @@ async def _finalize_chat_upload(
     safe_name: str,
     request: Request,
 ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
-    """预览上传数据并写 meta.json；任何异常均删除 staging_dir。"""
-    try:
-        preview = await asyncio.to_thread(importer.preview_upload, dest_path)
-        (staging_dir / UPLOAD_META_FILE).write_text(
-            json.dumps({"filename": safe_name}, ensure_ascii=False), encoding="utf-8"
-        )
-    except FtwError as exc:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        return None, ftw_problem_response(root, request, exc)
-    except BaseException:
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
-    return preview, None
+    """预览上传数据并写 meta.json（委托 routes_data 全异步线程池实现）。"""
+    return await _finalize_upload_async(root, staging_dir, dest_path, safe_name, request)
 
 
 def _conversation_summary(conversation: chat.Conversation) -> dict[str, Any]:
@@ -433,10 +391,17 @@ def _collect_chat_events(root: Path, cid: str, last_id: int) -> tuple[str, bool,
     return text, terminal, int(rows[-1]["seq"])
 
 
-async def stream_chat_events(root: Path, cid: str, last_id: int) -> AsyncIterator[str]:
+async def stream_chat_events(
+    root: Path,
+    cid: str,
+    last_id: int,
+    request: Request | None = None,
+) -> AsyncIterator[str]:
     """会话事件流（T-M1-15）：先补历史 → 0.5s 增量 → 15s ping → 终态收流。"""
     last_ping = time.monotonic()
     while True:
+        if request is not None and await request.is_disconnected():
+            return
         try:
             text, terminal, last_id = await asyncio.to_thread(
                 _collect_chat_events, root, cid, last_id
@@ -525,27 +490,26 @@ def build_router(ctx: AppContext) -> APIRouter:
         cursor: str | None = None,
         sort: str = "-updated_at",
     ) -> dict[str, Any]:
-        """会话摘要列表（T-M1-14）：走 core.chat.list_conversations，cursor 分页。"""
+        """会话摘要列表（T-M1-14）：走 core.chat.list_conversations SQL keyset cursor 分页。"""
         if sort not in CONVERSATION_SORT_FIELDS:
             raise HTTPException(status_code=400, detail=f"不支持的排序字段：{sort}")
         rows = chat.list_conversations(
-            root, limit=MAX_CONVERSATIONS_SCAN, ascending=(sort == "updated_at")
+            root, limit=limit + 1, ascending=(sort == "updated_at"), cursor=cursor
         )
-        ids = [item.id for item in rows]
-        start = 0
-        if cursor:
-            anchor = decode_cursor(cursor)
-            if anchor not in ids:
-                raise HTTPException(status_code=400, detail="cursor 无效或已过期")
-            start = ids.index(anchor) + 1
-        window = rows[start : start + limit]
+        has_more = len(rows) > limit
+        window = rows[:limit]
         summaries = cap_bytes([_conversation_summary(item) for item in window])
-        more = len(summaries) < len(window) or start + len(window) < len(rows)
-        next_cursor = encode_cursor(window[len(summaries) - 1].id) if summaries and more else None
+        more = len(summaries) < len(window) or has_more
+        last = window[len(summaries) - 1] if summaries and more else None
+        next_cursor = (
+            sqlite_store.encode_cursor({"updated_at": last.updated_at, "id": last.id})
+            if last is not None
+            else None
+        )
         return {
             "conversations": summaries,
             "count": len(summaries),
-            "total": len(rows),
+            "total": chat.count_conversations(root),
             "next_cursor": next_cursor,
         }
 
@@ -665,16 +629,16 @@ def build_router(ctx: AppContext) -> APIRouter:
         """建工程前会话级原始流式上传（零新依赖，免 Idempotency-Key）。"""
         if not _CID_RE.fullmatch(cid):
             return problem_response(request, 400, f"会话 ID 不合法：{cid}")
-        conversation = chat.get_conversation(root, cid)
+        conversation = await asyncio.to_thread(chat.get_conversation, root, cid)
         if conversation.state == chat.ConversationState.CANCELLED.value:
             return problem_response(
                 request, 409, "会话已取消，不能上传数据", code=EXIT_INVALID_STATE
             )
         safe_name, ext = _validate_chat_upload_filename(request)
         try:
-            upload_root = _prepare_chat_upload_root(root, cid)
+            upload_root = await asyncio.to_thread(_prepare_chat_upload_root, root, cid)
         except FtwError as exc:
-            return ftw_problem_response(root, request, exc)
+            return await asyncio.to_thread(ftw_problem_response, root, request, exc)
         max_bytes = _effective_max_upload_bytes(request)
         content_length = request.headers.get("content-length", "").strip()
         if (
@@ -687,11 +651,10 @@ def build_router(ctx: AppContext) -> APIRouter:
         staging_dir = upload_root / upload_id
         dest_path = staging_dir / f"source{ext}"
         try:
-            paths.assert_no_symlink_chain(staging_dir, root)
-            paths.assert_no_symlink_chain(dest_path, root)
+            await asyncio.to_thread(_prepare_upload_staging_dir, root, staging_dir, dest_path)
         except FtwError as exc:
-            return ftw_problem_response(root, request, exc)
-        total_bytes, stream_err = await _stream_upload_to_file(
+            return await asyncio.to_thread(ftw_problem_response, root, request, exc)
+        total_bytes, stream_err = await _stream_upload_async(
             request, staging_dir, dest_path, max_bytes
         )
         if stream_err is not None:
@@ -708,7 +671,7 @@ def build_router(ctx: AppContext) -> APIRouter:
             "size_bytes": total_bytes,
             "preview": preview,
         }
-        return JSONResponse(status_code=201, content=scrub_obj(root, body))
+        return JSONResponse(status_code=201, content=await asyncio.to_thread(scrub_obj, root, body))
 
     @router.get(f"{API_PREFIX}/conversations/{{cid}}/events")
     def conversation_events(
@@ -724,7 +687,7 @@ def build_router(ctx: AppContext) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Last-Event-ID 必须是数字") from exc
         return StreamingResponse(
-            stream_chat_events(root, cid, last_id),
+            stream_chat_events(root, cid, last_id, request=request),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
