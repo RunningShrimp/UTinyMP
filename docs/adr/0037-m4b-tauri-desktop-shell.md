@@ -65,16 +65,18 @@ sequenceDiagram
 
     User->>Shell: Close window
     Shell->>Shell: Hide window to tray (app keeps running)
-    User->>Shell: Trigger Quit app
-    Shell->>Core: desktop_safe_quit
+    User->>Shell: Trigger Quit app (TRAY_SAFE_QUIT_ID static dispatch)
+    Shell->>Core: desktop_quit_plan / desktop_safe_quit
     Core->>Web: GET /api/desktop/status
     Web-->>Core: Active job count / daemon status
-    Note over Shell,User: Interactive confirmation dialog when active jobs > 0 is follow-up
+    Core->>Core: evaluate_quit_plan (prompt if active jobs > 0)
+    Shell->>View: DesktopShellControls.tsx confirmation modal (when active jobs > 0)
+    User-->>Shell: Confirm quit web control plane
     Core->>Web: SIGTERM ONLY web child PID (graceful stop)
     Note over Daemon: Daemon & training jobs keep running (R1 untouched)
 ```
 
-*图 2：启动（端口分配 → CSPRNG 令牌 → 环境变量注入启动 Web → `/api/health` 探活 → 一次性 `initialization_script` 注入）与安全退出（关闭窗口隐藏至托盘；显式退出触发 `desktop_safe_quit` → 查询 `/api/desktop/status` → 仅 `SIGTERM` Web 子进程，训练任务不受扰；活跃任务交互确认弹窗作为后续增强）时序（触发：`REQ-XPLAT-002` / `ADR-0037` / `AGENTS.md §2.6 R1`、`§6.3`）。*
+*图 2：启动（端口分配 → CSPRNG 令牌 → 环境变量注入启动 Web → `/api/health` 探活 → 一次性 `initialization_script` 注入）与安全退出（关闭窗口隐藏至托盘；显式退出经 `TRAY_SAFE_QUIT_ID` 静态派发触发 `desktop_quit_plan` / `evaluate_quit_plan` → 查询 `/api/desktop/status` → 有活跃任务时弹出 `DesktopShellControls.tsx` R1 交互确认弹窗 → 确认后经 `desktop_safe_quit` 仅 `SIGTERM` Web 子进程，训练任务不受扰）时序（触发：`REQ-XPLAT-002` / `ADR-0037` / `AGENTS.md §2.6 R1`、`§6.3`）。*
 
 ### 3. 安全模型
 
@@ -113,6 +115,6 @@ sequenceDiagram
 
 | 层级 | Given / When / Then | 验证方式 | 状态 |
 | --- | --- | --- | --- |
-| 离线核心（VM） | Given 纯标准库 `ftflow-desktop-core`，When 执行 `cargo test --manifest-path desktop/crates/ftflow-desktop-core/Cargo.toml`，Then 端口分配、令牌脱敏、探活与仅停 Web 子进程逻辑全绿且零外部 crate 下载 | `cargo test` | 离线可验（见交付证据） |
+| 离线核心与弹窗（VM） | Given 纯标准库 `ftflow-desktop-core` 与 `DesktopShellControls.tsx`，When 执行 `cargo test --locked --manifest-path desktop/crates/ftflow-desktop-core/Cargo.toml` 与 Vitest，Then 端口分配、令牌脱敏、探活、`evaluate_quit_plan` 与交互确认弹窗逻辑全绿且零外部 crate 下载（`18 passed`、0 警告） | `cargo test --locked` + Vitest (`DesktopShellControls.tsx`) | 离线已验（2026-12-29） |
 | 三端联网 CI | Given 推送源码或 `v*` tag，When 触发 `ci.yml`（`desktop-core`）与 `desktop-release.yml`（`build-desktop`），Then Linux/macOS/Windows 均完成 `web/dist` 构建、`prepare_python_runtime.py` 校验与 Tauri 2 安装包产出 | GitHub Actions 三端运行日志 | 待联网 CI（§1.3） |
 | 原生安装包与签名 | Given `SIGNPATH_ENABLED=true` 且获 Approver 批准的 `v*` tag，When 安装并双击启动桌面包后在有训练任务时关闭窗口，Then 无黑框直达主界面、仅 Web 控制面退出而训练任务保持运行（R1），Windows 安装包通过 SignPath 签名校验 | 三端真机录屏/日志 + SignPath 回执 | 待联网 CI 与真机（§1.3） |

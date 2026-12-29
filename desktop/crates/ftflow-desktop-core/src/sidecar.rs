@@ -20,6 +20,8 @@ const HEALTH_POLL_INTERVAL_MS: u64 = 100;
 const SHUTDOWN_POLL_INTERVAL_MS: u64 = 25;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_JSON_DEPTH: usize = 16;
+const DEFAULT_R1_NOTICE: &str =
+    "退出桌面窗口仅关闭本地 Web 控制面，后台正在运行的训练/评测任务不受影响（R1）。";
 
 /// Structured status returned by `GET /api/desktop/status`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +30,44 @@ pub struct DesktopStatus {
     pub active_jobs_count: usize,
     pub r1_safe_quit: bool,
     pub r1_notice: String,
+}
+
+/// Pre-quit evaluation plan derived from `DesktopStatus` (R1-safe isolation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuitPlan {
+    pub requires_confirmation: bool,
+    pub active_jobs_count: usize,
+    pub r1_safe_quit: bool,
+    pub r1_notice: String,
+    pub summary: String,
+}
+
+/// Evaluates whether quitting the desktop shell requires operator confirmation.
+///
+/// Always preserves R1 semantics: quitting only stops the local Web control plane.
+pub fn evaluate_quit_plan(status: &DesktopStatus) -> QuitPlan {
+    let trimmed_notice = status.r1_notice.trim();
+    let r1_notice = if trimmed_notice.is_empty() {
+        DEFAULT_R1_NOTICE.to_string()
+    } else {
+        trimmed_notice.to_string()
+    };
+    let requires_confirmation = status.active_jobs_count > 0;
+    let summary = if requires_confirmation {
+        format!(
+            "当前有 {} 个后台任务正在运行；退出仅关闭桌面 Web 控制面，训练/评测任务不会中断（R1）。",
+            status.active_jobs_count
+        )
+    } else {
+        "当前无在跑后台任务；退出仅关闭桌面 Web 控制面（R1）。".to_string()
+    };
+    QuitPlan {
+        requires_confirmation,
+        active_jobs_count: status.active_jobs_count,
+        r1_safe_quit: status.r1_safe_quit,
+        r1_notice,
+        summary,
+    }
 }
 
 /// Owns the single `ftflow web` child process (NEVER kills daemon or training jobs).
@@ -1166,5 +1206,54 @@ srv.serve_forever()
         let _ = sibling.kill();
         let _ = sibling.wait();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn evaluate_quit_plan_no_active_jobs() {
+        let status = DesktopStatus {
+            ok: true,
+            active_jobs_count: 0,
+            r1_safe_quit: true,
+            r1_notice: "  custom R1 notice  ".to_string(),
+        };
+        let plan = evaluate_quit_plan(&status);
+        assert!(!plan.requires_confirmation);
+        assert_eq!(plan.active_jobs_count, 0);
+        assert!(plan.r1_safe_quit);
+        assert_eq!(plan.r1_notice, "custom R1 notice");
+        assert!(plan.summary.contains("无在跑后台任务"));
+        assert!(plan.summary.contains("R1"));
+    }
+
+    #[test]
+    fn evaluate_quit_plan_with_active_jobs() {
+        let status = DesktopStatus {
+            ok: true,
+            active_jobs_count: 2,
+            r1_safe_quit: true,
+            r1_notice: "jobs keep running".to_string(),
+        };
+        let plan = evaluate_quit_plan(&status);
+        assert!(plan.requires_confirmation);
+        assert_eq!(plan.active_jobs_count, 2);
+        assert!(plan.r1_safe_quit);
+        assert_eq!(plan.r1_notice, "jobs keep running");
+        assert!(plan.summary.contains("2"));
+        assert!(plan.summary.contains("R1"));
+    }
+
+    #[test]
+    fn evaluate_quit_plan_empty_notice_falls_back() {
+        for raw in ["", "   \t\n  "] {
+            let status = DesktopStatus {
+                ok: true,
+                active_jobs_count: 1,
+                r1_safe_quit: true,
+                r1_notice: raw.to_string(),
+            };
+            let plan = evaluate_quit_plan(&status);
+            assert_eq!(plan.r1_notice, DEFAULT_R1_NOTICE);
+            assert!(plan.requires_confirmation);
+        }
     }
 }

@@ -9,9 +9,12 @@ import { uploadDataFile } from "./api/data";
 import { parseProjectDocument } from "./api/v2_data";
 import {
   consumeDesktopBootstrap,
+  DESKTOP_QUIT_REQUEST_EVENT,
+  fetchDesktopStatus,
   invokeDesktopOpenWorkspace,
   invokeDesktopSafeQuit,
   isDesktopShell,
+  listenDesktopQuitRequest,
   type DesktopInitGlobal,
   type TauriInternals,
 } from "./desktopBridge";
@@ -229,6 +232,71 @@ describe("desktopBridge", () => {
     expect(invoke).toHaveBeenCalledWith("desktop_open_workspace");
     expect(invoke).toHaveBeenCalledWith("desktop_safe_quit");
   });
+
+  it("fetchDesktopStatus uses resolveApiUrl, Bearer header, validates payload, and rejects invalid/non-2xx", async () => {
+    setApiOrigin("http://127.0.0.1:18777");
+    let capturedUrl = "";
+    let capturedAuth: string | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+        capturedUrl = typeof input === "string" ? input : input.toString();
+        capturedAuth = new Headers(init?.headers).get("Authorization");
+        return jsonResponse({
+          ok: true,
+          version: "0.1.0",
+          active_jobs_count: 1,
+          active_jobs: [
+            { id: "job-a", project: "demo", kind: "train", status: "running" },
+            { id: 123 },
+          ],
+          r1_safe_quit: true,
+          r1_notice: "   ",
+        });
+      }),
+    );
+
+    const status = await fetchDesktopStatus("  tok-abc  ");
+    expect(capturedUrl).toBe("http://127.0.0.1:18777/api/desktop/status");
+    expect(capturedAuth).toBe("Bearer tok-abc");
+    expect(status.active_jobs_count).toBe(1);
+    expect(status.active_jobs).toEqual([
+      { id: "job-a", project: "demo", kind: "train", status: "running" },
+    ]);
+    expect(status.r1_notice).toContain("R1");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ detail: "forbidden" }, 403)),
+    );
+    await expect(fetchDesktopStatus("tok")).rejects.toThrow("HTTP 403");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ ok: true, active_jobs_count: -1 })),
+    );
+    await expect(fetchDesktopStatus("tok")).rejects.toThrow("active_jobs_count");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ nope: true })),
+    );
+    await expect(fetchDesktopStatus("tok")).rejects.toThrow("响应不合法");
+
+    expect(window.localStorage.getItem(TOKEN_KEY)).toBeNull();
+  });
+
+  it("listenDesktopQuitRequest dispatches event and stops firing after unsubscribe", () => {
+    const handler = vi.fn();
+    const unsubscribe = listenDesktopQuitRequest(handler);
+
+    window.dispatchEvent(new CustomEvent(DESKTOP_QUIT_REQUEST_EVENT));
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    unsubscribe();
+    window.dispatchEvent(new CustomEvent(DESKTOP_QUIT_REQUEST_EVENT));
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("App desktop bootstrap integration", () => {
@@ -249,6 +317,16 @@ describe("App desktop bootstrap integration", () => {
         }
         if (url.endsWith("/api/targets")) {
           return jsonResponse({ targets: [] });
+        }
+        if (url.endsWith("/api/desktop/status")) {
+          return jsonResponse({
+            ok: true,
+            version: "0.1.0",
+            active_jobs_count: 0,
+            active_jobs: [],
+            r1_safe_quit: true,
+            r1_notice: "R1 safe",
+          });
         }
         return jsonResponse({});
       }),
@@ -301,7 +379,9 @@ describe("App desktop bootstrap integration", () => {
     fireEvent.click(screen.getByRole("button", { name: "打开工作区" }));
     fireEvent.click(screen.getByRole("button", { name: "安全退出" }));
     expect(invoke).toHaveBeenCalledWith("desktop_open_workspace");
-    expect(invoke).toHaveBeenCalledWith("desktop_safe_quit");
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("desktop_safe_quit");
+    });
   });
 
   it("renders no desktop bar in standard browser mode", async () => {

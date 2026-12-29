@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use ftflow_desktop_core::config::DesktopConfig;
 use ftflow_desktop_core::port::validate_loopback_http_url;
 use ftflow_desktop_core::sidecar::{
-    build_init_script, discover_python_binary, BackendManager, DesktopStatus,
+    build_init_script, discover_python_binary, evaluate_quit_plan, BackendManager, DesktopStatus,
+    QuitPlan,
 };
 use ftflow_desktop_core::workspace::{ensure_workspace_initialized, resolve_workspace_dir};
 use serde::Serialize;
@@ -19,6 +20,8 @@ const TRAY_SHOW_ID: &str = "tray_show_window";
 const TRAY_OPEN_BROWSER_ID: &str = "tray_open_browser";
 const TRAY_STATUS_ID: &str = "tray_show_status";
 const TRAY_SAFE_QUIT_ID: &str = "tray_safe_quit";
+const QUIT_REQUEST_DISPATCH_SCRIPT: &str =
+    "window.dispatchEvent(new CustomEvent('ftflow:desktop-quit-request'));";
 const R1_DEFAULT_NOTICE: &str =
     "仅停止桌面 Web 控制面进程；正在运行的训练与评测任务保持不受影响（R1）。";
 
@@ -51,6 +54,27 @@ impl From<DesktopStatus> for StatusPayload {
             active_jobs_count: status.active_jobs_count,
             r1_safe_quit: status.r1_safe_quit,
             r1_notice: status.r1_notice,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct QuitPlanPayload {
+    pub requires_confirmation: bool,
+    pub active_jobs_count: usize,
+    pub r1_safe_quit: bool,
+    pub r1_notice: String,
+    pub summary: String,
+}
+
+impl From<QuitPlan> for QuitPlanPayload {
+    fn from(plan: QuitPlan) -> Self {
+        Self {
+            requires_confirmation: plan.requires_confirmation,
+            active_jobs_count: plan.active_jobs_count,
+            r1_safe_quit: plan.r1_safe_quit,
+            r1_notice: plan.r1_notice,
+            summary: plan.summary,
         }
     }
 }
@@ -125,6 +149,14 @@ fn desktop_status(state: State<'_, AppState>) -> Result<StatusPayload, String> {
 }
 
 #[tauri::command]
+fn desktop_quit_plan(state: State<'_, AppState>) -> Result<QuitPlanPayload, String> {
+    with_manager(&state, |mgr| {
+        mgr.query_status()
+            .map(|status| QuitPlanPayload::from(evaluate_quit_plan(&status)))
+    })
+}
+
+#[tauri::command]
 fn desktop_open_workspace(state: State<'_, AppState>) -> Result<(), String> {
     let dir = with_manager(&state, |mgr| Ok(mgr.workspace_dir().to_path_buf()))?;
     if !dir.is_dir() {
@@ -187,6 +219,18 @@ fn handle_tray_menu(app: &AppHandle, menu_id: &str) {
         }
         TRAY_SAFE_QUIT_ID => {
             let state = app.state::<AppState>();
+            let requires_confirmation = with_manager(&state, |mgr| mgr.query_status())
+                .map(|status| evaluate_quit_plan(&status).requires_confirmation)
+                .unwrap_or(false);
+            if requires_confirmation {
+                if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                    show_main_window(app);
+                    if window.eval(QUIT_REQUEST_DISPATCH_SCRIPT).is_ok() {
+                        return;
+                    }
+                }
+            }
+            // 无在跑任务、状态查询失败或主窗口不可用时兜底直接按 R1 安全退出。
             shutdown_backend_r1(&state.manager);
             app.exit(0);
         }
@@ -313,6 +357,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             desktop_bootstrap,
             desktop_status,
+            desktop_quit_plan,
             desktop_open_workspace,
             desktop_safe_quit,
         ])

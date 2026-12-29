@@ -70,11 +70,10 @@ import {
   type ProjectSummary,
   type Target,
 } from "./lib/api";
+import { DesktopShellControls } from "./components/DesktopShellControls";
 import { setApiOrigin } from "./lib/api/client";
 import {
   consumeDesktopBootstrap,
-  invokeDesktopOpenWorkspace,
-  invokeDesktopSafeQuit,
   isDesktopShell,
   type DesktopBootstrap,
 } from "./lib/desktopBridge";
@@ -1196,22 +1195,7 @@ export function App() {
         onRefresh={() => void refresh()}
       />
 
-      {desktopInfo ? (
-        <div className="banner" role="region" aria-label="桌面控制面状态">
-          <div className="row-actions">
-            <span className="badge ok">桌面版</span>
-            <span className="small muted">
-              退出桌面窗口仅关闭本地控制面，后台正在运行的训练/评测任务不受影响（R1）。
-            </span>
-            <button type="button" onClick={() => void invokeDesktopOpenWorkspace()}>
-              打开工作区
-            </button>
-            <button type="button" onClick={() => void invokeDesktopSafeQuit()}>
-              安全退出
-            </button>
-          </div>
-        </div>
-      ) : null}
+      <DesktopShellControls desktopInfo={desktopInfo} token={token} />
 
       <div className="layout">
         <Sidebar
