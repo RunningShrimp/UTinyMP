@@ -19,6 +19,8 @@ import os
 import re
 import shlex
 import shutil
+import stat
+import struct
 import subprocess
 import sys
 from collections.abc import Callable
@@ -29,7 +31,7 @@ from typing import Any
 
 import yaml
 
-from ftflow.core import jobs, llama_cpp, locks, models, paths, ports, runner, template_guard
+from ftflow.core import fs, jobs, llama_cpp, locks, models, paths, ports, runner, template_guard
 from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_CONFIG, EXIT_PREFLIGHT, FtwError
 from ftflow.core.export import EXIT_EXPORT
@@ -39,8 +41,28 @@ from ftflow.core.spec import Project, load_project
 EXPORT_FORMATS: tuple[str, ...] = ("merged", "gguf", "ollama")
 
 
-def _engine() -> Any:
-    return ports.get_engine_adapter()
+def _engine(backend: str | None = None) -> Any:
+    try:
+        return ports.get_engine_adapter(backend)
+    except TypeError:
+        return ports.get_engine_adapter()
+
+
+def _project_backend(project: Project) -> str | None:
+    if not project.training.steps:
+        return None
+    backend = project.training.steps[0].backend
+    return backend.strip() if isinstance(backend, str) and backend.strip() else None
+
+
+def _resolve_engine(project: Project) -> Any:
+    backend = _project_backend(project)
+    try:
+        return _engine(backend)
+    except TypeError:
+        return _engine()
+
+
 QUANT_OPTIONS: tuple[str, ...] = ("q4_k_m", "q8_0", "f16")
 MANIFEST_NAME = "export_manifest.json"
 DEFAULT_EXPORTS_DIR = "artifacts/exports"
@@ -52,6 +74,17 @@ CMD_NAME = "cmd.json"
 ENV_LLAMA_CPP_DIR = llama_cpp.ENV_LLAMA_CPP_DIR
 CONVERT_SCRIPT = llama_cpp.CONVERT_SCRIPT
 QUANTIZE_BINARY = llama_cpp.QUANTIZE_BINARY
+IMATRIX_BINARY = llama_cpp.IMATRIX_BINARY
+MMPROJ_F16_NAME = "mmproj-model-f16.gguf"
+IMATRIX_CALIBRATION_NAME = "calibration.txt"
+IMATRIX_DATA_NAME = "imatrix.dat"
+GGUF_MAGIC = b"GGUF"
+GGUF_MIN_BYTES = 64
+GGUF_VALID_VERSIONS = (2, 3)
+VALID_JSONL_REL = Path("datasets") / "validated" / "valid.jsonl"
+VISION_CONFIG_KEYS: tuple[str, ...] = ("vision_config", "visual")
+DEFAULT_IMATRIX_MAX_LINES = 200
+MAX_CALIBRATION_BYTES = 2 * 1024 * 1024
 OLLAMA_BINARY = "ollama"
 HASH_CHUNK_BYTES = 1 << 20
 GIT_TIMEOUT_S = 10
@@ -180,6 +213,9 @@ class ExportOptions:
     ollama_name: str = ""
     register: bool = False
     dry_run: bool = False
+    use_imatrix: bool = False
+    export_mmproj: bool | None = None
+    verify_smoke: bool = False
 
 
 @dataclass(frozen=True)
@@ -202,6 +238,9 @@ class _ExportPlan:
     template_warning: str
     ollama_name: str
     register: bool
+    use_imatrix: bool = False
+    export_mmproj: bool = False
+    verify_smoke: bool = False
 
 
 @dataclass(frozen=True)
@@ -210,6 +249,14 @@ class _StepCommand:
 
     argv: list[str]
     cwd: Path
+
+
+@dataclass(frozen=True)
+class _PipelineOutcome:
+    """导出流水线执行后的中间清理与可选 GGUF 校验结果。"""
+
+    cleaned_intermediate: list[str]
+    gguf_verification: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -506,6 +553,196 @@ def default_export_dirname(adapter_id: str, fmt: str, quant: str) -> str:
     return f"{adapter_id}-{fmt}" if fmt == "merged" else f"{adapter_id}-{fmt}-{quant}"
 
 
+def is_vision_model(project: Project, model_dir: Path | None = None) -> bool:
+    """判定模型是否为视觉多模态（Spec 显式声明或本地 config.json 含视觉配置键）。"""
+    if project.model.modality == "vision":
+        return True
+    if model_dir is None:
+        return False
+    config = template_guard._read_safe_json(model_dir, template_guard.MODEL_CONFIG_NAME)
+    if config is None:
+        return False
+    return any(key in config and config[key] is not None for key in VISION_CONFIG_KEYS)
+
+
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return " ".join(content.splitlines()).strip()
+    if isinstance(content, list):
+        parts = [
+            " ".join(block["text"].splitlines()).strip()
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+            and block["text"].strip()
+        ]
+        return " ".join(parts).strip()
+    return ""
+
+
+def _extract_message_texts(record: Any) -> list[str]:
+    if not isinstance(record, dict):
+        return []
+    messages = record.get("messages")
+    if not isinstance(messages, list):
+        return []
+    out: list[str] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        text = _content_to_text(msg.get("content"))
+        if text:
+            out.append(text)
+    return out
+
+
+def _validate_imatrix_source(project_dir: Path) -> Path:
+    """R2 强约束：仅校验 datasets/validated/valid.jsonl 常规文件与无软链链。"""
+    valid_path = project_dir / VALID_JSONL_REL
+    try:
+        resolved = paths.assert_no_symlink_chain(valid_path, project_dir)
+    except FtwError as exc:
+        raise FtwError(
+            f"imatrix 校准源路径不安全：{VALID_JSONL_REL.as_posix()}",
+            code=EXIT_EXPORT,
+            hint="imatrix 校准仅允许读取非符号链接的 datasets/validated/valid.jsonl（R2）",
+        ) from exc
+    fd = template_guard._open_regular_readonly(resolved)
+    if fd is None:
+        raise FtwError(
+            f"缺少或不可读的 imatrix 校准文件：{VALID_JSONL_REL.as_posix()}",
+            code=EXIT_EXPORT,
+            hint="请先准备 datasets/validated/valid.jsonl（严禁使用评测集）",
+        )
+    os.close(fd)
+    return resolved
+
+
+def build_imatrix_calibration_file(
+    project_dir: Path,
+    dest_file: Path,
+    *,
+    max_lines: int = DEFAULT_IMATRIX_MAX_LINES,
+) -> int:
+    """仅从 datasets/validated/valid.jsonl 提取消息文本生成 imatrix 校准文件（R2）。"""
+    if max_lines <= 0:
+        raise FtwError("max_lines 必须为正整数", code=EXIT_CONFIG)
+    resolved = _validate_imatrix_source(project_dir)
+    fd = template_guard._open_regular_readonly(resolved)
+    if fd is None:
+        raise FtwError(f"无法安全打开校准源：{VALID_JSONL_REL.as_posix()}", code=EXIT_EXPORT)
+    lines: list[str] = []
+    bytes_read = 0
+    with os.fdopen(fd, "rb") as handle:
+        while len(lines) < max_lines and bytes_read < MAX_CALIBRATION_BYTES:
+            try:
+                raw_line = handle.readline(MAX_CALIBRATION_BYTES - bytes_read)
+            except OSError as exc:
+                raise FtwError(f"读取校准源失败：{exc}", code=EXIT_EXPORT) from exc
+            if not raw_line:
+                break
+            bytes_read += len(raw_line)
+            try:
+                record = json.loads(raw_line.decode("utf-8", errors="replace"))
+            except (json.JSONDecodeError, ValueError):
+                continue
+            remaining = max_lines - len(lines)
+            lines.extend(_extract_message_texts(record)[:remaining])
+    if not lines:
+        raise FtwError(
+            "valid.jsonl 未提取到可用于 imatrix 校准的非空消息文本",
+            code=EXIT_EXPORT,
+            hint="确认 datasets/validated/valid.jsonl 包含带非空文本的 messages 字段",
+        )
+    if dest_file.is_symlink():
+        raise FtwError(f"imatrix 校准输出不能是符号链接：{dest_file.name}", code=EXIT_EXPORT)
+    try:
+        fs.atomic_write_text(dest_file, "\n".join(lines) + "\n")
+    except FtwError as exc:
+        raise FtwError(exc.message, code=EXIT_EXPORT, hint=exc.hint) from exc
+    return len(lines)
+
+
+def _open_regular_gguf(path: Path, label: str) -> tuple[int, os.stat_result]:
+    if path.is_symlink():
+        raise FtwError(
+            f"{label} 文件不能是符号链接：{path.name}",
+            code=EXIT_EXPORT,
+            hint="确认导出已产出常规 GGUF 文件且路径不含符号链接",
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise FtwError(
+            f"{label} 文件无法安全打开（可能缺失或为符号链接）：{path.name}",
+            code=EXIT_EXPORT,
+            hint="确认导出已产出常规 GGUF 文件且路径不含符号链接",
+        ) from exc
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise FtwError(f"无法读取 {label} 文件元数据：{path.name}", code=EXIT_EXPORT) from exc
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise FtwError(
+            f"{label} 必须是常规文件（拒绝目录/FIFO/设备）：{path.name}",
+            code=EXIT_EXPORT,
+        )
+    return fd, st
+
+
+def _verify_single_gguf(path: Path, label: str) -> dict[str, Any]:
+    fd, st = _open_regular_gguf(path, label)
+    with os.fdopen(fd, "rb") as handle:
+        if st.st_size < GGUF_MIN_BYTES:
+            raise FtwError(
+                f"{label} 文件过小或已截断（{st.st_size} < {GGUF_MIN_BYTES}B）：{path.name}",
+                code=EXIT_EXPORT,
+            )
+        try:
+            header = handle.read(8)
+        except OSError as exc:
+            raise FtwError(f"无法读取 {label} 文件内容：{path.name}", code=EXIT_EXPORT) from exc
+    if len(header) < 8 or header[:4] != GGUF_MAGIC:
+        raise FtwError(f"{label} 文件头魔数非法（非 GGUF）：{path.name}", code=EXIT_EXPORT)
+    version = struct.unpack("<I", header[4:8])[0]
+    if version not in GGUF_VALID_VERSIONS:
+        raise FtwError(
+            f"{label} GGUF 版本不受支持（version={version}）：{path.name}",
+            code=EXIT_EXPORT,
+            hint=f"仅支持 GGUF 版本：{', '.join(str(v) for v in GGUF_VALID_VERSIONS)}",
+        )
+    return {
+        "path": path.name,
+        "size": st.st_size,
+        "magic": GGUF_MAGIC.decode("ascii"),
+        "version": version,
+    }
+
+
+def verify_gguf_artifact(gguf_path: Path, *, mmproj_path: Path | None = None) -> dict[str, Any]:
+    """校验 GGUF（及可选 mmproj）常规文件、最小体积、魔数与版本号（fail-closed 退 8）。"""
+    gguf_info = _verify_single_gguf(gguf_path, "GGUF")
+    mmproj_info = _verify_single_gguf(mmproj_path, "mmproj") if mmproj_path is not None else None
+    return {"ok": True, "gguf": gguf_info, "mmproj": mmproj_info}
+
+
+def _imatrix_enabled(plan: _ExportPlan) -> bool:
+    return plan.use_imatrix and plan.fmt in ("gguf", "ollama") and plan.quant != "f16"
+
+
+def _mmproj_enabled(plan: _ExportPlan) -> bool:
+    return plan.export_mmproj and plan.fmt in ("gguf", "ollama")
+
+
+def _final_gguf_path(plan: _ExportPlan) -> Path:
+    name = INTERMEDIATE_F16_NAME if plan.quant == "f16" else f"model-{plan.quant}.gguf"
+    return plan.destination / name
+
+
 def _build_plan(root: Path, name: str, options: ExportOptions) -> _ExportPlan:
     ollama_clean = options.ollama_name.strip()
     _validate_export_args(options.fmt, options.quant, ollama_clean)
@@ -526,6 +763,11 @@ def _build_plan(root: Path, name: str, options: ExportOptions) -> _ExportPlan:
     model_path = str(snapshot) if snapshot is not None else project.model.id
     template, warning = _resolve_template(project)
     merged_dir = destination if options.fmt == "merged" else destination / "merged"
+    export_mmproj = (
+        is_vision_model(project, snapshot)
+        if options.export_mmproj is None
+        else bool(options.export_mmproj)
+    )
     return _ExportPlan(
         root=root,
         project_dir=project_dir,
@@ -543,42 +785,76 @@ def _build_plan(root: Path, name: str, options: ExportOptions) -> _ExportPlan:
         template_warning=warning,
         ollama_name=ollama_clean or f"{name}-{adapter_id}",
         register=options.register,
+        use_imatrix=bool(options.use_imatrix),
+        export_mmproj=export_mmproj,
+        verify_smoke=bool(options.verify_smoke),
     )
 
 
+def _gguf_convert_args(plan: _ExportPlan, *, mmproj: bool = False) -> list[str]:
+    out = plan.destination / (MMPROJ_F16_NAME if mmproj else INTERMEDIATE_F16_NAME)
+    extra = ["--mmproj"] if mmproj else []
+    return [str(plan.merged_dir), *extra, "--outfile", str(out), "--outtype", "f16"]
+
+
+def _imatrix_argv(plan: _ExportPlan, imatrix_bin: str) -> list[str]:
+    return [
+        imatrix_bin,
+        "-m",
+        str(plan.destination / INTERMEDIATE_F16_NAME),
+        "-f",
+        str(plan.destination / IMATRIX_CALIBRATION_NAME),
+        "-o",
+        str(plan.destination / IMATRIX_DATA_NAME),
+    ]
+
+
+def _quantize_argv(plan: _ExportPlan, quant_bin: str, *, use_imatrix: bool) -> list[str]:
+    f16_path = plan.destination / INTERMEDIATE_F16_NAME
+    final_gguf = plan.destination / f"model-{plan.quant}.gguf"
+    argv = [quant_bin, str(f16_path), str(final_gguf), plan.quant.upper()]
+    if use_imatrix:
+        argv.extend(["--imatrix", str(plan.destination / IMATRIX_DATA_NAME)])
+    return argv
+
+
+def _gguf_preview_commands(plan: _ExportPlan) -> list[str]:
+    convert_tool = _find_llama_cpp_tool(CONVERT_SCRIPT, root=plan.root)
+    convert_str = str(convert_tool) if convert_tool else CONVERT_SCRIPT
+    commands = [shlex.join([sys.executable, convert_str, *_gguf_convert_args(plan)])]
+    if _mmproj_enabled(plan):
+        commands.append(
+            shlex.join([sys.executable, convert_str, *_gguf_convert_args(plan, mmproj=True)])
+        )
+    if plan.quant != "f16":
+        use_imatrix = _imatrix_enabled(plan)
+        if use_imatrix:
+            # 干跑仅校验 valid.jsonl 存在与非软链，不落盘 calibration.txt。
+            _validate_imatrix_source(plan.project_dir)
+            imatrix_tool = _find_llama_cpp_tool(IMATRIX_BINARY, root=plan.root)
+            imatrix_str = str(imatrix_tool) if imatrix_tool else IMATRIX_BINARY
+            commands.append(shlex.join(_imatrix_argv(plan, imatrix_str)))
+        quant_tool = _find_llama_cpp_tool(QUANTIZE_BINARY, root=plan.root)
+        quant_str = str(quant_tool) if quant_tool else QUANTIZE_BINARY
+        commands.append(shlex.join(_quantize_argv(plan, quant_str, use_imatrix=use_imatrix)))
+    return commands
+
+
 def _plan_preview_commands(plan: _ExportPlan) -> list[str]:
-    adapter = _engine()
+    adapter = _resolve_engine(plan.project)
     try:
         merge_argv = adapter.export_command(plan.recipe_path)
     except FtwError:
         merge_argv = [adapter.BINARY, "export", str(plan.recipe_path)]
     commands = [shlex.join(merge_argv)]
     if plan.fmt in ("gguf", "ollama"):
-        convert_tool = _find_llama_cpp_tool(CONVERT_SCRIPT, root=plan.root)
-        convert_str = str(convert_tool) if convert_tool else CONVERT_SCRIPT
-        f16_path = plan.destination / INTERMEDIATE_F16_NAME
-        convert_cmd = [
-            sys.executable,
-            convert_str,
-            str(plan.merged_dir),
-            "--outfile",
-            str(f16_path),
-            "--outtype",
-            "f16",
-        ]
-        commands.append(shlex.join(convert_cmd))
-        if plan.quant != "f16":
-            quant_tool = _find_llama_cpp_tool(QUANTIZE_BINARY, root=plan.root)
-            quant_str = str(quant_tool) if quant_tool else QUANTIZE_BINARY
-            final_gguf = plan.destination / f"model-{plan.quant}.gguf"
-            quant_cmd = [quant_str, str(f16_path), str(final_gguf), plan.quant.upper()]
-            commands.append(shlex.join(quant_cmd))
+        commands.extend(_gguf_preview_commands(plan))
     if plan.fmt == "ollama":
         commands.append(f"ollama create {plan.ollama_name} -f {MODELFILE_NAME}")
     return commands
 
 
-def _resolve_gguf_steps(plan: _ExportPlan) -> list[_StepCommand]:
+def _resolve_gguf_tools(plan: _ExportPlan) -> tuple[Path, Path | None, Path | None]:
     convert_tool = _find_llama_cpp_tool(CONVERT_SCRIPT, root=plan.root)
     quant_tool = (
         _find_llama_cpp_tool(QUANTIZE_BINARY, root=plan.root) if plan.quant != "f16" else None
@@ -589,36 +865,55 @@ def _resolve_gguf_steps(plan: _ExportPlan) -> list[_StepCommand]:
             code=EXIT_PREFLIGHT,
             hint=LLAMA_CPP_MISSING_HINT,
         )
-    f16_path = plan.destination / INTERMEDIATE_F16_NAME
+    imatrix_tool: Path | None = None
+    if _imatrix_enabled(plan):
+        imatrix_tool = _find_llama_cpp_tool(IMATRIX_BINARY, root=plan.root)
+        if imatrix_tool is None:
+            raise FtwError(
+                f"缺少 {IMATRIX_BINARY} 工具，无法执行 imatrix 校准量化",
+                code=EXIT_PREFLIGHT,
+                hint=LLAMA_CPP_MISSING_HINT,
+            )
+        _validate_imatrix_source(plan.project_dir)
+    return convert_tool, quant_tool, imatrix_tool
+
+
+def _resolve_gguf_steps(plan: _ExportPlan) -> list[_StepCommand]:
+    convert_tool, quant_tool, imatrix_tool = _resolve_gguf_tools(plan)
     steps = [
         _StepCommand(
-            argv=_script_argv(
-                convert_tool,
-                [str(plan.merged_dir), "--outfile", str(f16_path), "--outtype", "f16"],
-            ),
+            argv=_script_argv(convert_tool, _gguf_convert_args(plan)),
             cwd=plan.destination,
         )
     ]
-    if plan.quant != "f16" and quant_tool is not None:
-        final_gguf = plan.destination / f"model-{plan.quant}.gguf"
+    if _mmproj_enabled(plan):
         steps.append(
             _StepCommand(
-                argv=[str(quant_tool), str(f16_path), str(final_gguf), plan.quant.upper()],
+                argv=_script_argv(convert_tool, _gguf_convert_args(plan, mmproj=True)),
+                cwd=plan.destination,
+            )
+        )
+    if imatrix_tool is not None:
+        steps.append(
+            _StepCommand(argv=_imatrix_argv(plan, str(imatrix_tool)), cwd=plan.destination)
+        )
+    if plan.quant != "f16" and quant_tool is not None:
+        steps.append(
+            _StepCommand(
+                argv=_quantize_argv(plan, str(quant_tool), use_imatrix=imatrix_tool is not None),
                 cwd=plan.destination,
             )
         )
     return steps
 
 
-def _resolve_execution_steps(plan: _ExportPlan) -> tuple[list[_StepCommand], _StepCommand | None]:
-    try:
-        merge_argv = _engine().export_command(plan.recipe_path)
-    except FtwError as exc:
-        raise FtwError(exc.message, code=EXIT_PREFLIGHT, hint=exc.hint) from exc
-    steps: list[_StepCommand] = [_StepCommand(argv=merge_argv, cwd=plan.project_dir)]
+def _resolve_post_merge_steps(
+    plan: _ExportPlan,
+) -> tuple[list[_StepCommand], _StepCommand | None]:
+    post_steps: list[_StepCommand] = []
     register_step: _StepCommand | None = None
     if plan.fmt in ("gguf", "ollama"):
-        steps.extend(_resolve_gguf_steps(plan))
+        post_steps.extend(_resolve_gguf_steps(plan))
     if plan.fmt == "ollama" and plan.register:
         ollama_bin = shutil.which(OLLAMA_BINARY)
         if ollama_bin is None:
@@ -631,7 +926,31 @@ def _resolve_execution_steps(plan: _ExportPlan) -> tuple[list[_StepCommand], _St
             argv=[ollama_bin, "create", plan.ollama_name, "-f", MODELFILE_NAME],
             cwd=plan.destination,
         )
-    return steps, register_step
+    return post_steps, register_step
+
+
+def _resolve_merge_argv(plan: _ExportPlan) -> list[str]:
+    try:
+        return list(_resolve_engine(plan.project).export_command(plan.recipe_path))
+    except FtwError as exc:
+        raise FtwError(exc.message, code=EXIT_PREFLIGHT, hint=exc.hint) from exc
+
+
+def _preflight_engine_binary(plan: _ExportPlan) -> None:
+    adapter = _resolve_engine(plan.project)
+    binary_fn = getattr(adapter, "binary", None)
+    if not callable(binary_fn):
+        return
+    try:
+        binary_fn()
+    except FtwError as exc:
+        raise FtwError(exc.message, code=EXIT_PREFLIGHT, hint=exc.hint) from exc
+
+
+def _resolve_execution_steps(plan: _ExportPlan) -> tuple[list[_StepCommand], _StepCommand | None]:
+    post_steps, register_step = _resolve_post_merge_steps(plan)
+    merge_argv = _resolve_merge_argv(plan)
+    return [_StepCommand(argv=merge_argv, cwd=plan.project_dir), *post_steps], register_step
 
 
 def _export_lock_names(project_dir: Path, name: str) -> tuple[str, ...]:
@@ -856,8 +1175,8 @@ def verify_merged_export(
     return report
 
 
-def _write_export_inputs(plan: _ExportPlan, artifacts: _ExportArtifacts) -> None:
-    adapter = _engine()
+def _write_export_recipe(plan: _ExportPlan) -> Any:
+    adapter = _resolve_engine(plan.project)
     recipe = adapter.render_export_recipe(
         model_path=plan.model_path,
         adapter_path=str(plan.adapter_path),
@@ -871,6 +1190,10 @@ def _write_export_inputs(plan: _ExportPlan, artifacts: _ExportArtifacts) -> None
         yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False),
         encoding="utf-8",
     )
+    return adapter
+
+
+def _write_cmd_json(plan: _ExportPlan, adapter: Any, artifacts: _ExportArtifacts) -> None:
     _write_json(
         plan.destination / CMD_NAME,
         {
@@ -894,14 +1217,24 @@ def _write_export_inputs(plan: _ExportPlan, artifacts: _ExportArtifacts) -> None
     )
 
 
+def _write_export_inputs(plan: _ExportPlan, artifacts: _ExportArtifacts) -> None:
+    adapter = _write_export_recipe(plan)
+    _write_cmd_json(plan, adapter, artifacts)
+
+
+def _assert_mmproj_present(mmproj_path: Path) -> None:
+    fd, _st = _open_regular_gguf(mmproj_path, "mmproj")
+    os.close(fd)
+
+
 def _write_manifest(
     plan: _ExportPlan,
-    git_commit: str | None,
-    created_at: str,
+    artifacts: _ExportArtifacts,
     *,
-    cleaned_intermediate: list[str] | None = None,
+    outcome: _PipelineOutcome | None = None,
     verification: dict[str, Any] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
+    cleaned = outcome.cleaned_intermediate if outcome is not None else []
     manifest: dict[str, Any] = {
         "base_model": plan.project.model.id,
         "adapter": plan.adapter_rel,
@@ -909,11 +1242,18 @@ def _write_manifest(
         "quant": plan.quant if plan.fmt in ("gguf", "ollama") else None,
         "template": plan.template,
         "template_warning": plan.template_warning or None,
-        "cleaned_intermediate": list(cleaned_intermediate or []),
-        "git_commit": git_commit,
-        "created_at": created_at,
+        "cleaned_intermediate": list(cleaned),
+        "git_commit": artifacts.git_commit,
+        "created_at": artifacts.created_at,
         "files": _collect_manifest_files(plan.destination),
     }
+    if _mmproj_enabled(plan):
+        _assert_mmproj_present(plan.destination / MMPROJ_F16_NAME)
+        manifest["mmproj_file"] = MMPROJ_F16_NAME
+    if _imatrix_enabled(plan):
+        manifest["imatrix_used"] = True
+    if outcome is not None and outcome.gguf_verification is not None:
+        manifest["gguf_verification"] = outcome.gguf_verification
     if verification is not None:
         manifest["verification"] = verification
     manifest_path = plan.destination / MANIFEST_NAME
@@ -972,10 +1312,19 @@ def _run_export_pipeline(
     steps: list[_StepCommand],
     register_step: _StepCommand | None,
     log_path: Path | None,
-) -> list[str]:
+) -> _PipelineOutcome:
+    if _imatrix_enabled(plan):
+        build_imatrix_calibration_file(
+            plan.project_dir, plan.destination / IMATRIX_CALIBRATION_NAME
+        )
     secret_values = ws_settings.secret_values_for_scrub(plan.root)
     for step in steps:
         _run_step(step, log_path, secret_values=secret_values)
+    # 校验必须在删除中间 model-f16.gguf 之前完成，失败时保留 f16 便于排障重试。
+    gguf_verification: dict[str, Any] | None = None
+    if plan.verify_smoke and plan.fmt in ("gguf", "ollama"):
+        mmproj_path = plan.destination / MMPROJ_F16_NAME if _mmproj_enabled(plan) else None
+        gguf_verification = verify_gguf_artifact(_final_gguf_path(plan), mmproj_path=mmproj_path)
     cleaned = _cleanup_intermediate_f16(plan)
     if plan.fmt == "ollama":
         gguf_name = f"model-{plan.quant}.gguf"
@@ -989,7 +1338,7 @@ def _run_export_pipeline(
         )
         if register_step is not None:
             _run_step(register_step, log_path, secret_values=secret_values)
-    return cleaned
+    return _PipelineOutcome(cleaned_intermediate=cleaned, gguf_verification=gguf_verification)
 
 
 def _execute_export_under_job(
@@ -998,7 +1347,11 @@ def _execute_export_under_job(
     log_relative: str,
     log_path: Path | None,
 ) -> dict[str, Any]:
-    steps, register_step = _resolve_execution_steps(plan)
+    post_steps, register_step = _resolve_post_merge_steps(plan)
+    # 必须先落盘 export_recipe.yaml 再调用 export_command（MLX fuse 需读取配方拼装参数）。
+    adapter = _write_export_recipe(plan)
+    merge_argv = _resolve_merge_argv(plan)
+    steps = [_StepCommand(argv=merge_argv, cwd=plan.project_dir), *post_steps]
     all_steps = [*steps, *([register_step] if register_step is not None else [])]
     display_commands = [shlex.join(step.argv) for step in all_steps]
     if plan.fmt == "ollama" and register_step is None:
@@ -1011,8 +1364,8 @@ def _execute_export_under_job(
         git_commit=_git_head(plan.project_dir),
         created_at=_now_iso(),
     )
-    _write_export_inputs(plan, artifacts)
-    cleaned = _run_export_pipeline(plan, steps, register_step, log_path)
+    _write_cmd_json(plan, adapter, artifacts)
+    outcome = _run_export_pipeline(plan, steps, register_step, log_path)
     base_snapshot = Path(plan.model_path) if Path(plan.model_path).is_dir() else None
     verification = verify_merged_export(
         plan.merged_dir,
@@ -1021,20 +1374,19 @@ def _execute_export_under_job(
     )
     manifest_path, manifest = _write_manifest(
         plan,
-        artifacts.git_commit,
-        artifacts.created_at,
-        cleaned_intermediate=cleaned,
+        artifacts,
+        outcome=outcome,
         verification=verification,
     )
     return _build_export_result(plan, job_id, manifest_path, manifest, display_commands)
 
 
 def _execute_export(root: Path, plan: _ExportPlan) -> dict[str, Any]:
-    steps, register_step = _resolve_execution_steps(plan)
-    all_steps = [*steps, *([register_step] if register_step is not None else [])]
-    display_commands = [shlex.join(step.argv) for step in all_steps]
-    if plan.fmt == "ollama" and register_step is None:
-        display_commands.append(f"ollama create {plan.ollama_name} -f {MODELFILE_NAME}")
+    _resolve_post_merge_steps(plan)
+    _preflight_engine_binary(plan)
+    command = f"ftflow model export {plan.name} --format {plan.fmt}"
+    if plan.fmt in ("gguf", "ollama"):
+        command += f" --quant {plan.quant}"
     job_id = jobs.next_id()
     log_relative = f"state/logs/{job_id}.log"
     jobs.create_job(
@@ -1042,9 +1394,8 @@ def _execute_export(root: Path, plan: _ExportPlan) -> dict[str, Any]:
         job_id,
         plan.name,
         KIND_MODEL_EXPORT,
-        " && ".join(display_commands),
+        command,
         log_relative,
-        argv=steps[0].argv,
         run_dir=runner.relative_path(plan.destination, plan.project_dir),
     )
     jobs.mark_running(root, job_id)
@@ -1060,13 +1411,9 @@ def _execute_export(root: Path, plan: _ExportPlan) -> dict[str, Any]:
         raise FtwError(f"模型导出异常：{exc}", code=EXIT_EXPORT) from exc
 
 
-def describe_model_export(
-    root: Path, name: str, *, options: ExportOptions
-) -> tuple[str, str, list[str], dict[str, Any]]:
-    """预检导出计划并组装后台 model_export_cli 命令（不加锁、不建 Job）。"""
-    plan = _build_plan(root, name, options)
-    if not options.dry_run:
-        _resolve_execution_steps(plan)
+def _build_background_export_cli(
+    root: Path, name: str, options: ExportOptions
+) -> tuple[str, list[str]]:
     argv = [
         sys.executable,
         "-m",
@@ -1093,6 +1440,26 @@ def describe_model_export(
         command += f" --ollama-name {options.ollama_name}"
     if options.fmt == "ollama" and options.register:
         command += " --register"
+    return command, argv
+
+
+def describe_model_export(
+    root: Path, name: str, *, options: ExportOptions
+) -> tuple[str, str, list[str], dict[str, Any]]:
+    """预检导出计划并组装后台 model_export_cli 命令（不加锁、不建 Job）。"""
+    if not options.dry_run and (
+        options.use_imatrix or options.export_mmproj is not None or options.verify_smoke
+    ):
+        raise FtwError(
+            "当前后台 model_export_cli 暂不支持 use_imatrix/export_mmproj/verify_smoke，"
+            "请改用 dry_run=True 预览或 run_export_with_held_lock",
+            code=EXIT_CONFIG,
+        )
+    plan = _build_plan(root, name, options)
+    if not options.dry_run:
+        _resolve_post_merge_steps(plan)
+        _preflight_engine_binary(plan)
+    command, argv = _build_background_export_cli(root, name, options)
     preview = {
         "ok": True,
         "dry_run": options.dry_run,

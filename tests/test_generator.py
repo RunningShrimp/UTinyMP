@@ -148,13 +148,36 @@ def test_launch_script_uses_train_wrapper(tmp_path: Path) -> None:
     assert "llamafactory-cli train" not in body
 
 
-def test_generator_refuses_multi_step_spec(tmp_path: Path) -> None:
-    """多段训练不静默只取第一段：生成器直接报错（校验层已挡过一次）。"""
+def test_generator_multi_step_emits_pipeline_steps_and_enforces_limit(tmp_path: Path) -> None:
+    """单步零漂移不产出 pipeline_steps.yaml；2 步 sft->dpo 产出清单；4 步超限抛 FtwError。"""
     project = make_project(tmp_path)
     spec = yaml.safe_load((project / "project.yaml").read_text("utf-8"))
+    single_files = render_files(Project.model_validate(spec))
+    assert "recipes/pipeline_steps.yaml" not in single_files
+
     spec["training"]["steps"].append(
-        {"task": "sft", "method": "lora", "backend": "llamafactory"}
+        {
+            "task": "dpo",
+            "method": "lora",
+            "backend": "llamafactory",
+            "quant_scheme": "none",
+            "dpo": {"beta": 0.1, "loss_type": "sigmoid"},
+        }
     )
+    multi_files = render_files(Project.model_validate(spec))
+    assert "recipes/pipeline_steps.yaml" in multi_files
+    pipeline = yaml.safe_load(multi_files["recipes/pipeline_steps.yaml"])
+    assert pipeline["kind"] == "TrainingPipelineSteps"
+    assert [row["step"] for row in pipeline["steps"]] == [1, 2]
+    assert [row["task"] for row in pipeline["steps"]] == ["sft", "dpo"]
+    assert pipeline["steps"][0]["backend"] == "llamafactory"
+    assert pipeline["steps"][1]["dpo"]["beta"] == 0.1
+    assert pipeline["steps"][1]["quant_scheme"] == "none"
+
+    spec["training"]["steps"].extend([
+        {"task": "dpo", "method": "lora", "backend": "llamafactory"},
+        {"task": "grpo", "method": "qlora", "backend": "unsloth_trl"},
+    ])
     with pytest.raises(FtwError):
         render_files(Project.model_validate(spec))
 
@@ -466,6 +489,34 @@ def test_apply_recommendation_refuses_invalid_spec(tmp_path: Path) -> None:
     path.write_text("metadata: [broken\n", encoding="utf-8")
     with pytest.raises(FtwError):
         apply_recommendation(project_dir, _choice(), "local")
+
+
+def test_apply_recommendation_preserves_multi_step_and_quant_scheme(tmp_path: Path) -> None:
+    """多阶段 sft->dpo 工程应用推荐时保留第 2 步及第 1 步已有 quant_scheme。"""
+    project_dir = make_project(tmp_path)
+    spec_path = project_dir / "project.yaml"
+    spec = yaml.safe_load(spec_path.read_text("utf-8"))
+    spec["training"]["steps"][0]["quant_scheme"] = "nf4"
+    spec["training"]["steps"].append(
+        {
+            "task": "dpo",
+            "method": "lora",
+            "backend": "llamafactory",
+            "quant_scheme": "none",
+            "dpo": {"beta": 0.2, "loss_type": "sigmoid"},
+        }
+    )
+    spec_path.write_text(yaml.safe_dump(spec, allow_unicode=True, sort_keys=False), "utf-8")
+
+    apply_recommendation(project_dir, _choice(), "lab")
+    updated = yaml.safe_load(spec_path.read_text("utf-8"))
+    steps = updated["training"]["steps"]
+    assert len(steps) == 2
+    assert steps[0]["quant_scheme"] == "nf4"
+    assert steps[0]["method"] == "lora"
+    assert steps[1]["task"] == "dpo"
+    assert steps[1]["dpo"]["beta"] == 0.2
+    assert load_project(spec_path)[1] == []
 
 
 # ------------------------------------------------------- 11c 基线与再生成裁决

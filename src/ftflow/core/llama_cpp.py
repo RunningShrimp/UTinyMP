@@ -26,6 +26,9 @@ from ftflow.core.errors import EXIT_APPROVAL, EXIT_PREFLIGHT, FtwError
 ENV_LLAMA_CPP_DIR = "FTFLOW_LLAMA_CPP_DIR"
 CONVERT_SCRIPT = "convert_hf_to_gguf.py"
 QUANTIZE_BINARY = "llama-quantize"
+IMATRIX_BINARY = "llama-imatrix"
+MTMD_CLI_BINARY = "llama-mtmd-cli"
+LLAMA_CLI_BINARY = "llama-cli"
 CACHE_REL_ROOT = Path(paths.WORKSPACE_CACHE_DIR) / "tools" / "llama.cpp"
 PINNED_TAG = "unverified-2026-12-26"
 SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")

@@ -56,6 +56,7 @@ from ftflow.core.selector import (
     recommend,
 )
 from ftflow.core.spec import (
+    MAX_TRAINING_STEPS,
     SUPPORTED_TASKS,
     Project,
     TrackingSpec,
@@ -64,6 +65,8 @@ from ftflow.core.spec import (
     patch_spec,
     validate_mapping,
 )
+
+PIPELINE_STEPS_PATH = "recipes/pipeline_steps.yaml"
 
 # Spec → 配方键的直拷映射（ADR-0017 §5）：11c 漂移检测（core/drift.py）与改参数
 # 路由（agent/code_proposals.py）共用这一份，别再各写一张表。只收「值原样进配方」
@@ -259,7 +262,7 @@ def _recipe_values(project: Project) -> dict[str, str]:
     - scheduler/warmup_ratio 仅在 hyperparameters 中显式存在且非 None 时写入，
       避免旧工程产生误报漂移。
     """
-    step = _single_step(project)
+    step = _primary_step(project)
     hyper = project.training.hyperparameters
     options = project.training.backend_options
     finetuning_type, quantization_bit = recipe_method(step.method)
@@ -315,22 +318,48 @@ def _engine_version(package: str) -> str | None:
     return match.group(1) if match else None
 
 
-def _single_step(project: Project) -> TrainingStep:
-    """取唯一的训练步骤；多段直接报错，不静默只取第一段。
+def _primary_step(project: Project) -> TrainingStep:
+    """取主训练步骤（steps[0]）；校验 1 <= len(steps) <= MAX_TRAINING_STEPS。
 
-    校验层已经挡住多段（spec._training_errors），这里是绕过校验时的第二道闸。
+    校验层已经挡住空序列与超限步骤（spec._training_errors），这里是绕过校验时的第二道闸。
     """
-    if len(project.training.steps) != 1:
+    count = len(project.training.steps)
+    if count < 1 or count > MAX_TRAINING_STEPS:
         raise FtwError(
-            f"生成器只支持单段训练：Spec 里有 {len(project.training.steps)} 段",
-            hint="先 ftflow validate 修好 Spec（PRD §15：training.steps 预留）",
+            f"生成器仅支持 1–{MAX_TRAINING_STEPS} 段训练：Spec 里有 {count} 段",
+            code=EXIT_CONFIG,
+            hint="先 ftflow validate 修好 Spec",
         )
     return project.training.steps[0]
 
 
+def _render_pipeline_steps(steps: Sequence[TrainingStep]) -> str:
+    """渲染多阶段顺序训练清单（仅 len(steps) > 1 时调用，单步工程零漂移）。"""
+    rows: list[dict[str, Any]] = []
+    for index, step in enumerate(steps, start=1):
+        entry: dict[str, Any] = {
+            "step": index,
+            "task": step.task,
+            "method": step.method,
+            "backend": step.backend,
+            "quant_scheme": step.quant_scheme,
+        }
+        if step.dpo is not None:
+            entry["dpo"] = step.dpo.model_dump()
+        if step.grpo is not None:
+            entry["grpo"] = step.grpo.model_dump()
+        rows.append(entry)
+    payload = {
+        "apiVersion": "ftflow/v1",
+        "kind": "TrainingPipelineSteps",
+        "steps": rows,
+    }
+    return yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
+
+
 def _lock(project: Project) -> dict[str, Any]:
     """ftflow.lock 内容：生成器版本、模板 hash、引擎版本、镜像引用（运行时不读）。"""
-    step = _single_step(project)
+    step = _primary_step(project)
     return {
         "generator": {"name": "ftflow", "version": __version__},
         "templates": {"hash": template_hash()},
@@ -377,6 +406,8 @@ def render_files(project: Project) -> dict[str, str]:
     }
     files[PIPELINE_PATH] = yaml.safe_dump(pipeline, allow_unicode=True, sort_keys=False)
     files[LOCK_PATH] = yaml.safe_dump(_lock(project), allow_unicode=True, sort_keys=False)
+    if len(project.training.steps) > 1:
+        files[PIPELINE_STEPS_PATH] = _render_pipeline_steps(project.training.steps)
     return files
 
 
@@ -721,7 +752,7 @@ def selector_brief(project: Project, project_dir: Path) -> SelectorBrief:
     task 取唯一训练步（多段已被校验挡住）；goal 取 task.brief.goal，缺省退
     metadata.goal；code_heavy 本版没有识别口径，恒 False（03-selector §3 输入表）。
     """
-    step = _single_step(project)
+    step = _primary_step(project)
     brief = project.task.brief
     return SelectorBrief(
         task=step.task,
@@ -823,7 +854,7 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
             code=EXIT_CONFIG,
             hint="先 ftflow validate <name>",
         )
-    step = _single_step(project)
+    step = _primary_step(project)
     hyper = choice.hyperparams
     changes = [
         _change("/model/id", project.model.id, choice.model),
@@ -836,6 +867,12 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
         "backend": step.backend,
         "precision": choice.precision,
     }
+    if step.quant_scheme != "none":
+        new_step["quant_scheme"] = step.quant_scheme
+    if step.dpo is not None:
+        new_step["dpo"] = step.dpo.model_dump()
+    if step.grpo is not None:
+        new_step["grpo"] = step.grpo.model_dump()
     if hyper.rank is not None:
         new_step["lora"] = {
             "rank": hyper.rank,
@@ -892,12 +929,15 @@ def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict
     )
     states = edits.classify_files(project_dir, project)
     adopted = set(adopted_files(project_dir))
+    trailing_steps = [
+        trailing.model_dump(exclude_none=True) for trailing in project.training.steps[1:]
+    ]
     patch_spec(
         project_dir,
         {
             "model": {**project.model.model_dump(), "id": choice.model},
             "training": {
-                "steps": [new_step],
+                "steps": [new_step, *trailing_steps],
                 "efficiency": efficiency,
                 "target": target,
                 "hyperparameters": {**training.hyperparameters, **recommended_hyper},
@@ -1020,7 +1060,7 @@ def _apply_model_and_step_patch(
         model_raw["id"] = clean_id
     elif patch.model_source is not None and effective_source != "local":
         _validate_model_id_value(project.model.id, effective_source)
-    step = _single_step(project)
+    step = _primary_step(project)
     step_raw = updated_raw.setdefault("training", {}).setdefault("steps", [{}])[0]
     if patch.method is not None:
         changes.append(_change("/training/steps/0/method", step.method, patch.method))
@@ -1167,7 +1207,7 @@ def _check_mps_and_warnings(
         profile is not None
         and profile.accelerator == "mps"
         and patch.method is None
-        and _single_step(updated_project).method == "qlora"
+        and _primary_step(updated_project).method == "qlora"
     ):
         return [MPS_QLORA_WARNING]
     return []

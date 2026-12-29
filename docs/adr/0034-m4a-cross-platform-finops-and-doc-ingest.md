@@ -10,7 +10,7 @@ REQ: REQ-XPLAT-001, REQ-XPLAT-002
 
 ## 背景
 
-随阶段 0 / M3-C（`REQ-CLOUD-004` 远端导出回收清理、`REQ-EVAL-103` 双向换序盲评裁判与 Playground 回流飞轮）收口，仓库进入 M4-A（瘦身先行）阶段。对照 `2026-12-29` 代码实测，仍存在以下 5 类结构性缺口：
+随阶段 0 / M3-C（`REQ-CLOUD-004` 远端导出回收清理、`REQ-EVAL-103` 双向换序盲评裁判与 Playground 回流飞轮）收口，仓库启动 M4-A（瘦身先行）阶段。当时对照 `2026-12-29` 初始基线代码实测，存在以下 5 类结构性缺口（本 ADR 落地过程中各项进展如下标注）：
 
 1. **Windows 文件锁命名与共享语义（已修复）**：
    - 原先 `edit:demo` 等含冒号（`:`）的规范资源名直接拼入 `<canonical>.lock` 会在 NTFS 上触发备用数据流（ADS）；`src/ftflow/core/locks.py`（`_safe_lock_filename` / `_validate_resource`）现已实现 NTFS 安全百分比编码（`edit:demo` → `edit%3Ademo.lock`，先转义 `%` → `%25`）并拦截 Windows 保留设备名与尾部点/空白。
@@ -124,7 +124,7 @@ flowchart TD
    - **Vast.ai**：筛选报价与实例列表时硬约束 `reliability >= 0.98`（可配置只允许更严格阈值或显式覆盖并附告警），规避高掉线率节点导致训练中断与资金浪费。
 3. **R4 审批门（`confirm=False` fail-closed）**：
    - 当前已实现的变更写操作（开卡 `provision`、停机 `stop_instance`；续租与删卷留作后续按需）默认 `confirm: bool = False`。
-   - `confirm=False` 时一律**在发起任何变更 HTTP 请求前**抛出 `FtwError(..., code=EXIT_APPROVAL)`（退出码 `6`），支持 `dry_run=True` 仅返回预估费用、单价币种、风险告警与拟执行动作摘要；真实执行记录脱敏审计日志。
+   - `confirm=False` 时一律**在发起任何变更 HTTP 请求前**抛出 `FtwError(..., code=EXIT_APPROVAL)`（退出码 `6`），预演通过 `POST /api/cloud/providers/{provider}/plan`（调用 `plan_provision`）仅返回预估费用、单价币种、风险告警与拟执行动作摘要；真实执行记录脱敏审计日志。
 
 ### D5：零依赖内置文档解析、可选隔离 PDF 子进程与防泄漏切分桥接
 

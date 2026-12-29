@@ -1,4 +1,4 @@
-"""双源模型缓存查询、后台流式拉取与只读 ROI 测算（/api/roi/estimate）API 子路由（REQ-ECO-002）。"""
+"""双源模型缓存查询、后台流式拉取、ROI 测算与 RFT 评分器预览 API 子路由（REQ-ECO-002）。"""
 
 from __future__ import annotations
 
@@ -21,8 +21,9 @@ from ftflow.api.common import (
     scrub_obj,
     valid_project,
 )
-from ftflow.core import jobs, models, paths, roi, runner
+from ftflow.core import jobs, models, paths, rft_graders, roi, runner
 from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.spec import Strict
 from ftflow.supervisor import service
 
 ALLOWED_PULL_SOURCES = frozenset({"modelscope", "hf"})
@@ -46,6 +47,14 @@ class ModelPullRequest(BaseModel):
     model_id: str | None = Field(default=None, min_length=1, max_length=256)
     source: Literal["modelscope", "hf", "local", "http"] | None = None
     revision: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class RftGraderTestRequest(Strict):
+    """RFT 评分器批量试算请求体（禁 extra 字段，默认关闭 python_sandbox）。"""
+
+    spec: rft_graders.GraderSpec
+    samples: list[rft_graders.GraderSample] = Field(min_length=1, max_length=20)
+    allow_python_sandbox: bool = False
 
 
 def _safe_proj_dir(root: Path, name: str) -> Path:
@@ -178,8 +187,35 @@ def _dispatch_model_pull(
     return JSONResponse(status_code=202, content=scrub_obj(root, body))
 
 
+def _handle_rft_grader_test(
+    root: Path, payload: RftGraderTestRequest, request: Request
+) -> JSONResponse:
+    """处理 RFT 评分器 HTTP 试算请求（严禁 HTTP 端自授 python_sandbox 权限）。"""
+    if payload.allow_python_sandbox:
+        return ftw_problem_response(
+            root,
+            request,
+            FtwError(
+                "HTTP 接口禁用 python_sandbox 执行，请改用受控本地 CLI/容器执行",
+                code=EXIT_CONFIG,
+            ),
+        )
+    try:
+        report = rft_graders.evaluate_batch(
+            payload.spec,
+            payload.samples,
+            allow_python_sandbox=False,
+        )
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
+    return JSONResponse(
+        status_code=200,
+        content=scrub_obj(root, report.model_dump(mode="json")),
+    )
+
+
 def build_router(ctx: AppContext) -> APIRouter:
-    """装配双源模型缓存查询、拉取与 /api/roi/estimate 子路由。"""
+    """装配双源模型缓存查询/拉取、ROI 测算与 RFT 评分器预览子路由。"""
     router = APIRouter()
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/models/cache")
@@ -203,5 +239,15 @@ def build_router(ctx: AppContext) -> APIRouter:
         """只读 ROI 测算：纯函数返回成本对比与决策建议，不写磁盘或调用外部服务。"""
         result = roi.estimate_roi(payload)
         return JSONResponse(status_code=200, content=result.model_dump(mode="json"))
+
+    @router.get(f"{API_PREFIX}/rft/graders/presets")
+    def get_rft_grader_presets() -> JSONResponse:
+        """返回内置 RFT 评分器预设列表（只读）。"""
+        return JSONResponse(status_code=200, content={"presets": rft_graders.list_presets()})
+
+    @router.post(f"{API_PREFIX}/rft/graders/test")
+    def test_rft_grader(payload: RftGraderTestRequest, request: Request) -> JSONResponse:
+        """试算声明式 RFT 评分器（HTTP 禁用 python_sandbox，FtwError 映射 Problem Details）。"""
+        return _handle_rft_grader_test(ctx.root, payload, request)
 
     return router

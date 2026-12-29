@@ -296,20 +296,18 @@ class Capability:
     packages_note: str = field(default="")
 
 
-# 能力矩阵（03-selector §3）：本版仅 sft（R6）；QLoRA 需要 bitsandbytes；
-# 引擎本身对 cuda/mps/cpu 都能跑，方法×加速器的冲突在 UNSUPPORTED_COMBINATIONS。
+# 能力矩阵（03-selector §3 / ADR-0035）：已启用 sft 与 dpo，grpo 移至 unsloth_trl；
+# QLoRA 需要 bitsandbytes；引擎本身对 cuda/mps/cpu 都能跑，跨维冲突在 UNSUPPORTED_COMBINATIONS。
 ADAPTER_CAPABILITIES: dict[str, dict[str, Capability]] = {
     "task": {
         "sft": Capability(),
-        "dpo": Capability(
-            supported=False,
-            reason_template="本版 adapter 仅支持 sft：task={value} 走 ADR 另立里程碑"
-                            "（PRD §5.3 #1）",
-        ),
+        "dpo": Capability(),
         "grpo": Capability(
             supported=False,
-            reason_template="本版 adapter 仅支持 sft：task={value} 走 ADR 另立里程碑"
-                            "（PRD §5.3 #1）",
+            reason_template=(
+                "llamafactory 适配器不支持 grpo：task={value} 请转向 unsloth_trl 适配器"
+                "（ADR-0035）"
+            ),
         ),
     },
     "method": {
@@ -331,12 +329,27 @@ ADAPTER_CAPABILITIES: dict[str, dict[str, Capability]] = {
         "mps": Capability(),
         "cpu": Capability(),
     },
+    "modality": {
+        "text": Capability(),
+        "vision": Capability(),
+    },
     "backend": {
         KIND: Capability(),
         "unsloth": Capability(
             supported=False,
-            reason_template="backend={value} 排 M8 专项评估（efficient-training §2.3 P2），"
-                            "本版未接入",
+            reason_template="backend={value} 已统一为 unsloth_trl，由专属适配器承担（ADR-0035）",
+        ),
+        "unsloth_trl": Capability(
+            supported=False,
+            reason_template=(
+                "backend={value} 由专属 unsloth_trl 适配器承担，不由 llamafactory 处理（ADR-0035）"
+            ),
+        ),
+        "mlx": Capability(
+            supported=False,
+            reason_template=(
+                "backend={value} 由专属 mlx 适配器承担，不由 llamafactory 处理（ADR-0035）"
+            ),
         ),
     },
 }
@@ -485,7 +498,20 @@ def install_command(locked_version: str) -> str:
 # 或 eval_loss（eval 行），行里出现哪个键就收哪个键；收尾汇总行没有这两个键，不收。
 # tokens_per_s 在 LF 0.9.5 日志里尚未实测（#18）：解析不到就「缺」，监控侧不得用它
 # 触发告警，这里不做任何缺省补值。
-METRIC_KEYS = ("loss", "learning_rate", "epoch", "grad_norm", "eval_loss", "tokens_per_s")
+METRIC_KEYS = (
+    "loss",
+    "learning_rate",
+    "epoch",
+    "grad_norm",
+    "eval_loss",
+    "tokens_per_s",
+    "rewards/chosen",
+    "rewards/rejected",
+    "rewards/margins",
+    "reward",
+    "kl",
+    "clip_ratio",
+)
 # 报错行：平台要能说清「这次为什么挂了」。
 ERROR_MARKERS = ("Traceback (most recent call last)", "Error:", "error:", "Exception:")
 # OOM 的特征行：引擎分配显存时炸。

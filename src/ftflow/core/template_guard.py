@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +25,12 @@ MAX_SAMPLE_LINES = 200
 THINK_MARKERS: tuple[str, ...] = ("<think>", "enable_thinking")
 TOOL_CALL_MARKERS: tuple[str, ...] = ("<tool_call>", "</tool_call>")
 DEFAULT_ZERO_EMBED_EPS = 1e-12
+MIN_THINK_RATIO_TURNS = 10
+THINK_RATIO_LOW = 0.05
+THINK_RATIO_HIGH = 0.95
+_THINK_TAG_RE = re.compile(r"</?think>")
+_TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
+_TEMPLATE_TOOL_RE = re.compile(r"\btools?\b|\btool_calls?\b")
 
 TOKENIZER_CONFIG_NAME = "tokenizer_config.json"
 MODEL_CONFIG_NAME = "config.json"
@@ -49,6 +56,54 @@ class TemplateAudit:
     ok: bool
     findings: list[TemplateFinding]
     summary: str
+
+
+@dataclass(frozen=True)
+class ThinkingToolStats:
+    """对话样本的思考标签与工具调用统计。"""
+
+    total_assistant_turns: int
+    thinking_turns: int
+    thinking_ratio: float
+    unclosed_think_count: int
+    orphan_close_think_count: int
+    leaked_think_after_close_count: int
+    tool_role_turns: int
+    tool_call_turns: int
+    invalid_tool_call_count: int
+    orphan_tool_role_count: int
+
+
+@dataclass
+class _ThinkingToolAcc:
+    total_assistant_turns: int = 0
+    thinking_turns: int = 0
+    unclosed_think_count: int = 0
+    orphan_close_think_count: int = 0
+    leaked_think_after_close_count: int = 0
+    tool_role_turns: int = 0
+    tool_call_turns: int = 0
+    invalid_tool_call_count: int = 0
+    orphan_tool_role_count: int = 0
+
+    def to_stats(self) -> ThinkingToolStats:
+        ratio = (
+            self.thinking_turns / self.total_assistant_turns
+            if self.total_assistant_turns > 0
+            else 0.0
+        )
+        return ThinkingToolStats(
+            total_assistant_turns=self.total_assistant_turns,
+            thinking_turns=self.thinking_turns,
+            thinking_ratio=ratio,
+            unclosed_think_count=self.unclosed_think_count,
+            orphan_close_think_count=self.orphan_close_think_count,
+            leaked_think_after_close_count=self.leaked_think_after_close_count,
+            tool_role_turns=self.tool_role_turns,
+            tool_call_turns=self.tool_call_turns,
+            invalid_tool_call_count=self.invalid_tool_call_count,
+            orphan_tool_role_count=self.orphan_tool_role_count,
+        )
 
 
 def _open_regular_readonly(path: Path) -> int | None:
@@ -364,17 +419,257 @@ def _collect_strings(value: Any, out: list[str]) -> None:
             stack.extend(reversed(list(current.values())))
 
 
-def _read_train_samples(project_dir: Path) -> list[str]:
-    """安全采样 datasets/validated/train.jsonl 最多 MAX_SAMPLE_LINES 行（总字节 <= 2 MiB）。"""
+def _has_think_tag(text: str) -> bool:
+    return "<think>" in text or "</think>" in text
+
+
+def _scan_think_tags(text: str) -> tuple[int, int]:
+    """扫描单条 assistant 文本中的 <think> 配对状态，返回 (unclosed, orphan_close)。"""
+    depth = 0
+    orphan = 0
+    for match in _THINK_TAG_RE.finditer(text):
+        if match.group(0) == "<think>":
+            depth += 1
+        elif depth > 0:
+            depth -= 1
+        else:
+            orphan += 1
+    return (1 if depth > 0 else 0, 1 if orphan > 0 else 0)
+
+
+def _extract_turns(sample: Mapping[str, Any]) -> list[dict[str, Any]]:
+    raw = sample.get("messages")
+    if not isinstance(raw, list):
+        raw = sample.get("conversations")
+    if not isinstance(raw, list):
+        return []
+    return [item for item in raw if isinstance(item, dict)]
+
+
+def _message_role(msg: Mapping[str, Any]) -> str:
+    raw = msg.get("role")
+    if not isinstance(raw, str):
+        raw = msg.get("from")
+    if not isinstance(raw, str):
+        return ""
+    role = raw.strip().lower()
+    return "assistant" if role == "gpt" else role
+
+
+def _extract_message_text(msg: Mapping[str, Any]) -> str:
+    raw = msg.get("content") if "content" in msg else msg.get("value")
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        parts = [
+            item["text"]
+            for item in raw
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        return "\n".join(parts)
+    return ""
+
+
+def _is_valid_json_args(args: Any) -> bool:
+    if isinstance(args, dict):
+        return True
+    if not isinstance(args, str):
+        return False
+    try:
+        parsed = json.loads(args)
+    except (json.JSONDecodeError, ValueError):
+        return False
+    return isinstance(parsed, dict)
+
+
+def _args_contain_think(args: Any) -> bool:
+    if isinstance(args, str):
+        return _has_think_tag(args)
+    if isinstance(args, (dict, list)):
+        collected: list[str] = []
+        _collect_strings(args, collected)
+        return any(_has_think_tag(part) for part in collected)
+    return False
+
+
+def _inspect_tool_calls(tool_calls: Any) -> tuple[bool, int, int]:
+    """校验单条消息的 tool_calls，返回 (has_tool_call, invalid_count, leaked_think_count)。"""
+    if tool_calls is None:
+        return False, 0, 0
+    if not isinstance(tool_calls, list):
+        return False, 1, 0
+    if not tool_calls:
+        return False, 0, 0
+    invalid = 0
+    leaked = 0
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            invalid += 1
+            continue
+        fn = call.get("function")
+        if not isinstance(fn, dict):
+            invalid += 1
+            continue
+        name = fn.get("name")
+        args = fn.get("arguments")
+        if (isinstance(name, str) and _has_think_tag(name)) or _args_contain_think(args):
+            leaked += 1
+        if not (isinstance(name, str) and name.strip() and _is_valid_json_args(args)):
+            invalid += 1
+    return True, invalid, leaked
+
+
+def _process_assistant_turn(msg: Mapping[str, Any], acc: _ThinkingToolAcc) -> bool:
+    acc.total_assistant_turns += 1
+    text = _extract_message_text(msg)
+    reasoning = msg.get("reasoning_content")
+    has_reasoning = isinstance(reasoning, str) and bool(reasoning.strip())
+    if _has_think_tag(text) or has_reasoning:
+        acc.thinking_turns += 1
+    unclosed, orphan = _scan_think_tags(text)
+    acc.unclosed_think_count += unclosed
+    acc.orphan_close_think_count += orphan
+    for block in _TOOL_CALL_BLOCK_RE.finditer(text):
+        if _has_think_tag(block.group(1)):
+            acc.leaked_think_after_close_count += 1
+    has_struct_call, invalid, leaked = _inspect_tool_calls(msg.get("tool_calls"))
+    acc.invalid_tool_call_count += invalid
+    acc.leaked_think_after_close_count += leaked
+    has_call = has_struct_call or "<tool_call>" in text
+    if has_call:
+        acc.tool_call_turns += 1
+    return has_call
+
+
+def compute_thinking_stats(samples: Sequence[dict[str, Any]]) -> ThinkingToolStats:
+    """统计对话样本中的思考标签配对、配比与工具调用结构异常。"""
+    acc = _ThinkingToolAcc()
+    for sample in samples:
+        if not isinstance(sample, Mapping):
+            continue
+        # 仅在紧跟含 tool_calls/<tool_call> 的 assistant 后放行连续多条 role=tool 回包
+        expecting_tool = False
+        for msg in _extract_turns(sample):
+            role = _message_role(msg)
+            if role == "tool":
+                acc.tool_role_turns += 1
+                if not expecting_tool:
+                    acc.orphan_tool_role_count += 1
+            elif role == "assistant":
+                expecting_tool = _process_assistant_turn(msg, acc)
+            else:
+                expecting_tool = False
+    return acc.to_stats()
+
+
+def _check_tool_role_masking(
+    stats: ThinkingToolStats,
+    chat_template: str,
+) -> TemplateFinding | None:
+    if stats.tool_role_turns <= 0:
+        return None
+    template_text = chat_template.strip()
+    if template_text and _TEMPLATE_TOOL_RE.search(template_text.lower()):
+        return None
+    if template_text:
+        message = (
+            f"样本含 {stats.tool_role_turns} 条 role=tool 消息，但 chat_template 未提及 "
+            "tool/tool_calls，存在工具回包被误算梯度的风险"
+        )
+    else:
+        message = (
+            f"样本含 {stats.tool_role_turns} 条 role=tool 消息，未提供含 tool/tool_calls "
+            "分支的 chat_template，需确认已启用 loss masking"
+        )
+    return TemplateFinding(
+        code="TOOL_ROLE_LOSS_MASKING",
+        severity="warning",
+        message=message,
+        hint="请对 role: tool 输出启用 loss masking（assistant-only loss），并核对模板工具分支",
+    )
+
+
+def _check_thinking_leakage(stats: ThinkingToolStats) -> TemplateFinding | None:
+    if (
+        stats.unclosed_think_count <= 0
+        and stats.orphan_close_think_count <= 0
+        and stats.leaked_think_after_close_count <= 0
+    ):
+        return None
+    return TemplateFinding(
+        code="THINKING_LEAKAGE",
+        severity="error",
+        message=(
+            f"检测到思考标签异常（未闭合 {stats.unclosed_think_count}、"
+            f"孤立闭合 {stats.orphan_close_think_count}、"
+            f"工具参数泄漏 {stats.leaked_think_after_close_count}）"
+        ),
+        hint="请修正 assistant 的 <think>/</think> 配对，并清除 tool_calls 参数中的思考标签",
+    )
+
+
+def _check_think_ratio(stats: ThinkingToolStats) -> TemplateFinding | None:
+    if stats.thinking_turns <= 0 or stats.total_assistant_turns < MIN_THINK_RATIO_TURNS:
+        return None
+    if THINK_RATIO_LOW <= stats.thinking_ratio <= THINK_RATIO_HIGH:
+        return None
+    pct = stats.thinking_ratio * 100.0
+    return TemplateFinding(
+        code="THINK_RATIO_IMBALANCE",
+        severity="warning",
+        message=(
+            f"思考回复占比失衡（{stats.thinking_turns}/{stats.total_assistant_turns}，"
+            f"约 {pct:.1f}%）"
+        ),
+        hint="建议平衡思考/直答样本配比（推荐控制在 5%~95% 之间），防止模型过度思考或退化直答",
+    )
+
+
+def _check_tool_call_schema(stats: ThinkingToolStats) -> TemplateFinding | None:
+    if stats.invalid_tool_call_count <= 0 and stats.orphan_tool_role_count <= 0:
+        return None
+    return TemplateFinding(
+        code="TOOL_CALL_SCHEMA_INVALID",
+        severity="error",
+        message=(
+            f"检测到非法工具调用（schema 异常 {stats.invalid_tool_call_count}、"
+            f"孤立 role=tool {stats.orphan_tool_role_count}）"
+        ),
+        hint=(
+            "请确保每条 tool_calls 含非空 function.name 与合法 JSON function.arguments，"
+            "且 role=tool 紧跟含 tool_calls 或 <tool_call> 的 assistant 消息"
+        ),
+    )
+
+
+def audit_tool_calling_and_thinking(
+    samples: Sequence[dict[str, Any]],
+    *,
+    chat_template: str = "",
+) -> list[TemplateFinding]:
+    """体检对话样本的思考泄漏、思考配比、工具调用 schema 与 role=tool loss masking。"""
+    stats = compute_thinking_stats(samples)
+    checks = (
+        _check_thinking_leakage(stats),
+        _check_think_ratio(stats),
+        _check_tool_call_schema(stats),
+        _check_tool_role_masking(stats, chat_template),
+    )
+    return [item for item in checks if item is not None]
+
+
+def _load_train_sample_data(project_dir: Path) -> tuple[list[str], list[dict[str, Any]]]:
+    """安全采样 datasets/validated/train.jsonl 前 MAX_SAMPLE_LINES 行（总字节 <= 2 MiB）。"""
     train_path = project_dir / TRAIN_JSONL_REL
     try:
         resolved = paths.assert_no_symlink_chain(train_path, project_dir)
     except (FtwError, OSError):
-        return []
+        return [], []
     fd = _open_regular_readonly(resolved)
     if fd is None:
-        return []
+        return [], []
     texts: list[str] = []
+    records: list[dict[str, Any]] = []
     bytes_read = 0
     with os.fdopen(fd, "rb") as handle:
         for _ in range(MAX_SAMPLE_LINES):
@@ -393,6 +688,14 @@ def _read_train_samples(project_dir: Path) -> list[str]:
             except (json.JSONDecodeError, ValueError):
                 continue
             _collect_strings(record, texts)
+            if isinstance(record, dict):
+                records.append(record)
+    return texts, records
+
+
+def _read_train_samples(project_dir: Path) -> list[str]:
+    """安全采样 datasets/validated/train.jsonl 最多 MAX_SAMPLE_LINES 行（总字节 <= 2 MiB）。"""
+    texts, _records = _load_train_sample_data(project_dir)
     return texts
 
 
@@ -436,10 +739,18 @@ def audit_project_template(project_dir: Path) -> TemplateAudit:
         snapshot = None
     if snapshot is None:
         return TemplateAudit(ok=True, findings=[], summary="本地暂无模型快照，跳过模板检查")
-    sample_texts = _read_train_samples(project_dir)
+    sample_texts, sample_records = _load_train_sample_data(project_dir)
     lora_freeze_embed = _is_lora_freeze_embed(project)
-    return inspect_tokenizer_dir(
+    audit = inspect_tokenizer_dir(
         snapshot,
         sample_texts=sample_texts,
         lora_freeze_embed=lora_freeze_embed,
     )
+    if not sample_records:
+        return audit
+    tok_cfg = _read_safe_json(snapshot, TOKENIZER_CONFIG_NAME)
+    _, template_text = _extract_chat_template(tok_cfg) if tok_cfg is not None else (False, "")
+    extra_findings = audit_tool_calling_and_thinking(sample_records, chat_template=template_text)
+    if not extra_findings:
+        return audit
+    return _build_audit([*audit.findings, *extra_findings])

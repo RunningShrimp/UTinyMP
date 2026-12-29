@@ -40,8 +40,8 @@ epochs：sample_count<1000（含未知）→3、≤10000→2、>10000→1；
 cutoff_len = clamp(p95×1.2, 512, 2048) 上取 128 倍数，p95 缺失回退 1024；
 bs=1、grad_accum=16（等效 16）；method=qlora 且 预算−估算 ≥4GB → bs=2。
 
-R6：task ∉ spec.SUPPORTED_TASKS → unsupported 行，不出卡片；task=grpo 附显存参考
-（0.5B~4B 12G 可行：LoRA/QLoRA + num_generations=8 起步；7B 全参 40~80 GB 拒）。
+R6：task ∉ spec.SUPPORTED_TASKS → unsupported 行，不出卡片；task=dpo/grpo 按增强显存
+算式输出推荐卡（task=grpo 附 DAPO 默认、GRPO 显存参考与 FP16 防失配提示）。
 
 数字格式：估算两位小数去尾零（6.64/16/5.4），预算一位小数去尾零（10.8）。
 """
@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import Field
@@ -66,6 +67,15 @@ VRAM_LORA_PER_B = 2.0
 VRAM_LORA_BASE_GB = 2.0
 VRAM_QLORA_PER_B = 0.52
 VRAM_QLORA_BASE_GB = 3.0
+VRAM_CONTEXT_REF_LEN = 2048
+VRAM_CONTEXT_PER_2K_PER_B = 0.35
+VRAM_DPO_REF_FULL_PER_B = 2.0
+VRAM_DPO_REF_ADAPTER_PER_B = 0.52
+VRAM_GRPO_GEN_PER_B = 0.15
+VRAM_GRPO_BASE_GB = 1.5
+VRAM_GRPO_MIN_GENERATIONS = 2
+DEFAULT_GRPO_GENERATIONS = 8
+VRAM_VISION_TOWER_GB = 1.8
 BUDGET_RATIO = 0.9
 MPS_MEMORY_RATIO = 0.6
 
@@ -144,6 +154,9 @@ class CatalogModel(Strict):
     download_gb: float
     chinese_score: int
     summary: str
+    modality: Literal["text", "vision"] = "text"
+    supports_tools: bool = True
+    supports_thinking: bool = False
 
 
 # 候选白名单常量表（03-selector §3：Qwen2.5/Qwen3 0.5B~14B，默认自动选型基线不动）。
@@ -268,6 +281,57 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         params_b=9.0, tier="medium", download_gb=18.8, chinese_score=92,
         summary="智谱更新版 9B 基座，中文理解与工具调用强",
     ),
+    CatalogModel(
+        id="Qwen/Qwen3.5-0.8B", series="Qwen", family="Qwen3.5",
+        params_b=0.8, tier="tiny", download_gb=1.6, chinese_score=80,
+        summary="Qwen3.5 超轻量原生思考基座，适合冒烟与端侧实验",
+        supports_thinking=True,
+    ),
+    CatalogModel(
+        id="Qwen/Qwen3.5-4B", series="Qwen", family="Qwen3.5",
+        params_b=4.0, tier="small", download_gb=8.0, chinese_score=91,
+        summary="Qwen3.5 4B 思考增强甜点基座，单卡友好",
+        supports_thinking=True,
+    ),
+    CatalogModel(
+        id="Qwen/Qwen3.5-9B", series="Qwen", family="Qwen3.5",
+        params_b=9.0, tier="medium", download_gb=18.0, chinese_score=95,
+        summary="Qwen3.5 9B 旗舰思考基座，复杂推理与工具调用兼备",
+        supports_thinking=True,
+    ),
+    CatalogModel(
+        id="Qwen/Qwen3-VL-4B-Instruct", series="Qwen", family="Qwen3-VL",
+        params_b=4.0, tier="small", download_gb=8.8, chinese_score=89,
+        summary="Qwen3-VL 4B 图文多模态指令基座",
+        modality="vision",
+    ),
+    CatalogModel(
+        id="Qwen/Qwen3-VL-8B-Instruct", series="Qwen", family="Qwen3-VL",
+        params_b=8.0, tier="medium", download_gb=17.0, chinese_score=93,
+        summary="Qwen3-VL 8B 图文多模态主力基座",
+        modality="vision",
+    ),
+    CatalogModel(
+        id="LLM-Research/gemma-4-E2B-it",
+        hf_id="google/gemma-4-E2B-it", series="Gemma", family="Gemma-4",
+        params_b=2.3, tier="small", download_gb=5.2, chinese_score=78,
+        summary="Gemma-4 紧凑多模态基座，低显存视觉微调优选",
+        modality="vision",
+    ),
+    CatalogModel(
+        id="LLM-Research/gemma-4-E4B-it",
+        hf_id="google/gemma-4-E4B-it", series="Gemma", family="Gemma-4",
+        params_b=4.5, tier="small", download_gb=9.6, chinese_score=83,
+        summary="Gemma-4 均衡多模态指令基座",
+        modality="vision",
+    ),
+    CatalogModel(
+        id="LLM-Research/FunctionGemma-270M-it",
+        hf_id="google/functiongemma-270m-it", series="Gemma", family="Gemma-4",
+        params_b=0.27, tier="tiny", download_gb=0.6, chinese_score=65,
+        summary="超轻量端侧工具调用专用基座",
+        supports_tools=True,
+    ),
 )
 
 
@@ -283,6 +347,27 @@ class SelectorBrief(Strict):
     goal: str | None = None
     code_heavy: bool = False
     backend: str | None = None
+    modality: Literal["text", "vision"] = "text"
+    cutoff_len: int | None = None
+    num_generations: int = DEFAULT_GRPO_GENERATIONS
+
+
+@dataclass(frozen=True)
+class VramOptions:
+    """增强显存估算附加项：上下文长度、对齐/强化任务、组采样数与视觉模态。"""
+
+    cutoff_len: int = CUTOFF_MAX
+    task: str = "sft"
+    num_generations: int = DEFAULT_GRPO_GENERATIONS
+    modality: Literal["text", "vision"] = "text"
+
+
+@dataclass(frozen=True)
+class _SelectCtx:
+    brief: SelectorBrief
+    profile: HardwareProfile
+    budget: float
+    vram: VramOptions
 
 
 class EfficiencySwitches(Strict):
@@ -355,6 +440,54 @@ def _est_gb(params_b: float, method: str) -> float:
     return params_b * VRAM_QLORA_PER_B + VRAM_QLORA_BASE_GB
 
 
+def estimate_vram_gb(
+    params_b: float,
+    method: str,
+    *,
+    options: VramOptions | None = None,
+) -> float:
+    """增强显存估算（GB）：在 SFT 基准上叠加长上下文、DPO/GRPO 与视觉开销。"""
+    opt = options or VramOptions()
+    total = _est_gb(params_b, method)
+    if opt.cutoff_len > VRAM_CONTEXT_REF_LEN:
+        extra_blocks = (opt.cutoff_len - VRAM_CONTEXT_REF_LEN) / float(VRAM_CONTEXT_REF_LEN)
+        total += extra_blocks * (VRAM_CONTEXT_PER_2K_PER_B * params_b)
+    if opt.task == "dpo":
+        ref_per_b = VRAM_DPO_REF_FULL_PER_B if method == "full" else VRAM_DPO_REF_ADAPTER_PER_B
+        total += params_b * ref_per_b
+    elif opt.task == "grpo":
+        gens = max(VRAM_GRPO_MIN_GENERATIONS, opt.num_generations)
+        total += params_b * VRAM_GRPO_GEN_PER_B * gens + VRAM_GRPO_BASE_GB
+    if opt.modality == "vision":
+        total += VRAM_VISION_TOWER_GB
+    return total
+
+
+def _uses_enhanced_vram(opt: VramOptions) -> bool:
+    return opt.task != "sft" or opt.cutoff_len > VRAM_CONTEXT_REF_LEN or opt.modality != "text"
+
+
+def _effective_cutoff(brief: SelectorBrief) -> int:
+    if brief.cutoff_len is not None and brief.cutoff_len > 0:
+        return brief.cutoff_len
+    return _cutoff_len(brief.p95_tokens)
+
+
+def _vram_options_for(brief: SelectorBrief) -> VramOptions:
+    return VramOptions(
+        cutoff_len=_effective_cutoff(brief),
+        task=brief.task,
+        num_generations=brief.num_generations,
+        modality=brief.modality,
+    )
+
+
+def _est_for(params_b: float, method: str, opt: VramOptions) -> float:
+    if not _uses_enhanced_vram(opt):
+        return _est_gb(params_b, method)
+    return estimate_vram_gb(params_b, method, options=opt)
+
+
 def _formula(params_b: float, method: str) -> str:
     """算式字符串，如「7×2+2=16GB」「7×0.52+3=6.64GB」「0.5×16=8GB」。"""
     est = _fmt2(_est_gb(params_b, method))
@@ -363,6 +496,31 @@ def _formula(params_b: float, method: str) -> str:
     per_b = VRAM_LORA_PER_B if method == "lora" else VRAM_QLORA_PER_B
     base = VRAM_LORA_BASE_GB if method == "lora" else VRAM_QLORA_BASE_GB
     return f"{params_b:g}×{per_b:g}+{base:g}={est}GB"
+
+
+def _formula_for(params_b: float, method: str, opt: VramOptions) -> str:
+    """默认 SFT 复用既有 _formula，其余场景显式列出增强项以便复算。"""
+    if not _uses_enhanced_vram(opt):
+        return _formula(params_b, method)
+    if method == "full":
+        parts = [f"{params_b:g}×{VRAM_FULL_PER_B:g}"]
+    else:
+        per_b = VRAM_LORA_PER_B if method == "lora" else VRAM_QLORA_PER_B
+        base = VRAM_LORA_BASE_GB if method == "lora" else VRAM_QLORA_BASE_GB
+        parts = [f"{params_b:g}×{per_b:g}+{base:g}"]
+    if opt.cutoff_len > VRAM_CONTEXT_REF_LEN:
+        extra_blocks = (opt.cutoff_len - VRAM_CONTEXT_REF_LEN) / float(VRAM_CONTEXT_REF_LEN)
+        parts.append(f"{_fmt2(extra_blocks)}×{VRAM_CONTEXT_PER_2K_PER_B:g}×{params_b:g}")
+    if opt.task == "dpo":
+        ref_per_b = VRAM_DPO_REF_FULL_PER_B if method == "full" else VRAM_DPO_REF_ADAPTER_PER_B
+        parts.append(f"{params_b:g}×{ref_per_b:g}")
+    elif opt.task == "grpo":
+        gens = max(VRAM_GRPO_MIN_GENERATIONS, opt.num_generations)
+        parts.append(f"{params_b:g}×{VRAM_GRPO_GEN_PER_B:g}×{gens}+{VRAM_GRPO_BASE_GB:g}")
+    if opt.modality == "vision":
+        parts.append(f"{VRAM_VISION_TOWER_GB:g}")
+    total = estimate_vram_gb(params_b, method, options=opt)
+    return f"{'+'.join(parts)}={_fmt2(total)}GB"
 
 
 def _fmt2(value: float) -> str:
@@ -421,27 +579,30 @@ def _pool_for(brief: SelectorBrief, profile: HardwareProfile,
     return kept
 
 
-def _pick_candidate(brief: SelectorBrief, profile: HardwareProfile, pool: list[ModelCandidate],
-                    budget: float, warnings: list[Note]) -> ModelCandidate | None:
+def _pick_candidate(
+    ctx: _SelectCtx,
+    pool: list[ModelCandidate],
+    warnings: list[Note],
+) -> ModelCandidate | None:
     """R0：bf16 LoRA 可行的最大候选；没有回退 QLoRA 可行的最大者（cuda）。"""
-    kept = _pool_for(brief, profile, pool)
+    kept = _pool_for(ctx.brief, ctx.profile, pool)
     if not kept:
         return None
-    lora_ok = [c for c in kept if _est_gb(c.params_b, "lora") <= budget]
+    lora_ok = [c for c in kept if _est_for(c.params_b, "lora", ctx.vram) <= ctx.budget]
     if lora_ok:
         return max(lora_ok, key=lambda c: c.params_b)
-    if profile.accelerator == "mps":
+    if ctx.profile.accelerator == "mps":
         warnings.append(
             Note(
                 rule_id="R2",
                 basis=BASIS_METHOD,
                 message=(
-                    f"MPS 上仅 bf16 LoRA 可用（预算 {_fmt1(budget)}GB），传入候选都放不下"
+                    f"MPS 上仅 bf16 LoRA 可用（预算 {_fmt1(ctx.budget)}GB），传入候选都放不下"
                 ),
             )
         )
         return None
-    qlora_ok = [c for c in kept if _est_gb(c.params_b, "qlora") <= budget]
+    qlora_ok = [c for c in kept if _est_for(c.params_b, "qlora", ctx.vram) <= ctx.budget]
     if qlora_ok:
         return max(qlora_ok, key=lambda c: c.params_b)
     overflow = "、".join(c.id for c in kept)
@@ -449,25 +610,24 @@ def _pick_candidate(brief: SelectorBrief, profile: HardwareProfile, pool: list[M
         Note(
             rule_id="R1",
             basis=BASIS_VRAM,
-            message=(f"候选都放不下（预算 {_fmt1(budget)}GB）：{overflow}；"
+            message=(f"候选都放不下（预算 {_fmt1(ctx.budget)}GB）：{overflow}；"
                      "换更大显存目标机或减小基座"),
         )
     )
     return None
 
 
-def _method_of(brief: SelectorBrief, profile: HardwareProfile, pick: ModelCandidate,
-               budget: float) -> Literal["full", "lora", "qlora"]:
+def _method_of(ctx: _SelectCtx, pick: ModelCandidate) -> Literal["full", "lora", "qlora"]:
     """R2：①full 可行且样本≥50k 且非 code_heavy（非 MPS）；②lora 可行；③qlora 兜底（非 MPS）。"""
     if (
-        profile.accelerator != "mps"
-        and _est_gb(pick.params_b, "full") <= budget
-        and brief.sample_count is not None
-        and brief.sample_count >= FULL_MIN_SAMPLES
-        and not brief.code_heavy
+        ctx.profile.accelerator != "mps"
+        and _est_for(pick.params_b, "full", ctx.vram) <= ctx.budget
+        and ctx.brief.sample_count is not None
+        and ctx.brief.sample_count >= FULL_MIN_SAMPLES
+        and not ctx.brief.code_heavy
     ):
         return "full"
-    if _est_gb(pick.params_b, "lora") <= budget or profile.accelerator == "mps":
+    if _est_for(pick.params_b, "lora", ctx.vram) <= ctx.budget or ctx.profile.accelerator == "mps":
         return "lora"
     return "qlora"
 
@@ -513,32 +673,31 @@ def _switches_of(brief: SelectorBrief, profile: HardwareProfile, method: str,
     )
 
 
-def _qlora_fallback_note(pick: ModelCandidate, budget: float,
-                         profile: HardwareProfile) -> Note:
+def _qlora_fallback_note(ctx: _SelectCtx, pick: ModelCandidate) -> Note:
     """R1：主推落到 QLoRA 时，把 bf16 LoRA 被拒的算式写出来（REQ-SEL-001）。"""
-    lora_est = _est_gb(pick.params_b, "lora")
+    lora_est = _est_for(pick.params_b, "lora", ctx.vram)
+    lora_formula = _formula_for(pick.params_b, "lora", ctx.vram)
     return Note(
         rule_id="R1",
         basis=BASIS_VRAM,
         model=pick.id,
         method="lora",
         vram_est_gb=round(lora_est, 2),
-        formula=_formula(pick.params_b, "lora"),
+        formula=lora_formula,
         message=(
-            f"bf16 LoRA 放不下：{pick.params_b:g}×2+2={_fmt2(lora_est)}GB > "
-            f"{_fmt1(budget)}GB（{_budget_label(profile, budget)}）；"
+            f"bf16 LoRA 放不下：{lora_formula} > "
+            f"{_fmt1(ctx.budget)}GB（{_budget_label(ctx.profile, ctx.budget)}）；"
             "主推降级 QLoRA、降基座或换更大显存目标机"
         ),
     )
 
 
-def _method_warnings(brief: SelectorBrief, profile: HardwareProfile, pick: ModelCandidate,
-                     budget: float, method: str) -> list[Note]:
+def _method_warnings(ctx: _SelectCtx, pick: ModelCandidate, method: str) -> list[Note]:
     """R1/R2 的过程性警告：QLoRA 兜底的算式 + code_heavy 风险（R2⑤）。"""
     notes: list[Note] = []
     if method == "qlora":
-        notes.append(_qlora_fallback_note(pick, budget, profile))
-    if brief.code_heavy and method != "full":
+        notes.append(_qlora_fallback_note(ctx, pick))
+    if ctx.brief.code_heavy and method != "full":
         notes.append(
             Note(
                 rule_id="R2",
@@ -566,17 +725,17 @@ def _hyperparams_of(brief: SelectorBrief, method: str, cutoff: int,
     )
 
 
-def _method_reason(brief: SelectorBrief, profile: HardwareProfile, pick: ModelCandidate,
-                   budget: float, method: str) -> str:
+def _method_reason(ctx: _SelectCtx, pick: ModelCandidate, method: str) -> str:
     """R2 的判语：写清每一步为什么，便于对照算式复核。"""
-    label = _budget_label(profile, budget)
-    full_est = _fmt2(_est_gb(pick.params_b, "full"))
+    label = _budget_label(ctx.profile, ctx.budget)
+    full_est = _fmt2(_est_for(pick.params_b, "full", ctx.vram))
     if method == "full":
-        return (f"全参可行（{full_est}GB ≤ {label}）且样本 {brief.sample_count} ≥ "
+        return (f"全参可行（{full_est}GB ≤ {label}）且样本 {ctx.brief.sample_count} ≥ "
                 f"{FULL_MIN_SAMPLES} 且非 code_heavy → full（R2①）")
-    lora_est = _fmt2(_est_gb(pick.params_b, "lora"))
+    lora_est = _fmt2(_est_for(pick.params_b, "lora", ctx.vram))
     if method == "lora":
-        if profile.accelerator == "mps" and _est_gb(pick.params_b, "full") <= budget:
+        full_fits = _est_for(pick.params_b, "full", ctx.vram) <= ctx.budget
+        if ctx.profile.accelerator == "mps" and full_fits:
             return (
                 f"MPS 禁全参（R2④，即便 {full_est}GB ≤ {label}）；"
                 f"bf16 LoRA 可行（{lora_est}GB）→ lora（R2②）"
@@ -586,61 +745,79 @@ def _method_reason(brief: SelectorBrief, profile: HardwareProfile, pick: ModelCa
             f"→ QLoRA（R2③）")
 
 
-def _reasons_of(brief: SelectorBrief, profile: HardwareProfile, pick: ModelCandidate,
-                budget: float, method: str) -> list[str]:
+def _reasons_of(ctx: _SelectCtx, pick: ModelCandidate, method: str) -> list[str]:
     """R0–R5 判语各一行；bs/cutoff/开关按 _hyperparams_of 同式镜像（纯函数，值必一致）。"""
-    cutoff = _cutoff_len(brief.p95_tokens)
-    eff = _switches_of(brief, profile, method, pick.family, cutoff)
+    cutoff = _effective_cutoff(ctx.brief)
+    eff = _switches_of(ctx.brief, ctx.profile, method, pick.family, cutoff)
     lr = LR_BY_METHOD[method]
     rank = LORA_RANK if method != "full" else None
     alpha = LORA_ALPHA if method != "full" else None
-    headroom = method == "qlora" and budget - _est_gb(pick.params_b, method) >= QLORA_BS_HEADROOM_GB
+    headroom = (
+        method == "qlora"
+        and ctx.budget - _est_for(pick.params_b, method, ctx.vram) >= QLORA_BS_HEADROOM_GB
+    )
     bs = BS_QLORA_HEADROOM if headroom else BS_DEFAULT
     flags = (f"liger={'✓' if eff.liger else '✗'} fa2={'✓' if eff.flash_attn else '✗'} "
              f"packing={'✓' if eff.packing else '✗'} "
              f"optim8bit={'✓' if eff.offload_optimizer else '✗'}")
     return [
         f"R0 基座：候选中可行方法下的最大者 {pick.id}（{pick.params_b:g}B）",
-        f"R1 显存：{_formula(pick.params_b, method)} ≤ 预算 {_budget_label(profile, budget)}",
-        f"R2 方法：{_method_reason(brief, profile, pick, budget, method)}",
+        f"R1 显存：{_formula_for(pick.params_b, method, ctx.vram)} ≤ 预算 "
+        f"{_budget_label(ctx.profile, ctx.budget)}",
+        f"R2 方法：{_method_reason(ctx, pick, method)}",
         f"R4 开关：{flags}（efficient-training §2.3）",
-        (f"R5 超参：rank={rank}/alpha={alpha}/lr={lr:g}/epochs={_epochs(brief.sample_count)}/"
+        (f"R5 超参：rank={rank}/alpha={alpha}/lr={lr:g}/epochs={_epochs(ctx.brief.sample_count)}/"
          f"cutoff={cutoff}/bs={bs}×ga={GRAD_ACCUM}"
          f"（scheduler={SCHEDULER}、warmup={WARMUP_RATIO:g}）"),
     ]
 
 
-def _choice_for(brief: SelectorBrief, profile: HardwareProfile, pick: ModelCandidate,
-                budget: float, warnings: list[Note]) -> Choice:
+def _choice_for(ctx: _SelectCtx, pick: ModelCandidate, warnings: list[Note]) -> Choice:
     """对主选候选跑 R2–R5，产出主推卡；过程性警告就地追加。"""
-    method = _method_of(brief, profile, pick, budget)
-    est = _est_gb(pick.params_b, method)
-    warnings.extend(_method_warnings(brief, profile, pick, budget, method))
-    precision = _precision_of(profile, warnings)
-    cutoff = _cutoff_len(brief.p95_tokens)
-    efficiency = _switches_of(brief, profile, method, pick.family, cutoff)
+    method = _method_of(ctx, pick)
+    est = _est_for(pick.params_b, method, ctx.vram)
+    warnings.extend(_method_warnings(ctx, pick, method))
+    precision = _precision_of(ctx.profile, warnings)
+    cutoff = _effective_cutoff(ctx.brief)
+    efficiency = _switches_of(ctx.brief, ctx.profile, method, pick.family, cutoff)
     if efficiency.liger:
         warnings.append(Note(rule_id="R4", basis=BASIS_EFFICIENCY, message=LIGER_RISK))
-    headroom = method == "qlora" and budget - est >= QLORA_BS_HEADROOM_GB
+    if ctx.brief.task == "grpo":
+        warnings.append(
+            Note(
+                rule_id="R6",
+                basis=BASIS_SUPPORT,
+                message=(
+                    f"GRPO 强化微调默认启用 DAPO；{GRPO_REFERENCE}；"
+                    "注意 FP16 防失配（rollout 与训练保持同精度）"
+                ),
+            )
+        )
+    headroom = method == "qlora" and ctx.budget - est >= QLORA_BS_HEADROOM_GB
     return Choice(
         model=pick.id,
         method=method,
         precision=precision,
         vram_est_gb=round(est, 2),
-        formula=_formula(pick.params_b, method),
-        reasons=_reasons_of(brief, profile, pick, budget, method),
-        hyperparams=_hyperparams_of(brief, method, cutoff, efficiency, headroom),
+        formula=_formula_for(pick.params_b, method, ctx.vram),
+        reasons=_reasons_of(ctx, pick, method),
+        hyperparams=_hyperparams_of(ctx.brief, method, cutoff, efficiency, headroom),
     )
 
 
-def _qlora_alternatives(pick: ModelCandidate, kept: list[ModelCandidate], budget: float,
-                        ) -> list[Note]:
+def _qlora_alternatives(
+    ctx: _SelectCtx,
+    pick: ModelCandidate,
+    kept: list[ModelCandidate],
+) -> list[Note]:
     """主推 QLoRA 时的备选：更小基座的 bf16 LoRA + 换目标机（03-selector §5 卡片）。"""
     notes: list[Note] = []
-    better = [c for c in kept if c.id != pick.id and _est_gb(c.params_b, "lora") <= budget]
+    better = [
+        c for c in kept if c.id != pick.id and _est_for(c.params_b, "lora", ctx.vram) <= ctx.budget
+    ]
     if better:
         alt = max(better, key=lambda c: c.params_b)
-        est = _est_gb(alt.params_b, "lora")
+        est = _est_for(alt.params_b, "lora", ctx.vram)
         notes.append(
             Note(
                 rule_id="R0",
@@ -648,12 +825,12 @@ def _qlora_alternatives(pick: ModelCandidate, kept: list[ModelCandidate], budget
                 model=alt.id,
                 method="lora",
                 vram_est_gb=round(est, 2),
-                formula=_formula(alt.params_b, "lora"),
-                message=(f"备选：{alt.id} bf16 LoRA（{_fmt2(est)}GB / {_fmt1(budget)}GB）"
+                formula=_formula_for(alt.params_b, "lora", ctx.vram),
+                message=(f"备选：{alt.id} bf16 LoRA（{_fmt2(est)}GB / {_fmt1(ctx.budget)}GB）"
                          "质量更稳（efficient-training §4.4：Qwen3-4B 为微调最优基座）"),
             )
         )
-    lora_est = _est_gb(pick.params_b, "lora")
+    lora_est = _est_for(pick.params_b, "lora", ctx.vram)
     notes.append(
         Note(
             rule_id="R1",
@@ -661,7 +838,7 @@ def _qlora_alternatives(pick: ModelCandidate, kept: list[ModelCandidate], budget
             model=pick.id,
             method="lora",
             vram_est_gb=round(lora_est, 2),
-            formula=_formula(pick.params_b, "lora"),
+            formula=_formula_for(pick.params_b, "lora", ctx.vram),
             message=(f"备选：换 ≥{math.ceil(lora_est / BUDGET_RATIO)}G 显存目标机 → "
                      f"{pick.id} bf16 LoRA（{_fmt2(lora_est)}GB）可行"),
         )
@@ -669,16 +846,20 @@ def _qlora_alternatives(pick: ModelCandidate, kept: list[ModelCandidate], budget
     return notes
 
 
-def _alternatives(pick: ModelCandidate, kept: list[ModelCandidate], budget: float,
-                  choice: Choice, profile: HardwareProfile) -> list[Note]:
+def _alternatives(
+    ctx: _SelectCtx,
+    pick: ModelCandidate,
+    kept: list[ModelCandidate],
+    choice: Choice,
+) -> list[Note]:
     """备选卡：MPS 禁推荐 qlora；主推 QLoRA → _qlora_alternatives；主推 LoRA → QLoRA 备选。"""
-    if profile.accelerator == "mps":
+    if ctx.profile.accelerator == "mps":
         return []
     if choice.method == "qlora":
-        return _qlora_alternatives(pick, kept, budget)
+        return _qlora_alternatives(ctx, pick, kept)
     notes: list[Note] = []
-    if choice.method == "lora" and _est_gb(pick.params_b, "qlora") <= budget:
-        est = _est_gb(pick.params_b, "qlora")
+    if choice.method == "lora" and _est_for(pick.params_b, "qlora", ctx.vram) <= ctx.budget:
+        est = _est_for(pick.params_b, "qlora", ctx.vram)
         notes.append(
             Note(
                 rule_id="R2",
@@ -686,7 +867,7 @@ def _alternatives(pick: ModelCandidate, kept: list[ModelCandidate], budget: floa
                 model=pick.id,
                 method="qlora",
                 vram_est_gb=round(est, 2),
-                formula=_formula(pick.params_b, "qlora"),
+                formula=_formula_for(pick.params_b, "qlora", ctx.vram),
                 message=(f"备选：QLoRA（{_fmt2(est)}GB）质量 gap 小；bf16 LoRA 反而快约 30%"
                          "（efficient-training §3.2：QLoRA 时间 +30%）"),
             )
@@ -888,6 +1069,16 @@ def preset_configs(
     ]
 
 
+def _default_pool_for(brief: SelectorBrief) -> list[ModelCandidate]:
+    if brief.modality == "vision":
+        return [
+            ModelCandidate(id=item.id, params_b=item.params_b, family=item.family)
+            for item in MODEL_CATALOG
+            if item.modality == "vision"
+        ]
+    return list(DEFAULT_CANDIDATES)
+
+
 def recommend(brief: SelectorBrief, profile: HardwareProfile,
               candidates: Sequence[ModelCandidate] | None = None) -> Recommendation:
     """选型入口：brief + 画像 (+候选白名单) → Recommendation。纯函数，无 IO。"""
@@ -904,8 +1095,9 @@ def recommend(brief: SelectorBrief, profile: HardwareProfile,
                  message="显存预算不可估（无 NVIDIA 容量或 MPS 缺系统内存），不出推荐")
         )
         return Recommendation(warnings=warnings)
-    pool = list(DEFAULT_CANDIDATES if candidates is None else candidates)
-    pick = _pick_candidate(brief, profile, pool, budget, warnings)
+    ctx = _SelectCtx(brief=brief, profile=profile, budget=budget, vram=_vram_options_for(brief))
+    pool = list(candidates) if candidates is not None else _default_pool_for(brief)
+    pick = _pick_candidate(ctx, pool, warnings)
     if pick is None:
         return Recommendation(warnings=warnings)
     if pick.params_b > COMFORT_MAX_BASE_B:
@@ -915,9 +1107,9 @@ def recommend(brief: SelectorBrief, profile: HardwareProfile,
                           f"{COMFORT_MAX_BASE_B:g}B；Qwen3-4B 为微调最优基座"
                           "（efficient-training §4.4）"))
         )
-    choice = _choice_for(brief, profile, pick, budget, warnings)
+    choice = _choice_for(ctx, pick, warnings)
     kept = _pool_for(brief, profile, pool)
     return Recommendation(
         choices=[choice], warnings=warnings,
-        alternatives=_alternatives(pick, kept, budget, choice, profile),
+        alternatives=_alternatives(ctx, pick, kept, choice),
     )

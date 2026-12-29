@@ -77,7 +77,8 @@ class ContainerRuntime(Protocol):
 
 
 _LOCK = threading.RLock()
-_engine_adapter: Any | None = None
+_engine_adapters: dict[str, Any] = {}
+_default_engine_name: str | None = None
 _container_runtime: Any | None = None
 _default_wirer: Callable[[], None] | None = None
 _wiring = False
@@ -101,27 +102,140 @@ def _invoke_default_wirer() -> None:
         _wiring = False
 
 
-def register_engine_adapter(adapter: Any) -> None:
-    """注册默认训练引擎适配器。"""
+def register_engine_adapter(
+    adapter: Any,
+    *,
+    name: str | None = None,
+    default: bool = False,
+) -> None:
+    """注册训练引擎适配器；未显式指定默认项时，首个注册项成为默认后端。"""
     if adapter is None:
         raise FtwError("训练引擎适配器不能为空", code=EXIT_CONFIG)
-    global _engine_adapter
+    fallback = getattr(adapter, "KIND", "") or ""
+    key = (name or str(fallback)).strip()
+    if not key:
+        raise FtwError(
+            "训练引擎适配器名称不能为空",
+            code=EXIT_CONFIG,
+            hint="请通过 name 参数或适配器的 KIND 属性提供非空名称",
+        )
+    global _default_engine_name
     with _LOCK:
-        _engine_adapter = adapter
+        _engine_adapters[key] = adapter
+        if default or _default_engine_name is None:
+            _default_engine_name = key
 
 
-def get_engine_adapter() -> Any:
-    """获取当前训练引擎适配器；未注册时懒触发默认装配回调。"""
+def get_engine_adapter(backend: str | None = None) -> Any:
+    """按名称获取训练引擎适配器；未传名称时返回默认适配器，空表懒触发装配回调。"""
     with _LOCK:
-        if _engine_adapter is None:
+        if not _engine_adapters:
             _invoke_default_wirer()
-        if _engine_adapter is None:
+        if backend is None or not backend.strip():
+            if not _engine_adapters or _default_engine_name is None:
+                raise FtwError(
+                    "未注册训练引擎适配器",
+                    code=EXIT_CONFIG,
+                    hint="请确认 ftflow 包已完成初始化或显式调用 register_engine_adapter()",
+                )
+            return _engine_adapters[_default_engine_name]
+        key = backend.strip()
+        adapter = _engine_adapters.get(key)
+        if adapter is None:
             raise FtwError(
-                "未注册训练引擎适配器",
+                f"未注册训练引擎适配器：{backend}",
                 code=EXIT_CONFIG,
-                hint="请确认 ftflow 包已完成初始化或显式调用 register_engine_adapter()",
+                hint=f"已注册：{', '.join(sorted(_engine_adapters))}",
             )
-        return _engine_adapter
+        return adapter
+
+
+def list_engine_adapters() -> dict[str, Any]:
+    """返回已注册训练引擎适配器的浅拷贝；注册表为空时懒触发默认装配回调。"""
+    with _LOCK:
+        if not _engine_adapters:
+            _invoke_default_wirer()
+        return dict(_engine_adapters)
+
+
+def _adapter_rejection(adapter: Any, dimensions: dict[str, str]) -> list[str]:
+    """动态查询适配器可选的能力声明方法，收集逐维与组合拒因。"""
+    reasons: list[str] = []
+    cap_fn = getattr(adapter, "capability_problem", None)
+    if callable(cap_fn):
+        for dim, val in dimensions.items():
+            reason = cap_fn(dim, val)
+            if reason:
+                reasons.append(str(reason))
+    combo_fn = getattr(adapter, "combination_problem", None)
+    if callable(combo_fn):
+        combo_reason = combo_fn(dict(dimensions))
+        if combo_reason:
+            reasons.append(str(combo_reason))
+    return reasons
+
+
+def _selection_order(
+    adapters: dict[str, Any],
+    default_name: str | None,
+    preferred_key: str | None,
+) -> list[str]:
+    """按 preferred -> default -> 字典序其余键 生成去重候选顺序。"""
+    order: list[str] = []
+    for candidate in (preferred_key, default_name):
+        if candidate and candidate in adapters and candidate not in order:
+            order.append(candidate)
+    for key in sorted(adapters):
+        if key not in order:
+            order.append(key)
+    return order
+
+
+def select_engine_adapter(
+    *,
+    task: str,
+    method: str,
+    accelerator: str,
+    modality: str = "text",
+    preferred: str | None = None,
+) -> tuple[str, list[str]]:
+    """按能力声明选择首个兼容的训练引擎；全部被拒时汇总全部适配器拒因并抛出。"""
+    adapters = list_engine_adapters()
+    if not adapters:
+        raise FtwError(
+            "未注册训练引擎适配器",
+            code=EXIT_CONFIG,
+            hint="请确认 ftflow 包已完成初始化或显式调用 register_engine_adapter()",
+        )
+    with _LOCK:
+        default_name = _default_engine_name
+    dimensions = {
+        "task": task,
+        "method": method,
+        "accelerator": accelerator,
+        "modality": modality,
+    }
+    preferred_key = preferred.strip() if preferred and preferred.strip() else None
+    rejections: dict[str, str] = {}
+    if preferred_key and preferred_key not in adapters:
+        rejections[preferred_key] = "未注册该引擎适配器"
+    for kind in _selection_order(adapters, default_name, preferred_key):
+        reasons = _adapter_rejection(adapters[kind], dimensions)
+        if not reasons:
+            summary = (
+                f"已按能力声明选择引擎 {kind}"
+                f"（task={task}, method={method}, accelerator={accelerator}, modality={modality}）"
+            )
+            return kind, [summary]
+        rejections[kind] = "；".join(reasons)
+    details = "；".join(f"{name}: {reason}" for name, reason in rejections.items())
+    raise FtwError(
+        f"没有匹配的训练引擎适配器"
+        f"（task={task}, method={method}, accelerator={accelerator}, modality={modality}）："
+        f"{details}",
+        code=EXIT_CONFIG,
+        hint="请调整 task/method/accelerator/modality 或注册支持该组合的引擎适配器",
+    )
 
 
 def register_container_runtime(runtime: Any) -> None:
@@ -149,9 +263,10 @@ def get_container_runtime() -> Any:
 
 def reset_ports(*, clear_wirer: bool = False) -> None:
     """清空已注册适配器（供测试隔离使用）。"""
-    global _engine_adapter, _container_runtime, _default_wirer
+    global _default_engine_name, _container_runtime, _default_wirer
     with _LOCK:
-        _engine_adapter = None
+        _engine_adapters.clear()
+        _default_engine_name = None
         _container_runtime = None
         if clear_wirer:
             _default_wirer = None

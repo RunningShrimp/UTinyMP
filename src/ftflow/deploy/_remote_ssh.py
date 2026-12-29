@@ -1,6 +1,6 @@
 """SSH/SCP 通道、主机指纹钉死、平台密钥对与懒加载 PTY 公钥引导。
 
-注意：本模块不在顶层导入 pty / fcntl / termios（仅在 _inject_pubkey_via_pty 内延迟导入 pty），
+注意：本模块不在顶层导入 pty / fcntl / termios（仅在 _run_pty_session 内延迟导入 pty），
 保持 Windows 控制面可正常导入 ftflow.deploy.remote。
 """
 

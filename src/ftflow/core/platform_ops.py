@@ -139,7 +139,6 @@ def is_zombie(pid: int) -> bool:
 def _process_alive_win32(pid: int) -> bool:
     if sys.platform != "win32":
         raise RuntimeError("_process_alive_win32 仅支持 Windows 平台")
-    import ctypes
     from ctypes import wintypes
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
