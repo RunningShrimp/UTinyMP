@@ -1,4 +1,4 @@
-"""远端常驻 agent：只绑 127.0.0.1，控制面经 ssh 远端命令访问（M5）。
+"""远端常驻 agent（`ftflow.deploy.remote_agent`）：只绑 127.0.0.1，控制面经 ssh 访问（M5）。
 
 只用标准库：远端机器上不需要装 pydantic、fastapi，一个 python3.11+ 解释器即可。
 显存采样按文件路径加载 core/vram.py——它本身纯标准库，但包级 __init__ 的
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import errno
-import fcntl
 import hashlib
 import hmac
 import importlib.util
@@ -157,20 +156,24 @@ def version_payload() -> dict[str, Any]:
     }
 
 
-def build_hash(root: Path) -> str:
-    """装在盘上的 agent 代码指纹：文件清单 + 内容。
+def build_hash(root: Path | None = None) -> str:
+    """装在盘上的远端 agent 代码指纹：仅哈希 remote_agent.py 与 core/vram.py。
 
     版本号在开发周期里一直不变，只比版本号发现不了「代码变了但版本没变」，
     远端就会跑着旧 agent 还以为一切正常。控制面用同一个函数算本地那份，
-    两边的值可以直接比。
-
-    同时覆盖按文件路径加载的同级 core/vram.py（存在时纳入），避免采样式改动漏检。
+    两边的值可以直接比；排除无关文件与 AI agent 模块，避免误报漂移。
     """
+    if root is None:
+        agent_file = Path(__file__).resolve()
+    elif root.is_file():
+        agent_file = root.resolve()
+    else:
+        agent_file = root.resolve() / "remote_agent.py"
     digest = hashlib.sha256()
-    for path in sorted(root.rglob("*.py")):
-        digest.update(path.relative_to(root).as_posix().encode("utf-8"))
-        digest.update(hashlib.sha256(path.read_bytes()).digest())
-    vram_path = root.parent / "core" / "vram.py"
+    if agent_file.is_file():
+        digest.update(b"remote_agent.py")
+        digest.update(hashlib.sha256(agent_file.read_bytes()).digest())
+    vram_path = agent_file.parent.parent / "core" / "vram.py"
     if vram_path.is_file():
         digest.update(b"../core/vram.py")
         digest.update(hashlib.sha256(vram_path.read_bytes()).digest())
@@ -447,6 +450,8 @@ def _cleanup_gpu_owner(state_dir: Path, job_id: str, pid: int) -> None:
         lock_fd = _open_nofollow(lock_file, os.O_RDWR)
     except OSError:
         return
+    import fcntl
+
     try:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -484,6 +489,8 @@ def _acquire_gpu_lock(state_dir: Path, job_id: str) -> int:
     lock_file = _gpu_lock_path(state_dir)
     if not _assert_no_symlink_segments(lock_file, state_dir):
         raise ValueError("GPU 锁文件包含符号链接")
+    import fcntl
+
     fd = _open_nofollow(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1079,7 +1086,7 @@ class _Server(ThreadingHTTPServer):
         super().__init__(address, handler)
         self.state_dir = state_dir
         self.auth_token = auth_token
-        self.build = build_hash(Path(__file__).resolve().parents[0])
+        self.build = build_hash(Path(__file__).resolve())
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -1151,9 +1158,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         state_dir = self.server.state_dir  # type: ignore[attr-defined]
         if path == "/health":
-            build = getattr(self.server, "build", None) or build_hash(
-                Path(__file__).resolve().parents[0]
-            )
+            build = getattr(self.server, "build", None) or build_hash(Path(__file__).resolve())
             payload = version_payload()
             payload.update({
                 "ok": True,

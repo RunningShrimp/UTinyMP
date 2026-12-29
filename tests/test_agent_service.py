@@ -16,8 +16,8 @@ from types import SimpleNamespace
 import pytest
 
 import ftflow
-from ftflow.agent import service
 from ftflow.core import vram
+from ftflow.deploy import remote_agent as service
 
 
 def _sha256(data: bytes) -> str:
@@ -40,13 +40,21 @@ def test_version_payload() -> None:
 
 
 def test_build_hash_follows_the_code(tmp_path: Path) -> None:
-    """代码指纹跟着内容走：改一个字节指纹就变（版本号不变时靠它发现漂移）。"""
-    package = tmp_path / "agent"
+    """代码指纹只跟着 remote_agent.py 与 core/vram.py 走，忽略同级其他模块改动。"""
+    package = tmp_path / "deploy"
     package.mkdir()
-    (package / "service.py").write_text("x = 1\n", encoding="utf-8")
+    (package / "remote_agent.py").write_text("x = 1\n", encoding="utf-8")
+    (package / "remote.py").write_text("y = 1\n", encoding="utf-8")
+    ai_agent = tmp_path / "agent"
+    ai_agent.mkdir()
+    (ai_agent / "planner.py").write_text("z = 1\n", encoding="utf-8")
     first = service.build_hash(package)
     assert first == service.build_hash(package)
-    (package / "service.py").write_text("x = 2\n", encoding="utf-8")
+    assert first == service.build_hash(package / "remote_agent.py")
+    (package / "remote.py").write_text("y = 2\n", encoding="utf-8")
+    (ai_agent / "planner.py").write_text("z = 2\n", encoding="utf-8")
+    assert service.build_hash(package) == first
+    (package / "remote_agent.py").write_text("x = 2\n", encoding="utf-8")
     assert service.build_hash(package) != first
 
 
@@ -60,7 +68,7 @@ def test_serve_writes_state_and_answers_health(tmp_path: Path) -> None:
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(ftflow.__file__).resolve().parents[1])
     process = subprocess.Popen(
-        [sys.executable, "-m", "ftflow.agent.service", "--state", str(tmp_path),
+        [sys.executable, "-m", "ftflow.deploy.remote_agent", "--state", str(tmp_path),
          "--serve", "--port", "0"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
     )
@@ -266,7 +274,7 @@ def agent_server(tmp_path: Path):
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(ftflow.__file__).resolve().parents[1])
     process = subprocess.Popen(
-        [sys.executable, "-m", "ftflow.agent.service", "--state", str(tmp_path),
+        [sys.executable, "-m", "ftflow.deploy.remote_agent", "--state", str(tmp_path),
          "--serve", "--port", "0"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
     )
@@ -539,21 +547,21 @@ def test_stop_job_triggers_podman_stop_for_named_container(
 
 def test_build_hash_tracks_sibling_vram_module(tmp_path: Path) -> None:
     """build_hash 覆盖同级 core/vram.py；缺失时仍保持确定性。"""
-    agent_dir = tmp_path / "pkg" / "agent"
-    agent_dir.mkdir(parents=True)
-    (agent_dir / "service.py").write_text("x = 1\n", encoding="utf-8")
-    without_vram = service.build_hash(agent_dir)
-    assert without_vram == service.build_hash(agent_dir)
+    deploy_dir = tmp_path / "pkg" / "deploy"
+    deploy_dir.mkdir(parents=True)
+    (deploy_dir / "remote_agent.py").write_text("x = 1\n", encoding="utf-8")
+    without_vram = service.build_hash(deploy_dir)
+    assert without_vram == service.build_hash(deploy_dir)
 
     core_dir = tmp_path / "pkg" / "core"
     core_dir.mkdir(parents=True)
     vram_file = core_dir / "vram.py"
     vram_file.write_text("SAMPLE = 1\n", encoding="utf-8")
-    with_vram_1 = service.build_hash(agent_dir)
+    with_vram_1 = service.build_hash(deploy_dir)
     assert with_vram_1 != without_vram
 
     vram_file.write_text("SAMPLE = 2\n", encoding="utf-8")
-    with_vram_2 = service.build_hash(agent_dir)
+    with_vram_2 = service.build_hash(deploy_dir)
     assert with_vram_2 != with_vram_1
 
 
@@ -614,7 +622,7 @@ def test_start_job_gpu_lock_conflict_preserves_log_and_survives_restart(tmp_path
     env = dict(os.environ)
     env["PYTHONPATH"] = str(Path(ftflow.__file__).resolve().parents[1])
     agent = subprocess.Popen(
-        [sys.executable, "-m", "ftflow.agent.service", "--state", str(tmp_path),
+        [sys.executable, "-m", "ftflow.deploy.remote_agent", "--state", str(tmp_path),
          "--serve", "--port", "0"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env,
     )
@@ -1341,3 +1349,16 @@ def test_serve_finally_does_not_unlink_another_pid_state(
     assert state_file.is_file()
     assert json.loads(state_file.read_text(encoding="utf-8"))["pid"] == os.getpid() + 99999
     assert token_file.read_text(encoding="utf-8") == "new-owner-token"
+
+
+def test_remote_agent_imports_without_fcntl() -> None:
+    """Windows 兼容：import ftflow.deploy.remote_agent 不在顶层导入 fcntl。"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(ftflow.__file__).resolve().parents[1])
+    code = (
+        "import sys; sys.modules['fcntl'] = None; "
+        "import ftflow.deploy.remote_agent as m; "
+        "assert isinstance(m.build_hash(), str) and len(m.build_hash()) == 16"
+    )
+    cp = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert cp.returncode == 0, cp.stderr

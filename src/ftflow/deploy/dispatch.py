@@ -25,7 +25,7 @@ from typing import Any, Literal
 
 import ftflow
 from ftflow.adapters import container
-from ftflow.core import jobs, locks, paths, runner, runtime_plan
+from ftflow.core import fs, jobs, locks, paths, runner, runtime_plan
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.spec import load_project
 from ftflow.deploy import remote
@@ -272,9 +272,7 @@ def _write_remote_note(run_dir: Path, note: _RemoteNote) -> None:
         "execution_plan": note.execution_plan,
         "created_at": runner.timestamp(),
     }
-    (run_dir / "remote.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    fs.atomic_write_json(run_dir / "remote.json", payload)
 
 
 def _write_log(root: Path, log_relative: str, text: str) -> None:
@@ -730,20 +728,8 @@ def _validate_job_paths(root: Path, job: jobs.Job) -> tuple[Path, Path | None]:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """原子写 JSON：同目录 mkstemp + fsync + os.replace，异常清理临时文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    """原子写 JSON：复用 core.fs.atomic_write_json（拒软链 + mkstemp + fsync + replace）。"""
+    fs.atomic_write_json(path, payload)
 
 
 def _apply_delta_bytes(path: Path, text: str, *, truncated: bool) -> None:

@@ -192,60 +192,6 @@ def _check_hardware_local(check: runner.Check) -> runner.Check:
     return runner.Check("HARDWARE", check.ok, check.message, check.hint)
 
 
-def _legacy_image(project_dir: Path, settings: runner.RuntimeSettings) -> str:
-    return dispatch.plan_options_for_project(project_dir).image or (
-        runtime_plan.DEFAULT_GPU_IMAGE if settings.gpu != "none" else settings.image
-    )
-
-
-def _check_hardware_remote(root: Path, alias: str, project_dir: Path) -> runner.Check:
-    """远端硬件 = probe（连通 + 加速器）+ 容器模式下的 gpu_plan 探测。"""
-    try:
-        target = remote.get_remote(root, alias)
-        info = remote.probe(root, alias)
-    except FtwError as exc:
-        return runner.Check("HARDWARE", False, exc.message, exc.hint or "")
-    if not info.get("gpu"):
-        return runner.Check(
-            "HARDWARE",
-            False,
-            f"远端没探到加速器（nvidia-smi）：{alias}",
-            "确认目标机驱动与 nvidia-smi；训练机要有卡",
-        )
-    message = f"远端加速器：{info['gpu']}"
-    settings = runner.runtime_settings(project_dir)
-    if settings.mode == "container":
-        try:
-            image = _legacy_image(project_dir, settings)
-            device_args = remote.gpu_plan(target, image, settings.gpu)
-        except FtwError as exc:
-            return runner.Check("HARDWARE", False, exc.message, exc.hint or "")
-        message += f"；容器 GPU 参数 {' '.join(device_args) or '无'}"
-    return runner.Check("HARDWARE", True, message)
-
-
-def _check_image(root: Path, alias: str, project_dir: Path) -> runner.Check:
-    """远端镜像 digest（容器模式才有）；不符按 PRD 退 18。"""
-    settings = runner.runtime_settings(project_dir)
-    if settings.mode != "container":
-        return runner.Check("IMAGE_DIGEST", True, "宿主模式不经镜像（n/a）")
-    try:
-        image = _legacy_image(project_dir, settings)
-        target = remote.get_remote(root, alias)
-        digest = remote.ensure_remote_image(target, image, settings.image_digest or "")
-    except FtwError as exc:
-        return runner.Check("IMAGE_DIGEST", False, exc.message, exc.hint or "")
-    return runner.Check(
-        "IMAGE_DIGEST",
-        True,
-        f"远端镜像就绪：{image}" + (f"@{digest}" if digest else ""),
-    )
-
-
-_DEFAULT_CHECK_HARDWARE_REMOTE = _check_hardware_remote
-_DEFAULT_CHECK_IMAGE = _check_image
-
-
 @dataclass(frozen=True)
 class _RemotePlanState:
     root: Path
@@ -440,41 +386,115 @@ def _managed_venv_engine_checks(plan: runtime_plan.ExecutionPlan) -> list[runner
     ]
 
 
+def _remote_method_check(
+    project_dir: Path, state: _RemotePlanState, desc: str
+) -> runner.Check:
+    """基于远端探测快照校验微调方式，不触碰本机解释器。"""
+    assert state.env is not None
+    spec_path = project_dir / "project.yaml"
+    if not spec_path.is_file():
+        return runner.Check("METHOD", True, "Spec 未就绪，跳过远端方法预检（n/a）")
+    project, errors = load_project(spec_path)
+    if errors:
+        return runner.Check("METHOD", True, "Spec 未通过校验，跳过远端方法预检（n/a）")
+    method = project.training.steps[0].method
+    if method == "qlora" and state.env.accelerator != "cuda":
+        return runner.Check(
+            "METHOD",
+            False,
+            f"远端 {state.alias} 为 {desc} 环境，不支持 qlora（需 NVIDIA CUDA）",
+            "改为 lora，或换用 CUDA 训练机",
+        )
+    return runner.Check("METHOD", True, f"远端宿主模式（{desc}）：微调方式 {method}")
+
+
+def _remote_torch_cuda_check(state: _RemotePlanState) -> runner.Check | None:
+    assert state.env is not None
+    env = state.env
+    if env.accelerator != "cuda" or state.settings.gpu == "none":
+        return None
+    torch_cuda = runtime_plan.parse_cuda_version(env.torch_cuda_version)
+    cuda_max = runtime_plan.parse_cuda_version(env.cuda_max_version)
+    if (
+        torch_cuda is not None
+        and torch_cuda >= runtime_plan.MIN_CUDA_VERSION
+        and cuda_max is not None
+        and torch_cuda <= cuda_max
+    ):
+        return None
+    return runner.Check(
+        "ENGINE",
+        False,
+        f"远端 {state.alias} 宿主 PyTorch CUDA ({env.torch_cuda_version or '无'}) "
+        f"与驱动 CUDA ({env.cuda_max_version or '未知'}) 不兼容",
+        "安装匹配驱动的 CUDA PyTorch，或改用 runtime.mode=auto/container",
+    )
+
+
+def _remote_host_engine_check(state: _RemotePlanState) -> runner.Check:
+    assert state.env is not None
+    env = state.env
+    if not env.engine_cli_present:
+        return runner.Check(
+            "ENGINE",
+            False,
+            f"远端 {state.alias} 宿主环境未检测到 llamafactory-cli",
+            "在远端宿主安装训练引擎，或改用 runtime.mode=auto/container",
+        )
+    if not env.python_executable:
+        return runner.Check(
+            "ENGINE",
+            False,
+            f"远端 {state.alias} 宿主环境未检测到可用 Python 解释器",
+            "确认远端 PATH 中有 python3，或改用 runtime.mode=auto/container",
+        )
+    if not env.torch_version:
+        return runner.Check(
+            "ENGINE",
+            False,
+            f"远端 {state.alias} 宿主环境未检测到 PyTorch",
+            "在远端宿主安装 PyTorch，或改用 runtime.mode=auto/container",
+        )
+    cuda_error = _remote_torch_cuda_check(state)
+    if cuda_error is not None:
+        return cuda_error
+    return runner.Check(
+        "ENGINE",
+        True,
+        f"远端宿主引擎就绪（{env.python_executable}，torch {env.torch_version}）",
+    )
+
+
 def _remote_engine_checks(
     settings: runner.RuntimeSettings,
     project_dir: Path,
-    state: _RemotePlanState | None,
+    state: _RemotePlanState,
 ) -> list[runner.Check]:
     if settings.mode == "container" or (
-        state is not None and state.plan is not None and state.plan.mode == "container"
+        state.plan is not None and state.plan.mode == "container"
     ):
         return _container_engine_checks()
-    if state is not None and state.plan is not None and state.plan.mode == "managed_venv":
+    if state.plan is not None and state.plan.mode == "managed_venv":
         return _managed_venv_engine_checks(state.plan)
-    if state is not None and state.error is not None:
+    if state.error is not None or state.env is None:
         return [
-            runner.Check("METHOD", True, "远端环境探测失败，跳过本机方法预检（n/a）"),
-            runner.Check("ENGINE", True, "远端环境探测失败，跳过本机引擎预检（n/a）"),
+            runner.Check("METHOD", True, "远端环境探测失败，跳过远端方法预检（n/a）"),
+            runner.Check("ENGINE", True, "远端环境探测失败，跳过远端引擎预检（n/a）"),
         ]
-    return _runner_preflight_checks(project_dir)[:2]
+    desc = _accelerator_summary(state.env)
+    return [_remote_method_check(project_dir, state, desc), _remote_host_engine_check(state)]
 
 
 def _append_remote_checks(
     checks: list[runner.Check],
-    state: _RemotePlanState | None,
+    state: _RemotePlanState,
     root: Path,
     alias: str,
     project_dir: Path,
 ) -> None:
-    if _check_hardware_remote is _DEFAULT_CHECK_HARDWARE_REMOTE and state is not None:
-        checks.append(_check_hardware_with_plan(state))
-    else:
-        checks.append(_check_hardware_remote(root, alias, project_dir))
-    if _check_image is _DEFAULT_CHECK_IMAGE and state is not None:
-        checks.append(_check_image_with_plan(state))
-    else:
-        checks.append(_check_image(root, alias, project_dir))
-    if state is not None and state.error is not None:
+    checks.append(_check_hardware_with_plan(state))
+    checks.append(_check_image_with_plan(state))
+    if state.error is not None:
         checks.append(
             runner.Check("MODEL_REACHABLE", True, "因环境探测/选型失败，跳过模型源探测（n/a）")
         )
@@ -489,11 +509,7 @@ def preflight_deploy(root: Path, name: str, target: str) -> list[runner.Check]:
     checks: list[runner.Check] = [_check_spec(project_dir), _check_dataset(project_dir)]
     settings = runner.runtime_settings(project_dir)
     if alias:
-        need_plan = (
-            _check_hardware_remote is _DEFAULT_CHECK_HARDWARE_REMOTE
-            or _check_image is _DEFAULT_CHECK_IMAGE
-        )
-        state = _probe_remote_plan(root, alias, project_dir, settings) if need_plan else None
+        state = _probe_remote_plan(root, alias, project_dir, settings)
         checks.extend(_remote_engine_checks(settings, project_dir, state))
         _append_remote_checks(checks, state, root, alias, project_dir)
         return checks

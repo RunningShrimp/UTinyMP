@@ -208,7 +208,7 @@ class FakeRemote:
         # 远端 agent 自报的代码指纹：默认与本机一致，改了就代表远端跑的是旧代码。
         self.build = remote.local_build()
         # 远端镜像的 digest；空串表示远端还没这个镜像。
-        self.image_digest = "sha256:1111111111111111"
+        self.image_digest = "sha256:" + "1" * 64
         # 远端能不能把 GPU 映射进容器：CDI 与显式绑定分开控。
         self.cdi_ok = True
         self.bind_ok = True
@@ -296,7 +296,7 @@ class FakeRemote:
 def test_launcher_script_pins_pythonpath_and_python() -> None:
     script = remote.launcher_script("/usr/bin/python3.12")
     assert 'PYTHONPATH="$HOME/.ftflow/agent/src"' in script
-    assert "exec /usr/bin/python3.12 -m ftflow.agent.service" in script
+    assert "exec /usr/bin/python3.12 -m ftflow.deploy.remote_agent" in script
     assert "--state" in script
 
 
@@ -383,7 +383,7 @@ def test_status_not_installed_is_not_an_error(
 
 def test_systemd_unit_pins_python_and_port() -> None:
     unit = remote.systemd_unit("/usr/bin/python3.12", 43210)
-    assert "ExecStart=/usr/bin/python3.12 -m ftflow.agent.service" in unit
+    assert "ExecStart=/usr/bin/python3.12 -m ftflow.deploy.remote_agent" in unit
     assert "--port 43210" in unit
     assert "Environment=PYTHONPATH=%h/.ftflow/agent/src" in unit
     assert "KillMode=process\n" in unit
@@ -553,12 +553,12 @@ def test_ensure_remote_image_refuses_a_digest_mismatch(
     """远端镜像与 Spec 钉的不一致就退 18：跑的就是校验过的那个镜像。"""
     remote.add_remote(workspace, "gpu", "10.0.0.5", "rs")
     fake = FakeRemote()
-    fake.image_digest = "sha256:2222222222222222"
+    fake.image_digest = "sha256:" + "2" * 64
     monkeypatch.setattr("ftflow.deploy.remote._run", fake)
 
     with pytest.raises(FtwError) as caught:
         remote.ensure_remote_image(remote.get_remote(workspace, "gpu"),
-                                   "ftflow-runtime:0.1", "sha256:1111111111111111")
+                                   "ftflow-runtime:0.1", "sha256:" + "1" * 64)
 
     assert caught.value.code == 18
     assert "digest" in caught.value.message
@@ -578,14 +578,14 @@ def test_ensure_remote_image_builds_when_missing(
     def fake_run(argv, timeout=None):
         calls.append(argv)
         if any("podman build" in " ".join(argv) for argv in calls):
-            fake.image_digest = "sha256:3333333333333333"
+            fake.image_digest = "sha256:" + "3" * 64
         return original(argv, timeout=timeout)
 
     monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
     digest = remote.ensure_remote_image(remote.get_remote(workspace, "gpu"),
                                         "ftflow-runtime:0.1")
 
-    assert digest == "sha256:3333333333333333"
+    assert digest == "sha256:" + "3" * 64
     assert any("podman build" in " ".join(argv) for argv in calls)
 
 
@@ -1147,7 +1147,7 @@ def test_gpu_probe_quotes_device_args(
 def test_systemd_unit_quotes_python_path() -> None:
     """python 路径带空格也不被 ExecStart 拆散：API pattern 之外的第二层。"""
     unit = remote.systemd_unit("/opt/my tools/python3.12", 43210)
-    assert "ExecStart='/opt/my tools/python3.12' -m ftflow.agent.service" in unit
+    assert "ExecStart='/opt/my tools/python3.12' -m ftflow.deploy.remote_agent" in unit
 
 
 def test_corrupt_remotes_file_raises_config_error(workspace: Path) -> None:
@@ -3160,7 +3160,7 @@ def test_docker_remote_image_digest_build_and_ensure(
         if "docker image inspect" in argv[-1]:
             return SimpleNamespace(
                 returncode=0,
-                stdout="repo.example/ftflow@sha256:abcdef0123456789\n",
+                stdout=f"repo.example/ftflow@sha256:{'abcdef0123456789' * 4}\n",
                 stderr="",
             )
         return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -3168,7 +3168,7 @@ def test_docker_remote_image_digest_build_and_ensure(
     monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
     assert (
         remote.remote_image_digest(target, "ftflow-train-gpu:0.1", engine="docker")
-        == "sha256:abcdef0123456789"
+        == f"sha256:{'abcdef0123456789' * 4}"
     )
     assert "RepoDigests" in seen_cmds[-1]
     assert "{{else}}{{.Id}}{{end}}" in seen_cmds[-1]
@@ -3179,12 +3179,14 @@ def test_docker_remote_image_digest_build_and_ensure(
         "ftflow.deploy.remote._run",
         lambda argv, timeout=None: (
             seen_cmds.append(argv[-1])
-            or SimpleNamespace(returncode=0, stdout="sha256:deadbeef01234567\n", stderr="")
+            or SimpleNamespace(
+                returncode=0, stdout=f"sha256:{'deadbeef01234567' * 4}\n", stderr=""
+            )
         ),
     )
     assert (
         remote.remote_image_digest(target, "ftflow-train-gpu:0.1", engine="docker")
-        == "sha256:deadbeef01234567"
+        == f"sha256:{'deadbeef01234567' * 4}"
     )
     assert "{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}}{{end}}" in seen_cmds[-1]
 
@@ -3770,5 +3772,116 @@ def test_install_unit_and_managed_venv_backup_swap_rollback(
     )
     assert not (old_venv / "old-marker").exists()
     assert (old_venv / ".ftflow-venv-ready").is_file()
+    assert not list((home / ".ftflow").glob("venv.staging.*"))
+    assert not list((home / ".ftflow").glob("venv.backup.*"))
+
+
+def test_remote_module_imports_without_posix_modules() -> None:
+    """Windows 兼容：import ftflow.deploy.remote 不在顶层导入 pty / fcntl / termios。"""
+    import os
+    import sys
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(ftflow.__file__).resolve().parents[1])
+    code = (
+        "import sys; "
+        "sys.modules['pty'] = None; "
+        "sys.modules['fcntl'] = None; "
+        "sys.modules['termios'] = None; "
+        "import ftflow.deploy.remote as r; "
+        "assert len(r.local_build()) == 16"
+    )
+    cp = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert cp.returncode == 0, cp.stderr
+
+
+def test_stage_minimal_package_contains_only_stdlib_agent_files(tmp_path: Path) -> None:
+    """_stage_minimal_package 仅打包最小 5 文件且可在隔离 PYTHONPATH 跑 --version。"""
+    import sys
+
+    package = remote._package_dir(Path.cwd())
+    staged = remote._stage_minimal_package(tmp_path, package)
+    rel_files = sorted(
+        path.relative_to(staged).as_posix() for path in staged.rglob("*") if path.is_file()
+    )
+    assert rel_files == [
+        "__init__.py",
+        "core/__init__.py",
+        "core/vram.py",
+        "deploy/__init__.py",
+        "deploy/remote_agent.py",
+    ]
+    assert (staged / "core" / "__init__.py").read_text(encoding="utf-8") == ""
+    cp = subprocess.run(
+        [sys.executable, "-m", "ftflow.deploy.remote_agent", "--version"],
+        env={"PYTHONPATH": str(tmp_path), "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert cp.returncode == 0, cp.stderr
+    assert json.loads(cp.stdout)["version"] == ftflow.__version__
+
+
+def test_managed_venv_trap_restores_backup_when_terminated_mid_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """在 mv target->backup 与 mv stage->target 之间收到 SIGTERM 时，trap 自动恢复旧 venv。"""
+    from ftflow.core import runtime_plan
+
+    home = tmp_path / "home"
+    old_venv = home / ".ftflow" / "venv"
+    old_venv.mkdir(parents=True)
+    (old_venv / "old-marker").write_text("keep-old", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_py = fake_bin / "fake_py"
+    fake_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        '  mkdir -p "$3/bin"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/pip"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/python"\n'
+        '  chmod 755 "$3/bin/pip" "$3/bin/python"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    # 第一次 mv（target -> backup）完成后向父 shell 发 SIGTERM，模拟两次 mv 间被杀。
+    fake_mv = fake_bin / "mv"
+    fake_mv.write_text(
+        "#!/bin/sh\n"
+        '/bin/mv "$@" || exit $?\n'
+        'case "$2" in *.backup.*) kill -TERM "$PPID";; esac\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_mv.chmod(0o755)
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "python": str(fake_py)}
+    plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        python_executable=".ftflow/venv/bin/python",
+        needs_venv_bootstrap=True,
+    )
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(home))
+
+    def run_kill_mid_swap(argv, timeout=None):
+        cp = subprocess.run(
+            ["sh", "-c", argv[-1]],
+            env={"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_kill_mid_swap)
+    with pytest.raises(FtwError) as caught:
+        remote.ensure_remote_managed_venv(target, plan, disk_free_gb=20)
+    assert caught.value.code == remote.EXIT_ENV_PRECHECK
+    assert (old_venv / "old-marker").read_text(encoding="utf-8") == "keep-old"
+    assert not (old_venv / ".ftflow-venv-ready").exists()
     assert not list((home / ".ftflow").glob("venv.staging.*"))
     assert not list((home / ".ftflow").glob("venv.backup.*"))

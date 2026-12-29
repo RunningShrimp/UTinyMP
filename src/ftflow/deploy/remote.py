@@ -18,7 +18,6 @@ import hmac
 import json
 import math
 import os
-import pty
 import re
 import select
 import shlex
@@ -36,8 +35,7 @@ from typing import Any, Literal
 
 import ftflow
 from ftflow.adapters import container
-from ftflow.agent.service import LOG_TAIL_LIMIT, build_hash
-from ftflow.core import doctor, hardware, paths, runner, runtime_plan
+from ftflow.core import doctor, fs, hardware, paths, runner, runtime_plan
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONCURRENT,
@@ -45,6 +43,7 @@ from ftflow.core.errors import (
     EXIT_FINGERPRINT,
     FtwError,
 )
+from ftflow.deploy.remote_agent import LOG_TAIL_LIMIT, build_hash
 
 STATE_DIR = "state"
 REMOTES_FILE = "remotes.json"
@@ -430,26 +429,8 @@ def _read(root: Path) -> dict[str, dict[str, Any]]:
 
 
 def _write(root: Path, data: dict[str, dict[str, Any]]) -> None:
-    """写远程目标登记文件：临时文件 + os.replace 原子替换，写一半不会留下坏 JSON。
-
-    里面有私钥路径，权限收紧到 0600（AGENTS §2.1 #1）；mkstemp 本身就是 0600。
-    """
-    path = _path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
-    descriptor, tmp_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{REMOTES_FILE}-", suffix=".tmp"
-    )
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
-    except BaseException:
-        Path(tmp_name).unlink(missing_ok=True)
-        raise
-    os.chmod(path, 0o600)
+    """写远程目标登记文件：原子替换且权限收紧到 0600（AGENTS §2.1 #1）。"""
+    fs.atomic_write_json(_path(root), data, mode=0o600)
 
 
 def _has_control_chars(value: str) -> bool:
@@ -985,6 +966,8 @@ def _inject_pubkey_via_pty(
 
     注：非 PTY 环境或后续 Windows（M4）端口可走临时 SSH_ASKPASS 助手脚本回退路径。
     """
+    import pty
+
     _validate_pubkey(pubkey)
     argv = _bootstrap_ssh_argv(target, _pubkey_install_script(pubkey))
     master_fd, slave_fd = pty.openpty()
@@ -1239,11 +1222,11 @@ def probe_environment(root: Path, alias: str) -> runtime_plan.TargetEnvironment:
 
 
 def local_build() -> str:
-    """本地 agent 代码的指纹：远端 agent 自报同一个值，用来发现代码漂移。
+    """本地远端 agent 代码指纹：远端 agent 自报同一个值，用来发现代码漂移。
 
-    跟 _package_dir 同一处取值：控制面拿到的包和远端装的是同一个目录树。
+    跟 _package_dir 同一处取值：仅覆盖 deploy/remote_agent.py 与 core/vram.py。
     """
-    return build_hash(_package_dir(Path.cwd()) / "agent")
+    return build_hash(_package_dir(Path.cwd()) / "deploy")
 
 
 def _package_dir(source_dir: Path) -> Path:
@@ -1308,7 +1291,7 @@ def launcher_script(python_path: str) -> str:
         "#!/bin/sh\n"
         'PYTHONPATH="$HOME/.ftflow/agent/src"\n'
         "export PYTHONPATH\n"
-        f"exec {shlex.quote(python_path)} -m ftflow.agent.service "
+        f"exec {shlex.quote(python_path)} -m ftflow.deploy.remote_agent "
         '--state "$HOME/.ftflow/agent" "$@"\n'
     )
 
@@ -1329,7 +1312,7 @@ def systemd_unit(python_path: str, port: int) -> str:
         "[Unit]\nDescription=ftflow agent\nAfter=network.target\n\n"
         "[Service]\nType=simple\nKillMode=process\n"
         "Environment=PYTHONPATH=%h/.ftflow/agent/src\n"
-        f"ExecStart={shlex.quote(python_path)} -m ftflow.agent.service "
+        f"ExecStart={shlex.quote(python_path)} -m ftflow.deploy.remote_agent "
         f"--state %h/.ftflow/agent --serve --port {port}\n"
         "Restart=on-failure\nRestartSec=3\n\n"
         "[Install]\nWantedBy=default.target\n"
@@ -1531,6 +1514,28 @@ def _cleanup_staging(target: dict[str, Any]) -> None:
     _run(ssh_argv(target, f'rm -rf "{AGENT_ROOT}/src.new" "{AGENT_LAUNCHER}.new"'))
 
 
+def _stage_minimal_package(tmp_dir: Path, package: Path) -> Path:
+    """只打包远端 agent 所需的纯标准库最小文件集，避免携带 AI/API/pydantic 依赖。"""
+    staged = tmp_dir / "ftflow"
+    for rel in ("deploy/__init__.py", "deploy/remote_agent.py", "core/vram.py"):
+        src = package / rel
+        if not src.is_file():
+            raise FtwError(
+                f"缺少远端 agent 依赖文件：{rel}",
+                code=EXIT_ENV_PRECHECK,
+                hint="确认 ftflow 源码树完整",
+            )
+        dst = staged / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    # 远端只需版本号：避免复制控制面 __init__.py 的适配器装配钩子（ftflow.core.ports）。
+    (staged / "__init__.py").write_text(
+        f"__version__ = {ftflow.__version__!r}\n", encoding="utf-8"
+    )
+    (staged / "core" / "__init__.py").write_text("", encoding="utf-8")
+    return staged
+
+
 def _stage_and_verify_agent(target: dict[str, Any], python_path: str) -> None:
     _remote_call(
         target,
@@ -1538,9 +1543,11 @@ def _stage_and_verify_agent(target: dict[str, Any], python_path: str) -> None:
         timeout=START_TIMEOUT,
     )
     package = _package_dir(Path.cwd())
-    completed = _run(
-        scp_argv(target, package, f"{AGENT_DIR_SFTP}/src.new/"), timeout=INSTALL_TIMEOUT
-    )
+    with tempfile.TemporaryDirectory(prefix="ftflow-agent-stage-") as tmp_dir:
+        staged = _stage_minimal_package(Path(tmp_dir), package)
+        completed = _run(
+            scp_argv(target, staged, f"{AGENT_DIR_SFTP}/src.new/"), timeout=INSTALL_TIMEOUT
+        )
     if completed.returncode != 0:
         _cleanup_staging(target)
         detail = (completed.stderr or completed.stdout or "").strip().splitlines()
@@ -1553,7 +1560,7 @@ def _stage_and_verify_agent(target: dict[str, Any], python_path: str) -> None:
     script = launcher_script(python_path)
     version_cmd = (
         f'PYTHONPATH="{AGENT_ROOT}/src.new" {shlex.quote(python_path)} '
-        f'-m ftflow.agent.service --state "{AGENT_ROOT}" --version'
+        f'-m ftflow.deploy.remote_agent --state "{AGENT_ROOT}" --version'
     )
     try:
         _remote_call(
@@ -2618,16 +2625,20 @@ def ensure_remote_managed_venv(
         'stage="$HOME/.ftflow/venv.staging.$$" && '
         'target="$HOME/.ftflow/venv" && '
         'backup="$HOME/.ftflow/venv.backup.$$" && '
-        'trap \'rc=$?; rm -rf "$stage"; exit $rc\' EXIT && '
+        'had_backup=0 && '
+        'trap \'rc=$?; '
+        'if [ "$had_backup" = "1" ] && [ ! -e "$target" ] && [ ! -L "$target" ] '
+        '&& { [ -e "$backup" ] || [ -L "$backup" ]; }; then '
+        'mv "$backup" "$target" || true; fi; '
+        'rm -rf "$stage"; exit $rc\' EXIT && '
         'trap \'exit 130\' INT && trap \'exit 143\' TERM && '
         'rm -rf "$stage" "$backup" && '
         f'{python_bin} -m venv "$stage" && '
         f"{torch_cmd} && "
         f"{pkgs_cmd} && "
         'touch "$stage/.ftflow-venv-ready" && '
-        'had_backup=0 && '
         'if [ -e "$target" ] || [ -L "$target" ]; then '
-        'mv "$target" "$backup" && had_backup=1; fi && '
+        'had_backup=1 && mv "$target" "$backup"; fi && '
         'if mv "$stage" "$target"; then '
         'if [ "$had_backup" -eq 1 ]; then rm -rf "$backup"; fi; '
         'else rc=$?; '
@@ -2690,11 +2701,7 @@ def sync_project(
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return fs.sha256_file(path, chunk_size=1024 * 1024)
 
 
 def remove_part(part: Path) -> None:
