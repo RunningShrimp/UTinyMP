@@ -709,8 +709,10 @@ def test_playground_lock_blocker_skips_remote_and_non_gpu_serve(
     new_project(workspace, "gpu-proj", "有卡工程", None)
     client = TestClient(create_app(workspace))
 
-    monkeypatch.setattr(routes_playground.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(routes_playground.llamafactory, "has_gpu", lambda: True)
+    from ftflow.core import runner
+
+    monkeypatch.setattr(runner.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(runner.llamafactory, "has_gpu", lambda: True)
     monkeypatch.setattr(
         routes_playground, "_playground_lock_names", lambda proj, name: ("project-demo", "gpu-all")
     )
@@ -1011,4 +1013,70 @@ def test_pick_test_sample_bounds_single_line_read(
     monkeypatch.setattr(Path, "open", _wrapped_open)
     assert routes_playground._pick_test_sample(big_file) is None
     assert seen_sizes == [65]
+
+
+def test_playground_lock_names_and_blocker_match_shared_gpu_locks(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """复用 runner.lock_resources，并确保 _find_lock_blocker 兼容 shared:gpu-all。"""
+    import yaml
+
+    from ftflow.adapters import llamafactory
+    from ftflow.core import runner
+
+    def _set_gpu(proj: Path, gpu: str) -> None:
+        spec_path = proj / "project.yaml"
+        raw = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+        raw.setdefault("runtime", {})["gpu"] = gpu
+        spec_path.write_text(
+            yaml.safe_dump(raw, allow_unicode=True, sort_keys=False), encoding="utf-8"
+        )
+
+    demo_dir = new_project(workspace, "demo", "客服", None)
+    other_dir = new_project(workspace, "other", "其他", None)
+    third_dir = new_project(workspace, "third", "第三", None)
+    monkeypatch.setattr(runner.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(llamafactory, "has_gpu", lambda: True)
+
+    _set_gpu(demo_dir, "0")
+    assert routes_playground._playground_lock_names(demo_dir, "demo") == (
+        "project-demo",
+        "shared:gpu-all",
+        "gpu-0",
+    )
+    _set_gpu(demo_dir, "0,1")
+    assert routes_playground._playground_lock_names(demo_dir, "demo") == (
+        "project-demo",
+        "shared:gpu-all",
+        "gpu-0",
+        "gpu-1",
+    )
+
+    # other 占用 gpu-0（持 shared:gpu-all + gpu-0），Contended=gpu-all 应命中它
+    _set_gpu(other_dir, "0")
+    card0_job = jobs.create_job(
+        workspace, "job-card0", "other", "train.llamafactory", "train", "state/logs/c0.log"
+    )
+    jobs.mark_running(workspace, card0_job.id)
+    found_all = routes_playground._find_lock_blocker(workspace, "demo", "资源被占用：gpu-all")
+    assert found_all is not None and found_all.id == card0_job.id
+
+    # Contended=gpu-1 不应误命中只占 gpu-0 的任务
+    assert routes_playground._find_lock_blocker(workspace, "demo", "资源被占用：gpu-1") is None
+
+    # Contended=shared:gpu-all 不应误命中同样持 shared:gpu-all 的 card0_job，而应命中 gpu=all 的任务
+    assert (
+        routes_playground._find_lock_blocker(workspace, "demo", "资源被占用：shared:gpu-all")
+        is None
+    )
+    _set_gpu(third_dir, "all")
+    all_job = jobs.create_job(
+        workspace, "job-all", "third", "train.llamafactory", "train", "state/logs/all.log"
+    )
+    jobs.mark_running(workspace, all_job.id)
+    found_shared = routes_playground._find_lock_blocker(
+        workspace, "demo", "资源被占用：shared:gpu-all"
+    )
+    assert found_shared is not None and found_shared.id == all_job.id
+
 

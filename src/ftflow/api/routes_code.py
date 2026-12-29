@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Literal
 
@@ -19,10 +20,13 @@ from ftflow.api.common import (
     MAX_PAGE_SIZE,
     AppContext,
     data_problem,
+    idempotency_key,
+    idempotent_lookup,
+    problem_response,
     project_dir,
     valid_project,
 )
-from ftflow.core import drift, edits, generator
+from ftflow.core import drift, edits, generator, jobs
 from ftflow.core.errors import FtwError
 
 
@@ -155,6 +159,54 @@ def _regeneration_body(
     }
 
 
+def _optional_idempotency_key(request: Request) -> str | None:
+    if not request.headers.get("idempotency-key", "").strip():
+        return None
+    return idempotency_key(request)
+
+
+def _run_with_optional_idempotency(
+    root: Path,
+    request: Request,
+    scope: str,
+    fingerprint_payload: dict[str, Any],
+    action: Callable[[], dict[str, Any]],
+) -> JSONResponse:
+    key = _optional_idempotency_key(request)
+    if key is None:
+        try:
+            body = action()
+        except FtwError as exc:
+            return data_problem(root, request, exc)
+        return JSONResponse(status_code=200, content=body)
+    fingerprint = jobs.request_fingerprint(fingerprint_payload)
+    found, bound = idempotent_lookup(root, scope, key, fingerprint=fingerprint)
+    if found and bound is not None:
+        try:
+            cached = json.loads(bound)
+        except ValueError:
+            cached = None
+        if isinstance(cached, dict):
+            cached["replayed"] = True
+            return JSONResponse(status_code=200, content=cached)
+    if found or not jobs.idempotency_claim(root, scope, key, fingerprint=fingerprint):
+        return problem_response(request, 409, "同一 Idempotency-Key 的请求正在处理，稍后重试")
+    try:
+        body = action()
+    except FtwError as exc:
+        jobs.idempotency_release(root, scope, key)
+        return data_problem(root, request, exc)
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    try:
+        jobs.idempotency_bind(root, scope, key, json.dumps(body, ensure_ascii=False))
+    except BaseException:
+        jobs.idempotency_release(root, scope, key)
+        raise
+    return JSONResponse(status_code=200, content=body)
+
+
 def build_router(ctx: AppContext) -> APIRouter:
     """装配代码域路由。"""
     root = ctx.root
@@ -249,7 +301,8 @@ def build_router(ctx: AppContext) -> APIRouter:
                 detail=f"文件不在受控编辑白名单：{relative}"
                 "（project.yaml/recipe/pipeline 的修改走对话改参数或 CLI）",
             )
-        try:
+
+        def _do_save() -> dict[str, Any]:
             result = edits.apply_edit(
                 root,
                 name,
@@ -258,9 +311,15 @@ def build_router(ctx: AppContext) -> APIRouter:
                 source=edits.EditSource.GUI,
                 actor="human",
             )
-        except FtwError as exc:
-            return data_problem(root, request, exc)
-        return JSONResponse(status_code=200, content=result.to_dict())
+            return result.to_dict()
+
+        return _run_with_optional_idempotency(
+            root,
+            request,
+            f"apply_code:{name}:file:{relative}",
+            {"path": relative, **payload.model_dump()},
+            _do_save,
+        )
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/drift")
     def project_drift(name: str, request: Request) -> JSONResponse:
@@ -276,35 +335,48 @@ def build_router(ctx: AppContext) -> APIRouter:
         name: str, payload: DriftResolveRequest, request: Request
     ) -> JSONResponse:
         proj_dir = project_dir(root, name)
-        try:
+
+        def _do_resolve() -> dict[str, Any]:
             if payload.action == "code_wins":
                 result = drift.resolve_code_wins(proj_dir, actor="human")
             else:
                 result = drift.resolve_spec_wins(proj_dir, actor="human", confirmed=True)
-        except FtwError as exc:
-            return data_problem(root, request, exc)
-        return JSONResponse(
-            status_code=200, content={"project": name, "action": payload.action, **result}
+            return {"project": name, "action": payload.action, **result}
+
+        return _run_with_optional_idempotency(
+            root,
+            request,
+            f"apply_code:{name}:drift",
+            payload.model_dump(),
+            _do_resolve,
         )
 
     @router.post(f"{API_PREFIX}/projects/{{name}}/regenerate")
     def regenerate_project(name: str, request: Request) -> JSONResponse:
         proj_dir, project = valid_project(root, name)
-        try:
+
+        def _do_regenerate() -> dict[str, Any]:
             plan = generator.stage_regeneration(proj_dir, project)
             states = edits.classify_files(proj_dir, project)
-        except FtwError as exc:
-            return data_problem(root, request, exc)
-        body = _regeneration_body(name, plan, states)
-        body["cli"] = f"ftflow regenerate {name}"
-        return JSONResponse(status_code=200, content=body)
+            body = _regeneration_body(name, plan, states)
+            body["cli"] = f"ftflow regenerate {name}"
+            return body
+
+        return _run_with_optional_idempotency(
+            root,
+            request,
+            f"apply_code:{name}:regenerate",
+            {"project": name},
+            _do_regenerate,
+        )
 
     @router.post(f"{API_PREFIX}/projects/{{name}}/regenerate/resolve")
     def resolve_project_regeneration(
         name: str, payload: RegenerateResolveRequest, request: Request
     ) -> JSONResponse:
         project_dir(root, name)
-        try:
+
+        def _do_resolve_regen() -> dict[str, Any]:
             plan = generator.resolve_regeneration(
                 root,
                 name,
@@ -314,10 +386,16 @@ def build_router(ctx: AppContext) -> APIRouter:
             )
             proj_dir, project = valid_project(root, name)
             states = edits.classify_files(proj_dir, project)
-        except FtwError as exc:
-            return data_problem(root, request, exc)
-        body = _regeneration_body(name, plan, states)
-        body["resolutions"] = dict(payload.resolutions)
-        return JSONResponse(status_code=200, content=body)
+            body = _regeneration_body(name, plan, states)
+            body["resolutions"] = dict(payload.resolutions)
+            return body
+
+        return _run_with_optional_idempotency(
+            root,
+            request,
+            f"apply_code:{name}:regenerate_resolve",
+            payload.model_dump(),
+            _do_resolve_regen,
+        )
 
     return router

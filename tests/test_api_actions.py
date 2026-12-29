@@ -441,3 +441,44 @@ def test_stop_remote_job_routes_to_dispatch_stop(
     body = resp.json()
     assert body["ok"] is True and body["status"] == "cancelled"
     assert seen == [("gpu-lab", "job-rem-1")]
+
+
+def test_api_logs_allows_valid_sweep_log_and_rejects_cross_project_or_symlink(
+    workspace: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    new_project(workspace, "other", "其他", None)
+    client = TestClient(create_app(workspace))
+
+    ok_rel = "projects/demo/experiments/sweeps/0123abcd/exp-001/train.log"
+    ok_path = workspace / ok_rel
+    ok_path.parent.mkdir(parents=True, exist_ok=True)
+    ok_path.write_text("sweep line\n", encoding="utf-8")
+    jobs.create_job(workspace, "job-api-sw-ok", "demo", "sweep", "cmd", ok_rel)
+    jobs.mark_running(workspace, "job-api-sw-ok")
+    jobs.mark_finished(workspace, "job-api-sw-ok", 0)
+
+    with client.stream("GET", "/api/projects/demo/jobs/job-api-sw-ok/logs") as resp:
+        assert resp.status_code == 200
+        assert "sweep line" in "".join(resp.iter_text())
+    dl = client.get("/api/projects/demo/jobs/job-api-sw-ok/logs/download")
+    assert dl.status_code == 200
+    assert "sweep line" in dl.text
+
+    other_rel = "projects/other/experiments/sweeps/0123abcd/exp-001/train.log"
+    other_path = workspace / other_rel
+    other_path.parent.mkdir(parents=True, exist_ok=True)
+    other_path.write_text("other secret\n", encoding="utf-8")
+    jobs.create_job(workspace, "job-api-sw-cross", "demo", "sweep", "cmd", other_rel)
+    assert client.get("/api/projects/demo/jobs/job-api-sw-cross/logs").status_code == 404
+    assert client.get("/api/projects/demo/jobs/job-api-sw-cross/logs/download").status_code == 404
+
+    outside = tmp_path_factory.mktemp("outside-api-sw") / "leak.log"
+    outside.write_text("outside secret\n", encoding="utf-8")
+    sym_rel = "projects/demo/experiments/sweeps/0123abcd/exp-002/train.log"
+    sym_path = workspace / sym_rel
+    sym_path.parent.mkdir(parents=True, exist_ok=True)
+    sym_path.symlink_to(outside)
+    jobs.create_job(workspace, "job-api-sw-sym", "demo", "sweep", "cmd", sym_rel)
+    assert client.get("/api/projects/demo/jobs/job-api-sw-sym/logs").status_code == 404
+    assert client.get("/api/projects/demo/jobs/job-api-sw-sym/logs/download").status_code == 404
+

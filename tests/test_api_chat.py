@@ -935,3 +935,33 @@ def test_chat_upload_rejects_overlong_filename_and_handles_non_ascii_content_len
     asyncio.run(app(scope, receive, send))
     start = next(msg for msg in emitted if msg["type"] == "http.response.start")
     assert start["status"] == 201
+
+
+def test_chat_upload_offloads_blocking_ops_to_thread(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from ftflow.api import routes_chat
+
+    conversation, _ = chat.create(workspace, "异步卸载", "测试")
+    cid = conversation.id
+    seen_funcs: list[str] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        seen_funcs.append(getattr(func, "__name__", repr(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(routes_chat.asyncio, "to_thread", spy_to_thread)
+    client = TestClient(create_app(workspace))
+    resp = client.post(
+        f"/api/conversations/{cid}/uploads",
+        content=b'{"instruction":"hi","output":"ok"}\n',
+        headers={"Content-Type": "application/octet-stream", "X-Filename": "ok.jsonl"},
+    )
+    assert resp.status_code == 201
+    assert "get_conversation" in seen_funcs
+    assert "_prepare_chat_upload_root" in seen_funcs
+    assert "scrub_obj" in seen_funcs
+

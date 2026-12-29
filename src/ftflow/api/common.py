@@ -330,10 +330,19 @@ def target_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
 
 
 def project_dir(root: Path, name: str) -> Path:
-    """解析工程目录并校验边界：拒绝路径穿越（如 ..）与不存在工程（404）。"""
-    base = (root / "projects").resolve()
+    """解析工程目录并校验边界：拒绝路径穿越（404）、软链逃逸（404/422）与不存在工程（404）。"""
+    if not name or name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
+        raise HTTPException(status_code=404, detail=f"工程不存在：{name}")
+    projects_root = root / "projects"
+    assert_no_symlink_chain(projects_root, root)
+    base = projects_root.resolve()
+    candidate = projects_root / name
     target = (base / name).resolve()
-    if not target.is_relative_to(base) or not (target / "project.yaml").is_file():
+    if not target.is_relative_to(base) or target == base:
+        raise HTTPException(status_code=404, detail=f"工程不存在：{name}")
+    assert_no_symlink_chain(candidate, projects_root)
+    assert_no_symlink_chain(target / "project.yaml", target)
+    if not (target / "project.yaml").is_file():
         raise HTTPException(status_code=404, detail=f"工程不存在：{name}")
     return target
 
@@ -609,15 +618,26 @@ def job_metrics_fast(
         metrics["vram_mib"] = peak
     if is_terminal and not job.kind.startswith("train"):
         return _sanitize_metrics(metrics)
+    truncated = False
     log_path = _safe_under(root, root, job.log_path)
     if log_path is not None and log_path.is_file():
-        tail_text, _ = logs.read_tail_text(log_path)
+        tail_text, truncated = logs.read_tail_text(log_path)
         if tail_text:
-            metrics.update(llamafactory.parse_metrics_text(tail_text))
+            parsed = llamafactory.parse_metrics_text(tail_text)
+            if truncated:
+                parsed.pop("steps", None)
+                parsed.pop("epoch_index", None)
+            metrics.update(parsed)
+    if truncated:
+        metrics["metrics_truncated"] = True
     if isinstance(metrics.get("error"), str):
         metrics["error"] = scrub(root, metrics["error"])
     metrics = _sanitize_metrics(metrics)
-    _update_eta(metrics, job, safe_epochs, is_terminal)
+    if not truncated or is_terminal:
+        _update_eta(metrics, job, safe_epochs, is_terminal)
+    else:
+        metrics["elapsed_s"] = round(runner.elapsed_seconds(job.started_at), 1)
+        metrics["eta_s"] = None
     return _sanitize_metrics(metrics)
 
 

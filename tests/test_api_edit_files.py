@@ -348,3 +348,90 @@ def test_files_and_single_file_render_once_without_full_tree_scan(
     assert resp_one.status_code == 200
     assert resp_one.json()["state"] == "generated_clean"
     assert render_calls == 1
+
+
+def test_code_routes_support_optional_idempotency_key(workspace: Path) -> None:
+    """代码域写路由带 Idempotency-Key 时真正重放/判冲突，不带头仍保持原行为。"""
+    project = workspace / "projects" / "demo"
+    readme = project / "README.md"
+    original = readme.read_text(encoding="utf-8")
+    client = client_of(workspace)
+
+    # 1) POST /files/{path}：同键重放、异体 409
+    first = client.post(
+        "/api/projects/demo/files/README.md",
+        json={"content": original + "\n<!-- v1 -->\n"},
+        headers={"Idempotency-Key": "save-1"},
+    )
+    assert first.status_code == 200
+    replay = client.post(
+        "/api/projects/demo/files/README.md",
+        json={"content": original + "\n<!-- v1 -->\n"},
+        headers={"Idempotency-Key": "save-1"},
+    )
+    assert replay.status_code == 200
+    assert replay.json()["replayed"] is True
+    assert replay.json()["commit"] == first.json()["commit"]
+    conflict = client.post(
+        "/api/projects/demo/files/README.md",
+        json={"content": original + "\n<!-- v2 -->\n"},
+        headers={"Idempotency-Key": "save-1"},
+    )
+    assert conflict.status_code == 409
+
+    # 2) POST /drift/resolve：同键重放、异体 409
+    hand_edit_epochs(project, 4)
+    d1 = client.post(
+        "/api/projects/demo/drift/resolve",
+        json={"action": "code_wins"},
+        headers={"Idempotency-Key": "drift-1"},
+    )
+    assert d1.status_code == 200
+    d2 = client.post(
+        "/api/projects/demo/drift/resolve",
+        json={"action": "code_wins"},
+        headers={"Idempotency-Key": "drift-1"},
+    )
+    assert d2.status_code == 200
+    assert d2.json()["replayed"] is True
+    d_bad = client.post(
+        "/api/projects/demo/drift/resolve",
+        json={"action": "spec_wins"},
+        headers={"Idempotency-Key": "drift-1"},
+    )
+    assert d_bad.status_code == 409
+
+    # 3) POST /regenerate 与 /regenerate/resolve：同键重放
+    r1 = client.post(
+        "/api/projects/demo/regenerate", headers={"Idempotency-Key": "regen-1"}
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        "/api/projects/demo/regenerate", headers={"Idempotency-Key": "regen-1"}
+    )
+    assert r2.status_code == 200
+    assert r2.json()["replayed"] is True
+
+    for relative in (RECIPE, SWEEP_RECIPE):
+        path = project / relative
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                "num_train_epochs: 4", "num_train_epochs: 7"
+            ),
+            encoding="utf-8",
+        )
+    client.post("/api/projects/demo/regenerate")
+    rr1 = client.post(
+        "/api/projects/demo/regenerate/resolve",
+        json={"resolutions": {RECIPE: "keep_mine"}},
+        headers={"Idempotency-Key": "regen-res-1"},
+    )
+    assert rr1.status_code == 200
+    rr2 = client.post(
+        "/api/projects/demo/regenerate/resolve",
+        json={"resolutions": {RECIPE: "keep_mine"}},
+        headers={"Idempotency-Key": "regen-res-1"},
+    )
+    assert rr2.status_code == 200
+    assert rr2.json()["replayed"] is True
+

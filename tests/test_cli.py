@@ -373,3 +373,175 @@ def test_regenerate_accept_new_and_keep_mine(
     payload = json.loads(capsys.readouterr().out)
     assert "train/recipe.yaml" in payload["data"]["adopted"]
     assert "num_train_epochs: 9" in recipe.read_text(encoding="utf-8")
+
+
+def test_remote_list_json_strips_private_key(
+    workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ftflow.deploy import remote
+
+    key_file = workspace / "id_ed25519"
+    key_file.write_text("dummy", encoding="utf-8")
+    remote.add_remote(workspace, "lab", "10.0.0.5", "ubuntu", 2222, str(key_file))
+    capsys.readouterr()
+    assert main(["--json", "target", "list"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert "key" not in payload["data"]["lab"]
+    assert payload["data"]["lab"]["host"] == "10.0.0.5"
+    assert payload["data"]["lab"]["port"] == 2222
+
+
+def test_train_and_serve_detach_forward_argv_and_port(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ftflow.cli import main as cli_main
+    from ftflow.core import runner
+
+    assert main(["new", "demo"]) == 0
+    calls: list[dict[str, object]] = []
+
+    def fake_start(
+        root: Path,
+        name: str,
+        kind: str,
+        command: str,
+        *,
+        argv: list[str] | None = None,
+        port: int | None = None,
+        options: object | None = None,
+    ) -> jobs.Job:
+        calls.append({"kind": kind, "argv": argv, "port": port, "options": options})
+        jid = jobs.next_id()
+        return jobs.create_job(root, jid, name, kind, command, f"state/logs/{jid}.log", argv=argv)
+
+    monkeypatch.setattr(cli_main, "start_detached", fake_start)
+    monkeypatch.setattr(
+        runner, "describe_train", lambda proj: ("train.llamafactory", "lf train", ["lf", "train"])
+    )
+    monkeypatch.setattr(
+        runner, "describe_serve", lambda proj, port: ("serve", f"serve :{port}", ["sv", str(port)])
+    )
+    capsys.readouterr()
+    assert main(["train", "demo", "--detach"]) == 0
+    assert main(["serve", "demo", "--detach", "--port", "9123"]) == 0
+    assert calls[0]["argv"] == ["lf", "train"]
+    assert calls[1]["argv"] == ["sv", "9123"]
+    assert calls[1]["port"] == 9123
+
+
+def test_sweep_report_honors_json_flag(
+    workspace: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["new", "demo"]) == 0
+    sw_dir = workspace / "projects" / "demo" / "experiments" / "sweeps" / "deadbeef"
+    sw_dir.mkdir(parents=True)
+    summary = {
+        "key": "deadbeef",
+        "models": ["m1"],
+        "recipes": ["lora"],
+        "combos": [],
+        "succeeded": 1,
+        "failed": 0,
+        "finished_at": "2026-12-26T10:00:00+00:00",
+    }
+    (sw_dir / "sweep.json").write_text(json.dumps(summary), encoding="utf-8")
+    capsys.readouterr()
+    assert main(["--json", "sweep", "demo", "--report", "deadbeef"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["data"]["key"] == "deadbeef"
+    assert payload["data"]["succeeded"] == 1
+
+
+def test_cli_logs_enforces_symlink_confinement_and_scrubs_secrets(
+    workspace: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ftflow.core import settings
+
+    secret = "sk-cli-log-secret-998877"
+    settings.update_settings(
+        workspace, settings.SettingsPatch(chat_llm=settings.LlmSlotPatch(api_key=secret))
+    )
+    outside = tmp_path_factory.mktemp("outside-cli-log") / "secret.log"
+    outside.write_text("TOP SECRET", encoding="utf-8")
+
+    # 1) 绝对路径 / 越界 / 软链均拒绝
+    jobs.create_job(workspace, "job-abs", "demo", "train", "cmd", str(outside))
+    assert main(["logs", "job-abs"]) != 0
+    jobs.create_job(workspace, "job-out", "demo", "train", "cmd", "state/secrets.json")
+    assert main(["logs", "job-out"]) != 0
+    sym_rel = "state/logs/job-sym.log"
+    (workspace / sym_rel).parent.mkdir(parents=True, exist_ok=True)
+    (workspace / sym_rel).symlink_to(outside)
+    jobs.create_job(workspace, "job-sym", "demo", "train", "cmd", sym_rel)
+    assert main(["logs", "job-sym"]) != 0
+
+    # 2) tail 与 -f 跟随均脱敏密钥
+    rel = "state/logs/job-scrub.log"
+    log_path = workspace / rel
+    log_path.write_text(f"start token={secret}\n", encoding="utf-8")
+    jobs.create_job(workspace, "job-scrub", "demo", "train", "cmd", rel)
+    jobs.mark_running(workspace, "job-scrub")
+    capsys.readouterr()
+    assert main(["--json", "logs", "job-scrub"]) == 0
+    tail_out = capsys.readouterr().out
+    assert secret not in tail_out
+
+    def fake_sleep(_seconds: float) -> None:
+        with log_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"follow token={secret}\n")
+        jobs.mark_finished(workspace, "job-scrub", 0)
+
+    monkeypatch.setattr(time, "sleep", fake_sleep)
+    assert main(["logs", "job-scrub", "-f"]) == 0
+    follow_out = capsys.readouterr().out
+    assert secret not in follow_out
+    assert "follow token=" in follow_out
+
+
+def test_cli_logs_allows_valid_sweep_log_and_rejects_cross_project_or_symlink(
+    workspace: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ftflow.core import settings
+
+    assert main(["new", "demo"]) == 0
+    assert main(["new", "other"]) == 0
+    secret = "sk-sweep-cli-secret-445566"
+    settings.update_settings(
+        workspace, settings.SettingsPatch(chat_llm=settings.LlmSlotPatch(api_key=secret))
+    )
+
+    ok_rel = "projects/demo/experiments/sweeps/0123abcd/exp-001/train.log"
+    ok_path = workspace / ok_rel
+    ok_path.parent.mkdir(parents=True, exist_ok=True)
+    ok_path.write_text(f"sweep ok token={secret}\n", encoding="utf-8")
+    jobs.create_job(workspace, "job-sw-ok", "demo", "sweep", "cmd", ok_rel)
+    capsys.readouterr()
+    assert main(["--json", "logs", "job-sw-ok"]) == 0
+    out = capsys.readouterr().out
+    assert "sweep ok token=" in out
+    assert secret not in out
+
+    other_rel = "projects/other/experiments/sweeps/0123abcd/exp-001/train.log"
+    other_path = workspace / other_rel
+    other_path.parent.mkdir(parents=True, exist_ok=True)
+    other_path.write_text("OTHER SWEEP", encoding="utf-8")
+    jobs.create_job(workspace, "job-sw-cross", "demo", "sweep", "cmd", other_rel)
+    assert main(["logs", "job-sw-cross"]) != 0
+
+    outside = tmp_path_factory.mktemp("outside-sweep-cli") / "leak.log"
+    outside.write_text("OUTSIDE SWEEP", encoding="utf-8")
+    sym_rel = "projects/demo/experiments/sweeps/0123abcd/exp-002/train.log"
+    sym_path = workspace / sym_rel
+    sym_path.parent.mkdir(parents=True, exist_ok=True)
+    sym_path.symlink_to(outside)
+    jobs.create_job(workspace, "job-sw-sym", "demo", "sweep", "cmd", sym_rel)
+    assert main(["logs", "job-sw-sym"]) != 0
+
+

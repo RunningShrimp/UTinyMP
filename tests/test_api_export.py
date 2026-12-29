@@ -556,3 +556,30 @@ def test_sweep_routes_return_422_for_corrupt_nondict_or_oversized_files(
         resp = client.get(f"/api/projects/demo/sweeps/{key}")
         assert resp.status_code == 422, f"{key} -> {resp.status_code}: {resp.text}"
 
+
+def test_list_model_exports_relativizes_local_path_and_scrubs_manifest(tmp_path: Path) -> None:
+    """GET /model/exports 不泄露宿主绝对路径与机密：local_path 为工作区相对路径。"""
+    root, project, client = _make_app(tmp_path)
+    exp_dir = project / "artifacts" / "exports" / "exp-001-merged"
+    exp_dir.mkdir(parents=True)
+    (exp_dir / "weights.bin").write_bytes(b"ok")
+    secret = "sk-export-manifest-secret-123456"
+    manifest = {
+        "base_model": f"{root}/models/base",
+        "adapter": "artifacts/adapters/exp-001",
+        "format": "merged",
+        "template_warning": f"path={root}/x token={secret}",
+        "created_at": "2026-12-26T10:00:00+00:00",
+        "files": [{"path": "weights.bin", "size": 2, "sha256": "abc"}],
+    }
+    (exp_dir / "export_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    resp = client.get("/api/projects/demo/model/exports")
+    assert resp.status_code == 200
+    assert str(root) not in resp.text
+    assert str(root.resolve()) not in resp.text
+    assert secret not in resp.text
+    item = resp.json()["exports"][0]
+    assert item["local_path"] == "projects/demo/artifacts/exports/exp-001-merged"
+
+

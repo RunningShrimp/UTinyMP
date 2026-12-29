@@ -248,3 +248,23 @@ def test_sse_message_appended_scrubs_secrets(workspace: Path) -> None:
         data for name, _, data in _frames(text) if name == "chat.message.appended"
     ]
     assert appended and "sk-" in appended[-1]["content"]["text"]
+
+
+def test_stream_chat_events_stops_when_disconnected(workspace: Path) -> None:
+    cid = _conversation_with_messages(workspace)
+
+    class _DisconnectedReq:
+        async def is_disconnected(self) -> bool:
+            return True
+
+    async def collect() -> list[str]:
+        agen = app_module._stream_chat_events(
+            workspace, cid, 0, request=_DisconnectedReq()  # type: ignore[arg-type]
+        )
+        try:
+            return [chunk async for chunk in agen]
+        finally:
+            await agen.aclose()
+
+    assert asyncio.run(collect()) == []
+

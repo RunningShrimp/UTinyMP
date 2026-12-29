@@ -970,3 +970,24 @@ def test_remote_job_blocks_remote_json_traversal_and_symlink_escape(
     found, _ = jobs.idempotency_lookup(root, f"heal:{sym_id}", "heal-rem-sym")
     assert found is False
     assert dispatched == []
+
+
+def test_stream_job_signals_stops_when_disconnected(demo: Path) -> None:
+    root = demo.parent.parent
+    _make_running_job(root)
+
+    class _DisconnectedReq:
+        async def is_disconnected(self) -> bool:
+            return True
+
+    async def collect() -> list[str]:
+        agen = app_module._stream_job_signals(
+            root, "demo", JOB_ID, 0, request=_DisconnectedReq()  # type: ignore[arg-type]
+        )
+        try:
+            return [chunk async for chunk in agen]
+        finally:
+            await agen.aclose()
+
+    assert asyncio.run(collect()) == []
+

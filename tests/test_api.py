@@ -238,3 +238,43 @@ def test_health_reports_auth_required(workspace: Path) -> None:
     guarded = TestClient(create_app(workspace, token="s3cret")).get("/api/health").json()
     assert guarded["auth_required"] is True
 
+
+@pytest.mark.parametrize("bad_token", ["", "   ", "\t\n"])
+def test_create_app_rejects_empty_or_whitespace_token(
+    workspace: Path, bad_token: str
+) -> None:
+    """传空/空白 token 必须立刻抛 ValueError，避免 guarded=True 却无鉴权。"""
+    with pytest.raises(ValueError, match="token"):
+        create_app(workspace, token=bad_token)
+
+
+def test_project_dir_rejects_symlinks_inside_projects(
+    workspace: Path, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """project_dir 拒绝外部软链(404)、内部兄弟软链(422)与软链 project.yaml(422)。"""
+    client = TestClient(create_app(workspace))
+
+    outside = tmp_path_factory.mktemp("outside-proj")
+    (outside / "project.yaml").write_text("apiVersion: ftflow/v1\n", encoding="utf-8")
+    (workspace / "projects" / "ext-link").symlink_to(outside)
+    assert client.get("/api/projects/ext-link").status_code == 404
+
+    (workspace / "projects" / "sib-link").symlink_to(workspace / "projects" / "demo")
+    assert client.get("/api/projects/sib-link").status_code == 422
+
+    sym_proj = workspace / "projects" / "yaml-link"
+    sym_proj.mkdir()
+    (sym_proj / "project.yaml").symlink_to(workspace / "projects" / "demo" / "project.yaml")
+    assert client.get("/api/projects/yaml-link").status_code == 422
+
+    from fastapi import HTTPException
+
+    from ftflow.api.common import project_dir
+
+    for bad_name in ("", ".", "..", "demo/sub", "demo\\sub", "demo\x00x"):
+        with pytest.raises(HTTPException) as exc_info:
+            project_dir(workspace, bad_name)
+        assert exc_info.value.status_code == 404
+
+
+

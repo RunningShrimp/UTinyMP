@@ -395,31 +395,60 @@ _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _ENDED_JOB_STATUSES = frozenset({"succeeded", "failed", "cancelled"})
 
 
-def _safe_log_path(root: Path, raw: object) -> Path:
-    """日志路径来自任务库，是外部数据：确认落在工作区内才给读。"""
-    text = str(raw or "")
-    if not text:
-        raise HTTPException(status_code=404, detail="任务还没有日志")
-    resolved = (root / text).resolve()
-    if not resolved.is_relative_to(root.resolve()):
+_SWEEP_LOG_RE = re.compile(
+    r"^projects/([a-z][a-z0-9-]{1,38})/experiments/sweeps/[0-9a-f]{8}/exp-[0-9]{3,}/train\.log\Z"
+)
+
+
+def _resolve_allowed_log(root: Path, raw_text: str, project: str | None) -> Path:
+    if "\\" in raw_text or ".." in Path(raw_text).parts:
+        raise HTTPException(status_code=404, detail="日志路径非法")
+    sweep_match = _SWEEP_LOG_RE.fullmatch(raw_text)
+    if sweep_match is not None:
+        if project is not None and sweep_match.group(1) != project:
+            raise HTTPException(status_code=404, detail="日志路径非法")
+        boundary = root / "projects"
+    else:
+        boundary = root / "state" / "logs"
+    try:
+        lifecycle.assert_no_symlink_chain(boundary, root)
+        resolved = lifecycle.assert_no_symlink_chain(root / raw_text, boundary)
+    except FtwError as exc:
+        raise HTTPException(status_code=404, detail="日志路径非法") from exc
+    if not resolved.is_relative_to(boundary.resolve()):
         raise HTTPException(status_code=404, detail="日志不存在")
     return resolved
 
 
-def _validated_download_log_path(root: Path, raw: object) -> Path:
-    """下载前先拒空/绝对路径，再在 .resolve() 前检查软链链并限缩在 state/logs 内。"""
+def _validate_log_path(
+    root: Path,
+    raw: object,
+    *,
+    require_file: bool,
+    project: str | None = None,
+) -> Path:
+    """校验日志路径：仅允许 state/logs/* 或本工程合规 sweep train.log，全程禁软链。"""
     raw_text = str(raw or "")
     if not raw_text or Path(raw_text).is_absolute():
         raise HTTPException(status_code=404, detail="任务还没有日志")
-    logs_root = root / "state" / "logs"
-    try:
-        lifecycle.assert_no_symlink_chain(logs_root, root)
-        resolved = lifecycle.assert_no_symlink_chain(root / raw_text, root)
-    except FtwError as exc:
-        raise HTTPException(status_code=404, detail="日志路径非法") from exc
-    if not resolved.is_relative_to(logs_root.resolve()) or not resolved.is_file():
+    resolved = _resolve_allowed_log(root, raw_text, project)
+    if require_file and not resolved.is_file():
+        raise HTTPException(status_code=404, detail="日志不存在")
+    if not require_file and resolved.exists() and not resolved.is_file():
         raise HTTPException(status_code=404, detail="日志不存在")
     return resolved
+
+
+def _safe_log_path(root: Path, raw: object, *, project: str | None = None) -> Path:
+    """SSE 日志路径校验：允许 state/logs/* 或本工程 sweep train.log（可尚未创建）。"""
+    return _validate_log_path(root, raw, require_file=False, project=project)
+
+
+def _validated_download_log_path(
+    root: Path, raw: object, *, project: str | None = None
+) -> Path:
+    """下载前校验：仅允许 state/logs/* 或本工程 sweep train.log 且必须是普通文件。"""
+    return _validate_log_path(root, raw, require_file=True, project=project)
 
 
 def _safe_download_filename(job_id: str) -> str:
@@ -576,28 +605,39 @@ def _job_status(root: Path, job_id: str) -> str | None:
         return None
 
 
-async def stream_log(root: Path, job_id: str, log_path: Path) -> AsyncIterator[str]:
-    """SSE 日志流：文件 IO 移入线程池，先补历史尾巴再按增量跟到任务终态。"""
+async def stream_log(
+    root: Path,
+    job_id: str,
+    log_path: Path,
+    request: Request | None = None,
+) -> AsyncIterator[str]:
+    """SSE 日志流：文件 IO 移入线程池，先补历史尾巴再按增量跟到任务终态，全程脱敏。"""
+    extra_secrets = await asyncio.to_thread(settings.secret_values_for_scrub, root)
     position = await asyncio.to_thread(logs.tail_start, log_path)
     last_ping = time.monotonic()
     while True:
+        if request is not None and await request.is_disconnected():
+            return
         try:
             previous = position
             chunk, position = await asyncio.to_thread(logs.read_new, log_path, position)
         except OSError as exc:
-            yield sse_frame({"type": "error", "message": f"读取日志失败：{exc}"})
+            msg = _scrub_with_secrets(root, f"读取日志失败：{exc}", extra_secrets)
+            yield sse_frame({"type": "error", "message": msg})
             return
         if previous > 0 and position == 0:
             yield sse_frame({"type": "note", "message": "日志被截断，从头跟随"})
             continue
         if chunk:
-            yield sse_frame({"type": "log", "text": chunk})
+            scrubbed = _scrub_with_secrets(root, chunk, extra_secrets)
+            yield sse_frame({"type": "log", "text": scrubbed})
             last_ping = time.monotonic()
             continue
         try:
             status = await asyncio.to_thread(_job_status, root, job_id)
         except Exception as exc:  # noqa: BLE001 - 状态查询失败也要让前端看见，不能无声断流
-            yield sse_frame({"type": "error", "message": f"查询任务状态失败：{exc}"})
+            msg = _scrub_with_secrets(root, f"查询任务状态失败：{exc}", extra_secrets)
+            yield sse_frame({"type": "error", "message": msg})
             return
         if status is None or status in jobs.TERMINAL_STATUSES:
             yield sse_frame({"type": "done", "status": status or "gone"})
@@ -959,13 +999,13 @@ def build_router(ctx: AppContext) -> APIRouter:
         return row
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/jobs/{{job_id}}/logs")
-    def project_job_logs(name: str, job_id: str) -> StreamingResponse:
+    def project_job_logs(name: str, job_id: str, request: Request) -> StreamingResponse:
         """SSE 实时日志（US-UI-004）：增量追加，任务终态后收流。"""
         project_dir(root, name)
         row = job_payload(root, name, job_id)
-        log_path = _safe_log_path(root, row.get("log_path"))
+        log_path = _safe_log_path(root, row.get("log_path"), project=name)
         return StreamingResponse(
-            stream_log(root, job_id, log_path),
+            stream_log(root, job_id, log_path, request=request),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
@@ -975,7 +1015,7 @@ def build_router(ctx: AppContext) -> APIRouter:
         """鉴权流式下载脱敏日志：先拒绝对路径与软链逃逸，再逐行擦除路径与密钥。"""
         project_dir(root, name)
         row = job_payload(root, name, job_id)
-        log_path = _validated_download_log_path(root, row.get("log_path"))
+        log_path = _validated_download_log_path(root, row.get("log_path"), project=name)
         filename = _safe_download_filename(job_id)
         return StreamingResponse(
             _iter_scrubbed_log(root, log_path),
@@ -1067,9 +1107,14 @@ def build_router(ctx: AppContext) -> APIRouter:
     def project_recommend_apply(
         name: str, request: Request, target: str | None = None
     ) -> JSONResponse:
-        """把主推荐写进 Spec（L3 确认后的落盘半边，03-selector §5）。"""
-        idempotency_key(request)
+        """把主推荐写进 Spec（L3 确认后的落盘半边，03-selector §5），带完整幂等生命周期。"""
         proj_dir = project_dir(root, name)
+        scope = f"recommend:apply:{name}"
+        key, replay = _replay_or_claim_config(
+            root, request, scope, {"name": name, "target": target}
+        )
+        if replay is not None:
+            return replay
         try:
             chosen = generator.recommend_target(proj_dir, target)
             profile = hardware.profile(chosen, root)
@@ -1082,7 +1127,11 @@ def build_router(ctx: AppContext) -> APIRouter:
                 )
             diff = generator.apply_recommendation(proj_dir, recommendation.choices[0], chosen)
         except FtwError as exc:
+            jobs.idempotency_release(root, scope, key)
             return target_failure(root, request, exc)
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
         payload: dict[str, Any] = {
             "project": name,
             "target": chosen,
@@ -1090,7 +1139,12 @@ def build_router(ctx: AppContext) -> APIRouter:
             **recommendation.model_dump(mode="json"),
             "spec_diff": diff,
         }
-        generator.save_recommend_card(root, name, payload)
+        try:
+            generator.save_recommend_card(root, name, payload)
+            jobs.idempotency_bind(root, scope, key, json.dumps(payload, ensure_ascii=False))
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
         return JSONResponse(status_code=200, content=payload)
 
     @router.post(f"{API_PREFIX}/projects/{{name}}/runs", status_code=202)

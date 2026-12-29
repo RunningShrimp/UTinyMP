@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import platform
 import random
 import shlex
 import socket
@@ -18,7 +17,6 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from ftflow.adapters import llamafactory
 from ftflow.api.common import (
     API_PREFIX,
     MAX_JOBS,
@@ -252,16 +250,9 @@ def _active_serve_adapter(
 
 
 def _playground_lock_names(proj_dir: Path, name: str) -> tuple[str, ...]:
-    """R6 锁协调：macOS MPS 仅持工程锁，Linux CUDA 同时检查 GPU 锁。"""
-    resources = [runner.project_lock(name)]
+    """R6 锁协调：复用 runner.lock_resources，对齐 gpu=all / shared:gpu-all 与各卡锁。"""
     settings = runner.runtime_settings(proj_dir)
-    if (
-        settings.gpu != "none"
-        and platform.system() != "Darwin"
-        and llamafactory.has_gpu() is True
-    ):
-        resources.append(f"gpu-{settings.gpu}")
-    return tuple(resources)
+    return runner.lock_resources(runner.KIND_SERVE, name, settings.gpu)
 
 
 def _job_lock_resources(root: Path, job: jobs.Job) -> tuple[str, ...]:
@@ -276,16 +267,28 @@ def _job_lock_resources(root: Path, job: jobs.Job) -> tuple[str, ...]:
     return runner.lock_resources(job.kind, job.project, gpu)
 
 
+def _locks_match(contended: str, job_locks: tuple[str, ...]) -> bool:
+    base = contended.removeprefix("shared:")
+    if contended.startswith("shared:"):
+        return base in job_locks
+    if contended in job_locks or f"shared:{base}" in job_locks:
+        return True
+    if base == "gpu-all":
+        return any(item.startswith("gpu-") for item in job_locks)
+    return "gpu-all" in job_locks
+
+
 def _find_lock_blocker(root: Path, name: str, message: str) -> jobs.Job | None:
     contended = message.split("：", 1)[1].strip() if "：" in message else ""
     if "同工程已有 run 在跑" in message or contended == runner.project_lock(name):
         return jobs.running_job(root, name)
-    if not contended.startswith("gpu-"):
+    base = contended.removeprefix("shared:")
+    if not base.startswith("gpu-"):
         return None
     for job in jobs.active_jobs(root):
         if service.is_remote_job(job):
             continue
-        if contended in _job_lock_resources(root, job):
+        if _locks_match(contended, _job_lock_resources(root, job)):
             return job
     return None
 

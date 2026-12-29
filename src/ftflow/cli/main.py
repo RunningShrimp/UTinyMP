@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import logging
+import re
 import sys
 import time
 from dataclasses import asdict
@@ -67,6 +68,7 @@ from ftflow.core.errors import (
     FtwError,
 )
 from ftflow.core.generator import patch_lock
+from ftflow.core.paths import assert_no_symlink_chain
 from ftflow.core.profile import GENERATION_PATH, PROFILE_PATH, generate_profile
 from ftflow.core.spec import load_project, patch_spec
 from ftflow.core.verify import CHECKS, split_notes, summarize, verify_project
@@ -1253,7 +1255,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         )
         return code
     if args.detach:
-        job = start_detached(root, args.name, kind, command, options=options)
+        job = start_detached(root, args.name, kind, command, argv=argv, options=options)
         lines = [f"job {job.id}  {job.status}", f"查看：ftflow status；日志：ftflow logs {job.id}"]
         _emit(args.as_json, ok=True, code=EXIT_OK, message="训练已在后台启动",
               data=job.to_dict(), lines=lines)
@@ -1415,7 +1417,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
     kind, command, argv = runner.describe_serve(project_dir, args.port)
     if args.detach:
-        job = start_detached(root, args.name, kind, command)
+        job = start_detached(root, args.name, kind, command, argv=argv, port=args.port)
         lines = [f"job {job.id}  {job.status}",
                  f"探活：curl -fsS http://{runner.SERVE_HOST}:{args.port}/health",
                  "停止：ftflow status 查 pid 后 kill"]
@@ -2093,10 +2095,14 @@ def _cmd_remote(args: argparse.Namespace) -> int:
             _emit(args.as_json, ok=True, code=EXIT_OK, message="还没有远程目标",
                   data={}, lines=["还没有远程目标；ftflow target add <alias> --host <host>"])
             return EXIT_OK
+        public_targets = {
+            alias: {key: value for key, value in record.items() if key != "key"}
+            for alias, record in targets.items()
+        }
         rows = [f"{alias}  {self_['user']}@{self_['host']}:{self_['port']}"
-                for alias, self_ in targets.items()]
+                for alias, self_ in public_targets.items()]
         _emit(args.as_json, ok=True, code=EXIT_OK, message=f"{len(rows)} 个远程目标",
-              data=targets, lines=rows)
+              data=public_targets, lines=rows)
         return EXIT_OK
     if not args.alias:
         raise FtwError(
@@ -2185,7 +2191,15 @@ def _cmd_sweep(args: argparse.Namespace) -> int:
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
     if args.report:
         summary = sweep.load_summary(project_dir, args.report)
-        print(sweep.render_report(summary))
+        rendered = sweep.render_report(summary)
+        _emit(
+            args.as_json,
+            ok=True,
+            code=EXIT_OK,
+            message=f"sweep 报告：{args.report}",
+            data=summary,
+            lines=rendered.splitlines(),
+        )
         return EXIT_OK
     if not args.models or not args.recipes:
         raise FtwError("sweep 需要 --models 与 --recipes", hint="例：--models A,B --recipes qlora")
@@ -2608,6 +2622,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
 
 def _follow_log(root: Path, job: jobs.Job, path: Path) -> int:
     """跟日志：按字节增量读，任务终态后自己收尾；Ctrl-C 也算正常结束。"""
+    extra_secrets = settings.secret_values_for_scrub(root)
     position = path.stat().st_size
     buffer = ""
     try:
@@ -2617,7 +2632,7 @@ def _follow_log(root: Path, job: jobs.Job, path: Path) -> int:
                 buffer += text
                 *complete, buffer = buffer.split("\n")
                 for line in complete:
-                    sys.stdout.write(line + "\n")
+                    sys.stdout.write(settings.scrub_secrets(line, extra_secrets) + "\n")
                 sys.stdout.flush()
                 continue
             try:
@@ -2631,6 +2646,31 @@ def _follow_log(root: Path, job: jobs.Job, path: Path) -> int:
         return EXIT_OK
 
 
+_SWEEP_LOG_RE = re.compile(
+    r"^projects/([a-z][a-z0-9-]{1,38})/experiments/sweeps/[0-9a-f]{8}/exp-[0-9]{3,}/train\.log\Z"
+)
+
+
+def _validated_cli_log_path(root: Path, job: jobs.Job) -> Path:
+    raw_text = str(job.log_path or "")
+    if not raw_text or Path(raw_text).is_absolute():
+        raise FtwError(f"日志路径非法：{raw_text}", code=EXIT_CONFIG)
+    if "\\" in raw_text or ".." in Path(raw_text).parts:
+        raise FtwError(f"日志路径非法：{raw_text}", code=EXIT_CONFIG)
+    sweep_match = _SWEEP_LOG_RE.fullmatch(raw_text)
+    if sweep_match is not None:
+        if sweep_match.group(1) != job.project:
+            raise FtwError(f"日志路径越出工程范围：{raw_text}", code=EXIT_CONFIG)
+        boundary = root / "projects"
+    else:
+        boundary = root / "state" / "logs"
+    assert_no_symlink_chain(boundary, root)
+    path = assert_no_symlink_chain(root / raw_text, boundary)
+    if not path.is_relative_to(boundary.resolve()):
+        raise FtwError(f"日志路径越出允许目录：{raw_text}", code=EXIT_CONFIG)
+    return path
+
+
 def _cmd_logs(args: argparse.Namespace) -> int:
     if args.follow and args.as_json:
         raise FtwError(
@@ -2639,10 +2679,14 @@ def _cmd_logs(args: argparse.Namespace) -> int:
         )
     root = _project_root()
     job = jobs.get_job(root, args.job_id)
-    path = root / job.log_path
+    path = _validated_cli_log_path(root, job)
     if not path.is_file():
         raise FtwError(f"日志还没写：{job.log_path}", hint=f"任务状态 {job.status}")
-    tail = logs.tail_lines(path, args.lines)
+    extra_secrets = settings.secret_values_for_scrub(root)
+    tail = [
+        settings.scrub_secrets(line, extra_secrets)
+        for line in logs.tail_lines(path, args.lines)
+    ]
     _emit(args.as_json, ok=True, code=EXIT_OK, message=job.log_path,
           data={"job": job.to_dict(), "lines": tail}, lines=tail)
     if args.follow:

@@ -101,11 +101,17 @@ def _collect_job_signals(root: Path, job_id: str, last_id: int) -> tuple[str, bo
 
 
 async def stream_job_signals(
-    root: Path, name: str, job_id: str, last_id: int
+    root: Path,
+    name: str,
+    job_id: str,
+    last_id: int,
+    request: Request | None = None,
 ) -> AsyncIterator[str]:
     """Job 信号流（05 §3.2）：线程池读状态 + 0.5s 轮询休眠 + 终态立即收流。"""
     last_ping = time.monotonic()
     while True:
+        if request is not None and await request.is_disconnected():
+            return
         try:
             text, terminal, last_id = await asyncio.to_thread(
                 _collect_job_signals, root, job_id, last_id
@@ -150,7 +156,7 @@ def build_router(ctx: AppContext) -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Last-Event-ID 必须是数字") from exc
         return StreamingResponse(
-            stream_job_signals(root, name, job_id, max(0, cursor)),
+            stream_job_signals(root, name, job_id, max(0, cursor), request=request),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )

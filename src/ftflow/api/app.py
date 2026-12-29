@@ -380,6 +380,8 @@ def create_app(
     chat_backend: planner.ChatBackend | None = None,
 ) -> FastAPI:
     """装配控制面（鉴权、关联 ID 中间件、异常映射与九组子路由）。"""
+    if token is not None and not token.strip():
+        raise ValueError("token 不能为空字符串")
     guarded = token is not None
     if executors is None:
         executors = planner.Executors(
@@ -400,7 +402,7 @@ def create_app(
 
     @app.middleware("http")
     async def require_token(request: Request, call_next: Any) -> Any:
-        if token and request.url.path.startswith(API_PREFIX):
+        if guarded and request.url.path.startswith(API_PREFIX):
             if request.url.path != f"{API_PREFIX}/health":
                 header = request.headers.get("authorization", "")
                 expected = f"Bearer {token}"
