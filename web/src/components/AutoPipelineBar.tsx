@@ -10,7 +10,7 @@ import {
   type DeployCheck,
   type PipelineRecord,
 } from "../lib/api";
-import { pipelineStatusLabel, pipelineStepStatusLabel } from "../lib/m1d_helpers";
+import { pipelineStatusLabel, pipelineStepLabel } from "../lib/domain_ui";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import { CheckCircleIcon, InfoIcon, XCircleIcon } from "./Icons";
 
@@ -470,7 +470,7 @@ function PipelineStepsList({ pipeline }: { pipeline: PipelineRecord | null }) {
           <li key={item.key} className={`auto-step ${status}`}>
             <span className="auto-step-index">{item.index}</span>
             <span className="auto-step-label">{item.label}</span>
-            <span className={`auto-step-badge ${status}`}>{pipelineStepStatusLabel(status)}</span>
+            <span className={`auto-step-badge ${status}`}>{pipelineStepLabel(status)}</span>
           </li>
         );
       })}

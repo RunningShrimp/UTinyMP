@@ -65,17 +65,15 @@ import {
 import {
   NATURAL_STEPS,
   THEME_STORAGE_KEY,
+  detectUnpricedWarning,
+  jobStatusLabel,
   nextTheme,
+  resolveDeepLinkAnchorId,
   resolveTheme,
   type ThemeMode,
-} from "./lib/m1b_helpers";
-import { jobStatusLabel } from "./lib/m1d_helpers";
-import { detectUnpricedWarning, formatDistillCost } from "./lib/m2a_helpers";
-import {
-  resolveDeepLinkAnchorId,
-  validateDeepLink,
-  type DeepLinkSpec,
-} from "./lib/m2c_helpers";
+} from "./lib/domain_ui";
+import { formatDistillCost } from "./lib/format";
+import { validateDeepLink, type DeepLinkSpec } from "./lib/validation";
 
 type JobFilter = "all" | "running" | "succeeded" | "failed" | "other";
 
@@ -430,6 +428,7 @@ export default function App() {
   const mountedRef = useRef(true);
   const tokenRef = useRef(token);
   tokenRef.current = token;
+  const refreshSeqRef = useRef(0);
   const pendingScrollCancelRef = useRef<(() => void) | null>(null);
   const deepLinkRefreshRef = useRef<{
     link: DeepLinkSpec | null;
@@ -513,6 +512,8 @@ export default function App() {
   }
 
   const refresh = useCallback(async () => {
+    const seq = refreshSeqRef.current + 1;
+    refreshSeqRef.current = seq;
     setLoading(true);
     setError(null);
     try {
@@ -521,6 +522,7 @@ export default function App() {
         fetchProjects(token),
         fetchTargets(token),
       ]);
+      if (!mountedRef.current || refreshSeqRef.current !== seq) return;
       if (healthRes.status === "fulfilled") {
         setHealth(healthRes.value);
       } else {
@@ -566,7 +568,9 @@ export default function App() {
         }
       }
     } finally {
-      setLoading(false);
+      if (mountedRef.current && refreshSeqRef.current === seq) {
+        setLoading(false);
+      }
     }
   }, [token, recordError]);
 

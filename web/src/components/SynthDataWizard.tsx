@@ -34,17 +34,18 @@ import {
   type SeedGeneratePlanResponse,
 } from "../lib/api";
 import {
-  buildPayloadKey,
   detectUnpricedWarning,
   distillSampleStatusLabel,
-  extractLatestProgress,
-  formatCurrencyMap,
-  formatDistillCost,
   needsApprovalForRun,
+  type Tone,
+} from "../lib/domain_ui";
+import { formatCurrencyMap, formatDistillCost } from "../lib/format";
+import {
+  buildPayloadKey,
+  extractLatestProgress,
   parseSeedLines,
   type DistillProgress,
-  type SampleTone,
-} from "../lib/m2a_helpers";
+} from "../lib/validation";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,
@@ -361,7 +362,7 @@ function parseReportSummary(reportResp: DistillReportResponse | null): ReportSum
   };
 }
 
-function badgeClassName(tone: SampleTone): string {
+function badgeClassName(tone: Tone): string {
   return `synth-status-badge is-${tone}`;
 }
 

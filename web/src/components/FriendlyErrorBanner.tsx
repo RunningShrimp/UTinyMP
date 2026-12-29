@@ -1,5 +1,5 @@
 import { ApiError, errorText } from "../lib/api";
-import { parseFriendlyError } from "../lib/m1b_helpers";
+import { parseFriendlyError } from "../lib/domain_ui";
 import { AlertTriangleIcon, XIcon } from "./Icons";
 
 export type FriendlyErrorBannerProps = {

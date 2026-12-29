@@ -11,16 +11,9 @@ import {
   type JobSignalEvent,
   type ModelCacheInfo,
 } from "../lib/api";
-import {
-  clampProgressPercent,
-  formatBytes,
-  formatEta,
-  formatSpeed,
-  hubSourceLabel,
-  isPullableSource,
-  parseModelPullProgress,
-  type ModelPullProgress,
-} from "../lib/m2b_helpers";
+import { hubSourceLabel } from "../lib/domain_ui";
+import { clampProgressPercent, formatBytes, formatEta, formatSpeed } from "../lib/format";
+import { isPullableSource, parseModelPullProgress, type ModelPullProgress } from "../lib/validation";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import {
   AlertTriangleIcon,

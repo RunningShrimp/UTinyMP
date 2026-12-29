@@ -14,7 +14,9 @@ import {
   type ProjectSummary,
   type TrashItem,
 } from "../lib/api";
-import { formatBytes, suggestSlugFromDisplayName } from "../lib/m1b_helpers";
+import { suggestSlugFromDisplayName } from "../lib/domain_ui";
+import { formatBytes } from "../lib/format";
+import { PROJECT_NAME_RE } from "../lib/validation";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import {
   AlertTriangleIcon,
@@ -39,7 +41,6 @@ export type ProjectManageModalProps = {
   onClose: () => void;
 };
 
-const PROJECT_NAME_RE = /^[a-z][a-z0-9-]{1,38}$/;
 const MAX_DISPLAY_NAME_LEN = 80;
 const DISK_CATEGORY_LABELS: Record<string, string> = {
   datasets: "数据集",

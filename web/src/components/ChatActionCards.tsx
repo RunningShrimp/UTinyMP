@@ -1,13 +1,8 @@
 import { useState } from "react";
 import type { ApprovalDetail, ChatDecision, ChatTarget } from "../lib/api";
-import {
-  chatStateLabel,
-  formatTargetOption,
-  isTrainDeployApproval,
-  type ChatCardAction,
-  type ChatCardSpec,
-  type DeepLinkSpec,
-} from "../lib/m2c_helpers";
+import { chatStateLabel, isTrainDeployApproval } from "../lib/domain_ui";
+import { formatTargetOption } from "../lib/format";
+import type { ChatCardAction, ChatCardSpec, DeepLinkSpec } from "../lib/validation";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,

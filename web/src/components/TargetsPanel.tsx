@@ -20,20 +20,18 @@ import {
 } from "../lib/api";
 import {
   classifyTargetFailure,
-  formatTargetHardwareSummary,
   isPasswordBootstrapAllowed,
-  looksLikeSshCommand,
+  planBadgeTone,
+  shouldShowBootstrapNotice,
   shouldShowDriftBanner,
-  validateAlias,
-  validatePort,
-} from "../lib/m3a_helpers";
+} from "../lib/domain_ui";
 import {
   formatCudaWheelSummary,
   formatExecutionModeBadge,
   formatPlanReasons,
-  planBadgeTone,
-  shouldShowBootstrapNotice,
-} from "../lib/m3b_helpers";
+  formatTargetHardwareSummary,
+} from "../lib/format";
+import { looksLikeSshCommand, validateAlias, validatePort } from "../lib/validation";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,

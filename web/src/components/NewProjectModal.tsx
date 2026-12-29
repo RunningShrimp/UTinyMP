@@ -14,18 +14,21 @@ import {
   type ImportUploadedDataResult,
   type UploadDataResult,
 } from "../lib/api";
-import { toApiProjectMethod } from "../lib/m1a_fixes";
-import { formatBytes, suggestSlugFromDisplayName } from "../lib/m1b_helpers";
 import {
+  readinessBadge,
+  suggestSlugFromDisplayName,
+  templateFormats,
+  toApiProjectMethod,
+} from "../lib/domain_ui";
+import { formatBytes } from "../lib/format";
+import {
+  PROJECT_NAME_RE,
   asImportFormat,
   hasAllowedUploadExtension,
   hasControlChars,
-  readinessBadge,
-  templateFormats,
-} from "../lib/m1c_helpers";
+} from "../lib/validation";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 
-const PROJECT_NAME_RE = /^[a-z][a-z0-9-]{1,38}$/;
 const MAX_DISPLAY_NAME_LEN = 80;
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 const MAX_PREVIEW_ROWS = 20;

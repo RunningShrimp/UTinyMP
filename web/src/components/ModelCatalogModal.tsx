@@ -5,13 +5,8 @@ import {
   type CatalogModelItem,
   type ModelCatalogResponse,
 } from "../lib/api";
-import {
-  CATALOG_SERIES,
-  CATALOG_TIERS,
-  catalogTierLabel,
-  filterCatalogModels,
-  validateConfigDraft,
-} from "../lib/m1c_helpers";
+import { CATALOG_SERIES, CATALOG_TIERS, catalogTierLabel, filterCatalogModels } from "../lib/domain_ui";
+import { validateConfigDraft } from "../lib/validation";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import { RefreshIcon, XIcon } from "./Icons";
 

@@ -1,4 +1,4 @@
-import type { BlindSide, BlindVoteWinner } from "../lib/m1e_helpers";
+import type { BlindSide, BlindVoteWinner } from "../lib/domain_ui";
 import { AlertTriangleIcon, ShuffleIcon } from "./Icons";
 
 export type PlaygroundTurnRecord = {

@@ -1,19 +1,27 @@
+import type { components, paths } from "./api.generated";
 import type { Point } from "./chart";
-import type { DataTemplateFormat } from "./m1c_helpers";
 import type {
-  ChatCardAction,
-  ChatCardActionKind,
-  ChatCardKind,
-  ChatCardSpec,
-  DeepLinkSpec,
-  DeepLinkStep,
-  DeepLinkSubview,
-  DeepLinkView,
-} from "./m2c_helpers";
-import type { TargetHardwareLike } from "./m3a_helpers";
-import type { CudaWheelLike, ExecutionMode, ExecutionPlanLike, RuntimeEngine } from "./m3b_helpers";
+  CudaWheelLike,
+  ExecutionMode,
+  ExecutionPlanLike,
+  RuntimeEngine,
+  TargetHardwareLike,
+} from "./format";
+import { openSseStream, parseSseJson, type SseFrame } from "./sse";
+import {
+  asPlainObject,
+  hasControlChars,
+  parseChatCard,
+  parseChatCards,
+  parseChatLinks,
+  validateDeepLink as parseDeepLink,
+  type ChatCardSpec,
+  type DataTemplateFormat,
+  type DeepLinkSpec,
+} from "./validation";
 
-export type { ChatCardSpec, DeepLinkSpec };
+export type { ChatCardSpec, DeepLinkSpec, components as OpenApiComponents, paths as OpenApiPaths };
+export { parseChatCard, parseDeepLink };
 
 export const BASE = "/api";
 
@@ -68,10 +76,7 @@ export function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function asObject(value: unknown): JsonObject | null {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
-  return value as JsonObject;
-}
+export const asObject: (value: unknown) => JsonObject | null = asPlainObject;
 
 export function readString(source: JsonObject, key: string): string | null {
   const value = source[key];
@@ -509,8 +514,8 @@ async function readJson(response: Response): Promise<unknown> {
   return (await response.json()) as unknown;
 }
 
-async function getJson(path: string, token: string): Promise<unknown> {
-  const response = await fetch(`${BASE}${path}`, { headers: authHeaders(token) });
+async function getJson(path: string, token: string, signal?: AbortSignal): Promise<unknown> {
+  const response = await fetch(`${BASE}${path}`, { headers: authHeaders(token), signal });
   return readJson(response);
 }
 
@@ -528,6 +533,7 @@ async function sendJson(
   token: string,
   body?: unknown,
   key?: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const headers: Record<string, string> = {
     ...authHeaders(token),
@@ -538,6 +544,7 @@ async function sendJson(
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
+    signal,
   });
   return readJson(response);
 }
@@ -547,8 +554,9 @@ async function deleteJson(
   token: string,
   body?: unknown,
   key?: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
-  return sendJson("DELETE", path, token, body, key);
+  return sendJson("DELETE", path, token, body, key, signal);
 }
 
 async function postJson(
@@ -556,8 +564,9 @@ async function postJson(
   token: string,
   body?: unknown,
   key?: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
-  return sendJson("POST", path, token, body, key);
+  return sendJson("POST", path, token, body, key, signal);
 }
 
 async function putJson(
@@ -565,8 +574,9 @@ async function putJson(
   token: string,
   body?: unknown,
   key?: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
-  return sendJson("PUT", path, token, body, key);
+  return sendJson("PUT", path, token, body, key, signal);
 }
 
 async function patchJson(
@@ -574,8 +584,9 @@ async function patchJson(
   token: string,
   body?: unknown,
   key?: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
-  return sendJson("PATCH", path, token, body, key);
+  return sendJson("PATCH", path, token, body, key, signal);
 }
 
 export function fetchHealth(token: string): Promise<Health | null> {
@@ -928,24 +939,6 @@ export async function deployProject(
   target: string,
   token: string,
 ): Promise<ProjectDeployResult> {
-  const response = await fetch(`${BASE}/projects/${encodeURIComponent(name)}/deploy`, {
-    method: "POST",
-    headers: {
-      ...authHeaders(token),
-      "content-type": "application/json",
-      "Idempotency-Key": newIdempotencyKey(),
-    },
-    body: JSON.stringify({ target }),
-  });
-  // 不用 readJson：它对非 2xx 抛 ApiError，会把 422 的 checks[] 丢掉——
-  // 这里 422 是预期分支（预检清单要渲染），手工解析响应体。
-  let payload: unknown = null;
-  try {
-    payload = await response.json();
-  } catch {
-    payload = null;
-  }
-  const obj = asObject(payload);
   const parseChecks = (source: JsonObject | null): DeployCheck[] => {
     const checks: DeployCheck[] = [];
     for (const item of source ? readArray(source, "checks") : []) {
@@ -961,7 +954,14 @@ export async function deployProject(
     }
     return checks;
   };
-  if (response.status === 202) {
+  try {
+    const payload = await sendJson(
+      "POST",
+      `/projects/${encodeURIComponent(name)}/deploy`,
+      token,
+      { target },
+    );
+    const obj = asObject(payload);
     const jobId = obj ? readString(obj, "job_id") : null;
     if (!obj || jobId === null) throw new Error("部署响应不合法");
     return {
@@ -971,15 +971,19 @@ export async function deployProject(
       preflight: parseChecks(obj.preflight ? { checks: obj.preflight } : null),
       cli: readString(obj, "cli"),
     };
+  } catch (error) {
+    if (error instanceof ApiError) {
+      return {
+        accepted: false,
+        status: error.status,
+        detail: error.detail || `部署失败（${error.status}）`,
+        checks: parseChecks(error.extra),
+        hint: error.hint,
+        code: error.code,
+      };
+    }
+    throw error;
   }
-  return {
-    accepted: false,
-    status: response.status,
-    detail: obj ? (readString(obj, "detail") ?? `部署失败（${response.status}）`) : `部署失败（${response.status}）`,
-    checks: parseChecks(obj),
-    hint: obj ? readString(obj, "hint") : null,
-    code: obj ? readNumber(obj, "code") : null,
-  };
 }
 
 // --------------------------------------------------------------- 选型（11a）
@@ -1300,10 +1304,9 @@ export type LogHandlers = {
   onNote?: (message: string) => void;
 };
 
-/** 解析一条 SSE 帧：只认 data 帧，ping 注释帧直接跳过。 */
-function handleFrame(frame: string, handlers: LogHandlers): void {
-  if (!frame.startsWith("data:")) return;
-  const obj = asObject(JSON.parse(frame.slice(5).trim()) as unknown);
+/** 分发单条日志 SSE 帧；JSON 损坏时忽略并回调错误，避免断流。 */
+function handleLogFrame(frame: SseFrame, handlers: LogHandlers): void {
+  const obj = asObject(parseSseJson(frame.data));
   if (!obj) return;
   const type = readString(obj, "type");
   if (type === "log") {
@@ -1318,9 +1321,7 @@ function handleFrame(frame: string, handlers: LogHandlers): void {
   }
 }
 
-/** SSE 日志：用 fetch 读流而不是 EventSource。
- *  EventSource 不能带 Authorization 头，token 只能进 URL，而 URL 会进浏览器历史与日志。
- */
+/** SSE 日志：统一走 fetch SSE 客户端（禁用 EventSource 以免 token 泄露到 URL）。 */
 export async function streamJobLogs(
   name: string,
   jobId: string,
@@ -1328,31 +1329,30 @@ export async function streamJobLogs(
   handlers: LogHandlers,
   signal?: AbortSignal,
 ): Promise<void> {
-  const response = await fetch(
-    `${BASE}/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/logs`,
-    { headers: authHeaders(token), signal },
-  );
-  if (!response.ok) {
-    await readJson(response);
-    return;
-  }
-  const body = response.body;
-  if (!body) throw new Error("浏览器不支持流式读取");
-  const reader = body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let boundary = buffer.indexOf("\n\n");
-    while (boundary >= 0) {
-      const frame = buffer.slice(0, boundary);
-      buffer = buffer.slice(boundary + 2);
-      handleFrame(frame, handlers);
-      boundary = buffer.indexOf("\n\n");
-    }
-  }
+  let fatalError: unknown = null;
+  const handle = openSseStream({
+    url: `${BASE}/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/logs`,
+    headers: authHeaders(token),
+    signal,
+    onFrame: (frame) => {
+      handleLogFrame(frame, handlers);
+      return true;
+    },
+    onHttpError: async (response) => {
+      try {
+        if (!response.ok) await throwFromResponse(response);
+        fatalError = new Error("浏览器不支持流式读取");
+      } catch (error) {
+        fatalError = error;
+      }
+      return true;
+    },
+    onNetworkError: (error) => {
+      fatalError = error;
+    },
+  });
+  await handle.done;
+  if (fatalError !== null) throw fatalError;
 }
 
 export type DistillStatus = {
@@ -2783,143 +2783,7 @@ function parseMessageFields(obj: JsonObject): ChatMessageFields | null {
   };
 }
 
-const CHAT_LINK_VIEWS = new Set(["home", "workspace", "playground", "chat", "doctor"]);
-const CHAT_LINK_STEPS = new Set(["step-1", "step-2", "step-3", "step-4", "step-5"]);
-const CHAT_LINK_SUBVIEWS = new Set([
-  "data_lab", "synth", "public_hub", "model_config", "recommend",
-  "eval", "export", "code", "logs", "series",
-]);
-const CHAT_CARD_KINDS_SET = new Set([
-  "upload_data", "data_branch", "selector_summary", "target_picker", "post_train",
-  "export_summary", "eval_summary", "playground_status", "logs_excerpt", "diagnose_summary",
-]);
-const CHAT_CARD_ACTION_KINDS_SET = new Set(["send_message", "deep_link", "open_upload", "reopen"]);
-const CHAT_PROJECT_RE = /^[a-z][a-z0-9-]{1,38}$/;
-const CHAT_JOB_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
-const CHAT_REPORT_REF_RE = /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/;
 
-function isValidReportRef(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length > 0 &&
-    value.length <= 256 &&
-    CHAT_REPORT_REF_RE.test(value) &&
-    value.split("/").every((seg) => seg !== "." && seg !== "..")
-  );
-}
-
-function readLinkField(
-  obj: JsonObject,
-  key: string,
-  check: (value: unknown) => boolean,
-): { ok: true; value: string | undefined } | { ok: false } {
-  const raw = obj[key];
-  if (raw === undefined || raw === null) return { ok: true, value: undefined };
-  return check(raw) ? { ok: true, value: raw as string } : { ok: false };
-}
-
-/** 运行时校验站内延迟深链（镜像 m2c_helpers.validateDeepLink，保持 api.ts 零运行时 import）。 */
-export function parseDeepLink(raw: unknown): DeepLinkSpec | null {
-  const obj = asObject(raw);
-  if (!obj || typeof obj.view !== "string" || !CHAT_LINK_VIEWS.has(obj.view)) return null;
-  const step = readLinkField(obj, "step", (v) => typeof v === "string" && CHAT_LINK_STEPS.has(v));
-  const subview = readLinkField(obj, "subview", (v) => typeof v === "string" && CHAT_LINK_SUBVIEWS.has(v));
-  const project = readLinkField(obj, "project", (v) => typeof v === "string" && CHAT_PROJECT_RE.test(v));
-  const jobId = readLinkField(obj, "job_id", (v) => typeof v === "string" && CHAT_JOB_ID_RE.test(v));
-  const reportRef = readLinkField(obj, "report_ref", isValidReportRef);
-  const label = readLinkField(obj, "label", (v) => typeof v === "string" && v.length <= 40);
-  if (!step.ok || !subview.ok || !project.ok || !jobId.ok || !reportRef.ok || !label.ok) return null;
-  return {
-    view: obj.view as DeepLinkView,
-    ...(project.value !== undefined ? { project: project.value } : {}),
-    ...(step.value !== undefined ? { step: step.value as DeepLinkStep } : {}),
-    ...(subview.value !== undefined ? { subview: subview.value as DeepLinkSubview } : {}),
-    ...(jobId.value !== undefined ? { job_id: jobId.value } : {}),
-    ...(reportRef.value !== undefined ? { report_ref: reportRef.value } : {}),
-    ...(label.value !== undefined ? { label: label.value } : {}),
-  };
-}
-
-function parseChatLinks(raw: unknown, maxItems = 12): DeepLinkSpec[] {
-  if (!Array.isArray(raw)) return [];
-  const out: DeepLinkSpec[] = [];
-  for (const item of raw) {
-    const link = parseDeepLink(item);
-    if (link !== null) out.push(link);
-    if (out.length >= maxItems) break;
-  }
-  return out;
-}
-
-function parseChatCardAction(raw: unknown): ChatCardAction | null {
-  const obj = asObject(raw);
-  if (!obj) return null;
-  const id = obj.id;
-  const label = obj.label;
-  const kind = obj.kind;
-  if (typeof id !== "string" || id.length < 1 || id.length > 48) return null;
-  if (typeof label !== "string" || label.length < 1 || label.length > 24) return null;
-  if (typeof kind !== "string" || !CHAT_CARD_ACTION_KINDS_SET.has(kind)) return null;
-  const rawText = obj.text;
-  if (rawText !== undefined && rawText !== null && (typeof rawText !== "string" || rawText.length > 500)) {
-    return null;
-  }
-  const text = typeof rawText === "string" ? rawText : undefined;
-  const hasLink = obj.link !== undefined && obj.link !== null;
-  const link = hasLink ? parseDeepLink(obj.link) : undefined;
-  if (hasLink && link === null) return null;
-  if (kind === "send_message" && (!text || !text.trim())) return null;
-  if (kind === "deep_link" && !link) return null;
-  return {
-    id,
-    label,
-    kind: kind as ChatCardActionKind,
-    ...(text !== undefined ? { text } : {}),
-    ...(link ? { link } : {}),
-  };
-}
-
-/** 运行时校验结构化嵌入卡片（镜像 m2c_helpers.parseChatCards，保持 api.ts 零运行时 import）。 */
-export function parseChatCard(raw: unknown): ChatCardSpec | null {
-  const obj = asObject(raw);
-  if (!obj || typeof obj.kind !== "string" || !CHAT_CARD_KINDS_SET.has(obj.kind)) return null;
-  const title = obj.title;
-  if (typeof title !== "string" || title.length < 1 || title.length > 80 || !title.trim()) return null;
-  const rawSummary = obj.summary;
-  if (rawSummary !== undefined && rawSummary !== null && (typeof rawSummary !== "string" || rawSummary.length > 300)) {
-    return null;
-  }
-  const rawPayload = obj.payload;
-  const payload = rawPayload === undefined || rawPayload === null ? {} : asObject(rawPayload);
-  if (!payload) return null;
-  const actions: ChatCardAction[] = [];
-  if (Array.isArray(obj.actions)) {
-    for (const item of obj.actions) {
-      const action = parseChatCardAction(item);
-      if (action !== null) actions.push(action);
-      if (actions.length >= 8) break;
-    }
-  }
-  return {
-    kind: obj.kind as ChatCardKind,
-    title,
-    summary: typeof rawSummary === "string" ? rawSummary : "",
-    payload,
-    actions,
-    links: parseChatLinks(obj.links, 8),
-  };
-}
-
-function parseChatCards(raw: unknown): ChatCardSpec[] {
-  if (!Array.isArray(raw)) return [];
-  const out: ChatCardSpec[] = [];
-  for (const item of raw) {
-    const card = parseChatCard(item);
-    if (card !== null) out.push(card);
-    if (out.length >= 8) break;
-  }
-  return out;
-}
 
 function parseTextContent(value: unknown): ChatTextContent | null {
   const obj = asObject(value);
@@ -3819,11 +3683,7 @@ function isSafeDownloadFilename(name: string): boolean {
   ) {
     return false;
   }
-  for (let i = 0; i < name.length; i += 1) {
-    const code = name.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return false;
-  }
-  return true;
+  return !hasControlChars(name);
 }
 
 function parsePlainFilename(header: string): string | null {
@@ -3841,7 +3701,7 @@ function parsePlainFilename(header: string): string | null {
   return isSafeDownloadFilename(raw) ? raw : null;
 }
 
-function parseContentDispositionFilename(header: string | null, fallback: string): string {
+export function parseContentDispositionFilename(header: string | null, fallback: string): string {
   if (!header) return fallback;
   const utf8Match = header.match(/(?:^|;)[ \t]*filename\*[ \t]*=[ \t]*UTF-8''([^;]*)/i);
   if (utf8Match) {
@@ -3871,13 +3731,16 @@ function triggerBlobDownload(blob: Blob, filename: string): void {
   }
 }
 
-/** 鉴权下载数据模板（GET /api/data/templates/{fmt}）：fetch → Blob URL → 触发下载 → 释放 URL。 */
-export async function downloadDataTemplate(
-  fmt: DataTemplateFormat,
+/** 统一鉴权下载：fetch → 校验状态 → 解析 Content-Disposition → Blob 触发下载。 */
+export async function downloadBlob(
+  path: string,
   token: string,
+  fallback: string,
+  signal?: AbortSignal,
 ): Promise<string> {
-  const response = await fetch(`${BASE}/data/templates/${encodeURIComponent(fmt)}`, {
+  const response = await fetch(`${BASE}${path}`, {
     headers: authHeaders(token),
+    signal,
   });
   if (!response.ok) {
     await throwFromResponse(response);
@@ -3885,10 +3748,18 @@ export async function downloadDataTemplate(
   const blob = await response.blob();
   const filename = parseContentDispositionFilename(
     response.headers.get("content-disposition"),
-    `ftflow-template.${fmt}`,
+    fallback,
   );
   triggerBlobDownload(blob, filename);
   return filename;
+}
+
+/** 鉴权下载数据模板（GET /api/data/templates/{fmt}）。 */
+export async function downloadDataTemplate(
+  fmt: DataTemplateFormat,
+  token: string,
+): Promise<string> {
+  return downloadBlob(`/data/templates/${encodeURIComponent(fmt)}`, token, `ftflow-template.${fmt}`);
 }
 
 export type ImportDataFormat = "jsonl" | "json" | "csv" | "xlsx";
@@ -5593,29 +5464,14 @@ function parseNonNegativeInt(raw: string): number | null {
   return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
-function parseJobSignalFrame(frame: string): ParsedSignalFrame {
-  let eventName = "";
-  let idText = "";
-  const dataLines: string[] = [];
-  for (const line of frame.split("\n")) {
-    if (line.startsWith(":")) continue;
-    if (line.startsWith("event:")) eventName = line.slice(6).trim();
-    else if (line.startsWith("id:")) idText = line.slice(3).trim();
-    else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
-  }
-  if (dataLines.length === 0) return { kind: "ignore" };
-  let payload: JsonObject | null = null;
-  try {
-    payload = asObject(JSON.parse(dataLines.join("\n")) as unknown);
-  } catch {
-    return { kind: "ignore" };
-  }
+function parseJobSignalFrame(frame: SseFrame): ParsedSignalFrame {
+  const payload = asObject(parseSseJson(frame.data));
   if (!payload) return { kind: "ignore" };
-  const frameId = parseNonNegativeInt(idText);
-  if (!eventName && readString(payload, "type") === "error") {
+  const frameId = parseNonNegativeInt(frame.id);
+  if (!frame.event && readString(payload, "type") === "error") {
     return { kind: "error", message: readString(payload, "message") ?? "事件流异常", id: frameId };
   }
-  const resolvedEvent = eventName || readString(payload, "event") || "";
+  const resolvedEvent = frame.event || readString(payload, "event") || "";
   if (!resolvedEvent) return { kind: "ignore" };
   const seqFromBody = readNumber(payload, "seq");
   const seq =
@@ -5650,151 +5506,12 @@ async function readEventError(response: Response): Promise<{ message: string; ap
     );
     return { message: errorText(apiError), apiError };
   } catch {
-    // 忽略非 JSON 错误体，回退状态码文本。
     const apiError = new ApiError(response.status, fallback);
     return { message: `${response.status} ${fallback}`, apiError };
   }
 }
 
-type JobStreamState = {
-  closed: boolean;
-  failures: number;
-  cursor: number;
-  timer: ReturnType<typeof setTimeout> | null;
-  controller: AbortController | null;
-};
-
-async function drainJobEventStream(
-  response: Response,
-  state: JobStreamState,
-  onFrame: (frame: string) => boolean,
-): Promise<boolean> {
-  if (!response.body) return false;
-  let reader: ReadableStreamDefaultReader<Uint8Array>;
-  try {
-    reader = response.body.getReader();
-  } catch {
-    return false;
-  }
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let sawData = false;
-  const drainBuffered = (): boolean => {
-    let boundary = buffer.indexOf("\n\n");
-    while (boundary >= 0) {
-      if (onFrame(buffer.slice(0, boundary))) sawData = true;
-      if (state.closed) return false;
-      buffer = buffer.slice(boundary + 2);
-      boundary = buffer.indexOf("\n\n");
-    }
-    return true;
-  };
-  try {
-    for (;;) {
-      let chunk: ReadableStreamReadResult<Uint8Array>;
-      try {
-        chunk = await reader.read();
-      } catch {
-        // 读取异常由外层按有界退避重连，避免吞掉业务回调同步抛错。
-        return sawData;
-      }
-      if (state.closed) return sawData;
-      if (chunk.done) {
-        buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
-        if (!drainBuffered()) return sawData;
-        const tail = buffer.trim();
-        if (tail.length > 0 && onFrame(tail)) sawData = true;
-        break;
-      }
-      buffer = (buffer + decoder.decode(chunk.value, { stream: true })).replace(/\r\n/g, "\n");
-      if (!drainBuffered()) return sawData;
-    }
-  } finally {
-    if (state.closed) void reader.cancel().catch(() => {});
-  }
-  return sawData;
-}
-
-type JobEventContext = {
-  url: (cursor: number) => string;
-  token: string;
-  handlers: JobEventHandlers;
-  state: JobStreamState;
-  close: () => void;
-};
-
-function scheduleJobEventReconnect(ctx: JobEventContext): void {
-  const { state, handlers, close } = ctx;
-  if (state.closed) return;
-  if (state.failures >= JOB_EVENT_RECONNECT_DELAYS_MS.length) {
-    close();
-    handlers.onGiveup?.();
-    return;
-  }
-  const delay = JOB_EVENT_RECONNECT_DELAYS_MS[state.failures];
-  state.failures += 1;
-  state.timer = setTimeout(() => {
-    state.timer = null;
-    if (!state.closed) void connectJobEventStream(ctx);
-  }, delay);
-}
-
-function handleJobEventFrame(ctx: JobEventContext, rawFrame: string): boolean {
-  const parsed = parseJobSignalFrame(rawFrame);
-  if (parsed.kind === "ignore") return false;
-  if (parsed.id !== null && parsed.id > ctx.state.cursor) ctx.state.cursor = parsed.id;
-  if (parsed.kind === "error") {
-    ctx.handlers.onError?.(parsed.message);
-    return false;
-  }
-  ctx.handlers.onEvent(parsed.event);
-  if (JOB_TERMINAL_EVENTS.has(parsed.event.event)) ctx.close();
-  return true;
-}
-
-async function connectJobEventStream(ctx: JobEventContext): Promise<void> {
-  const { state, handlers, close } = ctx;
-  if (state.closed) return;
-  const headers: Record<string, string> = authHeaders(ctx.token);
-  if (state.cursor > 0) headers["Last-Event-ID"] = String(state.cursor);
-  const controller = new AbortController();
-  state.controller = controller;
-  try {
-    let response: Response;
-    try {
-      response = await fetch(ctx.url(state.cursor), { headers, signal: controller.signal });
-    } catch {
-      // 网络断开或异常走有界指数退避；主动 close() 后不会再重连。
-      scheduleJobEventReconnect(ctx);
-      return;
-    }
-    if (state.closed) return;
-    if (!response.ok) {
-      if (NON_RETRYABLE_SSE_STATUSES.has(response.status)) {
-        const { message, apiError } = await readEventError(response);
-        if (state.closed) return;
-        handlers.onError?.(message, apiError);
-        if (!state.closed) {
-          close();
-          handlers.onGiveup?.();
-        }
-        return;
-      }
-      scheduleJobEventReconnect(ctx);
-      return;
-    }
-    const sawData = await drainJobEventStream(response, state, (raw) =>
-      handleJobEventFrame(ctx, raw),
-    );
-    if (state.closed) return;
-    if (sawData) state.failures = 0;
-    scheduleJobEventReconnect(ctx);
-  } finally {
-    if (state.controller === controller) state.controller = null;
-  }
-}
-
-/** 订阅任务命名 SSE 信号流（始终走 fetch，绝不用 EventSource，支持 Authorization 与 Last-Event-ID）。 */
+/** 订阅任务命名 SSE 信号流（统一走 fetch SSE 客户端，支持 Authorization 与 Last-Event-ID）。 */
 export function streamJobEvents(
   name: string,
   jobId: string,
@@ -5802,39 +5519,34 @@ export function streamJobEvents(
   handlers: JobEventHandlers,
   signal?: AbortSignal,
 ): { close: () => void } {
-  const state: JobStreamState = {
-    closed: false,
-    failures: 0,
-    cursor: 0,
-    timer: null,
-    controller: null,
-  };
-  const close = (): void => {
-    if (state.closed) return;
-    state.closed = true;
-    if (state.timer !== null) {
-      clearTimeout(state.timer);
-      state.timer = null;
-    }
-    state.controller?.abort();
-    state.controller = null;
-    signal?.removeEventListener("abort", close);
-  };
   const basePath = `${BASE}/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/events`;
-  const ctx: JobEventContext = {
-    url: (cursor) => (cursor > 0 ? `${basePath}?last_event_id=${cursor}` : basePath),
-    token,
-    handlers,
-    state,
-    close,
-  };
-  if (signal?.aborted) {
-    state.closed = true;
-    return { close };
-  }
-  signal?.addEventListener("abort", close, { once: true });
-  void connectJobEventStream(ctx);
-  return { close };
+  const handle = openSseStream({
+    url: (cursor) => (cursor ? `${basePath}?last_event_id=${encodeURIComponent(cursor)}` : basePath),
+    headers: authHeaders(token),
+    signal,
+    reconnectDelaysMs: JOB_EVENT_RECONNECT_DELAYS_MS,
+    nonRetryableStatuses: NON_RETRYABLE_SSE_STATUSES,
+    onGiveup: handlers.onGiveup,
+    onHttpError: async (response) => {
+      if (!NON_RETRYABLE_SSE_STATUSES.has(response.status)) return false;
+      const { message, apiError } = await readEventError(response);
+      handlers.onError?.(message, apiError);
+      handlers.onGiveup?.();
+      return true;
+    },
+    onFrame: (frame) => {
+      const parsed = parseJobSignalFrame(frame);
+      if (parsed.kind === "ignore") return false;
+      if (parsed.kind === "error") {
+        handlers.onError?.(parsed.message);
+        return false;
+      }
+      handlers.onEvent(parsed.event);
+      if (JOB_TERMINAL_EVENTS.has(parsed.event.event)) handle.close();
+      return true;
+    },
+  });
+  return { close: handle.close };
 }
 
 function parseRecoveryFix(value: unknown): RecoveryFix | null {
@@ -5978,20 +5690,11 @@ export async function downloadJobLog(
   jobId: string,
   token: string,
 ): Promise<string> {
-  const response = await fetch(
-    `${BASE}/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/logs/download`,
-    { headers: authHeaders(token) },
-  );
-  if (!response.ok) {
-    await throwFromResponse(response);
-  }
-  const blob = await response.blob();
-  const filename = parseContentDispositionFilename(
-    response.headers.get("content-disposition"),
+  return downloadBlob(
+    `/projects/${encodeURIComponent(name)}/jobs/${encodeURIComponent(jobId)}/logs/download`,
+    token,
     safeJobLogFallback(jobId),
   );
-  triggerBlobDownload(blob, filename);
-  return filename;
 }
 
 function parseDeployChecksValue(value: unknown): DeployCheck[] | null {
@@ -6528,26 +6231,10 @@ function readPlaygroundLane(source: JsonObject): PlaygroundLane | null {
   return lane === "base" || lane === "finetuned" ? lane : null;
 }
 
-function parsePlaygroundStreamFrame(frame: string): PlaygroundStreamEvent | null {
-  let eventName = "";
-  const dataLines: string[] = [];
-  for (const line of frame.split("\n")) {
-    if (line.startsWith(":") || line === "") continue;
-    if (line.startsWith("event:")) eventName = line.slice(6).trim();
-    else if (line.startsWith("data:")) {
-      const raw = line.slice(5);
-      dataLines.push(raw.startsWith(" ") ? raw.slice(1) : raw);
-    }
-  }
-  if (dataLines.length === 0) return null;
-  let obj: JsonObject | null = null;
-  try {
-    obj = asObject(JSON.parse(dataLines.join("\n")) as unknown);
-  } catch {
-    return null;
-  }
+function parsePlaygroundStreamFrame(frame: SseFrame): PlaygroundStreamEvent | null {
+  const obj = asObject(parseSseJson(frame.data));
   if (!obj) return null;
-  const type = readString(obj, "type") || eventName;
+  const type = readString(obj, "type") || frame.event;
   if (type === "meta") {
     return {
       type: "meta",
@@ -6575,88 +6262,41 @@ function parsePlaygroundStreamFrame(frame: string): PlaygroundStreamEvent | null
   return null;
 }
 
-async function drainPlaygroundStream(
-  response: Response,
-  onEvent: (event: PlaygroundStreamEvent) => void,
-  signal?: AbortSignal,
-): Promise<void> {
-  if (!response.body) throw new Error("浏览器不支持流式读取");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let finished = false;
-  const flushFrames = (): void => {
-    let boundary = buffer.indexOf("\n\n");
-    while (boundary >= 0) {
-      const parsed = parsePlaygroundStreamFrame(buffer.slice(0, boundary));
-      buffer = buffer.slice(boundary + 2);
-      if (parsed) onEvent(parsed);
-      if (signal?.aborted) return;
-      boundary = buffer.indexOf("\n\n");
-    }
-  };
-  try {
-    for (;;) {
-      if (signal?.aborted) break;
-      const chunk = await reader.read();
-      if (signal?.aborted) break;
-      if (chunk.done) {
-        finished = true;
-        buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-        flushFrames();
-        const tail = buffer.trim();
-        if (tail.length > 0 && !signal?.aborted) {
-          const parsed = parsePlaygroundStreamFrame(tail);
-          if (parsed) onEvent(parsed);
-        }
-        break;
-      }
-      buffer = (buffer + decoder.decode(chunk.value, { stream: true })).replace(/\r\n/g, "\n");
-      flushFrames();
-    }
-  } finally {
-    if (!finished) {
-      void reader
-        .cancel()
-        .catch(() => {})
-        .finally(() => {
-          try {
-            reader.releaseLock();
-          } catch {
-            /* ignore */
-          }
-        });
-    } else {
-      try {
-        reader.releaseLock();
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-}
-
-/** 流式双路对比试聊（POST /playground/compare/stream）：仅用 fetch+ReadableStream，严禁 EventSource。 */
+/** 流式双路对比试聊（POST /playground/compare/stream）：统一走 fetch SSE 客户端。 */
 export async function streamPlaygroundCompare(
   opts: StreamPlaygroundCompareOptions,
 ): Promise<void> {
-  const response = await fetch(
-    `${BASE}/projects/${encodeURIComponent(opts.name)}/playground/compare/stream`,
-    {
-      method: "POST",
-      headers: {
-        ...authHeaders(opts.token),
-        "content-type": "application/json",
-        Accept: "text/event-stream",
-      },
-      body: JSON.stringify(opts.payload),
-      signal: opts.signal,
+  let fatalError: unknown = null;
+  const handle = openSseStream({
+    url: `${BASE}/projects/${encodeURIComponent(opts.name)}/playground/compare/stream`,
+    method: "POST",
+    headers: {
+      ...authHeaders(opts.token),
+      "content-type": "application/json",
+      Accept: "text/event-stream",
     },
-  );
-  if (!response.ok) {
-    await throwFromResponse(response);
-  }
-  await drainPlaygroundStream(response, opts.onEvent, opts.signal);
+    body: JSON.stringify(opts.payload),
+    signal: opts.signal,
+    onFrame: (frame) => {
+      const parsed = parsePlaygroundStreamFrame(frame);
+      if (parsed) opts.onEvent(parsed);
+      return true;
+    },
+    onHttpError: async (response) => {
+      try {
+        if (!response.ok) await throwFromResponse(response);
+        fatalError = new Error("浏览器不支持流式读取");
+      } catch (error) {
+        fatalError = error;
+      }
+      return true;
+    },
+    onNetworkError: (error) => {
+      fatalError = error;
+    },
+  });
+  await handle.done;
+  if (fatalError !== null) throw fatalError;
 }
 
 export type PlaygroundTestSample = {
@@ -6996,20 +6636,11 @@ export async function downloadExportFile(
 ): Promise<string> {
   const safeId = validateClientExportId(exportId);
   const { encoded, fallback } = encodeSafeExportRelPath(filename);
-  const response = await fetch(
-    `${BASE}/projects/${encodeURIComponent(name)}/model/exports/${encodeURIComponent(safeId)}/files/${encoded}`,
-    { headers: authHeaders(token) },
-  );
-  if (!response.ok) {
-    await throwFromResponse(response);
-  }
-  const blob = await response.blob();
-  const downloadName = parseContentDispositionFilename(
-    response.headers.get("content-disposition"),
+  return downloadBlob(
+    `/projects/${encodeURIComponent(name)}/model/exports/${encodeURIComponent(safeId)}/files/${encoded}`,
+    token,
     fallback,
   );
-  triggerBlobDownload(blob, downloadName);
-  return downloadName;
 }
 
 export type VerifyIssue = {
@@ -7070,23 +6701,10 @@ export async function verifyProject(
 
 /** 鉴权下载工程代码骨架 ZIP（GET /api/projects/{name}/export/archive，不含数据/权重/密钥）。 */
 export async function downloadProjectArchive(name: string, token: string): Promise<string> {
-  const response = await fetch(
-    `${BASE}/projects/${encodeURIComponent(name)}/export/archive`,
-    { headers: authHeaders(token) },
-  );
-  if (!response.ok) {
-    await throwFromResponse(response);
-  }
-  const blob = await response.blob();
   const cleanedName = name.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^[._-]+|[._-]+$/g, "");
   const candidate = cleanedName ? `${cleanedName}-project.zip` : "project.zip";
   const fallback = isSafeDownloadFilename(candidate) ? candidate : "project.zip";
-  const downloadName = parseContentDispositionFilename(
-    response.headers.get("content-disposition"),
-    fallback,
-  );
-  triggerBlobDownload(blob, downloadName);
-  return downloadName;
+  return downloadBlob(`/projects/${encodeURIComponent(name)}/export/archive`, token, fallback);
 }
 
 export type SweepCombo = {

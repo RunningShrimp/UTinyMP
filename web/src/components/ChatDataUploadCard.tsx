@@ -4,11 +4,8 @@ import {
   uploadConversationData,
   type ChatUploadResult,
 } from "../lib/api";
-import { formatBytes } from "../lib/m2b_helpers";
-import {
-  validateUploadCandidate,
-  type DeepLinkSpec,
-} from "../lib/m2c_helpers";
+import { formatBytes } from "../lib/format";
+import { validateUploadCandidate, type DeepLinkSpec } from "../lib/validation";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import {
   ArrowRightIcon,

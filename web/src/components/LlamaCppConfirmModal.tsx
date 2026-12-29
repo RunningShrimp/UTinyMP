@@ -6,7 +6,7 @@ import {
   newIdempotencyKey,
   type LlamaCppStatus,
 } from "../lib/api";
-import { sanitizeLocalCliArg } from "../lib/m1e_helpers";
+import { sanitizeLocalCliArg } from "../lib/validation";
 import {
   AlertTriangleIcon,
   CheckCircleIcon,

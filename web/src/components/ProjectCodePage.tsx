@@ -72,6 +72,11 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<
+    | { kind: "accept_new"; path: string }
+    | { kind: "spec_wins" }
+    | null
+  >(null);
 
   const reload = useCallback(async () => {
     const epoch = (loadEpochRef.current += 1);
@@ -197,13 +202,16 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
     }
   }
 
-  async function decide(path: string, resolution: RegenerateResolution): Promise<void> {
-    if (
-      resolution === "accept_new" &&
-      !window.confirm(`接受 ${path} 的新渲染？磁盘上的手改将被丢弃。`)
-    ) {
+  async function decide(
+    path: string,
+    resolution: RegenerateResolution,
+    confirmed = false,
+  ): Promise<void> {
+    if (resolution === "accept_new" && !confirmed) {
+      setPendingConfirm({ kind: "accept_new", path });
       return;
     }
+    setPendingConfirm(null);
     setBusy(`decide:${path}`);
     setError(null);
     setNotice(null);
@@ -225,13 +233,15 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
     }
   }
 
-  async function handleDrift(action: "code_wins" | "spec_wins"): Promise<void> {
-    if (
-      action === "spec_wins" &&
-      !window.confirm("按当前 Spec 再生成？磁盘上的手改将被丢弃（要保留请选手改进 Spec）。")
-    ) {
+  async function handleDrift(
+    action: "code_wins" | "spec_wins",
+    confirmed = false,
+  ): Promise<void> {
+    if (action === "spec_wins" && !confirmed) {
+      setPendingConfirm({ kind: "spec_wins" });
       return;
     }
+    setPendingConfirm(null);
     setBusy("drift");
     setError(null);
     setNotice(null);
@@ -305,6 +315,38 @@ export function ProjectCodePage({ token, name, onSpecChanged }: ProjectCodePageP
         <p className="banner" style={{ color: "var(--ok)" }}>
           {notice}
         </p>
+      ) : null}
+      {pendingConfirm ? (
+        <div className="banner" role="alertdialog" aria-label="确认覆盖手改">
+          <span>
+            {pendingConfirm.kind === "accept_new"
+              ? `接受 ${pendingConfirm.path} 的新渲染？磁盘上的手改将被丢弃。`
+              : "按当前 Spec 再生成？磁盘上的手改将被丢弃（要保留请选手改进 Spec）。"}
+          </span>
+          <div className="row-actions">
+            <button
+              type="button"
+              className="danger"
+              disabled={busy !== null}
+              onClick={() => {
+                if (pendingConfirm.kind === "accept_new") {
+                  void decide(pendingConfirm.path, "accept_new", true);
+                } else {
+                  void handleDrift("spec_wins", true);
+                }
+              }}
+            >
+              确认覆盖
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => setPendingConfirm(null)}
+            >
+              取消
+            </button>
+          </div>
+        </div>
       ) : null}
       <div className="row-actions">
         <button onClick={() => void runRegenerate()} disabled={busy !== null}>
