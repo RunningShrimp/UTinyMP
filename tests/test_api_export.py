@@ -33,7 +33,7 @@ def _make_app(tmp_path: Path) -> tuple[Path, Path, TestClient]:
 
 
 def test_llama_cpp_status_and_install_idempotency_survives_project_purge(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """llama_cpp:install 为全局幂等键，删除工程不误清；model_export:demo 必须被清。"""
     root, _project, client = _make_app(tmp_path)
@@ -41,7 +41,9 @@ def test_llama_cpp_status_and_install_idempotency_survives_project_purge(
     status_resp = client.get("/api/llama-cpp/status")
     assert status_resp.status_code == 200
     status = status_resp.json()
-    assert status["download_available"] is False
+    assert status["manifest_verified"] is True
+    assert status["download_available"] is True
+    assert status["pinned_tag"] == "b13801"
     assert status["env_var"] == "FTFLOW_LLAMA_CPP_DIR"
 
     # confirm=False -> 409 (EXIT_APPROVAL=6)
@@ -53,7 +55,13 @@ def test_llama_cpp_status_and_install_idempotency_survives_project_purge(
     assert r_unconfirmed.status_code == 409
     assert r_unconfirmed.json()["code"] == 6
 
-    # confirm=True + default unverified manifest -> 422 (EXIT_PREFLIGHT=10)
+    # confirm=True + unverified manifest -> 422 (EXIT_PREFLIGHT=10), no network call
+    platform_key = llama_cpp.detect_platform_key()
+    monkeypatch.setitem(
+        llama_cpp.RELEASE_MANIFEST,
+        platform_key,
+        llama_cpp.ReleaseAsset(tag="b13801", platform_key=platform_key, verified=False),
+    )
     r_unverified = client.post(
         "/api/llama-cpp/install",
         json={"confirm": True},

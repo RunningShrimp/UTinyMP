@@ -9,3 +9,5 @@ pub mod port;
 pub mod sidecar;
 pub mod token;
 pub mod workspace;
+
+pub use sidecar::{evaluate_quit_plan, QuitPlan};

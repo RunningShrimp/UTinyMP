@@ -18,7 +18,7 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -79,6 +79,7 @@ class _JobSpecInput:
     idle_grace_minutes: float = DEFAULT_IDLE_GRACE_MINUTES
     max_runtime_minutes: float | None = None
     disable_xet: bool | None = None
+    extra_env: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -231,6 +232,21 @@ def _remote_argv(
     return [_remote_python(ctx.target), "train/train.py", "--recipe", relative]
 
 
+def _non_container_env(
+    settings: runner.RuntimeSettings, plan: runtime_plan.ExecutionPlan
+) -> dict[str, str]:
+    """非容器模式（managed_venv / host）注入 hub 与非交互训练环境变量。"""
+    if plan.mode == "container":
+        return {}
+    env = {
+        "WANDB_DISABLED": "true",
+        "TOKENIZERS_PARALLELISM": "false",
+    }
+    if settings.model_source == "modelscope":
+        env["USE_MODELSCOPE_HUB"] = "1"
+    return env
+
+
 def _build_job_spec(spec_in: _JobSpecInput) -> dict[str, Any]:
     """交给 agent 的任务说明：命令、工作目录、要回收的产物。
 
@@ -238,6 +254,7 @@ def _build_job_spec(spec_in: _JobSpecInput) -> dict[str, Any]:
     vram.json 进产物清单，没采样出来时 manifest 自然不含它（文件级判断）。
     """
     env: dict[str, str] = {
+        **(spec_in.extra_env or {}),
         "PYTHONUNBUFFERED": "1",
         "PATH_PREFIX": spec_in.path_prefix,
     }
@@ -563,7 +580,17 @@ def _submit_remote_job(
         synced = remote.sync_project(ctx.target, project_dir, ctx.job_id, extra=(run_relative,))
         note = _RemoteNote(alias, ctx.target, ctx.job_id, synced, ctx.plan.model_dump())
         _write_remote_note(run.run_dir, note)
-        spec = _build_job_spec(_JobSpecInput(ctx.job_id, run.argv, run, run_relative, path_prefix))
+        extra_env = _non_container_env(ctx.settings, ctx.plan)
+        spec = _build_job_spec(
+            _JobSpecInput(
+                ctx.job_id,
+                run.argv,
+                run,
+                run_relative,
+                path_prefix,
+                extra_env=extra_env,
+            )
+        )
         remote.dispatch_job(ctx.target, spec)
     except BaseException as exc:
         _record_dispatch_failure(root, project_dir, run, (ctx.job_id, log_relative, started), exc)

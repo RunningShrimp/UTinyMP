@@ -1,4 +1,15 @@
-import { asObject, normalizeLoopbackOrigin, readString } from "./api/client";
+import {
+  asObject,
+  authHeaders,
+  normalizeLoopbackOrigin,
+  readFinite,
+  readString,
+  resolveApiUrl,
+} from "./api/client";
+
+export const DESKTOP_QUIT_REQUEST_EVENT = "ftflow:desktop-quit-request";
+const DEFAULT_R1_NOTICE =
+  "退出桌面窗口仅关闭本地 Web 控制面，后台正在运行的训练/评测任务不受影响（R1）。";
 
 export type DesktopInitGlobal = {
   version: string;
@@ -16,6 +27,22 @@ export type DesktopBootstrap = {
   workspaceDir: string;
   token: string;
   apiBase: string;
+};
+
+export type DesktopActiveJob = {
+  id: string;
+  project: string;
+  kind: string;
+  status: string;
+};
+
+export type DesktopRuntimeStatus = {
+  ok: boolean;
+  version: string;
+  active_jobs_count: number;
+  active_jobs: DesktopActiveJob[];
+  r1_safe_quit: boolean;
+  r1_notice: string;
 };
 
 type DesktopWindow = Window & {
@@ -114,4 +141,63 @@ export async function invokeDesktopSafeQuit(): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function parseDesktopActiveJob(raw: unknown): DesktopActiveJob | null {
+  const obj = asObject(raw);
+  if (!obj) return null;
+  const id = readString(obj, "id");
+  const project = readString(obj, "project");
+  const kind = readString(obj, "kind");
+  const status = readString(obj, "status");
+  if (!id || !project || !kind || !status) return null;
+  return { id, project, kind, status };
+}
+
+/** 读取桌面控制面实时状态（GET /api/desktop/status），严格校验载荷结构。 */
+export async function fetchDesktopStatus(token: string): Promise<DesktopRuntimeStatus> {
+  const trimmedToken = token.trim();
+  const response = await fetch(resolveApiUrl("/api/desktop/status"), {
+    method: "GET",
+    headers: authHeaders(trimmedToken),
+  });
+  if (!response.ok) {
+    throw new Error(`查询桌面控制面状态失败（HTTP ${response.status}）`);
+  }
+  const raw: unknown = await response.json();
+  const obj = asObject(raw);
+  if (!obj || typeof obj.ok !== "boolean") {
+    throw new Error("桌面控制面状态响应不合法");
+  }
+  const count = readFinite(obj, "active_jobs_count");
+  if (count === null || !Number.isInteger(count) || count < 0) {
+    throw new Error("桌面控制面 active_jobs_count 不合法");
+  }
+  if (obj.active_jobs !== undefined && !Array.isArray(obj.active_jobs)) {
+    throw new Error("桌面控制面 active_jobs 字段不合法");
+  }
+  const activeJobs = (obj.active_jobs ?? [])
+    .map(parseDesktopActiveJob)
+    .filter((item): item is DesktopActiveJob => item !== null);
+  const notice = (readString(obj, "r1_notice") ?? "").trim() || DEFAULT_R1_NOTICE;
+  return {
+    ok: obj.ok,
+    version: readString(obj, "version") ?? "",
+    active_jobs_count: count,
+    active_jobs: activeJobs,
+    r1_safe_quit: obj.r1_safe_quit !== false,
+    r1_notice: notice,
+  };
+}
+
+/** 订阅托盘发起的 R1 安全退出请求事件，返回取消订阅清理函数。 */
+export function listenDesktopQuitRequest(onRequest: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = () => {
+    onRequest();
+  };
+  window.addEventListener(DESKTOP_QUIT_REQUEST_EVENT, handler);
+  return () => {
+    window.removeEventListener(DESKTOP_QUIT_REQUEST_EVENT, handler);
+  };
 }

@@ -296,8 +296,11 @@ def test_llama_cpp_windows_manifest_and_exe_candidates(
 ) -> None:
     asset = llama_cpp.RELEASE_MANIFEST["windows-x86_64"]
     assert asset.archive_type == "zip"
-    assert asset.verified is False
-    assert asset.sha256 == ""
+    assert asset.verified is True
+    assert len(asset.sha256) == 64 and llama_cpp.SHA256_HEX_RE.fullmatch(asset.sha256)
+    assert asset.url.endswith("win-cpu-x64.zip")
+    assert len(asset.convert_script_sha256) == 64
+    assert llama_cpp.SHA256_HEX_RE.fullmatch(asset.convert_script_sha256)
 
     monkeypatch.setattr(llama_cpp.platform, "system", lambda: "Windows")
     monkeypatch.setattr(llama_cpp.platform, "machine", lambda: "AMD64")

@@ -1032,3 +1032,176 @@ def test_drain_trailing_log_fallback_preserves_larger_local_log(
     dispatch._drain_trailing_log(workspace, {"host": "10.0.0.5"}, job, cursor)
     assert log_path.read_text(encoding="utf-8") == streamed
     assert cursor["log_offset"] == 500
+
+
+@pytest.mark.parametrize("model_source", ["modelscope", "hf", "local"])
+def test_dispatch_managed_venv_env_vars_by_model_source(
+    workspace: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_source: str,
+) -> None:
+    """Fix 2：managed_venv 注入 WANDB_DISABLED/TOKENIZERS_PARALLELISM，仅 modelscope 加 hub。"""
+    from ftflow.core import runtime_plan
+
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["model"]["source"] = model_source
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    fake = FakeRemote()
+    fake.env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="RTX 3080 Ti",
+        gpu_count=1,
+        in_container_instance=True,
+        podman_available=False,
+        podman_working=False,
+        docker_available=False,
+        docker_working=False,
+        managed_venv_exists=True,
+        managed_venv_python="/root/.ftflow/venv/bin/python",
+        disk_free_gb=50,
+        source="remote",
+    )
+    _patch(monkeypatch, fake)
+
+    dispatch.dispatch_train(workspace, project, "demo", "cloud")
+
+    env = fake.specs[0]["env"]
+    assert env["WANDB_DISABLED"] == "true"
+    assert env["TOKENIZERS_PARALLELISM"] == "false"
+    assert env["PYTHONUNBUFFERED"] == "1"
+    assert env["PATH_PREFIX"] == "/root/.ftflow/venv/bin"
+    if model_source == "modelscope":
+        assert env["USE_MODELSCOPE_HUB"] == "1"
+    else:
+        assert "USE_MODELSCOPE_HUB" not in env
+
+
+def test_build_job_spec_preserves_explicit_core_env_precedence(project: Path) -> None:
+    from ftflow.core import runner
+
+    run = runner.RunContext(
+        run_dir=project / "experiments" / "exp-001",
+        exp_id="exp-001",
+        kind="train_remote",
+        argv=["python3", "train/train.py"],
+        recipe=project / "experiments" / "exp-001" / "recipe.yaml",
+        adapter_dir="artifacts/adapters/exp-001",
+    )
+    spec = dispatch._build_job_spec(
+        dispatch._JobSpecInput(
+            "job-1",
+            ["python3", "train/train.py"],
+            run,
+            "experiments/exp-001",
+            "/good/bin",
+            extra_env={
+                "PYTHONUNBUFFERED": "0",
+                "PATH_PREFIX": "/bad/bin",
+                "WANDB_DISABLED": "true",
+            },
+        )
+    )
+    assert spec["env"] == {
+        "WANDB_DISABLED": "true",
+        "PYTHONUNBUFFERED": "1",
+        "PATH_PREFIX": "/good/bin",
+    }
+
+
+def test_dispatch_container_mode_omits_non_container_env(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix 2：container 模式不在 spec['env'] 注入非容器变量。"""
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["runtime"] = {"mode": "container", "image": "ftflow-runtime:0.1", "gpu": "all"}
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+
+    dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    env = fake.specs[0]["env"]
+    assert set(env) == {"PYTHONUNBUFFERED", "PATH_PREFIX"}
+    assert "USE_MODELSCOPE_HUB=1" in fake.specs[0]["command"]
+
+
+@pytest.mark.parametrize("model_source", ["modelscope", "hf", "local"])
+def test_dispatch_host_mode_env_vars_by_model_source(
+    workspace: Path,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model_source: str,
+) -> None:
+    """Fix 2：host 模式注入 WANDB_DISABLED/TOKENIZERS_PARALLELISM，仅 modelscope 加 hub。"""
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["runtime"] = {"mode": "host"}
+    spec_data["model"]["source"] = model_source
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    fake = FakeRemote()
+    _patch(monkeypatch, fake)
+
+    dispatch.dispatch_train(workspace, project, "demo", "gpu")
+
+    env = fake.specs[0]["env"]
+    assert env["WANDB_DISABLED"] == "true"
+    assert env["TOKENIZERS_PARALLELISM"] == "false"
+    assert env["PYTHONUNBUFFERED"] == "1"
+    if model_source == "modelscope":
+        assert env["USE_MODELSCOPE_HUB"] == "1"
+    else:
+        assert "USE_MODELSCOPE_HUB" not in env
+
+
+def test_build_job_spec_combines_wave1_and_non_container_env(project: Path) -> None:
+    """Wave 1 字段（post_job_action/idle/max_runtime/disable_xet）与 PR #3 extra_env 叠加生效。"""
+    from ftflow.core import runner, runtime_plan
+
+    run = runner.RunContext(
+        run_dir=project / "experiments" / "exp-002",
+        exp_id="exp-002",
+        kind="train_remote",
+        argv=["python3", "train/train.py"],
+        recipe=project / "experiments" / "exp-002" / "recipe.yaml",
+        adapter_dir="artifacts/adapters/exp-002",
+    )
+    settings = runner.RuntimeSettings(model_source="modelscope")
+    plan = runtime_plan.ExecutionPlan(mode="managed_venv", needs_venv_bootstrap=False)
+    extra = dispatch._non_container_env(settings, plan)
+    spec = dispatch._build_job_spec(
+        dispatch._JobSpecInput(
+            "job-w1",
+            ["python3", "train/train.py"],
+            run,
+            "experiments/exp-002",
+            "/venv/bin",
+            post_job_action="shutdown_after_idle",
+            idle_grace_minutes=10.0,
+            max_runtime_minutes=90.0,
+            disable_xet=True,
+            extra_env={**extra, "PYTHONUNBUFFERED": "0", "HF_HUB_DISABLE_XET": "0"},
+        )
+    )
+    assert spec["post_job_action"] == "shutdown_after_idle"
+    assert spec["idle_grace_minutes"] == 10.0
+    assert spec["max_runtime_minutes"] == 90.0
+    assert spec["env"] == {
+        "WANDB_DISABLED": "true",
+        "TOKENIZERS_PARALLELISM": "false",
+        "USE_MODELSCOPE_HUB": "1",
+        "PYTHONUNBUFFERED": "1",
+        "PATH_PREFIX": "/venv/bin",
+        "HF_HUB_DISABLE_XET": "1",
+    }
