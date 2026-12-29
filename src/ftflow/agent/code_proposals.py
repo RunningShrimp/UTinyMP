@@ -36,6 +36,7 @@ from ftflow.core import edits
 from ftflow.core.edits import FTFLOW_NEW_SUFFIX, EditSource
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.generator import render_files
+from ftflow.core.paths import PROJECT_NAME_PATTERN, assert_no_symlink_chain
 from ftflow.core.spec import Project, load_project, validate_mapping
 from ftflow.core.verify import copytree_ignore, split_notes, verify_project
 from ftflow.core.workspace import workspace_root
@@ -192,8 +193,18 @@ def route_intent(instruction: str) -> EditRoute:
 # --- 提案 ----------------------------------------------------------------------
 
 
+def _validate_project_slug(project: str) -> None:
+    if not PROJECT_NAME_PATTERN.fullmatch(project):
+        raise FtwError(
+            f"工程名不合法：{project}",
+            code=EXIT_CONFIG,
+            hint="工程名只能用小写字母、数字和连字符（2-39 位，字母开头）",
+        )
+
+
 def proposal_dir(root: Path, project: str) -> Path:
     """提案落点：<workspace>/agent/proposals/<name>/（与数据提案同一根）。"""
+    _validate_project_slug(project)
     return root / "agent" / "proposals" / project
 
 
@@ -207,10 +218,15 @@ def _now() -> str:
 
 
 def _require_project_dir(root: Path, project: str) -> Path:
+    _validate_project_slug(project)
     project_dir = root / "projects" / project
-    if not (project_dir / "project.yaml").is_file():
+    assert_no_symlink_chain(project_dir, root)
+    manifest = project_dir / "project.yaml"
+    assert_no_symlink_chain(manifest, root)
+    if not manifest.is_file():
         raise FtwError(
             f"工程不存在或没有 project.yaml：{project}",
+            code=EXIT_CONFIG,
             hint="先完成工程生成（ftflow new 或会话 staging 链）",
         )
     return project_dir
@@ -299,7 +315,7 @@ def propose_code_change(
         # 规则模式不编造代码（ADR-0017 §6）：contents=当前内容，预检等价于现状。
         contents = {}
         for relative in normalized:
-            path = project_dir / relative
+            path = assert_no_symlink_chain(project_dir / relative, project_dir)
             contents[relative] = (
                 path.read_text(encoding="utf-8") if path.is_file() else ""
             )

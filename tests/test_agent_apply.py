@@ -324,3 +324,33 @@ def test_split_proposal_needs_confirmation(demo: Path, capsys: pytest.CaptureFix
     assert main(["agent", "apply", "demo", proposals.SPLIT_PROPOSAL]) == 2
     assert (demo / "project.yaml").read_text(encoding="utf-8") == spec_before
     assert _audit(demo) == []
+
+
+def test_snapshot_returns_workspace_relative_path_and_restore_rejects_symlink(
+    demo: Path, workspace: Path, tmp_path: Path
+) -> None:
+    assert main(["agent", "data", "demo", "--plan"]) == 0
+    plan = apply_module.plan_apply(demo, PROPOSAL)
+    snap_ref = apply_module._snapshot(demo, plan)
+    assert not Path(snap_ref).is_absolute()
+    assert snap_ref.startswith("agent/snapshots/demo/")
+    snap_dir = workspace / snap_ref
+    assert (snap_dir / "project.yaml").is_file()
+
+    # _restore_from_snapshot 在 rmtree 前拒绝符号链接 datasets/validated
+    outside = tmp_path / "external_validated"
+    outside.mkdir()
+    keep = outside / "keep.txt"
+    keep.write_text("KEEP", encoding="utf-8")
+    validated = demo / "datasets" / "validated"
+    if validated.exists():
+        import shutil
+
+        shutil.rmtree(validated)
+    validated.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(FtwError) as caught:
+        apply_module._restore_from_snapshot(demo, snap_dir)
+    assert caught.value.code == 2
+    assert keep.read_text(encoding="utf-8") == "KEEP"
+

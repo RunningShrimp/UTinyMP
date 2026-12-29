@@ -598,18 +598,26 @@ def _check_binding_mismatch(tool_name: str, field: str, actual: Any, expected: A
     )
 
 
-def _check_deploy_binding(name: str, payload: Mapping[str, Any], params: Any) -> None:
-    """校验 kind=deploy 审批卡的工程与关键参数绑定，防止跨工程/篡改参数重放。"""
-    if name not in (TOOL_EVAL_RUN, TOOL_MODEL_EXPORT, TOOL_TRAIN_DEPLOY):
+def _check_str_binding(
+    tool_name: str,
+    payload: Mapping[str, Any],
+    key: str,
+    expected: str,
+    *,
+    required: bool = False,
+) -> None:
+    if key not in payload:
+        if required:
+            _check_binding_mismatch(tool_name, key, None, expected)
         return
-    project = getattr(params, "project", None)
-    card_project = payload.get("project")
-    if name in (TOOL_EVAL_RUN, TOOL_MODEL_EXPORT):
-        if not isinstance(card_project, str) or not card_project or card_project != project:
-            _check_binding_mismatch(name, "project", card_project, project)
-    elif "project" in payload and card_project is not None:
-        if not isinstance(card_project, str) or card_project != project:
-            _check_binding_mismatch(name, "project", card_project, project)
+    actual = payload[key]
+    if not isinstance(actual, str) or not actual or actual != expected:
+        _check_binding_mismatch(tool_name, key, actual, expected)
+
+
+def _check_eval_export_binding(name: str, payload: Mapping[str, Any], params: Any) -> None:
+    project = str(getattr(params, "project", "") or "")
+    _check_str_binding(name, payload, "project", project, required=True)
     if name == TOOL_EVAL_RUN:
         if "adapter" in payload and payload["adapter"] is not None:
             expected_adapter = str(getattr(params, "adapter", ""))
@@ -620,16 +628,46 @@ def _check_deploy_binding(name: str, payload: Mapping[str, Any], params: Any) ->
             expected_tokens = getattr(params, "max_new_tokens", None)
             if isinstance(tokens, bool) or not isinstance(tokens, int) or tokens != expected_tokens:
                 _check_binding_mismatch(name, "max_new_tokens", tokens, expected_tokens)
-    elif name == TOOL_MODEL_EXPORT:
-        for key in ("fmt", "quant", "adapter"):
-            if key in payload and payload[key] is not None:
-                expected = getattr(params, key, None)
-                if not isinstance(payload[key], str) or payload[key] != expected:
-                    _check_binding_mismatch(name, key, payload[key], expected)
-    elif name == TOOL_TRAIN_DEPLOY and "target" in payload and payload["target"] is not None:
+        return
+    for key in ("fmt", "quant", "adapter"):
+        if key in payload and payload[key] is not None:
+            expected = getattr(params, key, None)
+            if not isinstance(payload[key], str) or payload[key] != expected:
+                _check_binding_mismatch(name, key, payload[key], expected)
+
+
+def _check_deploy_binding(name: str, payload: Mapping[str, Any], params: Any) -> None:
+    """校验 L3 审批卡的工程与关键参数绑定，防止跨工程/篡改参数重放。"""
+    if name in (TOOL_EVAL_RUN, TOOL_MODEL_EXPORT):
+        _check_eval_export_binding(name, payload, params)
+    elif name == TOOL_TRAIN_DEPLOY:
+        project = str(getattr(params, "project", "") or "")
         expected_target = str(getattr(params, "target", "local") or "local")
-        if not isinstance(payload["target"], str) or payload["target"] != expected_target:
-            _check_binding_mismatch(name, "target", payload["target"], expected_target)
+        _check_str_binding(name, payload, "project", project, required=True)
+        _check_str_binding(name, payload, "target", expected_target, required=True)
+    elif name == TOOL_TRAIN_STOP:
+        _check_str_binding(
+            name, payload, "job_id", str(getattr(params, "job_id", "") or ""), required=True
+        )
+    elif name == TOOL_CODE_APPLY:
+        _check_str_binding(
+            name, payload, "project", str(getattr(params, "project", "") or ""), required=True
+        )
+        _check_str_binding(
+            name,
+            payload,
+            "proposal_id",
+            str(getattr(params, "proposal_id", "") or ""),
+            required=True,
+        )
+    elif name == TOOL_DATA_APPLY:
+        # 暂无内置 split 发卡器，且存量跨域测试未传 payload；键存在时严格校验。
+        _check_str_binding(name, payload, "project", str(getattr(params, "project", "") or ""))
+        _check_str_binding(
+            name, payload, "proposal_id", str(getattr(params, "proposal_id", "") or "")
+        )
+    elif name == TOOL_CODE_GENERATE:
+        _check_str_binding(name, payload, "project", str(getattr(params, "project", "") or ""))
 
 
 def _require_approval(
@@ -829,7 +867,15 @@ def _job_logs(
             "job.logs 的 follow 需要 SSE 事件流；M1 工具入口只做同步返回",
             hint="follow 走 /api/projects/{name}/jobs/{id}/logs 事件流（05 §3）",
         )
-    path = workspace_root / job.log_path
+    if not job.log_path or "\x00" in job.log_path:
+        raise FtwError("任务日志路径无效", code=EXIT_CONFIG)
+    log_rel = Path(job.log_path)
+    if log_rel.is_absolute():
+        raise FtwError(f"任务日志路径越出工作区：{job.log_path}", code=EXIT_CONFIG)
+    raw_path = workspace_root / log_rel
+    path = paths.assert_no_symlink_chain(raw_path, workspace_root)
+    if log_rel.parts[:2] == ("state", "logs"):
+        path = paths.assert_no_symlink_chain(raw_path, workspace_root / "state" / "logs")
     if params.since_bytes is not None:
         text, position = logs.read_new(path, params.since_bytes)
     else:
@@ -1150,7 +1196,7 @@ def _code_apply(
         result = code_proposals_module.apply_proposal(
             workspace_root_dir, params.project, params.proposal_id, actor="planner"
         )
-    except FtwError:
+    except BaseException:
         jobs.idempotency_release(workspace_root_dir, scope, params.idempotency_key)
         raise
     jobs.idempotency_bind(
@@ -1252,7 +1298,7 @@ def _train_deploy(
         raise FtwError("同一幂等键的部署正在处理", hint="稍后重试，或换一个 Idempotency-Key")
     try:
         started = _start_train(workspace_root, project_dir, params, executors)
-    except FtwError:
+    except BaseException:
         jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
         raise
     job_id = str(getattr(started, "id", ""))
@@ -1305,6 +1351,10 @@ def _train_stop(
     """人工停止（R1 唯一杀进程出口）：幂等键 scope=stop:{job_id}，重放不二次发信号。"""
     workspace_root = _require_root(root, TOOL_TRAIN_STOP)
     job = jobs.get_job(workspace_root, params.job_id)
+    approval = executors.get(EXEC_APPROVAL)
+    if approval is not None:
+        _status, _kind, payload = _approval_view(approval)
+        _check_str_binding(TOOL_TRAIN_STOP, payload, "project", job.project)
     scope = f"stop:{params.job_id}"
     fingerprint = _tool_fingerprint(params)
     claimed, _ = jobs.idempotency_lookup(
@@ -1325,7 +1375,7 @@ def _train_stop(
         raise FtwError("同一幂等键的停止正在处理", hint="稍后重试，或换一个 Idempotency-Key")
     try:
         result = _dispatch_stop(workspace_root, job, params, executors)
-    except FtwError:
+    except BaseException:
         jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
         raise
     jobs.idempotency_bind(workspace_root, scope, params.idempotency_key, job.id)
@@ -1475,8 +1525,14 @@ def _data_collect(
     """
     workspace_root = _require_root(root, TOOL_DATA_COLLECT)
     project_dir = _require_project_dir(root, params.project, TOOL_DATA_COLLECT)
+    if "\x00" in params.manifest_ref:
+        raise FtwError(f"非法的 manifest_ref 路径：{params.manifest_ref}", code=EXIT_CONFIG)
     manifest = Path(params.manifest_ref).expanduser()
-    manifest_path = manifest if manifest.is_absolute() else project_dir / manifest
+    if manifest.is_absolute():
+        manifest_path = paths.assert_no_symlink_chain(manifest, workspace_root)
+    else:
+        manifest_path = paths.assert_no_symlink_chain(project_dir / manifest, workspace_root)
+        manifest_path = paths.assert_no_symlink_chain(manifest_path, project_dir)
     scope = f"collect:{params.project}"
     fingerprint = _tool_fingerprint(params)
     claimed, bound = jobs.idempotency_lookup(
@@ -1507,7 +1563,7 @@ def _data_collect(
     approved_via_card = False
     if plan.approvals:
         if approval is not None:
-            status, kind, _ = _approval_view(approval)
+            status, kind, approval_payload = _approval_view(approval)
             if status != "approved" or kind != "collect":
                 raise FtwError(
                     "data.collect 需要已批准且 kind=collect 的审批记录，"
@@ -1515,6 +1571,10 @@ def _data_collect(
                     code=EXIT_APPROVAL,
                     hint="请先批准 kind=collect 的审批卡片后重试",
                 )
+            _check_str_binding(TOOL_DATA_COLLECT, approval_payload, "project", params.project)
+            _check_str_binding(
+                TOOL_DATA_COLLECT, approval_payload, "manifest_ref", params.manifest_ref
+            )
             approved_via_card = True
         elif not params.yes:
             reasons = "；".join(f"{source_id}：{reason}" for source_id, reason in plan.approvals)
@@ -1534,9 +1594,6 @@ def _data_collect(
             approve=params.yes or approved_via_card,
             max_bytes=params.max_bytes,
         )
-    except FtwError:
-        jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
-        raise
     except BaseException:
         jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
         raise
@@ -1656,7 +1713,7 @@ def _data_apply(
                 yes=True, stream_in=None, stream_out=io.StringIO()
             ),
         )
-    except FtwError:
+    except BaseException:
         jobs.idempotency_release(workspace_root, scope, params.idempotency_key)
         raise
     version = workspace.data_version(project_dir)

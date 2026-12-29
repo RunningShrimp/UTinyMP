@@ -290,6 +290,18 @@ _SKIP_TARGETED = re.compile(
     r"|(?:没有|无需)\s*(约束|非目标)"
 )
 _CONFIRM_WORDS = re.compile(r"确认|可以|批准|同意|(?<![a-z])ok(?![a-z])", re.IGNORECASE)
+_NON_CONFIRM_MARKERS = re.compile(
+    r"[?？]|吗|么|呢|什么|怎么|能否|是否|对不对|好不好|不确定"
+    r"|(?:不|别|先别|暂不|不要|没|未)\s*(?:确认|可以|批准|同意|(?<![a-z])ok(?![a-z]))",
+    re.IGNORECASE,
+)
+
+
+def _is_explicit_confirm(user_input: str) -> bool:
+    text = user_input.strip()
+    if not text or not _CONFIRM_WORDS.search(text):
+        return False
+    return _NON_CONFIRM_MARKERS.search(text) is None
 _REVISE_WORDS = re.compile(r"不对|换|改")
 _ACTION_WORDS: tuple[tuple[str, str], ...] = (
     ("开始新回合", ACTION_REOPEN),
@@ -339,6 +351,9 @@ _NON_EDITABLE_STATES = frozenset({
     ChatState.CANCELLED,
     ChatState.DONE,
 })
+# STAGING 态工程已生成且尚未起训，仍允许提议改参数/改码（经审批落盘）；
+# RUNNING 与终态等继续阻断改码意图。
+_CODE_EDIT_BLOCKED_STATES = _NON_EDITABLE_STATES - frozenset({ChatState.STAGING})
 
 # ADR-0016 提示词四要点：①只理解不承诺执行；②严格 JSON；③槽位表与跳过语义；
 # ④结论引用原文不编造。
@@ -913,7 +928,7 @@ def _resolve_without_slots(
             intent=INTENT_REVISE, reply=reply,
             next_state=_propose_state(state, ChatState.CLARIFYING),
         )
-    if _CONFIRM_WORDS.search(user_input):
+    if _is_explicit_confirm(user_input):
         if not gaps:
             return Turn(
                 intent=INTENT_CONFIRM, reply="已收到确认，进入审批。",
@@ -927,6 +942,20 @@ def _resolve_without_slots(
         if gaps:
             reply += f"注意还差：{SLOT_QUESTIONS[gaps[0]]}"
         return Turn(intent=INTENT_ACTION, actions=actions, reply=reply)
+    if _CONFIRM_WORDS.search(user_input):
+        questions = " ".join(SLOT_QUESTIONS[g] for g in gaps[:MAX_QUESTIONS_PER_TURN])
+        suffix = (
+            f"还差：{questions}" if gaps else "请明确回复「确认」批准简报，或说明要修改哪一项。"
+        )
+        return Turn(
+            intent=INTENT_OFF_TOPIC,
+            reply=f"未执行确认：{suffix}",
+            next_state=(
+                None
+                if state == ChatState.BRIEFING
+                else _propose_state(state, ChatState.CLARIFYING)
+            ),
+        )
     return _off_topic_turn(state, gaps, history)
 
 
@@ -1009,9 +1038,10 @@ class RuleChatBackend:
         history: list[dict[str, Any]],
         user_input: str,
     ) -> Turn:
-        edit_turn = _edit_intent_turn(user_input)
-        if edit_turn is not None:
-            return edit_turn
+        if state not in _CODE_EDIT_BLOCKED_STATES:
+            edit_turn = _edit_intent_turn(user_input)
+            if edit_turn is not None:
+                return edit_turn
         if state in _NON_EDITABLE_STATES:
             actions = _detect_actions(user_input)
             if actions:
@@ -1103,12 +1133,6 @@ def _parse_llm_response(raw: str) -> tuple[str, dict[str, Any], str, tuple[str, 
     return str(intent), clean, reply.strip(), _parse_llm_actions(payload)
 
 
-def _parse_llm_payload(raw: str) -> tuple[str, dict[str, Any], str]:
-    """兼容旧三元组签名。"""
-    intent, clean, reply, _actions = _parse_llm_response(raw)
-    return intent, clean, reply
-
-
 ANTHROPIC_PROVIDER = settings.ANTHROPIC_PROVIDER
 ANTHROPIC_VERSION = settings.ANTHROPIC_VERSION
 ANTHROPIC_MAX_TOKENS = 1024
@@ -1186,7 +1210,7 @@ def _http_complete(
         response.raise_for_status()
         return _extract_anthropic_text(response.json())
     headers = {}
-    if api_key or (endpoint.secret_getter is None and endpoint.api_key_env):
+    if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     body = {
         "model": endpoint.model,
@@ -1245,7 +1269,7 @@ def _resolve_llm_complete(
     parts: list[str],
 ) -> Turn:
     if ctx.state == ChatState.BRIEFING and not changed:
-        if ctx.intent == INTENT_CONFIRM:
+        if ctx.intent == INTENT_CONFIRM and _NON_CONFIRM_MARKERS.search(ctx.user_input) is None:
             return Turn(intent=INTENT_CONFIRM, reply=ctx.reply, actions=(ACTION_CONFIRM_BRIEF,))
         if ctx.intent == INTENT_REVISE:
             return Turn(
@@ -1330,9 +1354,10 @@ class LlmChatBackend:
         history: list[dict[str, Any]],
         user_input: str,
     ) -> Turn:
-        edit_turn = _edit_intent_turn(user_input)
-        if edit_turn is not None:
-            return edit_turn
+        if state not in _CODE_EDIT_BLOCKED_STATES:
+            edit_turn = _edit_intent_turn(user_input)
+            if edit_turn is not None:
+                return edit_turn
         prompt = self._build_prompt(state, slots, history, user_input)
         try:
             intent, updates, reply, llm_actions = _parse_llm_response(self._complete(prompt))
@@ -1375,12 +1400,11 @@ class LlmChatBackend:
 
     def _resolve_llm(self, ctx: _LlmTurnCtx) -> Turn:
         """LLM 出理解，确定性代码负责全意图路由、状态推进与简报守卫。"""
-        if ctx.intent == INTENT_EDIT:
-            routed = _edit_intent_turn(ctx.user_input)
-            return routed if routed is not None else Turn(intent=INTENT_EDIT, reply=ctx.reply)
         if ctx.intent == INTENT_ACTION:
             actions = _merge_llm_actions(ctx.user_input, ctx.llm_actions)
             return Turn(intent=INTENT_ACTION, reply=ctx.reply, actions=actions)
+        if ctx.intent == INTENT_EDIT and ctx.state not in _CODE_EDIT_BLOCKED_STATES:
+            return Turn(intent=INTENT_EDIT, reply=ctx.reply)
         if ctx.state in _NON_EDITABLE_STATES:
             actions = _detect_actions(ctx.user_input)
             if actions:
@@ -1573,8 +1597,9 @@ def _load_planner_state(root: Path, cid: str) -> dict[str, Any]:
 
 def _save_planner_state(root: Path, cid: str, state: Mapping[str, Any]) -> None:
     path = _chat_dir(root, cid) / PLANNER_STATE_NAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(dict(state), ensure_ascii=False, indent=2), encoding="utf-8")
+    payload = json.dumps(dict(state), ensure_ascii=False, indent=2)
+    with locks.acquire(root, (f"planner-{cid}",)):
+        tools._atomic_write_text(path, payload)
 
 
 def _build_history(
@@ -1967,11 +1992,17 @@ def _transition_tolerant(root: Path, cid: str, to_state: str, *, reason: str) ->
 
 
 def _resolve_source(root: Path, data_path: str) -> Path:
-    """数据槽位 → 实际路径：~ 展开，相对路径按 workspace 根解释。"""
-    candidate = Path(data_path).expanduser()
-    if not candidate.is_absolute():
-        candidate = root / candidate
-    return candidate
+    """数据槽位 → 实际路径：~ 展开，相对路径按 workspace 根解释并拒软链/穿越。"""
+    if "\x00" in data_path:
+        raise FtwError(f"非法的数据路径：{data_path}", code=EXIT_CONFIG)
+    raw = Path(data_path).expanduser()
+    if raw.is_absolute():
+        if raw.is_symlink() or ".." in raw.parts:
+            raise FtwError(f"拒绝不安全的数据路径：{data_path}", code=EXIT_CONFIG)
+        if raw.is_relative_to(root):
+            return paths.assert_no_symlink_chain(raw, root)
+        return raw.resolve()
+    return paths.assert_no_symlink_chain(root / raw, root)
 
 
 def _start_build_job(root: Path, name: str, exec_map: Mapping[str, Any]) -> dict[str, Any]:
@@ -2421,9 +2452,16 @@ def _request_stop(
     expires_at = (
         datetime.now(UTC) + timedelta(minutes=BRIEF_EXPIRES_MINUTES)
     ).isoformat(timespec="seconds")
+    stop_payload: dict[str, Any] = {
+        "action": ACTION_STOP,
+        "job_id": job_id,
+        "reason": "用户请求停止（R1 人工显式）",
+    }
+    if conversation.project:
+        stop_payload["project"] = conversation.project
     record = chat.create_approval(
         root, cid, ApprovalKind.DEPLOY.value,
-        {"action": ACTION_STOP, "job_id": job_id, "reason": "用户请求停止（R1 人工显式）"},
+        stop_payload,
         summary=f"停止训练 {job_id}：批准后执行 train.stop（R1 唯一杀进程出口）"
         [:APPROVAL_SUMMARY_MAX],
         expires_at=expires_at,
@@ -3040,8 +3078,6 @@ def _action_reopen(ctx: _TurnExecCtx, state: dict[str, Any]) -> None:
         ctx.root, ctx.cid, ChatState.CLARIFYING.value,
         actor="planner", reason="用户重开新回合（ADR-0031 #14）",
     )
-    for existing in list(state.get("retired_approvals") or []):
-        _retire_approval_id(state, str(existing))
     for failed_id in list(state.get("deploy_failed") or []):
         _retire_approval_id(state, str(failed_id))
     for record in chat.list_approvals(
@@ -4014,6 +4050,12 @@ def plans_dir(root: Path, project: str | None) -> Path:
     """计划落点：agent/<project>/plans/；工程未定（project=None）落 agent/plans/。"""
     base = root / "agent"
     if project:
+        if not workspace.PROJECT_NAME_PATTERN.fullmatch(project):
+            raise FtwError(
+                f"工程名不合法：{project}",
+                code=EXIT_CONFIG,
+                hint="工程名只能用小写字母、数字和连字符（2-39 位，字母开头）",
+            )
         base = base / project
     return base / "plans"
 

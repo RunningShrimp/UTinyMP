@@ -38,8 +38,14 @@ import yaml
 from ftflow.core import audit, confirm, runner
 from ftflow.core.errors import EXIT_CONFIG, EXIT_LEAK, FtwError
 from ftflow.core.generator import PIPELINE_PATH, render_files
+from ftflow.core.paths import assert_no_symlink_chain
 from ftflow.core.spec import Project, validate_mapping
-from ftflow.core.workspace import agent_audit_path, agent_home, agent_snapshot_root
+from ftflow.core.workspace import (
+    agent_audit_path,
+    agent_home,
+    agent_snapshot_root,
+    workspace_root,
+)
 
 PROPOSAL_KINDS = frozenset({"CleaningProposal", "SplitProposal"})
 KIND_CLEANING = "CleaningProposal"
@@ -250,7 +256,7 @@ def _snapshot(project_dir: Path, plan: ApplyPlan) -> str:
         source = project_dir / relative
         if source.is_dir():
             shutil.copytree(source, target / relative, dirs_exist_ok=True)
-    return target.resolve().as_posix()
+    return target.relative_to(workspace_root(project_dir)).as_posix()
 
 
 def _write_spec(project_dir: Path, plan: ApplyPlan) -> None:
@@ -357,19 +363,25 @@ def leakage_summary(result: dict[str, Any]) -> dict[str, Any]:
 
 def _restore_from_snapshot(project_dir: Path, snapshot_dir: Path) -> None:
     """构建或泄漏审计失败时从快照恢复 project.yaml、管线与 datasets/validated/。"""
+    ws_root = workspace_root(project_dir)
+    assert_no_symlink_chain(snapshot_dir, ws_root)
     for relative in RESTORE_FILES:
         backed = snapshot_dir / relative
         if backed.is_file():
+            assert_no_symlink_chain(backed, snapshot_dir)
             target = project_dir / relative
+            assert_no_symlink_chain(target, project_dir)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(backed, target)
     for relative in RESTORE_DIRS:
         target_dir = project_dir / relative
         backed_dir = snapshot_dir / relative
-        if target_dir.exists():
+        if target_dir.exists() or target_dir.is_symlink():
+            assert_no_symlink_chain(target_dir, project_dir)
             shutil.rmtree(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         if backed_dir.is_dir():
+            assert_no_symlink_chain(backed_dir, snapshot_dir)
             shutil.copytree(backed_dir, target_dir, dirs_exist_ok=True)
 
 
@@ -398,7 +410,7 @@ def execute_apply(
     # execute 内部拿锁后还会再查一次，这里只是把失败提前到任何写盘动作之前。
     runner.reject_concurrent(root, project_dir.name)
     snapshot = _snapshot(project_dir, plan)
-    snapshot_dir = Path(snapshot)
+    snapshot_dir = root / snapshot
     try:
         _write_spec(project_dir, plan)
         kind, command, argv = runner.describe_build(project_dir, False)

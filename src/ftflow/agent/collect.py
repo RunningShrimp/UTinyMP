@@ -54,6 +54,9 @@ LOCK_PATH = f"{SOURCE_DIR}/sources.lock"
 REPORT_PATH = "reports/collect.json"
 # 单次拉取的体积上限：超过就是高成本动作，要先审批（PRD US-AGENT-003）。
 SIZE_LIMIT_BYTES = 2 * 1024**3
+# 审批通过后的默认有限上限（50 GiB）与显式 max_bytes 合法性上限（1 TiB）。
+APPROVED_SIZE_LIMIT_BYTES = 50 * 1024 * 1024 * 1024
+MAX_APPROVED_BYTES = 1024 * 1024 * 1024 * 1024
 CHUNK_BYTES = 65536
 # 重复率保留 4 位小数：够看趋势，又不假装精确。
 RATE_DECIMALS = 4
@@ -362,8 +365,12 @@ def _check_host_not_private(host: str, url: str = "") -> None:
         return
     try:
         infos = socket.getaddrinfo(normalized, None, type=socket.SOCK_STREAM)
-    except OSError:
-        return
+    except OSError as exc:
+        raise FtwError(
+            f"无法解析目标域名：{normalized}",
+            code=EXIT_SOURCE,
+            hint="检查网络与 DNS 设置后重试",
+        ) from exc
     for info in infos:
         raw_ip = str(info[4][0]).split("%", 1)[0]
         try:
@@ -500,9 +507,14 @@ def _collect_local(spec: SourceSpec, target: Path, base: Path) -> None:
 def _collect_http(spec: SourceSpec, target: Path, limit: int) -> None:
     """HTTP 来源：流式下载，边下边卡上限，超了就中止并删半成品。"""
     _validate_http_source(spec.url)
+    if target.is_symlink():
+        raise FtwError(f"拒绝符号链接下载目录：{target}", code=EXIT_CONFIG)
     target.mkdir(parents=True, exist_ok=True)
     name = Path(urlparse(spec.url).path).name or "download.bin"
+    if name in {".", ".."} or "/" in name or "\\" in name or "\x00" in name:
+        raise FtwError(f"HTTP 来源文件名不合法：{spec.url}", code=EXIT_CONFIG)
     destination = target / name
+    paths.assert_no_symlink_chain(destination, target)
     total = 0
     overflow = False
     try:
@@ -983,6 +995,22 @@ def _resolve_limit(max_bytes: int | None) -> int:
     return min(int(max_bytes), SIZE_LIMIT_BYTES)
 
 
+def _download_limit(approve: bool, max_bytes: int | None, approval_limit: int) -> int:
+    """审批通过后放宽至有限上限（默认 50 GiB）；显式传入更高 max_bytes 时校验上限后采纳。"""
+    if not approve:
+        return approval_limit
+    if max_bytes is not None and int(max_bytes) > SIZE_LIMIT_BYTES:
+        explicit = int(max_bytes)
+        if explicit > MAX_APPROVED_BYTES:
+            raise FtwError(
+                f"max_bytes 超过单次允许上限（{_human_bytes(MAX_APPROVED_BYTES)}）",
+                code=EXIT_CONFIG,
+                hint="缩小 max_bytes 或分批下载数据集",
+            )
+        return explicit
+    return APPROVED_SIZE_LIMIT_BYTES
+
+
 def collect_sources(
     project_dir: Path,
     manifest_path: Path,
@@ -992,11 +1020,12 @@ def collect_sources(
     max_bytes: int | None = None,
 ) -> dict[str, Any]:
     """按清单收集来源：许可证校验 → 预检 → 收集 → 登记 → 报重复率。"""
-    limit = _resolve_limit(max_bytes)
+    approval_limit = _resolve_limit(max_bytes)
+    download_limit = _download_limit(approve, max_bytes, approval_limit)
     specs = load_manifest(manifest_path)
     for spec in specs:
         _check_license_allowed(spec)
-    plan = plan_collect(specs, project_dir, limit=limit)
+    plan = plan_collect(specs, project_dir, limit=approval_limit)
     if plan.approvals and not approve:
         reasons = "；".join(f"{source_id}：{reason}" for source_id, reason in plan.approvals)
         raise FtwError(
@@ -1007,7 +1036,7 @@ def collect_sources(
     entries: list[dict[str, Any]] = []
     cache_hits: list[str] = []
     for spec in plan.specs:
-        entry, cache_hit = _collect_one(project_dir, spec, limit=limit)
+        entry, cache_hit = _collect_one(project_dir, spec, limit=download_limit)
         entries.append(entry)
         if cache_hit:
             cache_hits.append(spec.id)

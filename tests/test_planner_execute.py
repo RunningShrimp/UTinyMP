@@ -172,7 +172,11 @@ def test_train_deploy_replays_same_job(
     new_project(workspace, "demo", "客服问答", None)
     stub = StubRunner()
     params = {"project": "demo", "target": "local", "idempotency_key": "deploy-01"}
-    approval = {"status": "approved", "kind": "deploy"}
+    approval = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {"project": "demo", "target": "local"},
+    }
     first = run_tool(
         TOOL_TRAIN_DEPLOY, dict(params), approval=approval, executors=stub.executors(workspace)
     )
@@ -281,7 +285,15 @@ def test_train_stop_idempotent_replay(workspace: Path) -> None:
                     "echo train", "runs/demo/train.log")
     jobs.mark_running(workspace, "job-20261113-100000-stop")
     params = {"job_id": "job-20261113-100000-stop", "idempotency_key": "stop-01"}
-    approval = {"status": "approved", "kind": "deploy", "payload": {"action": "stop"}}
+    approval = {
+        "status": "approved",
+        "kind": "deploy",
+        "payload": {
+            "action": "stop",
+            "job_id": "job-20261113-100000-stop",
+            "project": "demo",
+        },
+    }
     first = run_tool(
         TOOL_TRAIN_STOP, dict(params), approval=approval, executors=stub.executors(workspace)
     )
@@ -369,3 +381,25 @@ def test_code_edit_real_proposal_issues_card_with_proposal_id_and_decision_appli
         if m["type"] == "tool_call" and m["content"]["name"] == "code.apply"
     ]
     assert len(apply_calls_after) == 1
+
+
+def test_request_stop_card_binds_job_id_and_project(workspace: Path) -> None:
+    from ftflow.agent import planner
+
+    conv, _ = chat.create(workspace, "停止", "停止任务")
+    cid = conv.id
+    chat.transition(workspace, cid, "clarifying", actor="planner", project="demo")
+    chat.transition(workspace, cid, "briefing", actor="planner")
+    chat.transition(workspace, cid, "approved", actor="human")
+    chat.transition(workspace, cid, "staging", actor="planner")
+    chat.transition(workspace, cid, "running", actor="planner")
+    job_id = "job-20261113-100000-run1"
+    jobs.create_job(workspace, job_id, "demo", "train", "echo", f"state/logs/{job_id}.log")
+    chat.set_job(workspace, cid, job_id)
+    conversation = chat.get_conversation(workspace, cid)
+    planner._request_stop(workspace, cid, conversation, planner._load_planner_state(workspace, cid))
+    cards = chat.list_approvals(workspace, cid, kind=chat.ApprovalKind.DEPLOY.value)
+    assert len(cards) == 1
+    assert cards[0].payload["job_id"] == job_id
+    assert cards[0].payload["project"] == "demo"
+
