@@ -9,7 +9,7 @@
 | 日期 | 2026-11-03 |
 | 负责人 | rs |
 | 评审状态 | ~~待评审~~ → 已被现行 [prd-v1.0.md](prd-v1.0.md) 取代，本文件保留作 v0.2.3 历史基线（2026-12-26） |
-| 上游文档 | `docs/temp.md`（产品设想）、`AGENTS.md`（工程约束）、`docs/spec/prd-v0.1.md`（旧版，已取代） |
+| 上游文档 | 历史产品设想文档（已归档移除，见 git 历史）、`AGENTS.md`（工程约束）、PRD v0.1（已归档移除，见 git 历史） |
 | 本文范围 | 平台形态与生成物契约；教师蒸馏的数据与成本契约；GUI 只写边界，不展开 |
 | 修订 | v0.2.1：新增第五入口 E 与 DISTILL 故事组、蒸馏目录与契约、成本闸门；里程碑插入 M6。v0.2.2：后台任务（Podman + supervisor）、重启自愈、工程管理与 git 版本。v0.2.3：SSH 远程部署与远端 agent；GUI 提前到 v0.1 |
 
@@ -993,11 +993,11 @@ serve: {enabled: true, runtime: fastapi, max_batch_size: 1}
 
 ## 16 参考
 
-- `docs/temp.md`：产品定位、三层架构、九段 DAG、三入口统一。
+- 历史产品设想文档（已归档移除，见 git 历史）：产品定位、三层架构、九段 DAG、三入口统一。
 - `AGENTS.md`：分层与依赖、Agent 边界、审批门、训练红线。
 - `vibe_coding/templates/agents-md-init`：文档纪律与四元组写法。
 - `vibe_coding/templates/training-finetune`：训练/续训/评测的工程教训（LESSONS L1–L13）。
-- 仓库内既有 spec / ADR：`docs/spec/prd-v0.1.md`（已取代）。
+- 仓库内既有 spec / ADR：PRD v0.1（已归档移除，见 git 历史）。
 - DeepSeek 思考模式（reasoning_content 与 thinking 开关）：https://api-docs.deepseek.com/guides/thinking_mode
 - vLLM reasoning outputs（本地 OpenAI 兼容服务返回 reasoning_content）：https://docs.vllm.ai/en/stable/features/reasoning_outputs.html
 - 阿里云百炼深度思考（enable_thinking / thinking_budget）：https://help.aliyun.com/zh/model-studio/deep-thinking

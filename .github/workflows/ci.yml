@@ -35,6 +35,31 @@ jobs:
       - name: Run architecture fitness check
         run: bash scripts/fitness_check.sh
 
+      - name: Build wheel and verify bundled assets
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/ftflow-dist
+          uv build --wheel --out-dir /tmp/ftflow-dist
+          uv run python - <<'PY'
+          import pathlib
+          import sys
+          import zipfile
+
+          wheels = list(pathlib.Path("/tmp/ftflow-dist").glob("ftflow-*.whl"))
+          if len(wheels) != 1:
+              sys.exit(f"Expected 1 wheel in /tmp/ftflow-dist, found {len(wheels)}: {wheels}")
+          required = {
+              "ftflow/assets/templates/project/project.yaml",
+              "ftflow/assets/docker/ftflow-runtime.Dockerfile",
+          }
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+          missing = sorted(required - names)
+          if missing:
+              sys.exit(f"Wheel {wheels[0].name} missing required assets: {missing}")
+          print(f"Verified bundled assets in {wheels[0].name}: {sorted(required)}")
+          PY
+
       - name: Run pytest suite
         run: uv run pytest
 
@@ -62,10 +87,8 @@ jobs:
       - name: Build web console (includes tsc --noEmit)
         run: pnpm -C web build
 
-      - name: Run web self-check scripts
-        run: |
-          set -euo pipefail
-          for script in web/scripts/check_*.mjs; do
-            echo "Running ${script}"
-            node "${script}"
-          done
+      - name: Run web tests
+        run: pnpm -C web test
+
+      - name: Run web hygiene check
+        run: node web/scripts/check_hygiene.mjs
