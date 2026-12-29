@@ -904,7 +904,29 @@ def test_build_to_training_writes_sharegpt_splits(
 ) -> None:
     """build --to-training 写 datasets/validated 三个分片与 tags（US-DISTILL-006）。"""
     monkeypatch.setenv(KEY_ENV, "sk-test-secret")
-    _install(monkeypatch, _queue([_teacher_payload()]))
+    topics = (
+        "订单如何申请退货",
+        "忘记登录密码怎么办",
+        "电子发票在哪里下载",
+        "配送延迟怎么申请补偿",
+        "会员积分多久过期",
+        "如何修改收货地址",
+        "支付失败扣款未到账",
+        "优惠券为什么无法叠加",
+        "企业采购如何对公转账",
+        "商品破损怎么理赔",
+        "如何注销账号并清理数据",
+        "人工客服工作时间是几点",
+    )
+    seeds = [{"id": f"s{index}", "input": topic} for index, topic in enumerate(topics)]
+    payloads = [
+        _teacher_payload(
+            content=f"最终答案 {index}",
+            reasoning=f"先这样想，再那样想（步骤 {index}）",
+        )
+        for index in range(12)
+    ]
+    _install(monkeypatch, _queue(payloads))
     project = _project(
         tmp_path,
         teacher=_teacher(),
@@ -912,7 +934,7 @@ def test_build_to_training_writes_sharegpt_splits(
             "enabled": True,
             "tasks": {"path": "distill/tasks/seeds.jsonl", "limit": 12},
         },
-        seeds=_seeds(12),
+        seeds=seeds,
     )
     distill.run(project, limit=12)
     result = distill.package_dataset(project, "v001", to_training=True)
@@ -920,7 +942,8 @@ def test_build_to_training_writes_sharegpt_splits(
     assert training["splits"] == {"train": 10, "valid": 1, "test": 1}
     validated = project / "datasets" / "validated"
     row = json.loads((validated / "train.jsonl").read_text(encoding="utf-8").splitlines()[0])
-    assert row["messages"][1]["content"].startswith("<think>先这样想，再那样想</think>")
+    assert row["messages"][1]["content"].startswith("<think>先这样想，再那样想（步骤 ")
+    assert "</think>\n最终答案 " in row["messages"][1]["content"]
     info = json.loads((validated / "dataset_info.json").read_text(encoding="utf-8"))
     assert info["train"]["tags"]["role_tag"] == "role"
     assert info["train"]["file_name"] == "train.jsonl"
@@ -996,12 +1019,27 @@ def test_run_closes_owned_client_and_keeps_injected_client_open(
     monkeypatch.setenv(KEY_ENV, "sk-close-check")
     closed: list[str] = []
 
+    from contextlib import nullcontext
+
     class _TrackingClient:
         def __init__(self, label: str) -> None:
             self.label = label
 
         def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any]) -> Any:
             return httpx.Response(200, json=_teacher_payload())
+
+        def stream(
+            self,
+            _method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json: dict[str, Any],
+            timeout: float,
+            follow_redirects: bool,
+        ) -> Any:
+            assert follow_redirects is False
+            return nullcontext(self.post(url, headers=headers, json=json))
 
         def close(self) -> None:
             closed.append(self.label)
@@ -2551,6 +2589,8 @@ def test_sleep_wakes_on_abort_and_execute_waits_for_inflight_before_close(
     in_second = threading.Event()
     release_second = threading.Event()
 
+    from contextlib import nullcontext
+
     class _SlowClient:
         def __init__(self) -> None:
             self._calls = 0
@@ -2567,6 +2607,19 @@ def test_sleep_wakes_on_abort_and_execute_waits_for_inflight_before_close(
             release_second.wait(timeout=0.3)
             events.append("worker_done")
             return httpx.Response(200, json=_teacher_payload())
+
+        def stream(
+            self,
+            _method: str,
+            url: str,
+            *,
+            headers: dict[str, str],
+            json: dict[str, Any],
+            timeout: float,
+            follow_redirects: bool,
+        ) -> Any:
+            assert follow_redirects is False
+            return nullcontext(self.post(url, headers=headers, json=json))
 
         def close(self) -> None:
             events.append("client_closed")
@@ -2819,3 +2872,150 @@ def test_request_headers_omits_empty_bearer_when_api_key_env_unset_or_blank(
     monkeypatch.setenv("UNSET_TEACHER_KEY", "sk-real-key")
     headers_set = distill._request_headers(ctx, None, use_teacher_auth=True)
     assert headers_set["Authorization"] == "Bearer sk-real-key"
+
+
+def test_post_json_rejects_oversized_content_length_and_chunked_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_post_json 流式限长：超限 Content-Length 与无头 chunked 流均立即拒收且不重试。"""
+    cap = 100 * 1024
+    monkeypatch.setattr(distill, "MAX_RESPONSE_BYTES", cap)
+    project = _project(tmp_path, teacher=_teacher(api_key_env=None))
+    cfg = distill.load_teacher(project)
+    prompt = distill._load_prompt(project)
+
+    class _BoomStream(httpx.SyncByteStream):
+        def __iter__(self) -> Any:
+            raise AssertionError("Content-Length 超限时绝不能读取响应体")
+
+    cl_calls = 0
+
+    def _cl_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal cl_calls
+        cl_calls += 1
+        return httpx.Response(
+            200,
+            headers={"Content-Length": str(cap + 1)},
+            stream=_BoomStream(),
+        )
+
+    cl_ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=prompt,
+        trace_path=project / "t.jsonl",
+        fixture=None,
+        client=httpx.Client(transport=httpx.MockTransport(_cl_handler)),
+    )
+    cl_outcome = distill._post_json(cl_ctx, {"ok": True})
+    assert cl_outcome.body is None
+    assert "超过大小上限" in (cl_outcome.error or "")
+    assert cl_calls == 1
+
+    chunks_read = 0
+
+    class _ChunkedStream(httpx.SyncByteStream):
+        def __iter__(self) -> Any:
+            nonlocal chunks_read
+            for _ in range(10):
+                chunks_read += 1
+                yield b"x" * (64 * 1024)
+
+    chunk_calls = 0
+
+    def _chunk_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal chunk_calls
+        chunk_calls += 1
+        return httpx.Response(200, stream=_ChunkedStream())
+
+    chunk_ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=prompt,
+        trace_path=project / "t.jsonl",
+        fixture=None,
+        client=httpx.Client(transport=httpx.MockTransport(_chunk_handler)),
+    )
+    chunk_outcome = distill._post_json(chunk_ctx, {"ok": True})
+    assert chunk_outcome.body is None
+    assert "超过大小上限" in (chunk_outcome.error or "")
+    assert chunk_calls == 1
+    assert chunks_read == 2
+
+
+def test_post_json_handles_gzip_response_and_preserves_retry_after(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """gzip 响应经 iter_bytes 解压后不再触发 DecodingError，且 Retry-After 等头完整保留。"""
+    import gzip
+
+    from ftflow.core import llm_client
+
+    project = _project(tmp_path, teacher=_teacher(api_key_env=None))
+    cfg = distill.load_teacher(project)
+    prompt = distill._load_prompt(project)
+    expected = _teacher_payload(content="gzip ok")
+    compressed_ok = gzip.compress(json.dumps(expected).encode("utf-8"))
+    compressed_429 = gzip.compress(json.dumps({"error": "rate limit"}).encode("utf-8"))
+    attempts = 0
+
+    def _gzip_handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(
+                429,
+                content=compressed_429,
+                headers={
+                    "Content-Type": "application/json",
+                    "Content-Encoding": "gzip",
+                    "Content-Length": str(len(compressed_429)),
+                    "Retry-After": "1",
+                    "X-Trace-Id": "t-429",
+                },
+            )
+        return httpx.Response(
+            200,
+            content=compressed_ok,
+            headers={
+                "Content-Type": "application/json",
+                "Content-Encoding": "gzip",
+                "Content-Length": str(len(compressed_ok)),
+                "X-Trace-Id": "t-200",
+            },
+        )
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(distill, "_sleep", lambda s: sleeps.append(s))
+
+    with httpx.Client(transport=httpx.MockTransport(_gzip_handler)) as client:
+        status, resp_headers, raw = llm_client.stream_post_response(
+            client,
+            llm_client.StreamPostSpec(
+                url="http://teacher.invalid/v1/chat/completions",
+                payload={"ok": True},
+                headers={"Content-Type": "application/json"},
+            ),
+        )
+        assert status == 429
+        lower_keys = {k.lower() for k in resp_headers}
+        assert "content-encoding" not in lower_keys
+        assert "content-length" not in lower_keys
+        assert {k.lower(): v for k, v in resp_headers.items()}["retry-after"] == "1"
+        assert {k.lower(): v for k, v in resp_headers.items()}["x-trace-id"] == "t-429"
+        assert json.loads(raw.decode("utf-8")) == {"error": "rate limit"}
+
+    attempts = 0
+    ctx = distill.RunContext(
+        project_dir=project,
+        cfg=cfg,
+        prompt=prompt,
+        trace_path=project / "t.jsonl",
+        fixture=None,
+        client=httpx.Client(transport=httpx.MockTransport(_gzip_handler)),
+    )
+    outcome = distill._post_json(ctx, {"ok": True})
+    assert outcome.error is None
+    assert outcome.body == expected
+    assert sleeps == [1.0]
+    assert attempts == 2

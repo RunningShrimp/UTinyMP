@@ -1,7 +1,9 @@
 """评测集与训练集的重叠审计（R2：发布前必跑，重叠即阻断）。
 
-两层：prompt 归一化后完全相同；字符 8-gram Jaccard ≥ 0.8 视为近重复。
-纯文本比对，不加载模型，毫秒级。退出码由调用方决定（重叠 11）。
+三层：
+- prompt 归一化后完全相同或字符 8-gram Jaccard ≥ 0.8（短中文文本退回 2-gram Jaccard ≥ 0.75）；
+- assistant 回答归一化后长度 ≥ 24 字符且跨分片完全一致（`kind="answer_exact"`）。
+纯文本比对，不加载模型，毫秒级。退出码由调用方决定（重叠 EXIT_LEAK=11）。
 
 审计必须「查不到就说查不到」：分片缺失、为空、解析失败都判为无法核查，
 ok=False 并写明原因。没准备好数据时说「没有重叠」等于给发布开了后门。
@@ -10,14 +12,23 @@ ok=False 并写明原因。没准备好数据时说「没有重叠」等于给�
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ftflow.core import paths
+from ftflow.core.errors import EXIT_LEAK, EXIT_OK, EXIT_PARSE
+
 SHINGLE = 8
 THRESHOLD = 0.8
+SHORT_CJK_SHINGLE = 2
+SHORT_CJK_THRESHOLD = 0.75
+SHORT_CJK_MAX_LEN = 12
+FLOAT_EPS = 1e-12
+ANSWER_MIN_CHARS = 24
 MAX_OVERLAPS = 50
 SPLITS = ("train", "valid", "test")
 SPLIT_PAIRS = (("train", "test"), ("valid", "test"), ("train", "valid"))
@@ -26,8 +37,11 @@ VALIDATED_DIR = "datasets/validated"
 WHITESPACE = re.compile(r"\s+")
 ZERO_WIDTH = re.compile(r"[\u200b\u200c\u200d\ufeff]")
 PUNCT = re.compile(r"[^\w\s]", re.UNICODE)
+CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 PROMPT_FIELDS = ("prompt", "question", "问题", "提问", "用户输入")
+ANSWER_FIELDS = ("response", "answer", "回答")
 SHAREGPT_USER_ROLES = ("human", "user")
+SHAREGPT_ASSISTANT_ROLES = ("gpt", "assistant")
 
 
 def _messages(row: dict[str, Any]) -> list[dict[str, Any]]:
@@ -77,6 +91,41 @@ def prompt_of(row: dict[str, Any]) -> str:
     return ""
 
 
+def answer_of(row: dict[str, Any]) -> str:
+    """提取一条样本的 assistant 回答，兼容 messages / ShareGPT / Alpaca / 常见中英文字段。"""
+    messages = _messages(row)
+    if messages:
+        parts = [
+            _non_empty_text(message.get("content"))
+            for message in messages
+            if isinstance(message, dict) and message.get("role") == "assistant"
+        ]
+        joined = "\n".join(part for part in parts if part)
+        if joined:
+            return joined
+
+    conversations = row.get("conversations")
+    if isinstance(conversations, list):
+        parts = [
+            _non_empty_text(turn.get("value"))
+            for turn in conversations
+            if isinstance(turn, dict) and turn.get("from") in SHAREGPT_ASSISTANT_ROLES
+        ]
+        joined = "\n".join(part for part in parts if part)
+        if joined:
+            return joined
+
+    output = _non_empty_text(row.get("output"))
+    if output:
+        return output
+
+    for field in ANSWER_FIELDS:
+        text = _non_empty_text(row.get(field))
+        if text:
+            return text
+    return ""
+
+
 def _normalize(text: str) -> str:
     """NFKC + 零宽字符剥离 + 大小写与空白归一：防全角/零宽字符绕过。"""
     cleaned = ZERO_WIDTH.sub("", unicodedata.normalize("NFKC", text))
@@ -86,6 +135,17 @@ def _normalize(text: str) -> str:
 def shingles(text: str) -> set[str]:
     """字符 8-gram 集合（供审计与蒸馏共用单一事实源）。"""
     return {text[i : i + SHINGLE] for i in range(max(0, len(text) - SHINGLE + 1))}
+
+
+def _bigrams(text: str) -> frozenset[str]:
+    """短中文文本的字符 2-gram 集合（仅限含 CJK 且长度可控的文本）。"""
+    if len(text) < SHORT_CJK_SHINGLE or len(text) > SHORT_CJK_MAX_LEN:
+        return frozenset()
+    if CJK_CHAR.search(text) is None:
+        return frozenset()
+    return frozenset(
+        text[i : i + SHORT_CJK_SHINGLE] for i in range(len(text) - SHORT_CJK_SHINGLE + 1)
+    )
 
 
 def jaccard(left: frozenset[str], right: frozenset[str]) -> float:
@@ -99,11 +159,11 @@ _shingles = shingles
 _jaccard = jaccard
 
 
-def _length_compatible(left_len: int, right_len: int) -> bool:
-    """Jaccard >= THRESHOLD 的必要条件：min(|A|, |B|) / max(|A|, |B|) >= THRESHOLD。"""
+def _length_compatible(left_len: int, right_len: int, threshold: float = THRESHOLD) -> bool:
+    """Jaccard >= threshold 的必要条件：min(|A|, |B|) / max(|A|, |B|) >= threshold。"""
     if left_len == 0 or right_len == 0:
         return False
-    return min(left_len, right_len) / max(left_len, right_len) >= THRESHOLD
+    return min(left_len, right_len) / max(left_len, right_len) >= threshold
 
 
 @dataclass(frozen=True)
@@ -118,6 +178,7 @@ class Prompt:
     variants: tuple[tuple[str, frozenset[str]], ...]
     tokens: frozenset[str]
     short: bool
+    bigrams: frozenset[str] = frozenset()
 
 
 def _variants(text: str) -> tuple[tuple[str, frozenset[str]], ...]:
@@ -135,12 +196,14 @@ def build_prompt(row: dict[str, Any]) -> Prompt:
     """将单条样本提取并归一为 Prompt 结构（供审计与数据工作台复用）。"""
     text = prompt_of(row)
     variants = _variants(text)
-    tokens = frozenset(variants[0][0].split()) if variants else frozenset()
+    primary = variants[0][0] if variants else ""
+    tokens = frozenset(primary.split()) if primary else frozenset()
     return Prompt(
         norm=_normalize(text),
         variants=variants,
         tokens=tokens,
-        short=bool(variants) and len(variants[0][0]) < SHINGLE,
+        short=bool(variants) and len(primary) < SHINGLE,
+        bigrams=_bigrams(primary) if primary else frozenset(),
     )
 
 
@@ -158,7 +221,18 @@ def compare_prompts(left: Prompt, right: Prompt) -> tuple[str, float] | None:
     if (left.short or right.short) and _length_compatible(len(left.tokens), len(right.tokens)):
         # 短于一个 shingle 时字符集是空的，退回词集合比较，别把整段跳过
         best = max(best, _jaccard(left.tokens, right.tokens))
-    if best < THRESHOLD:
+    matched = best >= THRESHOLD
+    if (
+        (left.short or right.short)
+        and left.bigrams
+        and right.bigrams
+        and _length_compatible(len(left.bigrams), len(right.bigrams), SHORT_CJK_THRESHOLD)
+    ):
+        cjk_score = _jaccard(left.bigrams, right.bigrams)
+        if cjk_score >= SHORT_CJK_THRESHOLD:
+            best = max(best, cjk_score)
+            matched = True
+    if not matched:
         return None
     return "near", round(best, 3)
 
@@ -167,8 +241,29 @@ _prompt = build_prompt
 _compare = compare_prompts
 
 
+def _prefix_candidates(
+    table: dict[str, list[int]],
+    keys: set[str] | frozenset[str],
+    threshold: float,
+) -> set[int]:
+    """鸽巢原理精确前缀过滤：保证不漏任何 Jaccard >= threshold 的候选（零假阴性）。"""
+    size = len(keys)
+    if size == 0:
+        return set()
+    need = math.ceil(size * threshold - FLOAT_EPS)
+    keep = size - need + 1
+    if keep <= 0:
+        return set()
+    # 缺失键以空列表（长度 0）参与排序并计入允许失配预算 keep - 1。
+    ranked = sorted((table.get(key) or () for key in keys), key=len)
+    out: set[int] = set()
+    for hits in ranked[:keep]:
+        out.update(hits)
+    return out
+
+
 class _PromptIndex:
-    """右侧分片的索引：O(1) 精确匹配 + shingle 倒排 + 短文本词集兜底。"""
+    """右侧分片的索引：O(1) 精确匹配 + 精确前缀过滤 shingle 倒排 + 短文本词集/CJK 2-gram 兜底。"""
 
     def __init__(self, prompts: list[Prompt]) -> None:
         self.prompts = prompts
@@ -179,23 +274,46 @@ class _PromptIndex:
         self.shingles: dict[str, list[int]] = {}
         self.tokens: dict[str, list[int]] = {}
         self.short_tokens: dict[str, list[int]] = {}
+        self.bigrams: dict[str, list[int]] = {}
+        self.short_bigrams: dict[str, list[int]] = {}
         for index, prompt in enumerate(prompts):
             if not prompt.norm:
                 continue
-            self.exact.setdefault(prompt.norm, index)
-            self._exact_all.setdefault(prompt.norm, []).append(index)
-            seen_shingles: set[str] = set()
-            for text, shingles in prompt.variants:
-                self.variant_exact.setdefault(text, index)
-                self._variant_exact_all.setdefault(text, []).append(index)
-                for shingle in shingles:
-                    if shingle not in seen_shingles:
-                        seen_shingles.add(shingle)
-                        self.shingles.setdefault(shingle, []).append(index)
-            for token in prompt.tokens:
-                self.tokens.setdefault(token, []).append(index)
-                if prompt.short:
-                    self.short_tokens.setdefault(token, []).append(index)
+            self._index_one(index, prompt)
+
+    def _index_one(self, index: int, prompt: Prompt) -> None:
+        self.exact.setdefault(prompt.norm, index)
+        self._exact_all.setdefault(prompt.norm, []).append(index)
+        seen_shingles: set[str] = set()
+        for text, item_shingles in prompt.variants:
+            self.variant_exact.setdefault(text, index)
+            self._variant_exact_all.setdefault(text, []).append(index)
+            for shingle in item_shingles:
+                if shingle not in seen_shingles:
+                    seen_shingles.add(shingle)
+                    self.shingles.setdefault(shingle, []).append(index)
+        for token in prompt.tokens:
+            self.tokens.setdefault(token, []).append(index)
+            if prompt.short:
+                self.short_tokens.setdefault(token, []).append(index)
+        for bigram in prompt.bigrams:
+            self.bigrams.setdefault(bigram, []).append(index)
+            if prompt.short:
+                self.short_bigrams.setdefault(bigram, []).append(index)
+
+    def _candidates(self, left: Prompt) -> set[int]:
+        candidates: set[int] = set()
+        # 按每种标点归一变体分别做精确前缀过滤，防止某一变体的罕见项掩盖另一变体的命中。
+        for _, item_shingles in left.variants:
+            if item_shingles:
+                candidates.update(_prefix_candidates(self.shingles, item_shingles, THRESHOLD))
+        token_table = self.tokens if left.short else self.short_tokens
+        if token_table and left.tokens:
+            candidates.update(_prefix_candidates(token_table, left.tokens, THRESHOLD))
+        bigram_table = self.bigrams if left.short else self.short_bigrams
+        if bigram_table and left.bigrams:
+            candidates.update(_prefix_candidates(bigram_table, left.bigrams, SHORT_CJK_THRESHOLD))
+        return candidates
 
     def match(self, left: Prompt) -> tuple[int, str, float] | None:
         if not left.norm:
@@ -207,19 +325,7 @@ class _PromptIndex:
             variant_index = self.variant_exact.get(text)
             if variant_index is not None:
                 return variant_index, "near", 1.0
-        candidates: set[int] = set()
-        for _, shingles in left.variants:
-            for shingle in shingles:
-                hits = self.shingles.get(shingle)
-                if hits:
-                    candidates.update(hits)
-        token_table = self.tokens if left.short else self.short_tokens
-        if token_table:
-            for token in left.tokens:
-                hits = token_table.get(token)
-                if hits:
-                    candidates.update(hits)
-        for index in sorted(candidates):
+        for index in sorted(self._candidates(left)):
             found = _compare(left, self.prompts[index])
             if found is not None:
                 return index, found[0], found[1]
@@ -230,20 +336,11 @@ class _PromptIndex:
         if not left.norm:
             return []
         candidates: set[int] = set(self._exact_all.get(left.norm) or ())
-        for text, shingles in left.variants:
+        for text, _ in left.variants:
             variant_hits = self._variant_exact_all.get(text)
             if variant_hits:
                 candidates.update(variant_hits)
-            for shingle in shingles:
-                shingle_hits = self.shingles.get(shingle)
-                if shingle_hits:
-                    candidates.update(shingle_hits)
-        token_table = self.tokens if left.short else self.short_tokens
-        if token_table:
-            for token in left.tokens:
-                token_hits = token_table.get(token)
-                if token_hits:
-                    candidates.update(token_hits)
+        candidates.update(self._candidates(left))
         if exclude_index is not None:
             candidates.discard(exclude_index)
         return [
@@ -308,12 +405,41 @@ def _unextractable_reasons(splits: dict[str, list[dict[str, Any]]]) -> list[str]
     return reasons
 
 
+def _answer_index(answers: list[str]) -> dict[str, int]:
+    """构建长回答（≥24 字符）精确索引。"""
+    index: dict[str, int] = {}
+    for row_idx, ans in enumerate(answers):
+        if len(ans) >= ANSWER_MIN_CHARS:
+            index.setdefault(ans, row_idx)
+    return index
+
+
+def _match_pair_row(
+    left_prompt: Prompt,
+    left_answer: str,
+    prompt_index: PromptIndex,
+    right_answers: dict[str, int],
+) -> tuple[int, str, float] | None:
+    found = prompt_index.match(left_prompt)
+    if found is not None:
+        return found
+    if len(left_answer) >= ANSWER_MIN_CHARS:
+        other_idx = right_answers.get(left_answer)
+        if other_idx is not None:
+            return other_idx, "answer_exact", 1.0
+    return None
+
+
 def _collect_overlaps(
     splits: dict[str, list[dict[str, Any]]], *, max_items: int | None
 ) -> list[dict[str, Any]]:
     """两两分片重叠：(train, test)、(valid, test)、(train, valid)；max_items=None 不截断。"""
     prompts_by_split = {name: [build_prompt(row) for row in splits[name]] for name in SPLITS}
+    answers_by_split = {
+        name: [_normalize(answer_of(row)) for row in splits[name]] for name in SPLITS
+    }
     indices: dict[str, PromptIndex] = {}
+    answer_indices: dict[str, dict[str, int]] = {}
     overlaps: list[dict[str, Any]] = []
     for left_name, right_name in SPLIT_PAIRS:
         if max_items is not None and len(overlaps) >= max_items:
@@ -321,12 +447,13 @@ def _collect_overlaps(
         right_prompts = prompts_by_split[right_name]
         if not right_prompts:
             continue
-        index = indices.get(right_name)
-        if index is None:
-            index = PromptIndex(right_prompts)
-            indices[right_name] = index
+        index = indices.setdefault(right_name, PromptIndex(right_prompts))
+        ans_index = answer_indices.setdefault(
+            right_name, _answer_index(answers_by_split[right_name])
+        )
+        left_answers = answers_by_split[left_name]
         for row_index, prompt in enumerate(prompts_by_split[left_name]):
-            found = index.match(prompt)
+            found = _match_pair_row(prompt, left_answers[row_index], index, ans_index)
             if found is None:
                 continue
             other_index, kind, score = found
@@ -358,12 +485,12 @@ def find_all_overlaps(splits: dict[str, list[dict[str, Any]]]) -> list[dict[str,
 def _exit_code(
     overlaps: list[dict[str, Any]], blocking: list[str], parse_errors: list[dict[str, Any]]
 ) -> int:
-    """建议退出码：解析失败是 3，重叠或无法核查是 11，通过是 0。"""
+    """建议退出码：解析失败是 EXIT_PARSE，重叠或无法核查是 EXIT_LEAK，通过是 EXIT_OK。"""
     if parse_errors:
-        return 3
+        return EXIT_PARSE
     if overlaps or blocking:
-        return 11
-    return 0
+        return EXIT_LEAK
+    return EXIT_OK
 
 
 def _message(
@@ -395,10 +522,10 @@ def audit_overlaps(project_dir: Path, *, require_splits: bool = True) -> dict[st
     empty: list[str] = []
     parse_errors: list[dict[str, Any]] = []
     for name in SPLITS:
-        path = validated / f"{name}.jsonl"
-        rows, errors = _read(path)
+        safe_path = paths.assert_no_symlink_chain(validated / f"{name}.jsonl", project_dir)
+        rows, errors = _read(safe_path)
         splits[name] = rows
-        if not path.is_file():
+        if not safe_path.is_file():
             missing.append(name)
         elif not rows:
             empty.append(name)

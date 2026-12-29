@@ -8,6 +8,7 @@ import io
 import json
 import socket
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs
@@ -17,7 +18,7 @@ import openpyxl
 import pytest
 
 from ftflow.agent import dataset_hub
-from ftflow.core import model_pull, settings
+from ftflow.core import model_pull, settings, xlsx_guard
 from ftflow.core.errors import EXIT_CONFIG, EXIT_SOURCE, FtwError
 from ftflow.core.workspace import init_workspace
 
@@ -73,33 +74,18 @@ def test_dataset_hub_has_no_search_or_collect_imports() -> None:
     assert not (imported & forbidden), f"forbidden imports found: {imported & forbidden}"
 
 
-def test_list_adapters_and_planned_slots(tmp_path: Path) -> None:
+def test_list_adapters_only_registered_sources() -> None:
     adapters = dataset_hub.list_adapters()
     ids = [item["id"] for item in adapters]
-    assert ids == ["modelscope", "hf", "opendatalab", "kaggle"]
+    assert ids == ["modelscope", "hf"]
     by_id = {item["id"]: item for item in adapters}
     assert by_id["modelscope"]["available"] is True
     assert by_id["hf"]["available"] is True
-    assert by_id["opendatalab"]["available"] is False
-    assert by_id["opendatalab"]["requires_token"] is True
-    assert by_id["kaggle"]["available"] is False
-    assert by_id["kaggle"]["requires_token"] is True
 
-    for slot_id in ("opendatalab", "kaggle"):
-        slot = dataset_hub.get_adapter(slot_id)
-        with pytest.raises(FtwError) as err1:
-            slot.search("q", dataset_hub.HubSearchOptions())
-        assert err1.value.code == EXIT_CONFIG
-        with pytest.raises(FtwError) as err2:
-            slot.preview("org/ds", dataset_hub.HubPreviewOptions())
-        assert err2.value.code == EXIT_CONFIG
-        with pytest.raises(FtwError) as err3:
-            slot.download("org/ds", tmp_path / slot_id, dataset_hub.HubDownloadOptions())
-        assert err3.value.code == EXIT_CONFIG
-
-    with pytest.raises(FtwError) as unknown_err:
-        dataset_hub.get_adapter("huggingface")
-    assert unknown_err.value.code == EXIT_CONFIG
+    for unknown_id in ("opendatalab", "kaggle", "huggingface"):
+        with pytest.raises(FtwError) as unknown_err:
+            dataset_hub.get_adapter(unknown_id)
+        assert unknown_err.value.code == EXIT_CONFIG
 
 
 # --- 归一化与复合 SPDX LICENSE_DENY --------------------------------------------
@@ -832,13 +818,13 @@ def test_xlsx_preview_enforces_member_count_and_declared_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     valid = _xlsx_bytes([["q"], ["1"]])
-    monkeypatch.setattr(dataset_hub, "XLSX_MAX_MEMBERS", 1)
+    base_limits = dataset_hub.HUB_XLSX_LIMITS
+    monkeypatch.setattr(dataset_hub, "HUB_XLSX_LIMITS", replace(base_limits, max_members=1))
     with pytest.raises(FtwError) as err:
         dataset_hub._parse_xlsx_preview(valid, limit=20)
     assert err.value.code == EXIT_SOURCE
 
-    monkeypatch.setattr(dataset_hub, "XLSX_MAX_MEMBERS", 256)
-    monkeypatch.setattr(dataset_hub, "XLSX_MAX_MEMBER_BYTES", 10)
+    monkeypatch.setattr(dataset_hub, "HUB_XLSX_LIMITS", replace(base_limits, max_member_bytes=10))
     with pytest.raises(FtwError) as err2:
         dataset_hub._parse_xlsx_preview(valid, limit=20)
     assert err2.value.code == EXIT_SOURCE
@@ -1286,7 +1272,7 @@ def test_xlsx_rejects_midstream_dtd_and_chunk_boundary_utf16(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     base = _xlsx_bytes([["q"], ["1"]])
-    monkeypatch.setattr(dataset_hub, "CHUNK_BYTES", 32)
+    monkeypatch.setattr(xlsx_guard, "READ_CHUNK_BYTES", 32)
     payloads = [
         _TINY_PNG + b'<!DOCTYPE x [<!ENTITY a "late">]>',
         _TINY_PNG + b" " * 19 + "<!DOCTYPE x>".encode("utf-16-le"),
@@ -1383,15 +1369,19 @@ def test_xlsx_rejects_malformed_rels_and_ucs_ebcdic_and_prechecks_total(
         assert err.value.code == EXIT_SOURCE
 
     called = 0
-    real_stream = dataset_hub._stream_validate_xlsx_member
+    real_stream = xlsx_guard._stream_validate_member
 
     def spy_stream(*args: Any, **kwargs: Any) -> Any:
         nonlocal called
         called += 1
         return real_stream(*args, **kwargs)
 
-    monkeypatch.setattr(dataset_hub, "_stream_validate_xlsx_member", spy_stream)
-    monkeypatch.setattr(dataset_hub, "XLSX_MAX_UNCOMPRESSED_BYTES", 200)
+    monkeypatch.setattr(xlsx_guard, "_stream_validate_member", spy_stream)
+    monkeypatch.setattr(
+        dataset_hub,
+        "HUB_XLSX_LIMITS",
+        replace(dataset_hub.HUB_XLSX_LIMITS, max_uncompressed_bytes=200),
+    )
     with pytest.raises(FtwError) as total_err:
         dataset_hub._parse_xlsx_preview(base, limit=20)
     assert total_err.value.code == EXIT_SOURCE
@@ -1456,3 +1446,37 @@ def test_xlsx_external_target_allows_normal_https_doc() -> None:
     assert parsed.columns == ["q", "a"]
     assert parsed.rows == [{"q": "1", "a": "2"}]
     assert parsed.truncated is False
+
+
+def test_xlsx_rejects_externallinkpath_and_oversized_cell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = _xlsx_bytes([["q", "a"], ["12345", "2"]])
+    ext_rels = (
+        f'<Relationships xmlns="{_SHEET_RELS_NS}">'
+        f'<Relationship Id="rId1" Type="{_DOC_REL_TYPE}/externalLinkPath" '
+        'TargetMode="External" Target="https://example.com/other.xlsx"/></Relationships>'
+    ).encode()
+    with pytest.raises(FtwError) as rel_err:
+        dataset_hub._parse_xlsx_preview(
+            _patch_xlsx_entries(base, {"xl/worksheets/_rels/sheet1.xml.rels": ext_rels}), limit=20
+        )
+    assert rel_err.value.code == EXIT_SOURCE
+
+    monkeypatch.setattr(
+        dataset_hub,
+        "HUB_XLSX_LIMITS",
+        replace(dataset_hub.HUB_XLSX_LIMITS, max_cell_bytes=4),
+    )
+    with pytest.raises(FtwError) as cell_err:
+        dataset_hub._parse_xlsx_preview(base, limit=20)
+    assert cell_err.value.code == EXIT_SOURCE
+
+    with pytest.raises(FtwError) as raw_bytes_err:
+        dataset_hub._guarded_cell(b"12345")
+    assert raw_bytes_err.value.code == EXIT_SOURCE
+
+    # 2 个非法 UTF-8 字节解码为 2 个 U+FFFD（6 UTF-8 字节 > 4）须被二次校验拦截。
+    with pytest.raises(FtwError) as expand_err:
+        dataset_hub._guarded_cell(b"\xff\xff")
+    assert expand_err.value.code == EXIT_SOURCE

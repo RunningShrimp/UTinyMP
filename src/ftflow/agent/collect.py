@@ -41,6 +41,7 @@ from ftflow.agent import dataset_hub
 from ftflow.agent.dataset_hub import HubDownloadOptions, is_denied_license
 from ftflow.core import edits, models, paths, settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_SOURCE, FtwError
+from ftflow.core.fs import sha256_file
 from ftflow.core.importer import write_sources_lock
 from ftflow.core.paths import WORKSPACE_CACHE_DIR
 from ftflow.core.workspace import agent_audit_path, workspace_root
@@ -111,11 +112,7 @@ def _now() -> str:
 
 def _sha256_file(path: Path) -> str:
     """文件摘要：登记与审计要能证明是哪一版内容。"""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(CHUNK_BYTES), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return sha256_file(path, chunk_size=CHUNK_BYTES)
 
 
 def _human_bytes(size: int) -> str:
@@ -1008,6 +1005,8 @@ def _download_limit(approve: bool, max_bytes: int | None, approval_limit: int) -
                 hint="缩小 max_bytes 或分批下载数据集",
             )
         return explicit
+    # 现有调用契约（含单测 max_bytes=1, approve=True）把 <=2 GiB 视为审批前阈值，
+    # 批准后统一提升到默认 50 GiB。
     return APPROVED_SIZE_LIMIT_BYTES
 
 
