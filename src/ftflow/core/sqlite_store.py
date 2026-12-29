@@ -17,7 +17,7 @@ from ftflow.core.errors import EXIT_CONFIG, FtwError
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 MAX_CURSOR_CHARS = 4096
 
-_DbStamp = tuple[Path, int, int]
+_DbStamp = tuple[Path, int, int, int]
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_DBS: set[_DbStamp] = set()
 
@@ -36,12 +36,17 @@ def _discard_path(resolved: Path) -> None:
         _INITIALIZED_DBS.discard(stamp)
 
 
-def _file_stamp(db_path: Path, resolved: Path) -> _DbStamp | None:
+def _schema_version(conn: sqlite3.Connection) -> int:
+    row = conn.execute("PRAGMA schema_version").fetchone()
+    return int(row[0]) if row is not None else 0
+
+
+def _db_stamp(conn: sqlite3.Connection, db_path: Path, resolved: Path) -> _DbStamp | None:
     try:
         st = db_path.stat()
     except OSError:
         return None
-    return (resolved, st.st_dev, st.st_ino)
+    return (resolved, st.st_dev, st.st_ino, _schema_version(conn))
 
 
 def _configure_connection(conn: sqlite3.Connection, timeout_ms: int) -> None:
@@ -58,7 +63,7 @@ def _ensure_initialized(
     init_fn: Callable[[sqlite3.Connection], None],
 ) -> None:
     with _INIT_LOCK:
-        stamp = _file_stamp(db_path, resolved)
+        stamp = _db_stamp(conn, db_path, resolved)
         if stamp is not None and stamp in _INITIALIZED_DBS:
             return
         _discard_path(resolved)
@@ -72,7 +77,7 @@ def _ensure_initialized(
                 with suppress(sqlite3.Error):
                     conn.execute("ROLLBACK")
             raise
-        final_stamp = _file_stamp(db_path, resolved)
+        final_stamp = _db_stamp(conn, db_path, resolved)
         if final_stamp is not None:
             _INITIALIZED_DBS.add(final_stamp)
 
@@ -83,7 +88,7 @@ def connect(
     init_fn: Callable[[sqlite3.Connection], None],
     busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
 ) -> sqlite3.Connection:
-    """打开并配置 SQLite 连接；按 (resolved_path, st_dev, st_ino) 自动重初始化。"""
+    """打开并配置 SQLite 连接；按 (resolved_path, st_dev, st_ino, schema_version) 自动重初始化。"""
     timeout_ms = _validate_busy_timeout(busy_timeout_ms)
     resolved = db_path.resolve()
     if not db_path.is_file():

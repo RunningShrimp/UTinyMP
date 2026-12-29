@@ -354,8 +354,13 @@ def _validate_content_types_xml(data: bytes, limits: XlsxLimits) -> None:
         raise _fail(f"xlsx [Content_Types].xml 解析失败：{exc}", limits) from exc
     for elem in ct_root.iter():
         tag = elem.tag.rsplit("}", 1)[-1].casefold()
-        content_type = (elem.attrib.get("ContentType") or "").casefold()
-        if "xml" not in content_type:
+        content_type = elem.attrib.get("ContentType") or ""
+        media = content_type.split(";", 1)[0].strip().casefold()
+        if not (
+            media.endswith("+xml")
+            or media in ("application/xml", "text/xml")
+            or media.startswith(("application/xml-", "text/xml-"))
+        ):
             continue
         if tag == "override":
             part = (elem.attrib.get("PartName") or "").strip()

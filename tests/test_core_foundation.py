@@ -272,6 +272,8 @@ def test_platform_ops_locking_and_process_group(
 
 
 def test_ports_protocols_and_lazy_wirer() -> None:
+    import ftflow
+
     assert isinstance(llamafactory, ports.EngineAdapter)
     assert isinstance(container, ports.ContainerRuntime)
 
@@ -302,6 +304,10 @@ def test_ports_protocols_and_lazy_wirer() -> None:
         assert none_err.value.code == EXIT_CONFIG
     finally:
         ports.reset_ports(clear_wirer=True)
+        ftflow._register_default_wirer()
+
+    assert ports._default_wirer is not None
+    assert ports.get_engine_adapter() is llamafactory
 
 
 # --- sqlite_store.py ----------------------------------------------------------
@@ -386,6 +392,68 @@ def test_sqlite_store_inode_reinit_foreign_keys_and_cursor(tmp_path: Path) -> No
         with pytest.raises(FtwError) as cur_err:
             sqlite_store.decode_cursor(bad_token)
         assert cur_err.value.code == EXIT_CONFIG
+
+
+def test_sqlite_store_reinits_on_schema_change_and_reused_inode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "state" / "reuse.db"
+    calls = 0
+
+    def init_schema(conn: sqlite3.Connection) -> None:
+        nonlocal calls
+        calls += 1
+        conn.execute("CREATE TABLE IF NOT EXISTS items (id INTEGER PRIMARY KEY)")
+
+    conn = sqlite_store.connect(db_path, init_fn=init_schema)
+    conn.close()
+    assert calls == 1
+
+    # 正常重连命中缓存，不重复执行 init_fn。
+    with sqlite_store.transaction(db_path, init_fn=init_schema) as tx:
+        tx.execute("INSERT INTO items (id) VALUES (1)")
+    assert calls == 1
+
+    # 外部 DDL 删表会递增 schema_version，必须触发重新初始化。
+    ext = sqlite3.connect(db_path)
+    ext.execute("DROP TABLE items")
+    ext.commit()
+    ext.close()
+    reopened = sqlite_store.connect(db_path, init_fn=init_schema)
+    try:
+        assert calls == 2
+        assert reopened.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
+    finally:
+        reopened.close()
+
+    # 模拟 tmpfs 删除重建时复用相同 (st_dev, st_ino)：仍须靠 schema_version 触发 init_fn。
+    fixed_stat = db_path.stat()
+    real_stat = Path.stat
+
+    def same_inode_stat(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == db_path:
+            return fixed_stat
+        return real_stat(self, follow_symlinks=follow_symlinks)
+
+    wiped = tmp_path / "state" / "wiped.db"
+    wiped_conn = sqlite3.connect(wiped)
+    wiped_conn.execute("PRAGMA user_version = 1")
+    wiped_conn.commit()
+    wiped_conn.close()
+    os.replace(wiped, db_path)
+    monkeypatch.setattr(Path, "stat", same_inode_stat)
+
+    rebuilt = sqlite_store.connect(db_path, init_fn=init_schema)
+    try:
+        assert calls == 3
+        assert rebuilt.execute("SELECT COUNT(*) FROM items").fetchone()[0] == 0
+    finally:
+        rebuilt.close()
+
+    # 恢复后再次正常连接仍命中缓存。
+    again = sqlite_store.connect(db_path, init_fn=init_schema)
+    again.close()
+    assert calls == 3
 
 
 # --- llm_client.py ------------------------------------------------------------
@@ -677,3 +745,48 @@ def test_xlsx_guard_rejects_attack_vectors(tmp_path: Path) -> None:
     with pytest.raises(FtwError) as missing_err:
         xlsx_guard.validate_xlsx_archive(tmp_path / "does_not_exist.xlsx")
     assert missing_err.value.code == EXIT_PARSE
+
+
+def test_xlsx_guard_content_type_media_matching() -> None:
+    printer_ct = _CONTENT_TYPES_XML.replace(
+        b"</Types>",
+        (
+            b'<Override PartName="/xl/printerSettings/printerSettings1.bin" '
+            b'ContentType="application/vnd.openxmlformats-officedocument.'
+            b'spreadsheetml.printerSettings"/></Types>'
+        ),
+    )
+    printer_rels = _WORKBOOK_RELS_XML.replace(
+        b"</Relationships>",
+        (
+            b'<Relationship Id="rId2" Type="' + _DOC_RELS + b'/printerSettings" '
+            b'Target="printerSettings/printerSettings1.bin"/></Relationships>'
+        ),
+    )
+    benign = _build_xlsx_bytes(
+        {
+            "[Content_Types].xml": printer_ct,
+            "xl/_rels/workbook.xml.rels": printer_rels,
+            "xl/printerSettings/printerSettings1.bin": b"HP LaserJet\x00\x01\x02",
+        }
+    )
+    xlsx_guard.validate_xlsx_bytes(benign)
+
+    for media_type in (
+        b"application/xml",
+        b"text/xml; charset=utf-8",
+        b"application/vnd.custom+xml",
+        b"application/xml-external-parsed-entity",
+    ):
+        smuggled_ct = _CONTENT_TYPES_XML.replace(
+            b"</Types>",
+            (
+                b'<Override PartName="/xl/media/x.bin" ContentType="'
+                + media_type
+                + b'"/></Types>'
+            ),
+        )
+        with pytest.raises(FtwError) as err:
+            xlsx_guard.validate_xlsx_bytes(_build_xlsx_bytes({"[Content_Types].xml": smuggled_ct}))
+        assert err.value.code == EXIT_PARSE, f"failed to reject {media_type!r}"
+
