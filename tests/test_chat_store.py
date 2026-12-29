@@ -806,3 +806,76 @@ def test_list_conversations_keyset_cursor_both_directions_and_invalid(workspace:
             chat.list_conversations(root, cursor=bad_cursor)
         assert exc.value.code == EXIT_CONFIG
 
+
+def test_expire_approvals_bumps_updated_at(workspace: Path) -> None:
+    """expire_approvals 仅推进受影响会话的 updated_at，不改会话状态。"""
+    root = workspace
+    affected, _ = chat.create(root, "过期审批", "首条消息")
+    untouched, _ = chat.create(root, "未受影响", "首条消息")
+    past = (datetime.now(UTC) - timedelta(minutes=5)).isoformat(timespec="seconds")
+    for name in ("demo", "demo-2"):
+        chat.create_approval(
+            root,
+            affected.id,
+            ApprovalKind.DEPLOY.value,
+            {"project": name, "target": "local"},
+            summary=f"即将过期 {name}",
+            expires_at=past,
+        )
+    chat.create_approval(
+        root,
+        untouched.id,
+        ApprovalKind.DEPLOY.value,
+        {"project": "demo-3", "target": "local"},
+        summary="未过期",
+        expires_at=_future_iso(30),
+    )
+
+    conn = chat.connect(root)
+    try:
+        conn.execute(
+            "UPDATE conversations SET updated_at = '2026-01-01T00:00:00+00:00' WHERE id IN (?, ?)",
+            (affected.id, untouched.id),
+        )
+    finally:
+        conn.close()
+
+    assert chat.expire_approvals(root) == 2
+    affected_after = chat.get_conversation(root, affected.id)
+    assert affected_after.updated_at != "2026-01-01T00:00:00+00:00"
+    assert affected_after.state == "drafting"
+    assert chat.get_conversation(root, untouched.id).updated_at == "2026-01-01T00:00:00+00:00"
+
+
+def test_on_job_terminal_bumps_updated_at(workspace: Path) -> None:
+    """on_job_terminal 首次写入 stage 消息时推进 updated_at；幂等重放不改 updated_at。"""
+    root = workspace
+    terminal, _ = chat.create(root, "终态回填", "首条消息")
+    _walk(root, terminal.id, "running")
+    job_id = "job-20261228-120000-aa01"
+    chat.set_job(root, terminal.id, job_id)
+
+    conn = chat.connect(root)
+    try:
+        conn.execute(
+            "UPDATE conversations SET updated_at = '2026-01-02T00:00:00+00:00' WHERE id = ?",
+            (terminal.id,),
+        )
+    finally:
+        conn.close()
+
+    assert chat.on_job_terminal(root, job_id, "succeeded", summary="done") is not None
+    assert chat.get_conversation(root, terminal.id).updated_at != "2026-01-02T00:00:00+00:00"
+
+    conn = chat.connect(root)
+    try:
+        conn.execute(
+            "UPDATE conversations SET updated_at = '2026-01-03T00:00:00+00:00' WHERE id = ?",
+            (terminal.id,),
+        )
+    finally:
+        conn.close()
+
+    assert chat.on_job_terminal(root, job_id, "succeeded", summary="done") is None
+    assert chat.get_conversation(root, terminal.id).updated_at == "2026-01-03T00:00:00+00:00"
+

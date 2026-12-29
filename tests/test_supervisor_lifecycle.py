@@ -67,7 +67,7 @@ def test_heartbeat_is_written_while_job_runs(tmp_path: Path) -> None:
 
     finished = wait_finished(root, job.id)
     assert finished.status == "succeeded"
-    assert not service.heartbeat_path(root, job.id).exists()
+    assert wait_for(lambda: not service.heartbeat_path(root, job.id).exists(), timeout=5.0)
 
 
 def test_restart_policy_retries_with_backoff(tmp_path: Path) -> None:
@@ -865,3 +865,21 @@ def test_zombie_detection_and_detached_worker_reaped(tmp_path: Path) -> None:
     if Path("/proc").is_dir():
         # Double-check kernel proc table no longer has the pid at all (wait() reaped it).
         assert wait_for(lambda: not Path(f"/proc/{info.pid}").exists(), timeout=5)
+
+
+def test_heartbeat_stop_without_unlink_keeps_file_until_unlink(tmp_path: Path) -> None:
+    """stop(unlink=False) 仅停止并回收心跳线程，保留文件直到显式 unlink()。"""
+    root, _ = prepare(tmp_path)
+    job_id = jobs.next_id()
+    hb = worker._Heartbeat(root, job_id, os.getpid(), os.getpgrp())
+    path = service.heartbeat_path(root, job_id)
+    hb.start()
+    try:
+        assert wait_for(path.is_file, timeout=5.0)
+        hb.stop(unlink=False)
+        assert not hb._thread.is_alive()
+        assert path.is_file()
+    finally:
+        hb.unlink()
+    assert not path.exists()
+    hb.unlink()  # 重复 unlink 应幂等

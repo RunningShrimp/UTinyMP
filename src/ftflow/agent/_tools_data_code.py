@@ -62,8 +62,8 @@ from ftflow.agent._tools_schemas import (
     TrainDeployParams,
     TrainStopParams,
 )
-from ftflow.core import audit, chat, jobs, paths, profile, runner, workspace
-from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
+from ftflow.core import audit, chat, fs, jobs, paths, profile, runner, workspace
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, EXIT_LEAK, FtwError
 
 # --- 审批与参数绑定门禁（R4 / 09 §3/§4） -------------------------------------
 
@@ -1020,14 +1020,15 @@ def _audit_run(
         )
     result = audit.audit_overlaps(project_dir, require_splits=params.require_splits)
     report_path = project_dir / "reports" / "leakage.json"
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    paths.assert_no_symlink_chain(report_path.parent, project_dir)
+    paths.assert_no_symlink_chain(report_path, project_dir)
+    fs.atomic_write_text(report_path, json.dumps(result, ensure_ascii=False, indent=2))
     if not result.get("ok"):
         overlaps = result.get("overlaps") or []
         samples = "；".join(str(item.get("prompt", ""))[:60] for item in overlaps[:3])
         raise FtwError(
             str(result.get("message") or "泄漏审计未过"),
-            code=int(result.get("exit_code") or apply_module.EXIT_LEAK),
+            code=int(result.get("exit_code") or EXIT_LEAK),
             hint=f"修数据后重跑（样例：{samples}）" if samples else "按 reasons 补齐后重跑",
         )
     return {

@@ -808,13 +808,24 @@ def expire_approvals(root: Path) -> int:
     now = datetime.now(UTC)
     with _transaction(root) as connection:
         rows = connection.execute(
-            "SELECT id, expires_at FROM approvals WHERE status = 'pending'"
+            "SELECT id, conversation_id, expires_at FROM approvals WHERE status = 'pending'"
         ).fetchall()
-        expired = [str(row["id"]) for row in rows if _is_expired(row["expires_at"], now)]
-        for approval_id in expired:
+        expired = [
+            (str(row["id"]), str(row["conversation_id"]))
+            for row in rows
+            if _is_expired(row["expires_at"], now)
+        ]
+        affected_cids = sorted({cid for _, cid in expired})
+        for approval_id, _ in expired:
             connection.execute(
                 "UPDATE approvals SET status = 'expired' WHERE id = ?", (approval_id,)
             )
+        if affected_cids:
+            now_iso = _now()
+            for cid in affected_cids:
+                connection.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?", (now_iso, cid)
+                )
     return len(expired)
 
 
@@ -948,7 +959,7 @@ def _find_deploy_card_in_tx(
 
 def _find_deploy_card(root: Path, cid: str, scope_key: str) -> ApprovalRecord | None:
     """事务外只读查重，避免存在卡片时仍执行慢预检。"""
-    connection = connect(root)
+    connection = _connect(root)
     try:
         return _find_deploy_card_in_tx(connection, cid, scope_key)
     finally:
@@ -1026,6 +1037,7 @@ def _record_job_terminal_stage(
             _insert_event(
                 connection, cid, EVENT_MESSAGE_APPENDED, state, state, "system", None, message, now
             )
+            connection.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, cid))
     return cid, state, project, reported, message
 
 

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +19,7 @@ import yaml
 
 from ftflow.agent import planner, proposals
 from ftflow.agent.tools import run_tool
-from ftflow.core.errors import EXIT_APPROVAL, FtwError
+from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
 
 CID = "conv-20261113-100000-abcd"
 BRIEF = {
@@ -526,3 +527,41 @@ def test_audit_run_missing_test_split_fails_closed(demo: Path) -> None:
             executors={"root": root},
         )
     assert threshold.value.code == 2
+
+
+def test_audit_run_rejects_symlink_report_without_overwriting_target(
+    demo: Path, tmp_path: Path
+) -> None:
+    """audit.run 必须拒绝软链报告文件与软链 reports 目录，且不得覆盖目标文件。"""
+    root = demo.parent.parent
+    outside_file = tmp_path / "outside.json"
+    outside_file.write_text("KEEP_ME", encoding="utf-8")
+    report = demo / "reports" / "leakage.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.symlink_to(outside_file)
+
+    with pytest.raises(FtwError) as file_exc:
+        run_tool(
+            "audit.run",
+            {"project": "demo", "require_splits": False},
+            executors={"root": root},
+        )
+    assert file_exc.value.code == EXIT_CONFIG
+    assert outside_file.read_text(encoding="utf-8") == "KEEP_ME"
+
+    report.unlink()
+    shutil.rmtree(report.parent)
+    outside_dir = tmp_path / "outside_reports"
+    outside_dir.mkdir()
+    outside_dir_file = outside_dir / "leakage.json"
+    outside_dir_file.write_text("KEEP_DIR_TARGET", encoding="utf-8")
+    report.parent.symlink_to(outside_dir)
+
+    with pytest.raises(FtwError) as dir_exc:
+        run_tool(
+            "audit.run",
+            {"project": "demo", "require_splits": False},
+            executors={"root": root},
+        )
+    assert dir_exc.value.code == EXIT_CONFIG
+    assert outside_dir_file.read_text(encoding="utf-8") == "KEEP_DIR_TARGET"
