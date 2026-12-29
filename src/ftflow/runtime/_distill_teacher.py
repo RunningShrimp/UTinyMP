@@ -150,7 +150,7 @@ def _post_json(
     import httpx
 
     resolved = opts or PostOptions()
-    wait_fn = resolved.wait_fn or _wait_backoff
+    wait_fn = resolved.wait_fn or _wait_abort
     target = resolved.url or (ctx.cfg.base_url.rstrip("/") + "/chat/completions")
     headers = _request_headers(
         ctx, resolved.headers_extra, use_teacher_auth=resolved.use_teacher_auth
@@ -210,23 +210,9 @@ def _retry_after(response: Any) -> float:
         return 0.0
 
 
-def _sleep(seconds: float, abort: threading.Event | None = None) -> None:
-    """退避等待；传入 abort 时可被中止事件立即唤醒（保留单参签名兼容测试替换）。"""
-    delay = max(0.0, seconds)
-    if abort is not None:
-        abort.wait(delay)
-        return
-    time.sleep(delay)
-
-
-_DEFAULT_SLEEP = _sleep
-
-
-def _wait_backoff(seconds: float, abort: threading.Event) -> None:
-    if _sleep is _DEFAULT_SLEEP:
-        _sleep(seconds, abort)
-        return
-    _sleep(seconds)
+def _wait_abort(seconds: float, abort: threading.Event) -> None:
+    """默认退避等待：可被中止事件立即唤醒。"""
+    abort.wait(max(0.0, seconds))
 
 
 def _anthropic_headers(cfg: TeacherConfig) -> dict[str, str]:

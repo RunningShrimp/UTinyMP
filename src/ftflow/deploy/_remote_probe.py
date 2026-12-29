@@ -765,22 +765,6 @@ def build_container_train_argv(
     ]
 
 
-def container_train_argv(
-    target: dict[str, Any],
-    job_id: str,
-    recipe_relative: str,
-    image: str,
-    extra_args: list[str],
-) -> list[str]:
-    """向后兼容的 5 参数远端容器训练命令封装（默认 Podman）。"""
-    return build_container_train_argv(
-        target,
-        job_id,
-        recipe_relative,
-        RemoteContainerOptions(image=image, extra_args=extra_args, engine="podman"),
-    )
-
-
 def sync_project(
     target: dict[str, Any],
     project_dir: Path,

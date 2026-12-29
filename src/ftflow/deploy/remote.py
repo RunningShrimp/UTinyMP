@@ -83,6 +83,7 @@ from ftflow.deploy._remote_rpc import (
     DeployOptions,
     RunningJobsError,
     _parse_json,
+    _parse_positive_pid,
     _RollbackContext,
 )
 from ftflow.deploy._remote_rpc import _build_agent_call_script as _build_agent_call_script
@@ -772,7 +773,7 @@ def _stop_agent(target: dict[str, Any], current: dict[str, Any]) -> None:
             target, f"systemctl --user stop {UNIT_NAME} 2>/dev/null || true", timeout=START_TIMEOUT
         )
     else:
-        pid = _rpc._parse_positive_pid(current.get("pid"))
+        pid = _parse_positive_pid(current.get("pid"))
         if pid is None:
             raise FtwError(
                 f"agent pid 非法：{current.get('pid')!r}",

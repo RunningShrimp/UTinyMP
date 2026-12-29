@@ -267,7 +267,7 @@ function parseSpec(value: unknown): Spec | null {
   };
 }
 
-export function parseDetail(value: unknown): ProjectDetail | null {
+function parseDetail(value: unknown): ProjectDetail | null {
   const obj = asObject(value);
   if (!obj) return null;
   const name = readString(obj, "name");
