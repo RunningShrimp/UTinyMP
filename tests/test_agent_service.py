@@ -374,10 +374,11 @@ def test_http_rejects_bad_body(agent_server: tuple[int, str]) -> None:
 def test_http_jobs_requires_bearer_token(agent_server: tuple[int, str], tmp_path: Path) -> None:
     """SEC-04：/jobs 与 /jobs/* 强制校验 Bearer token，缺失或错误均返 401；/health 免鉴权。"""
     port, token = agent_server
-    # /health 免鉴权，带有效 token 也兼容
+    # /health 免鉴权，带有效 token 也兼容；其余路径（含 /）默认拒绝
     assert _call(port, "/health")[0] == 200
     assert _call(port, "/health", token=token)[0] == 200
-    assert _call(port, "/")[0] == 200
+    assert _call(port, "/")[0] == 401
+    assert _call(port, "/", token=token)[0] == 404
 
     for bad_token in (None, "wrong-token"):
         code, body = _call(port, "/jobs", token=bad_token)
@@ -1111,3 +1112,232 @@ def test_running_jobs_count_tracks_detached_and_skips_exited_procs(
     finally:
         detached.terminate()
         detached.wait(timeout=5)
+
+
+def test_http_deny_by_default_host_path_and_content_type(
+    agent_server: tuple[int, str], tmp_path: Path
+) -> None:
+    """Wave 1：deny-by-default 鉴权、非规范路径拦截、Host 白名单与 JSON Content-Type 校验。"""
+    port, token = agent_server
+    # 1. 未知 GET/POST 路径未带 token 均返 401；带 token 返 404。
+    assert _call(port, "/unknown")[0] == 401
+    assert _call(port, "/unknown", {})[0] == 401
+    assert _call(port, "/unknown", token=token)[0] == 404
+    assert _call(port, "/unknown", {}, token=token)[0] == 404
+
+    # 2. 非规范路径在路由前返 400。
+    for bad_path in (
+        "//health",
+        "//jobs",
+        "/jobs//j1",
+        "/jobs/../health",
+        "/jobs/%2e%2e/health",
+        "/jobs/%5cfoo",
+        "/jobs/%5Cfoo",
+    ):
+        assert _call(port, bad_path)[0] == 400
+        assert _call(port, bad_path, {}, token=token)[0] == 400
+
+    # 3. Host 头校验：非回环或畸形/重复 Host 返 403；回环 Host 放行。
+    for bad_host in ("evil.example", f"evil.example:{port}", "127.0.0.1:80@evil.com", "[::1]:bad"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("GET", "/health", skip_host=True)
+            conn.putheader("Host", bad_host)
+            conn.endheaders()
+            resp = conn.getresponse()
+            assert resp.status == 403, bad_host
+            resp.read()
+        finally:
+            conn.close()
+
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest("GET", "/health", skip_host=True)
+        conn.putheader("Host", "127.0.0.1")
+        conn.putheader("Host", "localhost")
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 403
+        resp.read()
+    finally:
+        conn.close()
+
+    for ok_host in (f"localhost:{port}", f"[::1]:{port}", "LOCALHOST", f"127.0.0.1:{port}"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("GET", "/health", skip_host=True)
+            conn.putheader("Host", ok_host)
+            conn.endheaders()
+            resp = conn.getresponse()
+            assert resp.status == 200, ok_host
+            resp.read()
+        finally:
+            conn.close()
+
+    # 4. POST Content-Length > 0 时要求 Content-Type 为 application/json。
+    for bad_ct in (None, "text/plain", "application/x-www-form-urlencoded", "application/jsonfoo"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("POST", "/jobs")
+            conn.putheader("Authorization", f"Bearer {token}")
+            conn.putheader("Content-Length", "2")
+            if bad_ct is not None:
+                conn.putheader("Content-Type", bad_ct)
+            conn.endheaders(b"{}")
+            resp = conn.getresponse()
+            assert resp.status == 415, bad_ct
+            resp.read()
+        finally:
+            conn.close()
+
+    # 大小写无关的 application/json; charset=utf-8 放行（缺少字段返 400 而非 415）。
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest("POST", "/jobs")
+        conn.putheader("Authorization", f"Bearer {token}")
+        conn.putheader("Content-Type", "Application/JSON; charset=utf-8")
+        conn.putheader("Content-Length", "2")
+        conn.endheaders(b"{}")
+        resp = conn.getresponse()
+        assert resp.status == 400
+        resp.read()
+    finally:
+        conn.close()
+
+    # Content-Length: 0 无 Content-Type 允许通过（如空体 stop）。
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest("POST", "/jobs/missing/stop")
+        conn.putheader("Authorization", f"Bearer {token}")
+        conn.putheader("Content-Length", "0")
+        conn.endheaders()
+        resp = conn.getresponse()
+        assert resp.status == 200
+        resp.read()
+    finally:
+        conn.close()
+
+    # 非数字/负号 Content-Length 仍返 400。
+    for bad_len in ("-1", "1_0"):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest("POST", "/jobs")
+            conn.putheader("Authorization", f"Bearer {token}")
+            conn.putheader("Content-Length", bad_len)
+            conn.endheaders()
+            resp = conn.getresponse()
+            assert resp.status == 400, bad_len
+            resp.read()
+        finally:
+            conn.close()
+
+
+def test_stop_job_triggers_docker_stop_and_keeps_legacy_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1：docker run 与 podman run 均触发对应 stop 命令，保留旧函数别名。"""
+    assert service._podman_container_name(["docker", "run", "--name=c-1", "img"]) == "c-1"
+    service._write_job(tmp_path, "job-docker", {
+        "id": "job-docker",
+        "kind": "train",
+        "workdir": str(tmp_path),
+        "command": ["/usr/bin/docker", "run", "--rm", "--name", "ftflow-job-docker", "img"],
+        "artifacts": [],
+        "pid": 0,
+        "status": "running",
+        "exit_code": None,
+        "started_at": "2026-12-28T00:00:00+0000",
+        "finished_at": None,
+    })
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        seen.append(argv)
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(service.subprocess, "run", fake_run)
+    service.stop_job(tmp_path, "job-docker")
+    assert any(cmd == ["docker", "stop", "-t", str(service.STOP_GRACE_S), "ftflow-job-docker"]
+               for cmd in seen)
+    seen.clear()
+    service._stop_podman_container(["docker", "run", "--name=c-alias", "img"], timeout=3)
+    assert seen == [["docker", "stop", "-t", "3", "c-alias"]]
+
+
+def test_job_status_pops_finished_proc_and_preserves_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1：job_status 在终态落盘后移除已完成 _PROCS 条目，避免泄漏与重复写盘。"""
+    service._write_job(tmp_path, "job-pop", {"id": "job-pop", "status": "running", "pid": 0})
+    done_proc = SimpleNamespace(poll=lambda: 0)
+    monkeypatch.setattr(service, "_PROCS", {"job-pop": done_proc})
+
+    status = service.job_status(tmp_path, "job-pop")
+    assert status["status"] == "succeeded" and status["exit_code"] == 0
+    assert "job-pop" not in service._PROCS
+
+    # 若写盘期间被新进程替换，不得误弹新进程句柄。
+    replacement = SimpleNamespace(poll=lambda: None)
+    real_write = service._write_job
+
+    def swap_on_write(sdir: Path, jid: str, payload: dict[str, object]) -> None:
+        real_write(sdir, jid, payload)
+        service._PROCS[jid] = replacement  # type: ignore[assignment]
+
+    monkeypatch.setattr(service, "_PROCS", {"job-swap": done_proc})
+    monkeypatch.setattr(service, "_write_job", swap_on_write)
+    real_write(tmp_path, "job-swap", {"id": "job-swap", "status": "running", "pid": 0})
+    service.job_status(tmp_path, "job-swap")
+    assert service._PROCS.get("job-swap") is replacement
+
+
+def test_atomic_writes_use_unique_tmp_files_under_concurrency(tmp_path: Path) -> None:
+    """Wave 1：并发 _write_job/_write_state 不共享固定 .tmp 文件且不留残留。"""
+    import concurrent.futures
+
+    def writer(i: int) -> None:
+        service._write_job(tmp_path, "job-race", {"id": "job-race", "seq": i})
+        service._write_state(tmp_path, {"pid": i})
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(writer, range(40)))
+    assert isinstance(service.read_job(tmp_path, "job-race")["seq"], int)
+    assert isinstance(service.read_state(tmp_path)["pid"], int)
+    assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_serve_finally_does_not_unlink_another_pid_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1：serve() 退出时若 agent.json 的 pid 已属于其他进程，不得误删 state/token。"""
+    import signal
+
+    state_file = tmp_path / "agent.json"
+    token_file = tmp_path / "agent.token"
+
+    class _FakeServer:
+        def __init__(
+            self, _addr: object, _handler: object, _sdir: Path, auth_token: str = ""
+        ) -> None:
+            self.server_address = ("127.0.0.1", 41234)
+            self.build = "test-build"
+            self.auth_token = auth_token
+
+        def serve_forever(self, poll_interval: float = 0.2) -> None:
+            # 模拟另一个新 agent 进程覆盖了 agent.json 与 agent.token
+            service._write_state(tmp_path, {"pid": os.getpid() + 99999, "port": 49999})
+            token_file.write_text("new-owner-token", encoding="utf-8")
+
+        def server_close(self) -> None:
+            return
+
+        def shutdown(self) -> None:
+            return
+
+    monkeypatch.setattr(service, "_Server", _FakeServer)
+    monkeypatch.setattr(signal, "signal", lambda _sig, _fn: None)
+    assert service.serve(tmp_path, 0) == 0
+    assert state_file.is_file()
+    assert json.loads(state_file.read_text(encoding="utf-8"))["pid"] == os.getpid() + 99999
+    assert token_file.read_text(encoding="utf-8") == "new-owner-token"

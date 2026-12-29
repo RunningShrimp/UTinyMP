@@ -202,7 +202,10 @@ ENV_PROBE_SCRIPT = (
     'fi; '
     'cli=no; command -v llamafactory-cli >/dev/null 2>&1 && cli=yes; '
     'vp="$HOME/.ftflow/venv/bin/python"; ve=no; vo=""; '
-    'if [ -f "$vp" ] && [ -x "$vp" ]; then ve=yes; vo="$vp"; fi; '
+    'if [ -f "$vp" ] && [ -x "$vp" ] && '
+    '{ [ -f "$HOME/.ftflow/venv/.ftflow-venv-ready" ] || '
+    '[ -x "$HOME/.ftflow/venv/bin/llamafactory-cli" ]; }; '
+    'then ve=yes; vo="$vp"; fi; '
     'dk_kb="$(df -Pk "$HOME" 2>/dev/null | awk \'NR==2{print $4}\' '
     '| tr \'\\r\\n|\' \'   \' | tr -d \' \')"; '
     'printf "%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s" '
@@ -1262,7 +1265,9 @@ def install_plan(target: dict[str, Any], source_dir: Path) -> list[str]:
     source_dir 应当是含 src/ftflow 的平台源码根；不是的话回退到本包自身位置。
     """
     package = _package_dir(source_dir)
-    mkdir = shlex.join(ssh_argv(target, f"mkdir -p {AGENT_DIR}/src {AGENT_DIR}/bin"))
+    agent_src = _quote_remote_path(f"{AGENT_DIR}/src")
+    agent_bin = _quote_remote_path(f"{AGENT_DIR}/bin")
+    mkdir = shlex.join(ssh_argv(target, f"mkdir -p {agent_src} {agent_bin}"))
     scp = shlex.join(scp_argv(target, package, f"{AGENT_DIR_SFTP}/src/"))
     return [mkdir, scp]
 
@@ -1322,7 +1327,7 @@ def systemd_unit(python_path: str, port: int) -> str:
     """
     return (
         "[Unit]\nDescription=ftflow agent\nAfter=network.target\n\n"
-        "[Service]\nType=simple\n"
+        "[Service]\nType=simple\nKillMode=process\n"
         "Environment=PYTHONPATH=%h/.ftflow/agent/src\n"
         f"ExecStart={shlex.quote(python_path)} -m ftflow.agent.service "
         f"--state %h/.ftflow/agent --serve --port {port}\n"
@@ -1358,10 +1363,12 @@ def _free_port(target: dict[str, Any], python_path: str) -> int:
 
 def _install_unit(target: dict[str, Any], python_path: str, port: int) -> None:
     unit = systemd_unit(python_path, port)
+    unit_dir = _quote_remote_path("$HOME/.config/systemd/user")
+    unit_path = _quote_remote_path(UNIT_PATH)
     _remote_call(
         target,
-        f"mkdir -p $HOME/.config/systemd/user && "
-        f"printf '%s' {shlex.quote(unit)} > {UNIT_PATH}",
+        f"mkdir -p {unit_dir} && "
+        f"printf '%s' {shlex.quote(unit)} > {unit_path}",
         timeout=START_TIMEOUT,
     )
     _remote_call(target, "systemctl --user daemon-reload", timeout=START_TIMEOUT)
@@ -1568,6 +1575,15 @@ def _stage_and_verify_agent(target: dict[str, Any], python_path: str) -> None:
         )
 
 
+def _parse_positive_pid(value: object) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        parsed = int(value)
+        return parsed if parsed > 0 else None
+    return None
+
+
 def _stop_agent(target: dict[str, Any], current: dict[str, Any]) -> None:
     if not current.get("running"):
         return
@@ -1576,7 +1592,14 @@ def _stop_agent(target: dict[str, Any], current: dict[str, Any]) -> None:
             target, f"systemctl --user stop {UNIT_NAME} 2>/dev/null || true", timeout=START_TIMEOUT
         )
     else:
-        _remote_call(target, f"kill {current['pid']} 2>/dev/null || true", timeout=START_TIMEOUT)
+        pid = _parse_positive_pid(current.get("pid"))
+        if pid is None:
+            raise FtwError(
+                f"agent pid 非法：{current.get('pid')!r}",
+                code=EXIT_REMOTE_VERIFY,
+                hint="检查远端 ~/.ftflow/agent/agent.json 中的 pid 字段",
+            )
+        _remote_call(target, f"kill {pid} 2>/dev/null || true", timeout=START_TIMEOUT)
     _wait_stopped(target)
 
 
@@ -1939,6 +1962,7 @@ def status(root: Path, alias: str) -> dict[str, Any]:
 REMOTE_RUNS_DIR = "$HOME/.ftflow/runs"
 REMOTE_RUNS_DIR_SFTP = "~/.ftflow/runs"
 AGENT_TIMEOUT = 30
+AGENT_HTTP_TIMEOUT = 15
 POLL_INTERVAL_S = 5.0
 
 # 同步到远端的工程内容：代码、配方与数据版本（产物与实验目录不带过去）。
@@ -2009,9 +2033,16 @@ def _validate_agent_call_args(target: dict[str, Any], path: str) -> int:
     return port
 
 
-def _build_agent_call_script(port: int, method: str, path: str, body: bytes | None) -> str:
+def _build_agent_call_script(
+    port: int,
+    method: str,
+    path: str,
+    body: bytes | None,
+    timeout: int = AGENT_HTTP_TIMEOUT,
+) -> str:
     # 内嵌脚本用 http.client + 字面量回环主机名（端口/路径已在上文校验）；
     # 认证令牌由远端脚本直接从 $HOME/.ftflow/agent/agent.token 读取，绝不经命令行传密钥。
+    req_timeout = max(1, int(timeout))
     return (
         "import http.client, json, os\n"
         "headers = {'Content-Type': 'application/json'}\n"
@@ -2025,10 +2056,12 @@ def _build_agent_call_script(port: int, method: str, path: str, body: bytes | No
         "except OSError:\n"
         "    pass\n"
         "try:\n"
-        f"    connection = http.client.HTTPConnection('127.0.0.1', {port})\n"
+        f"    connection = http.client.HTTPConnection('127.0.0.1', {port}, timeout={req_timeout})\n"
         f"    connection.request({method!r}, {path!r}, body={body!r}, headers=headers)\n"
         "    response = connection.getresponse()\n"
         "    print(response.read().decode())\n"
+        "except (ConnectionError, TimeoutError, OSError) as exc:\n"
+        f"    print(json.dumps({{'error': str(exc), 'code': {EXIT_REMOTE_UNREACHABLE}}}))\n"
         "except Exception as exc:\n"
         "    print(json.dumps({'error': str(exc)}))\n"
     )
@@ -2048,7 +2081,8 @@ def agent_call(
     """
     port = _validate_agent_call_args(target, path)
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-    script = _build_agent_call_script(port, method, path, body)
+    http_timeout = min(AGENT_HTTP_TIMEOUT, max(1, int(timeout) - 2))
+    script = _build_agent_call_script(port, method, path, body, timeout=http_timeout)
     python = str(target.get("python") or "python3")
     completed = _run(
         ssh_argv(target, f"{shlex.quote(python)} -c {shlex.quote(script)}"), timeout=timeout
@@ -2080,6 +2114,12 @@ def _raise_agent_error(data: dict[str, Any]) -> None:
             else "同一张远端 GPU 同时只跑一个训练；等它结束或先 ftflow stop"
         )
         raise FtwError(f"远端 agent 报错：{msg}{suffix}", code=EXIT_CONCURRENT, hint=hint)
+    if data.get("code") == EXIT_REMOTE_UNREACHABLE:
+        raise FtwError(
+            f"远端 agent 不可达：{msg}",
+            code=EXIT_REMOTE_UNREACHABLE,
+            hint="检查远端 agent 是否在跑，必要时 ftflow target deploy",
+        )
     raise FtwError(f"远端 agent 报错：{msg}", code=EXIT_REMOTE_VERIFY, hint="看远端 agent 日志")
 
 
@@ -2410,7 +2450,7 @@ def ensure_remote_cache(target: dict[str, Any]) -> str:
     podman 不会自动创建不存在的挂载源：挂不上直接退 125（容器都没起）。
     """
     path = remote_cache_path(remote_home(target))
-    _remote_call(target, f'mkdir -p "{path}"')
+    _remote_call(target, f"mkdir -p {shlex.quote(path)}")
     return path
 
 
@@ -2566,17 +2606,34 @@ def ensure_remote_managed_venv(
         else MANAGED_VENV_PACKAGES
     )
     python_bin = shlex.quote(str(target.get("python") or "python3"))
-    venv_dir = '"$HOME/.ftflow/venv"'
-    venv_pip = '"$HOME/.ftflow/venv/bin/pip"'
-    torch_cmd = f"{venv_pip} install --no-cache-dir " + " ".join(
+    stage_pip = '"$stage/bin/pip"'
+    torch_cmd = f"{stage_pip} install --no-cache-dir " + " ".join(
         shlex.quote(tok) for tok in torch_args
     )
-    pkgs_cmd = f"{venv_pip} install --no-cache-dir " + " ".join(
+    pkgs_cmd = f"{stage_pip} install --no-cache-dir " + " ".join(
         shlex.quote(pkg) for pkg in packages
     )
     bootstrap_cmd = (
-        f'mkdir -p "$HOME/.ftflow" && {python_bin} -m venv {venv_dir} '
-        f"&& {torch_cmd} && {pkgs_cmd}"
+        'mkdir -p "$HOME/.ftflow" && '
+        'stage="$HOME/.ftflow/venv.staging.$$" && '
+        'target="$HOME/.ftflow/venv" && '
+        'backup="$HOME/.ftflow/venv.backup.$$" && '
+        'trap \'rc=$?; rm -rf "$stage"; exit $rc\' EXIT && '
+        'trap \'exit 130\' INT && trap \'exit 143\' TERM && '
+        'rm -rf "$stage" "$backup" && '
+        f'{python_bin} -m venv "$stage" && '
+        f"{torch_cmd} && "
+        f"{pkgs_cmd} && "
+        'touch "$stage/.ftflow-venv-ready" && '
+        'had_backup=0 && '
+        'if [ -e "$target" ] || [ -L "$target" ]; then '
+        'mv "$target" "$backup" && had_backup=1; fi && '
+        'if mv "$stage" "$target"; then '
+        'if [ "$had_backup" -eq 1 ]; then rm -rf "$backup"; fi; '
+        'else rc=$?; '
+        'if [ "$had_backup" -eq 1 ]; then mv "$backup" "$target"; fi; '
+        'exit "$rc"; fi && '
+        'trap - EXIT INT TERM'
     )
     completed = _run(ssh_argv(target, bootstrap_cmd), timeout=IMAGE_BUILD_TIMEOUT)
     if completed.returncode != 0:
@@ -2589,6 +2646,15 @@ def ensure_remote_managed_venv(
             hint="检查远端网络、pip 源与 python3-venv 模块",
         )
     return f"{remote_home(target)}/{runtime_plan.MANAGED_VENV_RELATIVE_PYTHON}"
+
+
+def _quote_remote_path(path: str) -> str:
+    """对远端路径做 shell 转义，同时保留开头的 $HOME 展开。"""
+    if path == "$HOME":
+        return '"$HOME"'
+    if path.startswith("$HOME/"):
+        return f'"$HOME"/{shlex.quote(path[len("$HOME/"):])}'
+    return shlex.quote(path)
 
 
 def sync_project(
@@ -2607,8 +2673,7 @@ def sync_project(
         parent = PurePosixPath(relative).parent.as_posix()
         remote_parent = remote_run_dir(job_id) + ("" if parent == "." else f"/{parent}")
         sftp_parent = remote_run_dir_sftp(job_id) + ("" if parent == "." else f"/{parent}")
-        # 双引号：$HOME 要展开；job id 已校验过，不含引号。
-        _remote_call(target, f'mkdir -p "{remote_parent}"')
+        _remote_call(target, f"mkdir -p {_quote_remote_path(remote_parent)}")
         completed = _run(
             scp_argv(target, source, f"{sftp_parent}/"), timeout=INSTALL_TIMEOUT
         )

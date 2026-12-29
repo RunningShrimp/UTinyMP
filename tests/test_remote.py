@@ -93,8 +93,9 @@ def test_install_plan_falls_back_to_package_source(workspace: Path) -> None:
     assert package.is_dir()
     assert str(package) in commands[1]
     assert "~/.ftflow/agent/src/" in commands[1]
-    # 远端建目录走 shell，那里可以用 $HOME。
-    assert "$HOME/.ftflow/agent/src" in commands[0]
+    # 远端建目录走 shell：$HOME 双引号展开，其余路径由 shlex.quote 转义。
+    assert '"$HOME"/.ftflow/agent/src' in commands[0]
+    assert '"$HOME"/.ftflow/agent/bin' in commands[0]
 
 
 def test_install_plan_honors_explicit_source_dir(workspace: Path) -> None:
@@ -385,6 +386,7 @@ def test_systemd_unit_pins_python_and_port() -> None:
     assert "ExecStart=/usr/bin/python3.12 -m ftflow.agent.service" in unit
     assert "--port 43210" in unit
     assert "Environment=PYTHONPATH=%h/.ftflow/agent/src" in unit
+    assert "KillMode=process\n" in unit
     assert "WantedBy=default.target" in unit
 
 
@@ -740,9 +742,9 @@ def test_sync_project_keeps_relative_layout(tmp_path: Path,
     assert any(item.endswith("~/.ftflow/runs/job-1/") for item in destinations)
     assert any(item.endswith("~/.ftflow/runs/job-1/datasets/") for item in destinations)
     assert any(item.endswith("~/.ftflow/runs/job-1/experiments/") for item in destinations)
-    # 远端建目录走 shell：$HOME 要展开，不能被单引号钉住。
+    # 远端建目录走 shell：$HOME 要展开，不能被单引号钉住；其余路径由 shlex.quote 转义。
     mkdirs = [argv[-1] for argv in calls if argv[-1].startswith("mkdir -p")]
-    assert any('"$HOME/.ftflow/runs/job-1/datasets"' in command for command in mkdirs)
+    assert any('"$HOME"/.ftflow/runs/job-1/datasets' in command for command in mkdirs)
 
 
 def test_fetch_artifacts_keeps_existing_and_fetches_missing(
@@ -3387,9 +3389,18 @@ def test_ensure_remote_managed_venv_reuse_bootstrap_cpu_and_guards(
     assert py_path == "/home/rs/.ftflow/venv/bin/python"
     assert any("df -Pk" in c for c in cmds)
     boot_cmd = next(c for c in cmds if "-m venv" in c)
-    assert f"{shlex.quote('/opt/my py/python3')} -m venv" in boot_cmd
+    assert f'{shlex.quote("/opt/my py/python3")} -m venv "$stage"' in boot_cmd
+    assert 'stage="$HOME/.ftflow/venv.staging.$$"' in boot_cmd
+    assert 'backup="$HOME/.ftflow/venv.backup.$$"' in boot_cmd
+    assert 'touch "$stage/.ftflow-venv-ready"' in boot_cmd
+    assert 'mv "$target" "$backup"' in boot_cmd
+    assert 'mv "$stage" "$target"' in boot_cmd
+    assert 'mv "$backup" "$target"' in boot_cmd
+    assert 'rm -rf "$backup"' in boot_cmd
     segments = [seg.strip() for seg in boot_cmd.split("&&")]
-    torch_cmd, pkgs_cmd = segments[-2], segments[-1]
+    pip_cmds = [seg for seg in segments if '"$stage/bin/pip" install' in seg]
+    assert len(pip_cmds) == 2
+    torch_cmd, pkgs_cmd = pip_cmds[0], pip_cmds[1]
     assert "torch==2.6.0" in torch_cmd
     assert "https://download.pytorch.org/whl/cu124" in torch_cmd
     for expected in (
@@ -3413,7 +3424,8 @@ def test_ensure_remote_managed_venv_reuse_bootstrap_cpu_and_guards(
         "/home/rs/.ftflow/venv/bin/python"
     )
     cpu_cmd = next(c for c in cmds if "-m venv" in c)
-    cpu_pkgs_cmd = cpu_cmd.split("&&")[-1]
+    cpu_pip_cmds = [seg.strip() for seg in cpu_cmd.split("&&") if '"$stage/bin/pip" install' in seg]
+    cpu_pkgs_cmd = cpu_pip_cmds[-1]
     assert "--index-url" not in cpu_cmd and "llamafactory==0.9.5" in cpu_pkgs_cmd
     assert "torch==" not in cpu_pkgs_cmd
 
@@ -3498,3 +3510,265 @@ def test_ensure_remote_managed_venv_error_codes(monkeypatch: pytest.MonkeyPatch)
         remote.ensure_remote_managed_venv(target, boot_plan, disk_free_gb=20)
     assert boot_fail.value.code == remote.EXIT_ENV_PRECHECK
     assert "No module named venv" in boot_fail.value.message
+
+
+def test_stop_agent_validates_positive_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave 1：_stop_agent 校验 pid 为正整数，拒绝注入串/布尔/非正数。"""
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None}
+    calls: list[str] = []
+
+    def fake_run(argv, timeout=None):
+        calls.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout='{"running": false}', stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    for bad_pid in ("123; id", 0, -5, True, False, None, "abc", "12.3"):
+        with pytest.raises(FtwError) as caught:
+            remote._stop_agent(target, {"running": True, "unit": "nohup", "pid": bad_pid})
+        assert caught.value.code == remote.EXIT_REMOTE_VERIFY
+    assert calls == []
+
+    for ok_pid in (4321, "4321"):
+        calls.clear()
+        remote._stop_agent(target, {"running": True, "unit": "nohup", "pid": ok_pid})
+        assert calls[0] == "kill 4321 2>/dev/null || true"
+
+
+def test_remote_mkdir_paths_are_shell_quoted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1：ensure_remote_cache 与 sync_project 对含空格或元字符路径做 shell 转义。"""
+    target = {"host": "h", "user": "u", "port": 22, "key": None}
+    calls: list[str] = []
+
+    def fake_run(argv, timeout=None):
+        calls.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout="/home/my user/$(id)\n", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    remote.ensure_remote_cache(target)
+    assert calls[-1] == f"mkdir -p {shlex.quote('/home/my user/$(id)/.ftflow/cache')}"
+
+    calls.clear()
+    project = tmp_path / "proj"
+    evil_rel = "sub $(id)/item.txt"
+    evil_file = project / evil_rel
+    evil_file.parent.mkdir(parents=True)
+    evil_file.write_text("x", encoding="utf-8")
+    remote.sync_project(target, project, "job-1", extra=(evil_rel,))
+    mkdir_cmd = next(c for c in calls if c.startswith("mkdir -p"))
+    assert mkdir_cmd == f'mkdir -p "$HOME"/{shlex.quote(".ftflow/runs/job-1/sub $(id)")}'
+
+
+def test_agent_call_script_timeout_and_unreachable_exit_13(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wave 1：_build_agent_call_script 设 timeout=15，网络异常返回 code=13。"""
+    import socket
+    import sys
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    script = remote._build_agent_call_script(closed_port, "GET", "/jobs/j1/telemetry", None)
+    assert "timeout=15" in script
+    cp = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert cp.returncode == 0
+    payload = json.loads(cp.stdout)
+    assert payload["code"] == remote.EXIT_REMOTE_UNREACHABLE
+    assert payload["error"]
+
+    # agent_call 将 code=13 透传为 FtwError(EXIT_REMOTE_UNREACHABLE)，且按 SSH timeout 收敛。
+    target = {"host": "10.0.0.5", "user": "rs", "port": 22, "key": None, "agent_port": 41000}
+    seen_scripts: list[str] = []
+
+    def fake_run(argv, timeout=None):
+        seen_scripts.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout=cp.stdout, stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    with pytest.raises(FtwError) as caught:
+        remote.agent_call(target, "GET", "/jobs/j1/telemetry", timeout=10)
+    assert caught.value.code == remote.EXIT_REMOTE_UNREACHABLE
+    assert "timeout=8" in seen_scripts[0]
+
+
+def test_managed_venv_atomic_bootstrap_and_probe_sentinel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1：staging 引导失败自动清理且不留半成品；ENV_PROBE_SCRIPT 校验就绪哨兵。"""
+    from ftflow.core import runtime_plan
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_py = tmp_path / "fake_py"
+    fake_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        '  mkdir -p "$3/bin"\n'
+        '  cat > "$3/bin/pip" <<\'EOF\'\n'
+        "#!/bin/sh\n"
+        'if [ "${FAIL_PIP:-0}" = "1" ]; then echo pip-boom >&2; exit 1; fi\n'
+        'exit 0\n'
+        "EOF\n"
+        '  chmod 755 "$3/bin/pip"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/python"\n'
+        '  chmod 755 "$3/bin/python"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "python": str(fake_py)}
+    plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        python_executable=".ftflow/venv/bin/python",
+        needs_venv_bootstrap=True,
+    )
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(home))
+
+    for fail_pip in ("1", "0"):
+        def run_local(argv, timeout=None, _fail=fail_pip):
+            cp = subprocess.run(
+                ["sh", "-c", argv[-1]],
+                env={"HOME": str(home), "PATH": "/usr/bin:/bin", "FAIL_PIP": _fail},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+        monkeypatch.setattr("ftflow.deploy.remote._run", run_local)
+        if fail_pip == "1":
+            with pytest.raises(FtwError) as caught:
+                remote.ensure_remote_managed_venv(target, plan, disk_free_gb=20)
+            assert caught.value.code == remote.EXIT_ENV_PRECHECK
+            assert not (home / ".ftflow" / "venv").exists()
+            assert not list((home / ".ftflow").glob("venv.staging.*"))
+        else:
+            py_path = remote.ensure_remote_managed_venv(target, plan, disk_free_gb=20)
+            assert py_path == f"{home}/.ftflow/venv/bin/python"
+            assert (home / ".ftflow" / "venv" / ".ftflow-venv-ready").is_file()
+            assert not list((home / ".ftflow").glob("venv.staging.*"))
+
+    # ENV_PROBE_SCRIPT：半成品 venv -> False；带哨兵 -> True；仅 llamafactory-cli -> True。
+    def probe() -> bool:
+        cp = subprocess.run(
+            ["sh", "-c", remote.ENV_PROBE_SCRIPT],
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert cp.returncode == 0
+        return remote._parse_env_probe(cp.stdout).managed_venv_exists
+
+    assert probe() is True
+    (home / ".ftflow" / "venv" / ".ftflow-venv-ready").unlink()
+    assert probe() is False
+    cli = home / ".ftflow" / "venv" / "bin" / "llamafactory-cli"
+    cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cli.chmod(0o755)
+    assert probe() is True
+
+
+def test_install_unit_and_managed_venv_backup_swap_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round：_install_unit 转义远端路径；venv 切换失败回滚备份且保留旧 venv。"""
+    seen_cmds: list[str] = []
+
+    def fake_unit_run(argv, timeout=None):
+        seen_cmds.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_unit_run)
+    unit_target = {"host": "h", "user": "u", "port": 22, "key": None}
+    remote._install_unit(unit_target, "/usr/bin/python3", 41234)
+    assert 'mkdir -p "$HOME"/.config/systemd/user' in seen_cmds[0]
+    assert '> "$HOME"/.config/systemd/user/ftflow-agent.service' in seen_cmds[0]
+
+    from ftflow.core import runtime_plan
+
+    home = tmp_path / "home"
+    old_venv = home / ".ftflow" / "venv"
+    old_venv.mkdir(parents=True)
+    (old_venv / "old-marker").write_text("keep-old", encoding="utf-8")
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_py = fake_bin / "fake_py"
+    fake_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        '  mkdir -p "$3/bin"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/pip"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/python"\n'
+        '  chmod 755 "$3/bin/pip" "$3/bin/python"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    # 仅在将 staging 移入 target 时失败，验证备份自动回滚到旧 venv。
+    fake_mv = fake_bin / "mv"
+    fake_mv.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in *.staging.*) echo mv-boom >&2; exit 1;; esac\n'
+        "exec /bin/mv \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_mv.chmod(0o755)
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "python": str(fake_py)}
+    plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        python_executable=".ftflow/venv/bin/python",
+        needs_venv_bootstrap=True,
+    )
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(home))
+
+    def run_fail_swap(argv, timeout=None):
+        cp = subprocess.run(
+            ["sh", "-c", argv[-1]],
+            env={"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_fail_swap)
+    with pytest.raises(FtwError) as caught:
+        remote.ensure_remote_managed_venv(target, plan, disk_free_gb=20)
+    assert caught.value.code == remote.EXIT_ENV_PRECHECK
+    assert (old_venv / "old-marker").read_text(encoding="utf-8") == "keep-old"
+    assert not list((home / ".ftflow").glob("venv.staging.*"))
+    assert not list((home / ".ftflow").glob("venv.backup.*"))
+
+    # mv 正常时替换旧 venv 并清理 backup 与 staging。
+    def run_ok_swap(argv, timeout=None):
+        cp = subprocess.run(
+            ["sh", "-c", argv[-1]],
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", run_ok_swap)
+    assert remote.ensure_remote_managed_venv(target, plan, disk_free_gb=20) == (
+        f"{home}/.ftflow/venv/bin/python"
+    )
+    assert not (old_venv / "old-marker").exists()
+    assert (old_venv / ".ftflow-venv-ready").is_file()
+    assert not list((home / ".ftflow").glob("venv.staging.*"))
+    assert not list((home / ".ftflow").glob("venv.backup.*"))

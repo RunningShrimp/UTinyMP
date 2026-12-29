@@ -960,3 +960,75 @@ def test_requested_mode_rejects_invalid_explicit_mode() -> None:
         dispatch.requested_mode(bad)
     assert caught.value.code == EXIT_CONFIG
     assert "bogus" in caught.value.message
+
+
+def test_collect_and_stop_remote_acquire_remote_sync_lock(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1：collect() 与 stop_remote() 必须持有 remote_sync-<job_id> 锁，避免与后台同步竞态。"""
+    fake = FakeRemote(job_state="succeeded")
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+
+    with locks.acquire(workspace, (f"remote_sync-{job.id}",)):
+        with pytest.raises(FtwError) as collect_err:
+            dispatch.collect(workspace, "gpu", job.id)
+        assert collect_err.value.code == locks.CONCURRENT_EXIT
+        with pytest.raises(FtwError) as stop_err:
+            dispatch.stop_remote(workspace, "gpu", job.id)
+        assert stop_err.value.code == locks.CONCURRENT_EXIT
+    assert fake.stopped == []
+    assert jobs.get_job(workspace, job.id).status == "running"
+
+
+def test_collect_does_not_truncate_larger_streamed_log(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1：本地流式日志长于远端 LOG_TAIL 时 collect() 不截断；缺失或更短时正常写入。"""
+    fake = FakeRemote(job_state="succeeded")
+    fake.log = "TAIL_ONLY\n"
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+    log_path = workspace / job.log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    streamed = "line\n" * 100
+    log_path.write_text(streamed, encoding="utf-8")
+
+    result = dispatch.collect(workspace, "gpu", job.id)
+    assert result["status"] == "succeeded"
+    assert log_path.read_text(encoding="utf-8") == streamed
+
+    # 本地为空或更短时应写入远端日志。
+    log_path.write_text("short", encoding="utf-8")
+    dispatch._write_collect_log(workspace, job.log_path, "longer-remote-log\n")
+    assert log_path.read_text(encoding="utf-8") == "longer-remote-log\n"
+    log_path.unlink()
+    dispatch._write_collect_log(workspace, job.log_path, "fresh-remote-log\n")
+    assert log_path.read_text(encoding="utf-8") == "fresh-remote-log\n"
+
+
+def test_drain_trailing_log_fallback_preserves_larger_local_log(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fix round：_drain_trailing_log 回退 LOG_TAIL 时不得用更短快照截断已有更长日志。"""
+    fake = FakeRemote(job_state="succeeded")
+    _patch(monkeypatch, fake)
+    job = dispatch.dispatch_train(workspace, project, "demo", "gpu", detach=True)
+    log_path = workspace / job.log_path
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    streamed = "streamed-line\n" * 50
+    log_path.write_text(streamed, encoding="utf-8")
+    monkeypatch.setattr(dispatch, "MAX_DRAIN_CHUNKS", 1)
+    monkeypatch.setattr(
+        remote,
+        "job_telemetry",
+        lambda *a, **k: {
+            "log": {"text": "", "next_offset": 10, "size": 500, "truncated": False}
+        },
+    )
+    monkeypatch.setattr(remote, "job_log", lambda *a, **k: "SHORT_TAIL\n")
+
+    cursor = {"log_offset": 10, "vram_offset": 0}
+    dispatch._drain_trailing_log(workspace, {"host": "10.0.0.5"}, job, cursor)
+    assert log_path.read_text(encoding="utf-8") == streamed
+    assert cursor["log_offset"] == 500

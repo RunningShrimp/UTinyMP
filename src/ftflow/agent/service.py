@@ -53,6 +53,8 @@ STOP_GRACE_S = 10
 ORPHAN_STOP_GRACE_S = 2.0
 # 任务 id 白名单：防止路径穿越进 state/jobs/ 之外（SEC-04）。
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
+CONTAINER_BINARIES = frozenset({"podman", "docker"})
 
 # 保护 _PROCS 与 _JOB_LOCK_FDS 的模块级互斥锁，确保 close-once 与线程安全。
 _STATE_LOCK = threading.Lock()
@@ -118,12 +120,23 @@ def read_state(state_dir: Path) -> dict[str, Any]:
         return {}
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+
+
 def _write_state(state_dir: Path, payload: dict[str, Any]) -> None:
-    state_dir.mkdir(parents=True, exist_ok=True)
-    path = _state_path(state_dir)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    _write_json_atomic(_state_path(state_dir), payload)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -250,11 +263,7 @@ def _log_file(state_dir: Path, job_id: str) -> Path:
 
 
 def _write_job(state_dir: Path, job_id: str, payload: dict[str, Any]) -> None:
-    path = _job_file(state_dir, job_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    _write_json_atomic(_job_file(state_dir, job_id), payload)
 
 
 def read_job(state_dir: Path, job_id: str) -> dict[str, Any]:
@@ -648,6 +657,9 @@ def job_status(state_dir: Path, job_id: str) -> dict[str, Any]:
             payload["finished_at"] = payload.get("finished_at") or _now()
             _write_job(state_dir, job_id, payload)
             _cleanup_gpu_owner(state_dir, job_id, pid)
+            with _STATE_LOCK:
+                if _PROCS.get(job_id) is process:
+                    _PROCS.pop(job_id, None)
         return payload
     # agent 重启过：进程还在就还在；退出了就按落盘的退出码算终态。
     if payload.get("status") == "running":
@@ -714,36 +726,51 @@ def _wait_pid_exit(pid: int, timeout: float) -> tuple[bool, int | None]:
         time.sleep(0.05)
 
 
-def _podman_container_name(command: Any) -> str | None:
-    """若命令是 podman run 且带 --name，返回容器名；否则 None。"""
+def _container_invocation(command: Any) -> tuple[str, str] | None:
+    """若命令是 podman/docker run 且带 --name，返回 (binary, name)；否则 None。"""
     if not isinstance(command, list) or len(command) < 2:
         return None
-    if Path(str(command[0])).name != "podman" or str(command[1]) != "run":
+    binary = Path(str(command[0])).name
+    if binary not in CONTAINER_BINARIES or str(command[1]) != "run":
         return None
     for index, token in enumerate(command[2:], start=2):
         text = str(token)
         if text == "--name" and index + 1 < len(command):
-            return str(command[index + 1]) or None
+            name = str(command[index + 1])
+            return (binary, name) if name else None
         if text.startswith("--name="):
-            return text.split("=", 1)[1] or None
+            name = text.split("=", 1)[1]
+            return (binary, name) if name else None
     return None
 
 
-def _stop_podman_container(command: Any, timeout: int = STOP_GRACE_S) -> None:
-    """尽力停止 podman run 起来的具名容器；不可用或已退出时静默跳过。"""
-    name = _podman_container_name(command)
-    if not name:
+def _container_name(command: Any) -> str | None:
+    """若命令是 podman/docker run 且带 --name，返回容器名；否则 None。"""
+    found = _container_invocation(command)
+    return found[1] if found is not None else None
+
+
+def _stop_container(command: Any, timeout: int = STOP_GRACE_S) -> None:
+    """尽力停止 podman/docker run 起来的具名容器；不可用或已退出时静默跳过。"""
+    found = _container_invocation(command)
+    if found is None:
         return
+    binary, name = found
+    wait_s = max(1, int(timeout))
     try:
         subprocess.run(
-            ["podman", "stop", "-t", str(max(1, int(timeout))), name],
+            [binary, "stop", "-t", str(wait_s), name],
             capture_output=True,
             text=True,
-            timeout=max(5, int(timeout) + 5),
+            timeout=max(5, wait_s + 5),
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return
+
+
+_podman_container_name = _container_name
+_stop_podman_container = _stop_container
 
 
 def _signal_group(pid: int, sig: int) -> None:
@@ -763,7 +790,7 @@ def stop_job(state_dir: Path, job_id: str) -> dict[str, Any]:
     """停任务：先 SIGTERM 进程组，宽限到了再 SIGKILL（R1：不半路改参数）。
 
     agent 重启后 `_PROCS` 为空时，按持久化的 pid 向原进程组发信号并落终态；
-    若命令为 `podman run` 且带容器名，一并触发 `podman stop`。
+    若命令为 `podman/docker run` 且带容器名，一并触发 `<binary> stop`。
     """
     payload = read_job(state_dir, job_id)
     if not payload:
@@ -773,7 +800,7 @@ def stop_job(state_dir: Path, job_id: str) -> dict[str, Any]:
     pid = int(payload.get("pid") or 0)
     command = payload.get("command")
     if process is not None and process.poll() is None:
-        _stop_podman_container(command)
+        _stop_container(command)
         _signal_group(pid, signal.SIGTERM)
         try:
             process.wait(timeout=STOP_GRACE_S)
@@ -785,7 +812,7 @@ def stop_job(state_dir: Path, job_id: str) -> dict[str, Any]:
                 pass
         return job_status(state_dir, job_id) or payload
     if process is None and payload.get("status") == "running":
-        _stop_podman_container(command)
+        _stop_container(command)
         if pid > 0 and _pid_alive(pid):
             _signal_group(pid, signal.SIGTERM)
             exited, reaped_code = _wait_pid_exit(pid, STOP_GRACE_S)
@@ -1106,10 +1133,24 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send(404, {"error": "not found"})
 
+    def _check_request(self, path: str) -> bool:
+        hosts = self.headers.get_all("Host")
+        if hosts and (len(hosts) != 1 or _extract_host(hosts[0]) not in ALLOWED_HOSTS):
+            self._send(403, {"error": "forbidden host"})
+            return False
+        words = (self.requestline or "").split()
+        raw_path = (words[1] if len(words) >= 2 else path).partition("?")[0]
+        if not _is_normalized_path(raw_path) or not _is_normalized_path(path):
+            self._send(400, {"error": "invalid path"})
+            return False
+        return True
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         path, _, query = self.path.partition("?")
+        if not self._check_request(path):
+            return
         state_dir = self.server.state_dir  # type: ignore[attr-defined]
-        if path in ("/health", "/"):
+        if path == "/health":
             build = getattr(self.server, "build", None) or build_hash(
                 Path(__file__).resolve().parents[0]
             )
@@ -1123,10 +1164,9 @@ class _Handler(BaseHTTPRequestHandler):
             })
             self._send(200, payload)
             return
-        if path == "/jobs" or path.startswith("/jobs/"):
-            if not self._authorized():
-                self._send(401, {"error": "unauthorized"})
-                return
+        if not self._authorized():
+            self._send(401, {"error": "unauthorized"})
+            return
         if path == "/jobs":
             self._send(200, {"jobs": list_jobs(state_dir)})
             return
@@ -1140,17 +1180,16 @@ class _Handler(BaseHTTPRequestHandler):
         raw_length = self.headers.get("Content-Length")
         if raw_length is None or raw_length == "":
             length = 0
+        elif raw_length.isascii() and raw_length.isdigit():
+            length = int(raw_length)
         else:
-            try:
-                length = int(raw_length)
-            except ValueError:
-                self._send(400, {"error": "Content-Length 非法"})
-                return None
-        if length < 0:
             self._send(400, {"error": "Content-Length 非法"})
             return None
         if length > MAX_BODY_BYTES:
             self._send(413, {"error": "请求体过大"})
+            return None
+        if length > 0 and not _is_json_content_type(self.headers.get("Content-Type") or ""):
+            self._send(415, {"error": "Content-Type 必须为 application/json"})
             return None
         raw = self.rfile.read(length) if length else b""
         try:
@@ -1165,11 +1204,12 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 约定
         path = self.path.partition("?")[0]
+        if not self._check_request(path):
+            return
+        if not self._authorized():
+            self._send(401, {"error": "unauthorized"})
+            return
         state_dir = self.server.state_dir  # type: ignore[attr-defined]
-        if path == "/jobs" or path.startswith("/jobs/"):
-            if not self._authorized():
-                self._send(401, {"error": "unauthorized"})
-                return
         payload = self._read_json_body()
         if payload is None:
             return
@@ -1229,6 +1269,39 @@ def _query_int(query: str, key: str, default: int) -> int:
     return default
 
 
+def _extract_host(raw: str) -> str:
+    value = raw.strip().lower()
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            return ""
+        rest = value[end + 1 :]
+        if rest and not (rest.startswith(":") and rest[1:].isascii() and rest[1:].isdigit()):
+            return ""
+        return value[: end + 1]
+    host, sep, port = value.partition(":")
+    if sep and (not port.isascii() or not port.isdigit()):
+        return ""
+    return host
+
+
+def _is_normalized_path(path: str) -> bool:
+    lowered = path.lower()
+    return (
+        path.startswith("/")
+        and "//" not in path
+        and ".." not in path
+        and "\\" not in path
+        and "%2e" not in lowered
+        and "%2f" not in lowered
+        and "%5c" not in lowered
+    )
+
+
+def _is_json_content_type(header: str) -> bool:
+    return header.split(";", 1)[0].strip().lower() == "application/json"
+
+
 def serve(state_dir: Path, port: int) -> int:
     token = secrets.token_hex(32)
     _write_token(state_dir, token)
@@ -1242,10 +1315,8 @@ def serve(state_dir: Path, port: int) -> int:
         "build": server.build,
         "started_at": _now(),
     })
-    stop = threading.Event()
 
     def _stop(signum: int, frame: Any) -> None:
-        stop.set()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _stop)
@@ -1256,9 +1327,9 @@ def serve(state_dir: Path, port: int) -> int:
         server.server_close()
         _close_all_job_lock_fds()
         # 不得在此清理 locks/gpu.owner：经 pass_fds 继承 gpu.lock 的子进程可能仍存活。
-        for path in (_state_path(state_dir), _token_path(state_dir)):
-            if path.is_file():
-                path.unlink()
+        if read_state(state_dir).get("pid") == os.getpid():
+            for path in (_state_path(state_dir), _token_path(state_dir)):
+                path.unlink(missing_ok=True)
     return 0
 
 

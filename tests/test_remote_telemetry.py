@@ -409,14 +409,14 @@ def test_drain_trailing_log_falls_back_to_job_log_after_max_chunks(
 
     def _fake_job_log(target: dict[str, Any], job_id: str, tail: int = 0) -> str:
         tail_calls.append(tail)
-        return "FULL_TAIL_LOG\n"
+        return "FULL_TAIL_LOG_0123456789\n"
 
     monkeypatch.setattr(remote, "job_telemetry", _fake_telemetry)
     monkeypatch.setattr(remote, "job_log", _fake_job_log)
     cursor = {"log_offset": 0, "vram_offset": 0}
     dispatch._drain_trailing_log(workspace, _target_stub(), job, cursor)
     assert tail_calls == [dispatch.LOG_TAIL]
-    assert (workspace / job.log_path).read_text(encoding="utf-8") == "FULL_TAIL_LOG\n"
+    assert (workspace / job.log_path).read_text(encoding="utf-8") == "FULL_TAIL_LOG_0123456789\n"
     assert cursor["log_offset"] == 100
 
 
@@ -805,3 +805,34 @@ def test_mark_lost_preserves_stop_unconfirmed_when_prev_status_running(workspace
     status_data = json.loads((run.run_dir / "status.json").read_text(encoding="utf-8"))
     assert status_data["status"] == "lost"
     assert status_data["phase"] == "stop_unconfirmed"
+
+
+def test_dead_agent_code_13_triggers_offline_and_lost(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 1：远端 agent 挂掉返回 JSON code=13 时，sync_remote_job 计失联并在 60s 后标 lost。"""
+    project_dir, job = _make_remote_job(
+        workspace, job_id="job-dead-agent", run_dir="experiments/exp-dead", status="running"
+    )
+    run_path = project_dir / str(job.run_dir)
+    monkeypatch.setattr(remote, "get_remote", lambda root, alias: _target_stub())
+    monkeypatch.setattr(
+        remote,
+        "_run",
+        lambda argv, timeout=None: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"error": "Connection refused", "code": 13}),
+            stderr="",
+        ),
+    )
+
+    first = dispatch.sync_remote_job(workspace, job)
+    assert first == {"job_id": job.id, "status": "offline"}
+    marker = run_path / "first_offline"
+    assert marker.is_file()
+    old_time = time.time() - dispatch.LOST_AFTER_S - 5.0
+    os.utime(marker, (old_time, old_time))
+
+    second = dispatch.sync_remote_job(workspace, job)
+    assert second == {"job_id": job.id, "status": "lost"}
+    assert jobs.get_job(workspace, job.id).status == "lost"
