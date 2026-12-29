@@ -101,7 +101,7 @@ def test_api_pipelines_crud_idempotency_scrub_and_cancel_r1(tmp_path: Path) -> N
         assert jobs.idempotency_lookup(root, "pipeline:start:demo", "p-start-2") == (False, None)
 
         # Scrub sensitive path in error_detail / error_hint / deploy_checks
-        conn = jobs._connect(root)
+        conn = jobs.connect(root)
         conn.execute(
             "UPDATE pipelines SET error_detail = ?, error_hint = ?, deploy_checks_json = ?"
             " WHERE id = ?",
@@ -126,7 +126,7 @@ def test_api_pipelines_crud_idempotency_scrub_and_cancel_r1(tmp_path: Path) -> N
         job_id = jobs.next_id()
         jobs.create_job(root, job_id, "demo", "data.build", "stub", f"state/logs/{job_id}.log")
         jobs.mark_running(root, job_id)
-        conn = jobs._connect(root)
+        conn = jobs.connect(root)
         conn.execute("UPDATE pipelines SET build_job_id = ? WHERE id = ?", (job_id, pid))
         conn.close()
 

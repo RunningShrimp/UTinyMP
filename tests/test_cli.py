@@ -545,3 +545,36 @@ def test_cli_logs_allows_valid_sweep_log_and_rejects_cross_project_or_symlink(
     assert main(["logs", "job-sw-sym"]) != 0
 
 
+def test_cli_retired_from_local_confirm_and_resolve_static(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from ftflow.cli import main as cli_main
+    from ftflow.core import fs
+    from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+    # --from retired
+    with pytest.raises(SystemExit) as exc:
+        cli_main.build_parser().parse_args(["import", "demo", "--from", "train.py"])
+    assert exc.value.code == 2
+
+    # _confirm matches EXIT_CONFIG on non-interactive stdin without --yes
+    monkeypatch.setattr(cli_main.sys, "stdin", io.StringIO(""))
+    with pytest.raises(FtwError) as confirm_exc:
+        cli_main._confirm("确认？", yes=False)
+    assert confirm_exc.value.code == EXIT_CONFIG
+    assert cli_main._confirm("确认？", yes=True) is True
+
+    # _resolve_static prefers packaged web/dist and catches FtwError safely
+    pkg_web = tmp_path / "pkg-web"
+    (pkg_web / "dist").mkdir(parents=True)
+    monkeypatch.setattr(fs, "package_asset_dir", lambda kind: pkg_web)
+    assert cli_main._resolve_static("") == pkg_web / "dist"
+
+    def _missing_asset(kind: str) -> Path:
+        raise FtwError("missing", code=EXIT_CONFIG)
+
+    monkeypatch.setattr(fs, "package_asset_dir", _missing_asset)
+    resolved = cli_main._resolve_static("")
+    assert resolved is None or resolved.name == "dist"

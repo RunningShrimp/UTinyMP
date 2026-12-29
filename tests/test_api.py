@@ -277,4 +277,50 @@ def test_project_dir_rejects_symlinks_inside_projects(
         assert exc_info.value.status_code == 404
 
 
+def test_problem_media_type_aliases_removed_and_lifespan_stops_local_serve(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.api import app as app_module
+    from ftflow.core import jobs, runner
 
+    for legacy in (
+        "_idempotent_lookup",
+        "_stream_log",
+        "_stream_chat_events",
+        "_stream_job_signals",
+        "_data_problem",
+        "_target_failure",
+        "_scrub",
+        "_scrub_obj",
+        "_project_dir",
+        "_problem_body",
+        "_conflict_problem",
+    ):
+        assert not hasattr(app_module, legacy), legacy
+
+    jobs.create_job(workspace, "job-srv-local", "demo", runner.KIND_SERVE, "cmd", "l.log")
+    jobs.mark_running(workspace, "job-srv-local")
+    jobs.create_job(workspace, "job-srv-remote", "demo", runner.KIND_SERVE, "cmd", "r.log")
+    jobs.mark_running(workspace, "job-srv-remote")
+    jobs.create_job(workspace, "job-train-local", "demo", "train", "cmd", "t.log")
+    jobs.mark_running(workspace, "job-train-local")
+
+    stopped: list[str] = []
+    monkeypatch.setattr(
+        app_module.service, "is_remote_job", lambda job: job.id == "job-srv-remote"
+    )
+
+    def _record_stop(root: Path, job_id: str, grace_s: int = 10) -> dict[str, object]:
+        stopped.append(job_id)
+        if job_id == "job-srv-local":
+            raise RuntimeError("already gone")
+        return {"job_id": job_id}
+
+    monkeypatch.setattr(app_module.service, "stop_job", _record_stop)
+    app = create_app(workspace)
+    app.state.pipeline_worker_enabled = False
+    with TestClient(app) as client:
+        missing = client.get("/api/projects/does-not-exist")
+        assert missing.status_code == 404
+        assert "application/problem+json" in missing.headers["content-type"]
+    assert stopped == ["job-srv-local"]

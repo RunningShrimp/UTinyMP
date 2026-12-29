@@ -86,6 +86,7 @@ TEMPLATES = (
     ("requirements.txt.tpl", "requirements.txt"),
     ("launch.sh.tpl", "launch.sh"),
     ("build_data.py.tpl", "build_data.py"),
+    ("_runtime.py.tpl", "_runtime.py"),
     ("eval.py.tpl", "eval.py"),
     ("serve/app.py.tpl", "serve/app.py"),
     ("train/train.py.tpl", "train/train.py"),

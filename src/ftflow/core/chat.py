@@ -15,7 +15,6 @@ import json
 import logging
 import re
 import sqlite3
-import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
@@ -36,7 +35,7 @@ from pydantic import (
     model_validator,
 )
 
-from ftflow.core import runner
+from ftflow.core import runner, sqlite_store
 from ftflow.core.errors import (
     EXIT_APPROVAL_DECIDED,
     EXIT_CONFIG,
@@ -500,7 +499,8 @@ _REMOTE_DEPLOY_PREFLIGHT: RemoteDeployPreflight | None = None
 
 def register_job_listener(fn: JobListener) -> None:
     """注册 Job 终态回调：fn(root, cid, job_id, status)；组合根装配，核心不反向依赖。"""
-    _JOB_LISTENERS.append(fn)
+    if fn not in _JOB_LISTENERS:
+        _JOB_LISTENERS.append(fn)
 
 
 def register_remote_deploy_preflight(fn: RemoteDeployPreflight | None) -> None:
@@ -574,6 +574,9 @@ CREATE TABLE IF NOT EXISTS approvals (
 APPROVALS_INDEX_SCHEMA = (
     "CREATE INDEX IF NOT EXISTS idx_approvals_conv_status ON approvals (conversation_id, status);"
 )
+APPROVALS_EXPIRES_INDEX_SCHEMA = (
+    "CREATE INDEX IF NOT EXISTS idx_approvals_status_expires ON approvals (status, expires_at);"
+)
 
 CHAT_EVENTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS chat_events (     -- 审计行即 SSE 事件日志，一处两用（修订 #2）
@@ -613,13 +616,10 @@ CHAT_SCHEMA_STATEMENTS = (
     MESSAGES_INDEX_SCHEMA,
     APPROVALS_SCHEMA,
     APPROVALS_INDEX_SCHEMA,
+    APPROVALS_EXPIRES_INDEX_SCHEMA,
     CHAT_EVENTS_SCHEMA,
     CHAT_EVENTS_INDEX_SCHEMA,
 )
-
-# 进程内记忆已初始化的 chat.db 路径（resolve 后），避免每次操作重复跑 WAL/DDL。
-_INITIALIZED_CHAT_DBS: set[Path] = set()
-_CHAT_INIT_LOCK = threading.Lock()
 
 # 建会话没有「来自哪个状态」，用 FROM_NONE 占位（from_state 列 NOT NULL），同 jobs.FROM_NONE。
 FROM_NONE = "none"
@@ -708,49 +708,28 @@ def _ensure_columns(connection: sqlite3.Connection) -> None:
         connection.execute("ALTER TABLE conversations ADD COLUMN trash_id TEXT")
 
 
-def _connect(root: Path) -> sqlite3.Connection:
-    path = store_path(root)
-    resolved = path.resolve()
-    if not path.is_file():
-        with _CHAT_INIT_LOCK:
-            _INITIALIZED_CHAT_DBS.discard(resolved)
-        path.parent.mkdir(parents=True, exist_ok=True)
-    # isolation_level=None：事务自己写，避免驱动隐式 BEGIN 与 BEGIN IMMEDIATE 打架（jobs 同款）。
-    connection = sqlite3.connect(path, isolation_level=None)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA busy_timeout=5000")
-    connection.execute("PRAGMA foreign_keys=ON")
-    if resolved not in _INITIALIZED_CHAT_DBS:
-        try:
-            with _CHAT_INIT_LOCK:
-                if resolved not in _INITIALIZED_CHAT_DBS:
-                    connection.execute("PRAGMA journal_mode=WAL")
-                    connection.execute(CONVERSATIONS_SCHEMA)
-                    _ensure_columns(connection)
-                    for statement in CHAT_SCHEMA_STATEMENTS:
-                        connection.execute(statement)
-                    _INITIALIZED_CHAT_DBS.add(resolved)
-        except BaseException:
-            connection.close()
-            raise
-    return connection
+def _init_schema(connection: sqlite3.Connection) -> None:
+    connection.execute(CONVERSATIONS_SCHEMA)
+    _ensure_columns(connection)
+    for statement in CHAT_SCHEMA_STATEMENTS:
+        connection.execute(statement)
+
+
+def connect(root: Path) -> sqlite3.Connection:
+    """打开并配置 state/chat.db 连接（启用外键、WAL 与 inode 感知幂等初始化）。"""
+    return sqlite_store.connect(store_path(root), init_fn=_init_schema)
 
 
 @contextmanager
-def _transaction(root: Path) -> Iterator[sqlite3.Connection]:
+def transaction(root: Path) -> Iterator[sqlite3.Connection]:
     """写事务：BEGIN IMMEDIATE 先拿写锁，seq 分配与状态写入不会被并发插入打断。"""
-    connection = _connect(root)
-    try:
-        connection.execute("BEGIN IMMEDIATE")
+    with sqlite_store.transaction(store_path(root), init_fn=_init_schema) as connection:
         yield connection
-        connection.execute("COMMIT")
-    except BaseException:
-        if connection.in_transaction:
-            with suppress(sqlite3.Error):
-                connection.execute("ROLLBACK")
-        raise
-    finally:
-        connection.close()
+
+
+# 向后兼容私有别名：保留既有外部测试调用（如 tests/test_chat_job_report.py）。
+_connect = connect
+_transaction = transaction
 
 
 def _write(root: Path, sql: str, params: tuple[object, ...]) -> int:
@@ -822,25 +801,65 @@ def get_conversation(root: Path, cid: str) -> Conversation:
     return _to_conversation(row)
 
 
+def _decode_conversation_cursor(cursor: str) -> tuple[str, str]:
+    payload = sqlite_store.decode_cursor(cursor)
+    updated_at = payload.get("updated_at")
+    conv_id = payload.get("id")
+    if (
+        not isinstance(updated_at, str)
+        or not updated_at
+        or not isinstance(conv_id, str)
+        or not conv_id
+    ):
+        raise FtwError("无效的分页游标", code=EXIT_CONFIG)
+    return updated_at, conv_id
+
+
+def count_conversations(root: Path, *, include_archived: bool = False) -> int:
+    """只读统计会话总数（默认不含已归档）；库不存在时返回 0。"""
+    if not store_path(root).is_file():
+        return 0
+    where_sql = "" if include_archived else " WHERE archived_at IS NULL"
+    connection = _connect(root)
+    try:
+        row = connection.execute(
+            f"SELECT COUNT(*) AS total FROM conversations{where_sql}"
+        ).fetchone()
+    finally:
+        connection.close()
+    return int(row["total"]) if row is not None else 0
+
+
 def list_conversations(
     root: Path,
     *,
     limit: int = 50,
     ascending: bool = False,
     include_archived: bool = False,
+    cursor: str | None = None,
 ) -> list[Conversation]:
-    """只读列出会话摘要（默认按 updated_at 倒序并隐藏已归档）；库不存在时返回空表。"""
+    """只读列出会话摘要（默认按 updated_at 倒序并隐藏已归档，支持 keyset 游标）。"""
+    clauses: list[str] = []
+    params: list[object] = []
+    if not include_archived:
+        clauses.append("archived_at IS NULL")
+    if cursor is not None:
+        cursor_updated, cursor_id = _decode_conversation_cursor(cursor)
+        op = ">" if ascending else "<"
+        clauses.append(f"(updated_at {op} ? OR (updated_at = ? AND id {op} ?))")
+        params.extend((cursor_updated, cursor_updated, cursor_id))
     if not store_path(root).is_file():
         return []
-    where_sql = "" if include_archived else " WHERE archived_at IS NULL"
-    order_sql = (
-        f"SELECT * FROM conversations{where_sql} ORDER BY updated_at ASC, id ASC LIMIT ?"
-        if ascending
-        else f"SELECT * FROM conversations{where_sql} ORDER BY updated_at DESC, id DESC LIMIT ?"
-    )
+    where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    direction = "ASC" if ascending else "DESC"
+    params.append(limit)
     connection = _connect(root)
     try:
-        rows = connection.execute(order_sql, (limit,)).fetchall()
+        rows = connection.execute(
+            f"SELECT * FROM conversations{where_sql}"
+            f" ORDER BY updated_at {direction}, id {direction} LIMIT ?",
+            tuple(params),
+        ).fetchall()
     finally:
         connection.close()
     return [_to_conversation(row) for row in rows]
@@ -1046,6 +1065,7 @@ def append_message(
         _insert_event(
             connection, cid, EVENT_MESSAGE_APPENDED, state, state, actor_value, None, message, now
         )
+        connection.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, cid))
     return message
 
 
@@ -1124,28 +1144,6 @@ def _is_expired(expires_at: str | None, now: datetime) -> bool:
     return deadline <= now
 
 
-def _expire_if_due(root: Path, cid: str, approval_id: str) -> None:
-    """决策前的过期扫描：把到期的 pending 卡片置 expired（独立提交，见 09 §8 配套规则）。
-
-    不在主事务里做：标完要抛 32，混在同一事务会被 ROLLBACK 撤销；
-    再开第二个连接又会被自己持有的写锁挡死。条件 UPDATE 防并发重复置状态。
-    """
-    connection = _connect(root)
-    try:
-        row = connection.execute(
-            "SELECT expires_at FROM approvals WHERE id = ? AND conversation_id = ?",
-            (approval_id, cid),
-        ).fetchone()
-    finally:
-        connection.close()
-    if row is not None and _is_expired(row["expires_at"], datetime.now(UTC)):
-        _write(
-            root,
-            "UPDATE approvals SET status = 'expired' WHERE id = ? AND status = 'pending'",
-            (approval_id,),
-        )
-
-
 def _to_approval(row: sqlite3.Row) -> ApprovalRecord:
     return ApprovalRecord(
         approval_id=row["id"],
@@ -1172,6 +1170,97 @@ def get_approval(root: Path, cid: str, approval_id: str) -> ApprovalRecord | Non
     return None if row is None else _to_approval(row)
 
 
+def _prepare_approval_content(
+    kind: str,
+    payload: dict[str, Any],
+    summary: str,
+    expires_at: str,
+    diff_ref: str | None,
+) -> tuple[str, ApprovalKind, dict[str, Any], list[str]]:
+    try:
+        approval_kind = ApprovalKind(kind)
+    except ValueError:
+        raise FtwError(
+            f"审批种类不合法：{kind!r}", hint="kind 枚举见 09 §1 approvals.kind CHECK"
+        ) from None
+    if not isinstance(payload, dict):
+        raise FtwError("审批 payload 必须是对象", hint="payload 字段表见 09 §3")
+    approval_id = next_approval_id()
+    try:
+        content = ApprovalContent(
+            approval_id=approval_id,
+            kind=approval_kind,
+            summary=summary,
+            diff_ref=diff_ref,
+            expires_at=expires_at,
+        )
+    except ValidationError as exc:
+        raise FtwError(
+            f"审批卡片字段不合法：{exc.errors()[0]['msg']}", hint="卡片 content 形状见 09 §2"
+        ) from exc
+    refs = [diff_ref] if diff_ref else []
+    return approval_id, approval_kind, content.model_dump(mode="json"), refs
+
+
+def _insert_approval_in_tx(
+    connection: sqlite3.Connection,
+    cid: str,
+    prepared: tuple[str, ApprovalKind, dict[str, Any], list[str]],
+    payload: dict[str, Any],
+    *,
+    expires_at: str,
+    actor: str,
+    now: str,
+) -> ApprovalRecord:
+    approval_id, approval_kind, content_dict, refs = prepared
+    row = _conversation_row(connection, cid)
+    state = str(row["state"])
+    connection.execute(
+        "INSERT INTO approvals (id, conversation_id, kind, payload_json, status,"
+        " expires_at, created_at, decided_by) VALUES (?, ?, ?, ?, 'pending', ?, ?, 'human')",
+        (
+            approval_id,
+            cid,
+            approval_kind.value,
+            json.dumps(payload, ensure_ascii=False),
+            expires_at,
+            now,
+        ),
+    )
+    seq = _insert_message(
+        connection,
+        cid,
+        MessageRole.APPROVAL.value,
+        MessageType.APPROVAL.value,
+        json.dumps(content_dict, ensure_ascii=False),
+        json.dumps(refs, ensure_ascii=False) if refs else None,
+        now,
+    )
+    message: dict[str, Any] = {
+        "seq": seq,
+        "role": MessageRole.APPROVAL.value,
+        "type": MessageType.APPROVAL.value,
+        "content": content_dict,
+        "refs": refs,
+        "ts": now,
+    }
+    _insert_event(
+        connection, cid, EVENT_APPROVAL_REQUESTED, state, state, actor, None, message, now
+    )
+    connection.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, cid))
+    return ApprovalRecord(
+        approval_id=approval_id,
+        conversation_id=cid,
+        kind=approval_kind,
+        payload=payload,
+        status="pending",
+        expires_at=expires_at,
+        created_at=now,
+        decided_at=None,
+        decided_by="human",
+    )
+
+
 def create_approval(
     root: Path,
     cid: str,
@@ -1188,76 +1277,12 @@ def create_approval(
     payload 形状按 09 §3 各 kind 字段表；卡片内容同步落一条 role=approval 的消息，
     chat.approval.requested 事件的 detail 即该消息协议对象（SSE 帧数据见 09 §6）。
     """
-    try:
-        approval_kind = ApprovalKind(kind)
-    except ValueError:
-        raise FtwError(
-            f"审批种类不合法：{kind!r}", hint="kind 枚举见 09 §1 approvals.kind CHECK"
-        ) from None
-    if not isinstance(payload, dict):
-        raise FtwError("审批 payload 必须是对象", hint="payload 字段表见 09 §3")
-    approval_id = next_approval_id()
+    prepared = _prepare_approval_content(kind, payload, summary, expires_at, diff_ref)
     now = _now()
-    try:
-        content = ApprovalContent(
-            approval_id=approval_id,
-            kind=approval_kind,
-            summary=summary,
-            diff_ref=diff_ref,
-            expires_at=expires_at,
-        )
-    except ValidationError as exc:
-        raise FtwError(
-            f"审批卡片字段不合法：{exc.errors()[0]['msg']}", hint="卡片 content 形状见 09 §2"
-        ) from exc
-    content_dict: dict[str, Any] = content.model_dump(mode="json")
-    refs = [diff_ref] if diff_ref else []
     with _transaction(root) as connection:
-        row = _conversation_row(connection, cid)
-        state = str(row["state"])
-        connection.execute(
-            "INSERT INTO approvals (id, conversation_id, kind, payload_json, status,"
-            " expires_at, created_at, decided_by) VALUES (?, ?, ?, ?, 'pending', ?, ?, 'human')",
-            (
-                approval_id,
-                cid,
-                approval_kind.value,
-                json.dumps(payload, ensure_ascii=False),
-                expires_at,
-                now,
-            ),
+        return _insert_approval_in_tx(
+            connection, cid, prepared, payload, expires_at=expires_at, actor=actor, now=now
         )
-        seq = _insert_message(
-            connection,
-            cid,
-            MessageRole.APPROVAL.value,
-            MessageType.APPROVAL.value,
-            json.dumps(content_dict, ensure_ascii=False),
-            json.dumps(refs, ensure_ascii=False) if refs else None,
-            now,
-        )
-        message: dict[str, Any] = {
-            "seq": seq,
-            "role": MessageRole.APPROVAL.value,
-            "type": MessageType.APPROVAL.value,
-            "content": content_dict,
-            "refs": refs,
-            "ts": now,
-        }
-        _insert_event(
-            connection, cid, EVENT_APPROVAL_REQUESTED, state, state, actor, None, message, now
-        )
-    return ApprovalRecord(
-        approval_id=approval_id,
-        conversation_id=cid,
-        kind=approval_kind,
-        payload=payload,
-        status="pending",
-        expires_at=expires_at,
-        created_at=now,
-        decided_at=None,
-        decided_by="human",
-    )
 
 
 def _merge_approval_payload(
@@ -1330,6 +1355,56 @@ def _check_pending_approval(row: sqlite3.Row | None, approval_id: str) -> sqlite
     return row
 
 
+def _decide_tx(
+    connection: sqlite3.Connection,
+    cid: str,
+    approval_id: str,
+    target: tuple[ApprovalStatus, Literal["human", "cli", "gui"], str],
+    options: tuple[str | None, Mapping[str, Any] | None],
+) -> ApprovalRecord | None:
+    """在 BEGIN IMMEDIATE 写事务内完成过期判定与条件决策；过期返回 None 并由外层提交后抛 32。"""
+    new_status, decided, now = target
+    note, payload_updates = options
+    row = _check_pending_approval(
+        connection.execute(
+            "SELECT * FROM approvals WHERE id = ? AND conversation_id = ?",
+            (approval_id, cid),
+        ).fetchone(),
+        approval_id,
+    )
+    if _is_expired(row["expires_at"], datetime.now(UTC)):
+        connection.execute(
+            "UPDATE approvals SET status = 'expired' WHERE id = ? AND status = 'pending'",
+            (approval_id,),
+        )
+        connection.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, cid))
+        return None
+    payload, payload_json = _merge_approval_payload(
+        row["payload_json"], approval_id, note, payload_updates
+    )
+    changed = connection.execute(
+        "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ?, payload_json = ?"
+        " WHERE id = ? AND status = 'pending'",
+        (new_status, now, decided, payload_json, approval_id),
+    ).rowcount
+    if not changed:  # BEGIN IMMEDIATE 下不该发生；守卫同 jobs 范式保留
+        raise FtwError(
+            f"审批已被并发决策：{approval_id}", code=EXIT_APPROVAL_DECIDED, hint="不可重复决策"
+        )
+    connection.execute("UPDATE conversations SET updated_at = ? WHERE id = ?", (now, cid))
+    return ApprovalRecord(
+        approval_id=approval_id,
+        conversation_id=cid,
+        kind=ApprovalKind(row["kind"]),
+        payload=payload,
+        status=new_status,
+        expires_at=row["expires_at"],
+        created_at=row["created_at"],
+        decided_at=now,
+        decided_by=decided,
+    )
+
+
 def decide_approval(
     root: Path,
     cid: str,
@@ -1342,43 +1417,22 @@ def decide_approval(
 ) -> ApprovalRecord:
     """pending → approved/rejected 单事务原子条件 UPDATE（09 §3 / ADR-0031）。
 
-    存在性/状态校验与 payload_updates 合并都在同一 BEGIN IMMEDIATE 事务内完成，
-    防止并发批准竞态；保留键 decision_note 在显式传 note 时优先。历史签名豁免见 ADR-0031。
+    过期判定、存在性/状态校验与 payload_updates 合并都在同一 BEGIN IMMEDIATE 事务内完成，
+    防止过期与并发批准竞态；保留键 decision_note 在显式传 note 时优先。历史签名豁免见 ADR-0031。
     """
     new_status, decided = _validate_decision_inputs(decision, decided_by, payload_updates)
     now = _now()
-    _expire_if_due(root, cid, approval_id)  # 到期卡片先置 expired（独立提交）
     with _transaction(root) as connection:
-        row = _check_pending_approval(
-            connection.execute(
-                "SELECT * FROM approvals WHERE id = ? AND conversation_id = ?",
-                (approval_id, cid),
-            ).fetchone(),
-            approval_id,
+        record = _decide_tx(
+            connection, cid, approval_id, (new_status, decided, now), (note, payload_updates)
         )
-        payload, payload_json = _merge_approval_payload(
-            row["payload_json"], approval_id, note, payload_updates
+    if record is None:
+        raise FtwError(
+            f"审批已过期：{approval_id}",
+            code=EXIT_APPROVAL_DECIDED,
+            hint="过期卡片可重新发起（09 §8 配套规则）",
         )
-        changed = connection.execute(
-            "UPDATE approvals SET status = ?, decided_at = ?, decided_by = ?, payload_json = ?"
-            " WHERE id = ? AND status = 'pending'",
-            (new_status, now, decided_by, payload_json, approval_id),
-        ).rowcount
-        if not changed:  # BEGIN IMMEDIATE 下不该发生；守卫同 jobs 范式保留
-            raise FtwError(
-                f"审批已被并发决策：{approval_id}", code=EXIT_APPROVAL_DECIDED, hint="不可重复决策"
-            )
-    return ApprovalRecord(
-        approval_id=approval_id,
-        conversation_id=cid,
-        kind=ApprovalKind(row["kind"]),
-        payload=payload,
-        status=new_status,
-        expires_at=row["expires_at"],
-        created_at=row["created_at"],
-        decided_at=now,
-        decided_by=decided,
-    )
+    return record
 
 
 def expire_approvals(root: Path) -> int:
@@ -1605,20 +1659,36 @@ def _remote_deploy_preflight_payload(
         ]
 
 
+def _find_deploy_card_in_tx(
+    connection: sqlite3.Connection, cid: str, scope_key: str
+) -> ApprovalRecord | None:
+    rows = connection.execute(
+        "SELECT * FROM approvals WHERE conversation_id = ? AND kind = ?"
+        " AND status IN ('pending', 'approved') ORDER BY created_at ASC, rowid ASC",
+        (cid, ApprovalKind.DEPLOY.value),
+    ).fetchall()
+    for row in rows:
+        record = _to_approval(row)
+        if record.payload.get("scope_key") == scope_key:
+            return record
+    return None
+
+
 def _create_deploy_card(root: Path, cid: str, project: str) -> ApprovalRecord:
     """构建 Job 成功后自动出 kind=deploy 起训卡片（T-M1-13 / ADR-0031）。
 
-    幂等：同一工程与目标已有 pending/approved 的 deploy 卡时直接复用。终态回填若在
-    「stage 消息已提交、卡片未建」之间崩溃，重试会走这里补建而不是再建一张。
+    幂等：同一工程与目标已有 pending/approved 的 deploy 卡时直接复用。慢预检在事务外
+    计算，写事务内再次查重防并发重复插卡。
     """
     target = read_project_target(root, project)
     scope_key = f"deploy:{project}:{target}"
-    for existing in list_approvals(root, cid, kind=ApprovalKind.DEPLOY.value):
-        if (
-            existing.status in ("pending", "approved")
-            and existing.payload.get("scope_key") == scope_key
-        ):
-            return existing
+    connection = connect(root)
+    try:
+        existing = _find_deploy_card_in_tx(connection, cid, scope_key)
+    finally:
+        connection.close()
+    if existing is not None:
+        return existing
     expires_at = (
         datetime.now(UTC) + timedelta(minutes=DEPLOY_EXPIRES_MINUTES)
     ).isoformat(timespec="seconds")
@@ -1635,15 +1705,21 @@ def _create_deploy_card(root: Path, cid: str, project: str) -> ApprovalRecord:
     }
     where = "本机" if target == "local" else f"远端 {target} "
     summary = f"构建成功：工程 {project} 就绪，批准后在{where}起训（target={target}）"
-    return create_approval(
-        root,
-        cid,
+    prepared = _prepare_approval_content(
         ApprovalKind.DEPLOY.value,
         payload,
-        summary=summary[:APPROVAL_SUMMARY_MAX_CHARS],
-        expires_at=expires_at,
-        diff_ref=f"projects/{project}/project.yaml",
+        summary[:APPROVAL_SUMMARY_MAX_CHARS],
+        expires_at,
+        f"projects/{project}/project.yaml",
     )
+    now = _now()
+    with _transaction(root) as tx_conn:
+        existing = _find_deploy_card_in_tx(tx_conn, cid, scope_key)
+        if existing is not None:
+            return existing
+        return _insert_approval_in_tx(
+            tx_conn, cid, prepared, payload, expires_at=expires_at, actor="planner", now=now
+        )
 
 
 def on_job_terminal(

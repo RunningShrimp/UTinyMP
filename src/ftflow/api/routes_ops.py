@@ -19,6 +19,7 @@ from ftflow.api.common import (
     JOB_TERMINAL_EVENTS,
     LOG_PING_SECONDS,
     LOG_POLL_SECONDS,
+    PROBLEM_MEDIA_TYPE,
     AppContext,
     data_problem,
     idempotency_key,
@@ -207,7 +208,9 @@ def build_router(ctx: AppContext) -> APIRouter:
                 body["checks"] = checks
                 if exc.hint:
                     body["hint"] = exc.hint
-                return JSONResponse(status_code=422, content=scrub_obj(root, body))
+                return JSONResponse(
+                    status_code=422, content=scrub_obj(root, body), media_type=PROBLEM_MEDIA_TYPE
+                )
             if code in (EXIT_REMOTE_UNREACHABLE, EXIT_REMOTE_VERIFY):
                 return target_failure(root, request, exc)
             return data_problem(root, request, exc)

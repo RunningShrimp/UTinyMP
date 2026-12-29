@@ -22,7 +22,7 @@ from typing import Any
 import yaml
 from fastapi.testclient import TestClient
 
-from ftflow.api import app as app_module
+from ftflow.api import routes_ops
 from ftflow.api.app import create_app
 from ftflow.core import jobs
 from ftflow.supervisor import monitor
@@ -71,7 +71,7 @@ def _craft_recovery(
 
 def _run_frames(root: Path, job_id: str, last_id: int) -> tuple[list[tuple[str, int, dict]], bool]:
     """驱动事件流生成器到自然结束（终态帧或任务消失），返回解析后的帧。"""
-    generator = app_module._stream_job_signals(root, "demo", job_id, last_id)
+    generator = routes_ops.stream_job_signals(root, "demo", job_id, last_id)
 
     async def _collect() -> str:
         return "".join([chunk async for chunk in generator])
@@ -981,7 +981,7 @@ def test_stream_job_signals_stops_when_disconnected(demo: Path) -> None:
             return True
 
     async def collect() -> list[str]:
-        agen = app_module._stream_job_signals(
+        agen = routes_ops.stream_job_signals(
             root, "demo", JOB_ID, 0, request=_DisconnectedReq()  # type: ignore[arg-type]
         )
         try:

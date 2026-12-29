@@ -33,6 +33,7 @@ from ftflow.agent.tools import (
 )
 from ftflow.api.common import (
     API_PREFIX,
+    PROBLEM_MEDIA_TYPE,
     AppContext,
     data_problem,
     ftw_problem_response,
@@ -775,7 +776,7 @@ def build_router(ctx: AppContext) -> APIRouter:
                 sum(known_sizes) if len(known_sizes) == len(plan.sizes) else None
             )
             body["hint"] = "确认成本后带 yes=true 重试"
-            return JSONResponse(status_code=409, content=body)
+            return JSONResponse(status_code=409, content=body, media_type=PROBLEM_MEDIA_TYPE)
         try:
             result = tools.run_tool(
                 TOOL_DATA_COLLECT,

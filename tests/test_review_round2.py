@@ -19,7 +19,7 @@ import yaml
 from fastapi import HTTPException
 
 from ftflow.agent import collect, planner, search
-from ftflow.api import app as api_app
+from ftflow.api import common
 from ftflow.cli import main as cli
 from ftflow.core import jobs, locks
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError, IdempotencyConflictError
@@ -250,12 +250,12 @@ def test_idempotency_409_is_type_based(monkeypatch: pytest.MonkeyPatch, tmp_path
     try:
         monkeypatch.setattr(jobs, "idempotency_lookup", typed)
         with pytest.raises(HTTPException) as conflict:
-            api_app._idempotent_lookup(tmp_path, "scope", "key", fingerprint="f")
+            common.idempotent_lookup(tmp_path, "scope", "key", fingerprint="f")
         assert conflict.value.status_code == 409
 
         monkeypatch.setattr(jobs, "idempotency_lookup", plain)
         with pytest.raises(FtwError) as passthrough:
-            api_app._idempotent_lookup(tmp_path, "scope", "key", fingerprint="f")
+            common.idempotent_lookup(tmp_path, "scope", "key", fingerprint="f")
         assert "不同的请求内容" in passthrough.value.message
     finally:
         monkeypatch.setattr(jobs, "idempotency_lookup", real)

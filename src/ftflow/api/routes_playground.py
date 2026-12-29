@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ftflow.api.common import (
     API_PREFIX,
     MAX_JOBS,
+    PROBLEM_MEDIA_TYPE,
     AppContext,
     ftw_problem_response,
     idempotency_key,
@@ -300,7 +301,7 @@ def _problem_with_extra(
     for key, value in extra.items():
         if key != "code":
             body[key] = value
-    return JSONResponse(status_code=status, content=body)
+    return JSONResponse(status_code=status, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def _concurrent_problem_response(

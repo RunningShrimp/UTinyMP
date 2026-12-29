@@ -37,9 +37,10 @@ from ftflow.agent.proposals import (
 from ftflow.core import (
     audit,
     chat,
-    confirm,
     doctor,
+    eval_report,
     export,
+    fs,
     generator,
     hardware,
     importer,
@@ -47,16 +48,14 @@ from ftflow.core import (
     logs,
     model_export,
     models,
-    overview,
     registry,
-    report,
     runner,
     selector,
     settings,
     sweep,
     vcs,
+    workspace,
 )
-from ftflow.core.compiler import compile_plan
 from ftflow.core.errors import (
     EXIT_APPROVAL,
     EXIT_CONFIG,
@@ -99,6 +98,22 @@ logger.addHandler(logging.NullHandler())
 CLI_ERROR_LOG = "state/logs/cli-errors.log"
 _error_file_handler: logging.FileHandler | None = None
 _error_file_target: str | None = None
+_CONFIRM_AFFIRMATIONS = frozenset({"y", "yes", "是", "好"})
+
+
+def _confirm(prompt: str, *, yes: bool = False) -> bool:
+    """人确认才动手；非交互环境未传 --yes 时直接抛 EXIT_CONFIG。"""
+    if yes:
+        sys.stdout.write("已用 --yes 批准执行\n")
+        return True
+    if not sys.stdin.isatty():
+        raise FtwError(
+            "非交互环境不能确认执行：加 --yes 显式批准",
+            code=EXIT_CONFIG,
+        )
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    return sys.stdin.readline().strip().lower() in _CONFIRM_AFFIRMATIONS
 
 EXIT_OK = 0
 # 实时跟随的节奏：日志 0.5 秒读一次，状态表 2 秒刷一次。
@@ -281,11 +296,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--token", default="", help="Bearer token；非本机监听时必须给")
     p_web.add_argument("--static", default="", help="前端 dist 目录；默认自动找仓库 web/dist")
 
-    p_import = add("import", "导入数据，或接管已有训练脚本")
+    p_import = add("import", "导入数据")
     p_import.add_argument("name", help="工程名")
     p_import.add_argument("--source", default="", help="数据文件路径（jsonl/json/csv/xlsx）")
     p_import.add_argument("--format", default="", choices=["", "jsonl", "json", "csv", "xlsx"])
-    p_import.add_argument("--from", dest="script", default="", help="已有训练脚本，包装成新工程")
 
     p_export = add(
         "export",
@@ -709,7 +723,7 @@ def _overview_lines(data: dict[str, Any]) -> list[str]:
 def _cmd_project_show(args: argparse.Namespace) -> int:
     """工程概览：Spec 摘要、数据版本、最近 run、锁文件漂移与可用磁盘。"""
     root = _project_root()
-    data = overview.project_overview(root, args.name)
+    data = workspace.project_overview(root, args.name)
     _emit(args.as_json, ok=True, code=EXIT_OK, message=f"工程 {args.name}",
           data=data, lines=_overview_lines(data))
     return EXIT_OK
@@ -724,7 +738,7 @@ def _cmd_project_archive(args: argparse.Namespace) -> int:
     if pending:
         lines.append(f"待归档的未提交改动（{len(pending)} 项，确认后一并提交）：")
         lines.extend(f"  {item}" for item in pending)
-        if not confirm.confirm("\n".join(lines) + "\n确认归档？输入 yes 继续：", yes=args.yes):
+        if not _confirm("\n".join(lines) + "\n确认归档？输入 yes 继续：", yes=args.yes):
             message = "已取消归档，没有改动"
             _emit(args.as_json, ok=True, code=EXIT_OK, message=message,
                   data={"project": args.name, "status": "rejected"}, lines=[message])
@@ -819,7 +833,7 @@ def _cmd_project_restore(args: argparse.Namespace) -> int:
         lines.extend(f"  {item}" for item in changed)
     else:
         lines.append("与该 tag 一致，没有文件要改")
-    if not confirm.confirm("\n".join(lines) + "\n确认恢复？输入 yes 继续：", yes=args.yes):
+    if not _confirm("\n".join(lines) + "\n确认恢复？输入 yes 继续：", yes=args.yes):
         message = "已取消恢复，没有改动"
         _emit(args.as_json, ok=True, code=EXIT_OK, message=message,
               data={"project": args.name, "status": "rejected"}, lines=[message])
@@ -1081,6 +1095,54 @@ def _selector_check_lines(root: Path, name: str) -> list[str]:
     return lines
 
 
+def _spec_overview_plan(project: Any) -> dict[str, Any]:
+    """直接从 Project Spec 构造步骤概览（不依赖已退役的 core.compiler）。"""
+    steps: list[dict[str, Any]] = []
+    previous: str | None = None
+    for step in project.data.pipeline:
+        step_id = f"data.{step.id}"
+        steps.append(
+            {
+                "id": step_id,
+                "kind": "data",
+                "params": step.params or {},
+                "depends_on": [previous] if previous else [],
+            }
+        )
+        previous = step_id
+    for index, training in enumerate(project.training.steps, start=1):
+        step_id = f"train.{training.method}.{training.task}"
+        if any(item["id"] == step_id for item in steps):
+            step_id = f"{step_id}#{index}"
+        steps.append(
+            {
+                "id": step_id,
+                "kind": "train",
+                "params": {
+                    "task": training.task,
+                    "method": training.method,
+                    "backend": training.backend,
+                    "model": project.model.id,
+                },
+                "depends_on": [previous] if previous else [],
+            }
+        )
+        previous = step_id
+    if project.evaluation.enabled:
+        steps.append(
+            {
+                "id": "eval.compare",
+                "kind": "eval",
+                "params": {
+                    "compare_with_base": project.evaluation.compare_with_base,
+                    "metrics": list(project.evaluation.metrics),
+                },
+                "depends_on": [previous] if previous else [],
+            }
+        )
+    return {"project": project.metadata.name, "steps": steps}
+
+
 def _cmd_show(args: argparse.Namespace) -> int:
     root = _project_root()
     path = root / "projects" / args.name / "project.yaml"
@@ -1089,22 +1151,23 @@ def _cmd_show(args: argparse.Namespace) -> int:
     project, errors = load_project(path)
     if errors:
         raise FtwError(f"工程校验失败：{errors[0]}", hint="先运行 ftflow validate <name>")
-    plan = compile_plan(project)
+    plan = _spec_overview_plan(project)
+    steps: list[dict[str, Any]] = plan["steps"]
     if not args.plan:
         lines = [
             f"name:  {project.metadata.name}",
             f"goal:  {project.metadata.goal}",
             f"model: {project.model.id}",
-            f"steps: {len(plan.steps)}（ftflow show {args.name} --plan 看明细）",
+            f"steps: {len(steps)}（ftflow show {args.name} --plan 看明细）",
         ]
-        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"工程 {args.name}", data=plan.to_dict(),
+        _emit(args.as_json, ok=True, code=EXIT_OK, message=f"工程 {args.name}", data=plan,
               lines=lines)
         return EXIT_OK
-    lines = [f"PLAN {project.metadata.name}  {len(plan.steps)} 步",
-             f"{'STEP':<26}{'KIND':<8}{'CACHE':<18}DEPENDS"]
-    lines += [f"{step.id:<26}{step.kind:<8}{step.cache_key:<18}{','.join(step.depends_on) or '-'}"
-              for step in plan.steps]
-    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"{len(plan.steps)} 步", data=plan.to_dict(),
+    lines = [f"PLAN {project.metadata.name}  {len(steps)} 步",
+             f"{'STEP':<26}{'KIND':<8}DEPENDS"]
+    lines += [f"{step['id']:<26}{step['kind']:<8}{','.join(step['depends_on']) or '-'}"
+              for step in steps]
+    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"{len(steps)} 步", data=plan,
           lines=lines)
     return EXIT_OK
 
@@ -1437,6 +1500,12 @@ def _resolve_static(value: str) -> Path | None:
         if not path.is_dir():
             raise FtwError(f"前端目录不存在：{path}", hint="先在 web/ 跑 pnpm build")
         return path
+    try:
+        packaged = fs.package_asset_dir("web") / "dist"
+        if packaged.is_dir():
+            return packaged
+    except FtwError:
+        pass
     candidate = Path(__file__).resolve().parents[3] / "web" / "dist"
     return candidate if candidate.is_dir() else None
 
@@ -1474,12 +1543,10 @@ def _cmd_web(args: argparse.Namespace) -> int:
 
 def _cmd_import(args: argparse.Namespace) -> int:
     root = _project_root()
-    if args.script:
-        return _import_script(root, args)
     if not args.source:
         raise FtwError(
-            "import 需要 --source 或 --from",
-            hint="数据用 --source <文件>；接管已有训练脚本用 --from <脚本>",
+            "import 需要 --source",
+            hint="数据用 --source <文件>",
         )
     project_dir = root / "projects" / args.name
     if not (project_dir / "project.yaml").is_file():
@@ -1495,22 +1562,6 @@ def _cmd_import(args: argparse.Namespace) -> int:
         lines.append(f"拒绝 {report['rejected']} 行；明细见 datasets/source/import.json")
     lines.append(f"下一步：ftflow run {args.name}")
     _emit(args.as_json, ok=True, code=EXIT_OK, message="导入完成", data=report, lines=lines)
-    return EXIT_OK
-
-
-def _import_script(root: Path, args: argparse.Namespace) -> int:
-    """接管已有训练脚本：生成包装工程，原脚本不被改动。"""
-    script = Path(args.script).expanduser()
-    report = importer.wrap_script(root, args.name, script)
-    lines = [
-        f"已接管：{script}",
-        f"包装工程：{report['project']}",
-        f"识别到：{report.get('detected') or '（脚本里没识别出模型/数据路径）'}",
-        f"原脚本哈希未变：{report['original_sha256'][:12]}",
-        "下一步：ftflow validate " + args.name,
-    ]
-    _emit(args.as_json, ok=True, code=EXIT_OK, message=f"已接管脚本：{script}",
-          data=report, lines=lines)
     return EXIT_OK
 
 
@@ -1799,7 +1850,7 @@ def _confirm_remote_up(name: str, target_alias: str, *, yes: bool, as_json: bool
     )
     sys.stderr.flush()
     answer = sys.stdin.readline().strip().lower()
-    if answer not in confirm.AFFIRMATIONS:
+    if answer not in _CONFIRM_AFFIRMATIONS:
         raise FtwError(
             f"已取消向远端目标 {target_alias} 派发训练",
             code=EXIT_APPROVAL,
@@ -2256,7 +2307,7 @@ def _cmd_report(args: argparse.Namespace) -> int:
     project_dir = root / "projects" / args.name
     if not (project_dir / "project.yaml").is_file():
         raise FtwError(f"工程不存在：{args.name}", hint="用 ftflow list 查看已有工程")
-    body = report.render_report(project_dir)
+    body = eval_report.render_report(project_dir)
     target = project_dir / "reports" / "report.md"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(body, encoding="utf-8")

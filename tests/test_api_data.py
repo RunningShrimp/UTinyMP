@@ -550,7 +550,11 @@ def test_g_chat_004_confirmed_split_applies_and_audits(demo: Path) -> None:
             "yes": True,
             "idempotency_key": f"apply-{proposal_id}",
         },
-        approval={"status": "approved", "kind": "split"},
+        approval={
+            "status": "approved",
+            "kind": "split",
+            "payload": {"project": "demo", "proposal_id": proposals.SPLIT_PROPOSAL},
+        },
         executors={"root": root},
     )
     assert result["leakage"]["ok"] is True
@@ -599,7 +603,11 @@ def test_g_chat_004_overlap_injection_fails_closed(demo: Path) -> None:
                 "yes": True,
                 "idempotency_key": "apply-overlap",
             },
-            approval={"status": "approved", "kind": "split"},
+            approval={
+                "status": "approved",
+                "kind": "split",
+                "payload": {"project": "dup", "proposal_id": proposals.SPLIT_PROPOSAL},
+            },
             executors={"root": root},
         )
     assert caught.value.code == 11  # fail-closed：HTTP 侧映射 409 conflict（09 §7）
@@ -694,17 +702,16 @@ def _make_fake_hub_adapter(
 
 
 def test_hub_adapters_lists_four_entries(demo: Path) -> None:
-    """GET /api/datasets/hub/adapters 返回 4 项（opendatalab/kaggle available=False）。"""
+    """GET /api/datasets/hub/adapters 返回 2 个已实现适配器（占位槽已移除）。"""
     client = _client(demo.parent.parent)
     resp = client.get("/api/datasets/hub/adapters")
     assert resp.status_code == 200
     adapters = resp.json()["adapters"]
-    assert len(adapters) == 4
+    assert len(adapters) == 2
     by_id = {item["id"]: item for item in adapters}
+    assert set(by_id) == {"modelscope", "hf"}
     assert by_id["modelscope"]["available"] is True
     assert by_id["hf"]["available"] is True
-    assert by_id["opendatalab"]["available"] is False
-    assert by_id["kaggle"]["available"] is False
 
 
 def test_hub_preview_validations_and_license_denied(

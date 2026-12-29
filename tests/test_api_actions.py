@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from ftflow.api import app as app_module
+from ftflow.api import routes_projects
 from ftflow.api.app import create_app
 from ftflow.core import jobs
 from ftflow.core.logs import TAIL_BYTES
@@ -252,7 +253,7 @@ def test_logs_stream_resets_after_truncation(workspace: Path) -> None:
 
     async def collect() -> list[dict[str, object]]:
         frames: list[dict[str, object]] = []
-        agen = app_module._stream_log(workspace, job_id, log_path)
+        agen = routes_projects.stream_log(workspace, job_id, log_path)
         try:
             frames.append(_frame(await agen.__anext__()))  # 历史尾巴
             log_path.write_text("new content\n", encoding="utf-8")  # truncate + 重写
@@ -286,7 +287,7 @@ def test_logs_stream_emits_error_frame_on_read_failure(
     monkeypatch.setattr(app_module.logs, "read_new", boom)
 
     async def collect() -> tuple[dict[str, object], bool]:
-        agen = app_module._stream_log(workspace, job_id, log_path)
+        agen = routes_projects.stream_log(workspace, job_id, log_path)
         try:
             frame = _frame(await agen.__anext__())
             with pytest.raises(StopAsyncIteration):

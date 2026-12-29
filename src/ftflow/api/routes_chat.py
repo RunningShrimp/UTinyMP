@@ -30,8 +30,6 @@ from ftflow.api.common import (
     MAX_PAGE_SIZE,
     AppContext,
     cap_bytes,
-    decode_cursor,
-    encode_cursor,
     ftw_problem_response,
     idempotency_key,
     idempotent_lookup,
@@ -51,7 +49,7 @@ from ftflow.api.routes_data import (
     _prepare_upload_staging_dir,
     _stream_upload_async,
 )
-from ftflow.core import chat, jobs, paths, settings
+from ftflow.core import chat, jobs, paths, settings, sqlite_store
 from ftflow.core.chat import (
     EVENT_APPROVAL_REQUESTED,
     EVENT_MESSAGE_APPENDED,
@@ -66,8 +64,6 @@ from ftflow.core.errors import (
 
 logger = logging.getLogger("ftflow.api.chat")
 
-# 会话列表扫描上限：core.chat.list_conversations 走 SQL LIMIT，此处给分页足够窗口。
-MAX_CONVERSATIONS_SCAN = 1000
 _CID_RE = re.compile(chat.CID_PATTERN, re.ASCII)
 _LOCAL_TARGET: dict[str, Any] = {"alias": "local", "label": "本机", "kind": "local"}
 _TRAIN_DEPLOY_ACTIONS = (None, "", "train")
@@ -494,27 +490,26 @@ def build_router(ctx: AppContext) -> APIRouter:
         cursor: str | None = None,
         sort: str = "-updated_at",
     ) -> dict[str, Any]:
-        """会话摘要列表（T-M1-14）：走 core.chat.list_conversations，cursor 分页。"""
+        """会话摘要列表（T-M1-14）：走 core.chat.list_conversations SQL keyset cursor 分页。"""
         if sort not in CONVERSATION_SORT_FIELDS:
             raise HTTPException(status_code=400, detail=f"不支持的排序字段：{sort}")
         rows = chat.list_conversations(
-            root, limit=MAX_CONVERSATIONS_SCAN, ascending=(sort == "updated_at")
+            root, limit=limit + 1, ascending=(sort == "updated_at"), cursor=cursor
         )
-        ids = [item.id for item in rows]
-        start = 0
-        if cursor:
-            anchor = decode_cursor(cursor)
-            if anchor not in ids:
-                raise HTTPException(status_code=400, detail="cursor 无效或已过期")
-            start = ids.index(anchor) + 1
-        window = rows[start : start + limit]
+        has_more = len(rows) > limit
+        window = rows[:limit]
         summaries = cap_bytes([_conversation_summary(item) for item in window])
-        more = len(summaries) < len(window) or start + len(window) < len(rows)
-        next_cursor = encode_cursor(window[len(summaries) - 1].id) if summaries and more else None
+        more = len(summaries) < len(window) or has_more
+        last = window[len(summaries) - 1] if summaries and more else None
+        next_cursor = (
+            sqlite_store.encode_cursor({"updated_at": last.updated_at, "id": last.id})
+            if last is not None
+            else None
+        )
         return {
             "conversations": summaries,
             "count": len(summaries),
-            "total": len(rows),
+            "total": chat.count_conversations(root),
             "next_cursor": next_cursor,
         }
 

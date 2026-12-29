@@ -86,6 +86,7 @@ CONVERSATION_SORT_FIELDS = ("updated_at", "-updated_at")
 JOB_TERMINAL_EVENTS = ("job.finished", "job.failed", "job.lost")
 
 # Problem Details 的错误分类：type 用稳定 URN 指明错误类别（RFC 9457 §3.1）。
+PROBLEM_MEDIA_TYPE = "application/problem+json"
 PROBLEM_TYPES: dict[int, str] = {
     400: "urn:ftflow:error:bad-request",
     401: "urn:ftflow:error:unauthorized",
@@ -250,7 +251,7 @@ def problem_response(
     )
     if hint:
         body["hint"] = hint
-    return JSONResponse(status_code=status, content=body)
+    return JSONResponse(status_code=status, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def conflict_problem(root: Path, request: Request, exc: IdempotencyConflictError) -> JSONResponse:
@@ -258,7 +259,7 @@ def conflict_problem(root: Path, request: Request, exc: IdempotencyConflictError
     body = problem_body(409, scrub(root, exc.message), request.url.path, code=exc.code)
     if exc.hint:
         body["hint"] = scrub(root, exc.hint)
-    return JSONResponse(status_code=409, content=body)
+    return JSONResponse(status_code=409, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def ftw_problem_response(root: Path, request: Request, exc: FtwError) -> JSONResponse:
@@ -285,7 +286,7 @@ def ftw_problem_response(root: Path, request: Request, exc: FtwError) -> JSONRes
     approval_id = getattr(exc, "approval_id", None)
     if approval_id:
         body["approval_id"] = approval_id
-    return JSONResponse(status_code=status, content=body)
+    return JSONResponse(status_code=status, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def data_problem(root: Path, request: Request, exc: FtwError) -> JSONResponse:
@@ -314,7 +315,7 @@ def target_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
         body = problem_body(404, message, request.url.path, code=code)
         if exc.hint:
             body["hint"] = scrub(root, exc.hint)
-        return JSONResponse(status_code=404, content=body)
+        return JSONResponse(status_code=404, content=body, media_type=PROBLEM_MEDIA_TYPE)
     if code == getattr(remote, "EXIT_ENV_PRECHECK", EXIT_PREFLIGHT):
         message = scrub(root, str(exc))
         body = problem_body(
@@ -322,7 +323,7 @@ def target_failure(root: Path, request: Request, exc: FtwError) -> JSONResponse:
         )
         if exc.hint:
             body["hint"] = scrub(root, exc.hint)
-        return JSONResponse(status_code=507, content=body)
+        return JSONResponse(status_code=507, content=body, media_type=PROBLEM_MEDIA_TYPE)
     return ftw_problem_response(root, request, exc)
 
 

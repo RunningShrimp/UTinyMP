@@ -26,6 +26,7 @@ from ftflow.api.common import (
     LOG_POLL_SECONDS,
     MAX_JOBS,
     MAX_PAGE_SIZE,
+    PROBLEM_MEDIA_TYPE,
     RUN_KINDS,
     SORT_FIELDS,
     AppContext,
@@ -324,7 +325,7 @@ def _drift_conflict_response(
     body["hand_edited_files"] = list(exc.hand_edited_files)
     body["adopted_files"] = list(exc.adopted_files)
     body["drifts"] = scrub_obj(root, exc.drifts)
-    return JSONResponse(status_code=409, content=body)
+    return JSONResponse(status_code=409, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def _replay_or_claim_config(
@@ -687,7 +688,7 @@ def _prebuild_readiness_error(proj_dir: Path, request: Request) -> JSONResponse 
     body = problem_body(422, readiness["message"], request.url.path, code=EXIT_QUALITY_GATE)
     body["hint"] = readiness["advice"]
     body["readiness"] = readiness
-    return JSONResponse(status_code=422, content=body)
+    return JSONResponse(status_code=422, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def _existing_project_dirs(root: Path) -> set[str]:
@@ -866,7 +867,9 @@ def _judge_response(
         request.url.path,
     )
     body.update({**compact, "replayed": replayed})
-    return JSONResponse(status_code=502, content=scrub_obj(root, body))
+    return JSONResponse(
+        status_code=502, content=scrub_obj(root, body), media_type=PROBLEM_MEDIA_TYPE
+    )
 
 
 def _replay_or_claim_judge(

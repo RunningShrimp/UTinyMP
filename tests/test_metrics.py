@@ -311,13 +311,33 @@ def test_api_job_detail_carries_the_series(
 
 
 def test_web_chart_self_check_passes() -> None:
-    """前端折线几何的自检脚本要绿（node 没有就跳过）。"""
-    script = Path(__file__).resolve().parents[1] / "web" / "scripts" / "check_chart.mjs"
-    if shutil.which("node") is None:
-        pytest.skip("没有 node，跳过前端自检")
-    result = subprocess.run(
-        ["node", str(script)], capture_output=True, text=True, check=False
-    )
+    """前端折线几何等工具函数的 Vitest 单测要绿（pnpm 没有就跳过）。"""
+    import errno
+
+    repo_root = Path(__file__).resolve().parents[1]
+    pnpm = shutil.which("pnpm")
+    if pnpm is None:
+        pytest.skip("没有 pnpm，跳过前端单测")
+    args = ["-C", "web", "exec", "vitest", "run", "src/lib/helpers.test.ts"]
+    try:
+        result = subprocess.run(
+            [pnpm, *args],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        if exc.errno != errno.ENOEXEC:
+            raise
+        # nvm/npm 部分版本的 pnpm 垫片刻意省略 shebang，须由 sh 解释执行（禁 shell=True）。
+        result = subprocess.run(
+            ["sh", pnpm, *args],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     assert result.returncode == 0, result.stdout + result.stderr
 
 

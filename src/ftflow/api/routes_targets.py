@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, SecretStr, field_validator
 
 from ftflow.api.common import (
     API_PREFIX,
+    PROBLEM_MEDIA_TYPE,
     TARGET_ALIAS_PATTERN,
     TARGET_ALIAS_RE,
     AppContext,
@@ -248,7 +249,7 @@ def _running_jobs_response(
     if exc.hint:
         body["hint"] = scrub(root, exc.hint)
     body["running_jobs"] = exc.running_jobs
-    return JSONResponse(status_code=409, content=body)
+    return JSONResponse(status_code=409, content=body, media_type=PROBLEM_MEDIA_TYPE)
 
 
 def _register_registry_routes(router: APIRouter, root: Path) -> None:

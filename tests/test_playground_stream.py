@@ -347,7 +347,7 @@ def test_playground_compare_stream_sequential_isolated_lanes_and_json_fallback(
     # 1. 未启动时返回 409 Problem Details JSON（非 StreamingResponse）
     inactive = client.post("/api/projects/demo/playground/compare/stream", json={"prompt": "你好"})
     assert inactive.status_code == 409
-    assert "application/json" in inactive.headers["content-type"]
+    assert "application/problem+json" in inactive.headers["content-type"]
 
     # 启动试聊
     assert (
@@ -370,7 +370,7 @@ def test_playground_compare_stream_sequential_isolated_lanes_and_json_fallback(
     ):
         bad = client.post("/api/projects/demo/playground/compare/stream", json=bad_payload)
         assert bad.status_code == 422
-        assert "application/json" in bad.headers["content-type"]
+        assert "application/problem+json" in bad.headers["content-type"]
 
     # 3. /health 未就绪（503 / 302 / ConnectError）均在流前返回 503 Problem Details JSON
     for health_val in (
@@ -390,7 +390,7 @@ def test_playground_compare_stream_sequential_isolated_lanes_and_json_fallback(
             "/api/projects/demo/playground/compare/stream", json={"prompt": "你好"}
         )
         assert not_ready.status_code == 503
-        assert "application/json" in not_ready.headers["content-type"]
+        assert "application/problem+json" in not_ready.headers["content-type"]
 
     # 4. 严格串行、两路消息完全隔离、安全 httpx 参数（禁重定向与 env proxy）
     base_msgs = [
@@ -712,7 +712,7 @@ def test_playground_lock_blocker_skips_remote_and_non_gpu_serve(
     from ftflow.core import runner
 
     monkeypatch.setattr(runner.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(runner.llamafactory, "has_gpu", lambda: True)
+    monkeypatch.setattr(runner._engine(), "has_gpu", lambda: True)
     monkeypatch.setattr(
         routes_playground, "_playground_lock_names", lambda proj, name: ("project-demo", "gpu-all")
     )
@@ -889,7 +889,7 @@ def test_playground_compare_edge_cases_and_eof(
     ):
         over = client.post(path, json={"system": "你是客服", "messages": msgs_64})
         assert over.status_code == 422
-        assert "application/json" in over.headers["content-type"]
+        assert "application/problem+json" in over.headers["content-type"]
 
     # 3. 63 条消息 + system（拼接后恰 64）以及已有 system 的 64 条消息均放行
     ok_health = httpx.Response(200, json={"status": "ok", "adapter": True, "device": "cpu"})
@@ -968,14 +968,14 @@ def test_playground_compare_edge_cases_and_eof(
         json={"prompt": "", "finetuned_messages": [{"role": "user", "content": "你好"}]},
     )
     assert ft_only_stream.status_code == 422
-    assert "application/json" in ft_only_stream.headers["content-type"]
+    assert "application/problem+json" in ft_only_stream.headers["content-type"]
 
     ft_only_sync = client.post(
         "/api/projects/demo/playground/compare",
         json={"prompt": "", "finetuned_messages": [{"role": "user", "content": "你好"}]},
     )
     assert ft_only_sync.status_code == 422
-    assert "application/json" in ft_only_sync.headers["content-type"]
+    assert "application/problem+json" in ft_only_sync.headers["content-type"]
 
 
 def test_pick_test_sample_bounds_single_line_read(
