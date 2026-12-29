@@ -690,11 +690,13 @@ def collect_remote_export(
     fetched = _fetch_verified_export(target, remote_job_id, project_dir, safe_export_id)
     manifest = _finalize_collected_manifest(export_dir, project_dir, safe_export_id, fetched)
     state_path = export_dir / REMOTE_EXPORT_STATE_FILENAME
-    remote_cleaned = bool(_load_json_dict(state_path, project_dir).get("remote_cleaned", False))
+    existing_state = _load_json_dict(state_path, project_dir)
+    remote_cleaned = bool(existing_state.get("remote_cleaned", False))
     _write_sidecar_state(
         export_dir,
         project_dir,
         {
+            **existing_state,
             "export_id": safe_export_id,
             "remote_target": alias,
             "remote_job_id": remote_job_id,

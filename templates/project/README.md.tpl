@@ -10,9 +10,15 @@ python build_data.py
 bash launch.sh --dry-run
 ```
 
+Windows / 跨平台：
+
+```bash
+python launch.py --dry-run
+```
+
 第三条是**干跑**：它只打印将要执行的训练命令，不会训练任何模型。
 真正的训练需要 LLaMA-Factory 与 GPU（本机没有时先只跑 `--dry-run` 验链路）。
-`launch.sh` 不带 `--dry-run` 时会调用 `python3 train/train.py`，由它转交 `llamafactory-cli` 启动训练。
+`launch.sh` / `launch.py` 不带 `--dry-run` 时会调用 `train/train.py`，由它转交 `llamafactory-cli` 启动训练。
 
 ## 目录
 
@@ -23,7 +29,8 @@ build_data.py         数据管线：inspect → normalize → dedupe → qualit
 train/train.py        薄封装：拼引擎 CLI、起子进程、转发日志（无训练循环）
 train/recipe.yaml     本次训练的 LLaMA-Factory 配方
 recipes/              可复用配方（与 train/recipe.yaml 同源，sweep/评测按此路径取）
-launch.sh             数据构建 + 训练启动
+launch.sh             数据构建 + 训练启动（POSIX）
+launch.py             数据构建 + 训练启动（跨平台 / Windows）
 pipelines/            管线定义（由 Spec 生成）
 datasets/source/      原始数据（不入库）
 datasets/validated/   构建后的 train/valid/test（不入库）

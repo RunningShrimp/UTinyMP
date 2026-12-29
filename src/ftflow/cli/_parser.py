@@ -173,6 +173,16 @@ def _add_eval_serve_web_parsers(sub: _SubParsers, common: argparse.ArgumentParse
     p_web.add_argument("--port", type=int, default=8000, help="端口，默认 8000")
     p_web.add_argument("--token", default="", help="Bearer token；非本机监听时必须给")
     p_web.add_argument("--static", default="", help="前端 dist 目录；默认自动找仓库 web/dist")
+    p_web.add_argument(
+        "--open",
+        action="store_true",
+        help="服务就绪后自动在默认浏览器打开控制台",
+    )
+    p_web.add_argument(
+        "--app",
+        action="store_true",
+        help="以独立应用窗口（Edge/Chrome --app）启动控制台，未找到时回退默认浏览器",
+    )
 
 
 def _add_artifact_parsers(sub: _SubParsers, common: argparse.ArgumentParser) -> None:
@@ -455,10 +465,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"ftflow {__version__}")
     parser.add_argument("--json", action="store_true", dest="as_json", help="输出 JSON 信封")
+    parser.add_argument(
+        "--compact",
+        action="store_true",
+        dest="compact",
+        help="压缩 JSON 输出至 ≤4 KB（供 Coding Agent 低 token 消费）",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     # PRD §10.4：每个子命令都支持 --json，放在子命令前后都行。
-    # default=SUPPRESS：子命令没给 --json 时不写这个属性，
+    # default=SUPPRESS：子命令没给 --json/--compact 时不写对应属性，
     # 否则子解析器的默认值 False 会盖掉全局的 True（ftflow --json list 就废了）。
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -467,6 +483,13 @@ def build_parser() -> argparse.ArgumentParser:
         dest="as_json",
         default=argparse.SUPPRESS,
         help="输出 JSON 信封",
+    )
+    common.add_argument(
+        "--compact",
+        action="store_true",
+        dest="compact",
+        default=argparse.SUPPRESS,
+        help="压缩 JSON 输出至 ≤4 KB（供 Coding Agent 低 token 消费）",
     )
 
     _add_workspace_parsers(sub, common)

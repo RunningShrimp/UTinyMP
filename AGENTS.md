@@ -53,7 +53,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | uv 缓存 | 沙箱需设 `UV_CACHE_DIR=<repo>/.cache/uv`、`UV_PYTHON_INSTALL_DIR=<repo>/.cache/uv-python` | `uv python list` |
 | 远端派发 | agent 绑 127.0.0.1 经 ssh urllib 调；失联 60s 标 `lost`、重连补收；指纹钉 `~/.ftflow/known_hosts`（变退 18）；代码指纹与原子升级回滚（ADR-0010/0032）；无嵌套容器云卡走 `managed_venv`（ADR-0033）；detached 字节/行边界增量遥测 `/jobs/{id}/telemetry` 已落地（ADR-0032） | ssh 跑 `ftflow train --target` |
 | 对话闭环 | chat 全回合链真机已通（2026-11-17）；send 做终态对账；REPL `/approve` 批准，部署 L3 不代批 | `docs/guide/chat-e2e.md` |
-| M1/M2/M3 底座 | 体检/5步（ADR-0025）；数据台（ADR-0026）；监控自愈（ADR-0027）；评测/导出（ADR-0028）；两阶段合成/多币种（ADR-0029）；双源拉取/数据集（ADR-0030）；对话助手/卡片深链（ADR-0031）；云卡向导/原子升级/detached 遥测（ADR-0032）；Podman/Docker 双引擎/动态 CUDA/`managed_venv`（ADR-0033）；M3-C（`REQ-CLOUD-004`/`REQ-EVAL-103`）待落地 | 单测、Vitest 与 `node web/scripts/check_hygiene.mjs` |
+| M1/M2/M3 底座 | 体检/5步（ADR-0025）；数据台（ADR-0026）；监控自愈（ADR-0027）；评测/导出（ADR-0028）；两阶段合成/多币种（ADR-0029）；双源拉取/数据集（ADR-0030）；对话助手/卡片深链（ADR-0031）；云卡向导/原子升级/detached 遥测（ADR-0032）；Podman/Docker 双引擎/动态 CUDA/`managed_venv`（ADR-0033）；M3-C（`REQ-CLOUD-004`/`REQ-EVAL-103`）与 Playground 回流飞轮已落地；M4-A 跨平台/FinOps/文档造数（ADR-0034） | 单测、Vitest 与 `node web/scripts/check_hygiene.mjs` |
 
 ### 1.2 门禁四档
 完整命令见 `docs/guide/gates.md`。提交前必过：构建+静态检查、测试（退出码 0）、`scripts/fitness_check.sh`（退出码 0）；改 `web/` 加前端构建与 `node web/scripts/check_hygiene.mjs`。按改动加跑：CLI/Spec/生成器→运行冒烟；容器→容器；adapter/配方→训练；评测审计→评测；蒸馏→蒸馏·离线；画像/提案/收集→数据 Agent；API/前端/SSE→Web 写操作；supervisor/daemon→daemon。未跑档写「未验证」并进 §1.3。
@@ -64,7 +64,8 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | 项 | 现状 | 复核方式 | 期限 |
 | --- | --- | --- | --- |
 | llama.cpp 在线摘要 | GitHub API 403，内置 SHA-256 为空（fail-closed 退 10）；离线用 `FTFLOW_LLAMA_CPP_DIR` | 联网录入真实摘要后跑 `test_llama_cpp.py` | 联网核验前 |
-| M3-A/B 真实云卡 GPU 端到端闭环 | 仅无 GPU VM 离线验证，cu118/121/124、Docker --gpus、managed_venv 与遥测未真机跑通 | 在 AutoDL 与 Runpod 实测 `ftflow train --target` 并附日志 | 阶段 0 验收前 |
+| M3-A/B/C 真实云卡 GPU 端到端闭环 | 仅无 GPU VM 离线验证，cu118/121/124、Docker --gpus、managed_venv、遥测与远端导出/试聊未真机跑通 | 在 AutoDL 与 Runpod 实测 `ftflow train --target`、远端导出与试聊并附日志 | 阶段 0 验收前 |
+| M4-A 跨平台与外部集成真机核验 | 仅 Linux VM 离线验证，Windows `LockFileEx`/`icacls`/`SSH_ASKPASS`、macOS/Windows CI、Runpod/AutoDL/Vast.ai 实盘 API 与 `docling`/`mineru` 二进制未实测 | 推送三端 CI 与真实环境冒烟并附日志 | M4-A 正式发布前 |
 
 ## 2 不可妥协底线
 
@@ -118,7 +119,7 @@ grep -nE '尽量|适当|合理|优雅|强大|完美|高质量|简洁|完善|丰�
 | R3 | Agent 想拼 shell/直起训练 | 只调结构化工具，经 Runtime/Worker | 单一执行路径 | `grep -rn "shell=True"` 只命中 runtime |
 | R4 | 破坏性/高成本动作 | 删数据/付费批量/高成本 GPU/发布模型/破契约/新依赖/改环境均须审批 | 有 approval 记录 | §7.3 |
 | R5 | 想 `git add -A` 或提权重/数据 | 只 add 显式文本；大文件入 `.gitignore` 与 pre-commit | diff 无大文件 | `git diff --stat` |
-| R6 | GPU 任务并发 | 同 GPU 训练独占串行；本机 MPS 不占远端锁 | 无并发 GPU 任务 | `core/locks.py` flock；冲突退 17 |
+| R6 | GPU 任务并发 | 同 GPU 训练独占串行；本机 MPS 不占远端锁 | 无并发 GPU 任务 | `core/locks.py` flock/LockFileEx；冲突退 17 |
 | R7 | 改在跑进程脚本/配置 | 只对下次启动生效并注明 | 当轮参数不变 | `cmd.json` 对比 |
 | R8 | 续训 | 不改超参、不手载权重；从最新可恢复 ckpt 起 | 凭证可比对 | 交付附凭证 |
 | R9 | 改 LoRA rank | 先 merge 旧 adapter 再新训 | 不覆盖旧权重 | 产物目录 |
@@ -274,7 +275,7 @@ spec 13 节（背景/目标/非目标/角色/场景/功能/非功能/契约/异�
 ```text
 <project>/
   project.yaml ftflow.lock .git/ .gitignore
-  README.md requirements.txt launch.sh build_data.py eval.py
+  README.md requirements.txt launch.sh launch.py build_data.py eval.py
   train/{train.py,recipe.yaml}  serve/app.py
   datasets/{source,processed,validated}/   # processed/vNNN 不可变 + dataset.yaml
   pipelines/data_pipeline.yaml  recipes/llamafactory_sft.yaml
@@ -284,7 +285,7 @@ spec 13 节（背景/目标/非目标/角色/场景/功能/非功能/契约/异�
   reports/{data_quality,evaluation,leakage,distill,profile}.json generation.md
 ```
 
-Agent 属控制面，提案/审计/快照写 workspace `agent/{proposals,audit,snapshots}/<name>/`（ADR-0004、G6）。
+Agent 属控制面，提案/审计/快照写 workspace `agent/{proposals,audit,snapshots}/<name>/`（ADR-0004、G6）；工作区级云卡 FinOps 审计写 `agent/audit/_cloud/events.jsonl`。
 
 | # | 当 | 做 | 判据 |
 | --- | --- | --- | --- |

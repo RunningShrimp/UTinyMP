@@ -792,7 +792,11 @@ export function ExportDeployPanel({
         </button>
       </div>
 
-      {error ? <div className="notice error">{error}</div> : null}
+      {error ? (
+        <div className="notice error" role="alert">
+          {error}
+        </div>
+      ) : null}
       {notice ? (
         <p className="banner ok-banner">
           <CheckCircleIcon size={14} /> {notice}

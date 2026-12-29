@@ -543,6 +543,10 @@ export function PlaygroundPanel({
       setTurns([]);
       setBaseMessages([]);
       setFinetunedMessages([]);
+      adoptIdempotencyKeysRef.current.clear();
+      setAdoptingTurnId(null);
+      setAdoptedTurns({});
+      setAdoptErrors({});
       setSessionSeed(makeSessionSeed(name));
       onStatusChangeRef.current?.(false);
       await runStartRequest(target, epoch);
@@ -849,6 +853,7 @@ export function PlaygroundPanel({
         idempotencyKey,
       );
       if (epochRef.current !== epoch) return;
+      adoptIdempotencyKeysRef.current.delete(turn.id);
       const snapshotPart = res.snapshot ? `（快照：${res.snapshot}）` : "";
       const feedback = `已加入训练集${snapshotPart}`;
       setAdoptedTurns((prev) => ({ ...prev, [turn.id]: feedback }));
@@ -1074,7 +1079,7 @@ export function PlaygroundPanel({
       ) : null}
 
       {error ? (
-        <div className="notice error playground-alert">
+        <div className="notice error playground-alert" role="alert">
           <div>{error}</div>
           {blockingJob ? (
             <div className="export-panel-actions">

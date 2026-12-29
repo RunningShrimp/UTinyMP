@@ -86,6 +86,7 @@ TEMPLATES = (
     ("README.md.tpl", "README.md"),
     ("requirements.txt.tpl", "requirements.txt"),
     ("launch.sh.tpl", "launch.sh"),
+    ("launch.py.tpl", "launch.py"),
     ("build_data.py.tpl", "build_data.py"),
     ("_runtime.py.tpl", "_runtime.py"),
     ("eval.py.tpl", "eval.py"),

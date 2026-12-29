@@ -92,3 +92,35 @@ jobs:
 
       - name: Run web hygiene check
         run: node web/scripts/check_hygiene.mjs
+
+  cross-platform:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --frozen
+
+      - name: Run Ruff linter
+        run: uv run ruff check .
+
+      - name: Run cross-platform pytest subset
+        run: >-
+          uv run pytest
+          tests/test_xplat_core.py
+          tests/test_xplat_runtime.py
+          tests/test_lock.py
+          tests/test_verify.py
+          tests/test_core_foundation.py
+          tests/test_cli_compact_and_desktop.py

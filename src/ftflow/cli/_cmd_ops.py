@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import re
 import sys
+import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -41,6 +42,8 @@ from ftflow.deploy import dispatch, orchestrate, remote
 from ftflow.supervisor import daemon as daemon_module
 from ftflow.supervisor import service
 from ftflow.supervisor.service import reap
+
+from . import _desktop
 
 if TYPE_CHECKING:
     from .main import CliContext
@@ -267,19 +270,7 @@ def cmd_serve(args: argparse.Namespace, ctx: CliContext) -> int:
     return code
 
 
-def cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
-    root = ctx.project_root()
-    if not (root / "ftflow.yaml").is_file():
-        raise FtwError("workspace 未初始化", hint="先 ftflow init")
-    if args.host not in {"127.0.0.1", "localhost", "::1"} and not args.token:
-        raise FtwError(
-            "非本机监听必须带 --token",
-            hint="本机调试保持默认 127.0.0.1；对外暴露时加 --token",
-        )
-    from ftflow.api.app import create_app
-
-    static = ctx.resolve_static(args.static)
-    url = f"http://{args.host}:{args.port}"
+def _web_startup_lines(url: str, static: Path | None, token: str) -> list[str]:
     lines = [
         f"控制台：{url}",
         "控制面 API：/api/health /api/projects /api/settings /api/doctor",
@@ -288,17 +279,55 @@ def cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
         lines.append(f"前端：{url}/（静态目录 {static}）")
     else:
         lines.append("前端未托管：web/ 跑 pnpm build 后自动生效，或用 pnpm dev")
-    if not args.token:
+    if not token:
         lines.append("未设 token：只绑本机，不要 --host 0.0.0.0")
+    return lines
+
+
+def cmd_web(args: argparse.Namespace, ctx: CliContext) -> int:
+    root = ctx.project_root()
+    if not (root / "ftflow.yaml").is_file():
+        raise FtwError("workspace 未初始化", hint="先 ftflow init")
+    is_loopback = args.host in _desktop.LOOPBACK_HOSTS
+    if not is_loopback and not args.token:
+        raise FtwError(
+            "非本机监听必须带 --token",
+            hint="本机调试保持默认 127.0.0.1；对外暴露时加 --token",
+        )
+    app_mode = bool(getattr(args, "app", False))
+    open_browser = bool(getattr(args, "open", False))
+    if (app_mode or open_browser) and not is_loopback:
+        raise FtwError(
+            "--app/--open 仅允许监听本机回环地址（127.0.0.1 / localhost / ::1）",
+            code=EXIT_CONFIG,
+            hint="去掉 --app/--open，或将 --host 改回 127.0.0.1",
+        )
+    from ftflow.api.app import create_app
+
+    static = ctx.resolve_static(args.static)
+    if app_mode or open_browser:
+        url = _desktop.format_loopback_url(args.host, args.port)
+    elif is_loopback and ":" in args.host:
+        url = f"http://[{args.host}]:{args.port}"
+    else:
+        url = f"http://{args.host}:{args.port}"
+    lines = _web_startup_lines(url, static, args.token)
     ctx.emit(args.as_json, ok=True, code=EXIT_OK, message="Web 控制台启动中", lines=lines)
     import uvicorn
 
-    uvicorn.run(
-        create_app(root, args.token or None, static),
-        host=args.host,
-        port=args.port,
-        log_level="warning",
-    )
+    stop_event = threading.Event()
+    if app_mode or open_browser:
+        _desktop.start_ui_launcher(url, app_mode=app_mode, stop_event=stop_event)
+    try:
+        uvicorn.run(
+            create_app(root, args.token or None, static),
+            host=args.host,
+            port=args.port,
+            log_level="warning",
+        )
+    finally:
+        # 退出时只停 UI 启动线程，绝不触碰任何在跑训练任务（R1）。
+        stop_event.set()
     return EXIT_OK
 
 
@@ -1113,9 +1142,11 @@ def cmd_daemon(args: argparse.Namespace, ctx: CliContext) -> int:
 
 
 def cmd_status(args: argparse.Namespace, ctx: CliContext) -> int:
-    if args.watch and args.as_json:
+    is_compact = bool(getattr(args, "compact", False))
+    if args.watch and (args.as_json or is_compact):
+        flag = "--compact" if is_compact else "--json"
         raise FtwError(
-            "--json 不能与 --watch 同用：监视是连续输出，没法装进一个信封",
+            f"{flag} 不能与 --watch 同用：监视是连续输出，没法装进一个信封",
             code=EXIT_CONFIG,
         )
     if args.watch:
@@ -1199,9 +1230,11 @@ def _validated_cli_log_path(root: Path, job: jobs.Job) -> Path:
 
 
 def cmd_logs(args: argparse.Namespace, ctx: CliContext) -> int:
-    if args.follow and args.as_json:
+    is_compact = bool(getattr(args, "compact", False))
+    if args.follow and (args.as_json or is_compact):
+        flag = "--compact" if is_compact else "--json"
         raise FtwError(
-            "--json 不能与 -f 同用：跟随是连续输出，没法装进一个信封",
+            f"{flag} 不能与 -f 同用：跟随是连续输出，没法装进一个信封",
             code=EXIT_CONFIG,
         )
     root = ctx.project_root()

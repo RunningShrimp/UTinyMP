@@ -312,9 +312,11 @@ def _cmd_chat_list(args: argparse.Namespace, ctx: CliContext) -> int:
 
 def _cmd_chat_repl(args: argparse.Namespace, ctx: CliContext) -> int:
     """交互式 REPL（01-conversation §5）：逐行读 stdin，内建命令 + 普通消息。"""
-    if args.as_json:
+    is_compact = bool(getattr(args, "compact", False))
+    if args.as_json or is_compact:
+        flag = "--compact" if is_compact else "--json"
         raise FtwError(
-            "--json 不能与交互 REPL 同用：REPL 是连续输出，没法装进一个信封",
+            f"{flag} 不能与交互 REPL 同用：REPL 是连续输出，没法装进一个信封",
             code=EXIT_CONFIG,
         )
     root = ctx.project_root()

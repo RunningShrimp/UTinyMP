@@ -604,12 +604,16 @@ export function EvalComparePanel({
       </div>
 
       {adaptersError ? (
-        <div className="notice error">读取权重版本列表失败：{adaptersError}</div>
+        <div className="notice error" role="alert">
+          读取权重版本列表失败：{adaptersError}
+        </div>
       ) : null}
 
       {evalFeedback ? (
         evalFeedback.kind === "error" ? (
-          <div className="notice error eval-feedback">{evalFeedback.text}</div>
+          <div className="notice error eval-feedback" role="alert">
+            {evalFeedback.text}
+          </div>
         ) : (
           <p className="banner ok-banner eval-feedback">
             <CheckCircleIcon size={14} /> {evalFeedback.text}
@@ -712,7 +716,11 @@ export function EvalComparePanel({
           调用前会先执行零费用预估（dry_run）；仅在你显式点击「确认调用付费裁判」后才会发送请求。
         </p>
 
-        {judgeError ? <div className="notice error">{judgeError}</div> : null}
+        {judgeError ? (
+          <div className="notice error" role="alert">
+            {judgeError}
+          </div>
+        ) : null}
         {judgeNotice ? (
           <p className="banner ok-banner">
             <CheckCircleIcon size={14} /> {judgeNotice}

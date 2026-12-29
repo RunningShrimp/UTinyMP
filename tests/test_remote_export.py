@@ -1008,3 +1008,134 @@ def test_api_remote_export_collect_route_and_remote_not_found_404(
     assert replayed.json()["replayed"] is True
     assert call_count == 2
 
+
+def test_remote_export_recollect_preserves_cleaned_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, project, _client = _setup_workspace(tmp_path)
+    _stub_verified_remote(monkeypatch)
+    exp_dir = project / "artifacts" / "exports" / "exp-001-merged"
+    exp_dir.mkdir(parents=True)
+    (exp_dir / model_export.MANIFEST_NAME).write_text(
+        json.dumps({"format": "merged", "files": []}), encoding="utf-8"
+    )
+    state_path = exp_dir / remote_export.REMOTE_EXPORT_STATE_FILENAME
+    state_path.write_text(
+        json.dumps(
+            {
+                "export_id": "exp-001-merged",
+                "remote_target": "gpu-1",
+                "remote_job_id": "job-r1",
+                "remote_cleaned": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    rel_weight = "artifacts/exports/exp-001-merged/model.safetensors"
+
+    def _fake_agent(
+        _t: dict[str, Any], method: str, path: str, _p: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        if (method, path) == ("POST", "/jobs/job-r1/cleanup"):
+            return {"ok": True, "removed_paths": [rel_weight], "freed_bytes": 12}
+        if (method, path) == ("GET", "/jobs/job-r1"):
+            return {"id": "job-r1", "status": "succeeded", "exit_code": 0}
+        if (method, path) == ("GET", "/jobs/job-r1/manifest"):
+            return {"files": [{"path": rel_weight, "sha256": _sha256(b"x"), "size": 1}]}
+        return {}
+
+    monkeypatch.setattr(remote, "agent_call", _fake_agent)
+    monkeypatch.setattr(
+        remote,
+        "fetch_artifacts",
+        lambda *_a: [{"path": rel_weight, "status": "skipped", "sha256": _sha256(b"x")}],
+    )
+    remote_export.cleanup_remote_export(root, "demo", "exp-001-merged", confirm=True)
+    original_cleaned_at = json.loads(state_path.read_text("utf-8"))["cleaned_at"]
+    assert original_cleaned_at
+
+    res = remote_export.collect_remote_export(root, "demo", "job-r1", "gpu-1", "exp-001-merged")
+    assert res["remote_cleaned"] is True
+    updated = json.loads(state_path.read_text("utf-8"))
+    assert updated["remote_cleaned"] is True
+    assert updated["cleaned_at"] == original_cleaned_at
+
+
+def test_remote_export_collect_rejects_bool_exit_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _project, _client = _setup_workspace(tmp_path)
+    _stub_verified_remote(monkeypatch)
+    job_id = jobs.next_id()
+    jobs.create_job(root, job_id, "demo", "model.export.remote", "cmd", f"state/logs/{job_id}.log")
+    jobs.mark_running(root, job_id)
+    monkeypatch.setattr(
+        remote,
+        "agent_call",
+        lambda *_a, **_kw: {"id": job_id, "status": "succeeded", "exit_code": True},
+    )
+    fetch_called = False
+
+    def _forbid_fetch(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+        nonlocal fetch_called
+        fetch_called = True
+        return []
+
+    monkeypatch.setattr(remote, "fetch_artifacts", _forbid_fetch)
+    with pytest.raises(FtwError) as err:
+        remote_export.collect_remote_export(root, "demo", job_id, "gpu-1", "exp-001-merged")
+    assert err.value.code == EXIT_REMOTE_VERIFY
+    assert fetch_called is False
+    assert jobs.get_job(root, job_id).status == "running"
+
+
+def test_api_export_idempotency_conflict_remote_and_local(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _root, _project, client = _setup_workspace(tmp_path)
+    _stub_verified_remote(monkeypatch)
+    calls = 0
+
+    def _fake_dispatch(
+        ws_root: Path,
+        name: str,
+        target_alias: str,
+        _opts: remote_export.RemoteExportOptions,
+    ) -> tuple[jobs.Job, dict[str, Any]]:
+        nonlocal calls
+        calls += 1
+        jid = jobs.next_id()
+        jobs.create_job(
+            ws_root, jid, name, "model.export.remote", "cmd", f"state/logs/{jid}.log"
+        )
+        jobs.mark_running(ws_root, jid)
+        return jobs.get_job(ws_root, jid), {
+            "export_id": "exp-001-merged",
+            "output_dir": "artifacts/exports/exp-001-merged",
+            "template": "qwen",
+            "template_warning": None,
+            "cli": f"ftflow model export demo --format merged --target {target_alias}",
+            "target": target_alias,
+        }
+
+    monkeypatch.setattr(remote_export, "dispatch_remote_export", _fake_dispatch)
+    headers = {"Idempotency-Key": "shared-exp-key"}
+    first = client.post(
+        "/api/projects/demo/model/exports",
+        json={"format": "merged", "target": "gpu-1"},
+        headers=headers,
+    )
+    assert first.status_code == 202
+    local_conflict = client.post(
+        "/api/projects/demo/model/exports",
+        json={"format": "merged"},
+        headers=headers,
+    )
+    assert local_conflict.status_code == 409
+    remote_conflict = client.post(
+        "/api/projects/demo/model/exports",
+        json={"format": "gguf", "target": "gpu-1"},
+        headers=headers,
+    )
+    assert remote_conflict.status_code == 409
+    assert calls == 1

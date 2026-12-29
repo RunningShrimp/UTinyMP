@@ -15,7 +15,6 @@ import re
 import select
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
@@ -26,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from ftflow.core import platform_ops
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 
 CONNECT_TIMEOUT = 8
@@ -43,6 +43,7 @@ _PTY_TRAMPOLINE = (
     "fcntl.ioctl(0, termios.TIOCSCTTY, 0); "
     "os.execvp(sys.argv[1], sys.argv[1:])"
 )
+_ASKPASS_ENV_VAR = "FTFLOW_SSH_ASKPASS_SECRET"
 _UMASK_LOCK = threading.Lock()
 
 # 远端 agent 目录：ssh 的远端命令走 shell，用 $HOME；scp 走 SFTP，不展开 $HOME，用 ~。
@@ -301,12 +302,12 @@ def _pin_host_key_line(
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o600)
+        platform_ops.restrict_private_mode(Path(tmp_name), 0o600)
         os.replace(tmp_name, path)
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
         raise
-    os.chmod(path, 0o600)
+    platform_ops.restrict_private_mode(path, 0o600)
 
 
 def _ssh_options(
@@ -335,6 +336,9 @@ def _ssh_options(
     argv += ["-o", f"UserKnownHostsFile={kh_path}"]
     if accept_new or known_hosts is not None:
         argv += ["-o", "HashKnownHosts=no", "-o", "ControlMaster=no"]
+    elif sys.platform == "win32":
+        # Windows OpenSSH 不支持 ControlMaster Unix socket 复用，显式关闭。
+        argv += ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
     else:
         argv += [
             "-o", "ControlMaster=auto",
@@ -487,7 +491,8 @@ def _write_pubkey_atomic(pub_path: Path, pubkey: str) -> None:
             handle.write(pubkey + "\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp_name, 0o644)
+        if sys.platform != "win32":
+            os.chmod(tmp_name, 0o644)
         os.replace(tmp_name, pub_path)
     except BaseException:
         Path(tmp_name).unlink(missing_ok=True)
@@ -641,21 +646,22 @@ def _ensure_platform_keypair(
     ftflow_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     if ftflow_dir.is_symlink() or not ftflow_dir.is_dir():
         raise FtwError("~/.ftflow 必须是普通目录", code=EXIT_CONFIG)
-    os.chmod(ftflow_dir, 0o700)
+    platform_ops.restrict_private_mode(ftflow_dir, 0o700)
     priv_path = ftflow_dir / "id_ed25519"
     pub_path = ftflow_dir / "id_ed25519.pub"
     if priv_path.is_symlink() or pub_path.is_symlink():
         raise FtwError("平台密钥文件不能是符号链接", code=EXIT_CONFIG)
     if priv_path.exists() and not pub_path.exists():
-        os.chmod(priv_path, 0o600)
+        platform_ops.restrict_private_mode(priv_path, 0o600)
         derive = derive_pubkey if derive_pubkey is not None else _derive_pubkey_file
         derive(priv_path, pub_path)
     elif not priv_path.exists():
         _generate_keypair_files(priv_path, pub_path)
     if priv_path.is_symlink() or pub_path.is_symlink():
         raise FtwError("平台密钥文件不能是符号链接", code=EXIT_CONFIG)
-    os.chmod(priv_path, 0o600)
-    os.chmod(pub_path, 0o644)
+    platform_ops.restrict_private_mode(priv_path, 0o600)
+    if sys.platform != "win32":
+        os.chmod(pub_path, 0o644)
     return priv_path, pub_path
 
 
@@ -706,19 +712,19 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
     if proc.poll() is not None:
         return
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        platform_ops.kill_process_group(proc.pid, force=False)
     except ProcessLookupError:
         return
-    except OSError:
+    except (OSError, ValueError):
         proc.terminate()
     try:
         proc.wait(timeout=PTY_TERM_WAIT_S)
     except subprocess.TimeoutExpired:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            platform_ops.kill_process_group(proc.pid, force=True)
         except ProcessLookupError:
             return
-        except OSError:
+        except (OSError, ValueError):
             proc.kill()
         proc.wait(timeout=PTY_TERM_WAIT_S)
 
@@ -817,7 +823,67 @@ def _spawn_pty_ssh(argv: list[str], slave_fd: int) -> subprocess.Popen[bytes]:
         ) from exc
 
 
-def _inject_pubkey_via_pty(
+def _create_askpass_script() -> Path:
+    """生成临时 SSH_ASKPASS 脚本：仅从环境变量读密，脚本内绝不写入密码明文。"""
+    py_snippet = (
+        "import os, sys; "
+        f"sys.stdout.write(os.environ.get('{_ASKPASS_ENV_VAR}', '') + '\\n')"
+    )
+    if sys.platform == "win32":
+        suffix = ".cmd"
+        exe = sys.executable.replace("%", "%%")
+        body = (
+            "@echo off\r\n"
+            "chcp 65001 >nul\r\n"
+            "setlocal DisableDelayedExpansion\r\n"
+            f'"{exe}" -c "{py_snippet}"\r\n'
+        )
+    else:
+        suffix = ".sh"
+        exe = shlex.quote(sys.executable)
+        body = f'#!/bin/sh\nexec {exe} -c "{py_snippet}"\n'
+    fd, raw_path = tempfile.mkstemp(prefix="ftflow-askpass-", suffix=suffix)
+    script_path = Path(raw_path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(body)
+        platform_ops.restrict_private_mode(script_path, 0o700)
+        return script_path
+    except BaseException:
+        script_path.unlink(missing_ok=True)
+        raise
+
+
+def _raise_askpass_failure(completed: subprocess.CompletedProcess[str], password: str) -> None:
+    combined = "\n".join(part for part in (completed.stderr, completed.stdout) if part).strip()
+    if _HOST_KEY_PROMPT_RE.search(combined):
+        raise FtwError(
+            "引导中止：SSH 提示确认主机指纹（需先完成指纹钉死）",
+            code=EXIT_REMOTE_VERIFY,
+            hint="先确认主机指纹再执行公钥引导",
+        )
+    if _OTP_PROMPT_RE.search(combined):
+        raise FtwError(
+            "引导中止：目标主机要求 OTP/2FA 二次验证，不支持一次性密码自动引导",
+            code=EXIT_REMOTE_VERIFY,
+            hint="改用本地私钥路径或手动将 ~/.ftflow/id_ed25519.pub 加入 authorized_keys",
+        )
+    lines = combined.splitlines()
+    detail = _scrub_secret(lines[-1] if lines else f"exit={completed.returncode}", password)
+    code = _failure_code(detail)
+    raise FtwError(f"注入公钥失败：{detail}", code=code, hint=_failure_hint(code))
+
+
+def _build_askpass_env(script_path: Path, password: str) -> dict[str, str]:
+    env = dict(os.environ)
+    env[_ASKPASS_ENV_VAR] = password
+    env["SSH_ASKPASS"] = str(script_path)
+    env["SSH_ASKPASS_REQUIRE"] = "force"
+    env["DISPLAY"] = "ftflow:0"
+    return env
+
+
+def _inject_pubkey_via_askpass(
     target: dict[str, Any],
     pubkey: str,
     password: str,
@@ -825,16 +891,49 @@ def _inject_pubkey_via_pty(
     timeout: int = PROBE_TIMEOUT,
     known_hosts_fn: Callable[[], Path] | None = None,
 ) -> None:
-    """用 pty.openpty() + Popen 单次状态机注入公钥；绝不使用 pty.fork()（防多线程死锁）。
-
-    注：非 PTY 环境或后续 Windows（M4）端口可走临时 SSH_ASKPASS 助手脚本回退路径。
-    """
-    import pty
-
+    """Windows/无 PTY 公钥引导：经临时 SSH_ASKPASS 脚本 + 环境变量传密，全链路脱敏并清理。"""
     _validate_pubkey(pubkey)
     argv = _bootstrap_ssh_argv(
         target, _pubkey_install_script(pubkey), known_hosts_fn=known_hosts_fn
     )
+    script_path = _create_askpass_script()
+    try:
+        completed = subprocess.run(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=_build_askpass_env(script_path, password),
+            check=False,
+        )
+        if completed.returncode != 0:
+            _raise_askpass_failure(completed, password)
+    except FileNotFoundError:
+        raise FtwError(
+            "本机没有 ssh 命令", code=EXIT_ENV_PRECHECK, hint="安装 OpenSSH 客户端"
+        ) from None
+    except subprocess.TimeoutExpired:
+        raise FtwError(
+            "公钥引导超时", code=EXIT_REMOTE_UNREACHABLE, hint="检查网络与 sshd"
+        ) from None
+    except FtwError as exc:
+        hint = _scrub_secret(exc.hint, password) if exc.hint else None
+        raise FtwError(_scrub_secret(exc.message, password), code=exc.code, hint=hint) from None
+    except (OSError, UnicodeDecodeError) as exc:
+        msg = _scrub_secret(str(exc), password)
+        label = "公钥引导输出解码失败" if isinstance(exc, UnicodeDecodeError) else "公钥引导失败"
+        raise FtwError(f"{label}：{msg}", code=EXIT_REMOTE_UNREACHABLE) from None
+    finally:
+        script_path.unlink(missing_ok=True)
+        del password
+
+
+def _run_pty_session(argv: list[str], password: str, timeout: int) -> None:
+    import pty
+
     master_fd, slave_fd = pty.openpty()
     proc: subprocess.Popen[bytes] | None = None
     slave_open = True
@@ -866,6 +965,27 @@ def _inject_pubkey_via_pty(
             _terminate_process_group(proc)
         # Python str 不可变，无法原地清零内存；仅主动丢弃局部引用。
         del password
+
+
+def _inject_pubkey_via_pty(
+    target: dict[str, Any],
+    pubkey: str,
+    password: str,
+    *,
+    timeout: int = PROBE_TIMEOUT,
+    known_hosts_fn: Callable[[], Path] | None = None,
+) -> None:
+    """用 pty.openpty() + Popen 单次状态机注入公钥；Windows 派发至临时 SSH_ASKPASS 路径。"""
+    if sys.platform == "win32":
+        _inject_pubkey_via_askpass(
+            target, pubkey, password, timeout=timeout, known_hosts_fn=known_hosts_fn
+        )
+        return
+    _validate_pubkey(pubkey)
+    argv = _bootstrap_ssh_argv(
+        target, _pubkey_install_script(pubkey), known_hosts_fn=known_hosts_fn
+    )
+    _run_pty_session(argv, password, timeout)
 
 
 def _verify_pubkey_login(

@@ -100,13 +100,19 @@ def touch_activity() -> None:
     STATE["last_request_at"] = time.monotonic()
 
 
+def _default_idle_exit() -> None:
+    if sys.platform == "win32":
+        os._exit(0)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def start_idle_watchdog(
     timeout_s: int,
     *,
     poll_interval: float | None = None,
     on_timeout: Callable[[], None] | None = None,
 ) -> threading.Thread | None:
-    """空闲超时后台守护线程：timeout_s<=0 时禁用，超时优雅发送 SIGTERM。"""
+    """空闲超时后台守护线程：timeout_s<=0 时禁用，超时退出（POSIX SIGTERM / Windows os._exit）。"""
     if timeout_s <= 0:
         return None
     interval = (
@@ -114,11 +120,7 @@ def start_idle_watchdog(
         if poll_interval is not None
         else min(IDLE_CHECK_INTERVAL_S, max(0.1, timeout_s / 4.0))
     )
-    trigger = (
-        on_timeout
-        if on_timeout is not None
-        else (lambda: os.kill(os.getpid(), signal.SIGTERM))
-    )
+    trigger = on_timeout if on_timeout is not None else _default_idle_exit
 
     def _watch() -> None:
         while True:

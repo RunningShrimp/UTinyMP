@@ -198,7 +198,7 @@ def _notify_job_listeners(root: Path, cid: str, job_id: str, status: str) -> Non
 
 
 def deploy_preflight_payload(root: Path, project: str) -> list[dict[str, Any]]:
-    """deploy 卡片的预检六项（09 §3；M1 口径：METHOD/ENGINE/GPU 真查，其余标 n/a）。
+    """deploy 卡片的预检七项（09 §3；M1 口径：METHOD/ENGINE/GPU 真查，其余标 n/a）。
 
     n/a 项 ok=None：既不是过也不是不过，发布门禁仍由 ftflow audit/verify 把关
     （08 §5 #1/#2 的占位策略）。

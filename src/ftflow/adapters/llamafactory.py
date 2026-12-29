@@ -16,10 +16,12 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ftflow.core import platform_ops
 from ftflow.core.errors import FtwError
 
 # 引擎标识与配方路径属于适配器，不属于 core。
@@ -62,11 +64,11 @@ def _file_stamp(path: str | None) -> tuple[str | None, int | None]:
 
 
 def _discover_train_venv_binary(start: Path | None = None) -> str | None:
-    """向上搜索 <dir>/.cache/train-venv/bin/llamafactory-cli，找到可执行文件即返回。"""
+    """向上搜索 <dir>/.cache/train-venv 下的 llamafactory-cli，找到可用文件即返回。"""
     base = (start or Path.cwd()).resolve()
     for root in (base, *base.parents):
-        candidate = root / TRAIN_VENV_BINARY
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        candidate = platform_ops.venv_executable(root / ".cache" / "train-venv", BINARY)
+        if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
             return str(candidate)
     return None
 

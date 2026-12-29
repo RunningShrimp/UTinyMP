@@ -22,7 +22,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ftflow.core import audit, generator, hardware, importer, jobs, pipelines, runner
+from ftflow.core import (
+    audit,
+    generator,
+    hardware,
+    importer,
+    jobs,
+    pipelines,
+    platform_ops,
+    runner,
+)
 from ftflow.core.errors import EXIT_CONFIG, EXIT_QUALITY_GATE, FtwError
 from ftflow.deploy import dispatch
 from ftflow.supervisor import monitor, service
@@ -33,7 +42,6 @@ MODULE = "ftflow.supervisor.daemon"
 # 心跳 5 秒刷新一次（NFR-13 要求 ≤10 秒），daemon 跟着这个节奏扫一遍。
 POLL_INTERVAL_S = 5.0
 STOP_GRACE_S = 5.0
-PS_TIMEOUT = 5
 STOP_POLL_S = 0.1
 START_WAIT_S = 5.0
 # stop 收尸的总超时：supervisor 死透但状态文件残留时最多等这么久。
@@ -135,8 +143,8 @@ def _spawn(root: Path) -> subprocess.Popen[bytes]:
             stdin=subprocess.DEVNULL,
             stdout=handle,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
             close_fds=True,
+            **platform_ops.popen_group_kwargs(),
         )
     except OSError as exc:
         raise FtwError(f"supervisor 启动失败：{exc}", code=EXIT_INTERNAL) from exc
@@ -145,41 +153,29 @@ def _spawn(root: Path) -> subprocess.Popen[bytes]:
 
 
 def _is_zombie(pid: int) -> bool:
-    """进程是不是僵尸：僵尸算已经退出，只是父进程还没回收。
-
-    `os.kill(pid, 0)` 对僵尸仍然成功，不看状态会把死掉的 supervisor 报成活着。
-    """
-    try:
-        completed = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=PS_TIMEOUT,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if completed.returncode != 0:
-        return False
-    return completed.stdout.strip().startswith("Z")
+    """进程是不是僵尸：Windows 恒返回 False，POSIX 由 platform_ops 探测。"""
+    return platform_ops.is_zombie(pid)
 
 
 def _alive(pid: int) -> bool:
-    """supervisor 进程还在吗：僵尸算死。"""
-    return service.alive(pid) and not _is_zombie(pid)
+    """supervisor 进程还在吗：委托 service.alive（已排除僵尸）。"""
+    return service.alive(pid)
 
 
 def _reap_child(pid: int) -> None:
-    """如果是本进程的子进程，收走它的僵尸状态；不是子进程就忽略。
+    """如果是本进程的子进程，收走它的僵尸状态；Windows 或非子进程直接返回。
 
     单发 WNOHANG 会扑空（supervisor 刚收到 SIGTERM 还没死透），之后没人再收，
     留下僵尸让 alive() 一直报活；轮询到 waitpid 返回 pid 或抛 ECHILD
     （不是本进程的子进程，或已收走）为止，总超时兜底，别让 stop 卡住。
     """
+    if not hasattr(os, "WNOHANG"):
+        return
+    wnohang = os.WNOHANG
     deadline = time.monotonic() + REAP_TIMEOUT_S
     while time.monotonic() < deadline:
         try:
-            done, _status = os.waitpid(pid, os.WNOHANG)
+            done, _status = os.waitpid(pid, wnohang)
         except OSError:
             return  # ECHILD：不是子进程或已被收走
         if done == pid:
@@ -391,7 +387,7 @@ def main(args: list[str]) -> int:
         root,
         {
             "pid": os.getpid(),
-            "pgid": os.getpgrp(),
+            "pgid": platform_ops.current_pgrp(),
             "started_at": runner.timestamp(),
             "updated_at": runner.timestamp(),
             "root": str(root),

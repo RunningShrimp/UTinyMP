@@ -294,7 +294,6 @@ describe("ExportDeployPanel remote target and cleanup", () => {
             template: "qwen",
             template_warning: null,
             output_dir: "artifacts/exports/exp-remote-2",
-            local_path: "artifacts/exports/exp-remote-2",
             target: "gpu-a",
             commands: ["echo export"],
             manifest_path: "artifacts/exports/exp-remote-2/manifest.json",
@@ -348,6 +347,7 @@ describe("ExportDeployPanel remote target and cleanup", () => {
     fireEvent.click(screen.getByRole("button", { name: "预检导出" }));
     const previewRegion = await screen.findByRole("region", { name: "导出预检结果" });
     expect(within(previewRegion).getByText("远端：gpu-a")).toBeInTheDocument();
+    expect(within(previewRegion).getByText("artifacts/exports/exp-remote-2")).toBeInTheDocument();
     expect(within(previewRegion).queryByText("未被 Git 忽略")).not.toBeInTheDocument();
     fireEvent.click(within(previewRegion).getByRole("button", { name: "开始后台导出" }));
     await waitFor(() => {
@@ -680,3 +680,82 @@ describe("Wave 2 API response parsers", () => {
     });
   });
 });
+
+describe("Wave 2 error banners role=alert", () => {
+  it("renders EvalComparePanel judge error with role=alert", async () => {
+    installFetchRouter((req) => {
+      if (req.method === "GET" && req.url === "/api/projects/demo/adapters") {
+        return jsonResponse(buildAdaptersPayload());
+      }
+      if (req.method === "POST" && req.url === "/api/projects/demo/eval/judge") {
+        return jsonResponse({ detail: "裁判服务暂不可用" }, 500);
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    });
+
+    render(<EvalComparePanel name="demo" token="tok-1" />);
+    fireEvent.click(screen.getByRole("button", { name: "预估裁判费用" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("裁判服务暂不可用");
+  });
+
+  it("renders ExportDeployPanel error with role=alert", async () => {
+    installFetchRouter((req) => {
+      if (req.method === "GET" && req.url === "/api/projects/demo/adapters") {
+        return jsonResponse(buildAdaptersPayload());
+      }
+      if (req.method === "GET" && req.url === "/api/llama-cpp/status") {
+        return jsonResponse(buildLlamaStatus());
+      }
+      if (req.method === "GET" && req.url === "/api/projects/demo/model/exports") {
+        return jsonResponse({ exports: [] });
+      }
+      if (req.method === "POST" && req.url === "/api/projects/demo/model/exports") {
+        return jsonResponse({ detail: "导出预检失败" }, 500);
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    });
+
+    render(<ExportDeployPanel name="demo" token="tok-1" />);
+    await waitFor(() => {
+      expect(screen.getByText("模型导出与本地部署")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "预检导出" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("导出预检失败");
+  });
+
+  it("renders PlaygroundPanel error with role=alert", async () => {
+    installFetchRouter((req) => {
+      if (req.method === "GET" && req.url === "/api/projects/demo/adapters") {
+        return jsonResponse(buildAdaptersPayload());
+      }
+      if (req.method === "GET" && req.url === "/api/projects/demo/playground/status") {
+        return jsonResponse({
+          running: false,
+          ready: false,
+          job_id: null,
+          port: null,
+          model: null,
+          adapter: false,
+          adapter_path: null,
+          device: null,
+          idle_timeout_s: 0,
+        });
+      }
+      if (req.method === "POST" && req.url === "/api/projects/demo/playground/start") {
+        return jsonResponse({ detail: "试聊启动失败" }, 500);
+      }
+      throw new Error(`Unexpected request: ${req.method} ${req.url}`);
+    });
+
+    render(<PlaygroundPanel name="demo" token="tok-1" />);
+    await waitFor(() => {
+      expect(screen.getByText("未启动")).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "启动在线试聊" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("试聊启动失败");
+  });
+});
+

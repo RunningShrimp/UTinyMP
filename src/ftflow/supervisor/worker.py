@@ -15,14 +15,15 @@ import sys
 import threading
 import time
 import traceback
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ftflow.adapters import container, llamafactory
-from ftflow.core import hardware, jobs, logs, runner, vram
+from ftflow.core import hardware, jobs, locks, logs, platform_ops, runner, vram
 from ftflow.core import settings as ws_settings
-from ftflow.core.errors import EXIT_INTERNAL, FtwError
+from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, FtwError
 from ftflow.deploy import dispatch
 from ftflow.supervisor import monitor, recovery, service
 
@@ -38,6 +39,9 @@ PYTHON_ENV = "FTFLOW_PYTHON"
 SERVE_PORT = "8000"
 HEARTBEAT_INTERVAL_S = 5.0
 LOCK_FDS_ENV = "FTFLOW_LOCK_FDS"
+LOCK_RESOURCES_ENV = "FTFLOW_LOCK_RESOURCES"
+_WIN_LOCK_RETRY_STEP_S = 0.05
+_WIN_LOCK_TIMEOUT_S = 2.0
 DIAGNOSIS_LINES = 20
 ERROR_REPORT_TAIL_LINES = 200
 # AGENTS §3.5 #5：OOM 自动自愈最多 2 次，默认退避 30s / 120s（spec.py 冻结）。
@@ -66,6 +70,53 @@ def _lock_fds() -> tuple[int, ...]:
             continue
         fds.append(int(item))
     return tuple(fds)
+
+
+def _parse_windows_lock_resources() -> tuple[str, ...]:
+    """解析 Windows 下父进程透传的锁资源 JSON 列表；非空但损坏/非法时 fail-closed 抛错。"""
+    raw = os.environ.get(LOCK_RESOURCES_ENV, "").strip()
+    if not raw:
+        return ()
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise FtwError(
+            f"{LOCK_RESOURCES_ENV} JSON 解析失败：{exc.msg}",
+            code=EXIT_CONFIG,
+            hint="检查控制面派发环境变量 FTFLOW_LOCK_RESOURCES 是否为合法字符串数组",
+        ) from exc
+    if not isinstance(parsed, list) or not all(
+        isinstance(item, str) and bool(item) for item in parsed
+    ):
+        raise FtwError(
+            f"{LOCK_RESOURCES_ENV} 格式非法：必须为非空字符串 JSON 数组",
+            code=EXIT_CONFIG,
+            hint="检查控制面派发环境变量 FTFLOW_LOCK_RESOURCES",
+        )
+    return tuple(parsed)
+
+
+@contextlib.contextmanager
+def _acquire_windows_locks(root: Path) -> Iterator[None]:
+    """仅 Windows 下由 worker 自行持有资源锁，带短重试覆盖父锁释放交接窗口。"""
+    if sys.platform != "win32":
+        yield
+        return
+    resources = _parse_windows_lock_resources()
+    if not resources:
+        yield
+        return
+    deadline = time.monotonic() + _WIN_LOCK_TIMEOUT_S
+    with contextlib.ExitStack() as stack:
+        while True:
+            try:
+                stack.enter_context(locks.acquire(root, resources))
+                break
+            except FtwError as exc:
+                if exc.code != locks.CONCURRENT_EXIT or time.monotonic() >= deadline:
+                    raise
+                time.sleep(_WIN_LOCK_RETRY_STEP_S)
+        yield
 
 
 def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
@@ -158,7 +209,9 @@ class _Heartbeat:
 
 def _others_in_group() -> list[int]:
     """本进程组里除自己以外还活着的 pid；拿不到就当没有（宁可少重启也不误杀）。"""
-    return [pid for pid in service.group_members(os.getpgrp()) if pid != os.getpid()]
+    return [
+        pid for pid in service.group_members(platform_ops.current_pgrp()) if pid != os.getpid()
+    ]
 
 
 def _child_env_and_secrets(
@@ -305,8 +358,8 @@ def _run_child(
             text=True,
             encoding="utf-8",
             errors="replace",
-            pass_fds=_lock_fds(),
             env=merged_env,
+            **platform_ops.popen_pass_fds_kwargs(_lock_fds()),
         )
     except OSError:
         log.write(ws_settings.scrub_secrets(traceback.format_exc(), secret_values))
@@ -852,7 +905,7 @@ def main(args: list[str]) -> int:
     run = runner.run_context(project_dir, job)
     exit_code = INTERNAL_EXIT
     started = time.monotonic()
-    heartbeat = _Heartbeat(root, job_id, os.getpid(), os.getpgrp())
+    heartbeat = _Heartbeat(root, job_id, os.getpid(), platform_ops.current_pgrp())
     heartbeat.start()
     secret_values = ws_settings.secret_values_for_scrub(root)
 
@@ -866,12 +919,13 @@ def main(args: list[str]) -> int:
                 vram.sampler(run.run_dir) if run is not None else contextlib.nullcontext()
             )
             try:
-                with sampler_ctx:
+                with _acquire_windows_locks(root), sampler_ctx:
                     exit_code, _ = _run_with_restart(
                         root, job, _argv(job, project_dir), log, heartbeat
                     )
             except FtwError as exc:
-                err_text = f"配置错误：{exc.message}\n{exc.hint or ''}\n"
+                prefix = "资源锁冲突" if exc.code == locks.CONCURRENT_EXIT else "配置错误"
+                err_text = f"{prefix}：{exc.message}\n{exc.hint or ''}\n"
                 log.write(ws_settings.scrub_secrets(err_text, secret_values))
                 exit_code = exc.code
             except OSError:

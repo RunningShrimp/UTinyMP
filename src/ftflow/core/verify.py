@@ -254,7 +254,7 @@ def _command_lines(body: str) -> set[str]:
 
 
 def check_g2(project_dir: Path) -> list[Issue]:
-    """G2：README 给出三条能直接跑的命令。
+    """G2：README 给出三条能直接跑的命令；含 launch.py 时须另列跨平台干跑命令。
 
     要求整行出现：子串匹配会把「bash launch.sh --dry-run」当成「bash launch.sh」，
     于是永远不训练的命令也算通过。
@@ -263,9 +263,12 @@ def check_g2(project_dir: Path) -> list[Issue]:
     if not readme.is_file():
         return [Issue("G2", "缺少 README.md")]
     commands = _command_lines(_read(readme))
+    required = list(README_COMMANDS)
+    if (project_dir / "launch.py").is_file():
+        required.append("python launch.py --dry-run")
     return [
         Issue("G2", f"README 缺少命令：{command}")
-        for command in README_COMMANDS
+        for command in required
         if command not in commands
     ]
 

@@ -29,11 +29,11 @@ export UV_PYTHON_INSTALL_DIR="$PWD/.cache/uv-python"
 
 - 以进程退出码和 `code` 字段判定成败（对照 §5 全部 21 个退出码）。
 - 失败时优先读取 `hint` 作为下一步修复建议，不要盲目重试。
-- 流式/交互式命令不能与 `--json` 同用：`ftflow logs <job-id> -f`、`ftflow status --watch` 与交互 REPL `ftflow chat`（不带 `send`/`list`）搭配 `--json` 会直接返回退出码 `2`。
+- 流式/交互式命令不能与 `--json` 或 `--compact` 同用：`ftflow logs <job-id> -f`、`ftflow status --watch` 与交互 REPL `ftflow chat`（不带 `send`/`list`）搭配 `--json` 或 `--compact` 会直接返回退出码 `2`。
 
 ### 上下文预算规则
 
-- **始终传 `--json`**，只解析结构化摘要字段。
+- **始终传 `--json` 或 `--compact`**，只解析结构化摘要字段；`--compact`（放在子命令前后均可）自动启用 JSON 输出并将信封严格压缩至 `4 KB`（`4096` UTF-8 字节）以内，超限截断时附加 `"truncated": true` 与 `"original_bytes"`（未超限原样返回、不加 `truncated`）。
 - **日志有界读取**：只用 `uv run ftflow logs <job-id> -n 50 --json`（或 `--lines <N>`，默认 `50` 行）；禁止用 `-f` 持续跟随或直接读取完整原始日志文件塞入上下文。
 - **摘要优先**：单次读回优先控制在 `4 KB` 以内；先看 `ftflow status --limit 10 --json`、`ftflow show <name> --json`、`ftflow report <name> --json`（返回 `{path, lines}`）、`reports/report.md` 与 `experiments/exp-<NNN>/summary.json`，再按需读取少量日志尾部。
 
@@ -52,7 +52,7 @@ export UV_PYTHON_INSTALL_DIR="$PWD/.cache/uv-python"
 生成工程（`projects/<name>/`）与 `ftflow export` 产物必须通过 `uv run ftflow verify <name> --standalone --json`（失败退出码 `12`）：
 
 - **G1**：生成工程代码不 `import ftflow`。
-- **G2**：`README.md` 整行包含三条可直接运行的命令（`pip install -r requirements.txt`、`python build_data.py`、`bash launch.sh --dry-run`），干净 venv 可跑通。
+- **G2**：`README.md` 整行包含三条可直接运行的命令（`pip install -r requirements.txt`、`python build_data.py`、`bash launch.sh --dry-run`），干净 venv 可跑通。若工程含 `launch.py`，`README.md` 另须整行包含 `python launch.py --dry-run`。
 - **G3**：运行依赖路径全部相对工程根，无绝对路径硬编码。
 - **G4**：引擎与依赖版本钉死（`requirements.txt` 分段钉死含 PEP 508 条件标记、`ftflow.lock` 与当前平台/引擎一致、配方可解析）。
 - **G5**：移走平台目录后仍可运行（隔离副本内执行 `build_data.py` 退出码 `0` 或缺数据时 `4`）。
@@ -92,7 +92,7 @@ export UV_PYTHON_INSTALL_DIR="$PWD/.cache/uv-python"
 
 - **工程与数据**：`ftflow init`、`ftflow new`、`ftflow import <name> --source <file>`、`ftflow data profile <name>`、`ftflow pull <name> --model`、`ftflow run <name> [--detach] [--container]`、`ftflow select <name> --apply`、`ftflow regenerate <name>`（只写 `.ftflow-new`，不静默覆盖）、`ftflow save <name> -m "<msg>"`。
 - **提案与归档**：`ftflow agent data <name> --dry-run|--plan|--collect`（无 `--approve`）、`ftflow agent apply <name> <proposal> --yes`（需先展示 diff 并确认）、`ftflow archive <name> --yes` / `ftflow project archive <name> --yes` / `ftflow project unarchive <name>` / `ftflow project restore <name> <tag> --yes`（涉及确认提示，非交互执行前须让用户核对 diff）。
-- **本机执行与运维**：`ftflow train <name> [--method full|lora|qlora] [--detach] [--allow-cpu]`（本机小规模/冒烟；正式高成本训练按 L3 处理）、`ftflow up <name> [--eval]`（仅本机）、`ftflow eval <name> [--detach] [--adapter <dir>]`、`ftflow serve <name> [--port 8000] [--detach]`、`ftflow sweep <name> [--models ...] [--recipes ...]`、`ftflow daemon start`、`ftflow daemon stop`（不动在跑任务）、`ftflow retry <job-id>`、`ftflow stop <job-id> [--grace 10]`（确认无误后经状态机停任务）、`ftflow image build [<name>]`、`ftflow web [--host 127.0.0.1] [--port 8000]`（默认 `8000`，配合 `web/` dev 代理时传 `--port 8010`）、`ftflow chat [--cid <id>]` / `ftflow chat send`。
+- **本机执行与运维**：`ftflow train <name> [--method full|lora|qlora] [--detach] [--allow-cpu]`（本机小规模/冒烟；正式高成本训练按 L3 处理）、`ftflow up <name> [--eval]`（仅本机）、`ftflow eval <name> [--detach] [--adapter <dir>]`、`ftflow serve <name> [--port 8000] [--detach]`、`ftflow sweep <name> [--models ...] [--recipes ...]`、`ftflow daemon start`、`ftflow daemon stop`（不动在跑任务）、`ftflow retry <job-id>`、`ftflow stop <job-id> [--grace 10]`（确认无误后经状态机停任务）、`ftflow image build [<name>]`、`ftflow web [--host 127.0.0.1] [--port 8000] [--open] [--app]`（默认 `8000`，配合 `web/` dev 代理时传 `--port 8010`；`--app` 优先独立窗口打开 Edge/Chrome 并回退默认浏览器，`--open` 打开默认浏览器，二者仅限本机回环地址）、`ftflow chat [--cid <id>]` / `ftflow chat send`。
 - **导出与打包**：`ftflow distill run <name> --fixture <file>`（离线回放，无付费请求）、`ftflow distill build <name> [--version v001] [--to-training]`、`ftflow model export <name> --format merged|gguf|ollama`（默认落 `artifacts/exports/`，拒写未 `.gitignore` 路径，不加 `--register`）、`ftflow export <name> --to <dir>`。
 - **远端登记与回收**：`ftflow target add <alias> --host <ip> --user <user>`、`ftflow target deploy <alias>` / `ftflow deploy <alias>`（不带 `--accept-new-host-key`）、`ftflow target collect <alias> <job-id>`。
 

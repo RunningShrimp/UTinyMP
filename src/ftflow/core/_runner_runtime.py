@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 import yaml
 
-from ftflow.core import generator, locks, models, ports
+from ftflow.core import generator, locks, models, platform_ops, ports
 from ftflow.core import settings as ws_settings
 from ftflow.core.errors import EXIT_CONFIG, EXIT_INTERNAL, EXIT_PREFLIGHT, FtwError
 from ftflow.core.paths import assert_no_symlink_chain, workspace_root
@@ -384,13 +384,13 @@ def describe_model_pull(
 
 
 def eval_python(project_dir: Path) -> str:
-    """评测/服务解释器：FTFLOW_PYTHON 优先，其次探测 .cache/train-venv/bin/python。"""
+    """评测/服务解释器：FTFLOW_PYTHON 优先，其次探测 .cache/train-venv。"""
     override = os.environ.get(EVAL_PYTHON_ENV)
     if override:
         return override
     for base in (project_dir, *project_dir.parents):
-        candidate = base / TRAIN_VENV_PYTHON
-        if candidate.is_file() and os.access(candidate, os.X_OK):
+        candidate = platform_ops.venv_executable(base / ".cache" / "train-venv", "python")
+        if candidate.is_file() and (sys.platform == "win32" or os.access(candidate, os.X_OK)):
             return str(candidate)
     return sys.executable
 

@@ -1,4 +1,4 @@
-"""双源模型缓存查询与后台流式拉取 API 子路由（REQ-ECO-002）。"""
+"""双源模型缓存查询、后台流式拉取与只读 ROI 测算（/api/roi/estimate）API 子路由（REQ-ECO-002）。"""
 
 from __future__ import annotations
 
@@ -179,7 +179,7 @@ def _dispatch_model_pull(
 
 
 def build_router(ctx: AppContext) -> APIRouter:
-    """装配双源模型缓存查询与拉取子路由。"""
+    """装配双源模型缓存查询、拉取与 /api/roi/estimate 子路由。"""
     router = APIRouter()
 
     @router.get(f"{API_PREFIX}/projects/{{name}}/models/cache")
