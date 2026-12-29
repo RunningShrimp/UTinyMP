@@ -604,6 +604,9 @@ _EXACT_PROJECT_SCOPE_PREFIXES = (
     "pipeline:start:",
     "config:update:",
     "recommend:apply:",
+    "autoresearch:create:",
+    "upgrade_regression:",
+    "data:traces_import:",
 )
 _PREFIX_PROJECT_SCOPES = (
     "run:",
@@ -613,6 +616,8 @@ _PREFIX_PROJECT_SCOPES = (
     "data:import:",
     "data:edit:",
     "distill_sample:",
+    "autoresearch:round:",
+    "autoresearch:rollback:",
 )
 
 

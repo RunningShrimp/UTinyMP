@@ -1,3 +1,4 @@
+import { AdvancedLabsPanel } from "../components/AdvancedLabsPanel";
 import { DataLabPanel } from "../components/DataLabPanel";
 import { DataReports } from "../components/DataReports";
 import { DevExportCard } from "../components/DevExportCard";
@@ -730,6 +731,12 @@ export function DeveloperWorkspaceView(props: WorkspaceSharedProps) {
       <DevExportCard
         name={summary.name}
         token={token}
+        onAuthError={handlers.onChildAuthError}
+      />
+      <AdvancedLabsPanel
+        name={summary.name}
+        token={token}
+        onDataChanged={handlers.onDataOrConfigChanged}
         onAuthError={handlers.onChildAuthError}
       />
       {renderSharedDistill(props)}

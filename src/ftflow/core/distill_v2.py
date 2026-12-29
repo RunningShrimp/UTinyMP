@@ -126,11 +126,33 @@ def _is_safe_local_model_path(value: str) -> bool:
     for idx, seg in enumerate(parts):
         if seg == "..":
             return False
-        if seg == "." and idx == 0 and not value.startswith("/"):
+        if seg == "." and idx == 0 and len(parts) > 1 and not value.startswith("/"):
             continue
         if not _LOCAL_SEG_RE.fullmatch(seg):
             return False
     return True
+
+
+def _assert_finite_nested(root: Any) -> None:
+    """迭代栈递归检查容器内是否存在非有限浮点（防 NaN/Inf 与深嵌套递归溢出）。"""
+    stack: list[Any] = [root]
+    seen: set[int] = set()
+    while stack:
+        node = stack.pop()
+        if isinstance(node, float) and not math.isfinite(node):
+            raise ValueError("grader_spec.rules.params 不能包含 NaN 或 Infinity")
+        if isinstance(node, (dict, list, tuple)):
+            obj_id = id(node)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            if isinstance(node, dict):
+                for key, val in node.items():
+                    if isinstance(key, float) and not math.isfinite(key):
+                        raise ValueError("grader_spec.rules.params 键不能包含 NaN 或 Infinity")
+                    stack.append(val)
+            else:
+                stack.extend(node)
 
 
 def _validate_model_id(value: Any) -> str:
@@ -286,6 +308,17 @@ class RulerGroupRequest(Strict):
     @classmethod
     def _check_length_penalty(cls, value: Any) -> float:
         return _require_strict_float(value)
+
+    @field_validator("grader_spec", mode="after")
+    @classmethod
+    def _check_grader_spec_finite(
+        cls, value: rft_graders.GraderSpec | None
+    ) -> rft_graders.GraderSpec | None:
+        if value is None:
+            return None
+        for rule in value.rules:
+            _assert_finite_nested(rule.params)
+        return value
 
 
 RulerJudgeFn = Callable[[str, list[RulerCandidate], list[str]], list[float]]
@@ -690,14 +723,20 @@ def _call_custom_judge(req: RulerGroupRequest, judge_fn: RulerJudgeFn) -> list[_
 
 def _group_advantages(scores: list[float]) -> tuple[float, float, list[float]]:
     count = len(scores)
-    mean = sum(scores) / count
-    variance = sum((item - mean) ** 2 for item in scores) / count
-    std = math.sqrt(variance)
+    try:
+        mean = sum(scores) / count
+        variance = sum((item - mean) ** 2 for item in scores) / count
+        std = math.sqrt(variance)
+    except OverflowError as exc:
+        raise FtwError("RULER 分数统计计算溢出", code=EXIT_CONFIG) from exc
     if not math.isfinite(mean) or not math.isfinite(std):
         raise FtwError("RULER 分数均值或标准差非有限值", code=EXIT_CONFIG)
     if std < STD_EPS:
         return mean, std, [0.0] * count
-    advantages = [(item - mean) / std for item in scores]
+    try:
+        advantages = [(item - mean) / std for item in scores]
+    except OverflowError as exc:
+        raise FtwError("RULER 相对优势计算溢出", code=EXIT_CONFIG) from exc
     if not all(math.isfinite(adv) for adv in advantages):
         raise FtwError("RULER 相对优势计算结果包含非有限值", code=EXIT_CONFIG)
     return mean, std, advantages

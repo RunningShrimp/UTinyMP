@@ -23,7 +23,7 @@ from typing import Any, Literal
 from pydantic import Field, field_validator, model_validator
 
 from ftflow.core import fs, hardware, lifecycle, models, paths, selector, spec, workspace
-from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.core.errors import EXIT_CONFIG, EXIT_LEAK, FtwError
 from ftflow.core.spec import Strict
 
 REPORT_ID_RE = re.compile(r"^upg-[0-9a-f]{12}$")
@@ -45,6 +45,8 @@ MIN_REPORT_LIST_LIMIT = 1
 SCORE_FALLBACK_KEYS = ("score", "f1", "pass", "correct")
 DATASET_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_BACKTICK_RUN_RE = re.compile(r"`+")
 PARAMS_B_RE = re.compile(r"(?<![a-z0-9])(\d+(?:\.\d+)?)\s*b(?![a-z0-9])")
 
 PrimaryMetric = Literal["char_f1", "loss", "ppl", "pass_rate"]
@@ -212,11 +214,21 @@ class UpgradeCompareRequest(Strict):
     min_gain: float = Field(default=0.0, ge=0.0)
     max_regression_rate: float = Field(default=0.05, ge=0.0, le=1.0)
     save: bool = True
+    expected_test_sha256: str | None = None
 
     @field_validator("min_gain", "max_regression_rate", mode="before")
     @classmethod
     def _validate_thresholds(cls, value: Any, info: Any) -> float:
         return _strict_finite_float(value, str(info.field_name or "阈值"))
+
+    @field_validator("expected_test_sha256", mode="after")
+    @classmethod
+    def _validate_expected_test_sha256(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not SHA256_HEX_RE.fullmatch(value):
+            raise ValueError("expected_test_sha256 必须是 64 位十六进制 SHA-256 字符串")
+        return value.lower()
 
 
 @dataclass(frozen=True)
@@ -922,13 +934,22 @@ def _decide_verdict(req: UpgradeCompareRequest, inputs: _VerdictInputs) -> tuple
     )
 
 
+def _inline_code(text: Any) -> str:
+    """用比文本最长连续反引号多 1 个的围栏包裹单行文本，防 Markdown 逃逸。"""
+    single = " ".join(str(text or "").split())
+    max_run = max((len(match.group(0)) for match in _BACKTICK_RUN_RE.finditer(single)), default=0)
+    fence = "`" * (max_run + 1)
+    inner = f" {single} " if single.startswith("`") or single.endswith("`") else single
+    return f"{fence}{inner}{fence}"
+
+
 def _render_sample_section(title: str, items: list[dict[str, Any]]) -> list[str]:
     if not items:
         return []
     lines = ["", f"### {title}", ""]
     for item in items:
         lines.append(
-            f"- `{item['prompt']}`：{item['old_score']} → {item['candidate_score']}"
+            f"- {_inline_code(item['prompt'])}：{item['old_score']} → {item['candidate_score']}"
             f"（gain={item['gain']}）"
         )
     return lines
@@ -957,8 +978,9 @@ def _render_markdown(report: Mapping[str, Any]) -> str:
         b_delta = entry["new_base_vs_old"]["raw_delta"] if entry["new_base_vs_old"] else "-"
         ft_pair = entry["new_finetuned_vs_old"]
         f_delta = ft_pair["raw_delta"] if ft_pair else "-"
+        safe_metric = str(metric).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
         lines.append(
-            f"| {metric} | {entry['direction']} | {entry['old_finetuned']} | "
+            f"| {safe_metric} | {entry['direction']} | {entry['old_finetuned']} | "
             f"{entry['new_base']} | {entry['new_finetuned']} | {b_delta} | {f_delta} |"
         )
     sc = report["sample_comparison"]
@@ -1066,11 +1088,34 @@ def _snapshot_meta(snap: EvalSnapshot) -> dict[str, Any]:
     }
 
 
+def _verify_expected_test_sha256(
+    root: Path, proj_dir: Path, expected_sha256: str | None
+) -> bool | None:
+    if expected_sha256 is None:
+        return None
+    frozen_test, _ = _inspect_frozen_test(root, proj_dir, None)
+    if not frozen_test["present"]:
+        raise FtwError(
+            f"冻结测试集缺失：{TEST_DATASET_REL}（无法校验 expected_test_sha256）",
+            code=EXIT_LEAK,
+            hint="请先完成数据构建并锁定 test.jsonl 后再执行对比",
+        )
+    actual_sha256 = frozen_test["sha256"]
+    if not isinstance(actual_sha256, str) or actual_sha256.lower() != expected_sha256:
+        raise FtwError(
+            f"冻结测试集 SHA-256 不匹配：期望 {expected_sha256}，实际 {actual_sha256}",
+            code=EXIT_LEAK,
+            hint="冻结测试集可能已被篡改或替换，请重新执行 plan 核验哈希（R2）",
+        )
+    return True
+
+
 def _build_compare_report(
     name: str,
     actor: str,
     req: UpgradeCompareRequest,
     stats: tuple[dict[str, Any], dict[str, Any] | None],
+    test_sha256_verified: bool | None = None,
 ) -> dict[str, Any]:
     base_stats, ft_stats = stats
     active_stats = ft_stats if ft_stats is not None else base_stats
@@ -1096,14 +1141,12 @@ def _build_compare_report(
         "created_at": _now_iso(),
         "primary_metric": req.primary_metric,
         "direction": "lower" if req.primary_metric in LOWER_IS_BETTER else "higher",
-        "thresholds": {
-            "min_gain": req.min_gain,
-            "max_regression_rate": req.max_regression_rate,
-        },
+        "thresholds": {"min_gain": req.min_gain, "max_regression_rate": req.max_regression_rate},
         "verdict": verdict,
         "verdict_reason": reason,
         "compared_against": compared_against,
         "base_vs_old_regression_rate": base_stats["regression_rate"],
+        "test_sha256_verified": test_sha256_verified,
         "snapshots": {
             "old_finetuned": _snapshot_meta(req.old_finetuned),
             "new_base": _snapshot_meta(req.new_base),
@@ -1126,13 +1169,14 @@ def compare_three_way(
 ) -> dict[str, Any]:
     """执行三方回归对比与确定性判定；save=False 时保证零磁盘写入。"""
     proj_dir = _project_path(root, name)
+    verified = _verify_expected_test_sha256(root, proj_dir, req.expected_test_sha256)
     base_stats = _compare_samples(req.old_finetuned, req.new_base, req.primary_metric)
     ft_stats = (
         _compare_samples(req.old_finetuned, req.new_finetuned, req.primary_metric)
         if req.new_finetuned is not None
         else None
     )
-    report = _build_compare_report(name, actor, req, (base_stats, ft_stats))
+    report = _build_compare_report(name, actor, req, (base_stats, ft_stats), verified)
     if not req.save:
         return report
     return _persist_report(root, name, proj_dir, report)

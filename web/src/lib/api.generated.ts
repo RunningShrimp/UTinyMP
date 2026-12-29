@@ -4,7 +4,24 @@
  */
 
 export interface paths {
-    "/api/projects/tutorial": {
+    "/api/cloud/providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Cloud Providers List */
+        get: operations["cloud_providers_list_api_cloud_providers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/cloud/providers/{provider}/instances/{instance_id}/stop": {
         parameters: {
             query?: never;
             header?: never;
@@ -13,37 +30,32 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Create Tutorial */
-        post: operations["create_tutorial_api_projects_tutorial_post"];
+        /** Cloud Stop */
+        post: operations["cloud_stop_api_cloud_providers__provider__instances__instance_id__stop_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}": {
+    "/api/cloud/providers/{provider}/offers": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * Project
-         * @description 单个工程详情：完整 Spec + 校验错误。
-         */
-        get: operations["project_api_projects__name__get"];
+        /** Cloud Offers List */
+        get: operations["cloud_offers_list_api_cloud_providers__provider__offers_get"];
         put?: never;
         post?: never;
-        /** Delete Project */
-        delete: operations["delete_project_api_projects__name__delete"];
+        delete?: never;
         options?: never;
         head?: never;
-        /** Rename Project */
-        patch: operations["rename_project_api_projects__name__patch"];
+        patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/clone": {
+    "/api/cloud/providers/{provider}/plan": {
         parameters: {
             query?: never;
             header?: never;
@@ -52,32 +64,15 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Clone Project */
-        post: operations["clone_project_api_projects__name__clone_post"];
+        /** Cloud Provision Plan */
+        post: operations["cloud_provision_plan_api_cloud_providers__provider__plan_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/disk": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Project Disk */
-        get: operations["project_disk_api_projects__name__disk_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/checkpoints/clean": {
+    "/api/cloud/providers/{provider}/provision": {
         parameters: {
             query?: never;
             header?: never;
@@ -86,23 +81,50 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Clean Checkpoints */
-        post: operations["clean_checkpoints_api_projects__name__checkpoints_clean_post"];
+        /** Cloud Provision */
+        post: operations["cloud_provision_api_cloud_providers__provider__provision_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/trash": {
+    "/api/conversations": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** List Trash */
-        get: operations["list_trash_api_trash_get"];
+        /**
+         * List Conversations
+         * @description 会话摘要列表（T-M1-14）：走 core.chat.list_conversations SQL keyset cursor 分页。
+         */
+        get: operations["list_conversations_api_conversations_get"];
+        put?: never;
+        /**
+         * Create Conversation
+         * @description 新建会话（09 §5 201）：落库后同请求跑首轮 planner，再返回。
+         */
+        post: operations["create_conversation_api_conversations_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/conversations/{cid}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Conversation Detail
+         * @description 会话详情（T-M1-14）：会话行 + 消息 + 审批状态/详情 + 公开目标 + 最新事件游标。
+         */
+        get: operations["conversation_detail_api_conversations__cid__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -111,225 +133,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/trash/{trash_id}/restore": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Restore Trash */
-        post: operations["restore_trash_api_trash__trash_id__restore_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/trash/{trash_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        post?: never;
-        /** Purge Trash */
-        delete: operations["purge_trash_api_trash__trash_id__delete"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/health": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Health
-         * @description 探活。配了 token 时只给工作区名，不给绝对路径。
-         */
-        get: operations["health_api_health_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Projects
-         * @description 工程摘要列表：cursor 分页，排序字段走白名单，只回摘要不回完整 Spec。
-         */
-        get: operations["list_projects_api_projects_get"];
-        put?: never;
-        /**
-         * Create Project
-         * @description Web 零代码新建工程（ADR-0022 §1 / ADR-0025）：与 `ftflow new` 同源。
-         */
-        post: operations["create_project_api_projects_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/jobs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Project Jobs
-         * @description 该工程的任务：过滤下推到 core.jobs，老任务不会被别的工程挤掉。
-         */
-        get: operations["project_jobs_api_projects__name__jobs_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/jobs/{job_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Project Job
-         * @description 单个任务详情：进度指标、扩展曲线、健康解读、报错与待审批记录。
-         */
-        get: operations["project_job_api_projects__name__jobs__job_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/jobs/{job_id}/logs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Project Job Logs
-         * @description SSE 实时日志（US-UI-004）：增量追加，任务终态后收流。
-         */
-        get: operations["project_job_logs_api_projects__name__jobs__job_id__logs_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/jobs/{job_id}/logs/download": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Project Job Logs Download
-         * @description 鉴权流式下载脱敏日志：先拒绝对路径与软链逃逸，再逐行擦除路径与密钥。
-         */
-        get: operations["project_job_logs_download_api_projects__name__jobs__job_id__logs_download_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/models/catalog": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Models Catalog
-         * @description 五系列模型目录：按硬件预算与本地缓存状态实时装配。
-         */
-        get: operations["models_catalog_api_models_catalog_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/recommend": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Project Recommend
-         * @description 硬件感知选型（00-overview §4.3、03-selector §4/§5）：只读 dry-run。
-         */
-        get: operations["project_recommend_api_projects__name__recommend_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/config": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /**
-         * Update Project Config
-         * @description 漂移安全的可视化配置写回：双锁内检测漂移并原子重渲染双配方。
-         */
-        put: operations["update_project_config_api_projects__name__config_put"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/recommend/apply": {
+    "/api/conversations/{cid}/approvals/{aid}": {
         parameters: {
             query?: never;
             header?: never;
@@ -339,37 +143,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Project Recommend Apply
-         * @description 把主推荐写进 Spec（L3 确认后的落盘半边，03-selector §5），带完整幂等生命周期。
+         * Decide Conversation Approval
+         * @description 审批决策（09 §3 200）：GUI 标记 decided_by=gui，批准后同回合触发后续动作。
          */
-        post: operations["project_recommend_apply_api_projects__name__recommend_apply_post"];
+        post: operations["decide_conversation_approval_api_conversations__cid__approvals__aid__post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/runs": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Start Run
-         * @description 一键启动（US-UI-004）：命令与 CLI 同源，同键重放返回同一个任务。
-         */
-        post: operations["start_run_api_projects__name__runs_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/adapters": {
+    "/api/conversations/{cid}/events": {
         parameters: {
             query?: never;
             header?: never;
@@ -377,10 +161,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List Adapters
-         * @description 枚举工程下有效 adapter 目录（降序、校验 adapter_config.json 与无软链逃逸）。
+         * Conversation Events
+         * @description 会话事件流（T-M1-15）：Last-Event-ID 头优先，其次 query 参数。
          */
-        get: operations["list_adapters_api_projects__name__adapters_get"];
+        get: operations["conversation_events_api_conversations__cid__events_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -389,7 +173,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/eval": {
+    "/api/conversations/{cid}/messages": {
         parameters: {
             query?: never;
             header?: never;
@@ -399,17 +183,17 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Start Eval
-         * @description 触发基座 vs adapter 评测（ADR-0022 §4 / ADR-0028）：前置 R2 审计与 adapter 校验。
+         * Post Conversation Message
+         * @description 用户消息（09 §5 202）：放行 DONE/FAILED，只拦 CANCELLED。
          */
-        post: operations["start_eval_api_projects__name__eval_post"];
+        post: operations["post_conversation_message_api_conversations__cid__messages_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/eval/judge": {
+    "/api/conversations/{cid}/uploads": {
         parameters: {
             query?: never;
             header?: never;
@@ -419,48 +203,25 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Eval Judge
-         * @description 平台侧 LLM Judge：dry_run 免幂等键预估；执行需 confirm=true 并记 R4 审计。
+         * Upload Conversation Data
+         * @description 建工程前会话级原始流式上传（零新依赖，免 Idempotency-Key）。
          */
-        post: operations["eval_judge_api_projects__name__eval_judge_post"];
+        post: operations["upload_conversation_data_api_conversations__cid__uploads_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/jobs/{job_id}/stop": {
+    "/api/data/doc-engines": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
-        /**
-         * Stop Job
-         * @description 停止任务（US-UI-004）：远端任务分流 dispatch.stop_remote，本机走 service.stop_job。
-         */
-        post: operations["stop_job_api_projects__name__jobs__job_id__stop_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/distill": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Distill Status
-         * @description 蒸馏进度：只读 trace 与缓存，不发网络请求。
-         */
-        get: operations["distill_status_api_projects__name__distill_get"];
+        /** Get Doc Engines */
+        get: operations["get_doc_engines_api_data_doc_engines_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -469,47 +230,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/distill/plan": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Distill Plan
-         * @description 成本预估：不调教师 API，预算超限也如实返回。
-         */
-        post: operations["distill_plan_api_projects__name__distill_plan_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/distill/run": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Distill Run
-         * @description 开始合成：与 `ftflow distill run` 同源，同键重放同一任务。
-         */
-        post: operations["distill_run_api_projects__name__distill_run_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/distill/traces": {
+    "/api/data/templates/{fmt}": {
         parameters: {
             query?: never;
             header?: never;
@@ -517,10 +238,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Distill Traces
-         * @description trace 表：按 raw / summary / none 过滤（US-UI-003）。
+         * Download Data Template
+         * @description 动态生成并下载数据模板（csv / jsonl / xlsx），走标准 Bearer 鉴权中间件。
          */
-        get: operations["distill_traces_api_projects__name__distill_traces_get"];
+        get: operations["download_data_template_api_data_templates__fmt__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -529,23 +250,16 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/settings": {
+    "/api/datasets/hub/adapters": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * Get Settings
-         * @description 脱敏设置视图：绝不返回明文密钥，仅返回 has_* 与掩码预览。
-         */
-        get: operations["get_settings_api_settings_get"];
-        /**
-         * Put Settings
-         * @description 三态更新设置与 0600 机密库：省略/null 不变、""/clear 清空、非空更新。
-         */
-        put: operations["put_settings_api_settings_put"];
+        /** List Dataset Hub Adapters */
+        get: operations["list_dataset_hub_adapters_api_datasets_hub_adapters_get"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -553,7 +267,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/settings/test": {
+    "/api/distill/v2/ruler/score": {
         parameters: {
             query?: never;
             header?: never;
@@ -563,10 +277,10 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Test Settings
-         * @description 探测指定 LLM 槽位连通性：错误细节按工作区与临时密钥双源脱敏。
+         * Post Distill V2 Ruler Score
+         * @description RULER 组内相对评委打分（强制禁用 python_sandbox，FtwError 返 422）。
          */
-        post: operations["test_settings_api_settings_test_post"];
+        post: operations["post_distill_v2_ruler_score_api_distill_v2_ruler_score_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -613,25 +327,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/targets": {
+    "/api/health": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Targets List */
-        get: operations["targets_list_api_targets_get"];
+        /**
+         * Health
+         * @description 探活。配了 token 时只给工作区名，不给绝对路径。
+         */
+        get: operations["health_api_health_get"];
         put?: never;
-        /** Targets Add */
-        post: operations["targets_add_api_targets_post"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/targets/parse": {
+    "/api/llama-cpp/install": {
         parameters: {
             query?: never;
             header?: never;
@@ -640,15 +356,452 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Targets Parse */
-        post: operations["targets_parse_api_targets_parse_post"];
+        /** Llama Cpp Install */
+        post: operations["llama_cpp_install_api_llama_cpp_install_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/targets/{alias}": {
+    "/api/llama-cpp/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Llama Cpp Status */
+        get: operations["llama_cpp_status_api_llama_cpp_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/models/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Models Catalog
+         * @description 五系列模型目录：按硬件预算与本地缓存状态实时装配。
+         */
+        get: operations["models_catalog_api_models_catalog_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Projects
+         * @description 工程摘要列表：cursor 分页，排序字段走白名单，只回摘要不回完整 Spec。
+         */
+        get: operations["list_projects_api_projects_get"];
+        put?: never;
+        /**
+         * Create Project
+         * @description Web 零代码新建工程（ADR-0022 §1 / ADR-0025）：与 `ftflow new` 同源。
+         */
+        post: operations["create_project_api_projects_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/tutorial": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Tutorial */
+        post: operations["create_tutorial_api_projects_tutorial_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Project
+         * @description 单个工程详情：完整 Spec + 校验错误。
+         */
+        get: operations["project_api_projects__name__get"];
+        put?: never;
+        post?: never;
+        /** Delete Project */
+        delete: operations["delete_project_api_projects__name__delete"];
+        options?: never;
+        head?: never;
+        /** Rename Project */
+        patch: operations["rename_project_api_projects__name__patch"];
+        trace?: never;
+    };
+    "/api/projects/{name}/adapters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Adapters
+         * @description 枚举工程下有效 adapter 目录（降序、校验 adapter_config.json 与无软链逃逸）。
+         */
+        get: operations["list_adapters_api_projects__name__adapters_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/audits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Run Leakage Audit */
+        post: operations["run_leakage_audit_api_projects__name__audits_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/autoresearch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Autoresearch Route */
+        get: operations["list_autoresearch_route_api_projects__name__autoresearch_get"];
+        put?: never;
+        /** Create Autoresearch Route */
+        post: operations["create_autoresearch_route_api_projects__name__autoresearch_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/autoresearch/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Plan Autoresearch Route */
+        post: operations["plan_autoresearch_route_api_projects__name__autoresearch_plan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/autoresearch/{run_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Autoresearch Route */
+        get: operations["get_autoresearch_route_api_projects__name__autoresearch__run_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/autoresearch/{run_id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rollback Autoresearch Route */
+        post: operations["rollback_autoresearch_route_api_projects__name__autoresearch__run_id__rollback_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/autoresearch/{run_id}/rounds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record Autoresearch Round Route */
+        post: operations["record_autoresearch_round_route_api_projects__name__autoresearch__run_id__rounds_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/checkpoints/clean": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clean Checkpoints */
+        post: operations["clean_checkpoints_api_projects__name__checkpoints_clean_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/clone": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clone Project */
+        post: operations["clone_project_api_projects__name__clone_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update Project Config
+         * @description 漂移安全的可视化配置写回：双锁内检测漂移并原子重渲染双配方。
+         */
+        put: operations["update_project_config_api_projects__name__config_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/dedupe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Dedupe Project Data */
+        post: operations["dedupe_project_data_api_projects__name__data_dedupe_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/documents/parse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Parse Project Document */
+        post: operations["parse_project_document_api_projects__name__data_documents_parse_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/documents/to-seeds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Save Document Chunks As Seeds */
+        post: operations["save_document_chunks_as_seeds_api_projects__name__data_documents_to_seeds_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Uploaded Data
+         * @description 确认导入上传暂存数据：持双锁落 raw.jsonl + 快照并刷新画像，随后清理暂存。
+         */
+        post: operations["import_uploaded_data_api_projects__name__data_import_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/overlaps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Data Overlaps */
+        get: operations["list_data_overlaps_api_projects__name__data_overlaps_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/rejects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Data Rejects */
+        get: operations["list_data_rejects_api_projects__name__data_rejects_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/sample/tutorial": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Load Tutorial Sample
+         * @description 把内置客服问答样例加载到已有工程，持双锁并检查活跃任务。
+         */
+        post: operations["load_tutorial_sample_api_projects__name__data_sample_tutorial_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/samples": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Data Samples */
+        get: operations["list_data_samples_api_projects__name__data_samples_get"];
+        put?: never;
+        /** Append Data Sample */
+        post: operations["append_data_sample_api_projects__name__data_samples_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/samples/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Delete Data Samples */
+        post: operations["delete_data_samples_api_projects__name__data_samples_delete_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/samples/{row_index}": {
         parameters: {
             query?: never;
             header?: never;
@@ -658,14 +811,48 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        /** Targets Remove */
-        delete: operations["targets_remove_api_targets__alias__delete"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Edit Data Sample */
+        patch: operations["edit_data_sample_api_projects__name__data_samples__row_index__patch"];
+        trace?: never;
+    };
+    "/api/projects/{name}/data/traces/import": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Import Project Traces */
+        post: operations["import_project_traces_api_projects__name__data_traces_import_post"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/targets/{alias}/test": {
+    "/api/projects/{name}/data/traces/parse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Parse Project Traces */
+        post: operations["parse_project_traces_api_projects__name__data_traces_parse_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/data/upload": {
         parameters: {
             query?: never;
             header?: never;
@@ -675,45 +862,28 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Targets Test
-         * @description 一次 ssh 往返：内核、Python、GPU 工具、容器引擎、磁盘与可选硬件画像。
+         * Upload Data
+         * @description 零新依赖原始流式上传并预览（ADR-0022 §2）：不碰 datasets/，超限即删并返 413。
          */
-        post: operations["targets_test_api_targets__alias__test_post"];
+        post: operations["upload_data_api_projects__name__data_upload_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/targets/{alias}/bootstrap-key": {
+    "/api/projects/{name}/data/uploads/{upload_id}/preview": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Targets Bootstrap Key
-         * @description 一次性密码引导公钥；串行加锁且密码绝不入日志、响应或 jobs.db。
+         * Preview Uploaded Sheet
+         * @description 按指定 Sheet 重新采样已暂存的上传文件（ADR-0026 / OQ-02）。
          */
-        post: operations["targets_bootstrap_key_api_targets__alias__bootstrap_key_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/targets/{alias}/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Targets Status */
-        get: operations["targets_status_api_targets__alias__status_get"];
+        get: operations["preview_uploaded_sheet_api_projects__name__data_uploads__upload_id__preview_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -722,7 +892,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/targets/{alias}/deploy": {
+    "/api/projects/{name}/datasets/collect": {
         parameters: {
             query?: never;
             header?: never;
@@ -731,96 +901,15 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Targets Deploy
-         * @description 装/升级 agent 并自启；running_jobs > 0 时未确认则退 409/code=6。
-         */
-        post: operations["targets_deploy_api_targets__alias__deploy_post"];
+        /** Collect Datasets */
+        post: operations["collect_datasets_api_projects__name__datasets_collect_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/targets/{alias}/runtime-plan": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Target Runtime Plan */
-        get: operations["target_runtime_plan_api_targets__alias__runtime_plan_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/runtime/plan": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Local Runtime Plan */
-        get: operations["local_runtime_plan_api_runtime_plan_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/conversations": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * List Conversations
-         * @description 会话摘要列表（T-M1-14）：走 core.chat.list_conversations，cursor 分页。
-         */
-        get: operations["list_conversations_api_conversations_get"];
-        put?: never;
-        /**
-         * Create Conversation
-         * @description 新建会话（09 §5 201）：落库后同请求跑首轮 planner，再返回。
-         */
-        post: operations["create_conversation_api_conversations_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/conversations/{cid}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Conversation Detail
-         * @description 会话详情（T-M1-14）：会话行 + 消息 + 审批状态/详情 + 公开目标 + 最新事件游标。
-         */
-        get: operations["conversation_detail_api_conversations__cid__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/conversations/{cid}/messages": {
+    "/api/projects/{name}/datasets/hub/import": {
         parameters: {
             query?: never;
             header?: never;
@@ -829,123 +918,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Post Conversation Message
-         * @description 用户消息（09 §5 202）：放行 DONE/FAILED，只拦 CANCELLED。
-         */
-        post: operations["post_conversation_message_api_conversations__cid__messages_post"];
+        /** Import Dataset Hub */
+        post: operations["import_dataset_hub_api_projects__name__datasets_hub_import_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/conversations/{cid}/approvals/{aid}": {
+    "/api/projects/{name}/datasets/hub/preview": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
-        /**
-         * Decide Conversation Approval
-         * @description 审批决策（09 §3 200）：GUI 标记 decided_by=gui，批准后同回合触发后续动作。
-         */
-        post: operations["decide_conversation_approval_api_conversations__cid__approvals__aid__post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/conversations/{cid}/uploads": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Upload Conversation Data
-         * @description 建工程前会话级原始流式上传（零新依赖，免 Idempotency-Key）。
-         */
-        post: operations["upload_conversation_data_api_conversations__cid__uploads_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/conversations/{cid}/events": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Conversation Events
-         * @description 会话事件流（T-M1-15）：Last-Event-ID 头优先，其次 query 参数。
-         */
-        get: operations["conversation_events_api_conversations__cid__events_get"];
+        /** Preview Dataset Hub */
+        get: operations["preview_dataset_hub_api_projects__name__datasets_hub_preview_get"];
         put?: never;
         post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/plans": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Plans */
-        get: operations["list_plans_api_projects__name__plans_get"];
-        put?: never;
-        /** Create Plan */
-        post: operations["create_plan_api_projects__name__plans_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/plans/{plan_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Plan Detail */
-        get: operations["plan_detail_api_projects__name__plans__plan_id__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/plans/{plan_id}/confirm": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Confirm Plan */
-        post: operations["confirm_plan_api_projects__name__plans__plan_id__confirm_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1003,23 +994,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/datasets/collect": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Collect Datasets */
-        post: operations["collect_datasets_api_projects__name__datasets_collect_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/projects/{name}/datasets/splits": {
         parameters: {
             query?: never;
@@ -1054,24 +1028,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/reports": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Project Reports */
-        get: operations["project_reports_api_projects__name__reports_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/data/upload": {
+    "/api/projects/{name}/deploy": {
         parameters: {
             query?: never;
             header?: never;
@@ -1081,28 +1038,25 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Upload Data
-         * @description 零新依赖原始流式上传并预览（ADR-0022 §2）：不碰 datasets/，超限即删并返 413。
+         * Deploy Project
+         * @description 部署编排入口（05-ops §2）：复用 PreflightFailedError.checks，不重复跑预检。
          */
-        post: operations["upload_data_api_projects__name__data_upload_post"];
+        post: operations["deploy_project_api_projects__name__deploy_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/data/templates/{fmt}": {
+    "/api/projects/{name}/disk": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * Download Data Template
-         * @description 动态生成并下载数据模板（csv / jsonl / xlsx），走标准 Bearer 鉴权中间件。
-         */
-        get: operations["download_data_template_api_data_templates__fmt__get"];
+        /** Project Disk */
+        get: operations["project_disk_api_projects__name__disk_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1111,7 +1065,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/data/uploads/{upload_id}/preview": {
+    "/api/projects/{name}/distill": {
         parameters: {
             query?: never;
             header?: never;
@@ -1119,10 +1073,10 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Preview Uploaded Sheet
-         * @description 按指定 Sheet 重新采样已暂存的上传文件（ADR-0026 / OQ-02）。
+         * Distill Status
+         * @description 蒸馏进度：只读 trace 与缓存，不发网络请求。
          */
-        get: operations["preview_uploaded_sheet_api_projects__name__data_uploads__upload_id__preview_get"];
+        get: operations["distill_status_api_projects__name__distill_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1131,7 +1085,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/data/sample/tutorial": {
+    "/api/projects/{name}/distill/package": {
         parameters: {
             query?: never;
             header?: never;
@@ -1140,18 +1094,15 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /**
-         * Load Tutorial Sample
-         * @description 把内置客服问答样例加载到已有工程，持双锁并检查活跃任务。
-         */
-        post: operations["load_tutorial_sample_api_projects__name__data_sample_tutorial_post"];
+        /** Post Distill Package */
+        post: operations["post_distill_package_api_projects__name__distill_package_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/data/import": {
+    "/api/projects/{name}/distill/plan": {
         parameters: {
             query?: never;
             header?: never;
@@ -1161,17 +1112,34 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Import Uploaded Data
-         * @description 确认导入上传暂存数据：持双锁落 raw.jsonl + 快照并刷新画像，随后清理暂存。
+         * Distill Plan
+         * @description 成本预估：不调教师 API，预算超限也如实返回。
          */
-        post: operations["import_uploaded_data_api_projects__name__data_import_post"];
+        post: operations["distill_plan_api_projects__name__distill_plan_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/audits": {
+    "/api/projects/{name}/distill/report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Distill Report */
+        get: operations["get_distill_report_api_projects__name__distill_report_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/distill/run": {
         parameters: {
             query?: never;
             header?: never;
@@ -1180,23 +1148,26 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Run Leakage Audit */
-        post: operations["run_leakage_audit_api_projects__name__audits_post"];
+        /**
+         * Distill Run
+         * @description 开始合成：与 `ftflow distill run` 同源，同键重放同一任务。
+         */
+        post: operations["distill_run_api_projects__name__distill_run_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/data/samples": {
+    "/api/projects/{name}/distill/samples": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** List Data Samples */
-        get: operations["list_data_samples_api_projects__name__data_samples_get"];
+        /** Get Distill Samples */
+        get: operations["get_distill_samples_api_projects__name__distill_samples_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1205,16 +1176,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/data/rejects": {
+    "/api/projects/{name}/distill/samples/{sample_id}": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** List Data Rejects */
-        get: operations["list_data_rejects_api_projects__name__data_rejects_get"];
-        put?: never;
+        get?: never;
+        /** Put Distill Sample */
+        put: operations["put_distill_sample_api_projects__name__distill_samples__sample_id__put"];
+        post?: never;
+        /** Delete Distill Sample */
+        delete: operations["delete_distill_sample_api_projects__name__distill_samples__sample_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/distill/seeds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Distill Seeds */
+        get: operations["get_distill_seeds_api_projects__name__distill_seeds_get"];
+        /** Put Distill Seeds */
+        put: operations["put_distill_seeds_api_projects__name__distill_seeds_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1222,24 +1212,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/data/overlaps": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Data Overlaps */
-        get: operations["list_data_overlaps_api_projects__name__data_overlaps_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/data/samples/{row_index}": {
+    "/api/projects/{name}/distill/seeds/generate": {
         parameters: {
             query?: never;
             header?: never;
@@ -1248,57 +1221,26 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        /** Edit Data Sample */
-        patch: operations["edit_data_sample_api_projects__name__data_samples__row_index__patch"];
-        trace?: never;
-    };
-    "/api/projects/{name}/data/samples/delete": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Delete Data Samples */
-        post: operations["delete_data_samples_api_projects__name__data_samples_delete_post"];
+        /** Generate Distill Seeds */
+        post: operations["generate_distill_seeds_api_projects__name__distill_seeds_generate_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/data/dedupe": {
+    "/api/projects/{name}/distill/traces": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
-        /** Dedupe Project Data */
-        post: operations["dedupe_project_data_api_projects__name__data_dedupe_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/datasets/hub/adapters": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Dataset Hub Adapters */
-        get: operations["list_dataset_hub_adapters_api_datasets_hub_adapters_get"];
+        /**
+         * Distill Traces
+         * @description trace 表：按 raw / summary / none 过滤（US-UI-003）。
+         */
+        get: operations["distill_traces_api_projects__name__distill_traces_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1307,24 +1249,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/datasets/hub/preview": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Preview Dataset Hub */
-        get: operations["preview_dataset_hub_api_projects__name__datasets_hub_preview_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/datasets/hub/import": {
+    "/api/projects/{name}/distill/v2/plan": {
         parameters: {
             query?: never;
             header?: never;
@@ -1333,8 +1258,102 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Import Dataset Hub */
-        post: operations["import_dataset_hub_api_projects__name__datasets_hub_import_post"];
+        /**
+         * Post Distill V2 Plan
+         * @description Distill 2.0（OPD/SDFT）只读干跑规划：零副作用、零外部请求。
+         */
+        post: operations["post_distill_v2_plan_api_projects__name__distill_v2_plan_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/drift": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Project Drift */
+        get: operations["project_drift_api_projects__name__drift_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/drift/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Resolve Project Drift */
+        post: operations["resolve_project_drift_api_projects__name__drift_resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/eval": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Eval
+         * @description 触发基座 vs adapter 评测（ADR-0022 §4 / ADR-0028）：前置 R2 审计与 adapter 校验。
+         */
+        post: operations["start_eval_api_projects__name__eval_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/eval/judge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Eval Judge
+         * @description 平台侧 LLM Judge：dry_run 免幂等键预估；执行需 confirm=true 并记 R4 审计。
+         */
+        post: operations["eval_judge_api_projects__name__eval_judge_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/export/archive": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export Archive Route */
+        get: operations["export_archive_route_api_projects__name__export_archive_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1385,15 +1404,18 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/drift": {
+    "/api/projects/{name}/jobs": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Project Drift */
-        get: operations["project_drift_api_projects__name__drift_get"];
+        /**
+         * Project Jobs
+         * @description 该工程的任务：过滤下推到 core.jobs，老任务不会被别的工程挤掉。
+         */
+        get: operations["project_jobs_api_projects__name__jobs_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1402,51 +1424,20 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/drift/resolve": {
+    "/api/projects/{name}/jobs/{job_id}": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Project Job
+         * @description 单个任务详情：进度指标、扩展曲线、健康解读、报错与待审批记录。
+         */
+        get: operations["project_job_api_projects__name__jobs__job_id__get"];
         put?: never;
-        /** Resolve Project Drift */
-        post: operations["resolve_project_drift_api_projects__name__drift_resolve_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/regenerate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Regenerate Project */
-        post: operations["regenerate_project_api_projects__name__regenerate_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/regenerate/resolve": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /** Resolve Project Regeneration */
-        post: operations["resolve_project_regeneration_api_projects__name__regenerate_resolve_post"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1465,26 +1456,6 @@ export interface paths {
          * @description Job 信号流：支持 Last-Event-ID 头与 last_event_id 查询参数（头优先）。
          */
         get: operations["job_events_gateway_api_projects__name__jobs__job_id__events_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/jobs/{job_id}/recovery": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Get Job Recovery
-         * @description 只读自愈状态：待审批卡、历史尝试、OOM 自愈计数与目标硬件 accelerator。
-         */
-        get: operations["get_job_recovery_api_projects__name__jobs__job_id__recovery_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1513,7 +1484,67 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/deploy": {
+    "/api/projects/{name}/jobs/{job_id}/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Project Job Logs
+         * @description SSE 实时日志（US-UI-004）：增量追加，任务终态后收流。
+         */
+        get: operations["project_job_logs_api_projects__name__jobs__job_id__logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/jobs/{job_id}/logs/download": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Project Job Logs Download
+         * @description 鉴权流式下载脱敏日志：先拒绝对路径与软链逃逸，再逐行擦除路径与密钥。
+         */
+        get: operations["project_job_logs_download_api_projects__name__jobs__job_id__logs_download_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/jobs/{job_id}/recovery": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Job Recovery
+         * @description 只读自愈状态：待审批卡、历史尝试、OOM 自愈计数与目标硬件 accelerator。
+         */
+        get: operations["get_job_recovery_api_projects__name__jobs__job_id__recovery_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/jobs/{job_id}/stop": {
         parameters: {
             query?: never;
             header?: never;
@@ -1523,10 +1554,113 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Deploy Project
-         * @description 部署编排入口（05-ops §2）：复用 PreflightFailedError.checks，不重复跑预检。
+         * Stop Job
+         * @description 停止任务（US-UI-004）：远端任务分流 dispatch.stop_remote，本机走 service.stop_job。
          */
-        post: operations["deploy_project_api_projects__name__deploy_post"];
+        post: operations["stop_job_api_projects__name__jobs__job_id__stop_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/model/exports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Model Exports */
+        get: operations["list_model_exports_api_projects__name__model_exports_get"];
+        put?: never;
+        /** Create Model Export */
+        post: operations["create_model_export_api_projects__name__model_exports_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/model/exports/{export_id}/files/{filename}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download Export File */
+        get: operations["download_export_file_api_projects__name__model_exports__export_id__files__filename__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/model/exports/{export_id}/remote-cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cleanup Remote Model Export */
+        post: operations["cleanup_remote_model_export_api_projects__name__model_exports__export_id__remote_cleanup_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/model/exports/{job_id}/collect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Collect Remote Model Export */
+        post: operations["collect_remote_model_export_api_projects__name__model_exports__job_id__collect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/models/cache": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Model Cache */
+        get: operations["get_model_cache_api_projects__name__models_cache_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/models/pull": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Pull Project Model */
+        post: operations["pull_project_model_api_projects__name__models_pull_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1591,7 +1725,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/playground/start": {
+    "/api/projects/{name}/plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Plans */
+        get: operations["list_plans_api_projects__name__plans_get"];
+        put?: never;
+        /** Create Plan */
+        post: operations["create_plan_api_projects__name__plans_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/plans/{plan_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Plan Detail */
+        get: operations["plan_detail_api_projects__name__plans__plan_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/plans/{plan_id}/confirm": {
         parameters: {
             query?: never;
             header?: never;
@@ -1600,25 +1769,8 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Playground Start */
-        post: operations["playground_start_api_projects__name__playground_start_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/playground/status": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Playground Status */
-        get: operations["playground_status_api_projects__name__playground_status_get"];
-        put?: never;
-        post?: never;
+        /** Confirm Plan */
+        post: operations["confirm_plan_api_projects__name__plans__plan_id__confirm_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1659,15 +1811,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/playground/test-sample": {
+    "/api/projects/{name}/playground/start": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Playground Test Sample */
-        get: operations["playground_test_sample_api_projects__name__playground_test_sample_get"];
+        get?: never;
+        put?: never;
+        /** Playground Start */
+        post: operations["playground_start_api_projects__name__playground_start_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/playground/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Playground Status */
+        get: operations["playground_status_api_projects__name__playground_status_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1693,15 +1862,15 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/llama-cpp/status": {
+    "/api/projects/{name}/playground/test-sample": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Llama Cpp Status */
-        get: operations["llama_cpp_status_api_llama_cpp_status_get"];
+        /** Playground Test Sample */
+        get: operations["playground_test_sample_api_projects__name__playground_test_sample_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1710,7 +1879,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/llama-cpp/install": {
+    "/api/projects/{name}/recommend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Project Recommend
+         * @description 硬件感知选型（00-overview §4.3、03-selector §4/§5）：只读 dry-run。
+         */
+        get: operations["project_recommend_api_projects__name__recommend_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/recommend/apply": {
         parameters: {
             query?: never;
             header?: never;
@@ -1719,50 +1908,18 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Llama Cpp Install */
-        post: operations["llama_cpp_install_api_llama_cpp_install_post"];
+        /**
+         * Project Recommend Apply
+         * @description 把主推荐写进 Spec（L3 确认后的落盘半边，03-selector §5），带完整幂等生命周期。
+         */
+        post: operations["project_recommend_apply_api_projects__name__recommend_apply_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/model/exports": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** List Model Exports */
-        get: operations["list_model_exports_api_projects__name__model_exports_get"];
-        put?: never;
-        /** Create Model Export */
-        post: operations["create_model_export_api_projects__name__model_exports_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/model/exports/{export_id}/files/{filename}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Download Export File */
-        get: operations["download_export_file_api_projects__name__model_exports__export_id__files__filename__get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/verify": {
+    "/api/projects/{name}/regenerate": {
         parameters: {
             query?: never;
             header?: never;
@@ -1771,25 +1928,62 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Verify Project Route */
-        post: operations["verify_project_route_api_projects__name__verify_post"];
+        /** Regenerate Project */
+        post: operations["regenerate_project_api_projects__name__regenerate_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/export/archive": {
+    "/api/projects/{name}/regenerate/resolve": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Export Archive Route */
-        get: operations["export_archive_route_api_projects__name__export_archive_get"];
+        get?: never;
+        put?: never;
+        /** Resolve Project Regeneration */
+        post: operations["resolve_project_regeneration_api_projects__name__regenerate_resolve_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/reports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Project Reports */
+        get: operations["project_reports_api_projects__name__reports_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/projects/{name}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start Run
+         * @description 一键启动（US-UI-004）：命令与 CLI 同源，同键重放返回同一个任务。
+         */
+        post: operations["start_run_api_projects__name__runs_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1830,17 +2024,16 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/distill/seeds": {
+    "/api/projects/{name}/upgrade-regression": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Get Distill Seeds */
-        get: operations["get_distill_seeds_api_projects__name__distill_seeds_get"];
-        /** Put Distill Seeds */
-        put: operations["put_distill_seeds_api_projects__name__distill_seeds_put"];
+        /** List Upgrade Regression */
+        get: operations["list_upgrade_regression_api_projects__name__upgrade_regression_get"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -1848,7 +2041,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/distill/seeds/generate": {
+    "/api/projects/{name}/upgrade-regression/compare": {
         parameters: {
             query?: never;
             header?: never;
@@ -1857,67 +2050,15 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Generate Distill Seeds */
-        post: operations["generate_distill_seeds_api_projects__name__distill_seeds_generate_post"];
+        /** Compare Upgrade Regression */
+        post: operations["compare_upgrade_regression_api_projects__name__upgrade_regression_compare_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/distill/samples": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Distill Samples */
-        get: operations["get_distill_samples_api_projects__name__distill_samples_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/distill/samples/{sample_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        /** Put Distill Sample */
-        put: operations["put_distill_sample_api_projects__name__distill_samples__sample_id__put"];
-        post?: never;
-        /** Delete Distill Sample */
-        delete: operations["delete_distill_sample_api_projects__name__distill_samples__sample_id__delete"];
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/distill/report": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /** Get Distill Report */
-        get: operations["get_distill_report_api_projects__name__distill_report_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/projects/{name}/distill/package": {
+    "/api/projects/{name}/upgrade-regression/plan": {
         parameters: {
             query?: never;
             header?: never;
@@ -1926,23 +2067,23 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Post Distill Package */
-        post: operations["post_distill_package_api_projects__name__distill_package_post"];
+        /** Plan Upgrade Regression */
+        post: operations["plan_upgrade_regression_api_projects__name__upgrade_regression_plan_post"];
         delete?: never;
         options?: never;
         head?: never;
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/models/cache": {
+    "/api/projects/{name}/upgrade-regression/{report_id}": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /** Get Model Cache */
-        get: operations["get_model_cache_api_projects__name__models_cache_get"];
+        /** Get Upgrade Regression */
+        get: operations["get_upgrade_regression_api_projects__name__upgrade_regression__report_id__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1951,7 +2092,7 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/projects/{name}/models/pull": {
+    "/api/projects/{name}/verify": {
         parameters: {
             query?: never;
             header?: never;
@@ -1960,8 +2101,344 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Pull Project Model */
-        post: operations["pull_project_model_api_projects__name__models_pull_post"];
+        /** Verify Project Route */
+        post: operations["verify_project_route_api_projects__name__verify_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/rft/graders/presets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Rft Grader Presets
+         * @description 返回内置 RFT 评分器预设列表（只读）。
+         */
+        get: operations["get_rft_grader_presets_api_rft_graders_presets_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/rft/graders/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test Rft Grader
+         * @description 试算声明式 RFT 评分器（HTTP 禁用 python_sandbox，FtwError 映射 Problem Details）。
+         */
+        post: operations["test_rft_grader_api_rft_graders_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/roi/estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Estimate Roi
+         * @description 只读 ROI 测算：纯函数返回成本对比与决策建议，不写磁盘或调用外部服务。
+         */
+        post: operations["estimate_roi_api_roi_estimate_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runtime/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Local Runtime Plan */
+        get: operations["local_runtime_plan_api_runtime_plan_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Settings
+         * @description 脱敏设置视图：绝不返回明文密钥，仅返回 has_* 与掩码预览。
+         */
+        get: operations["get_settings_api_settings_get"];
+        /**
+         * Put Settings
+         * @description 三态更新设置与 0600 机密库：省略/null 不变、""/clear 清空、非空更新。
+         */
+        put: operations["put_settings_api_settings_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/settings/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Test Settings
+         * @description 探测指定 LLM 槽位连通性：错误细节按工作区与临时密钥双源脱敏。
+         */
+        post: operations["test_settings_api_settings_test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Targets List */
+        get: operations["targets_list_api_targets_get"];
+        put?: never;
+        /** Targets Add */
+        post: operations["targets_add_api_targets_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/parse": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Targets Parse */
+        post: operations["targets_parse_api_targets_parse_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{alias}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Targets Remove */
+        delete: operations["targets_remove_api_targets__alias__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{alias}/bootstrap-key": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Targets Bootstrap Key
+         * @description 一次性密码引导公钥；串行加锁且密码绝不入日志、响应或 jobs.db。
+         */
+        post: operations["targets_bootstrap_key_api_targets__alias__bootstrap_key_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{alias}/deploy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Targets Deploy
+         * @description 装/升级 agent 并自启；running_jobs > 0 时未确认则退 409/code=6。
+         */
+        post: operations["targets_deploy_api_targets__alias__deploy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{alias}/runtime-plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Target Runtime Plan */
+        get: operations["target_runtime_plan_api_targets__alias__runtime_plan_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{alias}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Targets Status */
+        get: operations["targets_status_api_targets__alias__status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/targets/{alias}/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Targets Test
+         * @description 一次 ssh 往返：内核、Python、GPU 工具、容器引擎、磁盘与可选硬件画像。
+         */
+        post: operations["targets_test_api_targets__alias__test_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trash": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Trash */
+        get: operations["list_trash_api_trash_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trash/{trash_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Purge Trash */
+        delete: operations["purge_trash_api_trash__trash_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/trash/{trash_id}/restore": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Restore Trash */
+        post: operations["restore_trash_api_trash__trash_id__restore_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/mcp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Mcp Get */
+        get: operations["mcp_get_mcp_get"];
+        put?: never;
+        /** Mcp Post */
+        post: operations["mcp_post_mcp_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1999,6 +2476,88 @@ export interface components {
             require_splits: boolean;
         };
         /**
+         * AutoResearchBudget
+         * @description 预算上限与早停约束（禁止 bool 与非有限浮点）。
+         */
+        AutoResearchBudget: {
+            /** Cost Per Round Estimate */
+            cost_per_round_estimate: number;
+            /**
+             * Currency
+             * @default CNY
+             * @enum {string}
+             */
+            currency: "CNY" | "USD";
+            /** Max Budget */
+            max_budget: number;
+            /**
+             * Max Consecutive No Improve
+             * @default 3
+             */
+            max_consecutive_no_improve: number;
+            /** Max Rounds */
+            max_rounds: number;
+        };
+        /**
+         * AutoResearchGoal
+         * @description 优化目标指标与最小有效改善幅度。
+         */
+        AutoResearchGoal: {
+            /**
+             * Metric
+             * @enum {string}
+             */
+            metric: "eval_loss" | "char_f1" | "grpo_reward" | "judge_win_rate";
+            /**
+             * Min Delta
+             * @default 0
+             */
+            min_delta: number;
+            /** Target Value */
+            target_value: number;
+        };
+        /**
+         * AutoResearchPlanRequest
+         * @description Safe-AutoResearch 预演或创建会话请求体。
+         */
+        AutoResearchPlanRequest: {
+            /**
+             * Allow Failure Driven Synth
+             * @default true
+             */
+            allow_failure_driven_synth: boolean;
+            budget: components["schemas"]["AutoResearchBudget"];
+            /**
+             * Confirm
+             * @default false
+             */
+            confirm: boolean;
+            goal: components["schemas"]["AutoResearchGoal"];
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+        };
+        /**
+         * AutoResearchRollbackRequest
+         * @description 非破坏性回滚请求体（收敛 rollback_autoresearch 参数至 <= 5）。
+         */
+        AutoResearchRollbackRequest: {
+            /**
+             * Confirm
+             * @default false
+             */
+            confirm: boolean;
+            /**
+             * Note
+             * @default
+             */
+            note: string;
+            /** Target Round */
+            target_round?: number | null;
+        };
+        /**
          * ChatMessageRequest
          * @description 追加用户消息（09 §5）：content 长度与 09 §2 text 同源。
          */
@@ -2027,48 +2586,111 @@ export interface components {
          * @description 克隆工程配置骨架。
          */
         CloneRequest: {
-            /** Name */
-            name?: string | null;
             /** Display Name */
             display_name?: string | null;
+            /** Name */
+            name?: string | null;
+        };
+        /**
+         * CloudConfirmRequest
+         * @description 云 GPU 关机动作的 R4 显式确认体。
+         */
+        CloudConfirmRequest: {
+            /**
+             * Confirm
+             * @default false
+             */
+            confirm: boolean;
+        };
+        /**
+         * CloudProvisionRequest
+         * @description 云 GPU 开机请求：在预估参数上叠加 R4 显式确认字段。
+         */
+        CloudProvisionRequest: {
+            /**
+             * Confirm
+             * @default false
+             */
+            confirm: boolean;
+            /**
+             * Currency
+             * @enum {string}
+             */
+            currency: "USD" | "CNY";
+            /**
+             * Disk Gb
+             * @default 50
+             */
+            disk_gb: number;
+            /**
+             * Gpu Name
+             * @default
+             */
+            gpu_name: string;
+            /**
+             * Idle Grace Minutes
+             * @default 15
+             */
+            idle_grace_minutes: number;
+            /**
+             * Image
+             * @default
+             */
+            image: string;
+            /**
+             * Max Runtime Minutes
+             * @default 120
+             */
+            max_runtime_minutes: number;
+            /**
+             * Network Volume Gb
+             * @default 0
+             */
+            network_volume_gb: number;
+            /** Network Volume Id */
+            network_volume_id?: string | null;
+            /** Offer Id */
+            offer_id: string;
+            /** Price Per Hour */
+            price_per_hour: number | string;
         };
         /**
          * ConfigUpdateRequest
          * @description PUT /api/projects/{name}/config 请求体（extra=forbid，严格边界校验）。
          */
         ConfigUpdateRequest: {
-            /** Epochs */
-            epochs?: number | null;
-            /** Lr */
-            lr?: number | null;
             /** Batch Size */
             batch_size?: number | null;
-            /** Grad Accum */
-            grad_accum?: number | null;
             /** Cutoff Len */
             cutoff_len?: number | null;
-            /** Lora Rank */
-            lora_rank?: number | null;
-            /** Lora Alpha */
-            lora_alpha?: number | null;
-            /** Warmup Ratio */
-            warmup_ratio?: number | null;
-            /** Scheduler */
-            scheduler?: ("linear" | "cosine" | "cosine_with_restarts" | "polynomial" | "constant" | "constant_with_warmup") | null;
             efficiency?: components["schemas"]["EfficiencyPatch"] | null;
-            /** Method */
-            method?: ("lora" | "qlora" | "full") | null;
-            /** Precision */
-            precision?: ("bf16" | "fp16") | null;
-            /** Model Id */
-            model_id?: string | null;
-            /** Model Source */
-            model_source?: ("modelscope" | "hf" | "local" | "http") | null;
+            /** Epochs */
+            epochs?: number | null;
             /**
              * Force Overwrite
              * @default false
              */
             force_overwrite: boolean;
+            /** Grad Accum */
+            grad_accum?: number | null;
+            /** Lora Alpha */
+            lora_alpha?: number | null;
+            /** Lora Rank */
+            lora_rank?: number | null;
+            /** Lr */
+            lr?: number | null;
+            /** Method */
+            method?: ("lora" | "qlora" | "full") | null;
+            /** Model Id */
+            model_id?: string | null;
+            /** Model Source */
+            model_source?: ("modelscope" | "hf" | "local" | "http") | null;
+            /** Precision */
+            precision?: ("bf16" | "fp16") | null;
+            /** Scheduler */
+            scheduler?: ("linear" | "cosine" | "cosine_with_restarts" | "polynomial" | "constant" | "constant_with_warmup") | null;
+            /** Warmup Ratio */
+            warmup_ratio?: number | null;
         };
         /**
          * ConfirmRequest
@@ -2093,22 +2715,22 @@ export interface components {
          * @description Web 零代码新建工程（ADR-0022 §1 / ADR-0025）。
          */
         CreateProjectRequest: {
-            /** Name */
-            name?: string | null;
+            /** Base Model */
+            base_model?: string | null;
             /** Display Name */
             display_name?: string | null;
             /** Goal */
             goal?: string | null;
-            /** Base Model */
-            base_model?: string | null;
+            /** Method */
+            method?: ("lora" | "qlora" | "full") | null;
+            /** Name */
+            name?: string | null;
             /**
              * Task
              * @default sft
              * @constant
              */
             task: "sft";
-            /** Method */
-            method?: ("lora" | "qlora" | "full") | null;
         };
         /**
          * DataDedupeRequest
@@ -2131,8 +2753,6 @@ export interface components {
          * @description 确认导入已上传的暂存数据文件（ADR-0022 §2 / ADR-0026）。
          */
         DataImportRequest: {
-            /** Upload Id */
-            upload_id: string;
             /** Format */
             format?: ("jsonl" | "json" | "csv" | "xlsx") | null;
             /** Mapping */
@@ -2141,6 +2761,40 @@ export interface components {
             } | null;
             /** Sheet */
             sheet?: string | null;
+            /** Upload Id */
+            upload_id: string;
+        };
+        /**
+         * DataMessageInput
+         * @description 单条对话消息输入（禁 extra 字段，角色限 system/user/assistant）。
+         */
+        DataMessageInput: {
+            /** Content */
+            content: string;
+            /**
+             * Role
+             * @enum {string}
+             */
+            role: "system" | "user" | "assistant";
+        };
+        /**
+         * DataSampleAppendRequest
+         * @description 追加单条对话样本请求体（Playground 反馈回流，禁 extra 字段）。
+         */
+        DataSampleAppendRequest: {
+            /** Messages */
+            messages: components["schemas"]["DataMessageInput"][];
+            /**
+             * Rebuild
+             * @default false
+             */
+            rebuild: boolean;
+            /**
+             * Source Tag
+             * @default playground
+             * @enum {string}
+             */
+            source_tag: "playground" | "manual" | "trace";
         };
         /**
          * DatasetCollectRequest
@@ -2149,47 +2803,54 @@ export interface components {
         DatasetCollectRequest: {
             /** Manifest Ref */
             manifest_ref: string;
+            /** Max Bytes */
+            max_bytes?: number | null;
             /**
              * Yes
              * @default false
              */
             yes: boolean;
-            /** Max Bytes */
-            max_bytes?: number | null;
         };
         /**
          * DatasetHubImportRequest
          * @description 公开数据集一键导入请求体（禁 extra 字段，R4 confirm 门）。
          */
         DatasetHubImportRequest: {
-            /**
-             * Source
-             * @enum {string}
-             */
-            source: "modelscope" | "hf";
-            /** Dataset Id */
-            dataset_id: string;
+            /** Config */
+            config?: string | null;
             /**
              * Confirm
              * @default false
              */
             confirm: boolean;
-            /** Config */
-            config?: string | null;
-            /** Split */
-            split?: string | null;
-            /** Revision */
-            revision?: string | null;
+            /** Dataset Id */
+            dataset_id: string;
             /** Mapping */
             mapping?: {
                 [key: string]: string | null;
             } | null;
+            /** Revision */
+            revision?: string | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "modelscope" | "hf";
+            /** Split */
+            split?: string | null;
         };
         /**
          * DatasetSearchRequest
          * @description 数据集搜索（09 §4 data.search 行）。
          */
         DatasetSearchRequest: {
+            /** License Allow */
+            license_allow?: string[] | null;
+            /**
+             * Limit
+             * @default 20
+             */
+            limit: number;
             /** Query */
             query: string;
             /**
@@ -2197,13 +2858,6 @@ export interface components {
              * @default modelscope
              */
             source: string;
-            /**
-             * Limit
-             * @default 20
-             */
-            limit: number;
-            /** License Allow */
-            license_allow?: string[] | null;
         };
         /**
          * DatasetSelectionRequest
@@ -2218,22 +2872,22 @@ export interface components {
          * @description 划分提案（02-data §4 / ADR-0018）。
          */
         DatasetSplitRequest: {
-            /**
-             * Strategy
-             * @enum {string}
-             */
-            strategy: "random" | "stratified" | "temporal" | "by_source";
+            /** Key Field */
+            key_field?: string | null;
             /** Ratios */
             ratios?: {
                 [key: string]: number;
             } | null;
-            /** Key Field */
-            key_field?: string | null;
             /**
              * Seed
              * @default 42
              */
             seed: number;
+            /**
+             * Strategy
+             * @enum {string}
+             */
+            strategy: "random" | "stratified" | "temporal" | "by_source";
         };
         /**
          * DeployRequest
@@ -2267,15 +2921,62 @@ export interface components {
          * @description 起一批合成：limit/concurrency 为空时用 Spec 的值。
          */
         DistillRunRequest: {
-            /** Limit */
-            limit?: number | null;
-            /** Concurrency */
-            concurrency?: number | null;
             /**
              * Approve
              * @default false
              */
             approve: boolean;
+            /** Concurrency */
+            concurrency?: number | null;
+            /** Limit */
+            limit?: number | null;
+        };
+        /**
+         * DistillV2PlanRequest
+         * @description Distill 2.0 干跑规划请求体（mode 与对应子配置须严格一一匹配）。
+         */
+        DistillV2PlanRequest: {
+            /**
+             * Mode
+             * @enum {string}
+             */
+            mode: "opd" | "sdft";
+            opd?: components["schemas"]["OpdPlanRequest"] | null;
+            sdft?: components["schemas"]["SdftPlanRequest"] | null;
+        };
+        /**
+         * DocChunkInput
+         * @description 文档切块转蒸馏种子条目（禁 extra 字段）。
+         */
+        DocChunkInput: {
+            /** Char Count */
+            char_count?: number | null;
+            /** Chunk Id */
+            chunk_id?: string | null;
+            /** Estimated Tokens */
+            estimated_tokens?: number | null;
+            /** Group Id */
+            group_id?: string | null;
+            /**
+             * Section Title
+             * @default
+             */
+            section_title: string;
+            /** Text */
+            text: string;
+        };
+        /**
+         * DocToSeedsRequest
+         * @description 将文档切块写入 distill/tasks/seeds.jsonl 的请求体（禁 extra 字段）。
+         */
+        DocToSeedsRequest: {
+            /** Chunks */
+            chunks: components["schemas"]["DocChunkInput"][];
+            /**
+             * Instruction Prefix
+             * @default
+             */
+            instruction_prefix: string;
         };
         /**
          * DoctorFixRequest
@@ -2306,14 +3007,14 @@ export interface components {
          * @description 可视化配置效率开关补丁（仅允许 4 个布尔可选键）。
          */
         EfficiencyPatch: {
-            /** Liger */
-            liger?: boolean | null;
             /** Flash Attn */
             flash_attn?: boolean | null;
-            /** Packing */
-            packing?: boolean | null;
+            /** Liger */
+            liger?: boolean | null;
             /** Offload Optimizer */
             offload_optimizer?: boolean | null;
+            /** Packing */
+            packing?: boolean | null;
         };
         /**
          * EvalJudgeRequest
@@ -2321,25 +3022,30 @@ export interface components {
          */
         EvalJudgeRequest: {
             /**
-             * Dry Run
-             * @default false
+             * Blind
+             * @default true
              */
-            dry_run: boolean;
+            blind: boolean;
             /**
              * Confirm
              * @default false
              */
             confirm: boolean;
             /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+            /**
+             * Dual Order
+             * @default false
+             */
+            dual_order: boolean;
+            /**
              * Max Samples
              * @default 20
              */
             max_samples: number;
-            /**
-             * Blind
-             * @default true
-             */
-            blind: boolean;
         };
         /**
          * EvalRequest
@@ -2358,12 +3064,98 @@ export interface components {
             max_new_tokens: number;
         };
         /**
+         * EvalSnapshot
+         * @description 单个模型在冻结评测集上的指标与样本快照（禁 extra 与非有限数）。
+         */
+        EvalSnapshot: {
+            /** Exp Id */
+            exp_id?: string | null;
+            /** Label */
+            label: string;
+            /** Metrics */
+            metrics: {
+                [key: string]: number;
+            };
+            /** Model Id */
+            model_id: string;
+            /** Samples */
+            samples?: {
+                [key: string]: unknown;
+            }[];
+        };
+        /**
          * FileSaveRequest
          * @description GUI 编辑保存（04-codegen §6 D5 v1）：content 是目标文件的完整新内容。
          */
         FileSaveRequest: {
             /** Content */
             content: string;
+        };
+        /**
+         * GraderRule
+         * @description 单条 RFT 评分规则定义。
+         */
+        GraderRule: {
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Id */
+            id: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "exact_match" | "regex" | "json_schema" | "python_sandbox" | "rubric_judge";
+            /** Params */
+            params?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Weight
+             * @default 1
+             */
+            weight: number;
+        };
+        /**
+         * GraderSample
+         * @description 单条待评分样本。
+         */
+        GraderSample: {
+            /** Expected */
+            expected?: string | null;
+            /** Metadata */
+            metadata?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Prompt
+             * @default
+             */
+            prompt: string;
+            /** Response */
+            response: string;
+        };
+        /**
+         * GraderSpec
+         * @description 完整 RFT 评分器规范（包含通过阈值与加权规则列表）。
+         */
+        GraderSpec: {
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Name */
+            name: string;
+            /**
+             * Pass Threshold
+             * @default 0.7
+             */
+            pass_threshold: number;
+            /** Rules */
+            rules: components["schemas"]["GraderRule"][];
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -2392,14 +3184,6 @@ export interface components {
          * @description 模型源配置的三态补丁。
          */
         HubPatch: {
-            /** Hf Mirror */
-            hf_mirror?: string | null;
-            /** Modelscope Domain */
-            modelscope_domain?: string | null;
-            /** Hf Token */
-            hf_token?: string | null;
-            /** Modelscope Token */
-            modelscope_token?: string | null;
             /**
              * Clear Hf Token
              * @default false
@@ -2410,6 +3194,14 @@ export interface components {
              * @default false
              */
             clear_modelscope_token: boolean;
+            /** Hf Mirror */
+            hf_mirror?: string | null;
+            /** Hf Token */
+            hf_token?: string | null;
+            /** Modelscope Domain */
+            modelscope_domain?: string | null;
+            /** Modelscope Token */
+            modelscope_token?: string | null;
         };
         /**
          * LlamaCppInstallRequest
@@ -2427,19 +3219,19 @@ export interface components {
          * @description 单个 LLM 槽位的三态补丁：None 保持、""/clear 清空、非空校验更新。
          */
         LlmSlotPatch: {
-            /** Provider */
-            provider?: string | null;
-            /** Base Url */
-            base_url?: string | null;
-            /** Model */
-            model?: string | null;
             /** Api Key */
             api_key?: string | null;
+            /** Base Url */
+            base_url?: string | null;
             /**
              * Clear Api Key
              * @default false
              */
             clear_api_key: boolean;
+            /** Model */
+            model?: string | null;
+            /** Provider */
+            provider?: string | null;
         };
         /**
          * ModelExportRequest
@@ -2447,16 +3239,26 @@ export interface components {
          */
         ModelExportRequest: {
             /**
+             * Adapter
+             * @default
+             */
+            adapter: string;
+            /**
+             * Dry Run
+             * @default false
+             */
+            dry_run: boolean;
+            /**
              * Format
              * @default merged
              * @enum {string}
              */
             format: "merged" | "gguf" | "ollama";
             /**
-             * Adapter
+             * Ollama Name
              * @default
              */
-            adapter: string;
+            ollama_name: string;
             /**
              * Quant
              * @default q4_k_m
@@ -2464,20 +3266,15 @@ export interface components {
              */
             quant: "q4_k_m" | "q8_0" | "f16";
             /**
-             * Ollama Name
-             * @default
-             */
-            ollama_name: string;
-            /**
              * Register
              * @default false
              */
             register: boolean;
             /**
-             * Dry Run
-             * @default false
+             * Target
+             * @default
              */
-            dry_run: boolean;
+            target: string;
         };
         /**
          * ModelPullRequest
@@ -2486,28 +3283,65 @@ export interface components {
         ModelPullRequest: {
             /** Model Id */
             model_id?: string | null;
-            /** Source */
-            source?: ("modelscope" | "hf" | "local" | "http") | null;
             /** Revision */
             revision?: string | null;
+            /** Source */
+            source?: ("modelscope" | "hf" | "local" | "http") | null;
+        };
+        /**
+         * OpdPlanRequest
+         * @description OPD（On-Policy Distillation）干跑规划请求体。
+         */
+        OpdPlanRequest: {
+            /**
+             * Chunked Logits
+             * @default true
+             */
+            chunked_logits: boolean;
+            /**
+             * Kl Direction
+             * @default reverse_kl
+             * @enum {string}
+             */
+            kl_direction: "reverse_kl" | "forward_kl" | "jsd";
+            /** Max Seq Len */
+            max_seq_len: number;
+            /** Sample Count */
+            sample_count: number;
+            /** Student Model Id */
+            student_model_id: string;
+            /** Teacher Endpoint */
+            teacher_endpoint: string;
+            /** Teacher Model Id */
+            teacher_model_id: string;
+            /**
+             * Temperature
+             * @default 1
+             */
+            temperature: number;
+            /**
+             * Top K Logprobs
+             * @default 64
+             */
+            top_k_logprobs: number;
         };
         /**
          * PackageDatasetRequest
          * @description 阶段 2 打包入训请求体。
          */
         PackageDatasetRequest: {
-            /** Version */
-            version?: string | null;
-            /**
-             * To Training
-             * @default false
-             */
-            to_training: boolean;
             /**
              * Confirm
              * @default false
              */
             confirm: boolean;
+            /**
+             * To Training
+             * @default false
+             */
+            to_training: boolean;
+            /** Version */
+            version?: string | null;
         };
         /**
          * PipelineCreateRequest
@@ -2531,8 +3365,6 @@ export interface components {
          * @description 新建任务计划（09 §4 plan.create 行）。
          */
         PlanCreateRequest: {
-            /** Conversation Id */
-            conversation_id: string;
             /** Brief */
             brief?: {
                 [key: string]: unknown;
@@ -2541,12 +3373,25 @@ export interface components {
             constraints?: {
                 [key: string]: unknown;
             } | null;
+            /** Conversation Id */
+            conversation_id: string;
         };
         /**
          * PlaygroundCompareRequest
          * @description 同屏对比基座（use_adapter=false）与微调后（use_adapter=true）回答。
          */
         PlaygroundCompareRequest: {
+            /** Base Messages */
+            base_messages?: components["schemas"]["PlaygroundMessage"][] | null;
+            /** Finetuned Messages */
+            finetuned_messages?: components["schemas"]["PlaygroundMessage"][] | null;
+            /**
+             * Max Tokens
+             * @default 256
+             */
+            max_tokens: number;
+            /** Messages */
+            messages?: components["schemas"]["PlaygroundMessage"][] | null;
             /**
              * Prompt
              * @default
@@ -2557,17 +3402,6 @@ export interface components {
              * @default
              */
             system: string;
-            /** Messages */
-            messages?: components["schemas"]["PlaygroundMessage"][] | null;
-            /** Base Messages */
-            base_messages?: components["schemas"]["PlaygroundMessage"][] | null;
-            /** Finetuned Messages */
-            finetuned_messages?: components["schemas"]["PlaygroundMessage"][] | null;
-            /**
-             * Max Tokens
-             * @default 256
-             */
-            max_tokens: number;
             /**
              * Temperature
              * @default 0.2
@@ -2579,17 +3413,17 @@ export interface components {
          * @description 单条试聊对话消息（与 serve/app.py 的 Message 口径一致，禁额外字段防串路）。
          */
         PlaygroundMessage: {
+            /** Content */
+            content: string;
             /**
              * Role
              * @enum {string}
              */
             role: "system" | "user" | "assistant";
-            /** Content */
-            content: string;
         };
         /**
          * PlaygroundStartRequest
-         * @description 启动在线试聊 Playground（ADR-0022 §4）。
+         * @description 启动在线试聊 Playground（ADR-0022 §4、REQ-EVAL-103）。
          */
         PlaygroundStartRequest: {
             /**
@@ -2602,21 +3436,100 @@ export interface components {
              * @default 900
              */
             idle_timeout_s: number;
+            /**
+             * Target
+             * @default
+             */
+            target: string;
+        };
+        /**
+         * ProvisionPlanRequest
+         * @description 开机预估与执行请求（R4 确认字段在 API 层叠加，避免模型污染）。
+         */
+        ProvisionPlanRequest: {
+            /**
+             * Currency
+             * @enum {string}
+             */
+            currency: "USD" | "CNY";
+            /**
+             * Disk Gb
+             * @default 50
+             */
+            disk_gb: number;
+            /**
+             * Gpu Name
+             * @default
+             */
+            gpu_name: string;
+            /**
+             * Idle Grace Minutes
+             * @default 15
+             */
+            idle_grace_minutes: number;
+            /**
+             * Image
+             * @default
+             */
+            image: string;
+            /**
+             * Max Runtime Minutes
+             * @default 120
+             */
+            max_runtime_minutes: number;
+            /**
+             * Network Volume Gb
+             * @default 0
+             */
+            network_volume_gb: number;
+            /** Network Volume Id */
+            network_volume_id?: string | null;
+            /** Offer Id */
+            offer_id: string;
+            /** Price Per Hour */
+            price_per_hour: number | string;
         };
         /**
          * RegenerateResolveRequest
          * @description 再生成裁决（04-codegen §4）：逐文件 accept_new/keep_mine。
          */
         RegenerateResolveRequest: {
-            /** Resolutions */
-            resolutions: {
-                [key: string]: "accept_new" | "keep_mine";
-            };
             /**
              * Confirmed
              * @default false
              */
             confirmed: boolean;
+            /** Resolutions */
+            resolutions: {
+                [key: string]: "accept_new" | "keep_mine";
+            };
+        };
+        /**
+         * RemoteCleanupRequest
+         * @description 远端导出工作目录清理请求（R4 审批门：confirm=true）。
+         */
+        RemoteCleanupRequest: {
+            /**
+             * Confirm
+             * @default false
+             */
+            confirm: boolean;
+        };
+        /**
+         * RemoteCollectRequest
+         * @description 远端导出产物回收请求（target/export_id 可省，缺省读本地 remote.json）。
+         */
+        RemoteCollectRequest: {
+            /**
+             * Export Id
+             * @default
+             */
+            export_id: string;
+            /**
+             * Target
+             * @default
+             */
+            target: string;
         };
         /**
          * RenameRequest
@@ -2627,28 +3540,158 @@ export interface components {
             display_name: string;
         };
         /**
+         * RftGraderTestRequest
+         * @description RFT 评分器批量试算请求体（禁 extra 字段，默认关闭 python_sandbox）。
+         */
+        RftGraderTestRequest: {
+            /**
+             * Allow Python Sandbox
+             * @default false
+             */
+            allow_python_sandbox: boolean;
+            /** Samples */
+            samples: components["schemas"]["GraderSample"][];
+            spec: components["schemas"]["GraderSpec"];
+        };
+        /**
+         * RoiInput
+         * @description ROI 测算输入载荷（边界严格禁止未知字段与非有限小数）。
+         */
+        RoiInput: {
+            /** Api Input Per 1M */
+            api_input_per_1m?: number | string | null;
+            /** Api Output Per 1M */
+            api_output_per_1m?: number | string | null;
+            /**
+             * Api Preset
+             * @default default
+             * @enum {string}
+             */
+            api_preset: "default" | "frontier" | "fast";
+            /** Avg Input Tokens */
+            avg_input_tokens: number;
+            /** Avg Output Tokens */
+            avg_output_tokens: number;
+            /**
+             * Currency
+             * @default CNY
+             * @enum {string}
+             */
+            currency: "CNY" | "USD";
+            /**
+             * Deploy Mode
+             * @default local_ollama
+             * @enum {string}
+             */
+            deploy_mode: "local_ollama" | "cloud_gpu";
+            /** Monthly Infra Cost */
+            monthly_infra_cost?: number | string | null;
+            /** Monthly Requests */
+            monthly_requests: number;
+            /**
+             * One Time Train Cost
+             * @default 0
+             */
+            one_time_train_cost: number | string;
+            /**
+             * Task Type
+             * @default distill_small_model
+             * @enum {string}
+             */
+            task_type: "dynamic_knowledge_qa" | "distill_small_model" | "structured_tool_use" | "domain_style_ocr" | "other";
+        };
+        /**
+         * RoundOutcomeInput
+         * @description 单轮实验结果上报载荷。
+         */
+        RoundOutcomeInput: {
+            /**
+             * Cost Spent
+             * @default 0
+             */
+            cost_spent: number;
+            /**
+             * Currency
+             * @default CNY
+             * @enum {string}
+             */
+            currency: "CNY" | "USD";
+            /** Dataset Version */
+            dataset_version?: string | null;
+            /** Evidence Path */
+            evidence_path?: string | null;
+            /** Exp Id */
+            exp_id?: string | null;
+            /** Metric Value */
+            metric_value?: number | null;
+            /** Mutation */
+            mutation?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Reason
+             * @default
+             */
+            reason: string;
+            /** Round Index */
+            round_index: number;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "succeeded" | "failed" | "skipped";
+        };
+        /**
+         * RulerCandidate
+         * @description RULER 组内单个待评分候选回答。
+         */
+        RulerCandidate: {
+            /** Candidate Id */
+            candidate_id: string;
+            /** Output */
+            output: string;
+        };
+        /**
+         * RulerGroupRequest
+         * @description RULER 组内相对评委打分请求体。
+         */
+        RulerGroupRequest: {
+            /** Candidates */
+            candidates: components["schemas"]["RulerCandidate"][];
+            grader_spec?: components["schemas"]["GraderSpec"] | null;
+            /**
+             * Length Penalty
+             * @default 0.05
+             */
+            length_penalty: number;
+            /** Prompt */
+            prompt: string;
+            /** Reference */
+            reference?: string | null;
+            /** Rubric Criteria */
+            rubric_criteria: string[];
+        };
+        /**
          * RunRequest
          * @description 起一次运行：kind 只开数据构建与训练，其余动作仍走 CLI。
          */
         RunRequest: {
             /**
-             * Kind
-             * @default data.build
-             */
-            kind: string;
-            /**
              * Container
              * @default false
              */
             container: boolean;
+            /**
+             * Kind
+             * @default data.build
+             */
+            kind: string;
         };
         /**
          * SampleDeleteRequest
          * @description 批量删除样本（用 list[Any] 防止 Pydantic 把布尔值静默转成整数 1）。
          */
         SampleDeleteRequest: {
-            /** Row Indices */
-            row_indices: unknown[];
             /**
              * Confirm
              * @default false
@@ -2659,6 +3702,8 @@ export interface components {
              * @default true
              */
             rebuild: boolean;
+            /** Row Indices */
+            row_indices: unknown[];
         };
         /**
          * SampleEditPatch
@@ -2686,22 +3731,40 @@ export interface components {
             rebuild: boolean;
         };
         /**
+         * SdftPlanRequest
+         * @description SDFT（Self-Distillation Fine-Tuning）干跑规划请求体。
+         */
+        SdftPlanRequest: {
+            /** Base Model Id */
+            base_model_id: string;
+            /**
+             * Ema Decay
+             * @default 0.995
+             */
+            ema_decay: number;
+            /**
+             * Kl Weight
+             * @default 0.1
+             */
+            kl_weight: number;
+            /**
+             * Max Seq Len
+             * @default 2048
+             */
+            max_seq_len: number;
+            /**
+             * Replay Ratio
+             * @default 0.15
+             */
+            replay_ratio: number;
+            /** Sample Count */
+            sample_count: number;
+        };
+        /**
          * SeedGenerateRequest
          * @description 阶段 1 LLM 生成候选种子请求体。
          */
         SeedGenerateRequest: {
-            /** Goal */
-            goal: string;
-            /**
-             * Count
-             * @default 10
-             */
-            count: number;
-            /**
-             * Style
-             * @default
-             */
-            style: string;
             /**
              * Append
              * @default false
@@ -2713,10 +3776,22 @@ export interface components {
              */
             confirm: boolean;
             /**
+             * Count
+             * @default 10
+             */
+            count: number;
+            /**
              * Dry Run
              * @default false
              */
             dry_run: boolean;
+            /** Goal */
+            goal: string;
+            /**
+             * Style
+             * @default
+             */
+            style: string;
             /**
              * Timeout S
              * @default 60
@@ -2738,12 +3813,14 @@ export interface components {
          * @description 工作区设置三态更新请求体（PUT /api/settings 与 core 共用）。
          */
         SettingsPatch: {
-            chat_llm?: components["schemas"]["LlmSlotPatch"] | null;
-            distill_teacher?: components["schemas"]["LlmSlotPatch"] | null;
-            eval_judge?: components["schemas"]["LlmSlotPatch"] | null;
-            hub?: components["schemas"]["HubPatch"] | null;
             /** Cache Root */
             cache_root?: string | null;
+            chat_llm?: components["schemas"]["LlmSlotPatch"] | null;
+            /**
+             * Clear Cache Root
+             * @default false
+             */
+            clear_cache_root: boolean;
             /**
              * Clear Chat Llm Api Key
              * @default false
@@ -2769,23 +3846,21 @@ export interface components {
              * @default false
              */
             clear_modelscope_token: boolean;
-            /**
-             * Clear Cache Root
-             * @default false
-             */
-            clear_cache_root: boolean;
+            distill_teacher?: components["schemas"]["LlmSlotPatch"] | null;
+            eval_judge?: components["schemas"]["LlmSlotPatch"] | null;
+            hub?: components["schemas"]["HubPatch"] | null;
         };
         /**
          * SettingsTestRequest
          * @description 端点连通性探测请求体（可选临时覆盖项，不落盘）。
          */
         SettingsTestRequest: {
+            overrides?: components["schemas"]["LlmSlotPatch"] | null;
             /**
              * Slot
              * @enum {string}
              */
             slot: "chat_llm" | "distill_teacher" | "eval_judge";
-            overrides?: components["schemas"]["LlmSlotPatch"] | null;
         };
         /**
          * TargetAddRequest
@@ -2796,18 +3871,18 @@ export interface components {
             alias: string;
             /** Host */
             host: string;
-            /**
-             * User
-             * @default root
-             */
-            user: string;
+            /** Key */
+            key?: string | null;
             /**
              * Port
              * @default 22
              */
             port: number;
-            /** Key */
-            key?: string | null;
+            /**
+             * User
+             * @default root
+             */
+            user: string;
         };
         /**
          * TargetBootstrapKeyRequest
@@ -2815,43 +3890,43 @@ export interface components {
          */
         TargetBootstrapKeyRequest: {
             /**
-             * Password
-             * Format: password
-             */
-            password: string;
-            /**
              * Accept New Host Key
              * @default false
              */
             accept_new_host_key: boolean;
+            /**
+             * Password
+             * Format: password
+             */
+            password: string;
         };
         /**
          * TargetDeployRequest
          * @description 装/升级远端 agent；unit=auto 时由目标机 systemd 与 linger 决定。
          */
         TargetDeployRequest: {
-            /** Python */
-            python?: string | null;
             /**
-             * Port
-             * @default 0
+             * Confirm With Running Jobs
+             * @default false
              */
-            port: number;
+            confirm_with_running_jobs: boolean;
             /**
              * Force
              * @default false
              */
             force: boolean;
             /**
+             * Port
+             * @default 0
+             */
+            port: number;
+            /** Python */
+            python?: string | null;
+            /**
              * Unit
              * @default auto
              */
             unit: string;
-            /**
-             * Confirm With Running Jobs
-             * @default false
-             */
-            confirm_with_running_jobs: boolean;
         };
         /**
          * TargetParseRequest
@@ -2872,18 +3947,71 @@ export interface components {
              */
             accept_new_host_key: boolean;
         };
+        /**
+         * UpgradeCompareRequest
+         * @description 三方回归对比请求（old_finetuned / new_base / 可选 new_finetuned）。
+         */
+        UpgradeCompareRequest: {
+            /** Expected Test Sha256 */
+            expected_test_sha256?: string | null;
+            /**
+             * Max Regression Rate
+             * @default 0.05
+             */
+            max_regression_rate: number;
+            /**
+             * Min Gain
+             * @default 0
+             */
+            min_gain: number;
+            new_base: components["schemas"]["EvalSnapshot"];
+            new_finetuned?: components["schemas"]["EvalSnapshot"] | null;
+            old_finetuned: components["schemas"]["EvalSnapshot"];
+            /**
+             * Primary Metric
+             * @default char_f1
+             * @enum {string}
+             */
+            primary_metric: "char_f1" | "loss" | "ppl" | "pass_rate";
+            /**
+             * Save
+             * @default true
+             */
+            save: boolean;
+        };
+        /**
+         * UpgradePlanRequest
+         * @description 基座换代只读升级规划请求。
+         */
+        UpgradePlanRequest: {
+            /** Dataset Version */
+            dataset_version?: string | null;
+            /** New Model Id */
+            new_model_id: string;
+            /**
+             * New Model Source
+             * @default modelscope
+             * @enum {string}
+             */
+            new_model_source: "modelscope" | "hf" | "local";
+            /**
+             * Target
+             * @default local
+             */
+            target: string;
+        };
         /** ValidationError */
         ValidationError: {
+            /** Context */
+            ctx?: Record<string, never>;
+            /** Input */
+            input?: unknown;
             /** Location */
             loc: (string | number)[];
             /** Message */
             msg: string;
             /** Error Type */
             type: string;
-            /** Input */
-            input?: unknown;
-            /** Context */
-            ctx?: Record<string, never>;
         };
         /**
          * VerifyRequest
@@ -2905,6 +4033,755 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    cloud_providers_list_api_cloud_providers_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    cloud_stop_api_cloud_providers__provider__instances__instance_id__stop_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+                instance_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["CloudConfirmRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cloud_offers_list_api_cloud_providers__provider__offers_get: {
+        parameters: {
+            query?: {
+                min_vram_gb?: number | null;
+                min_reliability?: number;
+                max_price_per_hour?: number | string | null;
+            };
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cloud_provision_plan_api_cloud_providers__provider__plan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProvisionPlanRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    cloud_provision_api_cloud_providers__provider__provision_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                provider: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CloudProvisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_conversations_api_conversations_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+                sort?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_conversation_api_conversations_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConversationCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    conversation_detail_api_conversations__cid__get: {
+        parameters: {
+            query?: {
+                since_seq?: number;
+            };
+            header?: never;
+            path: {
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    decide_conversation_approval_api_conversations__cid__approvals__aid__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cid: string;
+                aid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    conversation_events_api_conversations__cid__events_get: {
+        parameters: {
+            query?: {
+                last_event_id?: string;
+            };
+            header?: never;
+            path: {
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_conversation_message_api_conversations__cid__messages_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChatMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_conversation_data_api_conversations__cid__uploads_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                cid: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_doc_engines_api_data_doc_engines_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    download_data_template_api_data_templates__fmt__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                fmt: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_dataset_hub_adapters_api_datasets_hub_adapters_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    post_distill_v2_ruler_score_api_distill_v2_ruler_score_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RulerGroupRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_doctor_api_doctor_get: {
+        parameters: {
+            query?: {
+                target?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_doctor_fix_api_doctor_fix_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DoctorFixRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    health_api_health_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    llama_cpp_install_api_llama_cpp_install_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LlamaCppInstallRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    llama_cpp_status_api_llama_cpp_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    models_catalog_api_models_catalog_get: {
+        parameters: {
+            query?: {
+                series?: string | null;
+                tier?: string | null;
+                q?: string;
+                target?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_projects_api_projects_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+                sort?: string;
+                valid?: boolean | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_project_api_projects_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProjectRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     create_tutorial_api_projects_tutorial_post: {
         parameters: {
             query?: never;
@@ -3030,7 +4907,38 @@ export interface operations {
             };
         };
     };
-    clone_project_api_projects__name__clone_post: {
+    list_adapters_api_projects__name__adapters_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    run_leakage_audit_api_projects__name__audits_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3041,7 +4949,75 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CloneRequest"];
+                "application/json": components["schemas"]["AuditRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_autoresearch_route_api_projects__name__autoresearch_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_autoresearch_route_api_projects__name__autoresearch_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutoResearchPlanRequest"];
             };
         };
         responses: {
@@ -3065,7 +5041,7 @@ export interface operations {
             };
         };
     };
-    project_disk_api_projects__name__disk_get: {
+    plan_autoresearch_route_api_projects__name__autoresearch_plan_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3074,7 +5050,115 @@ export interface operations {
             };
             cookie?: never;
         };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutoResearchPlanRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_autoresearch_route_api_projects__name__autoresearch__run_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rollback_autoresearch_route_api_projects__name__autoresearch__run_id__rollback_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutoResearchRollbackRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_autoresearch_round_route_api_projects__name__autoresearch__run_id__rounds_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                run_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoundOutcomeInput"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -3131,367 +5215,23 @@ export interface operations {
             };
         };
     };
-    list_trash_api_trash_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    restore_trash_api_trash__trash_id__restore_post: {
+    clone_project_api_projects__name__clone_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                trash_id: string;
+                name: string;
             };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    purge_trash_api_trash__trash_id__delete: {
-        parameters: {
-            query?: {
-                confirm?: boolean | null;
-            };
-            header?: never;
-            path: {
-                trash_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["ConfirmRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    health_api_health_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-        };
-    };
-    list_projects_api_projects_get: {
-        parameters: {
-            query?: {
-                limit?: number;
-                cursor?: string | null;
-                sort?: string;
-                valid?: boolean | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_project_api_projects_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CreateProjectRequest"];
+                "application/json": components["schemas"]["CloneRequest"];
             };
         };
         responses: {
             /** @description Successful Response */
             201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    project_jobs_api_projects__name__jobs_get: {
-        parameters: {
-            query?: {
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    project_job_api_projects__name__jobs__job_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                job_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    project_job_logs_api_projects__name__jobs__job_id__logs_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                job_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    project_job_logs_download_api_projects__name__jobs__job_id__logs_download_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                job_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    models_catalog_api_models_catalog_get: {
-        parameters: {
-            query?: {
-                series?: string | null;
-                tier?: string | null;
-                q?: string;
-                target?: string;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    project_recommend_api_projects__name__recommend_get: {
-        parameters: {
-            query?: {
-                target?: string | null;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3547,10 +5287,146 @@ export interface operations {
             };
         };
     };
-    project_recommend_apply_api_projects__name__recommend_apply_post: {
+    dedupe_project_data_api_projects__name__data_dedupe_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DataDedupeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    parse_project_document_api_projects__name__data_documents_parse_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_document_chunks_as_seeds_api_projects__name__data_documents_to_seeds_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DocToSeedsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_uploaded_data_api_projects__name__data_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DataImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_data_overlaps_api_projects__name__data_overlaps_get: {
         parameters: {
             query?: {
-                target?: string | null;
+                limit?: number;
             };
             header?: never;
             path: {
@@ -3580,7 +5456,107 @@ export interface operations {
             };
         };
     };
-    start_run_api_projects__name__runs_post: {
+    list_data_rejects_api_projects__name__data_rejects_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    load_tutorial_sample_api_projects__name__data_sample_tutorial_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_data_samples_api_projects__name__data_samples_get: {
+        parameters: {
+            query?: {
+                offset?: number;
+                limit?: number;
+                query?: string;
+                split?: string;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    append_data_sample_api_projects__name__data_samples_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3591,7 +5567,240 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["RunRequest"];
+                "application/json": components["schemas"]["DataSampleAppendRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_data_samples_api_projects__name__data_samples_delete_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SampleDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    edit_data_sample_api_projects__name__data_samples__row_index__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                row_index: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SampleEditRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    import_project_traces_api_projects__name__data_traces_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    parse_project_traces_api_projects__name__data_traces_parse_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    upload_data_api_projects__name__data_upload_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_uploaded_sheet_api_projects__name__data_uploads__upload_id__preview_get: {
+        parameters: {
+            query?: {
+                sheet?: string | null;
+            };
+            header?: never;
+            path: {
+                name: string;
+                upload_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    collect_datasets_api_projects__name__datasets_collect_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetCollectRequest"];
             };
         };
         responses: {
@@ -3615,7 +5824,220 @@ export interface operations {
             };
         };
     };
-    list_adapters_api_projects__name__adapters_get: {
+    import_dataset_hub_api_projects__name__datasets_hub_import_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetHubImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_dataset_hub_api_projects__name__datasets_hub_preview_get: {
+        parameters: {
+            query: {
+                source: string;
+                dataset_id: string;
+                limit?: number;
+                config?: string | null;
+                split?: string | null;
+                revision?: string | null;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_dataset_search_api_projects__name__datasets_searches_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetSearchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    dataset_search_detail_api_projects__name__datasets_searches__search_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                search_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    select_dataset_candidates_api_projects__name__datasets_searches__search_id__selections_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                search_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetSelectionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    propose_split_api_projects__name__datasets_splits_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DatasetSplitRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_dataset_versions_api_projects__name__datasets_versions_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -3625,6 +6047,584 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    deploy_project_api_projects__name__deploy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeployRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_disk_api_projects__name__disk_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    distill_status_api_projects__name__distill_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_distill_package_api_projects__name__distill_package_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PackageDatasetRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    distill_plan_api_projects__name__distill_plan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DistillPlanRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_distill_report_api_projects__name__distill_report_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    distill_run_api_projects__name__distill_run_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DistillRunRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_distill_samples_api_projects__name__distill_samples_get: {
+        parameters: {
+            query?: {
+                status?: "" | "ok" | "failed";
+                source?: "" | "raw" | "summary" | "none";
+                verdict?: "" | "pass" | "fail" | "skip";
+                offset?: number;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_distill_sample_api_projects__name__distill_samples__sample_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                sample_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SampleEditPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_distill_sample_api_projects__name__distill_samples__sample_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                sample_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_distill_seeds_api_projects__name__distill_seeds_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_distill_seeds_api_projects__name__distill_seeds_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SeedsSaveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    generate_distill_seeds_api_projects__name__distill_seeds_generate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SeedGenerateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    distill_traces_api_projects__name__distill_traces_get: {
+        parameters: {
+            query?: {
+                source?: string;
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_distill_v2_plan_api_projects__name__distill_v2_plan_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DistillV2PlanRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_drift_api_projects__name__drift_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    resolve_project_drift_api_projects__name__drift_resolve_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DriftResolveRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -3716,6 +6716,371 @@ export interface operations {
             };
         };
     };
+    export_archive_route_api_projects__name__export_archive_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_files_api_projects__name__files_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_file_api_projects__name__files__path__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                path: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    save_project_file_api_projects__name__files__path__post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                path: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["FileSaveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_jobs_api_projects__name__jobs_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_job_api_projects__name__jobs__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    job_events_gateway_api_projects__name__jobs__job_id__events_get: {
+        parameters: {
+            query?: {
+                last_event_id?: string;
+            };
+            header?: never;
+            path: {
+                name: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    heal_decision_api_projects__name__jobs__job_id__heal_decision_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HealDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_job_logs_api_projects__name__jobs__job_id__logs_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_job_logs_download_api_projects__name__jobs__job_id__logs_download_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_job_recovery_api_projects__name__jobs__job_id__recovery_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     stop_job_api_projects__name__jobs__job_id__stop_post: {
         parameters: {
             query?: {
@@ -3750,7 +7115,7 @@ export interface operations {
             };
         };
     };
-    distill_status_api_projects__name__distill_get: {
+    list_model_exports_api_projects__name__model_exports_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -3781,7 +7146,7 @@ export interface operations {
             };
         };
     };
-    distill_plan_api_projects__name__distill_plan_post: {
+    create_model_export_api_projects__name__model_exports_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -3792,42 +7157,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["DistillPlanRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    distill_run_api_projects__name__distill_run_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DistillRunRequest"];
+                "application/json": components["schemas"]["ModelExportRequest"];
             };
         };
         responses: {
@@ -3851,15 +7181,14 @@ export interface operations {
             };
         };
     };
-    distill_traces_api_projects__name__distill_traces_get: {
+    download_export_file_api_projects__name__model_exports__export_id__files__filename__get: {
         parameters: {
-            query?: {
-                source?: string;
-                limit?: number;
-            };
+            query?: never;
             header?: never;
             path: {
                 name: string;
+                export_id: string;
+                filename: string;
             };
             cookie?: never;
         };
@@ -3871,63 +7200,6 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_settings_api_settings_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-        };
-    };
-    put_settings_api_settings_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SettingsPatch"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
                     "application/json": unknown;
                 };
             };
@@ -3942,203 +7214,21 @@ export interface operations {
             };
         };
     };
-    test_settings_api_settings_test_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SettingsTestRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_doctor_api_doctor_get: {
-        parameters: {
-            query?: {
-                target?: string | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    post_doctor_fix_api_doctor_fix_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DoctorFixRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    targets_list_api_targets_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-        };
-    };
-    targets_add_api_targets_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["TargetAddRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    targets_parse_api_targets_parse_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["TargetParseRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    targets_remove_api_targets__alias__delete: {
+    cleanup_remote_model_export_api_projects__name__model_exports__export_id__remote_cleanup_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                alias: string;
+                name: string;
+                export_id: string;
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RemoteCleanupRequest"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -4160,18 +7250,19 @@ export interface operations {
             };
         };
     };
-    targets_test_api_targets__alias__test_post: {
+    collect_remote_model_export_api_projects__name__model_exports__job_id__collect_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                alias: string;
+                name: string;
+                job_id: string;
             };
             cookie?: never;
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["TargetTestRequest"] | null;
+                "application/json": components["schemas"]["RemoteCollectRequest"] | null;
             };
         };
         responses: {
@@ -4195,47 +7286,16 @@ export interface operations {
             };
         };
     };
-    targets_bootstrap_key_api_targets__alias__bootstrap_key_post: {
+    get_model_cache_api_projects__name__models_cache_get: {
         parameters: {
-            query?: never;
+            query?: {
+                model_id?: string | null;
+                source?: ("modelscope" | "hf" | "local" | "http") | null;
+                hf_id?: string | null;
+            };
             header?: never;
             path: {
-                alias: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["TargetBootstrapKeyRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    targets_status_api_targets__alias__status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                alias: string;
+                name: string;
             };
             cookie?: never;
         };
@@ -4261,18 +7321,18 @@ export interface operations {
             };
         };
     };
-    targets_deploy_api_targets__alias__deploy_post: {
+    pull_project_model_api_projects__name__models_pull_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                alias: string;
+                name: string;
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TargetDeployRequest"];
+                "application/json": components["schemas"]["ModelPullRequest"];
             };
         };
         responses: {
@@ -4296,120 +7356,21 @@ export interface operations {
             };
         };
     };
-    target_runtime_plan_api_targets__alias__runtime_plan_get: {
-        parameters: {
-            query?: {
-                project?: string | null;
-            };
-            header?: never;
-            path: {
-                alias: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    local_runtime_plan_api_runtime_plan_get: {
-        parameters: {
-            query?: {
-                project?: string | null;
-            };
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_conversations_api_conversations_get: {
+    list_pipelines_route_api_projects__name__pipelines_get: {
         parameters: {
             query?: {
                 limit?: number;
-                cursor?: string | null;
-                sort?: string;
             };
             header?: never;
-            path?: never;
+            path: {
+                name: string;
+            };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_conversation_api_conversations_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ConversationCreateRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            201: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -4428,53 +7389,18 @@ export interface operations {
             };
         };
     };
-    conversation_detail_api_conversations__cid__get: {
-        parameters: {
-            query?: {
-                since_seq?: number;
-            };
-            header?: never;
-            path: {
-                cid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    post_conversation_message_api_conversations__cid__messages_post: {
+    create_pipeline_route_api_projects__name__pipelines_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                cid: string;
+                name: string;
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ChatMessageRequest"];
+                "application/json": components["schemas"]["PipelineCreateRequest"];
             };
         };
         responses: {
@@ -4498,21 +7424,17 @@ export interface operations {
             };
         };
     };
-    decide_conversation_approval_api_conversations__cid__approvals__aid__post: {
+    get_pipeline_route_api_projects__name__pipelines__pipeline_id__get: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                cid: string;
-                aid: string;
+                name: string;
+                pipeline_id: string;
             };
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["ApprovalDecisionRequest"];
-            };
-        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
@@ -4534,45 +7456,13 @@ export interface operations {
             };
         };
     };
-    upload_conversation_data_api_conversations__cid__uploads_post: {
+    cancel_pipeline_route_api_projects__name__pipelines__pipeline_id__cancel_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                cid: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            201: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    conversation_events_api_conversations__cid__events_get: {
-        parameters: {
-            query?: {
-                last_event_id?: string;
-            };
-            header?: never;
-            path: {
-                cid: string;
+                name: string;
+                pipeline_id: string;
             };
             cookie?: never;
         };
@@ -4732,7 +7622,7 @@ export interface operations {
             };
         };
     };
-    create_dataset_search_api_projects__name__datasets_searches_post: {
+    playground_compare_api_projects__name__playground_compare_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -4743,77 +7633,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["DatasetSearchRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    dataset_search_detail_api_projects__name__datasets_searches__search_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                search_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    select_dataset_candidates_api_projects__name__datasets_searches__search_id__selections_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                search_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DatasetSelectionRequest"];
+                "application/json": components["schemas"]["PlaygroundCompareRequest"];
             };
         };
         responses: {
@@ -4837,7 +7657,7 @@ export interface operations {
             };
         };
     };
-    collect_datasets_api_projects__name__datasets_collect_post: {
+    playground_compare_stream_api_projects__name__playground_compare_stream_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -4848,1106 +7668,9 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["DatasetCollectRequest"];
+                "application/json": components["schemas"]["PlaygroundCompareRequest"];
             };
         };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    propose_split_api_projects__name__datasets_splits_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DatasetSplitRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_dataset_versions_api_projects__name__datasets_versions_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    project_reports_api_projects__name__reports_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    upload_data_api_projects__name__data_upload_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    download_data_template_api_data_templates__fmt__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                fmt: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    preview_uploaded_sheet_api_projects__name__data_uploads__upload_id__preview_get: {
-        parameters: {
-            query?: {
-                sheet?: string | null;
-            };
-            header?: never;
-            path: {
-                name: string;
-                upload_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    load_tutorial_sample_api_projects__name__data_sample_tutorial_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    import_uploaded_data_api_projects__name__data_import_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DataImportRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    run_leakage_audit_api_projects__name__audits_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["AuditRunRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_data_samples_api_projects__name__data_samples_get: {
-        parameters: {
-            query?: {
-                offset?: number;
-                limit?: number;
-                query?: string;
-                split?: string;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_data_rejects_api_projects__name__data_rejects_get: {
-        parameters: {
-            query?: {
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_data_overlaps_api_projects__name__data_overlaps_get: {
-        parameters: {
-            query?: {
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    edit_data_sample_api_projects__name__data_samples__row_index__patch: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                row_index: number;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SampleEditRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    delete_data_samples_api_projects__name__data_samples_delete_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SampleDeleteRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    dedupe_project_data_api_projects__name__data_dedupe_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DataDedupeRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_dataset_hub_adapters_api_datasets_hub_adapters_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    preview_dataset_hub_api_projects__name__datasets_hub_preview_get: {
-        parameters: {
-            query: {
-                source: string;
-                dataset_id: string;
-                limit?: number;
-                config?: string | null;
-                split?: string | null;
-                revision?: string | null;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    import_dataset_hub_api_projects__name__datasets_hub_import_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DatasetHubImportRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    project_files_api_projects__name__files_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    project_file_api_projects__name__files__path__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                path: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    save_project_file_api_projects__name__files__path__post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                path: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["FileSaveRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    project_drift_api_projects__name__drift_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    resolve_project_drift_api_projects__name__drift_resolve_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DriftResolveRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    regenerate_project_api_projects__name__regenerate_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    resolve_project_regeneration_api_projects__name__regenerate_resolve_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["RegenerateResolveRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    job_events_gateway_api_projects__name__jobs__job_id__events_get: {
-        parameters: {
-            query?: {
-                last_event_id?: string;
-            };
-            header?: never;
-            path: {
-                name: string;
-                job_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_job_recovery_api_projects__name__jobs__job_id__recovery_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                job_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    heal_decision_api_projects__name__jobs__job_id__heal_decision_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                job_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["HealDecisionRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    deploy_project_api_projects__name__deploy_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["DeployRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_pipelines_route_api_projects__name__pipelines_get: {
-        parameters: {
-            query?: {
-                limit?: number;
-            };
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_pipeline_route_api_projects__name__pipelines_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PipelineCreateRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_pipeline_route_api_projects__name__pipelines__pipeline_id__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                pipeline_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    cancel_pipeline_route_api_projects__name__pipelines__pipeline_id__cancel_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                pipeline_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
@@ -6037,7 +7760,7 @@ export interface operations {
             };
         };
     };
-    playground_compare_api_projects__name__playground_compare_post: {
+    playground_stop_api_projects__name__playground_stop_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -6046,46 +7769,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PlaygroundCompareRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    playground_compare_stream_api_projects__name__playground_compare_stream_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["PlaygroundCompareRequest"];
-            };
-        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
@@ -6138,7 +7822,73 @@ export interface operations {
             };
         };
     };
-    playground_stop_api_projects__name__playground_stop_post: {
+    project_recommend_api_projects__name__recommend_get: {
+        parameters: {
+            query?: {
+                target?: string | null;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_recommend_apply_api_projects__name__recommend_apply_post: {
+        parameters: {
+            query?: {
+                target?: string | null;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    regenerate_project_api_projects__name__regenerate_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -6169,91 +7919,7 @@ export interface operations {
             };
         };
     };
-    llama_cpp_status_api_llama_cpp_status_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-        };
-    };
-    llama_cpp_install_api_llama_cpp_install_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["LlamaCppInstallRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    list_model_exports_api_projects__name__model_exports_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_model_export_api_projects__name__model_exports_post: {
+    resolve_project_regeneration_api_projects__name__regenerate_resolve_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -6264,111 +7930,78 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ModelExportRequest"];
+                "application/json": components["schemas"]["RegenerateResolveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    project_reports_api_projects__name__reports_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_run_api_projects__name__runs_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RunRequest"];
             };
         };
         responses: {
             /** @description Successful Response */
             202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    download_export_file_api_projects__name__model_exports__export_id__files__filename__get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-                export_id: string;
-                filename: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    verify_project_route_api_projects__name__verify_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["VerifyRequest"] | null;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    export_archive_route_api_projects__name__export_archive_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -6450,114 +8083,9 @@ export interface operations {
             };
         };
     };
-    get_distill_seeds_api_projects__name__distill_seeds_get: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    put_distill_seeds_api_projects__name__distill_seeds_put: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SeedsSaveRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    generate_distill_seeds_api_projects__name__distill_seeds_generate_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                name: string;
-            };
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["SeedGenerateRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": unknown;
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    get_distill_samples_api_projects__name__distill_samples_get: {
+    list_upgrade_regression_api_projects__name__upgrade_regression_get: {
         parameters: {
             query?: {
-                status?: "" | "ok" | "failed";
-                source?: "" | "raw" | "summary" | "none";
-                verdict?: "" | "pass" | "fail" | "skip";
-                offset?: number;
                 limit?: number;
             };
             header?: never;
@@ -6588,19 +8116,18 @@ export interface operations {
             };
         };
     };
-    put_distill_sample_api_projects__name__distill_samples__sample_id__put: {
+    compare_upgrade_regression_api_projects__name__upgrade_regression_compare_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 name: string;
-                sample_id: string;
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SampleEditPatch"];
+                "application/json": components["schemas"]["UpgradeCompareRequest"];
             };
         };
         responses: {
@@ -6624,13 +8151,48 @@ export interface operations {
             };
         };
     };
-    delete_distill_sample_api_projects__name__distill_samples__sample_id__delete: {
+    plan_upgrade_regression_api_projects__name__upgrade_regression_plan_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 name: string;
-                sample_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpgradePlanRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_upgrade_regression_api_projects__name__upgrade_regression__report_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+                report_id: string;
             };
             cookie?: never;
         };
@@ -6656,13 +8218,46 @@ export interface operations {
             };
         };
     };
-    get_distill_report_api_projects__name__distill_report_get: {
+    verify_project_route_api_projects__name__verify_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 name: string;
             };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["VerifyRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_rft_grader_presets_api_rft_graders_presets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;
@@ -6676,29 +8271,18 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
         };
     };
-    post_distill_package_api_projects__name__distill_package_post: {
+    test_rft_grader_api_rft_graders_test_post: {
         parameters: {
             query?: never;
             header?: never;
-            path: {
-                name: string;
-            };
+            path?: never;
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["PackageDatasetRequest"];
+                "application/json": components["schemas"]["RftGraderTestRequest"];
             };
         };
         responses: {
@@ -6722,16 +8306,252 @@ export interface operations {
             };
         };
     };
-    get_model_cache_api_projects__name__models_cache_get: {
+    estimate_roi_api_roi_estimate_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RoiInput"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    local_runtime_plan_api_runtime_plan_get: {
         parameters: {
             query?: {
-                model_id?: string | null;
-                source?: ("modelscope" | "hf" | "local" | "http") | null;
-                hf_id?: string | null;
+                project?: string | null;
             };
             header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_settings_api_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    put_settings_api_settings_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettingsPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    test_settings_api_settings_test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SettingsTestRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    targets_list_api_targets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    targets_add_api_targets_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TargetAddRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    targets_parse_api_targets_parse_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TargetParseRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    targets_remove_api_targets__alias__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
             path: {
-                name: string;
+                alias: string;
             };
             cookie?: never;
         };
@@ -6757,18 +8577,53 @@ export interface operations {
             };
         };
     };
-    pull_project_model_api_projects__name__models_pull_post: {
+    targets_bootstrap_key_api_targets__alias__bootstrap_key_post: {
         parameters: {
             query?: never;
             header?: never;
             path: {
-                name: string;
+                alias: string;
             };
             cookie?: never;
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ModelPullRequest"];
+                "application/json": components["schemas"]["TargetBootstrapKeyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    targets_deploy_api_targets__alias__deploy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                alias: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TargetDeployRequest"];
             };
         };
         responses: {
@@ -6788,6 +8643,233 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    target_runtime_plan_api_targets__alias__runtime_plan_get: {
+        parameters: {
+            query?: {
+                project?: string | null;
+            };
+            header?: never;
+            path: {
+                alias: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    targets_status_api_targets__alias__status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                alias: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    targets_test_api_targets__alias__test_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                alias: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["TargetTestRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_trash_api_trash_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    purge_trash_api_trash__trash_id__delete: {
+        parameters: {
+            query?: {
+                confirm?: boolean | null;
+            };
+            header?: never;
+            path: {
+                trash_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ConfirmRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    restore_trash_api_trash__trash_id__restore_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                trash_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mcp_get_mcp_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    mcp_post_mcp_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
         };

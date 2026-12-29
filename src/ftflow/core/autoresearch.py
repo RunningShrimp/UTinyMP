@@ -37,6 +37,7 @@ from ftflow.core.spec import Strict
 
 RUN_ID_RE = re.compile(r"^ar-[0-9a-f]{12}$")
 EXP_DIR_RE = re.compile(r"^exp-(\d+)$")
+SAFE_REF_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SAFE_TAG_RE = re.compile(r"[^a-z0-9_]+")
 ASCII_HEAD_RE = re.compile(r"^[a-z]{2,16}")
 CJK_HEAD_RE = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff]{2,4}")
@@ -240,6 +241,15 @@ class RoundOutcomeInput(Strict):
     @classmethod
     def _check_mutation(cls, value: dict[str, Any]) -> dict[str, Any]:
         return _validate_mutation_dict(value)
+
+    @field_validator("exp_id", "dataset_version", mode="after")
+    @classmethod
+    def _check_safe_ref_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if ".." in value or not SAFE_REF_ID_RE.fullmatch(value):
+            raise ValueError("标识符仅允许字母、数字、点、下划线和连字符（1..64），且禁止 '..'")
+        return value
 
 
 class AutoResearchRollbackRequest(Strict):
@@ -527,7 +537,13 @@ def _baseline_hyperparameters(project_dir: Path) -> dict[str, Any]:
     project, errors = spec.load_project(project_dir / "project.yaml")
     if errors:
         return {}
-    return _filter_baseline_hyper(project.training.hyperparameters)
+    base = _filter_baseline_hyper(project.training.hyperparameters)
+    if "lora_rank" not in base and project.training.steps:
+        lora = getattr(project.training.steps[0], "lora", None)
+        rank = getattr(lora, "rank", None) if lora is not None else None
+        if isinstance(rank, int) and not isinstance(rank, bool) and rank > 0:
+            base["lora_rank"] = rank
+    return base
 
 
 def _select_mutation_changes(

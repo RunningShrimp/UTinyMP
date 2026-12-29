@@ -228,16 +228,19 @@ MODEL_CATALOG: tuple[CatalogModel, ...] = (
         id="deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B", series="DeepSeek",
         family="DeepSeek-R1-Distill", params_b=1.5, tier="tiny",
         download_gb=3.6, chinese_score=79, summary="轻量推理蒸馏基座",
+        supports_thinking=True,
     ),
     CatalogModel(
         id="deepseek-ai/DeepSeek-R1-Distill-Qwen-7B", series="DeepSeek",
         family="DeepSeek-R1-Distill", params_b=7.0, tier="medium",
         download_gb=15.2, chinese_score=89, summary="7B 推理增强，适合复杂问答与思维链",
+        supports_thinking=True,
     ),
     CatalogModel(
         id="deepseek-ai/DeepSeek-R1-Distill-Qwen-14B", series="DeepSeek",
         family="DeepSeek-R1-Distill", params_b=14.0, tier="large",
         download_gb=29.0, chinese_score=92, summary="14B 推理蒸馏，高难度推理优选",
+        supports_thinking=True,
     ),
     CatalogModel(
         id="LLM-Research/Llama-3.2-1B-Instruct",

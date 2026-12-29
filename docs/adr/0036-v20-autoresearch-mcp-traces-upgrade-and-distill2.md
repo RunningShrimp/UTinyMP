@@ -4,7 +4,7 @@ REQ: REQ-V20-001, REQ-V20-002, REQ-V20-003, REQ-V20-004, REQ-V20-005
 
 - 状态：Accepted (v2.0)（2026-12-29）
 - 决策者：rs + AI 审查
-- 影响范围：`src/ftflow/core/{autoresearch,upgrade_regression,trace_import,distill_v2}.py`、`src/ftflow/api/{routes_ops,routes_models,routes_data,routes_mcp,routes_distill,app}.py`、`skills/ftflow/SKILL.md`、`AGENTS.md §1.1 / §1.3`、对应契约与离线单测
+- 影响范围：`src/ftflow/core/{autoresearch,upgrade_regression,trace_import,distill_v2,audit}.py`、`src/ftflow/api/{routes_ops,routes_models,routes_data,routes_mcp,routes_distill,app}.py`、`scripts/export_openapi.py`、`tests/test_openapi_contract.py`、`web/src/lib/api.generated.ts`、`web/src/components/AdvancedLabsPanel.tsx`、`skills/ftflow/SKILL.md`、`AGENTS.md §1.1 / §1.3`、对应契约与离线单测
 - 既有底座：`src/ftflow/core/spec.py`（Canonical Spec、Strict 边界与 `lora_rank` 语义）、`src/ftflow/core/rft_graders.py`（`allow_python_sandbox` fail-closed）、`src/ftflow/api/app.py`（`--token` Bearer 中间件与 `chat.db` 审批存储）、`src/ftflow/agent/tools.py`（既有内部 26 工具 `TOOL_REGISTRY`，本决策**不对外暴露**）、`scripts/fitness_check.sh`（零棘轮分层门禁）
 - 相关：`AGENTS.md` §1.1–§1.3、§2.4（信任边界）、§2.6（R1/R2/R3/R4/R6/R9）、§3.1–§3.5、§3.6（G1–G6）、§6.0、§6.3；ADR-0029（两阶段蒸馏与预算）、ADR-0031（对话审批卡片与 `chat.db`）、ADR-0034（零新依赖跨平台底座）、ADR-0035（M5 多引擎、RFT Grader DSL 与 Tool-Calling 安检）
 
@@ -39,8 +39,8 @@ flowchart TD
 
     subgraph CORE["领域核心 (src/ftflow/core/, 零反向依赖)"]
         AR["autoresearch.py: Decimal 预算 + 白名单 + R9"]
-        UR["upgrade_regression.py: 3 路判决 + plan 记录 test.jsonl SHA-256"]
-        TI["trace_import.py: 有界解析 + 线性 PII + R2 过滤"]
+        UR["upgrade_regression.py: 3 路判决 + expected_test_sha256 校验"]
+        TI["trace_import.py: 有界解析 + 线性 PII + R2 双过滤"]
         DV2["distill_v2.py: OPD/SDFT 计划 + RULER 评分"]
         RG["rft_graders.py: allow_python_sandbox=False"]
     end
@@ -90,7 +90,8 @@ flowchart TD
   - `report_id` 严格校验正则 `^upg-[0-9a-f]{12}$`；
   - 三路对比判决集合固定为 5 类枚举：`use_new_base_directly`、`need_new_finetune`、`upgrade_and_finetune`、`keep_old`、`inconclusive`；
   - 评测报告以不可变双格式写入 `reports/upgrade_regression/*.{json,md}`（只增不覆写）；
-  - `plan_model_upgrade`（`/upgrade-regression/plan`）计算并返回 `datasets/validated/test.jsonl` 的 SHA-256（文件缺失时仅输出 warning）；当前 `compare_three_way`（`/upgrade-regression/compare`）仅评估请求传入的三路快照，**暂不重算 `test.jsonl` SHA-256，亦不接受 `expected_test_sha256` 篡改阻断参数**（防篡改强校验留作后续增量，R2 评测集隔离仍须配合 `ftflow audit`）。
+  - `plan_model_upgrade`（`/upgrade-regression/plan`）计算并返回 `datasets/validated/test.jsonl` 的 SHA-256（文件缺失时仅输出 warning）；
+  - Wave 6 加固：`UpgradeCompareRequest` 支持可选 `expected_test_sha256`（64 位十六进制 SHA-256，校验后转小写）；传入时 `compare_three_way`（`/upgrade-regression/compare`）重新读取并核对 `datasets/validated/test.jsonl` 的 SHA-256，缺失或不匹配均 fail-closed 抛出 `EXIT_LEAK`（退出码 `11`），报告记录 `test_sha256_verified`（校验通过为 `True`，未传为 `None`）；Markdown 导出对样本 prompt 采用动态反引号围栏（`_inline_code`）并对指标名转义 `|`/`\r`/`\n`，防止表格与代码围栏逃逸。
 
 ### D3：Trace Importer + PII Guard（`REQ-V20-003`）
 
@@ -107,7 +108,7 @@ flowchart TD
 - **线性 PII 防护与数据红线**：
   - 全量采用线性时间检测器（避免回溯 ReDoS），覆盖 5 类占位符：`[EMAIL]`、`[CN_PHONE]`、`[CN_ID]`、经 Luhn 校验的 `[CARD]` 及 `[SECRET]`；
   - `pii_mode` 支持 3 种模式：`detect` / `redact` / `reject`（默认 `redact`）；`detect` 模式下若命中 `[SECRET]`，预览阶段不回显原文、导入阶段 fail-closed 抛出 `EXIT_QUALITY_GATE`（退出码 `5`）；
-  - 导入前执行 R2 `test.jsonl` 逐字重叠过滤，剔除泄漏样本；
+  - 导入前执行 R2 `test.jsonl` 双过滤（Wave 6 加固）：`_read_bounded_test_text` 限定 `MAX_TEST_SPLIT_BYTES = 50 * 1024 * 1024`（50 MiB）与严格 UTF-8 解码，逐行经 `check_json_depth(text, MAX_TRACE_DEPTH)` 与对象解析（异常均退 `EXIT_PARSE`）；复用 `audit.PromptIndex`（prompt 匹配）与 `audit.normalize_text`（`answer_exact` 答案精确匹配，要求长度 `>= audit.ANSWER_MIN_CHARS`）剔除泄漏样本；
   - 写入前创建不可变快照，遵守 `AGENTS.md §2.3 #1` 零原地覆盖原则。
 
 ### D4：Slim Streamable HTTP `/mcp`（`REQ-V20-004`）
@@ -117,9 +118,9 @@ flowchart TD
   - 仅挂载 `POST /mcp`；`GET /mcp` 明确返回 HTTP `405` 并携带 `Allow: POST` 响应头；
   - 协议版本固定 `protocolVersion: "2025-03-26"`；
   - 环境变量默认行为：`FTFLOW_MCP_ENABLED` **默认 `"1"`（默认开启 / opt-out）**，关闭须显式设 `FTFLOW_MCP_ENABLED=0`（或 `false`/`no`/`off`），**取消设置不会禁用 `/mcp`**；`FTFLOW_MCP_READ_ONLY` 默认 `"0"`（设为 `1`/`true`/`yes`/`on` 进入只读模式）；
-  - 仅允许回环来源：校验 `client.host` 与唯一 `Host` 头（兼容 Starlette TestClient 的 `testclient`/`testserver` 标识）；`Origin` 缺失或为空白时放行，若存在非空 `Origin` 则仅放行 `http`/`https` 回环来源，非回环、`null` 或多 `Origin` 头一律返回 HTTP `403`；
+  - 仅允许回环来源：校验 `client.host` 与唯一 `Host` 头（兼容 Starlette TestClient 的 `testclient`/`testserver` 标识）；`Origin` 缺失时放行，存在时（含空字符串、纯空白、`null`、非回环或多 `Origin` 头）一律返回 HTTP `403`（Wave 6 加固）；
   - 复用 `app.py` 的 `--token` Bearer 鉴权中间件；
-  - 请求体硬顶 `<= 256 KiB`（超限返 HTTP `413`）；响应经统一压缩与凭据脱敏至 `<= 4096B`（`4 KB`），防止打爆外部 Agent 上下文与泄漏 secret。
+  - 请求体硬顶 `<= 256 KiB`（`Content-Length` 须满足 `isascii()` 且 `isdigit()` 方作预判，流式分块超限返 HTTP `413`）；响应经统一压缩与凭据脱敏至 `<= 4096B`（`4 KB`），防止打爆外部 Agent 上下文与泄漏 secret。
 - **9 个粗粒度工具（严禁暴露内部 26 个 `TOOL_REGISTRY` 工具）**：
   1. `ftflow_project_overview`
   2. `ftflow_data_audit`
@@ -132,7 +133,8 @@ flowchart TD
   9. `ftflow_job_stop`
 - **安全边界**：
   - 所有 L3 高成本/破坏性动作仅通过 `ftflow_request_approval` 写入 `chat.db` 审批队列，绝不通过 `/mcp` 代批执行（`AGENTS.md §2.6 R4`、`§3.5 #3`）；
-  - 任务停止仅走 Job 状态机（`ftflow_job_stop`，R1）；
+  - 任务停止仅走 Job 状态机（`ftflow_job_stop`，R1），并校验审批绑定（Wave 6 加固）：`record.kind == chat.ApprovalKind.DEPLOY`（否则 `EXIT_APPROVAL`），`payload` 精确匹配 `action="job_stop"`、`job_id` 与 `project`（否则 `EXIT_CONFIG`），且若任务重试后 `started_at > record.decided_at` 则拒绝过期审批（`EXIT_APPROVAL_DECIDED`）；
+  - `ftflow_project_overview` 读取 `raw.jsonl` 行数前经 `paths.assert_no_symlink_chain` 阻断符号链接逃逸（Wave 6 加固）；
   - 涉及 `rft_grader_test` 的路径硬编码 `allow_python_sandbox=False`，杜绝远程任意代码执行。
 
 ### D5：Distill 2.0（OPD / SDFT / RULER）（`REQ-V20-005`）
@@ -160,12 +162,13 @@ flowchart TD
   1. **离线与实盘验证边界**：当前 `2026-12-29` 基线**仅无 GPU Linux VM 离线验证**；真实外部 MCP 客户端（Claude Code / Cursor）、vLLM OPD 前缀 logprobs 实测及过夜 Safe-AutoResearch GPU 闭环均未实测，已登记至 `AGENTS.md §1.3 待验证区`。
   2. **PII 检测误报与漏报**：线性检测器覆盖邮箱、手机号、身份证、Luhn 银行卡与常见密钥形态，不替代人工抽检与企业级 DLP；高敏业务须结合 `detect` 模式复核。
   3. **回环 `/mcp` 反向代理误配**：`/mcp` 校验 `client.host`/`Host`/`Origin` 为回环地址；若部署于反向代理后须严禁透传非回环公网流量并强制开启 `--token`。
+- **前端入口与契约同步（Wave 6）**：Web 端新增 `AdvancedLabsPanel`（`web/src/components/AdvancedLabsPanel.tsx`，默认在开发者模式内折叠展示），并新增 `scripts/export_openapi.py`（隔离临时目录导出确定性 OpenAPI JSON）与 `tests/test_openapi_contract.py`（校验 23 条关键 Wave 1–5 路由与 `web/src/lib/api.generated.ts` 同步不漂移）。
 - **回滚**：五个能力模块相互解耦，无破坏性数据库迁移。`/mcp` 因 `FTFLOW_MCP_ENABLED` 默认 `"1"`，关闭须显式设置 **`FTFLOW_MCP_ENABLED=0`**（或 `false`/`no`/`off`；取消设置环境变量仍保持开启），或设 `FTFLOW_MCP_READ_ONLY=1` 即时切至只读；AutoResearch 走非破坏性回滚端点；其余 REST 路由与核心模块可独立回退。
 
 ## 验收判据（GWT）
 
 1. **`REQ-V20-001`（Safe-AutoResearch）**：Given 合法项目与 `run_id` 符合 `^ar-[0-9a-f]{12}$`，When `propose_next_mutation` 生成的 `session.next_mutation` 含 `lora_rank` 变更或 `rounds` 触发 `Decimal` 预算上限，Then 分别在 `session.next_mutation` 标记 `requires_fresh_exp: True`（R9）或落终态 `stopped_budget`；白名单外参数、缺失 R2 审计或缺少 `confirm=true` 一律拒绝；回滚仅写 `session.json`（`status="rolled_back"`、`rolled_back_to_round`）与审计日志，不改 `project.yaml` 亦不删除历史证据。
-2. **`REQ-V20-002`（Upgrade Regression）**：Given 冻结 `test.jsonl` 及三路评测快照，When 调用 `upgrade-regression/plan` 时返回 `test.jsonl` SHA-256（缺失仅 warning），When 调用 `upgrade-regression/compare` 时产出 `^upg-[0-9a-f]{12}$` 不可变 `reports/upgrade_regression/*.{json,md}` 与 5 类判决之一（当前 `compare_three_way` 暂不重算 `test.jsonl` SHA-256 或接收 `expected_test_sha256` 阻断）。
-3. **`REQ-V20-003`（Trace Importer + PII Guard）**：Given `langfuse`/`phoenix`/`openai_jsonl`/`litellm`/`auto` 载荷，When 超过 `MAX_TRACE_BYTES` 返回 `413`，超过 `MAX_TRACE_ROWS`/`MAX_TRACE_DEPTH` 直接拒退 `EXIT_PARSE`（不截断），当 `len(conversations) >= 2` 且系统提示 `count >= 0.5 * len` 时在默认 `strip_system_prompt="repeated"` 下剔除并计入 `stripped_system_count`（不产 warning）；`pii_mode` 支持 `detect`/`redact`/`reject`（默认 `redact`），`detect` 模式命中 `[SECRET]` 导入阶段返回 `EXIT_QUALITY_GATE`；`import` 前先快照并过滤与 `test.jsonl` 重叠记录。
-4. **`REQ-V20-004`（Slim Streamable HTTP `/mcp`）**：Given `FTFLOW_MCP_ENABLED` 为默认 `"1"`（显式设 `0`/`false`/`no`/`off` 时返回 `404`）且携带 Bearer `--token`，When `GET /mcp` 返回 `405`（`Allow: POST`），非回环 `client.host`/`Host` 或非空非回环 `Origin`（含 `null`/多头）返回 `403`（`Origin` 缺失或空白放行），请求 `> 256 KiB` 返回 `413`；`tools/list` 精确返回 9 个粗粒度工具（零内部 26 工具泄漏），响应体 `<= 4096B` 且脱敏；L3 仅写入 `chat.db` 审批，`rft_grader_test` 硬编码 `allow_python_sandbox=False`。
+2. **`REQ-V20-002`（Upgrade Regression）**：Given 冻结 `test.jsonl` 及三路评测快照，When 调用 `upgrade-regression/plan` 时返回 `test.jsonl` SHA-256（缺失仅 warning），When 调用 `upgrade-regression/compare` 时产出 `^upg-[0-9a-f]{12}$` 不可变 `reports/upgrade_regression/*.{json,md}` 与 5 类判决之一；传入 `expected_test_sha256` 时若 `test.jsonl` 缺失或哈希不符必退 `EXIT_LEAK`（`11`），匹配时 `test_sha256_verified=True`（未传为 `None`）。
+3. **`REQ-V20-003`（Trace Importer + PII Guard）**：Given `langfuse`/`phoenix`/`openai_jsonl`/`litellm`/`auto` 载荷，When 超过 `MAX_TRACE_BYTES` 返回 `413`，超过 `MAX_TRACE_ROWS`/`MAX_TRACE_DEPTH` 直接拒退 `EXIT_PARSE`（不截断），当 `len(conversations) >= 2` 且系统提示 `count >= 0.5 * len` 时在默认 `strip_system_prompt="repeated"` 下剔除并计入 `stripped_system_count`（不产 warning）；`pii_mode` 支持 `detect`/`redact`/`reject`（默认 `redact`），`detect` 模式命中 `[SECRET]` 导入阶段返回 `EXIT_QUALITY_GATE`；`import` 前先快照，读取 `test.jsonl` 受 `MAX_TEST_SPLIT_BYTES = 50 MiB`、严格 UTF-8 与 `check_json_depth` 约束，并通过 `audit.PromptIndex` + `audit.normalize_text` 答案精确匹配双过滤。
+4. **`REQ-V20-004`（Slim Streamable HTTP `/mcp`）**：Given `FTFLOW_MCP_ENABLED` 为默认 `"1"`（显式设 `0`/`false`/`no`/`off` 时返回 `404`）且携带 Bearer `--token`，When `GET /mcp` 返回 `405`（`Allow: POST`），非回环 `client.host`/`Host` 或存在空/空白/非回环/`null`/多头 `Origin` 返回 `403`（仅缺失 `Origin` 放行），`Content-Length` 仅认 ASCII 数字且请求 `> 256 KiB` 返回 `413`；`tools/list` 精确返回 9 个粗粒度工具（零内部 26 工具泄漏），响应体 `<= 4096B` 且脱敏；`ftflow_project_overview` 阻断 `raw.jsonl` 符号链接链；L3 仅写入 `chat.db` 审批，`ftflow_job_stop` 强制校验 `record.kind == DEPLOY` 与精确绑定并拒收早于重试 `started_at` 的过期审批（`EXIT_APPROVAL_DECIDED`）；`rft_grader_test` 硬编码 `allow_python_sandbox=False`。
 5. **`REQ-V20-005`（Distill 2.0）**：Given `distill/v2/plan` 请求，When `mode="opd"` 指向闭源主机或含 URL 凭据时拒绝，当 `mode="sdft"` 且 `replay_ratio < 0.05` 或 `kl_weight == 0` 时返回防遗忘警告；`distill/v2/ruler/score` 输出零均值优势、竞争排名与长度惩罚且禁止 HTTP `python_sandbox`。

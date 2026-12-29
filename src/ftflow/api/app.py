@@ -1,6 +1,6 @@
 """`ftflow web` 控制面 API 组合根（薄装配层）。
 
-读/写/远程/会话/数据/代码/执行七组路由分别落于独立 APIRouter 子模块；
+读/写/远程/会话/数据/代码/执行等十四组路由分别落于独立 APIRouter 子模块；
 本文件只保留应用装配、鉴权/关联 ID 中间件、全局异常映射与向后兼容导出。
 """
 
@@ -370,7 +370,7 @@ def create_app(
     executors: planner.Executors | None = None,
     chat_backend: planner.ChatBackend | None = None,
 ) -> FastAPI:
-    """装配控制面（鉴权、关联 ID 中间件、异常映射与九组子路由）。"""
+    """装配控制面（鉴权、关联 ID 中间件、异常映射与十四组子路由）。"""
     if token is not None and not token.strip():
         raise ValueError("token 不能为空字符串")
     guarded = token is not None

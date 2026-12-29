@@ -37,6 +37,7 @@ from ftflow.core.errors import (
 )
 
 MAX_TRACE_BYTES = 20 * 1024 * 1024
+MAX_TEST_SPLIT_BYTES = 50 * 1024 * 1024
 MAX_TRACE_ROWS = 20_000
 MAX_TRACE_DEPTH = 32
 MAX_PREVIEW_ROWS = 30
@@ -848,34 +849,46 @@ def _ensure_can_import(root: Path, name: str, *, allow_serve: bool) -> None:
         )
 
 
+def _read_bounded_test_text(test_path: Path) -> str:
+    with test_path.open("rb") as handle:
+        raw = handle.read(MAX_TEST_SPLIT_BYTES + 1)
+    if len(raw) > MAX_TEST_SPLIT_BYTES:
+        raise FtwError(
+            f"冻结测试集 test.jsonl 超过大小上限（{MAX_TEST_SPLIT_BYTES} 字节）",
+            code=EXIT_PARSE,
+            hint="请拆分或精简测试集后再导入 trace",
+        )
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise FtwError(f"冻结测试集 test.jsonl UTF-8 解码失败：{exc}", code=EXIT_PARSE) from exc
+
+
 def _load_test_split_indices(test_path: Path) -> tuple[audit.PromptIndex | None, set[str]]:
     prompts: list[audit.Prompt] = []
     answer_set: set[str] = set()
-    try:
-        with test_path.open("r", encoding="utf-8", errors="strict") as handle:
-            for line_no, line in enumerate(handle, 1):
-                text = line.strip()
-                if not text:
-                    continue
-                check_json_depth(text, MAX_TRACE_DEPTH)
-                try:
-                    parsed = json.loads(text)
-                except (json.JSONDecodeError, RecursionError) as exc:
-                    raise FtwError(
-                        f"冻结测试集 test.jsonl 第 {line_no} 行 JSON 解析失败：{exc}",
-                        code=EXIT_PARSE,
-                    ) from exc
-                if not isinstance(parsed, dict):
-                    raise FtwError(
-                        f"冻结测试集 test.jsonl 第 {line_no} 行必须是 JSON 对象",
-                        code=EXIT_PARSE,
-                    )
-                prompts.append(audit.build_prompt(parsed))
-                norm_ans = audit._normalize(audit.answer_of(parsed))
-                if len(norm_ans) >= audit.ANSWER_MIN_CHARS:
-                    answer_set.add(norm_ans)
-    except UnicodeDecodeError as exc:
-        raise FtwError(f"冻结测试集 test.jsonl UTF-8 解码失败：{exc}", code=EXIT_PARSE) from exc
+    content = _read_bounded_test_text(test_path)
+    for line_no, line in enumerate(_JSONL_LINE_SPLIT_RE.split(content), 1):
+        text = line.strip()
+        if not text:
+            continue
+        check_json_depth(text, MAX_TRACE_DEPTH)
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, RecursionError) as exc:
+            raise FtwError(
+                f"冻结测试集 test.jsonl 第 {line_no} 行 JSON 解析失败：{exc}",
+                code=EXIT_PARSE,
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise FtwError(
+                f"冻结测试集 test.jsonl 第 {line_no} 行必须是 JSON 对象",
+                code=EXIT_PARSE,
+            )
+        prompts.append(audit.build_prompt(parsed))
+        norm_ans = audit.normalize_text(audit.answer_of(parsed))
+        if len(norm_ans) >= audit.ANSWER_MIN_CHARS:
+            answer_set.add(norm_ans)
     return (audit.PromptIndex(prompts) if prompts else None), answer_set
 
 
@@ -897,7 +910,7 @@ def _filter_against_test_split(
         prompt_hit = (
             test_index is not None and test_index.match(audit.build_prompt(row)) is not None
         )
-        norm_ans = audit._normalize(audit.answer_of(row))
+        norm_ans = audit.normalize_text(audit.answer_of(row))
         answer_hit = len(norm_ans) >= audit.ANSWER_MIN_CHARS and norm_ans in test_answers
         if prompt_hit or answer_hit:
             filtered += 1

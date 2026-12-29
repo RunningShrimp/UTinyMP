@@ -58,6 +58,7 @@ DEFAULT_JOBS_LIMIT = 10
 DEFAULT_TAIL_LINES = 40
 MAX_TAIL_LINES = 100
 _MIN_COMPACT_BYTES = 2
+_MAX_CONTENT_LENGTH_DIGITS = 18
 _ELLIPSIS = "…"
 _DEFAULT_MAX_DEPTH = 64
 
@@ -132,7 +133,7 @@ def _parse_host_hostname(raw_host: str) -> str | None:
 
 
 def _parse_origin_allowed(request: Request) -> bool:
-    """Origin 存在且非空时仅放行 http/https 本机回环来源；null 或多头一律拒绝。"""
+    """Origin 缺失时放行；存在时仅放行单一 http/https 本机回环来源（空/空白/null/多头一律拒绝）。"""
     origins = request.headers.getlist("origin")
     if not origins:
         return True
@@ -140,7 +141,7 @@ def _parse_origin_allowed(request: Request) -> bool:
         return False
     raw = origins[0].strip()
     if not raw:
-        return True
+        return False
     try:
         parsed = urlsplit(raw)
         _ = parsed.port
@@ -148,7 +149,9 @@ def _parse_origin_allowed(request: Request) -> bool:
         return False
     if parsed.scheme.lower() not in _ALLOWED_ORIGIN_SCHEMES:
         return False
-    if parsed.username or parsed.password or not parsed.hostname:
+    if parsed.username is not None or parsed.password is not None or not parsed.hostname:
+        return False
+    if parsed.path or parsed.query or parsed.fragment:
         return False
     return parsed.hostname.lower() in _LOOPBACK_ORIGIN_HOSTS
 
@@ -174,7 +177,9 @@ def _check_request_guards(request: Request) -> JSONResponse | None:
 async def _read_bounded_body(request: Request) -> tuple[bytes | None, JSONResponse | None]:
     """流式分块读取请求体，严控不超过 MAX_MCP_BODY_BYTES（256 KiB）。"""
     raw_len = request.headers.get("content-length", "").strip()
-    if raw_len.isdigit() and int(raw_len) > MAX_MCP_BODY_BYTES:
+    if raw_len.isascii() and raw_len.isdigit() and (
+        len(raw_len) > _MAX_CONTENT_LENGTH_DIGITS or int(raw_len) > MAX_MCP_BODY_BYTES
+    ):
         return None, problem_response(
             request, 413, f"MCP 请求体超过上限 {MAX_MCP_BODY_BYTES} 字节"
         )
@@ -501,6 +506,69 @@ def _create_mcp_approval(
     return conv, record
 
 
+def _parse_iso_utc(raw: str | None) -> datetime | None:
+    """将 ISO 时间文本解析为 UTC aware datetime；空值或非法格式返回 None。"""
+    if not raw or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)).astimezone(UTC)
+
+
+def _check_stop_approval_freshness(job: jobs.Job, record: chat.ApprovalRecord) -> None:
+    bound_attempts = record.payload.get("attempts")
+    if (
+        isinstance(bound_attempts, bool)
+        or not isinstance(bound_attempts, int)
+        or bound_attempts != job.attempts
+    ):
+        raise FtwError(
+            "审批单未绑定当前任务重试轮次（attempts），请重新审批",
+            code=EXIT_APPROVAL_DECIDED,
+            hint=f"请重新发起任务 {job.id}（attempts={job.attempts}）的停止审批请求",
+        )
+    decided_at = _parse_iso_utc(record.decided_at)
+    if decided_at is None:
+        raise FtwError(
+            "审批单缺少合法的审批时间（decided_at），拒绝停止",
+            code=EXIT_APPROVAL_DECIDED,
+            hint=f"请重新发起任务 {job.id} 的停止审批请求",
+        )
+    if job.started_at is not None and str(job.started_at).strip():
+        started_at = _parse_iso_utc(job.started_at)
+        if started_at is None or started_at > decided_at:
+            raise FtwError(
+                "该审批单早于当前任务重试启动时间或启动时间无效，请重新审批",
+                code=EXIT_APPROVAL_DECIDED,
+                hint=f"请重新发起任务 {job.id} 的停止审批请求",
+            )
+
+
+def _check_stop_approval_binding(job: jobs.Job, record: chat.ApprovalRecord) -> None:
+    if record.kind != chat.ApprovalKind.DEPLOY:
+        raise FtwError(
+            f"审批类型不匹配（{record.kind}）：{record.approval_id}",
+            code=EXIT_APPROVAL,
+            hint=f"停止任务审批必须为 kind={chat.ApprovalKind.DEPLOY.value}",
+        )
+    if (
+        record.payload.get("action") != "job_stop"
+        or record.payload.get("job_id") != job.id
+        or record.payload.get("project") != job.project
+    ):
+        raise FtwError(
+            f"审批载荷与任务 {job.id} 不匹配，拒绝停止",
+            code=EXIT_CONFIG,
+            hint="审批必须精确绑定 action=job_stop、job_id 与 project",
+        )
+    _check_stop_approval_freshness(job, record)
+
+
 def _verify_stop_approval(root: Path, job: jobs.Job, params: JobStopParams) -> chat.ApprovalRecord:
     assert params.approval_id is not None
     record = _load_approval_by_id(root, params.approval_id, params.conversation_id)
@@ -528,16 +596,7 @@ def _verify_stop_approval(root: Path, job: jobs.Job, params: JobStopParams) -> c
             code=EXIT_APPROVAL_DECIDED,
             hint="请重新发起停止审批请求",
         )
-    if (
-        record.payload.get("action") != "job_stop"
-        or record.payload.get("job_id") != job.id
-        or record.payload.get("project") != job.project
-    ):
-        raise FtwError(
-            f"审批载荷与任务 {job.id} 不匹配，拒绝停止",
-            code=EXIT_CONFIG,
-            hint="审批必须精确绑定 action=job_stop、job_id 与 project",
-        )
+    _check_stop_approval_binding(job, record)
     return record
 
 
@@ -561,11 +620,12 @@ def _tool_project_overview(ctx: AppContext, args: dict[str, Any]) -> dict[str, A
         ]
         return {"ok": True, "projects": rows, "count": len(rows)}
     proj_dir = _safe_project_dir(ctx.root, params.project)
-    overview = workspace.project_overview(ctx.root, params.project)
     raw_path = proj_dir / importer.SOURCE_DIR / importer.TARGET
+    safe_raw = paths.assert_no_symlink_chain(raw_path, proj_dir)
+    overview = workspace.project_overview(ctx.root, params.project)
     row_count = (
-        importer.count_effective_rows(raw_path, stop_at=importer.READINESS_RECOMMENDED_ROWS)
-        if raw_path.is_file()
+        importer.count_effective_rows(safe_raw, stop_at=importer.READINESS_RECOMMENDED_ROWS)
+        if safe_raw.is_file()
         else 0
     )
     lock_info = overview["lock"]
@@ -915,6 +975,7 @@ def _tool_job_stop(ctx: AppContext, args: dict[str, Any]) -> dict[str, Any]:
                 "action": "job_stop",
                 "job_id": job.id,
                 "project": job.project,
+                "attempts": job.attempts,
                 "source": "mcp",
             },
         )

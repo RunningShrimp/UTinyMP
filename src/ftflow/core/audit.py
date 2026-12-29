@@ -132,6 +132,11 @@ def _normalize(text: str) -> str:
     return WHITESPACE.sub(" ", cleaned).strip().lower()
 
 
+def normalize_text(text: str) -> str:
+    """归一化文本（NFKC + 去零宽 + 空白折叠 + 小写），供跨模块复用。"""
+    return _normalize(text)
+
+
 def shingles(text: str) -> set[str]:
     """字符 8-gram 集合（供审计与蒸馏共用单一事实源）。"""
     return {text[i : i + SHINGLE] for i in range(max(0, len(text) - SHINGLE + 1))}

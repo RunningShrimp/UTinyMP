@@ -178,10 +178,8 @@ export type ModelExportQuant = components["schemas"]["ModelExportRequest"]["quan
 
 export type ModelExportRequest = OptionalKeys<
   Omit<components["schemas"]["ModelExportRequest"], "dry_run">,
-  "adapter" | "quant" | "ollama_name" | "register"
-> & {
-  target?: string;
-};
+  "adapter" | "quant" | "ollama_name" | "register" | "target"
+>;
 
 export type ModelExportPreview = {
   ok: boolean;

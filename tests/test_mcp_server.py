@@ -16,7 +16,7 @@ from ftflow import __version__
 from ftflow.agent import planner
 from ftflow.api import routes_mcp
 from ftflow.api.app import create_app
-from ftflow.core import chat, hardware, jobs, settings
+from ftflow.core import chat, hardware, importer, jobs, settings
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_APPROVAL_DECIDED, EXIT_CONFIG
 from ftflow.core.workspace import init_workspace, new_project
 
@@ -618,3 +618,291 @@ def test_mcp_compaction_and_secret_scrubbing(
     assert str(workspace) not in raw
     assert res["truncated"] is True
     assert res["original_bytes"] > routes_mcp.MAX_MCP_RESULT_BYTES
+
+
+async def _send_raw_asgi_post(
+    app: Any,
+    headers: list[tuple[bytes, bytes]],
+    chunks: list[bytes],
+) -> tuple[int, dict[bytes, bytes], bytes]:
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "headers": headers,
+        "client": ("127.0.0.1", 54321),
+        "server": ("127.0.0.1", 8000),
+    }
+    queue = list(chunks)
+    status = 0
+    resp_headers: dict[bytes, bytes] = {}
+    body = bytearray()
+
+    async def _receive() -> dict[str, Any]:
+        chunk = queue.pop(0) if queue else b""
+        return {"type": "http.request", "body": chunk, "more_body": bool(queue)}
+
+    async def _send(message: dict[str, Any]) -> None:
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = int(message["status"])
+            resp_headers.update(message.get("headers", []))
+        elif message["type"] == "http.response.body":
+            body.extend(message.get("body", b""))
+
+    await app(scope, _receive, _send)
+    return status, resp_headers, bytes(body)
+
+
+def _insert_approved_card(
+    workspace: Path,
+    kind: str,
+    payload: dict[str, Any],
+    *,
+    decided_at: str | None = None,
+) -> tuple[str, str]:
+    future = (datetime.now(UTC) + timedelta(minutes=15)).isoformat(timespec="seconds")
+    conv, _ = chat.create(workspace, "stop-card", "stop test", actor="planner")
+    created = chat.create_approval(
+        workspace, conv.id, kind, payload, summary="stop test", expires_at=future
+    )
+    conn = chat.connect(workspace)
+    try:
+        conn.execute(
+            "UPDATE approvals SET status = 'approved', decided_at = ? WHERE id = ?",
+            (decided_at, created.approval_id),
+        )
+    finally:
+        conn.close()
+    return conv.id, created.approval_id
+
+
+def test_mcp_content_length_non_ascii_and_spoofed_streaming_413(workspace: Path) -> None:
+    app = create_app(workspace)
+    ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+    base = [(b"host", b"127.0.0.1:8000"), (b"content-type", b"application/json")]
+
+    # "²"（latin-1 0xb2）满足 str.isdigit() 但 int("²") 会抛 ValueError；绝不能触发 500。
+    status, _headers, body = asyncio.run(
+        _send_raw_asgi_post(
+            app, headers=[*base, (b"content-length", "²".encode("latin-1"))], chunks=[ping_bytes]
+        )
+    )
+    assert status == 200 and json.loads(body)["result"] == {}
+
+    # >4300 位 ASCII 数字不得触发 Python int_max_str_digits ValueError/500，须直接返回 413。
+    status_huge, headers_huge, _ = asyncio.run(
+        _send_raw_asgi_post(
+            app, headers=[*base, (b"content-length", b"9" * 5000)], chunks=[ping_bytes]
+        )
+    )
+    assert status_huge == 413
+    assert headers_huge[b"content-type"].startswith(b"application/problem+json")
+
+    # 伪造小 Content-Length=10，实际分块流式超过 256 KiB 时必须由流式读取拦截为 413。
+    half = routes_mcp.MAX_MCP_BODY_BYTES // 2
+    status_413, headers_413, _ = asyncio.run(
+        _send_raw_asgi_post(
+            app,
+            headers=[*base, (b"content-length", b"10")],
+            chunks=[b"x" * half, b"x" * (half + 1)],
+        )
+    )
+    assert status_413 == 413
+    assert headers_413[b"content-type"].startswith(b"application/problem+json")
+
+
+def test_mcp_blank_origin_rejected(workspace: Path) -> None:
+    app = create_app(workspace)
+    ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+    base_headers = [
+        (b"host", b"127.0.0.1:8000"),
+        (b"content-type", b"application/json"),
+    ]
+
+    for origin_val in (b"   ", b"", b"http://@127.0.0.1", b"http://localhost:5173/path"):
+        status, resp_headers, _ = asyncio.run(
+            _send_raw_asgi_post(
+                app,
+                headers=[*base_headers, (b"origin", origin_val)],
+                chunks=[ping_bytes],
+            )
+        )
+        assert status == 403
+        assert resp_headers[b"content-type"].startswith(b"application/problem+json")
+
+    absent_status, _, _ = asyncio.run(
+        _send_raw_asgi_post(app, headers=base_headers, chunks=[ping_bytes])
+    )
+    assert absent_status == 200
+
+
+def test_mcp_project_overview_rejects_symlink_raw_jsonl(workspace: Path) -> None:
+    outside = workspace / "outside.jsonl"
+    outside.write_text('{"messages": []}\n', encoding="utf-8")
+    raw_path = workspace / "projects" / "demo" / importer.SOURCE_DIR / importer.TARGET
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    if raw_path.exists() or raw_path.is_symlink():
+        raw_path.unlink()
+    raw_path.symlink_to(outside)
+
+    client = TestClient(create_app(workspace))
+    err, res = _call_tool(client, "ftflow_project_overview", {"project": "demo"})
+    assert err is True
+    assert res["code"] == EXIT_CONFIG
+    assert "符号链接" in res["message"]
+
+
+def test_mcp_job_stop_rejects_mismatched_binding(workspace: Path) -> None:
+    jobs.create_job(
+        workspace, "job-bind-1", "demo", "train.host", "python train.py", "state/logs/b1.log"
+    )
+    stopped: list[tuple[Path, str]] = []
+    client = TestClient(create_app(workspace, executors=_make_fake_executors(workspace, stopped)))
+    deploy_kind = chat.ApprovalKind.DEPLOY.value
+    cases = [
+        (
+            deploy_kind,
+            {"action": "deploy", "job_id": "job-bind-1", "project": "demo", "attempts": 0},
+            EXIT_CONFIG,
+        ),
+        (
+            deploy_kind,
+            {"action": "job_stop", "job_id": "job-bind-1", "project": "other", "attempts": 0},
+            EXIT_CONFIG,
+        ),
+        (
+            chat.ApprovalKind.BRIEF.value,
+            {"action": "job_stop", "job_id": "job-bind-1", "project": "demo", "attempts": 0},
+            EXIT_APPROVAL,
+        ),
+    ]
+    for kind, payload, expected_code in cases:
+        cid, aid = _insert_approved_card(
+            workspace, kind, payload, decided_at="2026-12-29T12:05:00Z"
+        )
+        err, res = _call_tool(
+            client,
+            "ftflow_job_stop",
+            {"job_id": "job-bind-1", "approval_id": aid, "conversation_id": cid},
+        )
+        assert err and res["code"] == expected_code
+    assert stopped == []
+
+
+def test_mcp_job_stop_rejects_stale_approval_after_retry(workspace: Path) -> None:
+    jobs.create_job(
+        workspace, "job-retry-1", "demo", "train.host", "python train.py", "state/logs/r1.log"
+    )
+    conn = jobs.connect(workspace)
+    try:
+        conn.execute(
+            "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ?",
+            ("2026-12-29T20:00:01+08:00", "job-retry-1"),
+        )
+    finally:
+        conn.close()
+    stopped: list[tuple[Path, str]] = []
+    client = TestClient(create_app(workspace, executors=_make_fake_executors(workspace, stopped)))
+    deploy_kind = chat.ApprovalKind.DEPLOY.value
+    payload = {"action": "job_stop", "job_id": "job-retry-1", "project": "demo", "attempts": 0}
+
+    # +08:00 20:00:01 等价于 12:00:01Z，晚于审批时间 12:00:00Z，须拒绝。
+    stale_cid, stale_aid = _insert_approved_card(
+        workspace, deploy_kind, payload, decided_at="2026-12-29T12:00:00Z"
+    )
+    err, stale_res = _call_tool(
+        client,
+        "ftflow_job_stop",
+        {"job_id": "job-retry-1", "approval_id": stale_aid, "conversation_id": stale_cid},
+    )
+    assert err and stale_res["code"] == EXIT_APPROVAL_DECIDED
+    assert "早于当前任务重试启动时间" in stale_res["message"]
+    assert stopped == []
+
+    # +08:00 20:00:01 等价于 12:00:01Z，与审批时间相等时放行。
+    fresh_cid, fresh_aid = _insert_approved_card(
+        workspace, deploy_kind, payload, decided_at="2026-12-29T12:00:01Z"
+    )
+    err, ok_res = _call_tool(
+        client,
+        "ftflow_job_stop",
+        {"job_id": "job-retry-1", "approval_id": fresh_aid, "conversation_id": fresh_cid},
+    )
+    assert not err and ok_res["status"] == "stopped"
+    assert stopped == [(workspace, "job-retry-1")]
+
+
+def test_mcp_job_stop_fails_closed_on_timestamps_and_attempts_retry(workspace: Path) -> None:
+    jobs.create_job(
+        workspace, "job-fc-1", "demo", "train.host", "python train.py", "state/logs/fc1.log"
+    )
+    stopped: list[tuple[Path, str]] = []
+    client = TestClient(create_app(workspace, executors=_make_fake_executors(workspace, stopped)))
+    deploy_kind = chat.ApprovalKind.DEPLOY.value
+    base_payload = {"action": "job_stop", "job_id": "job-fc-1", "project": "demo", "attempts": 0}
+
+    for payload, decided_at in (
+        (base_payload, None),
+        (base_payload, "not-a-date"),
+        ({**base_payload, "attempts": False}, "2026-12-29T12:05:00Z"),
+    ):
+        cid, aid = _insert_approved_card(workspace, deploy_kind, payload, decided_at=decided_at)
+        err, res = _call_tool(
+            client,
+            "ftflow_job_stop",
+            {"job_id": "job-fc-1", "approval_id": aid, "conversation_id": cid},
+        )
+        assert err and res["code"] == EXIT_APPROVAL_DECIDED
+
+    conn = jobs.connect(workspace)
+    try:
+        conn.execute(
+            "UPDATE jobs SET status = 'running', started_at = ? WHERE id = ?",
+            ("not-a-date", "job-fc-1"),
+        )
+    finally:
+        conn.close()
+    bad_cid, bad_aid = _insert_approved_card(
+        workspace, deploy_kind, base_payload, decided_at="2026-12-29T12:05:00Z"
+    )
+    err, bad_res = _call_tool(
+        client,
+        "ftflow_job_stop",
+        {"job_id": "job-fc-1", "approval_id": bad_aid, "conversation_id": bad_cid},
+    )
+    assert err and bad_res["code"] == EXIT_APPROVAL_DECIDED
+    assert stopped == []
+
+
+def test_mcp_job_stop_rejects_pre_retry_approval_while_queued(workspace: Path) -> None:
+    jobs.create_job(
+        workspace, "job-qretry-1", "demo", "train.host", "python train.py", "state/logs/qr1.log"
+    )
+    stopped: list[tuple[Path, str]] = []
+    client = TestClient(create_app(workspace, executors=_make_fake_executors(workspace, stopped)))
+
+    err, req = _call_tool(client, "ftflow_job_stop", {"job_id": "job-qretry-1"})
+    assert not err
+    cid, aid = req["conversation_id"], req["approval_id"]
+    chat.decide_approval(workspace, cid, aid, "approve", decided_by="human")
+    saved = chat.get_approval(workspace, cid, aid)
+    assert saved is not None and saved.payload["attempts"] == 0
+
+    jobs.mark_running(workspace, "job-qretry-1")
+    jobs.mark_finished(workspace, "job-qretry-1", exit_code=1)
+    retried = jobs.retry(workspace, "job-qretry-1")
+    assert retried.status == "queued" and retried.attempts == 1
+
+    err, replay_res = _call_tool(
+        client,
+        "ftflow_job_stop",
+        {"job_id": "job-qretry-1", "approval_id": aid, "conversation_id": cid},
+    )
+    assert err and replay_res["code"] == EXIT_APPROVAL_DECIDED
+    assert stopped == []
