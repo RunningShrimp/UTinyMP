@@ -4538,3 +4538,74 @@ def test_managed_venv_relocates_readonly_0555_script_and_restores_mode(
     assert f"'{venv_bin}/python'" in ro_wrap.read_text(encoding="utf-8")
     assert str(home / ".ftflow" / "venv") in act.read_text(encoding="utf-8")
     assert "venv.staging" not in act.read_text(encoding="utf-8")
+
+
+def test_managed_venv_mid_relocation_failure_cleans_staging_and_reloc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """重定位中途失败（如 chmod u-w 报错留下 .reloc）时 EXIT trap 清理 staging 与 .reloc。"""
+    import shutil
+
+    from ftflow.core import runtime_plan
+    from ftflow.deploy import _remote_venv
+
+    assert 'mv -f "$f.reloc" "$f"' in _remote_venv._RELOC_FINISH_MOVE
+    bash = shutil.which("bash") or "/bin/sh"
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir()
+    fake_py = tmp_path / "mid_py"
+    fake_py.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-m" ] && [ "$2" = "venv" ]; then\n'
+        '  mkdir -p "$3/bin"\n'
+        '  printf "#!/bin/sh\\necho PY\\n" > "$3/bin/python"\n'
+        '  printf "#!/bin/sh\\nexit 0\\n" > "$3/bin/pip"\n'
+        '  printf "#!%s/bin/python\\necho OK\\n" "$3" > "$3/bin/ro-tool"\n'
+        '  chmod 755 "$3/bin/python" "$3/bin/pip"\n'
+        '  chmod 555 "$3/bin/ro-tool"\n'
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    # 放行 chmod u+w，但在写毕还原 chmod u-w 时失败，确保当时磁盘已存在 $f.reloc。
+    fake_chmod = fake_bin / "chmod"
+    fake_chmod.write_text(
+        '#!/bin/sh\nif [ "$1" = "u-w" ]; then echo chmod-boom >&2; exit 1; fi\n'
+        'exec /bin/chmod "$@"\n',
+        encoding="utf-8",
+    )
+    fake_chmod.chmod(0o755)
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "python": str(fake_py)}
+    plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        python_executable=".ftflow/venv/bin/python",
+        needs_venv_bootstrap=True,
+    )
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(home))
+    monkeypatch.setattr(
+        "ftflow.deploy.remote._run",
+        lambda argv, timeout=None: SimpleNamespace(
+            **(
+                lambda cp: {"returncode": cp.returncode, "stdout": cp.stdout, "stderr": cp.stderr}
+            )(
+                subprocess.run(
+                    [bash, "-c", argv[-1]],
+                    env={"HOME": str(home), "PATH": f"{fake_bin}:/usr/bin:/bin"},
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            )
+        ),
+    )
+    with pytest.raises(FtwError) as caught:
+        remote.ensure_remote_managed_venv(target, plan, disk_free_gb=20)
+    assert "chmod-boom" in caught.value.message
+    ftflow_dir = home / ".ftflow"
+    assert not list(ftflow_dir.glob("venv.staging.*"))
+    assert not list(ftflow_dir.rglob("*.reloc"))
+

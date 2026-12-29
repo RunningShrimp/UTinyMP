@@ -9,6 +9,7 @@ import { uploadDataFile } from "./api/data";
 import { parseProjectDocument } from "./api/v2_data";
 import {
   consumeDesktopBootstrap,
+  DEFAULT_R1_NOTICE,
   DESKTOP_QUIT_REQUEST_EVENT,
   fetchDesktopStatus,
   invokeDesktopOpenWorkspace,
@@ -263,7 +264,25 @@ describe("desktopBridge", () => {
     expect(status.active_jobs).toEqual([
       { id: "job-a", project: "demo", kind: "train", status: "running" },
     ]);
+    expect(status.r1_notice).toBe(DEFAULT_R1_NOTICE);
     expect(status.r1_notice).toContain("R1");
+    expect(status.r1_safe_quit).toBe(true);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({ ok: true, active_jobs_count: 0, r1_safe_quit: false }),
+      ),
+    );
+    expect((await fetchDesktopStatus("tok")).r1_safe_quit).toBe(false);
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({ ok: true, active_jobs_count: 0, r1_safe_quit: "false" }),
+      ),
+    );
+    expect((await fetchDesktopStatus("tok")).r1_safe_quit).toBe(true);
 
     vi.stubGlobal(
       "fetch",

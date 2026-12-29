@@ -1,6 +1,6 @@
 # ftflow
 
-Agent-native 的微调工程生成与执行平台：输入目标与数据，生成可独立运行的训练工程，并负责执行、托管、远程、蒸馏与对比。
+双轮驱动的模型微调平台：保留小白 Web 引导，主轴为外部 Coding Agent 安全执行内核（`SKILL.md` / 精简 `/mcp`）+ G1–G6 独立工程交付 + 自租云卡管家；Agent 规划诊断，Runtime 执行。
 
 - 产品定义：[docs/spec/modules/README.md](docs/spec/modules/README.md)（模块索引）；现行基线 [docs/spec/prd-v1.0.md](docs/spec/prd-v1.0.md)（历史基线 `docs/spec/prd-v0.2.md`）
 - 技术架构：[docs/design/architecture.md](docs/design/architecture.md)
@@ -183,11 +183,31 @@ dev 模式（`pnpm -C web dev`）必须 `ftflow web --port 8010`：`web/vite.con
 控制台能看工程、Spec 与任务，也能一键启动（数据构建 / 训练）、停止任务、SSE 实时跟日志；
 每个按钮都给出等价 CLI 命令预览。危险动作（删数据、批量付费生成）仍走 CLI 审批。
 
-全部命令支持 `--json`，输出 `{ok, code, message, hint, data}`；退出码见 PRD §10.4。
+全部命令支持 `--json`（输出 `{ok, code, message, hint, data}`）与 `--compact`（严格压缩至 `<= 4096` UTF-8 字节；流式/交互式命令 `ftflow status --watch`、`ftflow logs <job-id> -f` 与交互 `ftflow chat` 拒绝 `--json`/`--compact` 并退 `2`）；21 个退出码唯一真源为 `src/ftflow/core/errors.py`。
+
+## 外部 Coding Agent 接入
+
+- **技能文档**：[skills/ftflow/SKILL.md](skills/ftflow/SKILL.md)（agentskills.io 标准，定义 L1/L2/L3 分级、R1–R6 安全红线与 `--compact` 命令速查，测试与真实 CLI parser 1:1 对齐）。
+- **`--compact` CLI**：`roi`、`rft`、`ingest`、`traces`、`autoresearch`、`upgrade`、`distill-v2`、`cloud` 等命令均继承 `--json` 与 `--compact`（`<= 4 KB`），仅开放 L1 只读/规划/离线评分与 L2 可逆数据导入，严禁直启训练或云卡开机。
+- **可选精简 `/mcp`**：控制面默认开启 `POST /mcp`（`protocolVersion: "2025-03-26"`，关闭须显式设 `FTFLOW_MCP_ENABLED=0`），仅暴露 9 个粗粒度工具（不暴露内部 `TOOL_REGISTRY`），强制回环校验、`--token` Bearer 鉴权、响应脱敏压缩 `<= 4 KB`，L3 动作仅写入 `chat.db` 待人工审批（详见 `docs/adr/0036-v20-autoresearch-mcp-traces-upgrade-and-distill2.md`）。
+
+## 多引擎与 `llama.cpp b13801` 导出
+
+- **多引擎适配器**（ADR-0035）：支持 `llamafactory`、`unsloth_trl` 与 Apple Silicon `mlx` 独立进程/CLI 适配，引擎选择由能力声明驱动，`core/` 非 `spec.py` 零引擎字面量分支。
+- **GGUF / Ollama 导出清单**：`src/ftflow/core/llama_cpp.py` 钉死 `ggml-org/llama.cpp` tag `b13801` 四平台（`darwin-arm64` `.tar.gz`、`linux-x86_64`、`linux-arm64`、`windows-x86_64`）与 `convert_hf_to_gguf.py` 官方核验 SHA-256 摘要，并附 fail-closed 安全下载与校验逻辑（离线可用 `FTFLOW_LLAMA_CPP_DIR`）。
+
+## 桌面端壳体（M4-B）与本地 CI
+
+- **桌面端外壳**（ADR-0037）：`desktop/` 基于 Tauri 2 + `python-build-standalone` + `uv`（严禁 PyInstaller `--onefile`）；纯 Rust 标准库核心 `desktop/crates/ftflow-desktop-core`（零外部 crate）托管子进程并实现 R1 安全退出（仅 `SIGTERM` Web 控制面，在跑训练任务不受扰）；三端安装包与 SignPath 签名待联网 CI 验证（见 `AGENTS.md §1.3`）。
+- **本地 CI 入口**：
+
+```bash
+bash scripts/local_ci.sh [host|act] [all|web|desktop-core|backend-static|backend-test]
+```
 
 ## 命令
 
-`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `select [--target] [--apply]` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `up <name> [--target] [--eval] [--dry-run] [--yes]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `model export <name> [--format] [--adapter] [--out] [--quant] [--ollama-name] [--register] [--dry-run]` / `doctor [--target] [--fix] [--yes]` / `import <name> --source` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]`
+`init [--force]` / `new [--goal] [--model] [--data]` / `list` / `validate` / `show --plan` / `select [--target] [--apply]` / `verify --standalone` / `regenerate` / `run [--detach] [--container]` / `train [--detach] [--method] [--preflight] [--allow-cpu] [--target]` / `up <name> [--target] [--eval] [--dry-run] [--yes]` / `eval [--detach] [--adapter]` / `audit` / `report` / `serve [--port] [--detach]` / `sweep` / `model export <name> [--format] [--adapter] [--out] [--quant] [--ollama-name] [--register] [--dry-run]` / `doctor [--target] [--fix] [--yes]` / `import <name> --source` / `export <name> --to` / `distill plan|run|status|report|build` / `data profile <name>` / `pull <name> --model` / `agent data <name> --dry-run|--plan|--collect [--approve]` / `agent apply <name> <proposal> [--yes]` / `chat [--cid]` / `chat send [--new] [--title]` / `chat list [--limit]` / `target add|list|test|remove|plan|deploy|status|collect` / `deploy <target> [--python] [--force] [--accept-new-host-key]` / `project list|show|archive|unarchive|restore` / `web [--port]` / `status [--watch]` / `logs <job-id> [-f]` / `daemon start|stop|status` / `retry <job-id>` / `stop <job-id>` / `save` / `archive` / `image build [name]` / `roi` / `rft presets|test` / `ingest engines|doc` / `traces parse|import` / `autoresearch plan|status` / `upgrade plan|compare` / `distill-v2 plan|ruler` / `cloud providers|offers|plan`
 
 ## 开发
 
@@ -210,6 +230,8 @@ export UV_PYTHON_INSTALL_DIR=$PWD/.cache/uv-python
 ```text
 src/ftflow/            控制面、执行面与适配器（见 AGENTS.md §3.1）
 web/                   React 19 + TypeScript + Vite 8 控制台（工程/Spec/任务写操作 + SSE + 对话）
+desktop/               M4-B 桌面壳（Tauri 2 + 纯标准库 ftflow-desktop-core，守 R1）
+skills/                外部 Coding Agent 技能文档（SKILL.md）
 tests/                 Python 用例
 templates/project/     工程骨架与脚本模板
 docs/                  产品、设计、ADR 与指南

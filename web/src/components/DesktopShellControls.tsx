@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  DEFAULT_R1_NOTICE,
   fetchDesktopStatus,
   invokeDesktopOpenWorkspace,
   invokeDesktopSafeQuit,
+  isDesktopShell,
   listenDesktopQuitRequest,
   type DesktopActiveJob,
   type DesktopBootstrap,
@@ -18,8 +20,7 @@ type QuitConfirmState =
   | { kind: "active_jobs"; status: DesktopRuntimeStatus }
   | { kind: "status_error"; errorMessage: string };
 
-const DEFAULT_R1_NOTICE =
-  "退出桌面窗口仅关闭本地 Web 控制面，后台正在运行的训练/评测任务不受影响（R1）。";
+const SAFE_QUIT_IPC_ERROR = "未能触发桌面壳安全退出，请重试或通过系统托盘退出。";
 
 function ActiveJobsTable({ jobs }: { jobs: DesktopActiveJob[] }) {
   if (jobs.length === 0) return null;
@@ -54,10 +55,11 @@ function ActiveJobsTable({ jobs }: { jobs: DesktopActiveJob[] }) {
 function SafeQuitConfirmDialog(props: {
   state: QuitConfirmState;
   quitting: boolean;
+  quitError: string | null;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
-  const { state, quitting, onCancel, onConfirm } = props;
+  const { state, quitting, quitError, onCancel, onConfirm } = props;
   const isError = state.kind === "status_error";
   const confirmLabel = isError
     ? "仍然安全退出（不中断训练）"
@@ -78,7 +80,7 @@ function SafeQuitConfirmDialog(props: {
         aria-label="确认安全退出桌面控制面"
       >
         <div className="modal-head">
-          <h3>确认安全退出桌面控制面</h3>
+          <h2>确认安全退出桌面控制面</h2>
           <button type="button" disabled={quitting} onClick={onCancel} aria-label="关闭确认弹窗">
             关闭
           </button>
@@ -88,7 +90,8 @@ function SafeQuitConfirmDialog(props: {
             <>
               <p className="small">
                 当前检测到 <strong>{state.status.active_jobs_count}</strong>{" "}
-                个后台任务正在运行：
+                个后台任务正在运行
+                {state.status.active_jobs_count > 0 ? "：" : "。"}
               </p>
               <ActiveJobsTable jobs={state.status.active_jobs} />
               {state.status.active_jobs_count > state.status.active_jobs.length ? (
@@ -106,6 +109,11 @@ function SafeQuitConfirmDialog(props: {
               <div className="notice small">{DEFAULT_R1_NOTICE}</div>
             </>
           )}
+          {quitError ? (
+            <div className="notice error small" role="alert">
+              {quitError}
+            </div>
+          ) : null}
         </div>
         <div className="modal-foot">
           <button type="button" disabled={quitting} onClick={onCancel}>
@@ -130,25 +138,44 @@ export function DesktopShellControls({ desktopInfo, token }: DesktopShellControl
   const [checking, setChecking] = useState(false);
   const [quitting, setQuitting] = useState(false);
   const [confirmState, setConfirmState] = useState<QuitConfirmState | null>(null);
+  const [quitError, setQuitError] = useState<string | null>(null);
   const inFlightRef = useRef(false);
   const confirmOpenRef = useRef(false);
   confirmOpenRef.current = confirmState !== null;
 
-  const executeSafeQuit = useCallback(async () => {
-    setQuitting(true);
-    try {
-      await invokeDesktopSafeQuit();
-    } finally {
-      setQuitting(false);
-      setConfirmState(null);
-      inFlightRef.current = false;
-    }
+  const closeModal = useCallback(() => {
+    setConfirmState(null);
+    setQuitError(null);
   }, []);
+
+  const executeSafeQuit = useCallback(
+    async (fallbackStatus?: DesktopRuntimeStatus) => {
+      setQuitting(true);
+      setQuitError(null);
+      try {
+        const ok = await invokeDesktopSafeQuit();
+        if (ok) {
+          closeModal();
+          return;
+        }
+        // IPC 返回 false 时保留弹窗并展示内联错误，避免静默失败或锁死用户。
+        if (fallbackStatus) {
+          setConfirmState({ kind: "active_jobs", status: fallbackStatus });
+        }
+        setQuitError(SAFE_QUIT_IPC_ERROR);
+      } finally {
+        setQuitting(false);
+        inFlightRef.current = false;
+      }
+    },
+    [closeModal],
+  );
 
   const handleRequestSafeQuit = useCallback(async () => {
     if (inFlightRef.current || confirmOpenRef.current) return;
     inFlightRef.current = true;
     setChecking(true);
+    setQuitError(null);
     let status: DesktopRuntimeStatus;
     try {
       status = await fetchDesktopStatus(token);
@@ -165,7 +192,7 @@ export function DesktopShellControls({ desktopInfo, token }: DesktopShellControl
       setConfirmState({ kind: "active_jobs", status });
       return;
     }
-    await executeSafeQuit();
+    await executeSafeQuit(status);
   }, [token, executeSafeQuit]);
 
   const handleConfirmQuit = useCallback(() => {
@@ -176,51 +203,56 @@ export function DesktopShellControls({ desktopInfo, token }: DesktopShellControl
 
   const handleCancel = useCallback(() => {
     if (quitting) return;
-    setConfirmState(null);
-  }, [quitting]);
+    closeModal();
+  }, [quitting, closeModal]);
+
+  const shouldListenQuit = Boolean(desktopInfo) || isDesktopShell();
 
   useEffect(() => {
-    if (!desktopInfo) return;
+    if (!shouldListenQuit) return;
     return listenDesktopQuitRequest(() => {
       void handleRequestSafeQuit();
     });
-  }, [desktopInfo, handleRequestSafeQuit]);
+  }, [shouldListenQuit, handleRequestSafeQuit]);
 
   useEffect(() => {
     if (!confirmState) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !quitting) {
-        setConfirmState(null);
+        closeModal();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmState, quitting]);
+  }, [confirmState, quitting, closeModal]);
 
-  if (!desktopInfo) return null;
+  if (!desktopInfo && !confirmState) return null;
 
   return (
     <>
-      <div className="banner" role="region" aria-label="桌面控制面状态">
-        <div className="row-actions">
-          <span className="badge ok">桌面版</span>
-          <span className="small muted">{DEFAULT_R1_NOTICE}</span>
-          <button type="button" onClick={() => void invokeDesktopOpenWorkspace()}>
-            打开工作区
-          </button>
-          <button
-            type="button"
-            disabled={checking || quitting}
-            onClick={() => void handleRequestSafeQuit()}
-          >
-            {checking ? "检查任务中…" : quitting ? "正在退出…" : "安全退出"}
-          </button>
+      {desktopInfo ? (
+        <div className="banner" role="region" aria-label="桌面控制面状态">
+          <div className="row-actions">
+            <span className="badge ok">桌面版</span>
+            <span className="small muted">{DEFAULT_R1_NOTICE}</span>
+            <button type="button" onClick={() => void invokeDesktopOpenWorkspace()}>
+              打开工作区
+            </button>
+            <button
+              type="button"
+              disabled={checking || quitting}
+              onClick={() => void handleRequestSafeQuit()}
+            >
+              {checking ? "检查任务中…" : quitting ? "正在退出…" : "安全退出"}
+            </button>
+          </div>
         </div>
-      </div>
+      ) : null}
       {confirmState ? (
         <SafeQuitConfirmDialog
           state={confirmState}
           quitting={quitting}
+          quitError={quitError}
           onCancel={handleCancel}
           onConfirm={handleConfirmQuit}
         />

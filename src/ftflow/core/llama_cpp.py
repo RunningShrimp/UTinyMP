@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import importlib.util
 import io
 import os
@@ -288,7 +289,13 @@ def _check_content_length(headers: Any, max_bytes: int) -> None:
     if raw_len is None:
         return
     text = str(raw_len).strip()
-    if text and text.isdigit() and int(text) > max_bytes:
+    if not (text and text.isascii() and text.isdigit()):
+        raise FtwError(
+            f"llama.cpp 响应 Content-Length 非法：{text!r}",
+            code=EXIT_PREFLIGHT,
+            hint=OFFLINE_HINT,
+        )
+    if int(text) > max_bytes:
         raise FtwError(
             f"llama.cpp 下载体积超限（{text} > {max_bytes} 字节）",
             code=EXIT_PREFLIGHT,
@@ -324,7 +331,7 @@ def _fetch_url_bytes(url: str, max_bytes: int) -> bytes:
             return bytes(buf)
     except FtwError:
         raise
-    except (OSError, urllib.error.URLError, ValueError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
         raise FtwError(
             f"下载 llama.cpp 资源失败：{exc}",
             code=EXIT_PREFLIGHT,
@@ -641,7 +648,7 @@ def install_llama_cpp(
         script_path.write_bytes(script_bytes)
         _apply_safe_mode(script_path, executable=True)
         _swap_stage_into_target(stage_dir, target_dir, root)
-    except Exception:
+    except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
     return probe_status(root)
