@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AppActiveView } from "./app/AppActiveView";
 import {
   JOB_POLL_INTERVAL_MS,
   LOCAL_TARGET,
@@ -6,15 +7,12 @@ import {
   UI_MODE_KEY,
   applyDeepLinkSideEffects,
   applyDocumentTheme,
-  assertNever,
   isActiveJob,
-  quickActionForError,
   readInitialMode,
   readStoredTheme,
   refreshMissingProjectForDeepLink,
   safeStorageGet,
   safeStorageSet,
-  scrollToElement,
   type DeepLinkRefreshState,
   type JobFilter,
   type ManageModalState,
@@ -22,29 +20,17 @@ import {
   type ScopedJobTarget,
   type TrainConflictState,
 } from "./app/appHelpers";
-import { EmptyState, TargetsNavCard, TopFeedback } from "./app/WorkspaceCards";
-import {
-  DeveloperWorkspaceView,
-  PlaygroundView,
-  SimpleWorkspaceView,
-  type WorkspaceSharedProps,
-} from "./app/WorkspaceView";
-import ChatView from "./components/ChatView";
-import { DoctorPanel } from "./components/DoctorPanel";
-import { HomeView } from "./components/HomeView";
+import { buildWorkspaceProps, useAppWorkspaceActions } from "./app/useAppWorkspaceActions";
+import { DesktopShellControls } from "./components/DesktopShellControls";
 import { NewProjectModal } from "./components/NewProjectModal";
 import {
   ProjectManageModal,
   type ProjectManageTab,
 } from "./components/ProjectManageModal";
-import { SettingsPanel } from "./components/SettingsPanel";
 import { Sidebar } from "./components/Sidebar";
-import { TargetsPanel } from "./components/TargetsPanel";
 import { TopBar, type ActiveView, type UiMode } from "./components/TopBar";
 import {
   ApiError,
-  EXIT_CODE_CONCURRENT,
-  deployProject,
   fetchDistill,
   fetchDistillTraces,
   fetchHealth,
@@ -52,13 +38,6 @@ import {
   fetchProject,
   fetchProjects,
   fetchTargets,
-  newIdempotencyKey,
-  planDistill,
-  startDistill,
-  startPipeline,
-  startRun,
-  stopJob,
-  stopPlayground,
   type DistillPlan,
   type DistillStatus,
   type DistillTrace,
@@ -70,14 +49,13 @@ import {
   type ProjectSummary,
   type Target,
 } from "./lib/api";
-import { DesktopShellControls } from "./components/DesktopShellControls";
 import { setApiOrigin } from "./lib/api/client";
 import {
   consumeDesktopBootstrap,
   isDesktopShell,
   type DesktopBootstrap,
 } from "./lib/desktopBridge";
-import { jobStatusLabel, nextTheme, resolveTheme, type ThemeMode } from "./lib/domain_ui";
+import { nextTheme, resolveTheme, type ThemeMode } from "./lib/domain_ui";
 import { validateDeepLink, type DeepLinkSpec } from "./lib/validation";
 
 export function App() {
@@ -515,203 +493,35 @@ export function App() {
   const spec = detail?.name === selected ? (detail.spec ?? null) : null;
   const actions: ProjectAction[] = detail?.name === selected ? (detail.actions ?? []) : [];
 
-  const reloadJobs = useCallback(
-    async (name: string): Promise<void> => {
-      const nextJobs = await fetchJobs(name, token);
-      if (selectedRef.current === name) {
-        setJobs(nextJobs);
-      }
-    },
-    [token],
-  );
-
-  const handleLogDone = useCallback(
-    (jobId: string, status: string) => {
-      setNotice(`任务 ${jobId} 结束：${jobStatusLabel(status)}`);
-      if (selected) {
-        void reloadJobs(selected).catch((caught: unknown) => {
-          if (caught instanceof ApiError && caught.status === 401) {
-            recordError(caught);
-            return;
-          }
-          if (selectedRef.current === selected) recordError(caught);
-        });
-      }
-    },
-    [selected, reloadJobs, recordError],
-  );
-
-  const handleLogError = useCallback((message: string) => setError(message), []);
-  const handleLogNote = useCallback((message: string) => setNotice(message), []);
-  const handleLogClose = useCallback(() => setLogTarget(null), []);
-
-  const handleOpenLog = useCallback(
-    (jobId: string) => {
-      if (!selected || !jobId) return;
-      setLogTarget({ project: selected, jobId });
-      setLogEpoch((epoch) => epoch + 1);
-      scrollToElement("job-monitor-section");
-    },
-    [selected],
-  );
-
-  const handleSelectSeriesJob = useCallback(
-    (jobId: string | null) => {
-      if (!selected || !jobId) {
-        setSeriesTarget(null);
-        return;
-      }
-      setSeriesTarget({ project: selected, jobId });
-    },
-    [selected],
-  );
-
-  const handleJumpToJobLogs = useCallback(
-    (jobId: string) => {
-      if (!selected || !jobId) return;
-      setView("workspace");
-      setSeriesTarget({ project: selected, jobId });
-      setLogTarget({ project: selected, jobId });
-      setLogEpoch((epoch) => epoch + 1);
-      scrollToElement("job-monitor-section");
-    },
-    [selected],
-  );
-
-  const handleJumpToDataFix = useCallback(() => {
-    setView("workspace");
-    scrollToElement(isSimple ? "step-1" : "dev-data-reports");
-  }, [isSimple]);
-
-  const handlePipelineJobCreated = useCallback(
-    (jobId?: string) => {
-      setJobsTick((tick) => tick + 1);
-      if (selected && jobId) {
-        setSeriesTarget({ project: selected, jobId });
-      }
-    },
-    [selected],
-  );
-
-  const handleRerunStarted = useCallback(
-    (job: Job) => {
-      setNotice(`已应用自愈方案并启动新任务 ${job.id}。`);
-      setJobsTick((tick) => tick + 1);
-      setDetailTick((tick) => tick + 1);
-      if (selected) {
-        setSeriesTarget({ project: selected, jobId: job.id });
-        setLogTarget({ project: selected, jobId: job.id });
-        setLogEpoch((epoch) => epoch + 1);
-      }
-    },
-    [selected],
-  );
-
-  function openLog(job: Job): void {
-    handleOpenLog(job.id);
-  }
-
-  async function estimateDistill(): Promise<void> {
-    const name = selected;
-    if (!name) return;
-    setDistillBusy(true);
-    setError(null);
-    try {
-      const nextPlan = await planDistill(name, token, 1200);
-      if (selectedRef.current === name) setDistillPlan(nextPlan);
-    } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
-        recordError(caught);
-      } else if (selectedRef.current === name) {
-        recordError(caught);
-      }
-    } finally {
-      if (selectedRef.current === name) setDistillBusy(false);
-    }
-  }
-
-  async function runDistill(): Promise<void> {
-    const name = selected;
-    if (!name) return;
-    setDistillBusy(true);
-    setError(null);
-    try {
-      const started = await startDistill(name, token, null);
-      if (selectedRef.current === name) {
-        setNotice(`蒸馏任务已启动：${started.job.id}`);
-      }
-      const nextJobs = await fetchJobs(name, token);
-      if (selectedRef.current === name) setJobs(nextJobs);
-      const nextDistill = await fetchDistill(name, token);
-      if (selectedRef.current === name) setDistill(nextDistill);
-    } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
-        recordError(caught);
-      } else if (selectedRef.current === name) {
-        recordError(caught);
-      }
-    } finally {
-      if (selectedRef.current === name) setDistillBusy(false);
-    }
-  }
-
-  function showSeries(projectName: string, job: Job): void {
-    setError(null);
-    setSeriesTarget({ project: projectName, jobId: job.id });
-    scrollToElement("job-monitor-section");
-  }
-
-  const handleEvalStarted = useCallback(
-    (job: Job) => {
-      const name = selected;
-      setNotice(`评测任务 ${job.id} 已启动（${job.status}），完成后将自动刷新评测结果。`);
-      setJobsTick((tick) => tick + 1);
-      if (!isActiveJob(job)) {
-        setDetailTick((tick) => tick + 1);
-      }
-      if (name) {
-        void fetchJobs(name, token)
-          .then((rows) => {
-            if (selectedRef.current !== name) return;
-            setJobs(rows);
-            const matched = rows.find((item) => item.id === job.id);
-            if (matched && !isActiveJob(matched)) {
-              setDetailTick((tick) => tick + 1);
-            }
-          })
-          .catch(() => {
-            // 常规轮询会接管后续刷新
-          });
-      }
-    },
-    [selected, token],
-  );
-
-  const handleExportJobStarted = useCallback(
-    (job: Job) => {
-      const name = selectedRef.current;
-      if (!name || (job.project && job.project !== name)) return;
-      setNotice(`模型导出任务已提交后台执行（${job.id}，${jobStatusLabel(job.status)}）。`);
-      setJobsTick((tick) => tick + 1);
-      if (!isActiveJob(job)) {
-        setDetailTick((tick) => tick + 1);
-      }
-      void reloadJobs(name).catch((caught: unknown) => {
-        if (caught instanceof ApiError && caught.status === 401) {
-          recordError(caught);
-        }
-        // 常规轮询会接管后续刷新
-      });
-    },
-    [reloadJobs, recordError],
-  );
-
-  const handlePlaygroundStatusChange = useCallback(
-    (_running: boolean) => {
-      setJobsTick((tick) => tick + 1);
-    },
-    [],
-  );
+  const wsActions = useAppWorkspaceActions({
+    token,
+    selected,
+    selectedRef,
+    summary,
+    isSimple,
+    deployPick,
+    trainConflict,
+    recordError,
+    handleChildAuthError,
+    setView,
+    setJobs,
+    setJobsTick,
+    setDetailTick,
+    setError,
+    setNotice,
+    setBusy,
+    setConfirmStopJobId,
+    setLogTarget,
+    setLogEpoch,
+    setSeriesTarget,
+    setDistill,
+    setDistillPlan,
+    setDistillBusy,
+    setDeployResult,
+    setDeployBusy,
+    setTrainConflict,
+    setStoppingPlayground,
+  });
 
   function openNewProjectModal(): void {
     setProjectModal({ open: true, mode: "create" });
@@ -816,366 +626,20 @@ export function App() {
     }
   }, []);
 
-  async function handleStopPlaygroundAndRetryPipeline(
-    projectName: string,
-    target: string,
-  ): Promise<void> {
-    setStoppingPlayground(true);
-    setError(null);
-    setTrainConflict(null);
-    try {
-      await stopPlayground(projectName, token);
-      if (selectedRef.current === projectName) {
-        setNotice("已停止在线试聊释放显存，正在重新启动流水线…");
-      }
-      const created = await startPipeline(
-        projectName,
-        { mode: "build", target },
-        token,
-        newIdempotencyKey(),
-      );
-      if (selectedRef.current === projectName) {
-        setJobsTick((tick) => tick + 1);
-        setDetailTick((tick) => tick + 1);
-        if (created.build_job_id) {
-          setSeriesTarget({ project: projectName, jobId: created.build_job_id });
-        }
-        if (created.train_job_id) {
-          setSeriesTarget({ project: projectName, jobId: created.train_job_id });
-        }
-      }
-    } catch (caught) {
-      if (selectedRef.current === projectName) {
-        setNotice(null);
-      }
-      handleChildAuthError(caught);
-      throw caught;
-    } finally {
-      setStoppingPlayground(false);
-    }
-  }
-
-  async function runAction(action: ProjectAction): Promise<void> {
-    if (!summary) return;
-    setBusy(action.id);
-    setError(null);
-    setNotice(null);
-    setTrainConflict(null);
-    try {
-      const result = await startRun(summary.name, action.id, token);
-      const cliSuffix = isSimple ? "" : ` · ${result.cli ?? action.cli}`;
-      setNotice(
-        `${result.replayed ? "复用已有任务" : "已启动"} ${result.job.id}（${result.job.status}）${cliSuffix}`,
-      );
-      await reloadJobs(summary.name);
-    } catch (caught) {
-      if (
-        action.id === "train" &&
-        caught instanceof ApiError &&
-        (caught.code === EXIT_CODE_CONCURRENT || caught.status === 409)
-      ) {
-        setTrainConflict({
-          detail: caught.detail,
-          hint: caught.hint,
-          action,
-        });
-      }
-      recordError(caught);
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleStopPlaygroundAndRetryTrain(): Promise<void> {
-    if (!summary || !trainConflict) return;
-    const retryAction = trainConflict.action;
-    setStoppingPlayground(true);
-    setError(null);
-    try {
-      await stopPlayground(summary.name, token);
-      setTrainConflict(null);
-      setNotice("已停止在线试聊释放显存，正在重新启动训练…");
-      await runAction(retryAction);
-    } catch (caught) {
-      recordError(caught);
-    } finally {
-      setStoppingPlayground(false);
-    }
-  }
-
-  async function stopRunning(job: Job): Promise<void> {
-    if (!summary) return;
-    setConfirmStopJobId(null);
-    setBusy(job.id);
-    setError(null);
-    setNotice(null);
-    try {
-      const result = await stopJob(summary.name, job.id, token);
-      setNotice(`已停止 ${job.id}${!isSimple && result.cli ? `（${result.cli}）` : ""}`);
-      await reloadJobs(summary.name);
-    } catch (caught) {
-      recordError(caught);
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  /** 远端派发（pages/jobs.md）：POST /deploy，202 刷新任务表，422 渲染 checks。 */
-  async function handleDeploy(): Promise<void> {
-    if (!summary || deployPick === LOCAL_TARGET) return;
-    setDeployBusy(true);
-    setError(null);
-    try {
-      const result = await deployProject(summary.name, deployPick, token);
-      setDeployResult(result);
-      if (result.accepted) setJobsTick((tick) => tick + 1);
-    } catch (caught) {
-      recordError(caught);
-    } finally {
-      setDeployBusy(false);
-    }
-  }
-
-  function renderTopFeedback() {
-    return (
-      <TopFeedback
-        view={view}
-        selected={selected}
-        jobs={jobs}
-        error={error}
-        notice={notice}
-        onNavigate={setView}
-        onJumpToLogs={selected ? handleJumpToJobLogs : undefined}
-        onJumpDataFix={selected ? handleJumpToDataFix : undefined}
-        onDismissError={() => setError(null)}
-      />
-    );
-  }
-
-  function renderEmptyState() {
-    return (
-      <EmptyState
-        projectCount={projects.length}
-        targetCount={targets.length}
-        isSimple={isSimple}
-        devToolsOpen={devToolsOpen}
-        onToggleDevTools={setDevToolsOpen}
-        onNewProject={openNewProjectModal}
-        onNavigate={setView}
-      />
-    );
-  }
-
-  function renderWorkspaceView() {
-    if (!summary) {
-      return (
-        <>
-          {renderTopFeedback()}
-          {!isSimple ? (
-            <TargetsNavCard
-              targetCount={targets.length}
-              onOpenTargets={() => setView("targets")}
-            />
-          ) : null}
-          {renderEmptyState()}
-        </>
-      );
-    }
-    const workspaceProps: WorkspaceSharedProps = {
-      summary,
-      selected,
-      detail,
-      spec,
-      actions,
-      token,
-      detailTick,
-      recommendRefreshKey,
-      busy,
-      pipelineActive,
-      healthRoot: health?.root ?? null,
-      distill: {
-        status: distill,
-        plan: distillPlan,
-        traces: distillTraces,
-        traceSource,
-        busy: distillBusy,
-        onEstimate: () => void estimateDistill(),
-        onRun: () => void runDistill(),
-        onTraceSourceChange: setTraceSource,
-      },
-      jobsState: {
-        jobs,
-        jobFilter,
-        confirmStopJobId,
-        seriesTarget,
-        logTarget,
-        logEpoch,
-        onFilterChange: setJobFilter,
-        onRequestStop: setConfirmStopJobId,
-        onConfirmStop: (job) => void stopRunning(job),
-        onCancelStop: () => setConfirmStopJobId(null),
-        onOpenJobLog: openLog,
-        onShowSeries: showSeries,
-        onSelectSeriesJob: handleSelectSeriesJob,
-        onOpenLogById: handleOpenLog,
-        onCloseLog: handleLogClose,
-        onLogDone: handleLogDone,
-        onLogError: handleLogError,
-        onLogNote: handleLogNote,
-        onRerunStarted: handleRerunStarted,
-      },
-      deployState: {
-        targets,
-        deployPick,
-        deployResult,
-        deployBusy,
-        trainConflict,
-        stoppingPlayground,
-        onSelectTarget: setDeployPick,
-        onDeploy: () => void handleDeploy(),
-        onStopPlaygroundAndRetryTrain: () => void handleStopPlaygroundAndRetryTrain(),
-        onDismissTrainConflict: () => setTrainConflict(null),
-        onStopPlaygroundAndRetryPipeline: handleStopPlaygroundAndRetryPipeline,
-      },
-      handlers: {
-        onOpenTargets: () => setView("targets"),
-        onOpenUploadData: openUploadDataModal,
-        onRunAction: (action) => void runAction(action),
-        onPipelineActiveChange: setPipelineActive,
-        onPipelineJobCreated: handlePipelineJobCreated,
-        onDataOrConfigChanged: handleDataOrConfigChanged,
-        onSpecChanged: () => setDetailTick((tick) => tick + 1),
-        onJumpToJobLogs: handleJumpToJobLogs,
-        onJumpDataFix: handleJumpToDataFix,
-        onEvalStarted: handleEvalStarted,
-        onExportJobStarted: handleExportJobStarted,
-        onPlaygroundStatusChange: handlePlaygroundStatusChange,
-        onChildAuthError: handleChildAuthError,
+  const workspaceProps = summary
+    ? buildWorkspaceProps({
+        summary, selected, detail, spec, actions, token, detailTick, recommendRefreshKey,
+        busy, pipelineActive, healthRoot: health?.root ?? null,
+        distill, distillPlan, distillTraces, traceSource, distillBusy,
+        jobs, jobFilter, confirmStopJobId, seriesTarget, logTarget, logEpoch,
+        targets, deployPick, deployResult, deployBusy, trainConflict, stoppingPlayground,
+        wsActions, setTraceSource, setJobFilter, setConfirmStopJobId, setDeployPick,
+        setTrainConflict, setPipelineActive, setDetailTick,
+        onOpenTargets: () => setView("targets"), onOpenUploadData: openUploadDataModal,
+        onDataOrConfigChanged: handleDataOrConfigChanged, onChildAuthError: handleChildAuthError,
         onChangeUiMode: updateUiMode,
-      },
-    };
-    return (
-      <>
-        {renderTopFeedback()}
-        {!isSimple ? (
-          <TargetsNavCard
-            targetCount={targets.length}
-            onOpenTargets={() => setView("targets")}
-          />
-        ) : null}
-        {isSimple ? (
-          <SimpleWorkspaceView
-            {...workspaceProps}
-            toggles={{
-              synthWizardOpen,
-              publicHubOpen,
-              recommendDetailsOpen,
-              devToolsOpen,
-              onToggleSynthWizard: () => setSynthWizardOpen((open) => !open),
-              onTogglePublicHub: () => setPublicHubOpen((open) => !open),
-              onToggleRecommendDetails: setRecommendDetailsOpen,
-              onToggleDevTools: setDevToolsOpen,
-            }}
-          />
-        ) : (
-          <DeveloperWorkspaceView {...workspaceProps} />
-        )}
-      </>
-    );
-  }
-
-  function renderActiveView() {
-    switch (view) {
-      case "home":
-        return (
-          <>
-            {renderTopFeedback()}
-            <HomeView
-              projects={projects}
-              token={token}
-              isSimple={isSimple}
-              onStartWithData={openNewProjectModal}
-              onStartWithIdea={() => setView("chat")}
-              onTutorialCreated={handleTutorialCreated}
-              onOpenProject={handleSelectProject}
-              onError={(caught) => {
-                if (caught instanceof ApiError && caught.status === 401) {
-                  setLastAuthStatus(401);
-                }
-              }}
-              getErrorAction={(caught) => quickActionForError(caught, setView)}
-            />
-          </>
-        );
-      case "workspace":
-        return renderWorkspaceView();
-      case "playground":
-        return summary ? (
-          <PlaygroundView
-            summary={summary}
-            spec={spec}
-            token={token}
-            isSimple={isSimple}
-            targets={targets}
-            onBackToWorkspace={() => setView("workspace")}
-            onStatusChange={handlePlaygroundStatusChange}
-            onOpenLog={handleOpenLog}
-            onAuthError={handleChildAuthError}
-          />
-        ) : (
-          renderEmptyState()
-        );
-      case "targets":
-        return (
-          <>
-            {renderTopFeedback()}
-            <TargetsPanel
-              token={token}
-              onTargetsChanged={refresh}
-              onAuthError={handleChildAuthError}
-            />
-          </>
-        );
-      case "chat":
-        return (
-          <>
-            {renderTopFeedback()}
-            <ChatView
-              token={token}
-              simpleMode={isSimple}
-              onNavigateDeepLink={handleNavigateDeepLink}
-              onProjectsChanged={handleChatProjectsChanged}
-              onAuthError={handleChildAuthError}
-            />
-          </>
-        );
-      case "doctor":
-        return (
-          <DoctorPanel
-            token={token}
-            runningJobsCount={runningJobsCount}
-            targetOptions={targets.map((entry) => entry.alias)}
-            onError={(caught) => {
-              if (caught instanceof ApiError && caught.status === 401) {
-                setLastAuthStatus(401);
-              }
-            }}
-            onClose={() => setView("home")}
-          />
-        );
-      case "settings":
-        return (
-          <SettingsPanel
-            token={token}
-            authRequired={health?.auth_required === true}
-            onTokenChange={updateToken}
-            onClose={() => setView("home")}
-          />
-        );
-      default:
-        return assertNever(view);
-    }
-  }
+      })
+    : null;
 
   return (
     <>
@@ -1209,7 +673,44 @@ export function App() {
         />
 
         <main className={`content ${isSimple ? "mode-simple" : "mode-developer"}`}>
-          {renderActiveView()}
+          <AppActiveView
+            view={view}
+            token={token}
+            isSimple={isSimple}
+            authRequired={health?.auth_required === true}
+            projects={projects}
+            selected={selected}
+            summary={summary}
+            targets={targets}
+            jobs={jobs}
+            runningJobsCount={runningJobsCount}
+            error={error}
+            notice={notice}
+            devToolsOpen={devToolsOpen}
+            synthWizardOpen={synthWizardOpen}
+            publicHubOpen={publicHubOpen}
+            recommendDetailsOpen={recommendDetailsOpen}
+            workspaceProps={workspaceProps}
+            onNavigate={setView}
+            onToggleDevTools={setDevToolsOpen}
+            onToggleSynthWizard={() => setSynthWizardOpen((open) => !open)}
+            onTogglePublicHub={() => setPublicHubOpen((open) => !open)}
+            onToggleRecommendDetails={setRecommendDetailsOpen}
+            onNewProject={openNewProjectModal}
+            onTutorialCreated={handleTutorialCreated}
+            onSelectProject={handleSelectProject}
+            onRefresh={() => void refresh()}
+            onNavigateDeepLink={handleNavigateDeepLink}
+            onChatProjectsChanged={handleChatProjectsChanged}
+            onAuthStatus401={() => setLastAuthStatus(401)}
+            onChildAuthError={handleChildAuthError}
+            onUpdateToken={updateToken}
+            onOpenLog={wsActions.handleOpenLog}
+            onPlaygroundStatusChange={wsActions.handlePlaygroundStatusChange}
+            onJumpToJobLogs={selected ? wsActions.handleJumpToJobLogs : undefined}
+            onJumpDataFix={selected ? wsActions.handleJumpToDataFix : undefined}
+            onDismissError={() => setError(null)}
+          />
         </main>
       </div>
 

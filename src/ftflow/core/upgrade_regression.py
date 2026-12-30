@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import re
 import uuid
@@ -227,13 +228,19 @@ def _inspect_frozen_test(
             },
             warnings,
         )
+    test_bytes = test_path.stat().st_size
+    if test_bytes > MAX_TEST_SPLIT_BYTES:
+        raise FtwError(
+            f"冻结测试集 {TEST_DATASET_REL} 超过体积上限 {MAX_TEST_SPLIT_BYTES} 字节",
+            code=EXIT_PARSE,
+        )
     return (
         {
             "path": TEST_DATASET_REL,
             "present": True,
             "sha256": fs.sha256_file(test_path),
             "rows": _count_jsonl_rows(test_path),
-            "bytes": test_path.stat().st_size,
+            "bytes": test_bytes,
             "dataset_version": resolved_version,
         },
         warnings,
@@ -504,7 +511,7 @@ def _verify_expected_test_sha256(
             code=EXIT_LEAK,
             hint="请先完成数据构建并锁定 test.jsonl 后再执行对比",
         )
-    if actual_sha256 != expected_sha256:
+    if not hmac.compare_digest(actual_sha256, expected_sha256):
         raise FtwError(
             f"冻结测试集 SHA-256 不匹配：期望 {expected_sha256}，实际 {actual_sha256}",
             code=EXIT_LEAK,

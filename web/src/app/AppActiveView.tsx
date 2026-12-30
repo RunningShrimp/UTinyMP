@@ -1,0 +1,263 @@
+import ChatView from "../components/ChatView";
+import { DoctorPanel } from "../components/DoctorPanel";
+import { HomeView } from "../components/HomeView";
+import { SettingsPanel } from "../components/SettingsPanel";
+import { TargetsPanel } from "../components/TargetsPanel";
+import type { ActiveView } from "../components/TopBar";
+import { ApiError, type Job, type ProjectSummary, type Target } from "../lib/api";
+import type { DeepLinkSpec } from "../lib/validation";
+import { assertNever, quickActionForError } from "./appHelpers";
+import { EmptyState, TargetsNavCard, TopFeedback } from "./WorkspaceCards";
+import {
+  DeveloperWorkspaceView,
+  PlaygroundView,
+  SimpleWorkspaceView,
+  type WorkspaceSharedProps,
+} from "./WorkspaceView";
+
+export type AppActiveViewProps = {
+  view: ActiveView;
+  token: string;
+  isSimple: boolean;
+  authRequired: boolean;
+  projects: ProjectSummary[];
+  selected: string | null;
+  summary: ProjectSummary | null;
+  targets: Target[];
+  jobs: Job[];
+  runningJobsCount: number;
+  error: unknown;
+  notice: string | null;
+  devToolsOpen: boolean;
+  synthWizardOpen: boolean;
+  publicHubOpen: boolean;
+  recommendDetailsOpen: boolean;
+  workspaceProps: WorkspaceSharedProps | null;
+  onNavigate: (next: ActiveView) => void;
+  onToggleDevTools: (open: boolean) => void;
+  onToggleSynthWizard: () => void;
+  onTogglePublicHub: () => void;
+  onToggleRecommendDetails: (open: boolean) => void;
+  onNewProject: () => void;
+  onTutorialCreated: (projectName: string, displayName: string | null) => void;
+  onSelectProject: (projectName: string) => void;
+  onRefresh: () => void;
+  onNavigateDeepLink: (link: DeepLinkSpec) => void;
+  onChatProjectsChanged: (projectName?: string | null) => void;
+  onAuthStatus401: () => void;
+  onChildAuthError: (caught: unknown) => void;
+  onUpdateToken: (next: string) => void;
+  onOpenLog: (jobId: string) => void;
+  onPlaygroundStatusChange: (running: boolean) => void;
+  onJumpToJobLogs?: (jobId: string) => void;
+  onJumpDataFix?: () => void;
+  onDismissError: () => void;
+};
+
+/** 主视图互斥路由与反馈横幅展示组件（无副作用、无内部状态）。 */
+export function AppActiveView(props: AppActiveViewProps) {
+  const {
+    view,
+    token,
+    isSimple,
+    authRequired,
+    projects,
+    selected,
+    summary,
+    targets,
+    jobs,
+    runningJobsCount,
+    error,
+    notice,
+    devToolsOpen,
+    synthWizardOpen,
+    publicHubOpen,
+    recommendDetailsOpen,
+    workspaceProps,
+    onNavigate,
+    onToggleDevTools,
+    onToggleSynthWizard,
+    onTogglePublicHub,
+    onToggleRecommendDetails,
+    onNewProject,
+    onTutorialCreated,
+    onSelectProject,
+    onRefresh,
+    onNavigateDeepLink,
+    onChatProjectsChanged,
+    onAuthStatus401,
+    onChildAuthError,
+    onUpdateToken,
+    onOpenLog,
+    onPlaygroundStatusChange,
+    onJumpToJobLogs,
+    onJumpDataFix,
+    onDismissError,
+  } = props;
+
+  function renderTopFeedback() {
+    return (
+      <TopFeedback
+        view={view}
+        selected={selected}
+        jobs={jobs}
+        error={error}
+        notice={notice}
+        onNavigate={onNavigate}
+        onJumpToLogs={onJumpToJobLogs}
+        onJumpDataFix={onJumpDataFix}
+        onDismissError={onDismissError}
+      />
+    );
+  }
+
+  function renderEmptyState() {
+    return (
+      <EmptyState
+        projectCount={projects.length}
+        targetCount={targets.length}
+        isSimple={isSimple}
+        devToolsOpen={devToolsOpen}
+        onToggleDevTools={onToggleDevTools}
+        onNewProject={onNewProject}
+        onNavigate={onNavigate}
+      />
+    );
+  }
+
+  function renderWorkspaceView() {
+    if (!summary || !workspaceProps) {
+      return (
+        <>
+          {renderTopFeedback()}
+          {!isSimple ? (
+            <TargetsNavCard
+              targetCount={targets.length}
+              onOpenTargets={() => onNavigate("targets")}
+            />
+          ) : null}
+          {renderEmptyState()}
+        </>
+      );
+    }
+    return (
+      <>
+        {renderTopFeedback()}
+        {!isSimple ? (
+          <TargetsNavCard
+            targetCount={targets.length}
+            onOpenTargets={() => onNavigate("targets")}
+          />
+        ) : null}
+        {isSimple ? (
+          <SimpleWorkspaceView
+            {...workspaceProps}
+            toggles={{
+              synthWizardOpen,
+              publicHubOpen,
+              recommendDetailsOpen,
+              devToolsOpen,
+              onToggleSynthWizard,
+              onTogglePublicHub,
+              onToggleRecommendDetails,
+              onToggleDevTools,
+            }}
+          />
+        ) : (
+          <DeveloperWorkspaceView {...workspaceProps} />
+        )}
+      </>
+    );
+  }
+
+  switch (view) {
+    case "home":
+      return (
+        <>
+          {renderTopFeedback()}
+          <HomeView
+            projects={projects}
+            token={token}
+            isSimple={isSimple}
+            onStartWithData={onNewProject}
+            onStartWithIdea={() => onNavigate("chat")}
+            onTutorialCreated={onTutorialCreated}
+            onOpenProject={onSelectProject}
+            onError={(caught) => {
+              if (caught instanceof ApiError && caught.status === 401) {
+                onAuthStatus401();
+              }
+            }}
+            getErrorAction={(caught) => quickActionForError(caught, onNavigate)}
+          />
+        </>
+      );
+    case "workspace":
+      return renderWorkspaceView();
+    case "playground":
+      return summary && workspaceProps ? (
+        <PlaygroundView
+          summary={summary}
+          spec={workspaceProps.spec}
+          token={token}
+          isSimple={isSimple}
+          targets={targets}
+          onBackToWorkspace={() => onNavigate("workspace")}
+          onStatusChange={onPlaygroundStatusChange}
+          onOpenLog={onOpenLog}
+          onAuthError={onChildAuthError}
+        />
+      ) : (
+        renderEmptyState()
+      );
+    case "targets":
+      return (
+        <>
+          {renderTopFeedback()}
+          <TargetsPanel
+            token={token}
+            onTargetsChanged={onRefresh}
+            onAuthError={onChildAuthError}
+          />
+        </>
+      );
+    case "chat":
+      return (
+        <>
+          {renderTopFeedback()}
+          <ChatView
+            token={token}
+            simpleMode={isSimple}
+            onNavigateDeepLink={onNavigateDeepLink}
+            onProjectsChanged={onChatProjectsChanged}
+            onAuthError={onChildAuthError}
+          />
+        </>
+      );
+    case "doctor":
+      return (
+        <DoctorPanel
+          token={token}
+          runningJobsCount={runningJobsCount}
+          targetOptions={targets.map((entry) => entry.alias)}
+          onError={(caught) => {
+            if (caught instanceof ApiError && caught.status === 401) {
+              onAuthStatus401();
+            }
+          }}
+          onClose={() => onNavigate("home")}
+        />
+      );
+    case "settings":
+      return (
+        <SettingsPanel
+          token={token}
+          authRequired={authRequired}
+          onTokenChange={onUpdateToken}
+          onClose={() => onNavigate("home")}
+        />
+      );
+    default:
+      return assertNever(view);
+  }
+}
