@@ -196,12 +196,11 @@ def _change(loc: str, old: Any, new: Any) -> dict[str, Any]:
     return {"loc": loc, "old": old, "new": new, "changed": old != new}
 
 
-def _build_step_and_changes(
-    project: Project, step: TrainingStep, choice: Choice, target: str
-) -> tuple[dict[str, Any], dict[str, bool], dict[str, Any], list[dict[str, Any]]]:
+def _build_recommended_step(
+    step: TrainingStep, choice: Choice
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     hyper = choice.hyperparams
     changes = [
-        _change("/model/id", project.model.id, choice.model),
         _change("/training/steps/0/precision", step.precision, choice.precision),
         _change("/training/steps/0/method", step.method, choice.method),
     ]
@@ -223,15 +222,26 @@ def _build_step_and_changes(
             "alpha": hyper.alpha,
             "target_modules": "all_linear",
         }
-        changes.append(_change("/training/steps/0/lora/rank", step.lora.rank, hyper.rank))
-        changes.append(_change("/training/steps/0/lora/alpha", step.lora.alpha, hyper.alpha))
-        changes.append(
-            _change(
-                "/training/steps/0/lora/target_modules",
-                step.lora.target_modules,
-                "all_linear",
-            )
+        changes.extend(
+            [
+                _change("/training/steps/0/lora/rank", step.lora.rank, hyper.rank),
+                _change("/training/steps/0/lora/alpha", step.lora.alpha, hyper.alpha),
+                _change(
+                    "/training/steps/0/lora/target_modules",
+                    step.lora.target_modules,
+                    "all_linear",
+                ),
+            ]
         )
+    return new_step, changes
+
+
+def _build_step_and_changes(
+    project: Project, step: TrainingStep, choice: Choice, target: str
+) -> tuple[dict[str, Any], dict[str, bool], dict[str, Any], list[dict[str, Any]]]:
+    hyper = choice.hyperparams
+    new_step, step_changes = _build_recommended_step(step, choice)
+    changes = [_change("/model/id", project.model.id, choice.model), *step_changes]
     training = project.training
     efficiency = {
         "liger": hyper.efficiency.liger,
