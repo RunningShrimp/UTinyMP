@@ -25,8 +25,33 @@ from typing import Any
 import yaml
 
 from ftflow import __version__
+from ftflow.core import _generator_recommend as _recommend
 from ftflow.core import _generator_visual as _visual
 from ftflow.core import edits, locks, ports
+from ftflow.core._generator_recommend import (
+    RECOMMEND_DIR as RECOMMEND_DIR,
+)
+from ftflow.core._generator_recommend import (
+    _change,
+)
+from ftflow.core._generator_recommend import (
+    _profile_p95_tokens as _profile_p95_tokens,
+)
+from ftflow.core._generator_recommend import (
+    _sample_count as _sample_count,
+)
+from ftflow.core._generator_recommend import (
+    project_sample_count as project_sample_count,
+)
+from ftflow.core._generator_recommend import (
+    recommend_card_path as recommend_card_path,
+)
+from ftflow.core._generator_recommend import (
+    recommend_target as recommend_target,
+)
+from ftflow.core._generator_recommend import (
+    save_recommend_card as save_recommend_card,
+)
 from ftflow.core._generator_visual import (
     EFFICIENCY_KEYS as EFFICIENCY_KEYS,
 )
@@ -74,23 +99,13 @@ from ftflow.core.paths import (
     template_hash,
 )
 from ftflow.core.paths import TEACHER_PATH as TEACHER_PATH
-from ftflow.core.profile import PROFILE_PATH
-from ftflow.core.registry import TRAIN_FILE
-from ftflow.core.selector import (
-    DEFAULT_BACKEND,
-    Choice,
-    Recommendation,
-    SelectorBrief,
-    recommend,
-)
+from ftflow.core.selector import Choice, Recommendation, SelectorBrief
 from ftflow.core.spec import (
     MAX_TRAINING_STEPS,
-    SUPPORTED_TASKS,
     Project,
     TrackingSpec,
     TrainingStep,
     load_project,
-    patch_spec,
 )
 
 PIPELINE_STEPS_PATH = "recipes/pipeline_steps.yaml"
@@ -754,292 +769,32 @@ def resolve_regeneration(
 # （AGENTS §3.2 #2 三入口同一决策表、§4 #8 两处重复抽公共函数）。
 # 放生成器的原因：与 recipe_method/_recipe_values 同族，都是 Spec 级取值映射。
 
-# 推荐卡落盘目录（03-selector §5：卡片与冲突 warning 落 state/recommend/）。
-RECOMMEND_DIR = Path("state") / "recommend"
-
-
-def _count_lines(path: Path) -> int | None:
-    """按字节块数行；末行没有换行符也算一行。读不了返回 None，不猜。"""
-    try:
-        lines = 0
-        last = b"\n"
-        with path.open("rb") as handle:
-            while chunk := handle.read(1 << 20):
-                lines += chunk.count(b"\n")
-                last = chunk[-1:]
-        return lines + (0 if last == b"\n" else 1)
-    except OSError:
-        return None
-
-
-def _profile_p95_tokens(project_dir: Path) -> int | None:
-    """画像里各字段 token p95 之和（p95_tokens 的构造口径）。
-
-    单条样本是全部字段拼接后的文本，画像只有逐字段分位；p95(和) 无法从逐字段
-    分位精确推出，取「逐字段 p95 之和」是可从画像确定性复算的上界近似（选 cutoff
-    宁可偏大）。画像缺失、字段形状不对或 fields 为空都返回 None（R5 回退 1024）。
-    """
-    path = project_dir / PROFILE_PATH
-    if not path.is_file():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    fields = payload.get("fields") if isinstance(payload, dict) else None
-    if not isinstance(fields, list) or not fields:
-        return None
-    total = 0
-    for field in fields:
-        tokens = field.get("tokens") if isinstance(field, dict) else None
-        p95 = tokens.get("p95") if isinstance(tokens, dict) else None
-        if not isinstance(p95, int) or p95 < 0:
-            return None
-        total += p95
-    return total
-
-
-def _sample_count(project_dir: Path) -> int | None:
-    """sample_count 的构造口径：validated/train.jsonl 行数优先（真正入训的分片），
-    没建过数据再退画像的源行数；都缺 = None（R5 的 epochs 走 <1k 档）。"""
-    rows = _count_lines(project_dir / TRAIN_FILE)
-    if rows is not None:
-        return rows
-    path = project_dir / PROFILE_PATH
-    if not path.is_file():
-        return None
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    rows = payload.get("rows") if isinstance(payload, dict) else None
-    return rows if isinstance(rows, int) and rows >= 0 else None
-
-
-def project_sample_count(project_dir: Path) -> int | None:
-    """公开读取工程样本数（优先 validated/train.jsonl，回退画像源行数）。"""
-    return _sample_count(project_dir)
-
-
 def selector_brief(project: Project, project_dir: Path) -> SelectorBrief:
-    """工程 Spec + 数据事实 → SelectorBrief（api/cli 共用的简报构造口径）。
-
-    task 取唯一训练步（多段已被校验挡住）；goal 取 task.brief.goal，缺省退
-    metadata.goal；code_heavy 本版没有识别口径，恒 False（03-selector §3 输入表）。
-    """
-    step = _primary_step(project)
-    brief = project.task.brief
-    return SelectorBrief(
-        task=step.task,
-        sample_count=_sample_count(project_dir),
-        p95_tokens=_profile_p95_tokens(project_dir),
-        goal=(brief.goal if brief and brief.goal else None) or project.metadata.goal,
-        code_heavy=False,
-        backend=step.backend,
-    )
+    """工程 Spec + 数据事实 → SelectorBrief（api/cli 共用的简报构造口径）。"""
+    return _recommend.selector_brief(project, project_dir, primary_step=_primary_step)
 
 
 def project_recommendation(project_dir: Path, profile: HardwareProfile) -> Recommendation:
-    """工程目录 + 硬件画像 → 推荐（api/cli 共用的推荐入口）。
-
-    task 不在 SUPPORTED_TASKS 时直接出 unsupported 行（REQ-SEL-005）：dpo/grpo 的
-    工程过不了 Spec 校验，但推荐卡必须拿得到，这条分支按原始 YAML 取 task，
-    不要求其余字段合法。task 受支持时 Spec 必须校验通过才继续。
-    """
-    path = project_dir / "project.yaml"
-    try:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    except (OSError, yaml.YAMLError) as exc:
-        raise FtwError(f"读取 project.yaml 失败：{exc}", code=EXIT_CONFIG) from exc
-    if not isinstance(raw, dict):
-        raise FtwError("project.yaml 顶层必须是映射", code=EXIT_CONFIG)
-    training = raw.get("training")
-    steps = training.get("steps") if isinstance(training, dict) else None
-    head: dict[str, Any] = {}
-    if isinstance(steps, list) and steps and isinstance(steps[0], dict):
-        head = steps[0]
-    task = head.get("task")
-    if isinstance(task, str) and task not in SUPPORTED_TASKS:
-        backend = head.get("backend")
-        return recommend(
-            SelectorBrief(
-                task=task,
-                backend=backend if isinstance(backend, str) else DEFAULT_BACKEND,
-            ),
-            profile,
-        )
-    project, errors = load_project(path)
-    if errors:
-        raise FtwError(
-            f"工程 Spec 校验不过：{errors[0]}",
-            code=EXIT_CONFIG,
-            hint="先 ftflow validate <name>",
-        )
-    return recommend(selector_brief(project, project_dir), profile)
+    """工程目录 + 硬件画像 → 推荐（api/cli 共用的推荐入口）。"""
+    return _recommend.project_recommendation(
+        project_dir, profile, primary_step=_primary_step
+    )
 
 
-def recommend_target(project_dir: Path, requested: str | None) -> str:
-    """选型目标的解析口径（api/cli 共用）：显式请求优先，否则 Spec 的
-    training.target，再退 local（03-selector §4：选型与执行目标绑定）。
-    Spec 读不了按 local。"""
-    if requested:
-        return requested
-    project, errors = load_project(project_dir / "project.yaml")
-    if errors or project.training.target is None:
-        return "local"
-    return project.training.target
-
-
-def recommend_card_path(root: Path, name: str) -> Path:
-    """推荐卡落盘位置：state/recommend/<project>.json。名字只允许工程名字符集。"""
-    if not re.fullmatch(r"[a-z][a-z0-9-]{0,39}", name):
-        raise FtwError(f"工程名非法：{name}", code=EXIT_CONFIG)
-    return root / RECOMMEND_DIR / f"{name}.json"
-
-
-def save_recommend_card(root: Path, name: str, payload: dict[str, Any]) -> Path:
-    """推荐卡落盘（03-selector §5：卡片与冲突 warning 都要可回看）。目录不存在就建。"""
-    path = recommend_card_path(root, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
-
-
-def _change(loc: str, old: Any, new: Any) -> dict[str, Any]:
-    return {"loc": loc, "old": old, "new": new, "changed": old != new}
+def _recommend_deps() -> _recommend.RecommendApplyDeps:
+    return _recommend.RecommendApplyDeps(
+        primary_step=_primary_step,
+        adopted_files=adopted_files,
+        render_files=render_files,
+        recipe_relpaths=_recipe_relpaths,
+    )
 
 
 def apply_recommendation(project_dir: Path, choice: Choice, target: str) -> dict[str, Any]:
-    """把主推荐写进 Spec（api/cli 共用的唯一写入路径），返回 JSON Pointer diff。
-
-    写入字段（00-overview §4.3 / 03-selector §4）：model.id 进 /model/id（保留
-    model.source 等兄弟字段）；precision/method/lora 进 /training/steps/0（主选卡
-    的方法一并写入：否则 MPS 场景应用推荐后 Spec 仍是跑不了的 qlora，推荐永远
-    落不成）；efficiency/target 进 /training；lr/epochs/batch_size/grad_accum/
-    scheduler/warmup_ratio 进 /training/hyperparameters；cutoff_len 进
-    /training/backend_options（配方生成从那里取，见 _recipe_values）。
-    hyperparameters/backend_options 里用户已有的其他键保留。
-    应用是幂等覆写：同值重放产生相同 Spec，diff 为空。
-    """
-    path = project_dir / "project.yaml"
-    project, errors = load_project(path)
-    if errors:
-        raise FtwError(
-            f"工程 Spec 校验不过：{errors[0]}",
-            code=EXIT_CONFIG,
-            hint="先 ftflow validate <name>",
-        )
-    step = _primary_step(project)
-    hyper = choice.hyperparams
-    changes = [
-        _change("/model/id", project.model.id, choice.model),
-        _change("/training/steps/0/precision", step.precision, choice.precision),
-        _change("/training/steps/0/method", step.method, choice.method),
-    ]
-    new_step: dict[str, Any] = {
-        "task": step.task,
-        "method": choice.method,
-        "backend": step.backend,
-        "precision": choice.precision,
-    }
-    if step.quant_scheme != "none":
-        new_step["quant_scheme"] = step.quant_scheme
-    if step.dpo is not None:
-        new_step["dpo"] = step.dpo.model_dump()
-    if step.grpo is not None:
-        new_step["grpo"] = step.grpo.model_dump()
-    if hyper.rank is not None:
-        new_step["lora"] = {
-            "rank": hyper.rank,
-            "alpha": hyper.alpha,
-            "target_modules": "all_linear",
-        }
-        changes.append(_change("/training/steps/0/lora/rank", step.lora.rank, hyper.rank))
-        changes.append(_change("/training/steps/0/lora/alpha", step.lora.alpha, hyper.alpha))
-        changes.append(
-            _change(
-                "/training/steps/0/lora/target_modules",
-                step.lora.target_modules,
-                "all_linear",
-            )
-        )
-    training = project.training
-    efficiency = {
-        "liger": hyper.efficiency.liger,
-        "flash_attn": hyper.efficiency.flash_attn,
-        "packing": hyper.efficiency.packing,
-        "offload_optimizer": hyper.efficiency.offload_optimizer,
-    }
-    for key, flag_value in efficiency.items():
-        changes.append(
-            _change(
-                f"/training/efficiency/{key}",
-                getattr(training.efficiency, key),
-                flag_value,
-            )
-        )
-    changes.append(_change("/training/target", training.target, target))
-    recommended_hyper = {
-        "lr": hyper.lr,
-        "epochs": hyper.epochs,
-        "batch_size": hyper.bs,
-        "grad_accum": hyper.grad_accum,
-        "scheduler": hyper.scheduler,
-        "warmup_ratio": hyper.warmup_ratio,
-    }
-    for key, hyper_value in recommended_hyper.items():
-        changes.append(
-            _change(
-                f"/training/hyperparameters/{key}",
-                training.hyperparameters.get(key),
-                hyper_value,
-            )
-        )
-    changes.append(
-        _change(
-            "/training/backend_options/cutoff_len",
-            training.backend_options.get("cutoff_len"),
-            hyper.cutoff_len,
-        )
+    """把主推荐写进 Spec（api/cli 共用的唯一写入路径），返回 JSON Pointer diff。"""
+    return _recommend.apply_recommendation(
+        project_dir, choice, target, deps=_recommend_deps()
     )
-    states = edits.classify_files(project_dir, project)
-    adopted = set(adopted_files(project_dir))
-    trailing_steps = [
-        trailing.model_dump(exclude_none=True) for trailing in project.training.steps[1:]
-    ]
-    patch_spec(
-        project_dir,
-        {
-            "model": {**project.model.model_dump(), "id": choice.model},
-            "training": {
-                "steps": [new_step, *trailing_steps],
-                "efficiency": efficiency,
-                "target": target,
-                "hyperparameters": {**training.hyperparameters, **recommended_hyper},
-                "backend_options": {**training.backend_options, "cutoff_len": hyper.cutoff_len},
-            },
-        },
-    )
-    updated_project, updated_errors = load_project(path)
-    if not updated_errors:
-        rendered = render_files(updated_project)
-        fresh_baselines: dict[str, str] = {}
-        for relative in _recipe_relpaths(updated_project):
-            if relative in adopted or states.get(relative) in edits.HAND_EDITED_STATES:
-                continue
-            body = rendered.get(relative)
-            if body is None:
-                continue
-            dest = project_dir / relative
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(body, encoding="utf-8")
-            fresh_baselines[relative] = hashlib.sha256(body.encode("utf-8")).hexdigest()
-        if fresh_baselines:
-            edits.baseline_update(project_dir, fresh_baselines)
-    return {
-        "path": "project.yaml",
-        "changes": [change for change in changes if change["changed"]],
-    }
 
 
 # ---------------------------------------------------------------- 可视化配置写回（M1-C）
