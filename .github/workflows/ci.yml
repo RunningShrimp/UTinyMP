@@ -32,7 +32,7 @@ jobs:
       - name: Run mypy type checks
         run: |
           uv run mypy
-          uv run mypy scripts/export_openapi.py desktop/scripts/prepare_python_runtime.py
+          uv run mypy scripts/export_openapi.py scripts/acceptance_preflight.py desktop/scripts/prepare_python_runtime.py
 
       - name: Run architecture fitness check
         run: bash scripts/fitness_check.sh
@@ -136,6 +136,9 @@ jobs:
       - name: Run web hygiene check
         run: node web/scripts/check_hygiene.mjs
 
+      - name: Run web hygiene check tests
+        run: node --test web/scripts/check_hygiene.test.mjs
+
   cross-platform:
     strategy:
       fail-fast: false
@@ -182,4 +185,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run pure-stdlib ftflow-desktop-core tests
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --locked --manifest-path desktop/crates/ftflow-desktop-core/Cargo.toml

@@ -1,11 +1,17 @@
 // Static frontend hygiene invariants across web/src/ (excluding api.generated.ts & tests) and web/index.html.
+// Includes a permanent < 1,000-line ratchet for every .ts/.tsx file under src/ (tests included),
+// except exact POSIX-relative allowlisted generated files (lib/api.generated.ts).
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const webRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const srcDir = path.join(webRoot, "src");
-const indexHtml = path.join(webRoot, "index.html");
+const thisFile = path.resolve(fileURLToPath(import.meta.url));
+const defaultWebRoot = path.resolve(path.dirname(thisFile), "..");
+const defaultSrcDir = path.join(defaultWebRoot, "src");
+const defaultIndexHtml = path.join(defaultWebRoot, "index.html");
+
+export const MAX_TS_LINES = 1000;
+export const TS_LINE_ALLOWLIST = new Set(["lib/api.generated.ts"]);
 
 const SOURCE_RULES = [
   { name: "dangerouslySetInnerHTML", re: /\bdangerouslySetInnerHTML\b/ },
@@ -22,21 +28,47 @@ const EXTERNAL_URL_RULES = [{ name: "External http(s) URL in CSS/HTML", re: /htt
 const stripComments = (text) =>
   text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 
-function collectFiles(dir, out = []) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name !== "__tests__" && entry.name !== "test") collectFiles(full, out);
-    } else if (/\.(?:ts|tsx|css)$/.test(entry.name)) {
-      if (entry.name !== "api.generated.ts" && !/\.test\.tsx?$/.test(entry.name)) out.push(full);
-    }
-  }
-  return out;
+const toPosixRel = (base, file) => path.relative(base, file).split(path.sep).join("/");
+
+export function countLines(text) {
+  if (text === "") return 0;
+  return text.replace(/\r?\n$/, "").split(/\r?\n/).length;
 }
 
-const failures = [];
-function checkRules(file, text, rules) {
-  const rel = path.relative(webRoot, file);
+function walkSrc(
+  dir,
+  srcDir,
+  skipRules = false,
+  result = { allTsFiles: [], ruleFiles: [], symlinkFailures: [] },
+) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      result.symlinkFailures.push(
+        `[symlink] ${toPosixRel(srcDir, full)}: symbolic links are not allowed under src/`,
+      );
+      continue;
+    }
+    if (entry.isDirectory()) {
+      const nextSkipRules = skipRules || entry.name === "__tests__" || entry.name === "test";
+      walkSrc(full, srcDir, nextSkipRules, result);
+    } else if (entry.isFile()) {
+      if (/\.tsx?$/.test(entry.name)) result.allTsFiles.push(full);
+      if (
+        !skipRules &&
+        /\.(?:ts|tsx|css)$/.test(entry.name) &&
+        entry.name !== "api.generated.ts" &&
+        !/\.test\.tsx?$/.test(entry.name)
+      ) {
+        result.ruleFiles.push(full);
+      }
+    }
+  }
+  return result;
+}
+
+function checkRules(baseRoot, file, text, rules, failures) {
+  const rel = path.relative(baseRoot, file);
   text.split(/\r?\n/).forEach((line, i) => {
     for (const rule of rules) {
       if (rule.re.test(line)) failures.push(`${rel}:${i + 1} [${rule.name}] ${line.trim()}`);
@@ -44,21 +76,81 @@ function checkRules(file, text, rules) {
   });
 }
 
-for (const file of collectFiles(srcDir)) {
-  const code = stripComments(fs.readFileSync(file, "utf8"));
-  checkRules(file, code, file.endsWith(".css") ? EXTERNAL_URL_RULES : [...SOURCE_RULES, ...TS_RULES]);
+export function checkHygiene({
+  webRoot = defaultWebRoot,
+  srcDir = path.join(webRoot, "src"),
+  indexHtml = path.join(webRoot, "index.html"),
+  maxTsLines = MAX_TS_LINES,
+} = {}) {
+  const failures = [];
+
+  let srcIsDir = false;
+  try {
+    srcIsDir = fs.statSync(srcDir).isDirectory();
+  } catch {
+    srcIsDir = false;
+  }
+
+  if (!srcIsDir) {
+    failures.push(`[missing-dir] srcDir does not exist or is not a directory: ${srcDir}`);
+  } else {
+    const { allTsFiles, ruleFiles, symlinkFailures } = walkSrc(srcDir, srcDir);
+    failures.push(...symlinkFailures);
+
+    for (const file of allTsFiles) {
+      const rel = toPosixRel(srcDir, file);
+      if (TS_LINE_ALLOWLIST.has(rel)) continue;
+      const lines = countLines(fs.readFileSync(file, "utf8"));
+      if (lines >= maxTsLines) {
+        failures.push(`[max-lines] ${rel}: ${lines} lines (>= ${maxTsLines})`);
+      }
+    }
+
+    for (const file of ruleFiles) {
+      const code = stripComments(fs.readFileSync(file, "utf8"));
+      checkRules(
+        webRoot,
+        file,
+        code,
+        file.endsWith(".css") ? EXTERNAL_URL_RULES : [...SOURCE_RULES, ...TS_RULES],
+        failures,
+      );
+    }
+  }
+
+  if (indexHtml && fs.existsSync(indexHtml)) {
+    const html = fs
+      .readFileSync(indexHtml, "utf8")
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/xmlns=['"]http:\/\/www\.w3\.org\/2000\/svg['"]/gi, "");
+    checkRules(webRoot, indexHtml, html, EXTERNAL_URL_RULES, failures);
+  }
+
+  return { failures };
 }
 
-if (fs.existsSync(indexHtml)) {
-  const html = fs
-    .readFileSync(indexHtml, "utf8")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/xmlns=['"]http:\/\/www\.w3\.org\/2000\/svg['"]/gi, "");
-  checkRules(indexHtml, html, EXTERNAL_URL_RULES);
-}
+const isMain = process.argv[1] !== undefined && path.resolve(process.argv[1]) === thisFile;
 
-if (failures.length > 0) {
-  console.error("Hygiene check failed:\n" + failures.join("\n"));
-  process.exit(1);
+if (isMain) {
+  const overrideSrcDir = process.env.FTFLOW_WEB_HYGIENE_SRC_DIR;
+  const overrideIndexHtml = process.env.FTFLOW_WEB_HYGIENE_INDEX_HTML;
+  const resolvedSrcDir = overrideSrcDir ? path.resolve(overrideSrcDir) : defaultSrcDir;
+  const resolvedWebRoot = overrideSrcDir ? path.dirname(resolvedSrcDir) : defaultWebRoot;
+  const resolvedIndexHtml = overrideIndexHtml
+    ? path.resolve(overrideIndexHtml)
+    : overrideSrcDir
+      ? null
+      : defaultIndexHtml;
+
+  const { failures } = checkHygiene({
+    webRoot: resolvedWebRoot,
+    srcDir: resolvedSrcDir,
+    indexHtml: resolvedIndexHtml,
+  });
+
+  if (failures.length > 0) {
+    console.error("Hygiene check failed:\n" + failures.join("\n"));
+    process.exit(1);
+  }
+  console.log("Hygiene check passed.");
 }
-console.log("Hygiene check passed.");
