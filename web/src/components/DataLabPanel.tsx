@@ -32,7 +32,8 @@ import {
   computeNextOffsetAfterMutation,
   computeProfileSummary,
   draftsFromSample,
-  MIN_SPLIT_ROWS,
+  isDedupeBlocked,
+  isDeleteAllBlocked,
   OVERLAPS_LIMIT,
   PAGE_LIMIT,
   REJECTS_LIMIT,
@@ -49,7 +50,6 @@ import {
 import {
   DataLabHeaderStrip,
   DataLabTabs,
-  isDeleteAllBlocked,
   MutationNoticeBanner,
   OverlapsSection,
   ProfileOverview,
@@ -372,10 +372,6 @@ function useEditorState() {
     setHighlightRow, setEditingMessages, setEditorError, setConfirmTarget,
     resetTransient, toggleRow, startEdit, addMessage,
   };
-}
-
-function isDedupeBlocked(rows: number | null): boolean {
-  return rows !== null && rows < MIN_SPLIT_ROWS;
 }
 
 function useControllerRefs(

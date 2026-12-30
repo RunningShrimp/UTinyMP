@@ -21,6 +21,7 @@ import {
   normalizeLicenses,
   pickDefaultSource,
   resolveActiveSource,
+  resolveCandidateSource,
   resolveScopedKey,
   shouldResetIdempotencyKey,
   type ScopedKey,
@@ -128,6 +129,13 @@ describe("publicDatasetHelpers", () => {
     expect(getCandidateCardKey("modelscope", makeCandidate({ id: "  " }), "org/ds")).toBe(
       "modelscope:org/ds",
     );
+
+    expect(resolveCandidateSource(makeCandidate({ source: "hf" }), "modelscope")).toBe("hf");
+    expect(resolveCandidateSource(makeCandidate({ source: "modelscope" }), "hf")).toBe(
+      "modelscope",
+    );
+    expect(resolveCandidateSource(makeCandidate({ source: "other" }), "hf")).toBe("hf");
+    expect(resolveCandidateSource(makeCandidate({ source: "" }), "modelscope")).toBe("modelscope");
   });
 
   it("formatLicense, licenseBadgeTone, and normalizeLicenses handle blanks, denied, unknown, and dedupe", () => {

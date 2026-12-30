@@ -254,8 +254,13 @@ def _clear_sidecars_and_adopted(
         sidecar.unlink(missing_ok=True)
         body = fresh_rendered.get(rel)
         dest = edits.resolve_inside(project_dir, rel)
-        if body is not None and dest.is_file() and dest.read_text(encoding="utf-8") == body:
-            refresh_hashes[rel] = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        if body is not None and dest.is_file():
+            try:
+                matches = dest.read_text(encoding="utf-8") == body
+            except (OSError, UnicodeDecodeError):
+                matches = False
+            if matches:
+                refresh_hashes[rel] = hashlib.sha256(body.encode("utf-8")).hexdigest()
     if refresh_hashes:
         edits.baseline_update(project_dir, refresh_hashes)
 

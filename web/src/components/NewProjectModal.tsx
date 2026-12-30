@@ -9,17 +9,11 @@ import {
   previewUploadedSheet,
   uploadDataFile,
   type CreateProjectMethod,
-  type DataReadiness,
   type DataTemplateFormat,
   type ImportUploadedDataResult,
   type UploadDataResult,
 } from "../lib/api";
-import {
-  readinessBadge,
-  suggestSlugFromDisplayName,
-  templateFormats,
-  toApiProjectMethod,
-} from "../lib/domain_ui";
+import { suggestSlugFromDisplayName, toApiProjectMethod } from "../lib/domain_ui";
 import { formatBytes } from "../lib/format";
 import {
   PROJECT_NAME_RE,
@@ -27,15 +21,11 @@ import {
   hasAllowedUploadExtension,
   hasControlChars,
 } from "../lib/validation";
-import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
+import { CreateStepCard, DoneStepCard, UploadStepCard } from "./NewProjectSteps";
 import {
-  DEFAULT_BASE_MODEL_LABEL,
   MAX_DISPLAY_NAME_LEN,
-  MAX_PREVIEW_ROWS,
   MAX_UPLOAD_BYTES,
   assertNever,
-  deriveColumns,
-  formatPreviewCell,
   wizardStepLabel,
   type WizardStep,
 } from "./newProjectHelpers";
@@ -53,27 +43,6 @@ export type NewProjectModalProps = {
   /** 关闭弹窗；若传入工程名则由父级自动选中该工程。 */
   onClose: (selectedProject?: string) => void;
 };
-
-function renderReadinessBanner(
-  readiness: DataReadiness | null,
-  context: "preview" | "done",
-) {
-  if (!readiness) return null;
-  const badge = readinessBadge(readiness);
-  return (
-    <div
-      className={`m1c-readiness-banner ${badge.cssClass}`}
-      role="status"
-      aria-label={context === "preview" ? "预览数据就绪度" : "导入数据就绪度"}
-    >
-      <span className={`badge ${badge.cssClass}`}>{badge.label}</span>
-      <div className="m1c-readiness-text">
-        <strong>{readiness.message}</strong>
-        {readiness.advice ? <span className="muted small">{readiness.advice}</span> : null}
-      </div>
-    </div>
-  );
-}
 
 export function NewProjectModal({
   mode,
@@ -418,565 +387,92 @@ export function NewProjectModal({
     );
   }
 
-  function renderCreateStep() {
-    const showNameInvalid = trimmedName.length > 0 && !isNameValid;
-    const showIdentityEmpty = formTouched && !hasIdentity;
-    const pureNonAscii = trimmedDisplay.length > 0 && suggestedSlug === "";
-    return (
-      <form className="modal-form" onSubmit={(event) => void handleCreateSubmit(event)}>
-        <div className="modal-body">
-          <p className="muted small">
-            直接填写中文项目名称即可开始；系统会自动生成英文目录标识（slug），也可以按需微调。建好后立即可以拖入本地数据。
-          </p>
-
-          <div className="form-field">
-            <label htmlFor="ftflow-new-display-name">
-              项目名称（中文显示名） <span className="required-mark">*</span>
-            </label>
-            <input
-              id="ftflow-new-display-name"
-              type="text"
-              autoFocus
-              maxLength={MAX_DISPLAY_NAME_LEN}
-              placeholder="例如：客服售后问答助手"
-              value={displayNameInput}
-              onChange={(event) => handleDisplayNameChange(event.target.value)}
-              onBlur={() => setFormTouched(true)}
-              disabled={createBusy}
-            />
-            {displayHasCtrl ? (
-              <span className="field-error">显示名不能包含控制字符或换行。</span>
-            ) : displayTooLong ? (
-              <span className="field-error">显示名长度不能超过 {MAX_DISPLAY_NAME_LEN} 个字符。</span>
-            ) : showIdentityEmpty ? (
-              <span className="field-error">请填写中文项目名称（或下方英文标识）。</span>
-            ) : (
-              <span className="field-hint">
-                支持中文与空格，会展示在侧边栏与任务标题中，随时可以在「管理工程」里重命名。
-              </span>
-            )}
-          </div>
-
-          <div className="form-field">
-            <div className="slug-label-row">
-              <label htmlFor="ftflow-new-name">英文目录标识（slug，可选）</label>
-              {slugManuallyEdited && trimmedDisplay ? (
-                <button
-                  type="button"
-                  className="link-btn"
-                  disabled={createBusy}
-                  onClick={() => {
-                    setSlugManuallyEdited(false);
-                    setNameInput(suggestSlugFromDisplayName(displayNameInput));
-                  }}
-                >
-                  按名称重新生成
-                </button>
-              ) : null}
-            </div>
-            <input
-              id="ftflow-new-name"
-              type="text"
-              maxLength={39}
-              placeholder={
-                pureNonAscii ? "留空自动生成（例如 proj-xxxxxxxx）" : "例如：cs-faq-bot（留空自动生成）"
-              }
-              value={nameInput}
-              onChange={(event) => {
-                setSlugManuallyEdited(true);
-                setNameInput(event.target.value);
-              }}
-              disabled={createBusy}
-            />
-            {showNameInvalid ? (
-              <span className="field-error">
-                格式不符合要求：必须以小写字母开头，长度 2–39 位，仅允许小写字母、数字和连字符
-                -（如 cs-faq-bot）。
-              </span>
-            ) : pureNonAscii && trimmedName === "" ? (
-              <span className="field-hint">
-                纯中文名称留空后，服务端会确定性生成稳定的 <code className="mono">proj-&lt;8位哈希&gt;</code> 目录标识；也可手动输入英文短名。
-              </span>
-            ) : (
-              <span className="field-hint">
-                以小写字母开头，2–39 位，仅含 a-z / 0-9 / -；留空将由服务端自动派生。
-              </span>
-            )}
-          </div>
-
-          <div className="form-field">
-            <label htmlFor="ftflow-new-goal">任务目标（中文一句话）</label>
-            <input
-              id="ftflow-new-goal"
-              type="text"
-              placeholder="例如：客服售后常见问答微调"
-              value={goalInput}
-              onChange={(event) => setGoalInput(event.target.value)}
-              disabled={createBusy}
-            />
-            <span className="field-hint">
-              会写入项目清单，方便后续推荐超参与回溯实验目标。
-            </span>
-          </div>
-
-          <div className="form-grid-2">
-            <div className="form-field">
-              <label htmlFor="ftflow-new-model">基座模型（可选）</label>
-              <input
-                id="ftflow-new-model"
-                type="text"
-                placeholder={`留空默认 ${DEFAULT_BASE_MODEL_LABEL}`}
-                value={baseModelInput}
-                onChange={(event) => setBaseModelInput(event.target.value)}
-                disabled={createBusy}
-              />
-              <span className="field-hint">
-                留空默认使用 <code className="mono">{DEFAULT_BASE_MODEL_LABEL}</code>，后续也可由硬件选型调整。
-              </span>
-            </div>
-
-            <div className="form-field">
-              <label htmlFor="ftflow-new-method">微调方式</label>
-              <select
-                id="ftflow-new-method"
-                value={method}
-                onChange={(event) => {
-                  const val = event.target.value;
-                  if (val === "auto" || val === "lora" || val === "qlora" || val === "full") {
-                    setMethod(val);
-                  }
-                }}
-                disabled={createBusy}
-              >
-                <option value="auto">自动探测（推荐）</option>
-                <option value="qlora">QLoRA（显存占用最低）</option>
-                <option value="lora">LoRA（标准低秩微调）</option>
-                <option value="full">Full（全参数微调，需大显存）</option>
-              </select>
-              <span className="field-hint">默认 SFT 监督微调，建议保持自动探测，按硬件自动选型。</span>
-            </div>
-          </div>
-
-          {createError !== null ? <FriendlyErrorBanner error={createError} /> : null}
-        </div>
-
-        <div className="modal-foot">
-          <button
-            type="button"
-            onClick={() => onClose()}
-            disabled={createBusy}
-          >
-            取消
-          </button>
-          <span className="spacer" />
-          <button
-            type="submit"
-            className="primary-btn"
-            disabled={createBusy || !canCreate}
-          >
-            {createBusy ? "正在创建工程…" : "创建项目并进入下一步"}
-          </button>
-        </div>
-      </form>
-    );
-  }
-
-  function renderUploadStep() {
-    const columns = preview ? deriveColumns(preview) : [];
-    const displayRows = preview ? preview.preview_rows.slice(0, MAX_PREVIEW_ROWS) : [];
-    const isChat = preview?.detected_format === "chat";
-    const sameColumnWarning =
-      !isChat && promptCol !== "" && responseCol !== "" && promptCol === responseCol;
-    const uploadBusy = uploading || sheetLoading || importing || tutorialBusy;
-    const canConfirmImport =
-      preview !== null &&
-      !uploadBusy &&
-      (isChat || (promptCol.trim() !== "" && responseCol.trim() !== ""));
-
-    return (
-      <>
-        <div className="modal-body">
-          <p className="muted small">
-            目标工程：
-            {trimmedDisplay ? (
-              <>
-                <strong>{trimmedDisplay}</strong>（<span className="mono">{activeProject}</span>）
-              </>
-            ) : (
-              <strong className="mono">{activeProject}</strong>
-            )}
-            {createdCli && !simpleMode ? (
-              <>
-                {" · "}
-                <code className="cli">{createdCli}</code>
-              </>
-            ) : null}
-          </p>
-
-          <div className="m1c-template-bar">
-            <div className="m1c-template-actions">
-              <span className="muted small">没有现成文件？先下载模板或加载示例：</span>
-              {templateFormats().map((item) => (
-                <button
-                  key={item.fmt}
-                  type="button"
-                  disabled={downloadingFmt !== null || tutorialBusy}
-                  onClick={() => void handleDownloadTemplate(item.fmt)}
-                >
-                  {downloadingFmt === item.fmt ? "正在下载…" : item.label}
-                </button>
-              ))}
-            </div>
-            <button
-              type="button"
-              disabled={uploadBusy || !activeProject}
-              onClick={() => void handleLoadTutorial()}
-            >
-              {tutorialBusy ? "正在加载示例…" : "加载内置示例数据"}
-            </button>
-          </div>
-
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".jsonl,.json,.csv,.xlsx"
-            className="visually-hidden"
-            onChange={(event) => {
-              const picked = event.target.files?.[0] ?? null;
-              event.target.value = "";
-              void handleSelectedFile(picked);
-            }}
-          />
-
-          {!preview ? (
-            <div
-              className={`dropzone ${dragging ? "dragging" : ""}`}
-              role="button"
-              tabIndex={0}
-              aria-label="拖拽数据文件到此处或点击选择文件"
-              onDragEnter={handleDragOver}
-              onDragOver={handleDragOver}
-              onDragLeave={handleDragLeave}
-              onDrop={handleDrop}
-              onClick={() => {
-                if (!uploadBusy) fileInputRef.current?.click();
-              }}
-              onKeyDown={(event) => {
-                if ((event.key === "Enter" || event.key === " ") && !uploadBusy) {
-                  event.preventDefault();
-                  fileInputRef.current?.click();
-                }
-              }}
-            >
-              <p className="dropzone-title">
-                {uploading ? "正在上传并解析前 20 行预览…" : "拖入数据文件到这里，或点击选择本地文件"}
-              </p>
-              <p className="muted small">
-                支持 <code className="mono">.jsonl</code> / <code className="mono">.json</code> /{" "}
-                <code className="mono">.csv</code> / <code className="mono">.xlsx</code>，单文件上限{" "}
-                <strong>100 MiB</strong>。上传预览不会修改现有训练数据，确认后才会安全归档导入。
-              </p>
-              <button
-                type="button"
-                className="primary-btn"
-                disabled={uploadBusy}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  fileInputRef.current?.click();
-                }}
-              >
-                {uploading ? "上传解析中…" : "选择本地文件"}
-              </button>
-            </div>
-          ) : (
-            <div className="upload-preview-section">
-              <div className="upload-meta-bar">
-                <div className="chips">
-                  <span className="badge ok">已上传预览</span>
-                  <span className="mono">{preview.filename}</span>
-                  <span className="chip">{formatBytes(preview.size_bytes)}</span>
-                  <span className="chip">格式：{preview.format || "未知"}</span>
-                  <span className="chip">
-                    识别结构：{isChat ? "标准对话（chat）" : "表格/键值（需列映射）"}
-                  </span>
-                  <span className="chip">预览样例：{preview.sample_count} 行</span>
-                </div>
-                <button type="button" onClick={resetUpload} disabled={uploadBusy}>
-                  重选文件
-                </button>
-              </div>
-
-              {preview.sheets.length > 0 ? (
-                <div className="m1c-sheet-bar">
-                  <label htmlFor="ftflow-xlsx-sheet" className="small">
-                    <strong>Excel 工作表（Sheet）</strong>
-                  </label>
-                  <select
-                    id="ftflow-xlsx-sheet"
-                    value={preview.selected_sheet ?? preview.sheets[0]?.name ?? ""}
-                    disabled={uploadBusy}
-                    onChange={(event) => void handleSheetChange(event.target.value)}
-                  >
-                    {preview.sheets.map((sheet) => (
-                      <option key={sheet.name} value={sheet.name}>
-                        {sheet.is_empty
-                          ? `${sheet.name}（空表）`
-                          : `${sheet.name}（约 ${sheet.estimated_rows} 行）`}
-                      </option>
-                    ))}
-                  </select>
-                  {sheetLoading ? <span className="muted small">正在切换工作表预览…</span> : null}
-                </div>
-              ) : null}
-
-              {renderReadinessBanner(preview.readiness, "preview")}
-
-              {preview.warnings.length > 0 ? (
-                <div className="notice">
-                  <p className="small">
-                    <strong>解析提示：</strong>
-                  </p>
-                  <ul className="warn-list">
-                    {preview.warnings.map((warning) => (
-                      <li key={warning}>{warning}</li>
-                    ))}
-                  </ul>
-                </div>
-              ) : null}
-
-              <div className="mapping-panel">
-                <h4>字段映射</h4>
-                {isChat ? (
-                  <p className="banner ok-banner">
-                    已是标准对话格式，无需手选列（包含标准对话消息结构，直接点击下方「确认导入」即可）。
-                  </p>
-                ) : (
-                  <>
-                    <div className="mapping-grid">
-                      <div className="form-field">
-                        <label htmlFor="ftflow-map-prompt">
-                          哪一列是提问（prompt） <span className="required-mark">*</span>
-                        </label>
-                        <select
-                          id="ftflow-map-prompt"
-                          value={promptCol}
-                          onChange={(event) => setPromptCol(event.target.value)}
-                          disabled={uploadBusy}
-                        >
-                          <option value="">请选择提问列…</option>
-                          {columns.map((col) => (
-                            <option key={col} value={col}>
-                              {col}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="form-field">
-                        <label htmlFor="ftflow-map-response">
-                          哪一列是回答（response） <span className="required-mark">*</span>
-                        </label>
-                        <select
-                          id="ftflow-map-response"
-                          value={responseCol}
-                          onChange={(event) => setResponseCol(event.target.value)}
-                          disabled={uploadBusy}
-                        >
-                          <option value="">请选择回答列…</option>
-                          {columns.map((col) => (
-                            <option key={col} value={col}>
-                              {col}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="form-field">
-                        <label htmlFor="ftflow-map-system">系统设定列（可选）</label>
-                        <select
-                          id="ftflow-map-system"
-                          value={systemCol}
-                          onChange={(event) => setSystemCol(event.target.value)}
-                          disabled={uploadBusy}
-                        >
-                          <option value="">不使用系统设定列</option>
-                          {columns.map((col) => (
-                            <option key={col} value={col}>
-                              {col}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-                    {sameColumnWarning ? (
-                      <div className="notice">
-                        提问列与回答列当前选择了同一列（{promptCol}），请确认列映射是否正确。
-                      </div>
-                    ) : null}
-                  </>
-                )}
-              </div>
-
-              {displayRows.length > 0 && columns.length > 0 ? (
-                <div className="preview-block">
-                  <h4>数据预览（前 {displayRows.length} 行）</h4>
-                  <div className="preview-table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th className="num">#</th>
-                          {columns.map((col) => (
-                            <th key={col}>
-                              <span className="mono">{col}</span>
-                              {!isChat && col === promptCol ? (
-                                <span className="badge ok">提问</span>
-                              ) : null}
-                              {!isChat && col === responseCol ? (
-                                <span className="badge ok">回答</span>
-                              ) : null}
-                              {!isChat && col === systemCol ? (
-                                <span className="badge warn">系统</span>
-                              ) : null}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {displayRows.map((row, rowIdx) => (
-                          <tr key={rowIdx}>
-                            <td className="mono num muted">{rowIdx + 1}</td>
-                            {columns.map((col) => {
-                              const formatted = formatPreviewCell(row[col]);
-                              return (
-                                <td key={col} className="preview-cell" title={formatted}>
-                                  {formatted}
-                                </td>
-                              );
-                            })}
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              ) : (
-                <p className="muted small">没有可展示的预览样例行。</p>
-              )}
-            </div>
-          )}
-
-          {uploadError !== null ? <FriendlyErrorBanner error={uploadError} /> : null}
-          {importError !== null ? <FriendlyErrorBanner error={importError} /> : null}
-        </div>
-
-        <div className="modal-foot">
-          {mode === "create" ? (
-            <button
-              type="button"
-              onClick={() => onClose(activeProject || undefined)}
-              disabled={uploadBusy}
-            >
-              暂不上传，直接进入工作台
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => onClose()}
-              disabled={uploadBusy}
-            >
-              取消
-            </button>
-          )}
-          <span className="spacer" />
-          <button
-            type="button"
-            className="primary-btn"
-            disabled={!canConfirmImport}
-            onClick={() => void handleConfirmImport()}
-          >
-            {importing ? "正在安全导入…" : "确认导入"}
-          </button>
-        </div>
-      </>
-    );
-  }
-
-  function renderDoneStep() {
-    return (
-      <>
-        <div className="modal-body">
-          <div className="done-summary">
-            <span className="badge ok">导入成功</span>
-            <h4>
-              已向工程{" "}
-              {trimmedDisplay ? (
-                <>
-                  <strong>{trimmedDisplay}</strong>（<span className="mono">{activeProject}</span>）
-                </>
-              ) : (
-                <span className="mono">{activeProject}</span>
-              )}{" "}
-              成功导入{" "}
-              {importResult?.rows ?? 0} 条训练样本
-            </h4>
-            {renderReadinessBanner(importResult?.readiness ?? null, "done")}
-            <dl className="kv">
-              <dt>导入条数</dt>
-              <dd className="mono">{importResult?.rows ?? 0} 条</dd>
-              <dt>异常跳过</dt>
-              <dd className="mono">
-                {importResult?.bad_rows ?? 0} 条
-                {(importResult?.bad_rows ?? 0) > 0 ? "（详情已写入 import.json 报告）" : ""}
-              </dd>
-              <dt>数据格式</dt>
-              <dd className="mono">{importResult?.format || "—"}</dd>
-              {importResult?.sheet ? (
-                <>
-                  <dt>来源工作表</dt>
-                  <dd className="mono">{importResult.sheet}</dd>
-                </>
-              ) : null}
-              <dt>内容校验</dt>
-              <dd className="mono">
-                {importResult?.sha256 ? `${importResult.sha256.slice(0, 16)}…` : "—"}
-              </dd>
-              {importResult?.snapshot ? (
-                <>
-                  <dt>旧版归档</dt>
-                  <dd className="mono">{importResult.snapshot}（旧数据已快照保留）</dd>
-                </>
-              ) : null}
-            </dl>
-            {!simpleMode && importResult?.cli ? (
-              <p className="banner">
-                等价 CLI：<code className="cli">{importResult.cli}</code>
-              </p>
-            ) : null}
-          </div>
-        </div>
-
-        <div className="modal-foot">
-          <span className="spacer" />
-          <button
-            type="button"
-            className="primary-btn"
-            onClick={() => onClose(activeProject || undefined)}
-          >
-            {mode === "create" ? "进入工作台开始微调" : "完成并返回工作台"}
-          </button>
-        </div>
-      </>
-    );
-  }
-
   function renderStepBody() {
     switch (step) {
       case "create":
-        return renderCreateStep();
+        return (
+          <CreateStepCard
+            displayNameInput={displayNameInput}
+            nameInput={nameInput}
+            slugManuallyEdited={slugManuallyEdited}
+            formTouched={formTouched}
+            goalInput={goalInput}
+            baseModelInput={baseModelInput}
+            method={method}
+            createBusy={createBusy}
+            createError={createError}
+            trimmedDisplay={trimmedDisplay}
+            trimmedName={trimmedName}
+            displayTooLong={displayTooLong}
+            displayHasCtrl={displayHasCtrl}
+            isNameValid={isNameValid}
+            hasIdentity={hasIdentity}
+            canCreate={canCreate}
+            suggestedSlug={suggestedSlug}
+            onDisplayNameChange={handleDisplayNameChange}
+            onTouch={() => setFormTouched(true)}
+            onSlugChange={(next) => {
+              setSlugManuallyEdited(true);
+              setNameInput(next);
+            }}
+            onResetSlug={() => {
+              setSlugManuallyEdited(false);
+              setNameInput(suggestSlugFromDisplayName(displayNameInput));
+            }}
+            onGoalChange={setGoalInput}
+            onBaseModelChange={setBaseModelInput}
+            onMethodChange={setMethod}
+            onSubmit={(event) => void handleCreateSubmit(event)}
+            onCancel={() => onClose()}
+          />
+        );
       case "upload":
-        return renderUploadStep();
+        return (
+          <UploadStepCard
+            mode={mode}
+            simpleMode={simpleMode}
+            trimmedDisplay={trimmedDisplay}
+            activeProject={activeProject}
+            createdCli={createdCli}
+            downloadingFmt={downloadingFmt}
+            tutorialBusy={tutorialBusy}
+            dragging={dragging}
+            uploading={uploading}
+            sheetLoading={sheetLoading}
+            importing={importing}
+            preview={preview}
+            promptCol={promptCol}
+            responseCol={responseCol}
+            systemCol={systemCol}
+            uploadError={uploadError}
+            importError={importError}
+            fileInputRef={fileInputRef}
+            onDownloadTemplate={(fmt) => void handleDownloadTemplate(fmt)}
+            onLoadTutorial={() => void handleLoadTutorial()}
+            onSelectedFile={(file) => void handleSelectedFile(file)}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            onResetUpload={resetUpload}
+            onSheetChange={(nextSheet) => void handleSheetChange(nextSheet)}
+            onPromptColChange={setPromptCol}
+            onResponseColChange={setResponseCol}
+            onSystemColChange={setSystemCol}
+            onConfirmImport={() => void handleConfirmImport()}
+            onCancel={() => onClose(mode === "create" ? activeProject || undefined : undefined)}
+          />
+        );
       case "done":
-        return renderDoneStep();
+        return (
+          <DoneStepCard
+            mode={mode}
+            simpleMode={simpleMode}
+            trimmedDisplay={trimmedDisplay}
+            activeProject={activeProject}
+            importResult={importResult}
+            onFinish={() => onClose(activeProject || undefined)}
+          />
+        );
       default:
         return assertNever(step);
     }
