@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError, EXIT_CODE_LEAK, type Job, type ProjectDetail, type Spec } from "../lib/api";
+import { AppActiveView, type AppActiveViewProps } from "./AppActiveView";
 import {
   applyDeepLinkSideEffects,
   filterJobs,
@@ -544,5 +545,110 @@ describe("JobCards", () => {
     expect(screen.getByRole("button", { name: "确认停止" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "取消" })).toBeDisabled();
     expect(screen.getByRole("cell")).toHaveAttribute("colspan", "7");
+  });
+});
+
+describe("AppActiveView lazy routes", () => {
+  function makeActiveViewProps(overrides: Partial<AppActiveViewProps>): AppActiveViewProps {
+    return {
+      view: "settings",
+      token: "tok-test",
+      isSimple: true,
+      authRequired: false,
+      projects: [],
+      selected: null,
+      summary: null,
+      targets: [],
+      jobs: [],
+      runningJobsCount: 0,
+      error: null,
+      notice: null,
+      devToolsOpen: false,
+      synthWizardOpen: false,
+      publicHubOpen: false,
+      recommendDetailsOpen: false,
+      workspaceProps: null,
+      onNavigate: vi.fn(),
+      onToggleDevTools: vi.fn(),
+      onToggleSynthWizard: vi.fn(),
+      onTogglePublicHub: vi.fn(),
+      onToggleRecommendDetails: vi.fn(),
+      onNewProject: vi.fn(),
+      onTutorialCreated: vi.fn(),
+      onSelectProject: vi.fn(),
+      onRefresh: vi.fn(),
+      onNavigateDeepLink: vi.fn(),
+      onChatProjectsChanged: vi.fn(),
+      onAuthStatus401: vi.fn(),
+      onChildAuthError: vi.fn(),
+      onUpdateToken: vi.fn(),
+      onOpenLog: vi.fn(),
+      onPlaygroundStatusChange: vi.fn(),
+      onDismissError: vi.fn(),
+      ...overrides,
+    };
+  }
+
+  it("resolves lazy settings and doctor views via Suspense while preserving close and 401 callbacks", async () => {
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/doctor")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ title: "Unauthorized", detail: "bad token" }), {
+            status: 401,
+            headers: { "Content-Type": "application/problem+json" },
+          }),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            chat_llm: { provider: "", base_url: "", model: "", has_api_key: false, source: "none" },
+            distill_teacher: {
+              provider: "",
+              base_url: "",
+              model: "",
+              has_api_key: false,
+              source: "none",
+            },
+            eval_judge: {
+              provider: "",
+              base_url: "",
+              model: "",
+              has_api_key: false,
+              source: "none",
+            },
+            hub: {
+              hf_mirror: "",
+              modelscope_domain: "",
+              has_hf_token: false,
+              has_modelscope_token: false,
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const onNavigate = vi.fn();
+    const onAuthStatus401 = vi.fn();
+    const { rerender } = render(
+      <AppActiveView {...makeActiveViewProps({ view: "settings", onNavigate, onAuthStatus401 })} />,
+    );
+
+    expect(await screen.findByText("设置中心")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(onNavigate).toHaveBeenCalledWith("home");
+
+    rerender(
+      <AppActiveView {...makeActiveViewProps({ view: "doctor", onNavigate, onAuthStatus401 })} />,
+    );
+    expect(await screen.findByText("环境体检")).toBeInTheDocument();
+    await vi.waitFor(() => {
+      expect(onAuthStatus401).toHaveBeenCalledTimes(1);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "返回" }));
+    expect(onNavigate).toHaveBeenCalledTimes(2);
   });
 });

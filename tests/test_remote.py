@@ -4843,4 +4843,145 @@ def test_record_managed_venv_python_uses_blocking_lock_and_prevents_lost_updates
     assert outside_lock.read_text(encoding="utf-8") == "KEEP"
 
 
+def test_unsloth_trl_managed_venv_pins_probe_bootstrap_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.adapters import unsloth_trl
+    from ftflow.deploy import _remote_venv
+
+    # Strictly align pins with unsloth_trl.TRAIN_REQUIREMENTS (minus torch, plus modelscope).
+    expected = {
+        req.split(";", 1)[0].strip()
+        for req in unsloth_trl.TRAIN_REQUIREMENTS
+        if not req.startswith("torch==")
+    } | {"modelscope==1.40.2"}
+    assert set(_remote_venv.UNSLOTH_TRL_MANAGED_VENV_PACKAGES) == expected
+
+    # mlx and unknown engines fail closed.
+    mlx_plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv", needs_venv_bootstrap=True, training_backend="mlx"
+    )
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "python": "python3"}
+    with pytest.raises(FtwError) as mlx_err:
+        remote.ensure_remote_managed_venv(target, mlx_plan, disk_free_gb=20)
+    assert mlx_err.value.code == remote.EXIT_ENV_PRECHECK
+
+    unknown_plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv", needs_venv_bootstrap=True, training_backend="bogus_engine"
+    )
+    with pytest.raises(FtwError) as unk_err:
+        remote.ensure_remote_managed_venv(target, unknown_plan, disk_free_gb=20)
+    assert unk_err.value.code == EXIT_CONFIG
+
+    for bad_name in ("../venv", "VENV", "a/b", "", "a" * 33):
+        with pytest.raises(FtwError) as name_err:
+            _remote_venv._validate_venv_name(bad_name)
+        assert name_err.value.code == EXIT_CONFIG
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(home))
+    monkeypatch.delenv(_remote_venv.REMOTE_PIP_INDEX_ENV_VAR, raising=False)
+
+    # Probe hit reuses ready venv-unsloth_trl without bootstrapping.
+    seen_reuse: list[str] = []
+
+    def fake_ready(argv: list[str], timeout: int | None = None) -> SimpleNamespace:
+        seen_reuse.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_ready)
+    plan_iso = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        needs_venv_bootstrap=False,
+        reuse_system_torch=False,
+        training_backend="unsloth_trl",
+        cuda_wheel=runtime_plan.select_cuda_wheel("12.8", 8.6),
+    )
+    reused = remote.ensure_remote_managed_venv(target, plan_iso, disk_free_gb=20)
+    assert reused == f"{home}/.ftflow/venv-unsloth_trl/bin/python"
+    assert len(seen_reuse) == 1
+    assert ".ftflow-venv-ready" in seen_reuse[0]
+
+    # Probe miss bootstraps isolated venv-unsloth_trl (both reuse_system_torch=False and True).
+    for reuse_torch in (False, True):
+        calls: list[str] = []
+
+        def fake_miss_then_ok(
+            argv: list[str], timeout: int | None = None, _calls: list[str] = calls
+        ) -> SimpleNamespace:
+            _calls.append(argv[-1])
+            return SimpleNamespace(returncode=1 if len(_calls) == 1 else 0, stdout="", stderr="")
+
+        monkeypatch.setattr("ftflow.deploy.remote._run", fake_miss_then_ok)
+        plan_boot = plan_iso.model_copy(
+            update={"needs_venv_bootstrap": True, "reuse_system_torch": reuse_torch}
+        )
+        out_py = remote.ensure_remote_managed_venv(target, plan_boot, disk_free_gb=20)
+        assert out_py == f"{home}/.ftflow/venv-unsloth_trl/bin/python"
+        assert len(calls) == 2
+        boot_cmd = calls[1]
+        assert "$HOME/.ftflow/venv-unsloth_trl.staging.$$" in boot_cmd
+        assert "$HOME/.ftflow/venv-unsloth_trl.backup.$$" in boot_cmd
+        assert "trl==1.20.0" in boot_cmd
+        assert "unsloth==2026.12.1" in boot_cmd
+        if reuse_torch:
+            assert "--system-site-packages" in boot_cmd
+            assert "torch==2.6.0" not in boot_cmd
+        else:
+            assert "--system-site-packages" not in boot_cmd
+            assert "torch==2.6.0" in boot_cmd
+
+
+def test_record_managed_venv_python_engine_scoped_and_nofollow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os as _os
+
+    from ftflow.deploy import _remote_venv
+
+    ws = tmp_path / "ws"
+    state_dir = ws / "state"
+    state_dir.mkdir(parents=True)
+    remotes_path = state_dir / "remotes.json"
+    remotes_path.write_text(
+        json.dumps(
+            {
+                "gpu": {
+                    "host": "10.0.0.1",
+                    "user": "root",
+                    "port": 22,
+                    "managed_venv_python": "/root/.ftflow/venv/bin/python",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    remotes_path.chmod(0o600)
+
+    seen_flags: list[int] = []
+    real_open = _os.open
+
+    def spy_open(path: object, flags: int, mode: int = 0o777) -> int:
+        seen_flags.append(flags)
+        return real_open(path, flags, mode)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_remote_venv.os, "open", spy_open)
+    py_unsloth = "/root/.ftflow/venv-unsloth_trl/bin/python"
+    _remote_venv.record_managed_venv_python(ws, "gpu", py_unsloth, engine="unsloth_trl")
+    expected_nofollow = getattr(_os, "O_NOFOLLOW", 0)
+    assert seen_flags and (seen_flags[0] & expected_nofollow) == expected_nofollow
+
+    data = json.loads(remotes_path.read_text(encoding="utf-8"))
+    assert data["gpu"]["managed_venv_python"] == "/root/.ftflow/venv/bin/python"
+    assert data["gpu"]["managed_venv_pythons"] == {"unsloth_trl": py_unsloth}
+    assert (remotes_path.stat().st_mode & 0o777) == 0o600
+
+    # Preserves existing dict entries and stays idempotent.
+    mtime_before = remotes_path.stat().st_mtime_ns
+    _remote_venv.record_managed_venv_python(ws, "gpu", py_unsloth, engine="unsloth_trl")
+    assert remotes_path.stat().st_mtime_ns == mtime_before
+
+
+
 

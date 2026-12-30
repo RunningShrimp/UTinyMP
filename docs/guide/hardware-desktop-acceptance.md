@@ -24,9 +24,10 @@ uv run python scripts/acceptance_preflight.py --strict
 
 ## 1. `m3_cloud_gpu` — M3-A/B/C 真实云卡 GPU 端到端闭环
 
-- **目标环境**：Linux + NVIDIA 云卡（AutoDL 与 Runpod 各至少 1 台）。
-- **前置条件**：`ssh`、`ssh-keygen`、`ftflow` CLI；远端可访问 GPU（`managed_venv` 或 Docker `--gpus`）。
+- **目标环境**：Linux + NVIDIA 云卡（CompShare RTX 3080 Ti `managed_venv` 已于 2026-12-30 实测通过；AutoDL 与 Runpod 各至少 1 台及 Docker `--gpus` 容器路径仍待实测）。
+- **前置条件**：`ssh`、`ssh-keygen`、`ftflow` CLI；远端可访问 GPU（`managed_venv` 或 Docker `--gpus`）；可选 `compshare` CLI 及 `COMPSHARE_PUBLIC_KEY` / `COMPSHARE_PRIVATE_KEY`（`scripts/acceptance_preflight.py` 仅做存在性布尔探测，不读取值）。
 - **参考手册**：[remote-gpu-setup.md](remote-gpu-setup.md)、[gates.md](gates.md)。
+- **已验证摘要（2026-12-30，脱敏）**：CompShare RTX 3080 Ti `managed_venv` 全链路 M3-A/B/C 通过（`peak 1802 MiB`、`loss 1.7186→0.9918`、eval `ΔF1 +0.4286`、`merged` 导出与清理、Playground `/health`+chat+stop，临时实例已删除）。
 - **执行命令**：
   ```bash
   uv run ftflow target add <alias> --host <host> --user <user> --port <port>
@@ -36,7 +37,7 @@ uv run python scripts/acceptance_preflight.py --strict
   uv run ftflow model export <project> --format merged
   ```
 - **通过判据**：上述命令退出码为 `0`；远端遥测 `/jobs/{id}/telemetry` 增量更新；产物 `cmd.json`、`export_manifest.json` 落盘且无密钥泄露。
-- **毕业进 §1.1 所需证据**：AutoDL 与 Runpod 两端实测日志（标注 CUDA 版本 `cu118/121/124` 与容器/venv 模式）、远端导出与试聊摘要。
+- **毕业进 §1.1 所需证据**：AutoDL、Runpod 与 Docker `--gpus`（标注 CUDA 版本 `cu118/121/124` 与容器/venv 模式）实测日志、远端导出与试聊摘要。
 
 ## 2. `m4a_xplat_external` — M4-A 跨平台与外部集成真机核验
 

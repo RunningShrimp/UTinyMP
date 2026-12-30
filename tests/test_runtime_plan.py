@@ -614,3 +614,39 @@ def test_plan_managed_venv_reuse_system_torch(
     assert plan.reuse_system_torch is expected
     assert any("site-packages" in reason for reason in plan.reasons) is expected
 
+
+def test_plan_training_backend_propagates_across_modes() -> None:
+    assert PlanOptions().training_backend is None
+    default_plan = decide_execution_plan(_linux_env(podman_working=True))
+    assert default_plan.training_backend is None
+
+    marker = "custom_backend_id"
+    container_plan = decide_execution_plan(
+        _linux_env(podman_working=True),
+        PlanOptions(preferred_engine="podman", training_backend=marker),
+    )
+    assert container_plan.mode == "container"
+    assert container_plan.training_backend == marker
+
+    venv_plan = decide_execution_plan(
+        _linux_env(in_container_instance=True),
+        PlanOptions(training_backend=marker),
+    )
+    assert venv_plan.mode == "managed_venv"
+    assert venv_plan.training_backend == marker
+
+    host_explicit = decide_execution_plan(
+        _linux_env(podman_working=True),
+        PlanOptions(requested_mode="host", training_backend=marker),
+    )
+    assert host_explicit.mode == "host"
+    assert host_explicit.training_backend == marker
+
+    mps_host = decide_execution_plan(
+        _linux_env(os_name="Darwin", accelerator="mps", cuda_max_version=None),
+        PlanOptions(training_backend=marker),
+    )
+    assert mps_host.mode == "host"
+    assert mps_host.training_backend == marker
+
+

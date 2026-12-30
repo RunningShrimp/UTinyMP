@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { AppActiveView } from "./app/AppActiveView";
 import {
   JOB_POLL_INTERVAL_MS,
@@ -22,11 +22,7 @@ import {
 } from "./app/appHelpers";
 import { buildWorkspaceProps, useAppWorkspaceActions } from "./app/useAppWorkspaceActions";
 import { DesktopShellControls } from "./components/DesktopShellControls";
-import { NewProjectModal } from "./components/NewProjectModal";
-import {
-  ProjectManageModal,
-  type ProjectManageTab,
-} from "./components/ProjectManageModal";
+import type { ProjectManageTab } from "./components/ProjectManageModal";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar, type ActiveView, type UiMode } from "./components/TopBar";
 import {
@@ -57,6 +53,14 @@ import {
 } from "./lib/desktopBridge";
 import { nextTheme, resolveTheme, type ThemeMode } from "./lib/domain_ui";
 import { validateDeepLink, type DeepLinkSpec } from "./lib/validation";
+
+const NewProjectModal = lazy(() =>
+  import("./components/NewProjectModal").then((m) => ({ default: m.NewProjectModal })),
+);
+const ProjectManageModal = lazy(() =>
+  import("./components/ProjectManageModal").then((m) => ({ default: m.ProjectManageModal })),
+);
+const LAZY_FALLBACK = <div className="muted">加载模块中…</div>;
 
 export function App() {
   const [token, setToken] = useState(() =>
@@ -715,25 +719,29 @@ export function App() {
       </div>
 
       {projectModal.open ? (
-        <NewProjectModal
-          mode={projectModal.mode}
-          token={token}
-          projectName={projectModal.mode === "upload" ? projectModal.projectName : undefined}
-          simpleMode={isSimple}
-          onProjectCreated={handleProjectCreated}
-          onDataImported={handleDataImported}
-          onClose={handleModalClose}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <NewProjectModal
+            mode={projectModal.mode}
+            token={token}
+            projectName={projectModal.mode === "upload" ? projectModal.projectName : undefined}
+            simpleMode={isSimple}
+            onProjectCreated={handleProjectCreated}
+            onDataImported={handleDataImported}
+            onClose={handleModalClose}
+          />
+        </Suspense>
       ) : null}
 
       {manageModal.open ? (
-        <ProjectManageModal
-          token={token}
-          project={manageModal.project}
-          initialTab={manageModal.initialTab}
-          onChanged={handleProjectManaged}
-          onClose={() => setManageModal({ open: false })}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <ProjectManageModal
+            token={token}
+            project={manageModal.project}
+            initialTab={manageModal.initialTab}
+            onChanged={handleProjectManaged}
+            onClose={() => setManageModal({ open: false })}
+          />
+        </Suspense>
       ) : null}
     </>
   );

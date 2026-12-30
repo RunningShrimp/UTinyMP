@@ -1240,3 +1240,78 @@ def test_dispatch_managed_venv_records_python_path(
 
     remotes_data = json.loads((workspace / "state" / "remotes.json").read_text(encoding="utf-8"))
     assert remotes_data["cloud"]["managed_venv_python"] == "/root/.ftflow/venv/bin/python"
+
+
+def test_dispatch_unsloth_trl_backend_env_and_engine_record(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from ftflow.core import runner, runtime_plan
+    from ftflow.deploy import _remote_venv
+
+    proj_yaml = project / "project.yaml"
+    proj_yaml.write_text(
+        proj_yaml.read_text(encoding="utf-8").replace(
+            "backend: llamafactory", "backend: unsloth_trl"
+        ),
+        encoding="utf-8",
+    )
+    opts = dispatch.plan_options_for_project(project)
+    assert opts.training_backend == "unsloth_trl"
+
+    settings = runner.RuntimeSettings(mode="auto", model_source="modelscope")
+    unsloth_plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        training_backend="unsloth_trl",
+        needs_venv_bootstrap=False,
+    )
+    unsloth_py = "/root/.ftflow/venv-unsloth_trl/bin/python"
+    env = dispatch._non_container_env(settings, unsloth_plan, venv_python=unsloth_py)
+    assert env["FTFLOW_UNSLOTH_PYTHON"] == unsloth_py
+    assert env["USE_MODELSCOPE_HUB"] == "1"
+
+    default_plan = unsloth_plan.model_copy(update={"training_backend": "llamafactory"})
+    assert "FTFLOW_UNSLOTH_PYTHON" not in dispatch._non_container_env(
+        settings, default_plan, venv_python=unsloth_py
+    )
+
+    remote.add_remote(workspace, "cloud", "10.0.0.5", user="root", port=22)
+    fake = FakeRemote()
+    fake.env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="RTX 3080 Ti",
+        gpu_count=1,
+        in_container_instance=True,
+        podman_available=False,
+        podman_working=False,
+        docker_available=False,
+        docker_working=False,
+        managed_venv_exists=True,
+        managed_venv_python="/root/.ftflow/venv/bin/python",
+        disk_free_gb=50,
+        source="remote",
+    )
+    _patch(monkeypatch, fake)
+    monkeypatch.setattr(remote, "ensure_remote_managed_venv", lambda *a, **kw: unsloth_py)
+    recorded: list[tuple[str, str, str | None]] = []
+    real_record = _remote_venv.record_managed_venv_python
+
+    def spy_record(
+        root: Path, alias: str, python_path: str, *, engine: str | None = None
+    ) -> None:
+        recorded.append((alias, python_path, engine))
+        real_record(root, alias, python_path, engine=engine)
+
+    monkeypatch.setattr(_remote_venv, "record_managed_venv_python", spy_record)
+
+    dispatch.dispatch_train(workspace, project, "demo", "cloud")
+
+    assert recorded == [("cloud", unsloth_py, "unsloth_trl")]
+    assert fake.specs[0]["env"]["FTFLOW_UNSLOTH_PYTHON"] == unsloth_py
+    remotes_data = json.loads((workspace / "state" / "remotes.json").read_text(encoding="utf-8"))
+    assert remotes_data["cloud"]["managed_venv_pythons"] == {"unsloth_trl": unsloth_py}
+
