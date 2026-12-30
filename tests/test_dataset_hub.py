@@ -567,6 +567,7 @@ def test_hf_download_parquet_only_pagination_and_bounds(
     assert res["rows"] == 120
     assert res["truncated"] is True
     assert seen_lengths == ["100", "100"]
+    assert res["primary_file"] == "default_train.jsonl"
     out_file = dest / res["primary_file"]
     assert len(out_file.read_text(encoding="utf-8").splitlines()) == 120
 

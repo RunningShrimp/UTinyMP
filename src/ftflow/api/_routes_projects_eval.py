@@ -656,7 +656,11 @@ def _register_eval_endpoints(router: APIRouter, root: Path) -> None:
         except BaseException:
             jobs.idempotency_release(root, scope, key)
             raise
-        jobs.idempotency_bind(root, scope, key, json.dumps(compact, ensure_ascii=False))
+        try:
+            jobs.idempotency_bind(root, scope, key, json.dumps(compact, ensure_ascii=False))
+        except BaseException:
+            jobs.idempotency_release(root, scope, key)
+            raise
         return _judge_response(root, request, compact, replayed=False, report=report)
 
 
