@@ -183,9 +183,9 @@ def compute_job_health(root: Path, name: str, job_row: Mapping[str, Any]) -> dic
     tail_text = ""
     if raw_log and not Path(raw_log).is_absolute():
         try:
-            lifecycle.assert_no_symlink_chain(root / raw_log, root)
-            tail_text, _ = logs.read_tail_text(root / raw_log)
-        except FtwError:
+            log_path = _resolve_allowed_log(root, raw_log, name)
+            tail_text, _ = logs.read_tail_text(log_path)
+        except (HTTPException, FtwError, OSError):
             tail_text = ""
     points = llamafactory.parse_metric_rows_text(tail_text) if tail_text else []
     project_root = root / "projects" / name

@@ -70,7 +70,14 @@ export function BriefCardActions({
           value={reviseText}
           onChange={(event) => setReviseText(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && reviseText.trim()) context.onRevise(reviseText);
+            if (
+              event.key === "Enter" &&
+              !event.nativeEvent.isComposing &&
+              context.decisionBusy === null &&
+              reviseText.trim()
+            ) {
+              context.onRevise(reviseText);
+            }
           }}
         />
         <button
