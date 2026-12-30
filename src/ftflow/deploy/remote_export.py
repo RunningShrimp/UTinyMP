@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shlex
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -167,6 +168,7 @@ class _RemoteExportPlan:
     recipe: dict[str, Any]
     commands: list[str]
     cli: str
+    model_source: str = "modelscope"
 
 
 def _now_iso() -> str:
@@ -331,6 +333,7 @@ def _build_remote_plan(
         recipe=recipe,
         commands=commands,
         cli=cli,
+        model_source=str(project.model.source or "").strip() or "modelscope",
     )
 
 
@@ -407,10 +410,19 @@ def _stage_remote_export_inputs(
     return run_dir, tuple(extra_list), modelfile_rel
 
 
+def _export_python_bin(target: Mapping[str, Any]) -> str:
+    """优先使用已引导就绪的 managed_venv Python，回退目标登记解释器。"""
+    return (
+        str(target.get("managed_venv_python") or "").strip()
+        or str(target.get("python") or "").strip()
+        or "python3"
+    )
+
+
 def _build_remote_command(
     plan: _RemoteExportPlan, run_rel: str, modelfile_rel: str
 ) -> list[str]:
-    python_bin = str(plan.target.get("python") or "python3")
+    python_bin = _export_python_bin(plan.target)
     return [
         python_bin,
         "-c",
@@ -431,8 +443,14 @@ def _build_remote_command(
 def _build_remote_job_spec(
     plan: _RemoteExportPlan, job_id: str, command: list[str]
 ) -> dict[str, Any]:
-    python_bin = str(plan.target.get("python") or "python3")
-    env: dict[str, str] = {"PYTHONUNBUFFERED": "1"}
+    python_bin = _export_python_bin(plan.target)
+    env: dict[str, str] = {
+        "PYTHONUNBUFFERED": "1",
+        "WANDB_DISABLED": "true",
+        "TOKENIZERS_PARALLELISM": "false",
+    }
+    if plan.model_source == "modelscope":
+        env["USE_MODELSCOPE_HUB"] = "1"
     if "/" in python_bin or os.sep in python_bin:
         env["PATH_PREFIX"] = PurePosixPath(python_bin).parent.as_posix()
     return {

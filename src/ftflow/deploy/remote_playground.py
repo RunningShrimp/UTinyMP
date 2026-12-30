@@ -29,6 +29,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import yaml
+
 from ftflow.core import fs, jobs, paths, runner
 from ftflow.core.errors import EXIT_CONFIG, EXIT_REMOTE_UNREACHABLE, FtwError
 from ftflow.deploy import _remote_ssh as _ssh
@@ -100,6 +102,7 @@ class _LaunchContext:
     remote_port: int
     adapter_path: str | None
     idle_timeout_s: int
+    model_source: str = "modelscope"
 
 
 def _now_iso() -> str:
@@ -354,6 +357,22 @@ def _validate_options(opts: RemotePlaygroundOptions) -> tuple[str, str | None, i
     return alias, adapter, opts.idle_timeout_s
 
 
+def _project_model_source(proj_dir: Path) -> str:
+    """安全读取 project.yaml 的 model.source，缺失/空白/不可读回退 modelscope。"""
+    spec_path = proj_dir / "project.yaml"
+    try:
+        paths.assert_no_symlink_chain(spec_path, proj_dir)
+        if not spec_path.is_file():
+            return "modelscope"
+        raw = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    except (FtwError, OSError, yaml.YAMLError):
+        return "modelscope"
+    model = raw.get("model") if isinstance(raw, dict) else None
+    if not isinstance(model, dict):
+        return "modelscope"
+    return str(model.get("source") or "").strip() or "modelscope"
+
+
 def _build_remote_spec(
     job_id: str, python_path: str, remote_port: int, ctx: _LaunchContext
 ) -> dict[str, Any]:
@@ -369,12 +388,18 @@ def _build_remote_spec(
     ]
     if ctx.adapter_path:
         serve_argv.extend(["--adapter", ctx.adapter_path])
+    env: dict[str, str] = {"PYTHONUNBUFFERED": "1"}
+    if "/" in python_path or os.sep in python_path:
+        env["PATH_PREFIX"] = PurePosixPath(python_path).parent.as_posix()
+    if ctx.model_source == "modelscope":
+        env["USE_MODELSCOPE_HUB"] = "1"
     return {
         "id": job_id,
         "kind": "serve",
         "workdir": remote.remote_run_dir_sftp(job_id),
         "command": serve_argv,
         "exclusive_gpu": True,
+        "env": env,
     }
 
 
@@ -469,6 +494,26 @@ def _dispatch_remote_serve(
         raise
 
 
+def _resolve_target_and_ports(
+    root: Path, alias: str, opts: RemotePlaygroundOptions, hooks: _ResolvedHooks
+) -> tuple[dict[str, Any], str, int, int]:
+    target = hooks.get_remote_fn(root, alias)
+    if hooks.ensure_host_key_fn is not None:
+        hooks.ensure_host_key_fn(target, accept_new=False)
+    else:
+        remote.ensure_host_key(root, alias, accept_new=False)
+    python_path = (
+        str(target.get("managed_venv_python") or "").strip()
+        or str(target.get("python") or "").strip()
+        or "python3"
+    )
+    local_port = opts.local_port or _pick_local_free_port()
+    remote_port = opts.remote_port or validate_port(
+        hooks.free_port_fn(target, python_path), label="remote_port"
+    )
+    return target, python_path, local_port, remote_port
+
+
 def start_remote_playground(
     root: Path,
     name: str,
@@ -480,30 +525,23 @@ def start_remote_playground(
     """同步工程并在远端 GPU 独占启动 ``serve/app.py``，再拉起本机 SSH 端口转发隧道。"""
     alias, adapter_path, idle_timeout_s = _validate_options(opts)
     h = _resolve_hooks(hooks)
-    target = h.get_remote_fn(root, alias)
-    if h.ensure_host_key_fn is not None:
-        h.ensure_host_key_fn(target, accept_new=False)
-    else:
-        remote.ensure_host_key(root, alias, accept_new=False)
-    python_path = str(target.get("python") or "python3")
-    local_port = opts.local_port or _pick_local_free_port()
-    remote_port = opts.remote_port or validate_port(
-        h.free_port_fn(target, python_path), label="remote_port"
-    )
+    target, python_path, local_port, remote_port = _resolve_target_and_ports(root, alias, opts, h)
+    model_source = _project_model_source(proj_dir)
     # 先校验并构造隧道参数，确保参数非法时不向远端派发 GPU 任务。
     tunnel_argv = build_tunnel_argv(
         target, local_port, remote_port, known_hosts_fn=h.known_hosts_fn
     )
     job_id = jobs.next_id()
     draft_ctx = _LaunchContext(
-        target, alias, job_id, job_id, local_port, remote_port, adapter_path, idle_timeout_s
+        target, alias, job_id, job_id, local_port, remote_port,
+        adapter_path, idle_timeout_s, model_source=model_source,
     )
     remote_job_id = _dispatch_remote_serve(proj_dir, draft_ctx, python_path, h)
     proc: Any = None
     try:
         ctx = _LaunchContext(
-            target, alias, job_id, remote_job_id,
-            local_port, remote_port, adapter_path, idle_timeout_s,
+            target, alias, job_id, remote_job_id, local_port, remote_port,
+            adapter_path, idle_timeout_s, model_source=model_source,
         )
         proc = _open_tunnel_raw(tunnel_argv, h)
         return _persist_local_session(root, name, ctx, proc)

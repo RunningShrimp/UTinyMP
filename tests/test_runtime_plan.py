@@ -575,3 +575,42 @@ def test_runtime_plan_architectural_constraints() -> None:
                 + (1 if node.args.kwarg else 0)
             )
             assert params <= 5, node.name
+
+
+@pytest.mark.parametrize(
+    ("torch_version", "torch_cuda", "cuda_max", "expected"),
+    [
+        ("2.7.1+cu126", "12.6", "12.8", True),
+        ("2.9.1+cu130", "13.0", "13.2", True),
+        ("2.6.0", "12.4", "12.4", True),
+        ("2.6.0.post1+cu124", "12.4", "12.4", True),
+        ("2.5.0+cu121", "12.1", "12.4", False),
+        ("2.6.0.dev20241001+cu124", "12.4", "12.4", False),
+        ("2.6.0rc1", "12.4", "12.4", False),
+        ("2.6junk", "12.4", "12.4", False),
+        ("2.7.1+cpu", None, "12.8", False),
+        ("3.0.0+cu130", "13.0", "13.2", False),
+        ("2.9.1+cu135", "13.5", "12.4", False),
+        (None, "12.6", "12.8", False),
+        ("garbage", "12.6", "12.8", False),
+    ],
+)
+def test_plan_managed_venv_reuse_system_torch(
+    torch_version: str | None,
+    torch_cuda: str | None,
+    cuda_max: str,
+    expected: bool,
+) -> None:
+    env = _linux_env(
+        in_container_instance=True,
+        engine_cli_present=False,
+        torch_version=torch_version,
+        torch_cuda_version=torch_cuda,
+        cuda_max_version=cuda_max,
+    )
+    plan = decide_execution_plan(env)
+    assert plan.mode == "managed_venv"
+    assert plan.needs_venv_bootstrap is True
+    assert plan.reuse_system_torch is expected
+    assert any("site-packages" in reason for reason in plan.reasons) is expected
+

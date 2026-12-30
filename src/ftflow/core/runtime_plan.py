@@ -26,6 +26,8 @@ from ftflow.core.spec import Strict
 DEFAULT_GPU_IMAGE = "ftflow-train-gpu:0.1"
 DEFAULT_RUNTIME_IMAGE = "ftflow-runtime:0.1"
 MIN_CUDA_VERSION: tuple[int, int] = (11, 8)
+MIN_REUSABLE_TORCH_VERSION: tuple[int, int] = (2, 6)
+MAX_REUSABLE_TORCH_MAJOR = 3
 FLASH_ATTN_MIN_CC = 8.0
 MANAGED_VENV_RELATIVE_PYTHON = ".ftflow/venv/bin/python"
 ENV_PROBE_TIMEOUT_S = 5
@@ -35,6 +37,9 @@ DOCKERENV_PATH = Path("/.dockerenv")
 CONTAINERENV_PATH = Path("/run/.containerenv")
 
 _CUDA_VERSION_RE = re.compile(r"(\d+)\.(\d+)(?:\.\d+)?", re.ASCII)
+_TORCH_VERSION_RE = re.compile(
+    r"(\d+)\.(\d+)(?:\.\d+)?(?:\.post\d+)?(?:\+[A-Za-z0-9.]+)?", re.ASCII
+)
 _TORCH_PROBE_CODE = (
     "import json, torch;"
     "print(json.dumps({'version': getattr(torch, '__version__', None),"
@@ -103,6 +108,7 @@ class ExecutionPlan(Strict):
     cuda_wheel: CudaWheelSpec | None = None
     python_executable: str | None = None
     needs_venv_bootstrap: bool = False
+    reuse_system_torch: bool = False
     fallback_used: bool = False
     reasons: list[str] = Field(default_factory=list)
 
@@ -222,6 +228,29 @@ def _container_plan(
     )
 
 
+def _torch_version_reusable(torch_version: str | None) -> bool:
+    """解析 leading major.minor，仅复用 [2.6, 3.0) 的 torch 以满足 bitsandbytes==0.51.0。"""
+    if not isinstance(torch_version, str):
+        return False
+    text = torch_version.strip()
+    if not text:
+        return False
+    match = _TORCH_VERSION_RE.fullmatch(text)
+    if match is None:
+        return False
+    major, minor = int(match.group(1)), int(match.group(2))
+    return MIN_REUSABLE_TORCH_VERSION <= (major, minor) < (MAX_REUSABLE_TORCH_MAJOR, 0)
+
+
+def _can_reuse_system_torch(env: TargetEnvironment, use_gpu: bool, torch_ok: bool) -> bool:
+    return bool(
+        use_gpu
+        and torch_ok
+        and env.python_executable
+        and _torch_version_reusable(env.torch_version)
+    )
+
+
 def _torch_cuda_compatible(
     torch_cuda_version: str | None, cuda_max_version: str | None
 ) -> bool:
@@ -274,12 +303,19 @@ def _managed_venv_plan(
             needs_venv_bootstrap=False,
             reasons=reasons,
         )
+    reuse_system_torch = _can_reuse_system_torch(env, use_gpu, torch_ok)
+    if reuse_system_torch:
+        reasons.append(
+            "检测到预装兼容 CUDA torch（>=2.6），"
+            "引导受管 venv 时复用系统 site-packages 避免重下 PyTorch"
+        )
     reasons.append("未检测到可用受管 venv，需要执行环境引导（bootstrap）")
     return ExecutionPlan(
         mode="managed_venv",
         cuda_wheel=cuda_wheel,
         python_executable=env.managed_venv_python or MANAGED_VENV_RELATIVE_PYTHON,
         needs_venv_bootstrap=True,
+        reuse_system_torch=reuse_system_torch,
         reasons=reasons,
     )
 
