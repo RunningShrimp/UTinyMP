@@ -256,8 +256,11 @@ def _copy_from_cache(
     sha256_fn: Callable[[Path], str],
 ) -> None:
     """命中：整份拷进工程（不引用不软链，G3/G5 不破），按清单核对 sha256。"""
+    if target.is_symlink():
+        raise FtwError(f"缓存写入目标不能是符号链接：{target}", code=EXIT_CONFIG)
     for relative in cached:
         destination = target / relative
+        paths.assert_no_symlink_chain(destination, target)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(cache_dir / relative, destination)
     if spec.sha256:
