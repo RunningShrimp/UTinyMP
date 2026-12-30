@@ -3,11 +3,12 @@
 不做容器模拟：远端就是一台能 ssh 的机器（本机开 Remote Login 也算）。
 所有命令走 ssh 的 BatchMode，绝不交互式要密码；失败即报错，不自动重试。
 
-底层实现拆分在四个无环同级模块（本模块保留全部公开导出与 monkeypatch 目标）：
+底层实现拆分在五个无环同级模块（本模块保留全部公开导出与 monkeypatch 目标）：
 - `_remote_ssh.py`：SSH/SCP 转义与 argv、主机指纹钉死、密钥对、懒加载 PTY 引导
 - `_remote_probe.py`：环境/硬件探测、镜像与容器参数、同步与产物拉回、最小包与单元渲染
 - `_remote_venv.py`：远端托管隔离 venv 校验与原子引导（EXIT/INT/TERM backup-restore trap）
 - `_remote_rpc.py`：HTTP-over-SSH agent RPC、健康探针、查询串校验与启停/切换/回滚原语
+- `_remote_doctor.py`：状态字段/systemctl 清洗、任务 RPC/遥测、硬件执行器与 doctor 体检
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from ftflow.core.errors import (
     EXIT_FINGERPRINT,
     FtwError,
 )
+from ftflow.deploy import _remote_doctor as _doctor
 from ftflow.deploy import _remote_probe as _probe
 from ftflow.deploy import _remote_rpc as _rpc
 from ftflow.deploy import _remote_ssh as _ssh
@@ -184,6 +186,24 @@ def _probe_hooks() -> _probe.ProbeHooks:
         known_hosts_path=_known_hosts_path,
         remote_home=remote_home,
         image_digest=remote_image_digest,
+    )
+
+
+def _doctor_hooks() -> _doctor.RemoteDoctorHooks:
+    """实时读取本模块命名空间，确保 run_ssh/host_key/probe/status/agent_call patch 均生效。"""
+    return _doctor.RemoteDoctorHooks(
+        run_ssh=run_ssh, ensure_host_key=ensure_host_key,
+        probe=probe, status=status, agent_call=agent_call,
+    )
+
+
+def _status_hooks() -> _doctor.RemoteStatusHooks:
+    return _doctor.RemoteStatusHooks(
+        ensure_host_key=ensure_host_key, get_remote=get_remote, run=_run,
+        ssh_argv=ssh_argv, attach_status_fields=_attach_status_fields,
+        clean_systemctl_state=_clean_systemctl_state, failure_code=_failure_code,
+        failure_hint=_failure_hint, parse_json=_parse_json, health_ok=_health_ok,
+        unit_name=UNIT_NAME, agent_launcher=AGENT_LAUNCHER,
     )
 
 
@@ -898,85 +918,19 @@ def _save_deploy(root: Path, alias: str, info: _DeployState) -> None:
 
 
 def _wait_ready(target: dict[str, Any], python_path: str, attempts: int = 40) -> dict[str, Any]:
-    """轮询 --status，再打一次 /health；两个都过才算 ready。"""
-    last: dict[str, Any] = {}
-    for _ in range(attempts):
-        completed = _run(ssh_argv(target, f"{AGENT_LAUNCHER} --status"))
-        if completed.returncode == 0:
-            try:
-                last = json.loads(completed.stdout.strip().splitlines()[-1])
-            except (ValueError, IndexError):
-                last = {}
-            if last.get("running") and last.get("port"):
-                if _health_ok(target, python_path, int(last["port"])):
-                    return last
-        time.sleep(0.25)
-    raise FtwError("agent 没有就绪", code=EXIT_REMOTE_UNREACHABLE,
-                   hint=f"看远端 agent.log；最后一次状态：{json.dumps(last, ensure_ascii=False)}")
+    return _doctor.remote_wait_ready(target, python_path, attempts, hooks=_status_hooks())
 
 
 def _attach_status_fields(payload: dict[str, Any]) -> dict[str, Any]:
-    """在 status() 三条返回路径统一补齐 local_build / drift / running_jobs。"""
-    current_build = local_build()
-    running = bool(payload.get("running"))
-    payload["local_build"] = current_build
-    payload["drift"] = bool(running and payload.get("build") != current_build)
-    payload["running_jobs"] = int(payload.get("running_jobs") or 0) if running else 0
-    return payload
+    return _doctor._attach_status_fields(payload, local_build_fn=local_build)
 
 
 def _clean_systemctl_state(active: subprocess.CompletedProcess[str]) -> str:
-    """清洗 systemctl --user is-active 输出，过滤 setlocale/LC_ALL 噪声。"""
-    out = (active.stdout or "").strip()
-    if out:
-        return out
-    lines = [
-        line.strip()
-        for line in (active.stderr or "").splitlines()
-        if line.strip()
-        and "setlocale:" not in line
-        and "LC_ALL: cannot change locale" not in line
-    ]
-    return lines[-1] if lines else "inactive"
+    return _doctor._clean_systemctl_state(active)
 
 
 def status(root: Path, alias: str) -> dict[str, Any]:
-    """远端 agent 的运行状态；连不上时按 PRD 退 13，不假装「没在跑」。"""
-    ensure_host_key(root, alias, accept_new=False)
-    target = get_remote(root, alias)
-    # 单元归谁管要问 systemd 本人：登记里可能压根没写 unit，
-    # 照登记判断会把 systemd 管的 agent 误当成 nohup 杀掉再降级。
-    active = _run(ssh_argv(target, f"systemctl --user is-active {UNIT_NAME}"))
-    raw_state = (active.stdout or "").strip()
-    systemd_managed = raw_state == "active"
-    if target.get("unit") == "systemd" and not systemd_managed:
-        return _attach_status_fields(
-            {
-                "alias": alias, "running": False, "installed": True, "pid": 0,
-                "port": target.get("agent_port", 0), "version": target.get("version"),
-                "unit": "systemd", "state": _clean_systemctl_state(active),
-            }
-        )
-    completed = _run(ssh_argv(target, f"{AGENT_LAUNCHER} --status"))
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-        message = detail[-1] if detail else f"exit={completed.returncode}"
-        if completed.returncode == 127 or "No such file" in message or "not found" in message:
-            return _attach_status_fields(
-                {
-                    "alias": alias, "running": False, "installed": False, "pid": 0,
-                    "port": 0, "version": None,
-                }
-            )
-        code = _failure_code(message)
-        raise FtwError(f"查询 agent 状态失败：{message}", code=code, hint=_failure_hint(code))
-    payload = _parse_json(completed.stdout, "状态查询")
-    payload["alias"] = alias
-    payload["unit"] = "systemd" if systemd_managed else "nohup"
-    payload["state"] = (
-        raw_state if systemd_managed else ("running" if payload.get("running") else "stopped")
-    )
-    return _attach_status_fields(payload)
+    return _doctor.remote_status(root, alias, hooks=_status_hooks())
 
 
 # ---------------------------------------------------------------------------
@@ -985,65 +939,33 @@ def status(root: Path, alias: str) -> dict[str, Any]:
 
 
 def dispatch_job(target: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
-    """派一个任务给远端 agent；进程在远端起，平台不持有它。"""
-    return agent_call(target, "POST", "/jobs", spec)
+    return _doctor.dispatch_job(target, spec, agent_call_fn=agent_call)
 
 
 def job_status(target: dict[str, Any], job_id: str) -> dict[str, Any]:
-    return agent_call(target, "GET", f"/jobs/{job_id}")
+    return _doctor.job_status(target, job_id, agent_call_fn=agent_call)
 
 
 def job_log(target: dict[str, Any], job_id: str, tail: int = 200_000) -> str:
-    return str(agent_call(target, "GET", f"/jobs/{job_id}/log?tail={tail}").get("log") or "")
+    return _doctor.job_log(target, job_id, tail, agent_call_fn=agent_call)
 
 
 def job_telemetry(
-    target: dict[str, Any],
-    job_id: str,
-    *,
-    log_offset: int = 0,
-    vram_offset: int = 0,
-    max_bytes: int = LOG_TAIL_LIMIT,
+    target: dict[str, Any], job_id: str, *, log_offset: int = 0,
+    vram_offset: int = 0, max_bytes: int = LOG_TAIL_LIMIT,
 ) -> dict[str, Any]:
-    """按字节偏移增量拉取远端任务状态、日志与显存采样。"""
-    if not JOB_ID_RE.fullmatch(job_id) or job_id in {".", ".."}:
-        raise FtwError(
-            f"任务 id 非法：{job_id}",
-            code=EXIT_CONFIG,
-            hint="任务 id 由平台生成，不接受外部拼接",
-        )
-    if (
-        not _is_plain_int(log_offset)
-        or not _is_plain_int(vram_offset)
-        or log_offset < 0
-        or vram_offset < 0
-    ):
-        raise FtwError(
-            "遥测偏移量必须为非负整数",
-            code=EXIT_CONFIG,
-            hint="log_offset 与 vram_offset 必须 >= 0",
-        )
-    if not _is_plain_int(max_bytes):
-        raise FtwError(
-            "max_bytes 必须为整数",
-            code=EXIT_CONFIG,
-            hint="max_bytes 必须为整数",
-        )
-    clamped_max = max(1, min(max_bytes, LOG_TAIL_LIMIT))
-    path = (
-        f"/jobs/{job_id}/telemetry"
-        f"?log_offset={log_offset}&vram_offset={vram_offset}&max_bytes={clamped_max}"
+    return _doctor.job_telemetry(
+        target, job_id, log_offset=log_offset, vram_offset=vram_offset,
+        max_bytes=max_bytes, agent_call_fn=agent_call,
     )
-    return agent_call(target, "GET", path)
 
 
 def job_manifest(target: dict[str, Any], job_id: str) -> list[dict[str, Any]]:
-    files = agent_call(target, "GET", f"/jobs/{job_id}/manifest").get("files")
-    return list(files) if isinstance(files, list) else []
+    return _doctor.job_manifest(target, job_id, agent_call_fn=agent_call)
 
 
 def stop_remote_job(target: dict[str, Any], job_id: str) -> dict[str, Any]:
-    return agent_call(target, "POST", f"/jobs/{job_id}/stop")
+    return _doctor.stop_remote_job(target, job_id, agent_call_fn=agent_call)
 
 
 # ---------------------------------------------------------------------------
@@ -1052,119 +974,23 @@ def stop_remote_job(target: dict[str, Any], job_id: str) -> dict[str, Any]:
 
 
 def _hardware_remote_runner(root: Path, alias: str, script: str) -> str:
-    """供 core.hardware 使用的远端探测执行器：经公共 run_ssh 通道执行。"""
-    completed = run_ssh(root, alias, script)
-    if completed.returncode != 0:
-        detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-        message = detail[-1] if detail else f"exit={completed.returncode}"
-        raise FtwError(
-            f"远端硬件探测失败：{alias}：{message}",
-            code=EXIT_REMOTE_UNREACHABLE,
-            hint="先 ftflow target test <alias> 确认连通",
-        )
-    return completed.stdout
+    return _doctor._hardware_remote_runner(root, alias, script, hooks=_doctor_hooks())
 
 
 def _doctor_host_key_check(root: Path, alias: str) -> tuple[doctor.DoctorCheck, bool]:
-    try:
-        fingerprint = ensure_host_key(root, alias, accept_new=False)
-    except RemoteNotFound:
-        return (
-            doctor.DoctorCheck(
-                "remote_target",
-                False,
-                "error",
-                f"远程目标未登记：{alias}",
-                fix_cmd=f"ftflow target add {alias} --host <host>",
-            ),
-            False,
-        )
-    except FtwError as exc:
-        check_id = "remote_host_key" if exc.code == EXIT_FINGERPRINT else "remote_ssh"
-        fix = (
-            f"ftflow target test {alias} --accept-new-host-key"
-            if exc.code == EXIT_FINGERPRINT
-            else f"ftflow target test {alias}"
-        )
-        return doctor.DoctorCheck(check_id, False, "error", exc.message, fix_cmd=fix), False
-    return (
-        doctor.DoctorCheck(
-            "remote_host_key",
-            True,
-            "info",
-            f"远端 {alias} 主机指纹已钉住（{fingerprint or 'ok'}）",
-        ),
-        True,
-    )
+    return _doctor._doctor_host_key_check(root, alias, hooks=_doctor_hooks())
 
 
 def _doctor_probe_checks(root: Path, alias: str) -> tuple[list[doctor.DoctorCheck], bool]:
-    try:
-        info = probe(root, alias)
-    except FtwError as exc:
-        return (
-            [
-                doctor.DoctorCheck(
-                    "remote_ssh",
-                    False,
-                    "error",
-                    exc.message,
-                    fix_cmd=f"ftflow target test {alias}",
-                )
-            ],
-            False,
-        )
-    ssh_check = doctor.DoctorCheck(
-        "remote_ssh",
-        True,
-        "info",
-        f"SSH 连通：{info['host']}（{info['system']}，{info['python']}）",
-    )
-    if info.get("gpu"):
-        gpu_check = doctor.DoctorCheck(
-            "remote_gpu", True, "info", f"远端 GPU 工具可用：{info['gpu']}"
-        )
-    else:
-        gpu_check = doctor.DoctorCheck(
-            "remote_gpu",
-            False,
-            "warn",
-            f"远端 {alias} 未检测到 nvidia-smi",
-            fix_cmd="检查远端机 NVIDIA 驱动",
-        )
-    return [ssh_check, gpu_check], True
+    return _doctor._doctor_probe_checks(root, alias, hooks=_doctor_hooks())
 
 
 def _doctor_agent_check(root: Path, alias: str) -> doctor.DoctorCheck:
-    fix = f"ftflow target deploy {alias}"
-    try:
-        st = status(root, alias)
-    except FtwError as exc:
-        return doctor.DoctorCheck("remote_agent", False, "warn", exc.message, fix_cmd=fix)
-    if not st.get("installed", True):
-        return doctor.DoctorCheck(
-            "remote_agent", False, "warn", f"远端 {alias} 尚未安装 agent", fix_cmd=fix
-        )
-    if st.get("running"):
-        ver = st.get("version") or "未知"
-        detail = f"远端 agent 运行中（pid={st.get('pid')}, port={st.get('port')}, version={ver}）"
-        return doctor.DoctorCheck("remote_agent", True, "info", detail)
-    return doctor.DoctorCheck(
-        "remote_agent", False, "warn", f"远端 {alias} agent 未运行", fix_cmd=fix
-    )
+    return _doctor._doctor_agent_check(root, alias, hooks=_doctor_hooks())
 
 
 def doctor_remote_checker(root: Path, alias: str) -> list[doctor.DoctorCheck]:
-    """供 core.doctor 使用的远端体检回调：连通、主机指纹、GPU 与 agent 版本。"""
-    host_check, ok = _doctor_host_key_check(root, alias)
-    if not ok:
-        return [host_check]
-    probe_checks, ok = _doctor_probe_checks(root, alias)
-    checks = [host_check, *probe_checks]
-    if not ok:
-        return checks
-    checks.append(_doctor_agent_check(root, alias))
-    return checks
+    return _doctor.doctor_remote_checker(root, alias, hooks=_doctor_hooks())
 
 
 hardware.register_remote_runner(_hardware_remote_runner)
