@@ -822,3 +822,19 @@ def test_import_rebuild_releases_dual_locks_before_phase2(
     )
     assert res["rebuilt"] is True
     assert seen == [1]
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_api_trace_parse_rejects_nan_and_infinity(tmp_path: Path, constant: str) -> None:
+    """POST /data/traces/parse 拒绝 NaN/Infinity/-Infinity 非标准 JSON 常量（422/EXIT_PARSE）。"""
+    root, _proj_dir = _setup_workspace(tmp_path)
+    client = TestClient(create_app(root))
+    raw_body = f'{{"content": "{{}}", "extra": {constant}}}'
+    resp = client.post(
+        "/api/projects/demo/data/traces/parse",
+        content=raw_body.encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    assert resp.status_code == 422
+    assert resp.json()["code"] == EXIT_PARSE
+    assert constant in resp.json()["detail"]

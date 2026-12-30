@@ -25,10 +25,20 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function installTauriInvoke() {
-  const invoke = vi.fn(async () => undefined);
+type InvokeSpyFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+function attachInvokeSpy(spy: InvokeSpyFn): void {
+  const invoke: TauriInternals["invoke"] = async <T,>(
+    cmd: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => (await (args === undefined ? spy(cmd) : spy(cmd, args))) as T;
   (window as MutableDesktopWindow).__TAURI_INTERNALS__ = { invoke };
-  return invoke;
+}
+
+function installTauriInvoke() {
+  const spy = vi.fn<InvokeSpyFn>(async () => undefined);
+  attachInvokeSpy(spy);
+  return spy;
 }
 
 afterEach(() => {
@@ -222,10 +232,10 @@ describe("DesktopShellControls", () => {
 
   it("keeps confirmation modal open with inline error when invokeDesktopSafeQuit returns false and supports retry or cancel", async () => {
     const invoke = vi
-      .fn<() => Promise<void>>()
+      .fn<InvokeSpyFn>()
       .mockRejectedValueOnce(new Error("ipc down"))
       .mockResolvedValueOnce(undefined);
-    (window as MutableDesktopWindow).__TAURI_INTERNALS__ = { invoke };
+    attachInvokeSpy(invoke);
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -276,5 +286,43 @@ describe("DesktopShellControls", () => {
     await waitFor(() => {
       expect(invoke).toHaveBeenCalledWith("desktop_safe_quit");
     });
+  });
+
+  it("opens fail-safe confirmation modal with inline error when direct 0-job quit IPC rejects, and supports retry", async () => {
+    const invoke = vi
+      .fn<InvokeSpyFn>()
+      .mockRejectedValueOnce(new Error("ipc down"))
+      .mockResolvedValueOnce(undefined);
+    attachInvokeSpy(invoke);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          ok: true,
+          version: "0.1.0",
+          active_jobs_count: 0,
+          active_jobs: [],
+          r1_safe_quit: true,
+          r1_notice: "R1 safe",
+        }),
+      ),
+    );
+
+    render(<DesktopShellControls desktopInfo={SAMPLE_INFO} token="desk-tok-1" />);
+    fireEvent.click(screen.getByRole("button", { name: "安全退出" }));
+
+    const dialog = await screen.findByRole("dialog", { name: "确认安全退出桌面控制面" });
+    expect(dialog).toHaveTextContent("当前检测到 0 个后台任务正在运行。");
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "未能触发桌面壳安全退出，请重试或通过系统托盘退出。",
+    );
+    expect(within(dialog).getByRole("button", { name: "取消" })).toBeEnabled();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认安全退出（不中断训练）" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledWith("desktop_safe_quit");
   });
 });

@@ -26,6 +26,16 @@ type MutableDesktopWindow = Window & {
   __TAURI_INTERNALS__?: TauriInternals;
 };
 
+type InvokeSpyFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+
+function attachInvokeSpy(spy: InvokeSpyFn): void {
+  const invoke: TauriInternals["invoke"] = async <T,>(
+    cmd: string,
+    args?: Record<string, unknown>,
+  ): Promise<T> => (await (args === undefined ? spy(cmd) : spy(cmd, args))) as T;
+  (window as MutableDesktopWindow).__TAURI_INTERNALS__ = { invoke };
+}
+
 function clearDesktopGlobals(): void {
   const win = window as MutableDesktopWindow;
   delete win.__FTFLOW_DESKTOP__;
@@ -94,7 +104,9 @@ describe("setApiOrigin / resolveApiUrl", () => {
 
   it("resolves relative /api SSE stream URLs with active desktop origin", async () => {
     setApiOrigin("http://127.0.0.1:18123");
-    const fetchSpy = vi.fn(async () => new Response("", { status: 200 }));
+    const fetchSpy = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+      async () => new Response("", { status: 200 }),
+    );
     vi.stubGlobal("fetch", fetchSpy);
 
     const handle = openSseStream({
@@ -203,7 +215,7 @@ describe("desktopBridge", () => {
   });
 
   it("falls back to Tauri IPC desktop_bootstrap (snake_case) and supports open/quit commands", async () => {
-    const invoke = vi.fn(async (cmd: string) => {
+    const invoke = vi.fn<InvokeSpyFn>(async (cmd: string) => {
       if (cmd === "desktop_bootstrap") {
         return {
           version: "0.1.0",
@@ -216,8 +228,7 @@ describe("desktopBridge", () => {
       if (cmd === "desktop_safe_quit") return { ok: true };
       throw new Error(`Unexpected command: ${cmd}`);
     });
-    const win = window as MutableDesktopWindow;
-    win.__TAURI_INTERNALS__ = { invoke };
+    attachInvokeSpy(invoke);
 
     expect(isDesktopShell()).toBe(true);
     const info = await consumeDesktopBootstrap();
@@ -351,7 +362,7 @@ describe("App desktop bootstrap integration", () => {
       }),
     );
 
-    const invoke = vi.fn(async (cmd: string) => {
+    const invoke = vi.fn<InvokeSpyFn>(async (cmd: string) => {
       if (cmd === "desktop_open_workspace" || cmd === "desktop_safe_quit") return undefined;
       return null;
     });
@@ -367,7 +378,7 @@ describe("App desktop bootstrap integration", () => {
         return "desktop-session-secret";
       },
     };
-    win.__TAURI_INTERNALS__ = { invoke };
+    attachInvokeSpy(invoke);
 
     render(createElement(StrictMode, null, createElement(App)));
 

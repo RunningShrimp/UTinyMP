@@ -120,11 +120,11 @@ describe("ChatActionCards", () => {
           approval_id: "ap-1",
           kind: "deploy",
           status: "pending",
-          summary: "启动训练",
           payload: { action: "train", target: "local" },
+          expires_at: "2026-12-30T00:00:00Z",
+          created_at: "2026-12-29T00:00:00Z",
           decided_at: null,
           decided_by: null,
-          decided_note: null,
         }}
         targets={[
           {

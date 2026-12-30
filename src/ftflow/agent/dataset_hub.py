@@ -6,30 +6,67 @@
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import logging
 import re
-import zipfile
-import zlib
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Protocol
 from urllib.parse import quote, urlencode
-from xml.etree import ElementTree as ET
 
 import httpx
-import openpyxl
-from openpyxl.utils.exceptions import InvalidFileException
 
+from ftflow.agent import _dataset_hub_preview as _preview
+from ftflow.agent._dataset_hub_preview import (
+    _JSON_CONTAINER_KEYS as _JSON_CONTAINER_KEYS,
+)
+from ftflow.agent._dataset_hub_preview import (
+    SUPPORTED_RAW_SUFFIXES as SUPPORTED_RAW_SUFFIXES,
+)
+from ftflow.agent._dataset_hub_preview import (
+    XLSX_PARSE_ERRORS as XLSX_PARSE_ERRORS,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _collect_columns as _collect_columns,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _consume_jsonl_buffer as _consume_jsonl_buffer,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _decompress_gzip_chunk as _decompress_gzip_chunk,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _detect_format as _detect_format,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _GzipStreamState as _GzipStreamState,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _is_supported_raw as _is_supported_raw,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _parse_json_preview as _parse_json_preview,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _parse_jsonl_line as _parse_jsonl_line,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _pick_raw_file as _pick_raw_file,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _PreviewResult as _PreviewResult,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _row_to_dict as _row_to_dict,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _select_split as _select_split,
+)
+from ftflow.agent._dataset_hub_preview import (
+    _sort_by_format as _sort_by_format,
+)
 from ftflow.core import model_pull, models, paths, settings
 from ftflow.core.errors import EXIT_CONFIG, EXIT_SOURCE, FtwError
-from ftflow.core.xlsx_guard import (
-    PREVIEW_XLSX_LIMITS,
-    check_cell_bytes,
-    validate_xlsx_bytes,
-)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -46,36 +83,14 @@ DEFAULT_MAX_BYTES = 2 * 1024**3
 DEFAULT_TIMEOUT_S = 30.0
 CHUNK_BYTES = model_pull.CHUNK_BYTES
 MAX_JSON_BYTES = 4 * 1024 * 1024
-MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+MAX_PREVIEW_BYTES = _preview.MAX_PREVIEW_BYTES
 MAX_ERROR_BYTES = 1024
 MAX_ERROR_DETAIL = model_pull.MAX_ERROR_DETAIL
 PARQUET_PAGE_LENGTH = 100
 MAX_PARQUET_ROWS = 50_000
 MAX_LABEL_CHARS = 80
-HTTP_RATE_LIMIT = 429
-HUB_XLSX_LIMITS = replace(PREVIEW_XLSX_LIMITS, error_code=EXIT_SOURCE)
-XLSX_PARSE_ERRORS = (
-    zipfile.BadZipFile,
-    zipfile.LargeZipFile,
-    InvalidFileException,
-    ET.ParseError,
-    zlib.error,
-    KeyError,
-    ValueError,
-    RuntimeError,
-    EOFError,
-    OSError,
-)
-
-SUPPORTED_RAW_SUFFIXES: tuple[str, ...] = (
-    ".jsonl.gz",
-    ".ndjson.gz",
-    ".jsonl",
-    ".ndjson",
-    ".json",
-    ".csv",
-    ".xlsx",
-)
+HTTP_RATE_LIMIT = _preview.HTTP_RATE_LIMIT
+HUB_XLSX_LIMITS = _preview.HUB_XLSX_LIMITS
 
 # 许可证权威集合（由 agent/search.py 重导出，由 agent/collect.py 直接导入）。
 LICENSE_UNKNOWN = "unknown"
@@ -101,7 +116,6 @@ _LICENSE_ALIASES: dict[str, str] = {
 }
 _SAFE_SLUG_RE = re.compile(r"[^a-z0-9_]+")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
-_JSON_CONTAINER_KEYS: tuple[str, ...] = ("rows", "data", "items", "records")
 
 
 @dataclass(frozen=True)
@@ -168,13 +182,6 @@ class _HubContext:
     token: str = field(repr=False)
     allowed_origins: frozenset[tuple[str, str, int]]
     secret_values: tuple[str, ...] = field(repr=False)
-
-
-@dataclass(frozen=True)
-class _PreviewResult:
-    columns: list[str]
-    rows: list[dict[str, Any]]
-    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -560,264 +567,64 @@ def _write_one_stream(
     return written
 
 
-# --- 格式探测与有界流式预览解析 ------------------------------------------------
+# --- 格式探测与有界流式预览解析（委托 _dataset_hub_preview.py） -------------------
 
 
-def _detect_format(rel_path: str) -> str:
-    lower = rel_path.lower()
-    if lower.endswith((".jsonl.gz", ".ndjson.gz")):
-        return "jsonl.gz"
-    if lower.endswith((".jsonl", ".ndjson")):
-        return "jsonl"
-    if lower.endswith(".json"):
-        return "json"
-    if lower.endswith(".csv"):
-        return "csv"
-    if lower.endswith(".xlsx"):
-        return "xlsx"
-    if lower.endswith(".parquet"):
-        return "parquet"
-    return "unknown"
-
-
-def _is_supported_raw(rel_path: str) -> bool:
-    return rel_path.lower().endswith(SUPPORTED_RAW_SUFFIXES)
-
-
-def _pick_raw_file(files: list[str], split: str | None) -> str | None:
-    supported = [rel for rel in files if _is_supported_raw(rel)]
-    if not supported:
-        return None
-    if split:
-        token = split.lower()
-        matching = [rel for rel in supported if token in Path(rel).name.lower()]
-        if matching:
-            return _sort_by_format(matching)[0]
-    train = [rel for rel in supported if "train" in Path(rel).name.lower()]
-    return _sort_by_format(train or supported)[0]
-
-
-def _sort_by_format(files: list[str]) -> list[str]:
-    rank = {"jsonl": 0, "jsonl.gz": 1, "json": 2, "csv": 3, "xlsx": 4}
-    return sorted(files, key=lambda rel: (rank.get(_detect_format(rel), 9), rel))
-
-
-def _row_to_dict(item: Any) -> dict[str, Any]:
-    return dict(item) if isinstance(item, dict) else {"value": item}
-
-
-def _collect_columns(rows: list[dict[str, Any]]) -> list[str]:
-    cols: list[str] = []
-    for row in rows:
-        for key in row:
-            key_str = str(key)
-            if key_str not in cols:
-                cols.append(key_str)
-    return cols
-
-
-def _consume_jsonl_buffer(
-    buf: bytes, rows: list[dict[str, Any]], limit: int
-) -> tuple[bytes, bool]:
-    while b"\n" in buf:
-        line, buf = buf.split(b"\n", 1)
-        text = line.decode("utf-8", errors="replace").strip()
-        if not text:
-            continue
-        if len(rows) >= limit:
-            return buf, True
-        rows.append(_parse_jsonl_line(text))
-    return buf, False
-
-
-def _parse_jsonl_line(text: str) -> dict[str, Any]:
-    try:
-        return _row_to_dict(json.loads(text))
-    except ValueError as exc:
-        raise FtwError("预览数据含非法 JSONL 行", code=EXIT_SOURCE) from exc
-
-
-@dataclass
-class _GzipStreamState:
-    decomp: Any = field(default_factory=lambda: zlib.decompressobj(16 + zlib.MAX_WBITS))
-    raw_total: int = 0
-
-
-def _decompress_gzip_chunk(chunk: bytes, state: _GzipStreamState) -> bytes:
-    out: list[bytes] = []
-    pending = chunk
-    while pending:
-        budget = MAX_PREVIEW_BYTES - state.raw_total + 1
-        data = state.decomp.decompress(pending, budget)
-        state.raw_total += len(data)
-        if state.raw_total > MAX_PREVIEW_BYTES or state.decomp.unconsumed_tail:
-            raise FtwError(f"预览数据超过大小上限（{MAX_PREVIEW_BYTES} 字节）", code=EXIT_SOURCE)
-        if data:
-            out.append(data)
-        if not state.decomp.eof:
-            break
-        pending = state.decomp.unused_data
-        state.decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    return b"".join(out)
+def _preview_deps(ctx: _HubContext) -> _preview.PreviewStreamDeps:
+    return _preview.PreviewStreamDeps(
+        headers=_auth_headers(ctx, send_auth=True),
+        allowed_origins=ctx.allowed_origins,
+        secret_values=ctx.secret_values,
+        read_error_detail=_read_error_detail,
+        read_bounded_bytes=_read_bounded_bytes,
+        scrub=_scrub,
+        max_preview_bytes=MAX_PREVIEW_BYTES,
+        xlsx_limits=HUB_XLSX_LIMITS,
+    )
 
 
 def _stream_jsonl_preview(
     resp: httpx.Response, limit: int, secret_values: tuple[str, ...], *, gzipped: bool
 ) -> _PreviewResult:
-    rows: list[dict[str, Any]] = []
-    buf = b""
-    compressed_total = 0
-    truncated = False
-    gz = _GzipStreamState() if gzipped else None
-    try:
-        for chunk in resp.iter_bytes(chunk_size=CHUNK_BYTES):
-            if not chunk:
-                continue
-            compressed_total += len(chunk)
-            if compressed_total > MAX_PREVIEW_BYTES:
-                raise FtwError(
-                    f"预览响应超过大小上限（{MAX_PREVIEW_BYTES} 字节）", code=EXIT_SOURCE
-                )
-            data = _decompress_gzip_chunk(chunk, gz) if gz is not None else chunk
-            buf, truncated = _consume_jsonl_buffer(buf + data, rows, limit)
-            if truncated:
-                break
-        if not truncated and gz is not None:
-            tail = gz.decomp.flush(max(1, MAX_PREVIEW_BYTES - gz.raw_total + 1))
-            gz.raw_total += len(tail)
-            if gz.raw_total > MAX_PREVIEW_BYTES:
-                raise FtwError(
-                    f"预览数据超过大小上限（{MAX_PREVIEW_BYTES} 字节）", code=EXIT_SOURCE
-                )
-            if tail:
-                buf, truncated = _consume_jsonl_buffer(buf + tail, rows, limit)
-    except (httpx.HTTPError, zlib.error) as exc:
-        raise FtwError(
-            "读取预览数据流失败", code=EXIT_SOURCE, hint=_scrub(str(exc), secret_values)
-        ) from exc
-    if not truncated and buf.strip():
-        if len(rows) >= limit:
-            truncated = True
-        else:
-            rows.append(_parse_jsonl_line(buf.decode("utf-8", errors="replace").strip()))
-    return _PreviewResult(columns=_collect_columns(rows), rows=rows, truncated=truncated)
+    deps = _preview.PreviewStreamDeps(
+        headers={},
+        allowed_origins=frozenset(),
+        secret_values=secret_values,
+        read_error_detail=_read_error_detail,
+        read_bounded_bytes=_read_bounded_bytes,
+        scrub=_scrub,
+        max_preview_bytes=MAX_PREVIEW_BYTES,
+        xlsx_limits=HUB_XLSX_LIMITS,
+    )
+    return _preview._stream_jsonl_preview(resp, limit, deps, gzipped=gzipped)
 
 
 def _parse_csv_preview(
     resp: httpx.Response, limit: int, secret_values: tuple[str, ...]
 ) -> _PreviewResult:
-    chunks: list[bytes] = []
-    total = 0
-    capped = False
-    try:
-        for chunk in resp.iter_bytes(chunk_size=CHUNK_BYTES):
-            if not chunk:
-                continue
-            if total + len(chunk) > MAX_PREVIEW_BYTES:
-                chunks.append(chunk[: MAX_PREVIEW_BYTES - total])
-                capped = True
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-    except httpx.HTTPError as exc:
-        raise FtwError(
-            "读取 CSV 预览中断", code=EXIT_SOURCE, hint=_scrub(str(exc), secret_values)
-        ) from exc
-    text = b"".join(chunks).decode("utf-8", errors="replace").lstrip("\ufeff")
-    if capped and "\n" in text:
-        text = text.rsplit("\n", 1)[0]
-    reader = csv.DictReader(io.StringIO(text))
-    rows: list[dict[str, Any]] = []
-    truncated = capped
-    try:
-        for item in reader:
-            if len(rows) >= limit:
-                truncated = True
-                break
-            rows.append(dict(item))
-        cols = [str(name) for name in (reader.fieldnames or [])] or _collect_columns(rows)
-    except csv.Error as exc:
-        raise FtwError(
-            "预览 CSV 解析失败", code=EXIT_SOURCE, hint=_scrub(str(exc), secret_values)
-        ) from exc
-    return _PreviewResult(columns=cols, rows=rows, truncated=truncated)
-
-
-def _parse_json_preview(raw: bytes, limit: int) -> _PreviewResult:
-    try:
-        payload = json.loads(raw.decode("utf-8", errors="replace"))
-    except ValueError as exc:
-        raise FtwError("预览 JSON 解析失败", code=EXIT_SOURCE) from exc
-    items: list[Any]
-    if isinstance(payload, list):
-        items = payload
-    elif isinstance(payload, dict):
-        items = [payload]
-        for key in _JSON_CONTAINER_KEYS:
-            if isinstance(payload.get(key), list):
-                items = payload[key]
-                break
-    else:
-        raise FtwError("预览 JSON 顶层结构不支持", code=EXIT_SOURCE)
-    rows = [_row_to_dict(item) for item in items[:limit]]
-    return _PreviewResult(columns=_collect_columns(rows), rows=rows, truncated=len(items) > limit)
+    deps = _preview.PreviewStreamDeps(
+        headers={},
+        allowed_origins=frozenset(),
+        secret_values=secret_values,
+        read_error_detail=_read_error_detail,
+        read_bounded_bytes=_read_bounded_bytes,
+        scrub=_scrub,
+        max_preview_bytes=MAX_PREVIEW_BYTES,
+        xlsx_limits=HUB_XLSX_LIMITS,
+    )
+    return _preview._parse_csv_preview(resp, limit, deps)
 
 
 def _validate_xlsx_bytes(raw: bytes) -> None:
-    validate_xlsx_bytes(raw, limits=HUB_XLSX_LIMITS, label="预览 XLSX")
+    _preview._validate_xlsx_bytes(raw, limits=HUB_XLSX_LIMITS)
 
 
 def _guarded_cell(value: Any) -> Any:
-    limit = HUB_XLSX_LIMITS.max_cell_bytes
-    if isinstance(value, str):
-        return check_cell_bytes(value, max_bytes=limit, error_code=EXIT_SOURCE)
-    if isinstance(value, bytes):
-        if len(value) > limit:
-            raise FtwError(f"xlsx 单元格内容超过上限（{limit} 字节）", code=EXIT_SOURCE)
-        return check_cell_bytes(
-            value.decode("utf-8", errors="replace"),
-            max_bytes=limit,
-            error_code=EXIT_SOURCE,
-        )
-    return value
+    return _preview._guarded_cell(value, limits=HUB_XLSX_LIMITS)
 
 
 def _parse_xlsx_preview(raw: bytes, limit: int) -> _PreviewResult:
-    _validate_xlsx_bytes(raw)
-    wb: Any = None
-    try:
-        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-        ws = wb.active
-        if ws is None:
-            return _PreviewResult(columns=[], rows=[], truncated=False)
-        iterator = ws.iter_rows(values_only=True)
-        header_row = next(iterator, None)
-        if header_row is None:
-            return _PreviewResult(columns=[], rows=[], truncated=False)
-        headers = [
-            str(_guarded_cell(val)) if val is not None else f"col_{idx}"
-            for idx, val in enumerate(header_row)
-        ]
-        rows: list[dict[str, Any]] = []
-        truncated = False
-        for vals in iterator:
-            if len(rows) >= limit:
-                truncated = True
-                break
-            rows.append(
-                {
-                    headers[i]: (_guarded_cell(vals[i]) if i < len(vals) else None)
-                    for i in range(len(headers))
-                }
-            )
-        return _PreviewResult(columns=headers, rows=rows, truncated=truncated)
-    except FtwError:
-        raise
-    except XLSX_PARSE_ERRORS as exc:
-        raise FtwError(f"预览 XLSX 解析失败：{exc}", code=EXIT_SOURCE) from exc
-    finally:
-        if wb is not None:
-            wb.close()
+    return _preview._parse_xlsx_preview(raw, limit, limits=HUB_XLSX_LIMITS)
 
 
 def _stream_preview_file(
@@ -827,69 +634,16 @@ def _stream_preview_file(
     rel_path: str,
     limit: int,
 ) -> tuple[str, _PreviewResult]:
-    fmt = _detect_format(rel_path)
-    req = model_pull.SafeRequest(
-        client=client,
-        url=url,
-        headers=_auth_headers(ctx, send_auth=True),
-        allowed_origins=ctx.allowed_origins,
-        secret_values=ctx.secret_values,
-    )
-    with model_pull.open_safe_stream(req) as resp:
-        if resp.status_code == HTTP_RATE_LIMIT:
-            raise FtwError(
-                "预览接口限流（HTTP 429），请稍后重试",
-                code=EXIT_SOURCE,
-                hint=_read_error_detail(resp, ctx.secret_values) or "触发平台限流，未挂起重试",
-            )
-        if resp.status_code >= 400:
-            raise FtwError(
-                f"预览文件读取失败（HTTP {resp.status_code}）：{rel_path}",
-                code=EXIT_SOURCE,
-                hint=_read_error_detail(resp, ctx.secret_values),
-            )
-        if fmt in ("jsonl", "jsonl.gz"):
-            return fmt, _stream_jsonl_preview(
-                resp, limit, ctx.secret_values, gzipped=(fmt == "jsonl.gz")
-            )
-        if fmt == "csv":
-            return fmt, _parse_csv_preview(resp, limit, ctx.secret_values)
-        raw = _read_bounded_bytes(resp, MAX_PREVIEW_BYTES, ctx.secret_values, "预览文件")
-    if fmt == "json":
-        return fmt, _parse_json_preview(raw, limit)
-    if fmt == "xlsx":
-        return fmt, _parse_xlsx_preview(raw, limit)
-    raise FtwError(f"暂不支持预览该格式：{rel_path}", code=EXIT_SOURCE)
+    return _preview._stream_preview_file(client, url, rel_path, limit, _preview_deps(ctx))
 
 
 def _build_preview_payload(
     meta: dict[str, Any], parsed: _PreviewResult, raw_license: Any
 ) -> dict[str, Any]:
     denied, matched = is_denied_license(raw_license)
-    return {
-        **meta,
-        "columns": parsed.columns,
-        "rows": parsed.rows,
-        "row_count": len(parsed.rows),
-        "truncated": parsed.truncated,
-        "license": format_license(raw_license),
-        "license_denied": denied,
-        "license_denied_matches": matched,
-    }
-
-
-def _select_split(
-    splits: list[dict[str, Any]], config: str | None, split: str | None
-) -> dict[str, Any] | None:
-    candidates = [item for item in splits if isinstance(item, dict) and item.get("split")]
-    if config is not None:
-        candidates = [item for item in candidates if item.get("config") == config]
-    if split is not None:
-        candidates = [item for item in candidates if item.get("split") == split]
-    if not candidates:
-        return None
-    train = [item for item in candidates if item.get("split") == "train"]
-    return (train or candidates)[0]
+    return _preview._build_preview_payload(
+        meta, parsed, (format_license(raw_license), denied, matched)
+    )
 
 
 # --- ModelScope 适配器 ----------------------------------------------------------
