@@ -325,7 +325,9 @@ def _drain_trailing_log(
     hooks: TelemetryHooks,
 ) -> None:
     """远端终态后排空剩余日志块，超时或停滞时回退 job_log(LOG_TAIL)。"""
-    log_path = root / job.log_path
+    log_rel = _validate_relative_path(job.log_path, "日志路径")
+    log_path = root / log_rel
+    paths.assert_no_symlink_chain(log_path, root)
     last_size = cursor["log_offset"]
     for _ in range(hooks.max_drain_chunks):
         payload = remote.job_telemetry(
