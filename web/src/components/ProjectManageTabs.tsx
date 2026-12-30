@@ -16,7 +16,7 @@ import {
 } from "../lib/api";
 import { suggestSlugFromDisplayName } from "../lib/domain_ui";
 import { formatBytes } from "../lib/format";
-import { PROJECT_NAME_RE } from "../lib/validation";
+import { PROJECT_NAME_RE, hasControlChars } from "../lib/validation";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
 import { AlertTriangleIcon, RefreshIcon, RotateCcwIcon, TrashIcon } from "./Icons";
 
@@ -29,14 +29,6 @@ export const DISK_CATEGORY_LABELS: Record<string, string> = {
   reports: "报告文件",
   other: "其他文件",
 };
-
-export function hasControlChars(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
-  }
-  return false;
-}
 
 export type RenameTabProps = {
   token: string;
