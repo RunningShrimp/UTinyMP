@@ -1,19 +1,32 @@
-import ChatView from "../components/ChatView";
-import { DoctorPanel } from "../components/DoctorPanel";
+import { Suspense, lazy } from "react";
 import { HomeView } from "../components/HomeView";
-import { SettingsPanel } from "../components/SettingsPanel";
-import { TargetsPanel } from "../components/TargetsPanel";
 import type { ActiveView } from "../components/TopBar";
 import { ApiError, type Job, type ProjectSummary, type Target } from "../lib/api";
 import type { DeepLinkSpec } from "../lib/validation";
 import { assertNever, quickActionForError } from "./appHelpers";
 import { EmptyState, TargetsNavCard, TopFeedback } from "./WorkspaceCards";
-import {
-  DeveloperWorkspaceView,
-  PlaygroundView,
-  SimpleWorkspaceView,
-  type WorkspaceSharedProps,
-} from "./WorkspaceView";
+import type { WorkspaceSharedProps } from "./WorkspaceView";
+
+const ChatView = lazy(() => import("../components/ChatView"));
+const DoctorPanel = lazy(() =>
+  import("../components/DoctorPanel").then((m) => ({ default: m.DoctorPanel })),
+);
+const SettingsPanel = lazy(() =>
+  import("../components/SettingsPanel").then((m) => ({ default: m.SettingsPanel })),
+);
+const TargetsPanel = lazy(() =>
+  import("../components/TargetsPanel").then((m) => ({ default: m.TargetsPanel })),
+);
+const SimpleWorkspaceView = lazy(() =>
+  import("./WorkspaceView").then((m) => ({ default: m.SimpleWorkspaceView })),
+);
+const DeveloperWorkspaceView = lazy(() =>
+  import("./WorkspaceView").then((m) => ({ default: m.DeveloperWorkspaceView })),
+);
+const PlaygroundView = lazy(() =>
+  import("./WorkspaceView").then((m) => ({ default: m.PlaygroundView })),
+);
+const LAZY_FALLBACK = <div className="muted">加载模块中…</div>;
 
 export type AppActiveViewProps = {
   view: ActiveView;
@@ -149,23 +162,25 @@ export function AppActiveView(props: AppActiveViewProps) {
             onOpenTargets={() => onNavigate("targets")}
           />
         ) : null}
-        {isSimple ? (
-          <SimpleWorkspaceView
-            {...workspaceProps}
-            toggles={{
-              synthWizardOpen,
-              publicHubOpen,
-              recommendDetailsOpen,
-              devToolsOpen,
-              onToggleSynthWizard,
-              onTogglePublicHub,
-              onToggleRecommendDetails,
-              onToggleDevTools,
-            }}
-          />
-        ) : (
-          <DeveloperWorkspaceView {...workspaceProps} />
-        )}
+        <Suspense fallback={LAZY_FALLBACK}>
+          {isSimple ? (
+            <SimpleWorkspaceView
+              {...workspaceProps}
+              toggles={{
+                synthWizardOpen,
+                publicHubOpen,
+                recommendDetailsOpen,
+                devToolsOpen,
+                onToggleSynthWizard,
+                onTogglePublicHub,
+                onToggleRecommendDetails,
+                onToggleDevTools,
+              }}
+            />
+          ) : (
+            <DeveloperWorkspaceView {...workspaceProps} />
+          )}
+        </Suspense>
       </>
     );
   }
@@ -196,17 +211,19 @@ export function AppActiveView(props: AppActiveViewProps) {
       return renderWorkspaceView();
     case "playground":
       return summary && workspaceProps ? (
-        <PlaygroundView
-          summary={summary}
-          spec={workspaceProps.spec}
-          token={token}
-          isSimple={isSimple}
-          targets={targets}
-          onBackToWorkspace={() => onNavigate("workspace")}
-          onStatusChange={onPlaygroundStatusChange}
-          onOpenLog={onOpenLog}
-          onAuthError={onChildAuthError}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <PlaygroundView
+            summary={summary}
+            spec={workspaceProps.spec}
+            token={token}
+            isSimple={isSimple}
+            targets={targets}
+            onBackToWorkspace={() => onNavigate("workspace")}
+            onStatusChange={onPlaygroundStatusChange}
+            onOpenLog={onOpenLog}
+            onAuthError={onChildAuthError}
+          />
+        </Suspense>
       ) : (
         renderEmptyState()
       );
@@ -214,48 +231,56 @@ export function AppActiveView(props: AppActiveViewProps) {
       return (
         <>
           {renderTopFeedback()}
-          <TargetsPanel
-            token={token}
-            onTargetsChanged={onRefresh}
-            onAuthError={onChildAuthError}
-          />
+          <Suspense fallback={LAZY_FALLBACK}>
+            <TargetsPanel
+              token={token}
+              onTargetsChanged={onRefresh}
+              onAuthError={onChildAuthError}
+            />
+          </Suspense>
         </>
       );
     case "chat":
       return (
         <>
           {renderTopFeedback()}
-          <ChatView
-            token={token}
-            simpleMode={isSimple}
-            onNavigateDeepLink={onNavigateDeepLink}
-            onProjectsChanged={onChatProjectsChanged}
-            onAuthError={onChildAuthError}
-          />
+          <Suspense fallback={LAZY_FALLBACK}>
+            <ChatView
+              token={token}
+              simpleMode={isSimple}
+              onNavigateDeepLink={onNavigateDeepLink}
+              onProjectsChanged={onChatProjectsChanged}
+              onAuthError={onChildAuthError}
+            />
+          </Suspense>
         </>
       );
     case "doctor":
       return (
-        <DoctorPanel
-          token={token}
-          runningJobsCount={runningJobsCount}
-          targetOptions={targets.map((entry) => entry.alias)}
-          onError={(caught) => {
-            if (caught instanceof ApiError && caught.status === 401) {
-              onAuthStatus401();
-            }
-          }}
-          onClose={() => onNavigate("home")}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <DoctorPanel
+            token={token}
+            runningJobsCount={runningJobsCount}
+            targetOptions={targets.map((entry) => entry.alias)}
+            onError={(caught) => {
+              if (caught instanceof ApiError && caught.status === 401) {
+                onAuthStatus401();
+              }
+            }}
+            onClose={() => onNavigate("home")}
+          />
+        </Suspense>
       );
     case "settings":
       return (
-        <SettingsPanel
-          token={token}
-          authRequired={authRequired}
-          onTokenChange={onUpdateToken}
-          onClose={() => onNavigate("home")}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <SettingsPanel
+            token={token}
+            authRequired={authRequired}
+            onTokenChange={onUpdateToken}
+            onClose={() => onNavigate("home")}
+          />
+        </Suspense>
       );
     default:
       return assertNever(view);

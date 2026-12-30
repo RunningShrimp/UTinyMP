@@ -5,7 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); eve
 
 ## [Unreleased] — `0.1.0（未打 tag）`
 
-### Wave 22 — 全仓多语言 `< 1,000` 行硬棘轮（CSS + Rust）、CI 对等回归与 remotes 写锁加固（2026-12-30）
+### Wave 23 — Web 主包 `< 500 kB` 拆分、M5 `unsloth_trl` 远端托管 venv 与 Wave 22 Minor 收口（2026-12-30）
+
+- **Web 主包 `< 500 kB` 拆分**：通过路由与面板 `React.lazy` 拆分消除 Vite `> 500 kB` 分包告警（`HomeView` 保持同步加载），并清理 `web/src/styles/07c-chat-assistant-cards.css` 末尾空行（编译 CSS SHA-256 字节级一致）。
+- **M5 `unsloth_trl` 引擎感知远端 `managed_venv` 与安全收口**：`src/ftflow/core/runtime_plan.py` 透传 `training_backend`，`src/ftflow/deploy/_remote_venv.py` 支持独立 `$HOME/.ftflow/venv-unsloth_trl`、`UNSLOTH_TRL_MANAGED_VENV_PACKAGES` 与 `managed_venv_pythons`（`mlx` fail-closed），`src/ftflow/deploy/dispatch.py` 注入 `FTFLOW_UNSLOTH_PYTHON`；同步收口 `sidecar_http.rs` 常量可见性与 `_remotes_lock` `O_NOFOLLOW`。
+- **测试与验收手册同步**：收口 `tests/test_xplat_runtime.py` 全部 3 项 wheel 资产对等断言，并在 `scripts/acceptance_preflight.py` 与 `docs/guide/hardware-desktop-acceptance.md` 同步 CompShare 实测状态与只读 `compshare` / `COMPSHARE_*` 布尔存在性探测。
+
+### Wave 22 — 全仓多语言 `< 1,000` 行硬棘轮（CSS + Rust）、CI 对等回归与 remotes 写锁加固（`84ebe59`，merge `f482ce7`，2026-12-30）
 
 - **Rust 拆分与硬棘轮**：将 `desktop/crates/ftflow-desktop-core/src/sidecar.rs` 拆分为 `sidecar.rs` + `sidecar_http.rs` + `sidecar_json.rs`（保留公开 API，`RUSTFLAGS="-D warnings"` 零警告），并在 `scripts/fitness_check.sh` 新增 `desktop/**/*.rs` `< 1,000` 行硬棘轮（排除 `target/`，零白名单）。
 - **CSS 拆分与零豁免棘轮**：将 `web/src/styles/07-eval-playground-export.css` 按段拆分为 `07-eval-playground-export.css` + `07b-hub-datasets.css` + `07c-chat-assistant-cards.css`（编译产物字节级一致），并移除 `web/scripts/check_hygiene.mjs` 的 CSS 豁免（`web/src/**/*.{ts,tsx,css}` 零 CSS 豁免，白名单仅 `web/src/lib/api.generated.ts`）。

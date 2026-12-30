@@ -1,7 +1,5 @@
-import { Fragment } from "react";
+import { Fragment, Suspense, lazy } from "react";
 import { AutoPipelineBar } from "../components/AutoPipelineBar";
-import { ExportDeployPanel } from "../components/ExportDeployPanel";
-import { JobMonitorSection } from "../components/JobMonitorSection";
 import type { Job, Target } from "../lib/api";
 import { jobStatusLabel } from "../lib/domain_ui";
 import {
@@ -14,6 +12,14 @@ import {
   type JobFilter,
   type ScopedJobTarget,
 } from "./appHelpers";
+
+const ExportDeployPanel = lazy(() =>
+  import("../components/ExportDeployPanel").then((m) => ({ default: m.ExportDeployPanel })),
+);
+const JobMonitorSection = lazy(() =>
+  import("../components/JobMonitorSection").then((m) => ({ default: m.JobMonitorSection })),
+);
+const LAZY_FALLBACK = <div className="muted">加载模块中…</div>;
 
 export type JobConfirmRowProps = {
   job: Job;
@@ -287,23 +293,25 @@ export function JobMonitorSectionCard(props: JobMonitorSectionCardProps) {
       : null;
   return (
     <div id="job-monitor-section">
-      <JobMonitorSection
-        projectName={props.projectName}
-        token={props.token}
-        jobs={props.jobs}
-        selectedJobId={activeSeriesJobId}
-        logTargetJobId={activeLogJobId}
-        logEpoch={props.logEpoch}
-        onSelectJob={props.onSelectJob}
-        onOpenLog={props.onOpenLog}
-        onCloseLog={props.onCloseLog}
-        onLogDone={props.onLogDone}
-        onLogError={props.onLogError}
-        onLogNote={props.onLogNote}
-        onRerunStarted={props.onRerunStarted}
-        onError={props.onError}
-        simpleMode={props.simpleMode}
-      />
+      <Suspense fallback={LAZY_FALLBACK}>
+        <JobMonitorSection
+          projectName={props.projectName}
+          token={props.token}
+          jobs={props.jobs}
+          selectedJobId={activeSeriesJobId}
+          logTargetJobId={activeLogJobId}
+          logEpoch={props.logEpoch}
+          onSelectJob={props.onSelectJob}
+          onOpenLog={props.onOpenLog}
+          onCloseLog={props.onCloseLog}
+          onLogDone={props.onLogDone}
+          onLogError={props.onLogError}
+          onLogNote={props.onLogNote}
+          onRerunStarted={props.onRerunStarted}
+          onError={props.onError}
+          simpleMode={props.simpleMode}
+        />
+      </Suspense>
     </div>
   );
 }
@@ -328,14 +336,16 @@ export function ExportStepCard({
   onAuthError,
 }: ExportStepCardProps) {
   return (
-    <ExportDeployPanel
-      name={projectName}
-      token={token}
-      simpleMode={simpleMode}
-      targets={targets}
-      onExportJobStarted={onExportJobStarted}
-      onOpenLog={onOpenLog}
-      onAuthError={onAuthError}
-    />
+    <Suspense fallback={LAZY_FALLBACK}>
+      <ExportDeployPanel
+        name={projectName}
+        token={token}
+        simpleMode={simpleMode}
+        targets={targets}
+        onExportJobStarted={onExportJobStarted}
+        onOpenLog={onOpenLog}
+        onAuthError={onAuthError}
+      />
+    </Suspense>
   );
 }

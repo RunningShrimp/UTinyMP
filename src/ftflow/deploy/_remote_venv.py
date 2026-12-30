@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -39,20 +41,10 @@ _CUDA_TORCH_VERIFY_CODE = (
     "assert m and (2, 6) <= (int(m.group(1)), int(m.group(2))) < (3, 0), "
     "'incompatible torch version'"
 )
-_VENV_SWAP_HEADER = (
-    'mkdir -p "$HOME/.ftflow" && '
-    'stage="$HOME/.ftflow/venv.staging.$$" && '
-    'target="$HOME/.ftflow/venv" && '
-    'backup="$HOME/.ftflow/venv.backup.$$" && '
-    'had_backup=0 && '
-    'trap \'rc=$?; '
-    'if [ "$had_backup" = "1" ] && [ ! -e "$target" ] && [ ! -L "$target" ] '
-    '&& { [ -e "$backup" ] || [ -L "$backup" ]; }; then '
-    'mv "$backup" "$target" || true; fi; '
-    'rm -rf "$stage"; exit $rc\' EXIT && '
-    'trap \'exit 130\' INT && trap \'exit 143\' TERM && '
-    'rm -rf "$stage" "$backup" && '
-)
+_VENV_NAME_RE = re.compile(r"[a-z0-9_-]{1,32}")
+DEFAULT_MANAGED_VENV_ENGINE = "llamafactory"
+DEFAULT_MANAGED_VENV_NAME = "venv"
+UNSLOTH_TRL_MANAGED_VENV_NAME = "venv-unsloth_trl"
 _VENV_SWAP_FOOTER = (
     ' && touch "$stage/.ftflow-venv-ready" && '
     'if [ -e "$target" ] || [ -L "$target" ]; then '
@@ -71,6 +63,85 @@ MANAGED_VENV_PACKAGES: tuple[str, ...] = (
     "modelscope==1.40.2",
     "liger-kernel==0.8.6",
 )
+# 严格对齐 adapters/unsloth_trl.py TRAIN_REQUIREMENTS（剔除 torch，补 modelscope）。
+UNSLOTH_TRL_MANAGED_VENV_PACKAGES: tuple[str, ...] = (
+    "trl==1.20.0",
+    "unsloth==2026.12.1",
+    "transformers==5.6.0",
+    "peft==0.18.1",
+    "bitsandbytes==0.51.0",
+    "modelscope==1.40.2",
+)
+
+
+@dataclass(frozen=True)
+class _EngineVenvSpec:
+    engine: str
+    venv_name: str
+    packages: tuple[str, ...]
+    is_default: bool
+
+
+@dataclass(frozen=True)
+class _BootstrapOptions:
+    reuse_system_torch: bool = False
+    pip_index_url: str | None = None
+    venv_name: str = DEFAULT_MANAGED_VENV_NAME
+
+
+_ENGINE_VENV_SPECS: dict[str, _EngineVenvSpec] = {
+    DEFAULT_MANAGED_VENV_ENGINE: _EngineVenvSpec(
+        engine=DEFAULT_MANAGED_VENV_ENGINE,
+        venv_name=DEFAULT_MANAGED_VENV_NAME,
+        packages=MANAGED_VENV_PACKAGES,
+        is_default=True,
+    ),
+    "unsloth_trl": _EngineVenvSpec(
+        engine="unsloth_trl",
+        venv_name=UNSLOTH_TRL_MANAGED_VENV_NAME,
+        packages=UNSLOTH_TRL_MANAGED_VENV_PACKAGES,
+        is_default=False,
+    ),
+}
+
+
+def _validate_venv_name(venv_name: str) -> str:
+    if not _VENV_NAME_RE.fullmatch(venv_name):
+        raise FtwError(f"非法的受管 venv 目录名：{venv_name!r}", code=EXIT_CONFIG)
+    return venv_name
+
+
+def _venv_swap_header(venv_name: str) -> str:
+    safe_name = _validate_venv_name(venv_name)
+    return (
+        'mkdir -p "$HOME/.ftflow" && '
+        f'stage="$HOME/.ftflow/{safe_name}.staging.$$" && '
+        f'target="$HOME/.ftflow/{safe_name}" && '
+        f'backup="$HOME/.ftflow/{safe_name}.backup.$$" && '
+        'had_backup=0 && '
+        'trap \'rc=$?; '
+        'if [ "$had_backup" = "1" ] && [ ! -e "$target" ] && [ ! -L "$target" ] '
+        '&& { [ -e "$backup" ] || [ -L "$backup" ]; }; then '
+        'mv "$backup" "$target" || true; fi; '
+        'rm -rf "$stage"; exit $rc\' EXIT && '
+        'trap \'exit 130\' INT && trap \'exit 143\' TERM && '
+        'rm -rf "$stage" "$backup" && '
+    )
+
+
+def _resolve_engine_venv_spec(backend: str | None) -> _EngineVenvSpec:
+    key = (backend or "").strip() or DEFAULT_MANAGED_VENV_ENGINE
+    if key == "mlx":
+        raise FtwError(
+            "mlx 引擎仅支持 Apple Silicon 本机训练，不支持 Linux CUDA 远端托管 venv",
+            code=EXIT_ENV_PRECHECK,
+            hint="请在 Apple Silicon 本机运行，或将 backend 切换为 llamafactory / unsloth_trl",
+        )
+    spec = _ENGINE_VENV_SPECS.get(key)
+    if spec is None:
+        raise FtwError(f"不支持的远端托管 venv 引擎：{backend!r}", code=EXIT_CONFIG)
+    _validate_venv_name(spec.venv_name)
+    return spec
 
 
 def _validated_pip_index_url() -> str | None:
@@ -112,7 +183,8 @@ def _remotes_lock(root: Path) -> Iterator[None]:
     """阻塞式跨平台排他锁（序列化不同 alias 并发写 remotes.json，避免误触发退出码 17）。"""
     lock_file = paths.assert_no_symlink_chain(locks.lock_path(root, "remotes"), root)
     lock_file.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_file, open_flags, 0o600)
     try:
         platform_ops.lock_fd(fd, shared=False, blocking=True)
         yield
@@ -120,8 +192,30 @@ def _remotes_lock(root: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def record_managed_venv_python(root: Path, alias: str, python_path: str) -> None:
-    """将引导完成的远端受管 Python 路径回写 state/remotes.json（顶层 alias 键，原子 0600）。"""
+def _apply_venv_python_field(entry: dict[str, Any], clean_path: str, engine: str | None) -> bool:
+    key = (engine or "").strip() or DEFAULT_MANAGED_VENV_ENGINE
+    if key == DEFAULT_MANAGED_VENV_ENGINE:
+        if entry.get("managed_venv_python") == clean_path:
+            return False
+        entry["managed_venv_python"] = clean_path
+        return True
+    pythons = entry.get("managed_venv_pythons")
+    updated = dict(pythons) if isinstance(pythons, dict) else {}
+    if updated.get(key) == clean_path:
+        return False
+    updated[key] = clean_path
+    entry["managed_venv_pythons"] = updated
+    return True
+
+
+def record_managed_venv_python(
+    root: Path,
+    alias: str,
+    python_path: str,
+    *,
+    engine: str | None = None,
+) -> None:
+    """将引导完成的远端受管 Python 路径回写 state/remotes.json（原子 0600，按引擎分键）。"""
     clean_path = python_path.strip()
     if not clean_path:
         return
@@ -139,9 +233,10 @@ def record_managed_venv_python(root: Path, alias: str, python_path: str) -> None
         if not isinstance(data, dict):
             return
         entry = data.get(alias)
-        if not isinstance(entry, dict) or entry.get("managed_venv_python") == clean_path:
+        if not isinstance(entry, dict):
             return
-        entry["managed_venv_python"] = clean_path
+        if not _apply_venv_python_field(entry, clean_path, engine):
+            return
         fs.atomic_write_json(remotes_path, data, mode=0o600)
 
 
@@ -375,21 +470,20 @@ def _relocation_script() -> str:
     )
 
 
-def _build_bootstrap_cmd(
+def _build_bootstrap_cmd_for(
     python_bin: str,
     torch_args: list[str],
     packages: tuple[str, ...],
     *,
-    reuse_system_torch: bool = False,
-    pip_index_url: str | None = None,
+    options: _BootstrapOptions,
 ) -> str:
     stage_pip = '"$stage/bin/pip"'
     pip_flags = "--no-cache-dir --progress-bar off"
-    index_suffix = f" -i {shlex.quote(pip_index_url)}" if pip_index_url else ""
+    index_suffix = f" -i {shlex.quote(options.pip_index_url)}" if options.pip_index_url else ""
     pkgs_cmd = f"{stage_pip} install {pip_flags}{index_suffix} " + " ".join(
         shlex.quote(pkg) for pkg in packages
     )
-    if reuse_system_torch:
+    if options.reuse_system_torch:
         venv_cmd = f'{python_bin} -m venv --system-site-packages "$stage"'
         cuda_verify = f'"$stage/bin/python" -c {shlex.quote(_CUDA_TORCH_VERIFY_CODE)}'
         install_steps = f"{pkgs_cmd} && {cuda_verify}"
@@ -400,10 +494,23 @@ def _build_bootstrap_cmd(
             shlex.quote(tok) for tok in torch_args
         )
         install_steps = f"{torch_cmd} && {pkgs_cmd}"
-    return (
-        f"{_VENV_SWAP_HEADER}{venv_cmd} && {install_steps} && "
-        f"{_relocation_script()}{_VENV_SWAP_FOOTER}"
+    header = _venv_swap_header(options.venv_name)
+    return f"{header}{venv_cmd} && {install_steps} && {_relocation_script()}{_VENV_SWAP_FOOTER}"
+
+
+def _build_bootstrap_cmd(
+    python_bin: str,
+    torch_args: list[str],
+    packages: tuple[str, ...],
+    *,
+    reuse_system_torch: bool = False,
+    pip_index_url: str | None = None,
+) -> str:
+    opts = _BootstrapOptions(
+        reuse_system_torch=reuse_system_torch,
+        pip_index_url=pip_index_url,
     )
+    return _build_bootstrap_cmd_for(python_bin, torch_args, packages, options=opts)
 
 
 def _disable_control_master(argv: list[str]) -> list[str]:
@@ -421,6 +528,42 @@ def _disable_control_master(argv: list[str]) -> list[str]:
     ]
 
 
+def _probe_engine_venv_ready(
+    target: dict[str, Any],
+    spec: _EngineVenvSpec,
+    *,
+    hooks: ProbeHooks = DEFAULT_PROBE_HOOKS,
+) -> str | None:
+    home = _resolve_home(target, hooks)
+    venv_dir = f"{home}/.ftflow/{spec.venv_name}"
+    py_path = f"{venv_dir}/bin/python"
+    marker = f"{venv_dir}/.ftflow-venv-ready"
+    cmd = (
+        f"test -f {shlex.quote(marker)} && "
+        f"test -f {shlex.quote(py_path)} && "
+        f"test -x {shlex.quote(py_path)}"
+    )
+    argv = ssh_argv(target, cmd, known_hosts_fn=hooks.known_hosts_path)
+    completed = hooks.run(argv)
+    if completed.returncode == 0:
+        return py_path
+    _raise_if_ssh_255("校验远端托管 venv 失败", completed)
+    return None
+
+
+def _bootstrap_packages(
+    plan: runtime_plan.ExecutionPlan,
+    spec: _EngineVenvSpec,
+) -> tuple[list[str], tuple[str, ...]]:
+    if plan.reuse_system_torch:
+        return [], spec.packages
+    torch_args = _managed_venv_torch_args(plan)
+    packages = (
+        (torch_args[-1], *spec.packages) if plan.cuda_wheel is not None else spec.packages
+    )
+    return torch_args, packages
+
+
 def ensure_remote_managed_venv(
     target: dict[str, Any],
     plan: runtime_plan.ExecutionPlan,
@@ -428,30 +571,26 @@ def ensure_remote_managed_venv(
     disk_free_gb: int | None = None,
     hooks: ProbeHooks = DEFAULT_PROBE_HOOKS,
 ) -> str:
-    """复用已有远端受管 Python，或在磁盘校验通过后引导隔离 ~/.ftflow/venv。"""
-    if not plan.needs_venv_bootstrap:
-        py_path = _resolve_managed_venv_python(target, plan, hooks=hooks)
-        return _verify_existing_venv(target, py_path, hooks=hooks)
+    """复用已有远端受管 Python，或在磁盘校验通过后按引擎隔离引导受管 venv。"""
+    spec = _resolve_engine_venv_spec(plan.training_backend)
+    if spec.is_default:
+        if not plan.needs_venv_bootstrap:
+            py_path = _resolve_managed_venv_python(target, plan, hooks=hooks)
+            return _verify_existing_venv(target, py_path, hooks=hooks)
+    else:
+        existing = _probe_engine_venv_ready(target, spec, hooks=hooks)
+        if existing is not None:
+            return existing
     pip_index_url = _validated_pip_index_url()
     _check_managed_venv_disk(target, disk_free_gb, hooks=hooks)
-    if plan.reuse_system_torch:
-        torch_args: list[str] = []
-        packages: tuple[str, ...] = MANAGED_VENV_PACKAGES
-    else:
-        torch_args = _managed_venv_torch_args(plan)
-        packages = (
-            (torch_args[-1], *MANAGED_VENV_PACKAGES)
-            if plan.cuda_wheel is not None
-            else MANAGED_VENV_PACKAGES
-        )
+    torch_args, packages = _bootstrap_packages(plan, spec)
     python_bin = shlex.quote(str(target.get("python") or "python3"))
-    bootstrap_cmd = _build_bootstrap_cmd(
-        python_bin,
-        torch_args,
-        packages,
+    opts = _BootstrapOptions(
         reuse_system_torch=plan.reuse_system_torch,
         pip_index_url=pip_index_url,
+        venv_name=spec.venv_name,
     )
+    bootstrap_cmd = _build_bootstrap_cmd_for(python_bin, torch_args, packages, options=opts)
     argv = _disable_control_master(
         ssh_argv(target, bootstrap_cmd, known_hosts_fn=hooks.known_hosts_path)
     )
@@ -465,4 +604,4 @@ def ensure_remote_managed_venv(
             code=EXIT_ENV_PRECHECK,
             hint="检查远端网络、pip 源与 python3-venv 模块",
         )
-    return f"{_resolve_home(target, hooks)}/{runtime_plan.MANAGED_VENV_RELATIVE_PYTHON}"
+    return f"{_resolve_home(target, hooks)}/.ftflow/{spec.venv_name}/bin/python"

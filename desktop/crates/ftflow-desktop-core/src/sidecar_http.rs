@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
 
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,

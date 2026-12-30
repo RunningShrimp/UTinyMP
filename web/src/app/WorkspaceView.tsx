@@ -1,13 +1,7 @@
+import { Suspense, lazy } from "react";
 import { AdvancedLabsPanel } from "../components/AdvancedLabsPanel";
-import { DataLabPanel } from "../components/DataLabPanel";
 import { DataReports } from "../components/DataReports";
-import { DevExportCard } from "../components/DevExportCard";
-import { ModelConfigPanel } from "../components/ModelConfigPanel";
-import { PlaygroundPanel } from "../components/PlaygroundPanel";
-import { ProjectCodePage } from "../components/ProjectCodePage";
-import { PublicDatasetPanel } from "../components/PublicDatasetPanel";
 import { RecommendCard } from "../components/RecommendCard";
-import { SynthDataWizard } from "../components/SynthDataWizard";
 import type { UiMode } from "../components/TopBar";
 import type {
   DistillPlan,
@@ -46,6 +40,29 @@ import {
   TargetsNavCard,
   TrainConflictBanner,
 } from "./WorkspaceCards";
+
+const DataLabPanel = lazy(() =>
+  import("../components/DataLabPanel").then((m) => ({ default: m.DataLabPanel })),
+);
+const DevExportCard = lazy(() =>
+  import("../components/DevExportCard").then((m) => ({ default: m.DevExportCard })),
+);
+const ModelConfigPanel = lazy(() =>
+  import("../components/ModelConfigPanel").then((m) => ({ default: m.ModelConfigPanel })),
+);
+const PlaygroundPanel = lazy(() =>
+  import("../components/PlaygroundPanel").then((m) => ({ default: m.PlaygroundPanel })),
+);
+const ProjectCodePage = lazy(() =>
+  import("../components/ProjectCodePage").then((m) => ({ default: m.ProjectCodePage })),
+);
+const PublicDatasetPanel = lazy(() =>
+  import("../components/PublicDatasetPanel").then((m) => ({ default: m.PublicDatasetPanel })),
+);
+const SynthDataWizard = lazy(() =>
+  import("../components/SynthDataWizard").then((m) => ({ default: m.SynthDataWizard })),
+);
+const LAZY_FALLBACK = <div className="muted">加载模块中…</div>;
 
 export type DistillViewState = {
   status: DistillStatus | null;
@@ -331,14 +348,16 @@ export function SimpleWorkspaceView(props: SimpleWorkspaceViewProps) {
           view="data"
           onAuthError={handlers.onChildAuthError}
         />
-        <DataLabPanel
-          name={summary.name}
-          token={token}
-          tick={detailTick}
-          simpleMode={true}
-          onDataChanged={handlers.onDataOrConfigChanged}
-          onError={handlers.onChildAuthError}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <DataLabPanel
+            name={summary.name}
+            token={token}
+            tick={detailTick}
+            simpleMode={true}
+            onDataChanged={handlers.onDataOrConfigChanged}
+            onError={handlers.onChildAuthError}
+          />
+        </Suspense>
         <section className="card">
           <h3>AI 帮我造数据（两阶段合成工作台）</h3>
           <p className="muted">
@@ -355,15 +374,17 @@ export function SimpleWorkspaceView(props: SimpleWorkspaceViewProps) {
           </div>
           {toggles.synthWizardOpen ? (
             <div style={{ marginTop: "var(--space-4)" }}>
-              <SynthDataWizard
-                name={summary.name}
-                token={token}
-                tick={detailTick}
-                simpleMode={true}
-                onPackaged={handlers.onDataOrConfigChanged}
-                onOpenLog={jobsState.onOpenLogById}
-                onAuthError={handlers.onChildAuthError}
-              />
+              <Suspense fallback={LAZY_FALLBACK}>
+                <SynthDataWizard
+                  name={summary.name}
+                  token={token}
+                  tick={detailTick}
+                  simpleMode={true}
+                  onPackaged={handlers.onDataOrConfigChanged}
+                  onOpenLog={jobsState.onOpenLogById}
+                  onAuthError={handlers.onChildAuthError}
+                />
+              </Suspense>
             </div>
           ) : null}
         </section>
@@ -383,12 +404,14 @@ export function SimpleWorkspaceView(props: SimpleWorkspaceViewProps) {
           </div>
           {toggles.publicHubOpen ? (
             <div style={{ marginTop: "var(--space-4)" }}>
-              <PublicDatasetPanel
-                name={summary.name}
-                token={token}
-                onDataChanged={handlers.onDataOrConfigChanged}
-                onAuthError={handlers.onChildAuthError}
-              />
+              <Suspense fallback={LAZY_FALLBACK}>
+                <PublicDatasetPanel
+                  name={summary.name}
+                  token={token}
+                  onDataChanged={handlers.onDataOrConfigChanged}
+                  onAuthError={handlers.onChildAuthError}
+                />
+              </Suspense>
             </div>
           ) : null}
         </section>
@@ -396,17 +419,19 @@ export function SimpleWorkspaceView(props: SimpleWorkspaceViewProps) {
 
       <div id="step-2" className="step-block">
         <h2 className="step-title">第 2 步 · 选型配置</h2>
-        <ModelConfigPanel
-          name={summary.name}
-          token={token}
-          refreshKey={recommendRefreshKey}
-          projectSpec={spec}
-          target={recommendTarget}
-          simpleMode={true}
-          onConfigSaved={handlers.onDataOrConfigChanged}
-          onOpenLog={jobsState.onOpenLogById}
-          onError={handlers.onChildAuthError}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <ModelConfigPanel
+            name={summary.name}
+            token={token}
+            refreshKey={recommendRefreshKey}
+            projectSpec={spec}
+            target={recommendTarget}
+            simpleMode={true}
+            onConfigSaved={handlers.onDataOrConfigChanged}
+            onOpenLog={jobsState.onOpenLogById}
+            onError={handlers.onChildAuthError}
+          />
+        </Suspense>
         <details
           className="card"
           open={toggles.recommendDetailsOpen}
@@ -484,15 +509,17 @@ export function SimpleWorkspaceView(props: SimpleWorkspaceViewProps) {
           onEvalStarted={handlers.onEvalStarted}
           onAuthError={handlers.onChildAuthError}
         />
-        <PlaygroundPanel
-          name={summary.name}
-          token={token}
-          simpleMode={true}
-          targets={deployState.targets}
-          onStatusChange={handlers.onPlaygroundStatusChange}
-          onOpenLog={jobsState.onOpenLogById}
-          onAuthError={handlers.onChildAuthError}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <PlaygroundPanel
+            name={summary.name}
+            token={token}
+            simpleMode={true}
+            targets={deployState.targets}
+            onStatusChange={handlers.onPlaygroundStatusChange}
+            onOpenLog={jobsState.onOpenLogById}
+            onAuthError={handlers.onChildAuthError}
+          />
+        </Suspense>
       </div>
 
       <div id="step-5" className="step-block">
@@ -546,16 +573,18 @@ export function SimpleWorkspaceView(props: SimpleWorkspaceViewProps) {
             />
             <PipelineCard pipeline={pipeline} />
             {renderSharedDistill(props)}
-            <DevExportCard
-              name={summary.name}
-              token={token}
-              onAuthError={handlers.onChildAuthError}
-            />
-            <ProjectCodePage
-              token={token}
-              name={summary.name}
-              onSpecChanged={handlers.onSpecChanged}
-            />
+            <Suspense fallback={LAZY_FALLBACK}>
+              <DevExportCard
+                name={summary.name}
+                token={token}
+                onAuthError={handlers.onChildAuthError}
+              />
+              <ProjectCodePage
+                token={token}
+                name={summary.name}
+                onSpecChanged={handlers.onSpecChanged}
+              />
+            </Suspense>
           </div>
         ) : null}
       </details>
@@ -604,17 +633,19 @@ export function DeveloperWorkspaceView(props: WorkspaceSharedProps) {
 
       {/* 选型推荐（11a + UX-05）：随目标切换同步按目标硬件计算。 */}
       <div id="dev-model-config">
-        <ModelConfigPanel
-          name={summary.name}
-          token={token}
-          refreshKey={recommendRefreshKey}
-          projectSpec={spec}
-          target={recommendTarget}
-          simpleMode={false}
-          onConfigSaved={handlers.onDataOrConfigChanged}
-          onOpenLog={jobsState.onOpenLogById}
-          onError={handlers.onChildAuthError}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <ModelConfigPanel
+            name={summary.name}
+            token={token}
+            refreshKey={recommendRefreshKey}
+            projectSpec={spec}
+            target={recommendTarget}
+            simpleMode={false}
+            onConfigSaved={handlers.onDataOrConfigChanged}
+            onOpenLog={jobsState.onOpenLogById}
+            onError={handlers.onChildAuthError}
+          />
+        </Suspense>
       </div>
       <RecommendCard
         key={`${summary.name}:${recommendTarget ?? LOCAL_TARGET}:${recommendRefreshKey}`}
@@ -626,11 +657,13 @@ export function DeveloperWorkspaceView(props: WorkspaceSharedProps) {
 
       {/* 工程代码（11c）：文件树/受控编辑/漂移/再生成裁决；Spec 变了刷新详情。 */}
       <div id="dev-code-section">
-        <ProjectCodePage
-          token={token}
-          name={summary.name}
-          onSpecChanged={handlers.onSpecChanged}
-        />
+        <Suspense fallback={LAZY_FALLBACK}>
+          <ProjectCodePage
+            token={token}
+            name={summary.name}
+            onSpecChanged={handlers.onSpecChanged}
+          />
+        </Suspense>
       </div>
 
       <section className="card">
@@ -708,15 +741,17 @@ export function DeveloperWorkspaceView(props: WorkspaceSharedProps) {
           onAuthError={handlers.onChildAuthError}
         />
       </div>
-      <PlaygroundPanel
-        name={summary.name}
-        token={token}
-        simpleMode={false}
-        targets={deployState.targets}
-        onStatusChange={handlers.onPlaygroundStatusChange}
-        onOpenLog={jobsState.onOpenLogById}
-        onAuthError={handlers.onChildAuthError}
-      />
+      <Suspense fallback={LAZY_FALLBACK}>
+        <PlaygroundPanel
+          name={summary.name}
+          token={token}
+          simpleMode={false}
+          targets={deployState.targets}
+          onStatusChange={handlers.onPlaygroundStatusChange}
+          onOpenLog={jobsState.onOpenLogById}
+          onAuthError={handlers.onChildAuthError}
+        />
+      </Suspense>
       <div id="dev-export-section">
         <ExportStepCard
           projectName={summary.name}
@@ -728,11 +763,13 @@ export function DeveloperWorkspaceView(props: WorkspaceSharedProps) {
           onAuthError={handlers.onChildAuthError}
         />
       </div>
-      <DevExportCard
-        name={summary.name}
-        token={token}
-        onAuthError={handlers.onChildAuthError}
-      />
+      <Suspense fallback={LAZY_FALLBACK}>
+        <DevExportCard
+          name={summary.name}
+          token={token}
+          onAuthError={handlers.onChildAuthError}
+        />
+      </Suspense>
       <AdvancedLabsPanel
         name={summary.name}
         token={token}
@@ -783,15 +820,17 @@ export function PlaygroundView({
           返回工程工作台
         </button>
       </div>
-      <PlaygroundPanel
-        name={summary.name}
-        token={token}
-        simpleMode={isSimple}
-        targets={targets}
-        onStatusChange={onStatusChange}
-        onOpenLog={onOpenLog}
-        onAuthError={onAuthError}
-      />
+      <Suspense fallback={LAZY_FALLBACK}>
+        <PlaygroundPanel
+          name={summary.name}
+          token={token}
+          simpleMode={isSimple}
+          targets={targets}
+          onStatusChange={onStatusChange}
+          onOpenLog={onOpenLog}
+          onAuthError={onAuthError}
+        />
+      </Suspense>
     </>
   );
 }

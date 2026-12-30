@@ -110,6 +110,7 @@ class ExecutionPlan(Strict):
     needs_venv_bootstrap: bool = False
     reuse_system_torch: bool = False
     fallback_used: bool = False
+    training_backend: str | None = None
     reasons: list[str] = Field(default_factory=list)
 
 
@@ -122,6 +123,7 @@ class PlanOptions:
     image: str | None = None
     gpu: str = "all"
     allow_flash_attn: bool = False
+    training_backend: str | None = None
 
 
 def parse_cuda_version(raw: str | None) -> tuple[int, int] | None:
@@ -337,12 +339,13 @@ def decide_execution_plan(
         else None
     )
     if opts.requested_mode == "host":
-        return ExecutionPlan(
+        plan = ExecutionPlan(
             mode="host",
             python_executable=env.python_executable,
             cuda_wheel=cuda_wheel,
             reasons=["显式指定 requested_mode=host，使用宿主 Python 环境"],
         )
+        return plan.model_copy(update={"training_backend": opts.training_backend})
     selected, fallback_used = _select_container_engine(env, opts.preferred_engine)
     if opts.requested_mode == "container":
         if selected is None:
@@ -351,16 +354,18 @@ def decide_execution_plan(
                 code=EXIT_NO_RUNTIME,
                 hint="请启动 podman/docker 守护进程，或改用 requested_mode='auto'/'host'",
             )
-        return _container_plan(opts, selected, fallback_used, cuda_wheel, use_gpu)
-    if env.os_name.lower() == "darwin" or env.accelerator == "mps":
-        return ExecutionPlan(
+        plan = _container_plan(opts, selected, fallback_used, cuda_wheel, use_gpu)
+    elif env.os_name.lower() == "darwin" or env.accelerator == "mps":
+        plan = ExecutionPlan(
             mode="host",
             python_executable=env.python_executable,
             reasons=["macOS/MPS 环境默认使用宿主 Python 执行"],
         )
-    if selected is not None:
-        return _container_plan(opts, selected, fallback_used, cuda_wheel, use_gpu)
-    return _managed_venv_plan(env, use_gpu, cuda_wheel)
+    elif selected is not None:
+        plan = _container_plan(opts, selected, fallback_used, cuda_wheel, use_gpu)
+    else:
+        plan = _managed_venv_plan(env, use_gpu, cuda_wheel)
+    return plan.model_copy(update={"training_backend": opts.training_backend})
 
 
 def _probe_container_engine(name: ContainerEngine) -> tuple[bool, bool]:

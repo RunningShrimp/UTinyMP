@@ -127,6 +127,7 @@ def plan_options_for_project(project_dir: Path) -> runtime_plan.PlanOptions:
         preferred_engine=runtime.engine,
         image=runtime.image,
         gpu=runtime.gpu,
+        training_backend=spec.training.steps[0].backend if spec.training.steps else None,
     )
 
 
@@ -240,7 +241,10 @@ def _remote_argv(
 
 
 def _non_container_env(
-    settings: runner.RuntimeSettings, plan: runtime_plan.ExecutionPlan
+    settings: runner.RuntimeSettings,
+    plan: runtime_plan.ExecutionPlan,
+    *,
+    venv_python: str = "",
 ) -> dict[str, str]:
     """非容器模式（managed_venv / host）注入 hub 与非交互训练环境变量。"""
     if plan.mode == "container":
@@ -251,6 +255,9 @@ def _non_container_env(
     }
     if settings.model_source == "modelscope":
         env["USE_MODELSCOPE_HUB"] = "1"
+    clean_py = venv_python.strip()
+    if plan.mode == "managed_venv" and plan.training_backend == "unsloth_trl" and clean_py:
+        env["FTFLOW_UNSLOTH_PYTHON"] = clean_py
     return env
 
 
@@ -586,11 +593,13 @@ def _submit_remote_job(
     try:
         venv_python = ctx.venv_python.strip()
         if venv_python:
-            _remote_venv.record_managed_venv_python(root, alias, venv_python)
+            _remote_venv.record_managed_venv_python(
+                root, alias, venv_python, engine=ctx.plan.training_backend
+            )
         synced = remote.sync_project(ctx.target, project_dir, ctx.job_id, extra=(run_relative,))
         note = _RemoteNote(alias, ctx.target, ctx.job_id, synced, ctx.plan.model_dump())
         _write_remote_note(run.run_dir, note)
-        extra_env = _non_container_env(ctx.settings, ctx.plan)
+        extra_env = _non_container_env(ctx.settings, ctx.plan, venv_python=ctx.venv_python)
         spec = _build_job_spec(
             _JobSpecInput(
                 ctx.job_id,

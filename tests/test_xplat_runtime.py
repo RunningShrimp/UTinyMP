@@ -409,14 +409,19 @@ def _assert_backend_static_parity(jobs: dict[str, Any], local_ci: str) -> None:
             "scripts/acceptance_preflight.py desktop/scripts/prepare_python_runtime.py"
         ),
     )
-    wheel_asset = "ftflow/assets/templates/project/_runtime.py.tpl"
+    wheel_assets = (
+        "ftflow/assets/templates/project/project.yaml",
+        "ftflow/assets/templates/project/_runtime.py.tpl",
+        "ftflow/assets/docker/ftflow-runtime.Dockerfile",
+    )
     for cmd in shared_cmds:
         assert cmd in ci_text
         assert cmd in static_body
     assert "bash scripts/fitness_check.sh" in ci_text
     assert 'bash "$ROOT/scripts/fitness_check.sh"' in static_body
-    assert wheel_asset in ci_text
-    assert wheel_asset in wheel_body
+    for asset in wheel_assets:
+        assert asset in ci_text
+        assert asset in wheel_body
 
 
 def _assert_backend_test_parity(jobs: dict[str, Any], local_ci: str) -> None:

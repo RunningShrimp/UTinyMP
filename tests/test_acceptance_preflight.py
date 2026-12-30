@@ -196,6 +196,43 @@ def test_whitespace_only_env_treated_as_absent(monkeypatch: pytest.MonkeyPatch) 
     assert blank not in text_out
 
 
+def test_compshare_probe_and_secret_non_leakage(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod = _load_module()
+    partial_snap = _make_snapshot(
+        mod,
+        tools={"ssh": True, "ssh-keygen": True, "ftflow": True, "compshare": True},
+        env_present={"COMPSHARE_PUBLIC_KEY": True, "COMPSHARE_PRIVATE_KEY": False},
+    )
+    partial_m3 = mod.evaluate_gates(partial_snap, ("m3_cloud_gpu",))[0]
+    assert partial_m3.status == "partial"
+    assert "tool:compshare" in partial_m3.present
+    assert "env:COMPSHARE_KEYS" in partial_m3.missing
+
+    full_no_gpu = _make_snapshot(
+        mod,
+        tools={"ssh": True, "ssh-keygen": True, "ftflow": True, "compshare": True},
+        env_present={"COMPSHARE_PUBLIC_KEY": True, "COMPSHARE_PRIVATE_KEY": True},
+    )
+    no_gpu_m3 = mod.evaluate_gates(full_no_gpu, ("m3_cloud_gpu",))[0]
+    assert no_gpu_m3.status != "ready"
+    assert "env:COMPSHARE_KEYS" in no_gpu_m3.present
+
+    pub_secret = "cs-pub-sentinel-xyz-987"
+    priv_secret = "cs-priv-sentinel-uvw-654"
+    monkeypatch.setenv("COMPSHARE_PUBLIC_KEY", pub_secret)
+    monkeypatch.setenv("COMPSHARE_PRIVATE_KEY", priv_secret)
+    snap = mod.collect_host_snapshot(REPO_ROOT)
+    assert snap.env_present["COMPSHARE_PUBLIC_KEY"] is True
+    assert snap.env_present["COMPSHARE_PRIVATE_KEY"] is True
+    payload = mod._build_payload(snap, mod.evaluate_gates(snap, ("m3_cloud_gpu",)))
+    json_out = json.dumps(payload, ensure_ascii=False)
+    text_out = mod._format_text(payload)
+    for secret in (pub_secret, priv_secret):
+        assert secret not in repr(snap)
+        assert secret not in json_out
+        assert secret not in text_out
+
+
 def test_cli_json_strict_and_unknown_gate() -> None:
     ok_proc = subprocess.run(
         [sys.executable, str(SCRIPT_PATH), "--json"],

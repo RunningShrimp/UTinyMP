@@ -33,7 +33,7 @@ GATE_IDS: tuple[str, ...] = (
 )
 
 PROBED_TOOLS: tuple[str, ...] = (
-    "ssh", "ssh-keygen", "ftflow", "nvidia-smi", "docker", "podman",
+    "ssh", "ssh-keygen", "ftflow", "nvidia-smi", "docker", "podman", "compshare",
     "docling", "mineru", "llama-imatrix", "llama-quantize", "curl", "python3",
     "claude", "cursor", "cargo", "rustc", "pnpm", "node",
     "uv", "pkg-config", "xcodebuild", "signtool",
@@ -41,6 +41,7 @@ PROBED_TOOLS: tuple[str, ...] = (
 PROBED_MODULES: tuple[str, ...] = ("unsloth", "trl", "mlx_lm", "mlx_vlm", "vllm")
 PROBED_ENV_KEYS: tuple[str, ...] = (
     "RUNPOD_API_KEY", "AUTODL_API_KEY", "VAST_API_KEY",
+    "COMPSHARE_PUBLIC_KEY", "COMPSHARE_PRIVATE_KEY",
     "VLLM_ENDPOINT", "OPD_ENDPOINT", "SIGNPATH_API_TOKEN",
 )
 PREPARE_RUNTIME_REL = Path("desktop") / "scripts" / "prepare_python_runtime.py"
@@ -146,12 +147,17 @@ def _has_tool(snap: HostSnapshot, name: str) -> bool:
 
 def _eval_m3_cloud_gpu(snap: HostSnapshot) -> GateResult:
     has_container = _has_tool(snap, "docker") or _has_tool(snap, "podman")
+    has_cs_keys = snap.env_present.get("COMPSHARE_PUBLIC_KEY", False) and snap.env_present.get(
+        "COMPSHARE_PRIVATE_KEY", False
+    )
     checks = (
         ("tool:ssh", _has_tool(snap, "ssh")),
         ("tool:ssh-keygen", _has_tool(snap, "ssh-keygen")),
         ("tool:ftflow", _has_tool(snap, "ftflow")),
         ("gpu:nvidia-smi", snap.gpu_detected),
         ("container:docker_or_podman", has_container),
+        ("tool:compshare", _has_tool(snap, "compshare")),
+        ("env:COMPSHARE_KEYS", has_cs_keys),
     )
     present, missing = _split_presence(checks)
     base_ok = all(_has_tool(snap, k) for k in ("ssh", "ssh-keygen", "ftflow"))
