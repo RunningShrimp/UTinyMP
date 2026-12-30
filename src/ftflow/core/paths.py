@@ -19,7 +19,8 @@ TEMP_PROJECT_PREFIX = ".tmp-"
 
 TEMPLATE_DIR = package_asset_dir("templates") / "project"
 PIPELINE_PATH = "pipelines/data_pipeline.yaml"
-# TODO(phase-3): 将配方文件名下沉到 EngineAdapter 端口，移除此处引擎命名约定。
+# 默认回退配方相对路径；多引擎活动配方解析统一走 ports.recipe_relpath_for_backend
+# 与 ports.active_recipe_relpaths。
 RECIPE_PATH = "recipes/llamafactory_sft.yaml"
 TRAIN_RECIPE_PATH = "train/recipe.yaml"
 TEACHER_PATH = "distill/teacher.yaml"

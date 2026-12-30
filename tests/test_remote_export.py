@@ -1195,3 +1195,38 @@ def test_remote_export_prefers_managed_venv_python_and_modelscope_env(
     ws_spec = remote_export._build_remote_job_spec(ws_plan, "job-exp-ws", ws_cmd)
     assert ws_cmd[0] == "/opt/system/bin/python3"
     assert ws_spec["env"]["PATH_PREFIX"] == "/opt/system/bin"
+
+
+def test_remote_export_selects_engine_specific_venv_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, project, _client = _setup_workspace(tmp_path)
+    _stub_verified_remote(monkeypatch)
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "unsloth_trl"
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    unsloth_py = "/root/.ftflow/venv-unsloth_trl/bin/python"
+    monkeypatch.setattr(
+        remote,
+        "get_remote",
+        lambda _r, _a: {
+            "host": "198.51.100.10",
+            "user": "root",
+            "port": 22,
+            "python": "/opt/system/bin/python3",
+            "managed_venv_python": "/root/.ftflow/venv/bin/python",
+            "managed_venv_pythons": {"unsloth_trl": unsloth_py},
+        },
+    )
+    plan = remote_export._build_remote_plan(
+        root, "demo", "gpu-1", remote_export.RemoteExportOptions(fmt="merged")
+    )
+    assert plan.training_backend == "unsloth_trl"
+    cmd = remote_export._build_remote_command(plan, "experiments/exp-001", "")
+    spec = remote_export._build_remote_job_spec(plan, "job-exp-unsloth", cmd)
+    assert cmd[0] == unsloth_py
+    assert spec["env"]["PATH_PREFIX"] == "/root/.ftflow/venv-unsloth_trl/bin"
+

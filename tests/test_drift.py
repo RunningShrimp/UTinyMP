@@ -312,3 +312,42 @@ def test_drift_ten_new_keys_zero_legacy_false_drift_and_detect_only_code_wins(
         assert key in joined
     assert result["patched"] == []
 
+
+def test_drift_unsloth_trl_no_false_positive_and_detects_edit(tmp_path: Path) -> None:
+    """unsloth_trl 配方不含 finetuning_type/quantization_bit 时不得误报 method 漂移。"""
+    _ws, project = make(tmp_path)
+    proj = load_spec(project)
+    step = proj.training.steps[0].model_dump(exclude_none=True)
+    step["backend"] = "unsloth_trl"
+    step["method"] = "lora"
+    step["precision"] = "bf16"
+    patch_spec(
+        project,
+        {"training": {**proj.training.model_dump(exclude_none=True), "steps": [step]}},
+    )
+    updated = load_spec(project)
+    rendered = render_files(updated)
+    assert "recipes/unsloth_trl.yaml" in rendered
+    for rel in ("train/recipe.yaml", "recipes/unsloth_trl.yaml"):
+        dest = project / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(rendered[rel], encoding="utf-8")
+
+    clean_report = drift.detect_drift(project)
+    assert clean_report.drifts == ()
+
+    unsloth_path = project / "recipes" / "unsloth_trl.yaml"
+    original_text = unsloth_path.read_text(encoding="utf-8")
+    tampered = original_text.replace(
+        "model_name_or_path: Qwen/Qwen2.5-0.5B-Instruct",
+        "model_name_or_path: Qwen/Qwen3-8B",
+    )
+    assert tampered != original_text
+    unsloth_path.write_text(tampered, encoding="utf-8")
+
+    tampered_report = drift.detect_drift(project)
+    assert any(
+        entry.file == "recipes/unsloth_trl.yaml" and entry.key == "model_name_or_path"
+        for entry in tampered_report.drifts
+    )
+

@@ -31,10 +31,12 @@ from ftflow.core import ports
 from ftflow.core.errors import FtwError
 from ftflow.core.paths import (
     LOCK_PATH,
-    RECIPE_PATH,
     TRAIN_RECIPE_PATH,
     assert_no_symlink_chain,
     template_hash,
+)
+from ftflow.core.paths import (
+    RECIPE_PATH as RECIPE_PATH,
 )
 from ftflow.core.spec import load_project
 
@@ -125,7 +127,6 @@ STANDALONE_TIMEOUT_S = 120
 BUILD_DATA_MISSING_SOURCE_EXIT = 4
 MAX_MARKER_DEPTH = 32
 _NORMALIZE_PKG_RE = re.compile(r"[-_.]+")
-_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 @dataclass(frozen=True)
@@ -583,41 +584,13 @@ def _lock_issues(project_dir: Path, pinned: dict[str, str]) -> list[Issue]:
     return issues
 
 
-def _is_safe_recipe_relpath(relpath: Any) -> bool:
-    """校验配方相对路径不含越界（..）、前导斜杠、反斜杠、盘符或控制字符。"""
-    if not isinstance(relpath, str):
-        return False
-    cleaned = relpath.strip()
-    if not cleaned or cleaned != relpath:
-        return False
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
-        return False
-    if cleaned.startswith(("/", "\\")) or "\\" in cleaned or _WIN_DRIVE_RE.match(cleaned):
-        return False
-    return all(part and part not in {".", ".."} for part in cleaned.split("/"))
+_is_safe_recipe_relpath = ports.is_safe_recipe_relpath
 
 
 def _active_recipe_relpath(project_dir: Path) -> str:
     """按 project.yaml 首步 backend 解析活动配方路径；未知/非法路径回退默认 RECIPE_PATH。"""
-    spec_path = project_dir / "project.yaml"
-    if not spec_path.is_file():
-        return RECIPE_PATH
-    try:
-        raw = yaml.safe_load(_read(spec_path))
-    except yaml.YAMLError:
-        return RECIPE_PATH
-    training = raw.get("training") if isinstance(raw, dict) else None
-    steps = training.get("steps") if isinstance(training, dict) else None
-    first = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else {}
-    backend = first.get("backend")
-    if not isinstance(backend, str) or not backend.strip():
-        return RECIPE_PATH
-    try:
-        adapter = ports.get_engine_adapter(backend)
-    except FtwError:
-        return RECIPE_PATH
-    rel = getattr(adapter, "RECIPE_PATH", RECIPE_PATH)
-    return rel if _is_safe_recipe_relpath(rel) else RECIPE_PATH
+    backend = ports.project_backend_from_yaml(project_dir)
+    return ports.recipe_relpath_for_backend(backend)
 
 
 def _recipe_issues(project_dir: Path) -> list[Issue]:

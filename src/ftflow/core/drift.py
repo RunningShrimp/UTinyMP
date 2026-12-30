@@ -26,11 +26,10 @@ from typing import Any
 
 import yaml
 
-from ftflow.core import edits, workspace
+from ftflow.core import edits, ports, workspace
 from ftflow.core.errors import EXIT_APPROVAL, EXIT_CONFIG, FtwError
 from ftflow.core.generator import (
     PIPELINE_PATH,
-    RECIPE_PATH,
     SPEC_PARAM_MAP,
     TEACHER_PATH,
     TRAIN_RECIPE_PATH,
@@ -150,7 +149,7 @@ def _recipe_drift(
         "finetuning_type": finetuning_type,
         "quantization_bit": quantization_bit,
     }
-    for relative in (TRAIN_RECIPE_PATH, RECIPE_PATH):
+    for relative in ports.active_recipe_relpaths(step.backend):
         disk = _load_yaml(project_dir / relative)
         fresh = _load_yaml_from_text(rendered.get(relative, ""))
         if not isinstance(disk, dict) or not isinstance(fresh, dict):
@@ -160,6 +159,8 @@ def _recipe_drift(
             if _values_differ(spec_value, code_value):
                 drifts.append(DriftEntry(relative, pointer, key, spec_value, code_value))
         for key, spec_value in derived.items():
+            if key not in fresh and key not in disk:
+                continue
             code_value = disk.get(key)
             if _values_differ(spec_value, code_value):
                 drifts.append(

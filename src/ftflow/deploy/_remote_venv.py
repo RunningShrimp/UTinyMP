@@ -6,7 +6,7 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -193,19 +193,38 @@ def _remotes_lock(root: Path) -> Iterator[None]:
 
 
 def _apply_venv_python_field(entry: dict[str, Any], clean_path: str, engine: str | None) -> bool:
-    key = (engine or "").strip() or DEFAULT_MANAGED_VENV_ENGINE
-    if key == DEFAULT_MANAGED_VENV_ENGINE:
+    spec = _resolve_engine_venv_spec(engine)
+    if spec.is_default:
         if entry.get("managed_venv_python") == clean_path:
             return False
         entry["managed_venv_python"] = clean_path
         return True
     pythons = entry.get("managed_venv_pythons")
     updated = dict(pythons) if isinstance(pythons, dict) else {}
-    if updated.get(key) == clean_path:
+    if updated.get(spec.engine) == clean_path:
         return False
-    updated[key] = clean_path
+    updated[spec.engine] = clean_path
     entry["managed_venv_pythons"] = updated
     return True
+
+
+def resolve_recorded_venv_python(
+    target: Mapping[str, Any],
+    engine: str | None = None,
+) -> str:
+    """按引擎优先级解析远端登记的 Python：分引擎 venv > 默认 venv > 目标 python > python3。"""
+    eng = (engine or "").strip()
+    if eng and eng != DEFAULT_MANAGED_VENV_ENGINE:
+        pythons = target.get("managed_venv_pythons")
+        if isinstance(pythons, Mapping):
+            selected = str(pythons.get(eng) or "").strip()
+            if selected:
+                return selected
+    return (
+        str(target.get("managed_venv_python") or "").strip()
+        or str(target.get("python") or "").strip()
+        or "python3"
+    )
 
 
 def record_managed_venv_python(
@@ -216,6 +235,7 @@ def record_managed_venv_python(
     engine: str | None = None,
 ) -> None:
     """将引导完成的远端受管 Python 路径回写 state/remotes.json（原子 0600，按引擎分键）。"""
+    _resolve_engine_venv_spec(engine)
     clean_path = python_path.strip()
     if not clean_path:
         return

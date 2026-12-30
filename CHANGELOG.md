@@ -5,7 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); eve
 
 ## [Unreleased] — `0.1.0（未打 tag）`
 
-### Wave 23 — Web 主包 `< 500 kB` 拆分、M5 `unsloth_trl` 远端托管 venv 与 Wave 22 Minor 收口（2026-12-30）
+### Wave 24 — 多引擎配方统一解析、远端导出/试聊分引擎 venv 与 Web 懒加载错误边界（2026-12-30）
+
+- **Web 懒加载错误边界与回退复用**：新增全局与懒路由/弹窗 `LabErrorBoundary`（支持自定义提示、手动重试与 `resetKey` 自动复位）并单点复用 `LAZY_FALLBACK`，收口 Wave 23 Reviewer 2 全部 2 项 Minor。
+- **远端导出/试聊分引擎 venv 与校验收口**：`src/ftflow/core/runtime_plan.py`、`src/ftflow/deploy/_remote_venv.py`、`src/ftflow/deploy/remote_export.py` 与 `src/ftflow/deploy/remote_playground.py` 打通分引擎 `managed_venv_pythons` 解析、已有默认 venv 场景的系统 CUDA torch 复用透传及 `record_managed_venv_python` 引擎校验，收口 Wave 23 Reviewer 1 全部 3 项 Minor。
+- **多引擎配方统一解析与遗留 TODO 清零**：`src/ftflow/core/ports.py` 新增 `is_safe_recipe_relpath` / `recipe_relpath_for_backend` / `active_recipe_relpaths` / `project_backend_from_yaml`，统一 `verify` / `drift` / `recovery` / `_tools_extensions` 多引擎配方路径解析（`drift.py` 避免非 LLaMA-Factory 衍生键误报），清零仓库最后一条 `TODO(phase-3)`。
+
+### Wave 23 — Web 主包 `< 500 kB` 拆分、M5 `unsloth_trl` 远端托管 venv 与 Wave 22 Minor 收口（`fa1b267`，merge `3302c46`，2026-12-30）
 
 - **Web 主包 `< 500 kB` 拆分**：通过路由与面板 `React.lazy` 拆分消除 Vite `> 500 kB` 分包告警（`HomeView` 保持同步加载），并清理 `web/src/styles/07c-chat-assistant-cards.css` 末尾空行（编译 CSS SHA-256 字节级一致）。
 - **M5 `unsloth_trl` 引擎感知远端 `managed_venv` 与安全收口**：`src/ftflow/core/runtime_plan.py` 透传 `training_backend`，`src/ftflow/deploy/_remote_venv.py` 支持独立 `$HOME/.ftflow/venv-unsloth_trl`、`UNSLOTH_TRL_MANAGED_VENV_PACKAGES` 与 `managed_venv_pythons`（`mlx` fail-closed），`src/ftflow/deploy/dispatch.py` 注入 `FTFLOW_UNSLOTH_PYTHON`；同步收口 `sidecar_http.rs` 常量可见性与 `_remotes_lock` `O_NOFOLLOW`。

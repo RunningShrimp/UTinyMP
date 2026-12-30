@@ -51,6 +51,7 @@ from ftflow.core import (
     locks,
     model_export,
     paths,
+    ports,
     runner,
     runtime_plan,
     selector,
@@ -179,7 +180,8 @@ def _sync_recipes_after_apply(
     rendered = generator.render_files(updated_project)
     fresh_baselines: dict[str, str] = {}
     skipped: list[str] = []
-    for relative in (paths.RECIPE_PATH, paths.TRAIN_RECIPE_PATH):
+    backend = updated_project.training.steps[0].backend if updated_project.training.steps else None
+    for relative in ports.active_recipe_relpaths(backend):
         if relative in adopted or states.get(relative) in edits.HAND_EDITED_STATES:
             skipped.append(relative)
             continue

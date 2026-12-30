@@ -35,7 +35,7 @@ from ftflow.core.errors import (
     FtwError,
 )
 from ftflow.core.paths import PROJECT_NAME_PATTERN
-from ftflow.deploy import remote
+from ftflow.deploy import _remote_venv, remote
 
 TARGET_ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 EXPORT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -169,6 +169,7 @@ class _RemoteExportPlan:
     commands: list[str]
     cli: str
     model_source: str = "modelscope"
+    training_backend: str | None = None
 
 
 def _now_iso() -> str:
@@ -334,6 +335,7 @@ def _build_remote_plan(
         commands=commands,
         cli=cli,
         model_source=str(project.model.source or "").strip() or "modelscope",
+        training_backend=project.training.steps[0].backend if project.training.steps else None,
     )
 
 
@@ -410,19 +412,15 @@ def _stage_remote_export_inputs(
     return run_dir, tuple(extra_list), modelfile_rel
 
 
-def _export_python_bin(target: Mapping[str, Any]) -> str:
-    """优先使用已引导就绪的 managed_venv Python，回退目标登记解释器。"""
-    return (
-        str(target.get("managed_venv_python") or "").strip()
-        or str(target.get("python") or "").strip()
-        or "python3"
-    )
+def _export_python_bin(target: Mapping[str, Any], *, engine: str | None = None) -> str:
+    """优先使用对应引擎已引导就绪的 managed_venv Python，回退默认 venv 与目标登记解释器。"""
+    return _remote_venv.resolve_recorded_venv_python(target, engine=engine)
 
 
 def _build_remote_command(
     plan: _RemoteExportPlan, run_rel: str, modelfile_rel: str
 ) -> list[str]:
-    python_bin = _export_python_bin(plan.target)
+    python_bin = _export_python_bin(plan.target, engine=plan.training_backend)
     return [
         python_bin,
         "-c",
@@ -443,7 +441,7 @@ def _build_remote_command(
 def _build_remote_job_spec(
     plan: _RemoteExportPlan, job_id: str, command: list[str]
 ) -> dict[str, Any]:
-    python_bin = _export_python_bin(plan.target)
+    python_bin = _export_python_bin(plan.target, engine=plan.training_backend)
     env: dict[str, str] = {
         "PYTHONUNBUFFERED": "1",
         "WANDB_DISABLED": "true",

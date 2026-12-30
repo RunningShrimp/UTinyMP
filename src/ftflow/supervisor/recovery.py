@@ -28,7 +28,7 @@ from typing import Any, Literal
 
 import yaml
 
-from ftflow.core import generator, hardware, jobs, lifecycle, models, runner
+from ftflow.core import generator, hardware, jobs, lifecycle, models, ports, runner
 from ftflow.core import selector as selector
 
 # EXIT_APPROVAL 本模块不直接用：worker.py 按 recovery.EXIT_APPROVAL 取「停下等审批」
@@ -406,13 +406,13 @@ def _patch_recipes(
     配方是 Spec 的渲染物：半改状态比不改更危险，要么全改要么全不改；
     requires_new_run=True 时保留旧失败运行的 run_dir/recipe.yaml 原文作为取证（AGENTS §6.7 #6）。
     """
-    targets = [
-        project_dir / generator.RECIPE_PATH,
-        project_dir / generator.TRAIN_RECIPE_PATH,
-    ]
+    relpaths = ports.active_recipe_relpaths(ports.project_backend_from_yaml(project_dir))
+    targets = [project_dir / rel for rel in relpaths]
     if run_dir is not None and not preserve_run_recipe:
         targets.append(run_dir / "recipe.yaml")
-    originals = {p: p.read_text(encoding="utf-8") for p in targets if p.is_file()}
+    originals = {
+        p: p.read_text(encoding="utf-8") for p in targets if not p.is_symlink() and p.is_file()
+    }
     try:
         for path, before in originals.items():
             path.write_text(_patch_recipe_text(before, values), encoding="utf-8")

@@ -34,7 +34,7 @@ import yaml
 from ftflow.core import fs, jobs, paths, runner
 from ftflow.core.errors import EXIT_CONFIG, EXIT_REMOTE_UNREACHABLE, FtwError
 from ftflow.deploy import _remote_ssh as _ssh
-from ftflow.deploy import remote
+from ftflow.deploy import _remote_venv, remote
 
 PLAYGROUND_REMOTE_DIR = "state/playground_remote"
 TUNNEL_STARTUP_WAIT_S = 0.15
@@ -357,20 +357,37 @@ def _validate_options(opts: RemotePlaygroundOptions) -> tuple[str, str | None, i
     return alias, adapter, opts.idle_timeout_s
 
 
-def _project_model_source(proj_dir: Path) -> str:
-    """安全读取 project.yaml 的 model.source，缺失/空白/不可读回退 modelscope。"""
+def _project_runtime_meta(proj_dir: Path) -> tuple[str, str | None]:
+    """安全读取 project.yaml 的 model.source 与首步 training backend，异常回退默认值。"""
     spec_path = proj_dir / "project.yaml"
     try:
         paths.assert_no_symlink_chain(spec_path, proj_dir)
         if not spec_path.is_file():
-            return "modelscope"
+            return "modelscope", None
         raw = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
     except (FtwError, OSError, yaml.YAMLError):
-        return "modelscope"
-    model = raw.get("model") if isinstance(raw, dict) else None
-    if not isinstance(model, dict):
-        return "modelscope"
-    return str(model.get("source") or "").strip() or "modelscope"
+        return "modelscope", None
+    if not isinstance(raw, dict):
+        return "modelscope", None
+    model = raw.get("model")
+    source = (
+        str(model.get("source") or "").strip() or "modelscope"
+        if isinstance(model, dict)
+        else "modelscope"
+    )
+    training = raw.get("training")
+    steps = training.get("steps") if isinstance(training, dict) else None
+    backend: str | None = None
+    if isinstance(steps, list) and steps and isinstance(steps[0], dict):
+        raw_backend = str(steps[0].get("backend") or "").strip()
+        backend = raw_backend or None
+    return source, backend
+
+
+def _project_model_source(proj_dir: Path) -> str:
+    """安全读取 project.yaml 的 model.source，缺失/空白/不可读回退 modelscope。"""
+    model_source, _backend = _project_runtime_meta(proj_dir)
+    return model_source
 
 
 def _build_remote_spec(
@@ -495,18 +512,19 @@ def _dispatch_remote_serve(
 
 
 def _resolve_target_and_ports(
-    root: Path, alias: str, opts: RemotePlaygroundOptions, hooks: _ResolvedHooks
+    root: Path,
+    alias: str,
+    opts: RemotePlaygroundOptions,
+    hooks: _ResolvedHooks,
+    *,
+    engine: str | None = None,
 ) -> tuple[dict[str, Any], str, int, int]:
     target = hooks.get_remote_fn(root, alias)
     if hooks.ensure_host_key_fn is not None:
         hooks.ensure_host_key_fn(target, accept_new=False)
     else:
         remote.ensure_host_key(root, alias, accept_new=False)
-    python_path = (
-        str(target.get("managed_venv_python") or "").strip()
-        or str(target.get("python") or "").strip()
-        or "python3"
-    )
+    python_path = _remote_venv.resolve_recorded_venv_python(target, engine=engine)
     local_port = opts.local_port or _pick_local_free_port()
     remote_port = opts.remote_port or validate_port(
         hooks.free_port_fn(target, python_path), label="remote_port"
@@ -525,8 +543,10 @@ def start_remote_playground(
     """同步工程并在远端 GPU 独占启动 ``serve/app.py``，再拉起本机 SSH 端口转发隧道。"""
     alias, adapter_path, idle_timeout_s = _validate_options(opts)
     h = _resolve_hooks(hooks)
-    target, python_path, local_port, remote_port = _resolve_target_and_ports(root, alias, opts, h)
-    model_source = _project_model_source(proj_dir)
+    model_source, training_backend = _project_runtime_meta(proj_dir)
+    target, python_path, local_port, remote_port = _resolve_target_and_ports(
+        root, alias, opts, h, engine=training_backend
+    )
     # 先校验并构造隧道参数，确保参数非法时不向远端派发 GPU 任务。
     tunnel_argv = build_tunnel_argv(
         target, local_port, remote_port, known_hosts_fn=h.known_hosts_fn

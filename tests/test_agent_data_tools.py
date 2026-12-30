@@ -565,3 +565,33 @@ def test_audit_run_rejects_symlink_report_without_overwriting_target(
         )
     assert dir_exc.value.code == EXIT_CONFIG
     assert outside_dir_file.read_text(encoding="utf-8") == "KEEP_DIR_TARGET"
+
+
+def test_sync_recipes_after_apply_unsloth_trl_and_skip_hand_edited(demo: Path) -> None:
+    """_sync_recipes_after_apply 应按 backend 重渲染 recipes/unsloth_trl.yaml，手改时跳过。"""
+    from ftflow.agent import _tools_extensions
+    from ftflow.core import edits, generator, spec
+
+    spec_path = demo / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "unsloth_trl"
+    spec_data["training"]["steps"][0]["method"] = "lora"
+    spec_data["training"]["steps"][0]["precision"] = "bf16"
+    spec_path.write_text(yaml.safe_dump(spec_data, allow_unicode=True), encoding="utf-8")
+    loaded, errs = spec.load_project(spec_path)
+    assert not errs
+    expected = generator.render_files(loaded)["recipes/unsloth_trl.yaml"]
+
+    skipped = _tools_extensions._sync_recipes_after_apply(demo, {}, set())
+    assert skipped == []
+    unsloth_path = demo / "recipes" / "unsloth_trl.yaml"
+    assert unsloth_path.read_text(encoding="utf-8") == expected
+
+    hand_text = "# hand edited\n"
+    unsloth_path.write_text(hand_text, encoding="utf-8")
+    hand_state = next(iter(edits.HAND_EDITED_STATES))
+    skipped_hand = _tools_extensions._sync_recipes_after_apply(
+        demo, {"recipes/unsloth_trl.yaml": hand_state}, set()
+    )
+    assert "recipes/unsloth_trl.yaml" in skipped_hand
+    assert unsloth_path.read_text(encoding="utf-8") == hand_text

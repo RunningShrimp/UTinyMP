@@ -1,5 +1,6 @@
 import { Fragment, Suspense, lazy } from "react";
 import { AutoPipelineBar } from "../components/AutoPipelineBar";
+import { LAZY_FALLBACK } from "../components/LabErrorBoundary";
 import type { Job, Target } from "../lib/api";
 import { jobStatusLabel } from "../lib/domain_ui";
 import {
@@ -19,7 +20,6 @@ const ExportDeployPanel = lazy(() =>
 const JobMonitorSection = lazy(() =>
   import("../components/JobMonitorSection").then((m) => ({ default: m.JobMonitorSection })),
 );
-const LAZY_FALLBACK = <div className="muted">加载模块中…</div>;
 
 export type JobConfirmRowProps = {
   job: Job;
