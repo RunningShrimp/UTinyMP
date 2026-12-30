@@ -96,7 +96,7 @@ def _start_build_job(root: Path, name: str, exec_map: Mapping[str, Any]) -> dict
 def _run_audit_step(project_dir: Path) -> dict[str, Any]:
     """链第④步：只读重叠审计（08 §5 #2：M1 不过不阻断），报告落 reports/leakage.json。"""
     result = audit.audit_overlaps(project_dir, require_splits=False)
-    report = project_dir / "reports" / "leakage.json"
+    report = paths.assert_no_symlink_chain(project_dir / "reports" / "leakage.json", project_dir)
     report.parent.mkdir(parents=True, exist_ok=True)
     report.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
     return result
@@ -414,7 +414,7 @@ def _enter_briefing(
     同步 + pending kind=brief 卡片；返回消息 refs（简报路径）。"""
     _reject_pending_brief(root, cid, state, "生成新简报，撤销旧卡片")
     ref = _brief_ref(cid)
-    path = root / ref
+    path = paths.assert_no_symlink_chain(root / ref, root)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = yaml.safe_dump(dict(brief), allow_unicode=True, sort_keys=False)
     path.write_text(payload, encoding="utf-8")

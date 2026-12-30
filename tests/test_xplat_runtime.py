@@ -23,7 +23,7 @@ from ftflow.supervisor.monitor import evaluator
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SUPERVISOR_DIR = REPO_ROOT / "src" / "ftflow" / "supervisor"
-REMOTE_SSH_FILE = REPO_ROOT / "src" / "ftflow" / "deploy" / "_remote_ssh.py"
+DEPLOY_DIR = REPO_ROOT / "src" / "ftflow" / "deploy"
 CI_FILE = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 TEST_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestOnly1234567890 tester@host"
 
@@ -41,8 +41,9 @@ def _top_level_imports(path: Path) -> set[str]:
 
 def test_no_top_level_posix_imports_in_supervisor_and_ssh() -> None:
     forbidden = {"fcntl", "pty", "termios"}
-    targets = sorted(SUPERVISOR_DIR.rglob("*.py")) + [REMOTE_SSH_FILE]
-    assert targets
+    targets = sorted(SUPERVISOR_DIR.rglob("*.py")) + sorted(DEPLOY_DIR.glob("_remote_ssh*.py"))
+    assert DEPLOY_DIR / "_remote_ssh.py" in targets
+    assert DEPLOY_DIR / "_remote_ssh_bootstrap.py" in targets
     for path in targets:
         bad = _top_level_imports(path) & forbidden
         assert not bad, f"{path.relative_to(REPO_ROOT)} 顶层导入了 POSIX 专属模块：{sorted(bad)}"

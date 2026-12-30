@@ -1,0 +1,70 @@
+# Changelog
+
+All notable changes to `model_train_framework` (`ftflow`, version `0.1.0（未打 tag）`) are documented here.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); every commit SHA, merge commit, and PR status below is verified against `main`.
+
+## [Unreleased] — `0.1.0（未打 tag）`
+
+### Wave 20 — 永久行数棘轮、安全加固、PR 清理与真机验收清单（2026-12-30）
+
+- **行数硬棘轮**：在 `scripts/fitness_check.sh` 固化 `src/ftflow/**/*.py` `< 1,000` 行硬棘轮（白名单仅 `src/ftflow/deploy/remote_agent.py`）；在 `web/scripts/check_hygiene.mjs` 固化 `web/src/**/*.{ts,tsx}` `< 1,000` 行硬棘轮（白名单仅 `web/src/lib/api.generated.ts`，CSS 豁免）并补齐 `web/scripts/check_hygiene.test.mjs`。
+- **安全与静态检查加固**：补齐 `_planner_state.py` 软链链守卫与 `_remote_ssh_bootstrap.py` POSIX AST 守卫；在 `docs/guide/gates.md` 纳入 `scripts/acceptance_preflight.py` 的 `mypy` 检查与卫生检查单测。
+- **PR 清理追溯**：核对并关闭两个已被 `main` 完整覆盖的旧 PR（0 未移植 diff）：
+  - PR #2（`chore/local-ci-act-sharding`）：**CLOSED** — 已由 `2780ce9`（merge `5261c5c`）取代并完整集成 `scripts/local_ci.sh` 与 3 分片 `backend-test`。
+  - PR #3（`fix/remote-cloud-gpu-smoke`）：**CLOSED** — 已由 `6a31a84`（merge `fea1145`）完整移植并加固 RTX 3080 Ti `managed_venv` 修复。
+- **真机与三端发布验收预检**：新增 `scripts/acceptance_preflight.py` 只读预检脚本与 `docs/guide/hardware-desktop-acceptance.md` 验收手册，对应 `AGENTS.md §1.3` 的 5 项待验门禁。
+
+### Waves 10–19 — 全仓前后端无环模块化拆分与测试类型门禁
+
+- **里程碑**：达成除 `src/ftflow/deploy/remote_agent.py` 与 `web/src/lib/api.generated.ts` 外全仓手写源码 **0 个 `>= 1,000` 行文件**（Wave 19 实测 `src/ftflow/**/*.py` 最大 `deploy/remote.py` 996 行；`web/src/**/*.{ts,tsx}` 最大 `lib/domain_ui.ts` 933 行）。
+- **Wave 19**（`4e38849`，merge `0067735`）：消除最后一批 `>= 1,000` 行后端模块（含 `_planner_state.py → _planner_io.py`）并收口 Wave 18 Minor。
+- **Wave 18**（`534f4ba`，merge `78989ea`）：拆分 `routes_playground`、`generator`、`autoresearch`、`collect`、`_tools_data_code → _tools_approval` 并压缩 `AGENTS.md`。
+- **Wave 17**（`1612f7f`，merge `9b22992`）：拆分 `routes_data`、`selector`、`data_workbench`、`dispatch`、`_planner_actions → _planner_post_actions`（除 `remote_agent.py` 外零 `>= 1,100` 行）并收口 Wave 16 Minor。
+- **Wave 16**（`87cf23f`，merge `e71f41a`）：拆分 `dataset_hub`、`model_export`、`routes_projects`、`_chat_store → _chat_db`、`remote → _remote_doctor` 并收口 Wave 15 Minor。
+- **Wave 15**（`590edd2`，merge `3d0d3e3`）：拆分 `routes_data`、`routes_mcp`、`_cmd_ops`、`App` 与 `lib/api/{data,projects,v2_ops}`（手写 `web/src` 零 `> 1,000` 行）并收口 Wave 14 Minor。
+- **Wave 14**（`e83f6a9`，merge `9cac8ab`）：拆分 `recovery`、`upgrade_regression`、`ProjectManage`、`NewProject`、`Playground → PlaygroundControls`（`web/src/components/` 零 `> 1,000` 行）并收口 Wave 13 Minor。
+- **Wave 13**（`1120675`，merge `aeefe19`）：拆分 `generator`、`_cmd_project`、`PublicDatasetPanel`、`DataLabPanel → DataLabCards`、`NewProjectModal → newProjectHelpers` 并收口 Wave 12 Minor。
+- **Wave 12**（`a58bc24`，merge `83400ad`）：拆分 `routes_projects`、`importer`、`ChatView`、`TargetsPanel`（`< 650` 行）、`PlaygroundPanel → playgroundHelpers` 并收口 Wave 11 Minor。
+- **Wave 11**（`c6cd4b1`，merge `6b02602`）：新增 `web/tsconfig.test.json` 严格测试类型门禁，拆分 `dataset_hub`、`model_export`、`TargetsPanel` 并收口 ingest/测试 Minor。
+- **Wave 10**（`02a4643`，merge `5a80d49`）：收口 Wave 9 加固 Minor，拆分 `routes_data` 与 `DataLabPanel`，补齐 `LlamaCppConfirmModal`/`dataLabHelpers` 单测并同步 `README.md`/`docs/guide/gates.md`。
+
+### Wave 9 — 云卡 GPU 修复移植、`llama.cpp b13801` 与桌面退出 UX（`6a31a84`，merge `fea1145`）
+
+- 移植并加固 **PR #3**（已关闭）的 RTX 3080 Ti `managed_venv` 只读脚本重定位、`PROBE_SCRIPT` Conda 探测、`_runtime.py` 同步与非容器 env 修复。
+- 固定 `llama.cpp` `b13801` 四平台核验 SHA-256 清单与安全下载器。
+- 落地 M4-B R1 交互式安全退出确认弹窗（`DesktopShellControls`）。
+
+### M4-B — Tauri 2 桌面壳与本地 CI（`d6028a5`、`2780ce9`，merge `5261c5c`）
+
+- 落地 Tauri 2 桌面壳、纯标准库 `ftflow-desktop-core` crate 与前后端桥接及发布 CI（ADR-0037）。
+- 集成 `scripts/local_ci.sh`（`host`/`act`）、3 分片 `backend-test`、`desktop-core` 目标与 CI job 断言（**取代并关闭 PR #2**）。
+
+### v2.0 — Agent 执行内核与安全加固（Waves 5–8）
+
+- **Wave 8**（`00765fe`）：`--compact` CLI 对等、多引擎 G1–G6 独立工程、P0 数据守卫与 Web ROI 面板。
+- **Wave 7**（`28a15d9`）：前端 `React.lazy` 懒分包拆分、跨模态 OOM 自愈修复、全量 pytest 基线清零与实时 `/api` + `/mcp` 冒烟。
+- **Wave 6**（`88e655c`）：后端与 `/mcp` 加固、接入 `AdvancedLabsPanel` Web UI 并同步 OpenAPI 契约。
+- **Wave 5**（`a63fa2a`）：Safe-AutoResearch、换底座回归、Trace 导入、精简 `/mcp` 与 Distill 2.0（ADR-0036）。
+
+### M5 — 多引擎 SPI、RFT、Tool-Calling 与 VLM（Wave 4，`8292528`）
+
+- 接入 `llamafactory`、`unsloth_trl`、`mlx` 适配器与能力声明、RFT 声明式评分器 DSL、Tool-Calling 守卫及 VLM / `llama-imatrix` 导出（ADR-0035）。
+
+### M4-A — 跨平台、Cloud FinOps 与文档造数（Wave 3，`361045a`）
+
+- 落地跨平台文件锁与路径/权限核心、`--compact` CLI、`web --app`、Cloud FinOps 与文档解析造数（ADR-0034）。
+
+### Stage 0 / M3-C — 技能规范、远端 FinOps 与回流飞轮（Waves 1–2）
+
+- **Wave 2**（`74f2eb5`）：远端导出、远端试聊（Playground）与问答回流飞轮 API/UI 接线。
+- **Wave 1**（`da31327`）：规范与 `SKILL.md`、远端 FinOps、并发/泄漏守卫、双序裁判（dual-order judge）、实验追踪与 ROI 估算。
+
+### 已知待真机 / 三端验收项（`AGENTS.md §1.3`）
+
+以下 5 项在当前无 GPU Linux 沙箱内仍为**未验证**，验收步骤与预检命令见 [`docs/guide/hardware-desktop-acceptance.md`](docs/guide/hardware-desktop-acceptance.md)：
+
+1. **M3-A/B/C 真实云卡 GPU 端到端闭环**：AutoDL 与 Runpod 完整训练、动态 CUDA（`cu118/121/124`）、Docker `--gpus`、遥测与远端导出/试聊。
+2. **M4-A 跨平台与外部集成真机核验**：Windows `LockFileEx`/`icacls`/`SSH_ASKPASS`、macOS/Windows CI、云厂商实盘 API 与 `docling`/`mineru` 二进制。
+3. **M5 多引擎与 VLM 真机核验**：CUDA `unsloth_trl` DAPO/FP8/NVFP4/QAT、Apple Silicon `mlx-lm`/`mlx-vlm` `--dequantize` fuse、`llama-imatrix` 与 `mmproj` 双文件 GGUF。
+4. **v2.0 实盘与外部客户端核验**：真实 Claude Code / Cursor 接入精简 `/mcp`、vLLM OPD 前缀 logprobs 与过夜 Safe-AutoResearch GPU 闭环。
+5. **M4-B 桌面壳三端打包与签名**：托管三端 CI（`desktop-core` / `desktop-release.yml`）与 SignPath 签名烟雾。

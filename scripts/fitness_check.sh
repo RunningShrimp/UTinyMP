@@ -2,20 +2,34 @@
 # 架构 fitness check（AGENTS §3.1 依赖方向、§3.3 #1 core 无引擎分支）。
 # 全部 grep 都是「应为空」：有命中就是分层被破坏（覆盖顶层、缩进延迟与 import_module）。
 set -euo pipefail
-cd "$(dirname "$0")/.."
-
-src_dir="${FTFLOW_FITNESS_SRC_DIR:-src/ftflow}"
-core_dir="${src_dir}/core"
-deploy_dir="${src_dir}/deploy"
+caller_pwd="$PWD"
+repo_root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$repo_root"
 
 fail() {
   echo "fitness check 未过：$1"
   exit 1
 }
 
+raw_src_dir="${FTFLOW_FITNESS_SRC_DIR:-}"
+if [ -z "$raw_src_dir" ]; then
+  src_dir="${repo_root}/src/ftflow"
+elif [[ "$raw_src_dir" == /* ]]; then
+  src_dir="$raw_src_dir"
+else
+  src_dir="${caller_pwd}/${raw_src_dir}"
+fi
+core_dir="${src_dir}/core"
+deploy_dir="${src_dir}/deploy"
+
+[ -d "$src_dir" ] || fail "缺少源码目录：$src_dir"
+[ -d "$core_dir" ] || fail "缺少目录：$core_dir"
+[ -d "$deploy_dir" ] || fail "缺少目录：$deploy_dir"
+
 scan_dir() {
   local dir="$1"
   local pattern="$2"
+  [ -d "$dir" ] || fail "缺少目录：$dir"
   (cd "$dir" && grep -rnE "$pattern" . --include='*.py' || true)
 }
 
@@ -39,4 +53,15 @@ engines=$(scan_dir "$core_dir" "'(llamafactory|unsloth|unsloth_trl|mlx)'|\"(llam
   | grep -vE '^\./spec\.py:' || true)
 [ -z "$engines" ] || { echo "$engines"; fail "core 内出现引擎名字面量（分支风险）"; }
 
-echo "fitness check 通过：core 无反向依赖/adapters 越界、deploy 无 supervisor/agent 依赖、core 无引擎字面量"
+max_py_lines=1000
+oversized=""
+while IFS= read -r -d '' rel; do
+  [ "$rel" = "./deploy/remote_agent.py" ] && continue
+  lines=$(awk 'END { print NR + 0 }' "$src_dir/${rel#./}")
+  if [ "$lines" -ge "$max_py_lines" ]; then
+    oversized="${oversized}${rel#./}: ${lines} lines (>= ${max_py_lines})"$'\n'
+  fi
+done < <(cd "$src_dir" && find . -type f -name '*.py' -print0)
+[ -z "$oversized" ] || { printf '%s' "$oversized"; fail "存在 >= ${max_py_lines} 行的 Python 文件（白名单仅 deploy/remote_agent.py）"; }
+
+echo "fitness check 通过：core 无反向依赖/adapters 越界、deploy 无 supervisor/agent 依赖、core 无引擎字面量、全部 Python 文件 < ${max_py_lines} 行上限（白名单仅 deploy/remote_agent.py）"

@@ -95,3 +95,89 @@ def test_fitness_check_rejects_violations(tmp_path: Path, rel_path: str, content
 
     assert result.returncode != 0, f"expected failure for {rel_path}: {content}"
 
+
+def _write_lines(path: Path, count: int, *, trailing_newline: bool = True) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = "\n".join(f"# line {idx}" for idx in range(1, count + 1))
+    if count > 0 and trailing_newline:
+        body += "\n"
+    path.write_text(body, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "line_count", "trailing_newline", "should_pass"),
+    [
+        ("core/empty_mod.py", 0, False, True),
+        ("core/ok_999.py", 999, True, True),
+        ("core/bad_1000_nl.py", 1000, True, False),
+        ("core/bad_1000_no_nl.py", 1000, False, False),
+        ("deploy/remote_agent.py", 1200, True, True),
+        ("core/remote_agent.py", 1000, True, False),
+    ],
+)
+def test_fitness_check_line_count_ratchet(
+    tmp_path: Path,
+    rel_path: str,
+    line_count: int,
+    trailing_newline: bool,
+    should_pass: bool,
+) -> None:
+    """硬行数棘轮：<1000 行通过，>=1000 行（含无尾换行）拦截，白名单仅 ./deploy/remote_agent.py。"""
+    src = _seed_tree(tmp_path)
+    _write_lines(src / rel_path, line_count, trailing_newline=trailing_newline)
+
+    result = _run_fitness(src)
+    output = result.stdout + result.stderr
+    if should_pass:
+        assert result.returncode == 0, output
+    else:
+        assert result.returncode != 0, output
+        assert f"{rel_path}: {line_count} lines (>= 1000)" in output
+
+
+def test_fitness_check_rejects_missing_directories(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist"
+    res_missing = _run_fitness(missing)
+    assert res_missing.returncode != 0
+    assert "缺少源码目录" in (res_missing.stdout + res_missing.stderr)
+
+    no_core = tmp_path / "no_core"
+    (no_core / "deploy").mkdir(parents=True)
+    res_no_core = _run_fitness(no_core)
+    assert res_no_core.returncode != 0
+    assert "缺少目录" in (res_no_core.stdout + res_no_core.stderr)
+
+    no_deploy = tmp_path / "no_deploy"
+    (no_deploy / "core").mkdir(parents=True)
+    res_no_deploy = _run_fitness(no_deploy)
+    assert res_no_deploy.returncode != 0
+    assert "缺少目录" in (res_no_deploy.stdout + res_no_deploy.stderr)
+
+
+def test_fitness_check_resolves_relative_src_dir_from_caller_cwd(tmp_path: Path) -> None:
+    src = _seed_tree(tmp_path)
+    (src / "core" / "ok.py").write_text("VALUE = 1\n", encoding="utf-8")
+    env = dict(os.environ)
+    env["FTFLOW_FITNESS_SRC_DIR"] = "ftflow"
+    ok = subprocess.run(
+        ["bash", str(SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    _write_lines(src / "core" / "too_big.py", 1000)
+    bad = subprocess.run(
+        ["bash", str(SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+    assert "core/too_big.py: 1000 lines (>= 1000)" in (bad.stdout + bad.stderr)
+

@@ -123,7 +123,7 @@ run_host_backend_static() {
     uv lock --check
     uv run ruff check .
     uv run mypy
-    uv run mypy scripts/export_openapi.py desktop/scripts/prepare_python_runtime.py
+    uv run mypy scripts/export_openapi.py scripts/acceptance_preflight.py desktop/scripts/prepare_python_runtime.py
   )
   bash "$ROOT/scripts/fitness_check.sh"
   run_wheel_check
@@ -164,6 +164,7 @@ run_host_web() {
   pnpm -C "$ROOT/web" exec tsc -p tsconfig.test.json --noEmit
   pnpm -C "$ROOT/web" test
   node "$ROOT/web/scripts/check_hygiene.mjs"
+  node --test "$ROOT/web/scripts/check_hygiene.test.mjs"
 }
 
 run_host() {
