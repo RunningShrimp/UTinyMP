@@ -1205,3 +1205,38 @@ def test_build_job_spec_combines_wave1_and_non_container_env(project: Path) -> N
         "PATH_PREFIX": "/venv/bin",
         "HF_HUB_DISABLE_XET": "1",
     }
+
+
+def test_dispatch_managed_venv_records_python_path(
+    workspace: Path, project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 21-GPU：managed_venv 派发真实回写 state/remotes.json 中的 managed_venv_python。"""
+    import json
+
+    from ftflow.core import runtime_plan
+
+    remote.add_remote(workspace, "cloud", "10.0.0.5", user="root", port=22)
+    fake = FakeRemote()
+    fake.env = runtime_plan.TargetEnvironment(
+        os_name="Linux",
+        arch="x86_64",
+        accelerator="cuda",
+        cuda_max_version="12.4",
+        gpu_name="RTX 3080 Ti",
+        gpu_count=1,
+        in_container_instance=True,
+        podman_available=False,
+        podman_working=False,
+        docker_available=False,
+        docker_working=False,
+        managed_venv_exists=True,
+        managed_venv_python="/root/.ftflow/venv/bin/python",
+        disk_free_gb=50,
+        source="remote",
+    )
+    _patch(monkeypatch, fake)
+
+    dispatch.dispatch_train(workspace, project, "demo", "cloud")
+
+    remotes_data = json.loads((workspace / "state" / "remotes.json").read_text(encoding="utf-8"))
+    assert remotes_data["cloud"]["managed_venv_python"] == "/root/.ftflow/venv/bin/python"

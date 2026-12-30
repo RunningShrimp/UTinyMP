@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from ftflow.api import app as app_module
@@ -1078,3 +1079,105 @@ def test_find_lock_blocker_matches_serve_and_shared_project_locks(workspace: Pat
     assert (
         routes_playground._find_lock_blocker(workspace, "demo", "资源被占用：serve-other") is None
     )
+
+
+def test_start_remote_playground_prefers_managed_venv_and_modelscope_env(
+    workspace: Path,
+) -> None:
+    proj_dir = new_project(workspace, "demo", "客服", None)
+    _make_adapter(proj_dir, "exp-001")
+    spec_path = proj_dir / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["model"]["source"] = "modelscope"
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    venv_py = "/root/.ftflow/venv/bin/python"
+    agent_calls: list[tuple[str, str, dict[str, Any] | None]] = []
+    popen_calls: list[tuple[list[str], dict[str, Any]]] = []
+    sync_calls: list[tuple[Path, str, tuple[str, ...]]] = []
+    host_key_calls: list[bool] = []
+    base_hooks = _make_hooks(
+        workspace,
+        proc=_FakeProc(pid=54399),
+        agent_calls=agent_calls,
+        popen_calls=popen_calls,
+        sync_calls=sync_calls,
+        host_key_calls=host_key_calls,
+        remote_port=19560,
+    )
+    hooks = remote_playground.TunnelHooks(
+        popen_fn=base_hooks.popen_fn,
+        agent_call_fn=base_hooks.agent_call_fn,
+        free_port_fn=base_hooks.free_port_fn,
+        sync_fn=base_hooks.sync_fn,
+        ensure_host_key_fn=base_hooks.ensure_host_key_fn,
+        get_remote_fn=lambda _r, _a: {
+            "host": "198.51.100.10",
+            "user": "root",
+            "port": 22,
+            "python": "/opt/system/bin/python3",
+            "managed_venv_python": venv_py,
+        },
+        known_hosts_fn=base_hooks.known_hosts_fn,
+        pid_alive_fn=base_hooks.pid_alive_fn,
+        kill_pid_fn=base_hooks.kill_pid_fn,
+        sleep_fn=base_hooks.sleep_fn,
+    )
+    opts = remote_playground.RemotePlaygroundOptions(
+        target_alias="gpu-a",
+        adapter_path="artifacts/adapters/exp-001",
+        idle_timeout_s=300,
+        local_port=18560,
+        remote_port=0,
+    )
+    remote_playground.start_remote_playground(workspace, "demo", proj_dir, opts, hooks=hooks)
+    assert len(agent_calls) == 1
+    _method, _path, spec = agent_calls[0]
+    assert spec is not None
+    assert spec["command"][0] == venv_py
+    assert spec["env"] == {
+        "PYTHONUNBUFFERED": "1",
+        "PATH_PREFIX": "/root/.ftflow/venv/bin",
+        "USE_MODELSCOPE_HUB": "1",
+    }
+
+    # 省略 model.source 应按 Spec 默认 modelscope 注入 USE_MODELSCOPE_HUB=1
+    spec_data["model"].pop("source", None)
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    agent_calls.clear()
+    remote_playground.start_remote_playground(workspace, "demo", proj_dir, opts, hooks=hooks)
+    assert agent_calls[0][2] is not None
+    assert agent_calls[0][2]["env"]["USE_MODELSCOPE_HUB"] == "1"
+
+    # 显式 model.source=hf 不注入 USE_MODELSCOPE_HUB，空白 managed_venv_python 回退 python
+    spec_data["model"]["source"] = "hf"
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    hf_hooks = remote_playground.TunnelHooks(
+        popen_fn=base_hooks.popen_fn,
+        agent_call_fn=base_hooks.agent_call_fn,
+        free_port_fn=base_hooks.free_port_fn,
+        sync_fn=base_hooks.sync_fn,
+        ensure_host_key_fn=base_hooks.ensure_host_key_fn,
+        get_remote_fn=lambda _r, _a: {
+            "host": "198.51.100.10",
+            "user": "root",
+            "port": 22,
+            "python": "/opt/system/bin/python3",
+            "managed_venv_python": "   ",
+        },
+        known_hosts_fn=base_hooks.known_hosts_fn,
+        pid_alive_fn=base_hooks.pid_alive_fn,
+        kill_pid_fn=base_hooks.kill_pid_fn,
+        sleep_fn=base_hooks.sleep_fn,
+    )
+    agent_calls.clear()
+    remote_playground.start_remote_playground(workspace, "demo", proj_dir, opts, hooks=hf_hooks)
+    hf_spec = agent_calls[0][2]
+    assert hf_spec is not None
+    assert hf_spec["command"][0] == "/opt/system/bin/python3"
+    assert hf_spec["env"] == {"PYTHONUNBUFFERED": "1", "PATH_PREFIX": "/opt/system/bin"}

@@ -26,7 +26,7 @@ from ftflow.core import fs, jobs, locks, paths, runner, runtime_plan
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.core.spec import load_project
 from ftflow.deploy import _dispatch_telemetry as _telemetry
-from ftflow.deploy import remote
+from ftflow.deploy import _remote_venv, remote
 from ftflow.deploy._dispatch_telemetry import (
     MAX_DRAIN_CHUNKS,
     TELEMETRY_MAX_BYTES,
@@ -584,6 +584,9 @@ def _submit_remote_job(
         else _path_prefix(ctx.target)
     )
     try:
+        venv_python = ctx.venv_python.strip()
+        if venv_python:
+            _remote_venv.record_managed_venv_python(root, alias, venv_python)
         synced = remote.sync_project(ctx.target, project_dir, ctx.job_id, extra=(run_relative,))
         note = _RemoteNote(alias, ctx.target, ctx.job_id, synced, ctx.plan.model_dump())
         _write_remote_note(run.run_dir, note)

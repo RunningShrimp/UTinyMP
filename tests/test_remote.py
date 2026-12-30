@@ -15,7 +15,8 @@ import pytest
 import ftflow
 from ftflow.adapters import container
 from ftflow.cli.main import main
-from ftflow.core.errors import FtwError
+from ftflow.core import runtime_plan
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.deploy import remote
 
 
@@ -4608,4 +4609,152 @@ def test_managed_venv_mid_relocation_failure_cleans_staging_and_reloc(
     ftflow_dir = home / ".ftflow"
     assert not list(ftflow_dir.glob("venv.staging.*"))
     assert not list(ftflow_dir.rglob("*.reloc"))
+
+
+def test_remote_venv_keepalive_reuse_system_torch_and_pip_mirror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ftflow.deploy import _remote_venv
+
+    argv = _remote_venv._disable_control_master(["/usr/bin/ssh", "-o", "ControlMaster=auto"])
+    assert argv[:5] == ["/usr/bin/ssh", "-o", "ControlMaster=no", "-o", "ControlPath=none"]
+    assert "ServerAliveInterval=30" in argv
+    assert "ServerAliveCountMax=10" in argv
+    assert "TCPKeepAlive=yes" in argv
+
+    # Valid https mirror URL injects -i on pkgs_cmd, not overriding torch_args --index-url.
+    mirror = "https://pypi.tuna.tsinghua.edu.cn/simple"
+    monkeypatch.setenv(_remote_venv.REMOTE_PIP_INDEX_ENV_VAR, mirror)
+    assert _remote_venv._validated_pip_index_url() == mirror
+    cmd_iso = _remote_venv._build_bootstrap_cmd(
+        "python3",
+        ["--index-url", "https://download.pytorch.org/whl/cu124", "torch==2.6.0"],
+        ("torch==2.6.0", *_remote_venv.MANAGED_VENV_PACKAGES),
+        pip_index_url=mirror,
+    )
+    assert "--progress-bar off" in cmd_iso
+    assert "--index-url https://download.pytorch.org/whl/cu124" in cmd_iso
+    assert cmd_iso.count(f"-i {mirror}") == 1
+
+    # When torch_args has no --index-url, mirror applies to both torch_cmd and pkgs_cmd.
+    cmd_both = _remote_venv._build_bootstrap_cmd(
+        "python3", ["torch==2.15.0"], _remote_venv.MANAGED_VENV_PACKAGES, pip_index_url=mirror
+    )
+    assert cmd_both.count(f"-i {mirror}") == 2
+
+    # reuse_system_torch skips torch install, uses --system-site-packages, verifies CUDA torch.
+    cmd_reuse = _remote_venv._build_bootstrap_cmd(
+        "python3",
+        ["torch==2.6.0"],
+        _remote_venv.MANAGED_VENV_PACKAGES,
+        reuse_system_torch=True,
+        pip_index_url=mirror,
+    )
+    assert "venv --system-site-packages" in cmd_reuse
+    assert "torch==2.6.0" not in cmd_reuse
+    assert "missing cuda torch" in cmd_reuse
+    assert "incompatible torch version" in cmd_reuse
+    assert cmd_reuse.count(f"-i {mirror}") == 1
+
+    secret_token = "super-secret-tok-99"
+    for bad in (
+        f"https://user:{secret_token}@pypi.example.com/simple",
+        f"http://pypi.example.com/{secret_token}",
+        "http://pypi.tuna.tsinghua.edu.cn/simple",
+        "https://pypi.example.com/simple;id",
+        "https://pypi.example.com/simple $(id)",
+        "https://pypi.example.com/simple\n",
+        "https://",
+    ):
+        monkeypatch.setenv(_remote_venv.REMOTE_PIP_INDEX_ENV_VAR, bad)
+        with pytest.raises(FtwError) as caught:
+            _remote_venv._validated_pip_index_url()
+        assert caught.value.code == EXIT_CONFIG
+        assert secret_token not in caught.value.message
+        assert secret_token not in (caught.value.hint or "")
+
+
+def test_ensure_remote_managed_venv_reuse_system_torch_skips_torch_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ftflow.deploy import _remote_venv
+
+    home = tmp_path / "home"
+    home.mkdir()
+    seen: list[str] = []
+    target = {"host": "h", "user": "u", "port": 22, "key": None, "python": "python3"}
+    plan = runtime_plan.ExecutionPlan(
+        mode="managed_venv",
+        python_executable=".ftflow/venv/bin/python",
+        needs_venv_bootstrap=True,
+        reuse_system_torch=True,
+        cuda_wheel=runtime_plan.select_cuda_wheel("12.8", 8.6),
+    )
+    monkeypatch.delenv(_remote_venv.REMOTE_PIP_INDEX_ENV_VAR, raising=False)
+    monkeypatch.setattr(remote, "remote_home", lambda _t: str(home))
+
+    def fake_run(argv: list[str], timeout: int | None = None) -> SimpleNamespace:
+        seen.append(argv[-1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("ftflow.deploy.remote._run", fake_run)
+    py_path = remote.ensure_remote_managed_venv(target, plan, disk_free_gb=20)
+    assert py_path == f"{home}/.ftflow/venv/bin/python"
+    assert len(seen) == 1
+    assert "--system-site-packages" in seen[0]
+    assert "torch==2.6.0" not in seen[0]
+    assert "llamafactory==0.9.5" in seen[0]
+
+
+def test_record_managed_venv_python_atomic_idempotent_and_symlink_guard(tmp_path: Path) -> None:
+    from ftflow.deploy import _remote_venv
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    # Missing file is a silent no-op.
+    _remote_venv.record_managed_venv_python(ws, "gpu", "/root/.ftflow/venv/bin/python")
+    assert not (ws / "state" / "remotes.json").exists()
+
+    state_dir = ws / "state"
+    state_dir.mkdir()
+    remotes_path = state_dir / "remotes.json"
+    remotes_path.write_text(
+        json.dumps({"gpu": {"host": "1.2.3.4", "user": "root", "port": 22}}), encoding="utf-8"
+    )
+    remotes_path.chmod(0o600)
+
+    # Missing alias is a silent no-op.
+    _remote_venv.record_managed_venv_python(ws, "unknown", "/root/.ftflow/venv/bin/python")
+    assert "managed_venv_python" not in json.loads(remotes_path.read_text(encoding="utf-8"))["gpu"]
+
+    py_path = "/root/.ftflow/venv/bin/python"
+    # Blank python_path is a silent no-op.
+    _remote_venv.record_managed_venv_python(ws, "gpu", "   ")
+    assert "managed_venv_python" not in json.loads(remotes_path.read_text(encoding="utf-8"))["gpu"]
+
+    _remote_venv.record_managed_venv_python(ws, "gpu", f"  {py_path}  ")
+    data = json.loads(remotes_path.read_text(encoding="utf-8"))
+    assert data["gpu"]["managed_venv_python"] == py_path
+    assert (remotes_path.stat().st_mode & 0o777) == 0o600
+
+    # Idempotent rewrite preserves mtime (no unnecessary write).
+    mtime_before = remotes_path.stat().st_mtime_ns
+    _remote_venv.record_managed_venv_python(ws, "gpu", py_path)
+    assert remotes_path.stat().st_mtime_ns == mtime_before
+
+    # Non-UTF-8 remotes.json is ignored gracefully without crashing.
+    remotes_path.write_bytes(b"\xff\xfe\x00invalid")
+    _remote_venv.record_managed_venv_python(ws, "gpu", py_path)
+    assert remotes_path.read_bytes() == b"\xff\xfe\x00invalid"
+
+    # Symlinked remotes.json fails closed with EXIT_CONFIG.
+    outside = tmp_path / "outside.json"
+    outside.write_text("KEEP", encoding="utf-8")
+    remotes_path.unlink()
+    remotes_path.symlink_to(outside)
+    with pytest.raises(FtwError) as err:
+        _remote_venv.record_managed_venv_python(ws, "gpu", py_path)
+    assert err.value.code == EXIT_CONFIG
+    assert outside.read_text(encoding="utf-8") == "KEEP"
+
 

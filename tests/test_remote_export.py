@@ -1139,3 +1139,59 @@ def test_api_export_idempotency_conflict_remote_and_local(
     )
     assert remote_conflict.status_code == 409
     assert calls == 1
+
+
+def test_remote_export_prefers_managed_venv_python_and_modelscope_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, project, _client = _setup_workspace(tmp_path)
+    _stub_verified_remote(monkeypatch)
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["model"]["source"] = "modelscope"
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    venv_py = "/root/.ftflow/venv/bin/python"
+    monkeypatch.setattr(
+        remote,
+        "get_remote",
+        lambda _r, _a: {
+            "host": "198.51.100.10",
+            "user": "root",
+            "port": 22,
+            "python": "/opt/system/bin/python3",
+            "managed_venv_python": venv_py,
+        },
+    )
+    plan = remote_export._build_remote_plan(
+        root, "demo", "gpu-1", remote_export.RemoteExportOptions(fmt="merged")
+    )
+    cmd = remote_export._build_remote_command(plan, "experiments/exp-001", "")
+    spec = remote_export._build_remote_job_spec(plan, "job-exp-venv", cmd)
+    assert cmd[0] == venv_py
+    assert spec["env"] == {
+        "PYTHONUNBUFFERED": "1",
+        "WANDB_DISABLED": "true",
+        "TOKENIZERS_PARALLELISM": "false",
+        "USE_MODELSCOPE_HUB": "1",
+        "PATH_PREFIX": "/root/.ftflow/venv/bin",
+    }
+    monkeypatch.setattr(
+        remote,
+        "get_remote",
+        lambda _r, _a: {
+            "host": "198.51.100.10",
+            "user": "root",
+            "port": 22,
+            "python": "/opt/system/bin/python3",
+            "managed_venv_python": "   ",
+        },
+    )
+    ws_plan = remote_export._build_remote_plan(
+        root, "demo", "gpu-1", remote_export.RemoteExportOptions(fmt="merged")
+    )
+    ws_cmd = remote_export._build_remote_command(ws_plan, "experiments/exp-001", "")
+    ws_spec = remote_export._build_remote_job_spec(ws_plan, "job-exp-ws", ws_cmd)
+    assert ws_cmd[0] == "/opt/system/bin/python3"
+    assert ws_spec["env"]["PATH_PREFIX"] == "/opt/system/bin"

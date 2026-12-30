@@ -5,7 +5,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); eve
 
 ## [Unreleased] — `0.1.0（未打 tag）`
 
-### Wave 20 — 永久行数棘轮、安全加固、PR 清理与真机验收清单（2026-12-30）
+### Wave 21-GPU — 云卡 `managed_venv` 与 M3-C 加固及 CompShare RTX 3080 Ti 真机闭环（2026-12-30）
+
+- **4 项云卡 `managed_venv` / M3-C 修复**：
+  - `src/ftflow/core/runtime_plan.py`：兼容系统 CUDA `torch`（`[2.6, 3.0)`，收紧 `_TORCH_VERSION_RE`）时启用 `reuse_system_torch`。
+  - `src/ftflow/deploy/_remote_venv.py`：加入 SSH keepalive（`ServerAliveInterval=30`、`ServerAliveCountMax=10`、`TCPKeepAlive=yes`，保持 `argv[:5]`）、校验 `FTFLOW_REMOTE_PIP_INDEX_URL`（仅允许 `https`，拒 userinfo/shell/控制字符）、`--system-site-packages` + fail-closed CUDA `>= 2.6` 校验，以及 `record_managed_venv_python` 原子写入顶层 `state/remotes.json`（`mode=0o600`）。
+  - `src/ftflow/deploy/dispatch.py`：bootstrap 完成后持久化 `managed_venv_python`。
+  - `src/ftflow/deploy/remote_export.py` 与 `src/ftflow/deploy/remote_playground.py`：优先使用已 strip 的 `managed_venv_python`，默认 `model.source` 对齐 `"modelscope"`，透传 `USE_MODELSCOPE_HUB=1` 与 `PATH_PREFIX`（导出端同时设置 `WANDB_DISABLED` / `TOKENIZERS_PARALLELISM`）。
+- **CompShare RTX 3080 Ti 真机 M3-A/B/C 全链路实测通过**（`uhost-1zisbj1puhac`，`cn-wlcb-01`，`cuda126_torch271_py312`，`Driver 595.80 / CUDA 13.2`，`torch 2.7.1+cu126`，`managed_venv` 复用系统 torch + 清华源；测后临时实例已永久删除）：
+  - **M3-A**：`target test` 退 `18`（`SHA256:`）→ `--accept-new-host-key` 退 `0` → `deploy`（`nohup`，`build == local_build == 088b529c4ea0461c`，`drift: false`）→ `reuse_system_torch: true`。
+  - **M3-B**：SSH keepalive 保持 `483s`；`managed_venv_python` 持久化为 `/root/.ftflow/venv/bin/python`；detached LoRA `job-20261230-110442-2a40`（`exit=0`，`steps=6`，`epoch=1.0`，`train_loss=1.7186`，末条日志 `loss=0.9918`，`train_runtime=6.03s`，`nvidia-smi` `peak_mib=1802`，增量 `vram_samples`，回收 `22/24` 文件 + 2 增量显存文件，`adapter_model.safetensors` `35,237,104` B）。
+  - **M3-C**：远端 `_runtime.py` 评测（`base loss=3.1782 / char_f1=0.1026` → `finetuned loss=1.1581 / char_f1=0.5312`，`Δloss=-2.0201 / ΔF1=+0.4286`）；远端 `merged` 导出 `job-20261230-111237-041b`（`exp-002-merged`，`exit=0`，收回 `export_manifest.json` + `remote_export_state.json`，`cleanup_remote_export` `cleaned: true`）；远端 Playground `job-20261230-111919-bd1c`（`/health` 200 `adapter: true, device: cuda`，`/v1/chat/completions` 200 `mode: finetuned`，`PG_STOPPED: true`）。
+  - **清理记录**：临时实例 `uhost-1ziog46ocdms`（`615s`）与 `uhost-1zisbj1puhac`（`1488s`）已永久删除；原有 `uhost-1zgwhus19t0j`（`Stopped`）未触碰。
+
+### Wave 20 — 永久行数棘轮、安全加固、PR 清理与真机验收清单（`89634ce`，merge `02e1c45`，2026-12-30）
 
 - **行数硬棘轮**：在 `scripts/fitness_check.sh` 固化 `src/ftflow/**/*.py` `< 1,000` 行硬棘轮（白名单仅 `src/ftflow/deploy/remote_agent.py`）；在 `web/scripts/check_hygiene.mjs` 固化 `web/src/**/*.{ts,tsx}` `< 1,000` 行硬棘轮（白名单仅 `web/src/lib/api.generated.ts`，CSS 豁免）并补齐 `web/scripts/check_hygiene.test.mjs`。
 - **安全与静态检查加固**：补齐 `_planner_state.py` 软链链守卫与 `_remote_ssh_bootstrap.py` POSIX AST 守卫；在 `docs/guide/gates.md` 纳入 `scripts/acceptance_preflight.py` 的 `mypy` 检查与卫生检查单测。
@@ -63,7 +76,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); eve
 
 以下 5 项在当前无 GPU Linux 沙箱内仍为**未验证**，验收步骤与预检命令见 [`docs/guide/hardware-desktop-acceptance.md`](docs/guide/hardware-desktop-acceptance.md)：
 
-1. **M3-A/B/C 真实云卡 GPU 端到端闭环**：AutoDL 与 Runpod 完整训练、动态 CUDA（`cu118/121/124`）、Docker `--gpus`、遥测与远端导出/试聊。
+1. **M3-A/B/C 真实云卡 GPU 端到端闭环**：CompShare RTX 3080 Ti `managed_venv` 全链路已于 2026-12-30 实测通过；AutoDL、Runpod 多云与 Docker `--gpus` 容器路径（含 `cu118/121/124`）仍待真机实测。
 2. **M4-A 跨平台与外部集成真机核验**：Windows `LockFileEx`/`icacls`/`SSH_ASKPASS`、macOS/Windows CI、云厂商实盘 API 与 `docling`/`mineru` 二进制。
 3. **M5 多引擎与 VLM 真机核验**：CUDA `unsloth_trl` DAPO/FP8/NVFP4/QAT、Apple Silicon `mlx-lm`/`mlx-vlm` `--dequantize` fuse、`llama-imatrix` 与 `mmproj` 双文件 GGUF。
 4. **v2.0 实盘与外部客户端核验**：真实 Claude Code / Cursor 接入精简 `/mcp`、vLLM OPD 前缀 logprobs 与过夜 Safe-AutoResearch GPU 闭环。

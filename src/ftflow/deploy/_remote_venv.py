@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ftflow.adapters import container
-from ftflow.core import runtime_plan
-from ftflow.core.errors import FtwError
+from ftflow.core import fs, paths, runtime_plan
+from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.deploy._remote_probe import (
     DEFAULT_PROBE_HOOKS,
     IMAGE_BUILD_TIMEOUT,
@@ -25,6 +28,40 @@ from ftflow.deploy._remote_ssh import (
 )
 
 MIN_MANAGED_VENV_DISK_GB = 10
+REMOTE_PIP_INDEX_ENV_VAR = "FTFLOW_REMOTE_PIP_INDEX_URL"
+_PIP_INDEX_FORBIDDEN_CHARS = frozenset(";&|$`'\"<>()")
+_CUDA_TORCH_VERIFY_CODE = (
+    "import re, torch; "
+    "assert getattr(getattr(torch, 'version', None), 'cuda', None), 'missing cuda torch'; "
+    "m = re.match(r'(\\d+)\\.(\\d+)', str(getattr(torch, '__version__', ''))); "
+    "assert m and (2, 6) <= (int(m.group(1)), int(m.group(2))) < (3, 0), "
+    "'incompatible torch version'"
+)
+_VENV_SWAP_HEADER = (
+    'mkdir -p "$HOME/.ftflow" && '
+    'stage="$HOME/.ftflow/venv.staging.$$" && '
+    'target="$HOME/.ftflow/venv" && '
+    'backup="$HOME/.ftflow/venv.backup.$$" && '
+    'had_backup=0 && '
+    'trap \'rc=$?; '
+    'if [ "$had_backup" = "1" ] && [ ! -e "$target" ] && [ ! -L "$target" ] '
+    '&& { [ -e "$backup" ] || [ -L "$backup" ]; }; then '
+    'mv "$backup" "$target" || true; fi; '
+    'rm -rf "$stage"; exit $rc\' EXIT && '
+    'trap \'exit 130\' INT && trap \'exit 143\' TERM && '
+    'rm -rf "$stage" "$backup" && '
+)
+_VENV_SWAP_FOOTER = (
+    ' && touch "$stage/.ftflow-venv-ready" && '
+    'if [ -e "$target" ] || [ -L "$target" ]; then '
+    'had_backup=1 && mv "$target" "$backup"; fi && '
+    'if mv "$stage" "$target"; then '
+    'if [ "$had_backup" -eq 1 ]; then rm -rf "$backup"; fi; '
+    'else rc=$?; '
+    'if [ "$had_backup" -eq 1 ]; then mv "$backup" "$target"; fi; '
+    'exit "$rc"; fi && '
+    'trap - EXIT INT TERM'
+)
 # 纯文本训练阶段省略 torchvision/torchaudio/torchdata，待 M5 VLM 接入时按需补齐（ADR-0033 D4）。
 MANAGED_VENV_PACKAGES: tuple[str, ...] = (
     "llamafactory==0.9.5",
@@ -32,6 +69,61 @@ MANAGED_VENV_PACKAGES: tuple[str, ...] = (
     "modelscope==1.40.2",
     "liger-kernel==0.8.6",
 )
+
+
+def _validated_pip_index_url() -> str | None:
+    """校验可选的 FTFLOW_REMOTE_PIP_INDEX_URL：仅允许安全无元字符与无凭据的 https:// 地址。"""
+    raw_env = os.environ.get(REMOTE_PIP_INDEX_ENV_VAR, "")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_env):
+        raise FtwError(
+            f"{REMOTE_PIP_INDEX_ENV_VAR} 包含非法控制字符",
+            code=EXIT_CONFIG,
+            hint="仅允许不含空白与特殊字符的 https:// 镜像地址",
+        )
+    raw = raw_env.strip()
+    if not raw:
+        return None
+    if any(ch.isspace() or ch in _PIP_INDEX_FORBIDDEN_CHARS for ch in raw):
+        raise FtwError(
+            f"{REMOTE_PIP_INDEX_ENV_VAR} 包含非法空白或 shell 元字符",
+            code=EXIT_CONFIG,
+            hint="仅允许不含空白与特殊字符的 https:// 镜像地址",
+        )
+    parsed = urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None:
+        raise FtwError(
+            f"{REMOTE_PIP_INDEX_ENV_VAR} 不允许包含用户名或密码凭据",
+            code=EXIT_CONFIG,
+            hint="请移除 URL 中的 user:pass@ 凭据信息",
+        )
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise FtwError(
+            f"{REMOTE_PIP_INDEX_ENV_VAR} 必须为合法的 https:// URL",
+            code=EXIT_CONFIG,
+            hint="示例：https://pypi.tuna.tsinghua.edu.cn/simple",
+        )
+    return raw
+
+
+def record_managed_venv_python(root: Path, alias: str, python_path: str) -> None:
+    """将引导完成的远端受管 Python 路径回写 state/remotes.json（顶层 alias 键，原子 0600）。"""
+    clean_path = python_path.strip()
+    if not clean_path:
+        return
+    remotes_path = paths.assert_no_symlink_chain(root / "state" / "remotes.json", root)
+    if not remotes_path.is_file():
+        return
+    try:
+        data = json.loads(remotes_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return
+    if not isinstance(data, dict):
+        return
+    entry = data.get(alias)
+    if not isinstance(entry, dict) or entry.get("managed_venv_python") == clean_path:
+        return
+    entry["managed_venv_python"] = clean_path
+    fs.atomic_write_json(remotes_path, data, mode=0o600)
 
 
 def _resolve_managed_venv_python(
@@ -264,48 +356,50 @@ def _relocation_script() -> str:
     )
 
 
-def _build_bootstrap_cmd(python_bin: str, torch_args: list[str], packages: tuple[str, ...]) -> str:
+def _build_bootstrap_cmd(
+    python_bin: str,
+    torch_args: list[str],
+    packages: tuple[str, ...],
+    *,
+    reuse_system_torch: bool = False,
+    pip_index_url: str | None = None,
+) -> str:
     stage_pip = '"$stage/bin/pip"'
-    torch_cmd = f"{stage_pip} install --no-cache-dir " + " ".join(
-        shlex.quote(tok) for tok in torch_args
-    )
-    pkgs_cmd = f"{stage_pip} install --no-cache-dir " + " ".join(
+    pip_flags = "--no-cache-dir --progress-bar off"
+    index_suffix = f" -i {shlex.quote(pip_index_url)}" if pip_index_url else ""
+    pkgs_cmd = f"{stage_pip} install {pip_flags}{index_suffix} " + " ".join(
         shlex.quote(pkg) for pkg in packages
     )
+    if reuse_system_torch:
+        venv_cmd = f'{python_bin} -m venv --system-site-packages "$stage"'
+        cuda_verify = f'"$stage/bin/python" -c {shlex.quote(_CUDA_TORCH_VERIFY_CODE)}'
+        install_steps = f"{pkgs_cmd} && {cuda_verify}"
+    else:
+        venv_cmd = f'{python_bin} -m venv "$stage"'
+        torch_index = index_suffix if "--index-url" not in torch_args else ""
+        torch_cmd = f"{stage_pip} install {pip_flags}{torch_index} " + " ".join(
+            shlex.quote(tok) for tok in torch_args
+        )
+        install_steps = f"{torch_cmd} && {pkgs_cmd}"
     return (
-        'mkdir -p "$HOME/.ftflow" && '
-        'stage="$HOME/.ftflow/venv.staging.$$" && '
-        'target="$HOME/.ftflow/venv" && '
-        'backup="$HOME/.ftflow/venv.backup.$$" && '
-        'had_backup=0 && '
-        'trap \'rc=$?; '
-        'if [ "$had_backup" = "1" ] && [ ! -e "$target" ] && [ ! -L "$target" ] '
-        '&& { [ -e "$backup" ] || [ -L "$backup" ]; }; then '
-        'mv "$backup" "$target" || true; fi; '
-        'rm -rf "$stage"; exit $rc\' EXIT && '
-        'trap \'exit 130\' INT && trap \'exit 143\' TERM && '
-        'rm -rf "$stage" "$backup" && '
-        f'{python_bin} -m venv "$stage" && '
-        f"{torch_cmd} && "
-        f"{pkgs_cmd} && "
-        f"{_relocation_script()} && "
-        'touch "$stage/.ftflow-venv-ready" && '
-        'if [ -e "$target" ] || [ -L "$target" ]; then '
-        'had_backup=1 && mv "$target" "$backup"; fi && '
-        'if mv "$stage" "$target"; then '
-        'if [ "$had_backup" -eq 1 ]; then rm -rf "$backup"; fi; '
-        'else rc=$?; '
-        'if [ "$had_backup" -eq 1 ]; then mv "$backup" "$target"; fi; '
-        'exit "$rc"; fi && '
-        'trap - EXIT INT TERM'
+        f"{_VENV_SWAP_HEADER}{venv_cmd} && {install_steps} && "
+        f"{_relocation_script()}{_VENV_SWAP_FOOTER}"
     )
 
 
 def _disable_control_master(argv: list[str]) -> list[str]:
-    """在长耗时 SSH 调用首位禁用复用（OpenSSH 同名 -o 先到先赢），避免阻塞并行短探测。"""
+    """在长耗时 SSH 调用首位禁用复用并开启保活（OpenSSH 同名 -o 先到先赢），防 NAT 断连。"""
     if not argv or os.path.basename(argv[0]) != "ssh":
         return argv
-    return [argv[0], "-o", "ControlMaster=no", "-o", "ControlPath=none", *argv[1:]]
+    return [
+        argv[0],
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=10",
+        "-o", "TCPKeepAlive=yes",
+        *argv[1:],
+    ]
 
 
 def ensure_remote_managed_venv(
@@ -319,15 +413,26 @@ def ensure_remote_managed_venv(
     if not plan.needs_venv_bootstrap:
         py_path = _resolve_managed_venv_python(target, plan, hooks=hooks)
         return _verify_existing_venv(target, py_path, hooks=hooks)
+    pip_index_url = _validated_pip_index_url()
     _check_managed_venv_disk(target, disk_free_gb, hooks=hooks)
-    torch_args = _managed_venv_torch_args(plan)
-    packages = (
-        (torch_args[-1], *MANAGED_VENV_PACKAGES)
-        if plan.cuda_wheel is not None
-        else MANAGED_VENV_PACKAGES
-    )
+    if plan.reuse_system_torch:
+        torch_args: list[str] = []
+        packages: tuple[str, ...] = MANAGED_VENV_PACKAGES
+    else:
+        torch_args = _managed_venv_torch_args(plan)
+        packages = (
+            (torch_args[-1], *MANAGED_VENV_PACKAGES)
+            if plan.cuda_wheel is not None
+            else MANAGED_VENV_PACKAGES
+        )
     python_bin = shlex.quote(str(target.get("python") or "python3"))
-    bootstrap_cmd = _build_bootstrap_cmd(python_bin, torch_args, packages)
+    bootstrap_cmd = _build_bootstrap_cmd(
+        python_bin,
+        torch_args,
+        packages,
+        reuse_system_torch=plan.reuse_system_torch,
+        pip_index_url=pip_index_url,
+    )
     argv = _disable_control_master(
         ssh_argv(target, bootstrap_cmd, known_hosts_fn=hooks.known_hosts_path)
     )
