@@ -145,15 +145,20 @@ export function parseCompareParams(
   maxTokens: string,
   temperature: string,
 ): { maxTokens: number; temperature: number } {
-  const parsedMaxTokens = Number(maxTokens);
-  const parsedTemp = Number(temperature);
+  const trimmedMaxTokens = maxTokens.trim();
+  const trimmedTemp = temperature.trim();
+  const parsedMaxTokens = Number(trimmedMaxTokens);
+  const parsedTemp = Number(trimmedTemp);
   return {
     maxTokens:
-      Number.isInteger(parsedMaxTokens) && parsedMaxTokens >= 1 && parsedMaxTokens <= 4096
+      trimmedMaxTokens !== "" &&
+      Number.isInteger(parsedMaxTokens) &&
+      parsedMaxTokens >= 1 &&
+      parsedMaxTokens <= 4096
         ? parsedMaxTokens
         : DEFAULT_MAX_TOKENS,
     temperature:
-      Number.isFinite(parsedTemp) && parsedTemp >= 0 && parsedTemp <= 2
+      trimmedTemp !== "" && Number.isFinite(parsedTemp) && parsedTemp >= 0 && parsedTemp <= 2
         ? parsedTemp
         : DEFAULT_TEMPERATURE,
   };

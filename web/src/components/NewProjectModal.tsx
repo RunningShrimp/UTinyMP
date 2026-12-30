@@ -28,14 +28,17 @@ import {
   hasControlChars,
 } from "../lib/validation";
 import { FriendlyErrorBanner } from "./FriendlyErrorBanner";
-
-const MAX_DISPLAY_NAME_LEN = 80;
-const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
-const MAX_PREVIEW_ROWS = 20;
-const PREVIEW_CELL_MAX_CHARS = 140;
-const DEFAULT_BASE_MODEL_LABEL = "Qwen2.5-0.5B";
-
-type WizardStep = "create" | "upload" | "done";
+import {
+  DEFAULT_BASE_MODEL_LABEL,
+  MAX_DISPLAY_NAME_LEN,
+  MAX_PREVIEW_ROWS,
+  MAX_UPLOAD_BYTES,
+  assertNever,
+  deriveColumns,
+  formatPreviewCell,
+  wizardStepLabel,
+  type WizardStep,
+} from "./newProjectHelpers";
 
 export type NewProjectModalProps = {
   mode: "create" | "upload";
@@ -50,10 +53,6 @@ export type NewProjectModalProps = {
   /** 关闭弹窗；若传入工程名则由父级自动选中该工程。 */
   onClose: (selectedProject?: string) => void;
 };
-
-function assertNever(value: never): never {
-  throw new Error(`未处理的向导步骤：${String(value)}`);
-}
 
 function renderReadinessBanner(
   readiness: DataReadiness | null,
@@ -74,37 +73,6 @@ function renderReadinessBanner(
       </div>
     </div>
   );
-}
-
-function formatPreviewCell(value: unknown): string {
-  if (value === null || value === undefined) return "—";
-  const raw = typeof value === "string" ? value : JSON.stringify(value);
-  if (raw.length <= PREVIEW_CELL_MAX_CHARS) return raw;
-  return `${raw.slice(0, PREVIEW_CELL_MAX_CHARS)}…`;
-}
-
-function deriveColumns(preview: UploadDataResult): string[] {
-  if (preview.columns.length > 0) return preview.columns;
-  const seen: string[] = [];
-  for (const row of preview.preview_rows) {
-    for (const key of Object.keys(row)) {
-      if (!seen.includes(key)) seen.push(key);
-    }
-  }
-  return seen;
-}
-
-function wizardStepLabel(step: WizardStep): string {
-  switch (step) {
-    case "create":
-      return "1. 建任务";
-    case "upload":
-      return "2. 拖入数据 & 列映射";
-    case "done":
-      return "3. 导入完成";
-    default:
-      return assertNever(step);
-  }
 }
 
 export function NewProjectModal({
