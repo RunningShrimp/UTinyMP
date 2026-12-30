@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import {
   ApiError,
-  EXIT_CODE_CONCURRENT,
   appendDataSample,
   errorText,
   fetchAdapters,
@@ -14,7 +13,6 @@ import {
   stopPlayground,
   streamPlaygroundCompare,
   type AdapterInfo,
-  type DataSampleMessage,
   type PlaygroundBlockingJob,
   type PlaygroundChatMessage,
   type PlaygroundStartConflict,
@@ -38,15 +36,24 @@ import {
 } from "./Icons";
 import { PlaygroundSnippets } from "./PlaygroundSnippets";
 import { PlaygroundTurnView, type PlaygroundTurnRecord } from "./PlaygroundTurnView";
-
-const DEFAULT_IDLE_TIMEOUT_S = 900;
-const START_POLL_INTERVAL_MS = 2000;
-const MAX_START_POLL_ATTEMPTS = 45;
-const DEFAULT_MAX_TOKENS = 256;
-const DEFAULT_TEMPERATURE = 0.2;
-const BLOB_REVOKE_DELAY_MS = 1000;
-
-type PlaygroundPhase = "loading" | "stopped" | "starting" | "running";
+import {
+  DEFAULT_IDLE_TIMEOUT_S,
+  DEFAULT_MAX_TOKENS,
+  DEFAULT_TEMPERATURE,
+  MAX_START_POLL_ATTEMPTS,
+  START_POLL_INTERVAL_MS,
+  buildAdoptMessages,
+  canAdoptTurn,
+  downloadJsonBlob,
+  formatCountdown,
+  formatPlaygroundError,
+  isAbortError,
+  makeSessionSeed,
+  parseCompareParams,
+  phaseBadge,
+  reduceTurnStreamEvent,
+  type PlaygroundPhase,
+} from "./playgroundHelpers";
 
 export type PlaygroundPanelProps = {
   name: string;
@@ -61,97 +68,6 @@ export type PlaygroundPanelProps = {
   /** 401 鉴权失败时向上通知控制面更新令牌提示。 */
   onAuthError?: (error: unknown) => void;
 };
-
-function canAdoptTurn(turn: PlaygroundTurnRecord, blindMode: boolean): boolean {
-  if (blindMode && turn.hasAdapter && !turn.revealed) return false;
-  return (
-    !turn.streaming &&
-    turn.finetunedDone &&
-    !turn.finetunedError &&
-    turn.prompt.trim().length > 0 &&
-    turn.finetunedText.trim().length > 0
-  );
-}
-
-function buildAdoptMessages(turn: PlaygroundTurnRecord): DataSampleMessage[] {
-  const messages: DataSampleMessage[] = [];
-  if (turn.system && turn.system.trim()) {
-    messages.push({ role: "system", content: turn.system.trim() });
-  }
-  messages.push(
-    { role: "user", content: turn.prompt },
-    { role: "assistant", content: turn.finetunedText },
-  );
-  return messages;
-}
-
-function assertNever(value: never): never {
-  throw new Error(`未处理的试聊状态：${String(value)}`);
-}
-
-function phaseBadge(phase: PlaygroundPhase): { label: string; cls: string } {
-  switch (phase) {
-    case "loading":
-      return { label: "查询状态中…", cls: "queued" };
-    case "stopped":
-      return { label: "未启动", cls: "cancelled" };
-    case "starting":
-      return { label: "模型加载中…", cls: "running" };
-    case "running":
-      return { label: "运行中", cls: "succeeded" };
-    default:
-      return assertNever(phase);
-  }
-}
-
-function formatCountdown(seconds: number): string {
-  const clamped = Math.max(0, Math.floor(seconds));
-  const mins = Math.floor(clamped / 60);
-  const secs = clamped % 60;
-  if (mins === 0) return `${secs}s`;
-  return `${mins}m${secs.toString().padStart(2, "0")}s`;
-}
-
-function formatPlaygroundError(caught: unknown, action: "start" | "compare" | "stop" | "status"): string {
-  if (caught instanceof ApiError) {
-    if (action === "start" && caught.code === EXIT_CODE_CONCURRENT) {
-      const hintPart = caught.hint ? `\n提示：${caught.hint}` : "";
-      return `当前有训练或评测任务正在占用 GPU/工程锁（码 17），无法同时启动在线试聊：${caught.detail}${hintPart}\n请等待任务完成后再试聊，避免显存冲突。`;
-    }
-    if (action === "start" && caught.status === 409) {
-      const hintPart = caught.hint ? `\n提示：${caught.hint}` : "";
-      const codeLabel = typeof caught.code === "number" ? `（码 ${caught.code}）` : "";
-      return `当前存在冲突${codeLabel}，无法启动在线试聊：${caught.detail}${hintPart}`;
-    }
-    const hintPart = caught.hint ? `\n提示：${caught.hint}` : "";
-    return `${caught.status} ${caught.detail}${hintPart}`;
-  }
-  return errorText(caught);
-}
-
-function makeSessionSeed(projectName: string): string {
-  return `${projectName}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
-}
-
-function isAbortError(caught: unknown): boolean {
-  return caught instanceof Error && caught.name === "AbortError";
-}
-
-function downloadJsonBlob(filename: string, data: unknown): void {
-  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" });
-  const objectUrl = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = objectUrl;
-  anchor.download = filename;
-  anchor.rel = "noopener";
-  try {
-    document.body.appendChild(anchor);
-    anchor.click();
-  } finally {
-    if (anchor.parentNode) anchor.remove();
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), BLOB_REVOKE_DELAY_MS);
-  }
-}
 
 export function PlaygroundPanel({
   name,
@@ -627,52 +543,19 @@ export function PlaygroundPanel({
     }
   }
 
-  function applyStreamEventToTurn(
-    turnId: string,
-    event: PlaygroundStreamEvent,
-  ): void {
+  function applyStreamEventToTurn(turnId: string, event: PlaygroundStreamEvent): void {
     setTurns((prev) =>
-      prev.map((item) => {
-        if (item.id !== turnId) return item;
-        if (event.type === "meta") {
-          return { ...item, hasAdapter: event.has_adapter, device: event.device };
-        }
-        if (event.type === "delta") {
-          return event.lane === "base"
-            ? { ...item, baseText: item.baseText + event.text }
-            : { ...item, finetunedText: item.finetunedText + event.text };
-        }
-        if (event.type === "lane_done") {
-          return event.lane === "base"
-            ? { ...item, baseDone: true, baseLatencyMs: event.latency_ms }
-            : { ...item, finetunedDone: true, finetunedLatencyMs: event.latency_ms };
-        }
-        if (event.type === "lane_error") {
-          return event.lane === "base"
-            ? { ...item, baseDone: true, baseError: event.message }
-            : { ...item, finetunedDone: true, finetunedError: event.message };
-        }
-        if (event.type === "done") {
-          return { ...item, streaming: false, baseDone: true, finetunedDone: true };
-        }
-        return item;
-      }),
+      prev.map((item) => (item.id === turnId ? reduceTurnStreamEvent(item, event) : item)),
     );
   }
 
   async function submitCompare(): Promise<void> {
     const trimmedPrompt = prompt.trim();
     if (!trimmedPrompt || phase !== "running" || comparing) return;
-    const parsedMaxTokens = Number(maxTokens);
-    const parsedTemp = Number(temperature);
-    const validMaxTokens =
-      Number.isInteger(parsedMaxTokens) && parsedMaxTokens >= 1 && parsedMaxTokens <= 4096
-        ? parsedMaxTokens
-        : DEFAULT_MAX_TOKENS;
-    const validTemp =
-      Number.isFinite(parsedTemp) && parsedTemp >= 0 && parsedTemp <= 2
-        ? parsedTemp
-        : DEFAULT_TEMPERATURE;
+    const { maxTokens: validMaxTokens, temperature: validTemp } = parseCompareParams(
+      maxTokens,
+      temperature,
+    );
 
     const epoch = epochRef.current;
     const trimmedSystem = systemPrompt.trim();

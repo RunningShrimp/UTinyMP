@@ -18,17 +18,15 @@ import {
   type TargetsOverview,
 } from "../lib/api";
 import { classifyTargetFailure, isPasswordBootstrapAllowed } from "../lib/domain_ui";
-import { formatTargetHardwareSummary } from "../lib/format";
-import { TrashIcon } from "./Icons";
 import {
   AddTargetCard,
   AgentStatusCard,
   BootstrapKeyCard,
-  DeployConfirmBanner,
-  HostKeyAlert,
   PanelHeader,
   ProbeReadinessCard,
   RuntimePlanCard,
+  TargetsFeedback,
+  TargetTable,
 } from "./TargetsPanelCards";
 import {
   EMPTY_OVERVIEW,
@@ -453,20 +451,8 @@ function useTargetsCoreState(): CoreState {
   const [statusByAlias, setStatusByAlias] = useState<Record<string, TargetStatus>>({});
   const [selectedStatusAlias, setSelectedStatusAlias] = useState<string | null>(null);
   return {
-    overview,
-    loading,
-    busy,
-    banner,
-    probe,
-    statusByAlias,
-    selectedStatusAlias,
-    setOverview,
-    setLoading,
-    setBusy,
-    setBanner,
-    setProbe,
-    setStatusByAlias,
-    setSelectedStatusAlias,
+    overview, loading, busy, banner, probe, statusByAlias, selectedStatusAlias,
+    setOverview, setLoading, setBusy, setBanner, setProbe, setStatusByAlias, setSelectedStatusAlias,
   };
 }
 
@@ -480,22 +466,9 @@ function useTargetsWizardState(): WizardState {
   const [confirmedAliases, setConfirmedAliases] = useState<Record<string, boolean>>({});
   const [bootstrap, setBootstrap] = useState<BootstrapState>(emptyBootstrap);
   return {
-    sshInput,
-    form,
-    showAdvancedKey,
-    hostKeyAlert,
-    deployConfirm,
-    confirmRemoveAlias,
-    confirmedAliases,
-    bootstrap,
-    setSshInput,
-    setForm,
-    setShowAdvancedKey,
-    setHostKeyAlert,
-    setDeployConfirm,
-    setConfirmRemoveAlias,
-    setConfirmedAliases,
-    setBootstrap,
+    sshInput, form, showAdvancedKey, hostKeyAlert, deployConfirm, confirmRemoveAlias,
+    confirmedAliases, bootstrap, setSshInput, setForm, setShowAdvancedKey, setHostKeyAlert,
+    setDeployConfirm, setConfirmRemoveAlias, setConfirmedAliases, setBootstrap,
   };
 }
 
@@ -508,187 +481,11 @@ function useTargetsRuntimePlanState(): RuntimePlanState {
   const nextReqIdRef = useRef(0);
   const activeReqRef = useRef<Record<string, number>>({});
   return {
-    runtimePlanByAlias,
-    runtimePlanErrorByAlias,
-    runtimePlanBusyByAlias,
-    selectedRuntimeAlias,
-    tokenGenRef,
-    nextReqIdRef,
-    activeReqRef,
-    setRuntimePlanByAlias,
-    setRuntimePlanErrorByAlias,
-    setRuntimePlanBusyByAlias,
+    runtimePlanByAlias, runtimePlanErrorByAlias, runtimePlanBusyByAlias, selectedRuntimeAlias,
+    tokenGenRef, nextReqIdRef, activeReqRef,
+    setRuntimePlanByAlias, setRuntimePlanErrorByAlias, setRuntimePlanBusyByAlias,
     setSelectedRuntimeAlias,
   };
-}
-
-type TargetRowProps = {
-  entry: Target;
-  busy: string | null;
-  confirmingRemove: boolean;
-  onTest: () => void;
-  onStatus: () => void;
-  onDeploy: () => void;
-  onOpenBootstrap: () => void;
-  onRequestRemove: () => void;
-  onConfirmRemove: () => void;
-  onCancelRemove: () => void;
-};
-
-function TargetRow(props: TargetRowProps) {
-  const { entry, busy, confirmingRemove } = props;
-  const disabled = busy !== null;
-  const hwSummary = formatTargetHardwareSummary(entry.hardware);
-  return (
-    <tr>
-      <td className="mono">
-        <span>{entry.alias}</span>{" "}
-        <span
-          className={
-            entry.hasKey ? "cloud-m3a-badge cloud-m3a-badge-ok" : "cloud-m3a-badge cloud-m3a-badge-warn"
-          }
-        >
-          {entry.hasKey ? "已免密" : "待引导"}
-        </span>
-      </td>
-      <td className="mono">
-        {entry.user}@{entry.host}:{entry.port}
-      </td>
-      <td className="small">{hwSummary}</td>
-      <td className="small">
-        <span className="muted">
-          {entry.version ? `${entry.version} · ${entry.unit ?? "nohup"}` : "未安装"}
-        </span>{" "}
-        {entry.drift ? <span className="cloud-m3a-badge cloud-m3a-badge-warn">需升级</span> : null}
-      </td>
-      <td>
-        <div className="row-actions">
-          <button type="button" onClick={props.onTest} disabled={disabled}>
-            测试
-          </button>
-          <button type="button" onClick={props.onStatus} disabled={disabled}>
-            状态
-          </button>
-          <button type="button" onClick={props.onDeploy} disabled={disabled}>
-            {busy === `deploy:${entry.alias}` ? "部署中…" : "安装/升级"}
-          </button>
-          {!entry.hasKey ? (
-            <button type="button" onClick={props.onOpenBootstrap} disabled={disabled}>
-              免密引导
-            </button>
-          ) : null}
-          {confirmingRemove ? (
-            <>
-              <button type="button" className="danger" onClick={props.onConfirmRemove} disabled={disabled}>
-                确认删除
-              </button>
-              <button type="button" onClick={props.onCancelRemove} disabled={disabled}>
-                取消
-              </button>
-            </>
-          ) : (
-            <button type="button" className="danger" onClick={props.onRequestRemove} disabled={disabled}>
-              <TrashIcon size={13} />
-              <span>删除</span>
-            </button>
-          )}
-        </div>
-      </td>
-    </tr>
-  );
-}
-
-function TargetTable({ ctx }: { ctx: ActionCtx }) {
-  const { targets } = ctx.core.overview;
-  if (ctx.core.loading && targets.length === 0) {
-    return (
-      <section className="card">
-        <p className="muted">正在读取已登记的云卡…</p>
-      </section>
-    );
-  }
-  if (targets.length === 0) {
-    return (
-      <section className="card">
-        <p className="muted">还没有登记远程目标，可在上方粘贴 SSH 命令开始接入。</p>
-      </section>
-    );
-  }
-  return (
-    <section className="card">
-      <div className="cloud-m3a-section-head">
-        <h3>已登记云卡（{targets.length}）</h3>
-      </div>
-      <div className="table-scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>别名</th>
-              <th>地址</th>
-              <th>硬件摘要</th>
-              <th>Agent</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {targets.map((entry) => (
-              <TargetRow
-                key={entry.alias}
-                entry={entry}
-                busy={ctx.core.busy}
-                confirmingRemove={ctx.wizard.confirmRemoveAlias === entry.alias}
-                onTest={() => void runTestTarget(ctx, entry.alias, false)}
-                onStatus={() => void runCheckStatus(ctx, entry.alias)}
-                onDeploy={() => void runDeployTarget(ctx, entry.alias, false)}
-                onOpenBootstrap={() => ctx.wizard.setBootstrap(emptyBootstrap(entry.alias))}
-                onRequestRemove={() => ctx.wizard.setConfirmRemoveAlias(entry.alias)}
-                onConfirmRemove={() => void runRemoveTarget(ctx, entry.alias)}
-                onCancelRemove={() => ctx.wizard.setConfirmRemoveAlias(null)}
-              />
-            ))}
-          </tbody>
-        </table>
-      </div>
-    </section>
-  );
-}
-
-function TargetsFeedback({ ctx }: { ctx: ActionCtx }) {
-  const { banner } = ctx.core;
-  const { hostKeyAlert, deployConfirm } = ctx.wizard;
-  const busy = ctx.core.busy !== null;
-  return (
-    <>
-      {banner ? (
-        <p
-          className={
-            banner.kind === "error"
-              ? "notice error"
-              : banner.kind === "ok"
-                ? "banner banner-ok"
-                : "banner"
-          }
-        >
-          {banner.text}
-        </p>
-      ) : null}
-      {hostKeyAlert ? (
-        <HostKeyAlert
-          alert={hostKeyAlert}
-          busy={busy}
-          onConfirm={() => runConfirmHostKey(ctx, hostKeyAlert)}
-        />
-      ) : null}
-      {deployConfirm ? (
-        <DeployConfirmBanner
-          state={deployConfirm}
-          busy={busy}
-          onConfirm={() => void runDeployTarget(ctx, deployConfirm.alias, true)}
-          onCancel={() => ctx.wizard.setDeployConfirm(null)}
-        />
-      ) : null}
-    </>
-  );
 }
 
 function resetTokenScopedState(ctx: ActionCtx): void {
@@ -812,9 +609,29 @@ export function TargetsPanel({ token, onTargetsChanged, onAuthError }: TargetsPa
         onParse={(override) => void runParseSsh(ctx, override)}
         onSubmit={() => void runAddTarget(ctx)}
       />
-      <TargetsFeedback ctx={ctx} />
+      <TargetsFeedback
+        banner={core.banner}
+        hostKeyAlert={wizard.hostKeyAlert}
+        deployConfirm={wizard.deployConfirm}
+        busy={anyBusy}
+        onConfirmHostKey={(alert) => runConfirmHostKey(ctx, alert)}
+        onConfirmDeploy={(alias) => void runDeployTarget(ctx, alias, true)}
+        onCancelDeploy={() => wizard.setDeployConfirm(null)}
+      />
       <TargetsDetailSection ctx={ctx} anyBusy={anyBusy} />
-      <TargetTable ctx={ctx} />
+      <TargetTable
+        targets={core.overview.targets}
+        loading={core.loading}
+        busy={core.busy}
+        confirmRemoveAlias={wizard.confirmRemoveAlias}
+        onTest={(alias) => void runTestTarget(ctx, alias, false)}
+        onStatus={(alias) => void runCheckStatus(ctx, alias)}
+        onDeploy={(alias) => void runDeployTarget(ctx, alias, false)}
+        onOpenBootstrap={(alias) => wizard.setBootstrap(emptyBootstrap(alias))}
+        onRequestRemove={(alias) => wizard.setConfirmRemoveAlias(alias)}
+        onConfirmRemove={(alias) => void runRemoveTarget(ctx, alias)}
+        onCancelRemove={() => wizard.setConfirmRemoveAlias(null)}
+      />
     </div>
   );
 }

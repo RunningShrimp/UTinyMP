@@ -240,8 +240,8 @@ def _extract_message_texts(record: Any) -> list[str]:
     return out
 
 
-def _validate_imatrix_source(project_dir: Path) -> Path:
-    """R2 强约束：仅校验 datasets/validated/valid.jsonl 常规文件与无软链链。"""
+def _open_imatrix_source(project_dir: Path) -> tuple[Path, int]:
+    """R2 强约束：校验 datasets/validated/valid.jsonl 无软链并返回已打开的只读 fd。"""
     valid_path = project_dir / VALID_JSONL_REL
     try:
         resolved = paths.assert_no_symlink_chain(valid_path, project_dir)
@@ -258,6 +258,12 @@ def _validate_imatrix_source(project_dir: Path) -> Path:
             code=EXIT_EXPORT,
             hint="请先准备 datasets/validated/valid.jsonl（严禁使用评测集）",
         )
+    return resolved, fd
+
+
+def _validate_imatrix_source(project_dir: Path) -> Path:
+    """R2 强约束：仅校验 datasets/validated/valid.jsonl 常规文件与无软链链。"""
+    resolved, fd = _open_imatrix_source(project_dir)
     os.close(fd)
     return resolved
 
@@ -271,13 +277,15 @@ def build_imatrix_calibration_file(
     """仅从 datasets/validated/valid.jsonl 提取消息文本生成 imatrix 校准文件（R2）。"""
     if max_lines <= 0:
         raise FtwError("max_lines 必须为正整数", code=EXIT_CONFIG)
-    resolved = _validate_imatrix_source(project_dir)
-    fd = template_guard._open_regular_readonly(resolved)
-    if fd is None:
-        raise FtwError(f"无法安全打开校准源：{VALID_JSONL_REL.as_posix()}", code=EXIT_EXPORT)
+    _resolved, fd = _open_imatrix_source(project_dir)
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
     lines: list[str] = []
     bytes_read = 0
-    with os.fdopen(fd, "rb") as handle:
+    with handle:
         while len(lines) < max_lines and bytes_read < MAX_CALIBRATION_BYTES:
             try:
                 raw_line = handle.readline(MAX_CALIBRATION_BYTES - bytes_read)
