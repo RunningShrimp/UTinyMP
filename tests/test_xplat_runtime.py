@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SUPERVISOR_DIR = REPO_ROOT / "src" / "ftflow" / "supervisor"
 DEPLOY_DIR = REPO_ROOT / "src" / "ftflow" / "deploy"
 CI_FILE = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+LOCAL_CI_FILE = REPO_ROOT / "scripts" / "local_ci.sh"
 TEST_PUBKEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyForUnitTestOnly1234567890 tester@host"
 
 
@@ -339,3 +341,102 @@ def test_ci_workflow_has_cross_platform_matrix() -> None:
     assert "macos-latest" in os_matrix
     assert "windows-latest" in os_matrix
     assert xplat["runs-on"] == "${{ matrix.os }}"
+
+
+def _bash_fn_body(script: str, func_name: str) -> str:
+    pattern = rf"^{re.escape(func_name)}\(\) \{{\n(.*?)\n\}}$"
+    match = re.search(pattern, script, flags=re.MULTILINE | re.DOTALL)
+    assert match is not None, f"scripts/local_ci.sh 缺少函数 {func_name}"
+    return match.group(1)
+
+
+def _ci_job_run_text(job: dict[str, Any]) -> str:
+    return "\n".join(str(step.get("run", "")) for step in job.get("steps", []))
+
+
+def _assert_desktop_core_parity(jobs: dict[str, Any], local_ci: str) -> None:
+    desktop = jobs["desktop-core"]
+    os_matrix = desktop["strategy"]["matrix"]["os"]
+    for runner_os in ("ubuntu-latest", "macos-latest", "windows-latest"):
+        assert runner_os in os_matrix
+    cargo_cmd = "cargo test --locked --manifest-path desktop/crates/ftflow-desktop-core/Cargo.toml"
+    test_step = next(step for step in desktop["steps"] if cargo_cmd in str(step.get("run", "")))
+    assert test_step["env"]["RUSTFLAGS"] == "-D warnings"
+    local_body = _bash_fn_body(local_ci, "run_host_desktop_core")
+    expected_local = (
+        'RUSTFLAGS="-D warnings" cargo test --locked '
+        '--manifest-path "$ROOT/desktop/crates/ftflow-desktop-core/Cargo.toml"'
+    )
+    assert expected_local in local_body
+
+
+def _assert_web_parity(jobs: dict[str, Any], local_ci: str) -> None:
+    ci_text = _ci_job_run_text(jobs["web"])
+    local_body = _bash_fn_body(local_ci, "run_host_web")
+    ci_cmds = (
+        "pnpm -C web install --frozen-lockfile",
+        "pnpm -C web build",
+        "pnpm -C web exec tsc -p tsconfig.test.json --noEmit",
+        "pnpm -C web test",
+        "node web/scripts/check_hygiene.mjs",
+        "node --test web/scripts/check_hygiene.test.mjs",
+    )
+    local_cmds = (
+        'pnpm -C "$ROOT/web" install --frozen-lockfile',
+        'pnpm -C "$ROOT/web" build',
+        'pnpm -C "$ROOT/web" exec tsc -p tsconfig.test.json --noEmit',
+        'pnpm -C "$ROOT/web" test',
+        'node "$ROOT/web/scripts/check_hygiene.mjs"',
+        'node --test "$ROOT/web/scripts/check_hygiene.test.mjs"',
+    )
+    for cmd in ci_cmds:
+        assert cmd in ci_text
+    for cmd in local_cmds:
+        assert cmd in local_body
+
+
+def _assert_backend_static_parity(jobs: dict[str, Any], local_ci: str) -> None:
+    ci_text = _ci_job_run_text(jobs["backend-static"])
+    static_body = _bash_fn_body(local_ci, "run_host_backend_static")
+    wheel_body = _bash_fn_body(local_ci, "run_wheel_check")
+    shared_cmds = (
+        "uv sync --frozen",
+        "uv lock --check",
+        "uv run ruff check .",
+        "uv run mypy",
+        (
+            "uv run mypy scripts/export_openapi.py "
+            "scripts/acceptance_preflight.py desktop/scripts/prepare_python_runtime.py"
+        ),
+    )
+    wheel_asset = "ftflow/assets/templates/project/_runtime.py.tpl"
+    for cmd in shared_cmds:
+        assert cmd in ci_text
+        assert cmd in static_body
+    assert "bash scripts/fitness_check.sh" in ci_text
+    assert 'bash "$ROOT/scripts/fitness_check.sh"' in static_body
+    assert wheel_asset in ci_text
+    assert wheel_asset in wheel_body
+
+
+def _assert_backend_test_parity(jobs: dict[str, Any], local_ci: str) -> None:
+    backend_test = jobs["backend-test"]
+    assert backend_test["strategy"]["matrix"]["shard"] == [0, 1, 2]
+    shard_step = next(
+        step for step in backend_test["steps"] if "PYTEST_SHARDS" in (step.get("env") or {})
+    )
+    assert shard_step["env"]["PYTEST_SHARDS"] == "3"
+    local_body = _bash_fn_body(local_ci, "run_host_backend_test")
+    assert "for shard in 0 1 2; do" in local_body
+    assert 'run_pytest_shard "$shard" 3' in local_body
+
+
+def test_ci_workflow_parity_with_local_ci() -> None:
+    workflow = yaml.safe_load(CI_FILE.read_text(encoding="utf-8"))
+    assert isinstance(workflow, dict)
+    jobs = workflow["jobs"]
+    local_ci = LOCAL_CI_FILE.read_text(encoding="utf-8")
+    _assert_desktop_core_parity(jobs, local_ci)
+    _assert_web_parity(jobs, local_ci)
+    _assert_backend_static_parity(jobs, local_ci)
+    _assert_backend_test_parity(jobs, local_ci)

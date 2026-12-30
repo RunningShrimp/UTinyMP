@@ -5,7 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); eve
 
 ## [Unreleased] — `0.1.0（未打 tag）`
 
-### Wave 21-GPU — 云卡 `managed_venv` 与 M3-C 加固及 CompShare RTX 3080 Ti 真机闭环（2026-12-30）
+### Wave 22 — 全仓多语言 `< 1,000` 行硬棘轮（CSS + Rust）、CI 对等回归与 remotes 写锁加固（2026-12-30）
+
+- **Rust 拆分与硬棘轮**：将 `desktop/crates/ftflow-desktop-core/src/sidecar.rs` 拆分为 `sidecar.rs` + `sidecar_http.rs` + `sidecar_json.rs`（保留公开 API，`RUSTFLAGS="-D warnings"` 零警告），并在 `scripts/fitness_check.sh` 新增 `desktop/**/*.rs` `< 1,000` 行硬棘轮（排除 `target/`，零白名单）。
+- **CSS 拆分与零豁免棘轮**：将 `web/src/styles/07-eval-playground-export.css` 按段拆分为 `07-eval-playground-export.css` + `07b-hub-datasets.css` + `07c-chat-assistant-cards.css`（编译产物字节级一致），并移除 `web/scripts/check_hygiene.mjs` 的 CSS 豁免（`web/src/**/*.{ts,tsx,css}` 零 CSS 豁免，白名单仅 `web/src/lib/api.generated.ts`）。
+- **`state/remotes.json` 并发写锁加固**：在 `src/ftflow/deploy/_remote_venv.py` 新增阻塞式叶子锁 `_remotes_lock`（`platform_ops.lock_fd`，防多目标并发写 `state/remotes.json` 丢失更新或误退 17），补齐单测。
+- **CI 对等回归守卫**：在 `tests/test_xplat_runtime.py` 新增 `test_ci_workflow_parity_with_local_ci`，守卫 `.github/workflows/ci.yml` 与 `scripts/local_ci.sh` 关键门禁对齐。
+
+### Wave 21-GPU — 云卡 `managed_venv` 与 M3-C 加固及 CompShare RTX 3080 Ti 真机闭环（`407e48d`，merge `21941e3`，2026-12-30）
 
 - **4 项云卡 `managed_venv` / M3-C 修复**：
   - `src/ftflow/core/runtime_plan.py`：兼容系统 CUDA `torch`（`[2.6, 3.0)`，收紧 `_TORCH_VERSION_RE`）时启用 `reuse_system_torch`。

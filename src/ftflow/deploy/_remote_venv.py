@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import shlex
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from ftflow.adapters import container
-from ftflow.core import fs, paths, runtime_plan
+from ftflow.core import fs, locks, paths, platform_ops, runtime_plan
 from ftflow.core.errors import EXIT_CONFIG, FtwError
 from ftflow.deploy._remote_probe import (
     DEFAULT_PROBE_HOOKS,
@@ -105,6 +107,19 @@ def _validated_pip_index_url() -> str | None:
     return raw
 
 
+@contextmanager
+def _remotes_lock(root: Path) -> Iterator[None]:
+    """阻塞式跨平台排他锁（序列化不同 alias 并发写 remotes.json，避免误触发退出码 17）。"""
+    lock_file = paths.assert_no_symlink_chain(locks.lock_path(root, "remotes"), root)
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        platform_ops.lock_fd(fd, shared=False, blocking=True)
+        yield
+    finally:
+        os.close(fd)
+
+
 def record_managed_venv_python(root: Path, alias: str, python_path: str) -> None:
     """将引导完成的远端受管 Python 路径回写 state/remotes.json（顶层 alias 键，原子 0600）。"""
     clean_path = python_path.strip()
@@ -113,17 +128,21 @@ def record_managed_venv_python(root: Path, alias: str, python_path: str) -> None
     remotes_path = paths.assert_no_symlink_chain(root / "state" / "remotes.json", root)
     if not remotes_path.is_file():
         return
-    try:
-        data = json.loads(remotes_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return
-    if not isinstance(data, dict):
-        return
-    entry = data.get(alias)
-    if not isinstance(entry, dict) or entry.get("managed_venv_python") == clean_path:
-        return
-    entry["managed_venv_python"] = clean_path
-    fs.atomic_write_json(remotes_path, data, mode=0o600)
+    with _remotes_lock(root):
+        remotes_path = paths.assert_no_symlink_chain(root / "state" / "remotes.json", root)
+        if not remotes_path.is_file():
+            return
+        try:
+            data = json.loads(remotes_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return
+        if not isinstance(data, dict):
+            return
+        entry = data.get(alias)
+        if not isinstance(entry, dict) or entry.get("managed_venv_python") == clean_path:
+            return
+        entry["managed_venv_python"] = clean_path
+        fs.atomic_write_json(remotes_path, data, mode=0o600)
 
 
 def _resolve_managed_venv_python(

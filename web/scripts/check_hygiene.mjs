@@ -1,5 +1,5 @@
 // Static frontend hygiene invariants across web/src/ (excluding api.generated.ts & tests) and web/index.html.
-// Includes a permanent < 1,000-line ratchet for every .ts/.tsx file under src/ (tests included),
+// Includes a permanent < 1,000-line ratchet for every .ts/.tsx/.css file under src/ (tests included),
 // except exact POSIX-relative allowlisted generated files (lib/api.generated.ts).
 import fs from "node:fs";
 import path from "node:path";
@@ -12,6 +12,8 @@ const defaultIndexHtml = path.join(defaultWebRoot, "index.html");
 
 export const MAX_TS_LINES = 1000;
 export const TS_LINE_ALLOWLIST = new Set(["lib/api.generated.ts"]);
+export const MAX_SOURCE_LINES = MAX_TS_LINES;
+export const SOURCE_LINE_ALLOWLIST = TS_LINE_ALLOWLIST;
 
 const SOURCE_RULES = [
   { name: "dangerouslySetInnerHTML", re: /\bdangerouslySetInnerHTML\b/ },
@@ -39,7 +41,7 @@ function walkSrc(
   dir,
   srcDir,
   skipRules = false,
-  result = { allTsFiles: [], ruleFiles: [], symlinkFailures: [] },
+  result = { allSourceFiles: [], ruleFiles: [], symlinkFailures: [] },
 ) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
@@ -53,14 +55,11 @@ function walkSrc(
       const nextSkipRules = skipRules || entry.name === "__tests__" || entry.name === "test";
       walkSrc(full, srcDir, nextSkipRules, result);
     } else if (entry.isFile()) {
-      if (/\.tsx?$/.test(entry.name)) result.allTsFiles.push(full);
-      if (
-        !skipRules &&
-        /\.(?:ts|tsx|css)$/.test(entry.name) &&
-        entry.name !== "api.generated.ts" &&
-        !/\.test\.tsx?$/.test(entry.name)
-      ) {
-        result.ruleFiles.push(full);
+      if (/\.(?:ts|tsx|css)$/.test(entry.name)) {
+        result.allSourceFiles.push(full);
+        if (!skipRules && entry.name !== "api.generated.ts" && !/\.test\.tsx?$/.test(entry.name)) {
+          result.ruleFiles.push(full);
+        }
       }
     }
   }
@@ -81,6 +80,7 @@ export function checkHygiene({
   srcDir = path.join(webRoot, "src"),
   indexHtml = path.join(webRoot, "index.html"),
   maxTsLines = MAX_TS_LINES,
+  maxLines = maxTsLines,
 } = {}) {
   const failures = [];
 
@@ -94,15 +94,15 @@ export function checkHygiene({
   if (!srcIsDir) {
     failures.push(`[missing-dir] srcDir does not exist or is not a directory: ${srcDir}`);
   } else {
-    const { allTsFiles, ruleFiles, symlinkFailures } = walkSrc(srcDir, srcDir);
+    const { allSourceFiles, ruleFiles, symlinkFailures } = walkSrc(srcDir, srcDir);
     failures.push(...symlinkFailures);
 
-    for (const file of allTsFiles) {
+    for (const file of allSourceFiles) {
       const rel = toPosixRel(srcDir, file);
-      if (TS_LINE_ALLOWLIST.has(rel)) continue;
+      if (SOURCE_LINE_ALLOWLIST.has(rel)) continue;
       const lines = countLines(fs.readFileSync(file, "utf8"));
-      if (lines >= maxTsLines) {
-        failures.push(`[max-lines] ${rel}: ${lines} lines (>= ${maxTsLines})`);
+      if (lines >= maxLines) {
+        failures.push(`[max-lines] ${rel}: ${lines} lines (>= ${maxLines})`);
       }
     }
 

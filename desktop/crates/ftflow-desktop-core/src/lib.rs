@@ -7,6 +7,8 @@
 pub mod config;
 pub mod port;
 pub mod sidecar;
+mod sidecar_http;
+mod sidecar_json;
 pub mod token;
 pub mod workspace;
 

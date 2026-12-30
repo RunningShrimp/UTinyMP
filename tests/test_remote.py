@@ -4758,3 +4758,89 @@ def test_record_managed_venv_python_atomic_idempotent_and_symlink_guard(tmp_path
     assert outside.read_text(encoding="utf-8") == "KEEP"
 
 
+def test_record_managed_venv_python_uses_blocking_lock_and_prevents_lost_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from ftflow.core import platform_ops
+    from ftflow.deploy import _remote_venv
+
+    ws = tmp_path / "ws"
+    state_dir = ws / "state"
+    state_dir.mkdir(parents=True)
+    remotes_path = state_dir / "remotes.json"
+    remotes_path.write_text(
+        json.dumps(
+            {
+                "gpu1": {"host": "10.0.0.1", "user": "root", "port": 22},
+                "gpu2": {"host": "10.0.0.2", "user": "root", "port": 22},
+            }
+        ),
+        encoding="utf-8",
+    )
+    remotes_path.chmod(0o600)
+
+    calls: list[tuple[bool, bool, bool]] = []
+    real_lock_fd = platform_ops.lock_fd
+
+    def spy_lock_fd(fd: int, *, shared: bool = False, blocking: bool = False) -> None:
+        calls.append((isinstance(fd, int), shared, blocking))
+        real_lock_fd(fd, shared=shared, blocking=blocking)
+
+    monkeypatch.setattr(platform_ops, "lock_fd", spy_lock_fd)
+    _remote_venv.record_managed_venv_python(ws, "gpu1", "/py1")
+    assert calls == [(True, False, True)]
+    assert (state_dir / "locks" / "remotes.lock").is_file()
+
+    # Concurrent updates to two distinct aliases must both persist without lost updates.
+    monkeypatch.setattr(platform_ops, "lock_fd", real_lock_fd)
+    for idx in range(5):
+        remotes_path.write_text(
+            json.dumps(
+                {
+                    "gpu1": {"host": "10.0.0.1", "user": "root", "port": 22},
+                    "gpu2": {"host": "10.0.0.2", "user": "root", "port": 22},
+                }
+            ),
+            encoding="utf-8",
+        )
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+
+        def worker(
+            alias: str,
+            py: str,
+            sync_barrier: threading.Barrier,
+            err_list: list[BaseException],
+        ) -> None:
+            try:
+                sync_barrier.wait()
+                _remote_venv.record_managed_venv_python(ws, alias, py)
+            except BaseException as exc:  # noqa: BLE001 - 捕获线程异常供主线程断言
+                err_list.append(exc)
+
+        t1 = threading.Thread(target=worker, args=("gpu1", f"/opt/v{idx}/py1", barrier, errors))
+        t2 = threading.Thread(target=worker, args=("gpu2", f"/opt/v{idx}/py2", barrier, errors))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert not errors
+        data = json.loads(remotes_path.read_text(encoding="utf-8"))
+        assert data["gpu1"]["managed_venv_python"] == f"/opt/v{idx}/py1"
+        assert data["gpu2"]["managed_venv_python"] == f"/opt/v{idx}/py2"
+
+    # Symlinked state/locks/remotes.lock fails closed with EXIT_CONFIG.
+    outside_lock = tmp_path / "outside.lock"
+    outside_lock.write_text("KEEP", encoding="utf-8")
+    lock_file = state_dir / "locks" / "remotes.lock"
+    lock_file.unlink()
+    lock_file.symlink_to(outside_lock)
+    with pytest.raises(FtwError) as err:
+        _remote_venv.record_managed_venv_python(ws, "gpu1", "/py-new")
+    assert err.value.code == EXIT_CONFIG
+    assert outside_lock.read_text(encoding="utf-8") == "KEEP"
+
+
+
