@@ -131,12 +131,7 @@ def _hub_preview_response(
         models.validate_strict_hub_id(query.dataset_id)
         if query.revision is not None:
             models.validate_revision(query.revision)
-        adapter = dataset_hub.get_adapter(query.source)
-        if not adapter.available:
-            raise FtwError(
-                f"{adapter.display_name}（{adapter.id}）暂未接入：{adapter.note}",
-                code=EXIT_CONFIG,
-            )
+        adapter = _get_available_hub_adapter(query.source)
         opts = dataset_hub.HubPreviewOptions(
             limit=query.limit,
             config=query.config,

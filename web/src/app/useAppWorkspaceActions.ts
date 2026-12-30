@@ -192,6 +192,17 @@ export function useAppWorkspaceActions(params: UseAppWorkspaceActionsParams) {
     handleOpenLog(job.id);
   }
 
+  const recordScopedError = useCallback(
+    (projectName: string, caught: unknown): void => {
+      if (caught instanceof ApiError && caught.status === 401) {
+        recordError(caught);
+      } else if (selectedRef.current === projectName) {
+        recordError(caught);
+      }
+    },
+    [recordError, selectedRef],
+  );
+
   async function estimateDistill(): Promise<void> {
     const name = selected;
     if (!name) return;
@@ -201,11 +212,7 @@ export function useAppWorkspaceActions(params: UseAppWorkspaceActionsParams) {
       const nextPlan = await planDistill(name, token, 1200);
       if (selectedRef.current === name) setDistillPlan(nextPlan);
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
-        recordError(caught);
-      } else if (selectedRef.current === name) {
-        recordError(caught);
-      }
+      recordScopedError(name, caught);
     } finally {
       if (selectedRef.current === name) setDistillBusy(false);
     }
@@ -226,11 +233,7 @@ export function useAppWorkspaceActions(params: UseAppWorkspaceActionsParams) {
       const nextDistill = await fetchDistill(name, token);
       if (selectedRef.current === name) setDistill(nextDistill);
     } catch (caught) {
-      if (caught instanceof ApiError && caught.status === 401) {
-        recordError(caught);
-      } else if (selectedRef.current === name) {
-        recordError(caught);
-      }
+      recordScopedError(name, caught);
     } finally {
       if (selectedRef.current === name) setDistillBusy(false);
     }
@@ -335,19 +338,23 @@ export function useAppWorkspaceActions(params: UseAppWorkspaceActionsParams) {
 
   async function runAction(action: ProjectAction): Promise<void> {
     if (!summary) return;
+    const name = summary.name;
     setBusy(action.id);
     setError(null);
     setNotice(null);
     setTrainConflict(null);
     try {
-      const result = await startRun(summary.name, action.id, token);
-      const cliSuffix = isSimple ? "" : ` · ${result.cli ?? action.cli}`;
-      setNotice(
-        `${result.replayed ? "复用已有任务" : "已启动"} ${result.job.id}（${result.job.status}）${cliSuffix}`,
-      );
-      await reloadJobs(summary.name);
+      const result = await startRun(name, action.id, token);
+      if (selectedRef.current === name) {
+        const cliSuffix = isSimple ? "" : ` · ${result.cli ?? action.cli}`;
+        setNotice(
+          `${result.replayed ? "复用已有任务" : "已启动"} ${result.job.id}（${result.job.status}）${cliSuffix}`,
+        );
+      }
+      await reloadJobs(name);
     } catch (caught) {
       if (
+        selectedRef.current === name &&
         action.id === "train" &&
         caught instanceof ApiError &&
         (caught.code === EXIT_CODE_CONCURRENT || caught.status === 409)
@@ -358,7 +365,7 @@ export function useAppWorkspaceActions(params: UseAppWorkspaceActionsParams) {
           action,
         });
       }
-      recordError(caught);
+      recordScopedError(name, caught);
     } finally {
       setBusy(null);
     }
@@ -366,16 +373,18 @@ export function useAppWorkspaceActions(params: UseAppWorkspaceActionsParams) {
 
   async function handleStopPlaygroundAndRetryTrain(): Promise<void> {
     if (!summary || !trainConflict) return;
+    const name = summary.name;
     const retryAction = trainConflict.action;
     setStoppingPlayground(true);
     setError(null);
     try {
-      await stopPlayground(summary.name, token);
+      await stopPlayground(name, token);
+      if (selectedRef.current !== name) return;
       setTrainConflict(null);
       setNotice("已停止在线试聊释放显存，正在重新启动训练…");
       await runAction(retryAction);
     } catch (caught) {
-      recordError(caught);
+      recordScopedError(name, caught);
     } finally {
       setStoppingPlayground(false);
     }
@@ -383,16 +392,19 @@ export function useAppWorkspaceActions(params: UseAppWorkspaceActionsParams) {
 
   async function stopRunning(job: Job): Promise<void> {
     if (!summary) return;
+    const name = summary.name;
     setConfirmStopJobId(null);
     setBusy(job.id);
     setError(null);
     setNotice(null);
     try {
-      const result = await stopJob(summary.name, job.id, token);
-      setNotice(`已停止 ${job.id}${!isSimple && result.cli ? `（${result.cli}）` : ""}`);
-      await reloadJobs(summary.name);
+      const result = await stopJob(name, job.id, token);
+      if (selectedRef.current === name) {
+        setNotice(`已停止 ${job.id}${!isSimple && result.cli ? `（${result.cli}）` : ""}`);
+      }
+      await reloadJobs(name);
     } catch (caught) {
-      recordError(caught);
+      recordScopedError(name, caught);
     } finally {
       setBusy(null);
     }
@@ -401,14 +413,17 @@ export function useAppWorkspaceActions(params: UseAppWorkspaceActionsParams) {
   /** 远端派发（pages/jobs.md）：POST /deploy，202 刷新任务表，422 渲染 checks。 */
   async function handleDeploy(): Promise<void> {
     if (!summary || deployPick === LOCAL_TARGET) return;
+    const name = summary.name;
     setDeployBusy(true);
     setError(null);
     try {
-      const result = await deployProject(summary.name, deployPick, token);
-      setDeployResult(result);
-      if (result.accepted) setJobsTick((tick) => tick + 1);
+      const result = await deployProject(name, deployPick, token);
+      if (selectedRef.current === name) {
+        setDeployResult(result);
+        if (result.accepted) setJobsTick((tick) => tick + 1);
+      }
     } catch (caught) {
-      recordError(caught);
+      recordScopedError(name, caught);
     } finally {
       setDeployBusy(false);
     }
