@@ -1,5 +1,6 @@
 import { Suspense, lazy } from "react";
 import { HomeView } from "../components/HomeView";
+import { LAZY_FALLBACK, LabErrorBoundary } from "../components/LabErrorBoundary";
 import type { ActiveView } from "../components/TopBar";
 import { ApiError, type Job, type ProjectSummary, type Target } from "../lib/api";
 import type { DeepLinkSpec } from "../lib/validation";
@@ -26,7 +27,6 @@ const DeveloperWorkspaceView = lazy(() =>
 const PlaygroundView = lazy(() =>
   import("./WorkspaceView").then((m) => ({ default: m.PlaygroundView })),
 );
-const LAZY_FALLBACK = <div className="muted">加载模块中…</div>;
 
 export type AppActiveViewProps = {
   view: ActiveView;
@@ -162,25 +162,27 @@ export function AppActiveView(props: AppActiveViewProps) {
             onOpenTargets={() => onNavigate("targets")}
           />
         ) : null}
-        <Suspense fallback={LAZY_FALLBACK}>
-          {isSimple ? (
-            <SimpleWorkspaceView
-              {...workspaceProps}
-              toggles={{
-                synthWizardOpen,
-                publicHubOpen,
-                recommendDetailsOpen,
-                devToolsOpen,
-                onToggleSynthWizard,
-                onTogglePublicHub,
-                onToggleRecommendDetails,
-                onToggleDevTools,
-              }}
-            />
-          ) : (
-            <DeveloperWorkspaceView {...workspaceProps} />
-          )}
-        </Suspense>
+        <LabErrorBoundary resetKey={view} message="模块加载失败，请重试">
+          <Suspense fallback={LAZY_FALLBACK}>
+            {isSimple ? (
+              <SimpleWorkspaceView
+                {...workspaceProps}
+                toggles={{
+                  synthWizardOpen,
+                  publicHubOpen,
+                  recommendDetailsOpen,
+                  devToolsOpen,
+                  onToggleSynthWizard,
+                  onTogglePublicHub,
+                  onToggleRecommendDetails,
+                  onToggleDevTools,
+                }}
+              />
+            ) : (
+              <DeveloperWorkspaceView {...workspaceProps} />
+            )}
+          </Suspense>
+        </LabErrorBoundary>
       </>
     );
   }
@@ -211,19 +213,21 @@ export function AppActiveView(props: AppActiveViewProps) {
       return renderWorkspaceView();
     case "playground":
       return summary && workspaceProps ? (
-        <Suspense fallback={LAZY_FALLBACK}>
-          <PlaygroundView
-            summary={summary}
-            spec={workspaceProps.spec}
-            token={token}
-            isSimple={isSimple}
-            targets={targets}
-            onBackToWorkspace={() => onNavigate("workspace")}
-            onStatusChange={onPlaygroundStatusChange}
-            onOpenLog={onOpenLog}
-            onAuthError={onChildAuthError}
-          />
-        </Suspense>
+        <LabErrorBoundary resetKey={view} message="模块加载失败，请重试">
+          <Suspense fallback={LAZY_FALLBACK}>
+            <PlaygroundView
+              summary={summary}
+              spec={workspaceProps.spec}
+              token={token}
+              isSimple={isSimple}
+              targets={targets}
+              onBackToWorkspace={() => onNavigate("workspace")}
+              onStatusChange={onPlaygroundStatusChange}
+              onOpenLog={onOpenLog}
+              onAuthError={onChildAuthError}
+            />
+          </Suspense>
+        </LabErrorBoundary>
       ) : (
         renderEmptyState()
       );
@@ -231,56 +235,64 @@ export function AppActiveView(props: AppActiveViewProps) {
       return (
         <>
           {renderTopFeedback()}
-          <Suspense fallback={LAZY_FALLBACK}>
-            <TargetsPanel
-              token={token}
-              onTargetsChanged={onRefresh}
-              onAuthError={onChildAuthError}
-            />
-          </Suspense>
+          <LabErrorBoundary resetKey={view} message="模块加载失败，请重试">
+            <Suspense fallback={LAZY_FALLBACK}>
+              <TargetsPanel
+                token={token}
+                onTargetsChanged={onRefresh}
+                onAuthError={onChildAuthError}
+              />
+            </Suspense>
+          </LabErrorBoundary>
         </>
       );
     case "chat":
       return (
         <>
           {renderTopFeedback()}
-          <Suspense fallback={LAZY_FALLBACK}>
-            <ChatView
-              token={token}
-              simpleMode={isSimple}
-              onNavigateDeepLink={onNavigateDeepLink}
-              onProjectsChanged={onChatProjectsChanged}
-              onAuthError={onChildAuthError}
-            />
-          </Suspense>
+          <LabErrorBoundary resetKey={view} message="模块加载失败，请重试">
+            <Suspense fallback={LAZY_FALLBACK}>
+              <ChatView
+                token={token}
+                simpleMode={isSimple}
+                onNavigateDeepLink={onNavigateDeepLink}
+                onProjectsChanged={onChatProjectsChanged}
+                onAuthError={onChildAuthError}
+              />
+            </Suspense>
+          </LabErrorBoundary>
         </>
       );
     case "doctor":
       return (
-        <Suspense fallback={LAZY_FALLBACK}>
-          <DoctorPanel
-            token={token}
-            runningJobsCount={runningJobsCount}
-            targetOptions={targets.map((entry) => entry.alias)}
-            onError={(caught) => {
-              if (caught instanceof ApiError && caught.status === 401) {
-                onAuthStatus401();
-              }
-            }}
-            onClose={() => onNavigate("home")}
-          />
-        </Suspense>
+        <LabErrorBoundary resetKey={view} message="模块加载失败，请重试">
+          <Suspense fallback={LAZY_FALLBACK}>
+            <DoctorPanel
+              token={token}
+              runningJobsCount={runningJobsCount}
+              targetOptions={targets.map((entry) => entry.alias)}
+              onError={(caught) => {
+                if (caught instanceof ApiError && caught.status === 401) {
+                  onAuthStatus401();
+                }
+              }}
+              onClose={() => onNavigate("home")}
+            />
+          </Suspense>
+        </LabErrorBoundary>
       );
     case "settings":
       return (
-        <Suspense fallback={LAZY_FALLBACK}>
-          <SettingsPanel
-            token={token}
-            authRequired={authRequired}
-            onTokenChange={onUpdateToken}
-            onClose={() => onNavigate("home")}
-          />
-        </Suspense>
+        <LabErrorBoundary resetKey={view} message="模块加载失败，请重试">
+          <Suspense fallback={LAZY_FALLBACK}>
+            <SettingsPanel
+              token={token}
+              authRequired={authRequired}
+              onTokenChange={onUpdateToken}
+              onClose={() => onNavigate("home")}
+            />
+          </Suspense>
+        </LabErrorBoundary>
       );
     default:
       return assertNever(view);

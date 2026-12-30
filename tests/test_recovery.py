@@ -1730,3 +1730,52 @@ def test_read_plan_context_defaults_and_catalog_modality_precedence(tmp_path: Pa
         ),
     )
     assert sw_text is not None and sw_text.fixes[0].after == "Qwen/Qwen3.5-4B"
+
+
+def test_patch_recipes_unsloth_trl_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_patch_recipes 按 backend 改写 unsloth_trl 与 train/recipe 配方，失败全回滚。"""
+    _root, project = prepare(tmp_path)
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "unsloth_trl"
+    spec_path.write_text(yaml.safe_dump(spec_data, allow_unicode=True), encoding="utf-8")
+
+    orig = "per_device_train_batch_size: 4\ngradient_accumulation_steps: 4\n"
+    unsloth_recipe = project / "recipes" / "unsloth_trl.yaml"
+    train_recipe = project / "train" / "recipe.yaml"
+    unsloth_recipe.parent.mkdir(parents=True, exist_ok=True)
+    train_recipe.parent.mkdir(parents=True, exist_ok=True)
+    unsloth_recipe.write_text(orig, encoding="utf-8")
+    train_recipe.write_text(orig, encoding="utf-8")
+
+    patch_vals: dict[str, int] = {
+        "per_device_train_batch_size": 2,
+        "gradient_accumulation_steps": 8,
+    }
+    recovery._patch_recipes(project, None, patch_vals)
+    for path in (unsloth_recipe, train_recipe):
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert parsed["per_device_train_batch_size"] == 2
+        assert parsed["gradient_accumulation_steps"] == 8
+
+    # 回读校验失败时两份配方都必须回滚至 patch 前文本。
+    patched_snapshot = unsloth_recipe.read_text(encoding="utf-8")
+    calls = 0
+
+    def _fail_second(path: Path, values: dict[str, int]) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise FtwError(f"模拟校验失败：{path.name}")
+
+    monkeypatch.setattr(recovery, "_assert_recipe_values", _fail_second)
+    with pytest.raises(FtwError, match="模拟校验失败"):
+        recovery._patch_recipes(
+            project,
+            None,
+            {"per_device_train_batch_size": 1, "gradient_accumulation_steps": 16},
+        )
+    assert unsloth_recipe.read_text(encoding="utf-8") == patched_snapshot
+    assert train_recipe.read_text(encoding="utf-8") == patched_snapshot

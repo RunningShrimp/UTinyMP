@@ -296,6 +296,7 @@ def _managed_venv_plan(
         )
     if env.engine_cli_present and env.torch_version and not env.python_executable:
         reasons.append("未检测到可用 Python 解释器路径，不能直接复用预装环境")
+    reuse_system_torch = _can_reuse_system_torch(env, use_gpu, torch_ok)
     if env.managed_venv_exists and env.managed_venv_python:
         reasons.append(f"复用已有受管 venv：{env.managed_venv_python}")
         return ExecutionPlan(
@@ -303,9 +304,9 @@ def _managed_venv_plan(
             cuda_wheel=cuda_wheel,
             python_executable=env.managed_venv_python,
             needs_venv_bootstrap=False,
+            reuse_system_torch=reuse_system_torch,
             reasons=reasons,
         )
-    reuse_system_torch = _can_reuse_system_torch(env, use_gpu, torch_ok)
     if reuse_system_torch:
         reasons.append(
             "检测到预装兼容 CUDA torch（>=2.6），"

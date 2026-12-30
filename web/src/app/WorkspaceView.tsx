@@ -1,6 +1,7 @@
 import { Suspense, lazy } from "react";
 import { AdvancedLabsPanel } from "../components/AdvancedLabsPanel";
 import { DataReports } from "../components/DataReports";
+import { LAZY_FALLBACK } from "../components/LabErrorBoundary";
 import { RecommendCard } from "../components/RecommendCard";
 import type { UiMode } from "../components/TopBar";
 import type {
@@ -62,7 +63,6 @@ const PublicDatasetPanel = lazy(() =>
 const SynthDataWizard = lazy(() =>
   import("../components/SynthDataWizard").then((m) => ({ default: m.SynthDataWizard })),
 );
-const LAZY_FALLBACK = <div className="muted">加载模块中…</div>;
 
 export type DistillViewState = {
   status: DistillStatus | null;

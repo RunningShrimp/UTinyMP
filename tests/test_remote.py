@@ -4983,5 +4983,78 @@ def test_record_managed_venv_python_engine_scoped_and_nofollow(
     assert remotes_path.stat().st_mtime_ns == mtime_before
 
 
+def test_record_validation_corrupted_pythons_and_resolve_precedence(tmp_path: Path) -> None:
+    from ftflow.deploy import _remote_venv
+
+    ws = tmp_path / "ws"
+    state_dir = ws / "state"
+    state_dir.mkdir(parents=True)
+    remotes_path = state_dir / "remotes.json"
+    remotes_path.write_text(
+        json.dumps(
+            {
+                "gpu": {
+                    "host": "10.0.0.1",
+                    "user": "root",
+                    "port": 22,
+                    "managed_venv_python": "/root/.ftflow/venv/bin/python",
+                    "managed_venv_pythons": "bad",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    remotes_path.chmod(0o600)
+
+    # Invalid engines fail closed BEFORE touching remotes.json.
+    with pytest.raises(FtwError) as mlx_err:
+        _remote_venv.record_managed_venv_python(ws, "gpu", "/py", engine="mlx")
+    assert mlx_err.value.code == remote.EXIT_ENV_PRECHECK
+    with pytest.raises(FtwError) as unk_err:
+        _remote_venv.record_managed_venv_python(ws, "gpu", "/py", engine="bogus")
+    assert unk_err.value.code == EXIT_CONFIG
+
+    # Missing remotes.json still fails closed on invalid engine.
+    empty_ws = tmp_path / "empty_ws"
+    empty_ws.mkdir()
+    with pytest.raises(FtwError) as empty_err:
+        _remote_venv.record_managed_venv_python(empty_ws, "gpu", "/py", engine="bogus")
+    assert empty_err.value.code == EXIT_CONFIG
+
+    # Corrupted non-dict managed_venv_pythons ("bad" and []) is cleanly replaced.
+    py_unsloth = "/root/.ftflow/venv-unsloth_trl/bin/python"
+    for corrupted in ("bad", []):
+        raw = json.loads(remotes_path.read_text(encoding="utf-8"))
+        raw["gpu"]["managed_venv_pythons"] = corrupted
+        remotes_path.write_text(json.dumps(raw), encoding="utf-8")
+        _remote_venv.record_managed_venv_python(ws, "gpu", py_unsloth, engine="unsloth_trl")
+        updated = json.loads(remotes_path.read_text(encoding="utf-8"))
+        assert updated["gpu"]["managed_venv_python"] == "/root/.ftflow/venv/bin/python"
+        assert updated["gpu"]["managed_venv_pythons"] == {"unsloth_trl": py_unsloth}
+
+    # Precedence for resolve_recorded_venv_python.
+    full = {
+        "managed_venv_python": "/default/py",
+        "managed_venv_pythons": {"unsloth_trl": f"  {py_unsloth}  "},
+        "python": "/sys/py",
+    }
+    assert _remote_venv.resolve_recorded_venv_python(full, engine="unsloth_trl") == py_unsloth
+    assert _remote_venv.resolve_recorded_venv_python(full, engine="llamafactory") == "/default/py"
+    assert _remote_venv.resolve_recorded_venv_python(full, engine="other") == "/default/py"
+    assert _remote_venv.resolve_recorded_venv_python(full, engine=None) == "/default/py"
+
+    corrupted_target = {
+        "managed_venv_python": "  ",
+        "managed_venv_pythons": "not-a-dict",
+        "python": " /sys/py ",
+    }
+    assert (
+        _remote_venv.resolve_recorded_venv_python(corrupted_target, engine="unsloth_trl")
+        == "/sys/py"
+    )
+    assert _remote_venv.resolve_recorded_venv_python({}, engine="unsloth_trl") == "python3"
+
+
+
 
 

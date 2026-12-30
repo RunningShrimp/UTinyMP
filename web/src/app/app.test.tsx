@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { LabErrorBoundary } from "../components/LabErrorBoundary";
 import { ApiError, EXIT_CODE_LEAK, type Job, type ProjectDetail, type Spec } from "../lib/api";
 import { AppActiveView, type AppActiveViewProps } from "./AppActiveView";
 import {
@@ -650,5 +651,52 @@ describe("AppActiveView lazy routes", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "返回" }));
     expect(onNavigate).toHaveBeenCalledTimes(2);
+  });
+
+  it("LabErrorBoundary renders custom message, recovers on retry, and auto-resets on resetKey change", () => {
+    function Thrower({ shouldThrow }: { shouldThrow: boolean }) {
+      if (shouldThrow) {
+        throw new Error("chunk load failed");
+      }
+      return <div>模块已恢复</div>;
+    }
+
+    let fail = true;
+    function ControlledThrower() {
+      return <Thrower shouldThrow={fail} />;
+    }
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { rerender } = render(
+        <LabErrorBoundary resetKey="view-a" message="模块加载失败，请重试">
+          <ControlledThrower />
+        </LabErrorBoundary>,
+      );
+
+      const alert = screen.getByRole("alert");
+      expect(within(alert).getByText("模块加载失败，请重试")).toBeInTheDocument();
+
+      fail = false;
+      fireEvent.click(within(alert).getByRole("button", { name: "重试加载" }));
+      expect(screen.getByText("模块已恢复")).toBeInTheDocument();
+
+      fail = true;
+      rerender(
+        <LabErrorBoundary resetKey="view-a" message="自定义错误提示">
+          <Thrower shouldThrow={true} />
+        </LabErrorBoundary>,
+      );
+      expect(within(screen.getByRole("alert")).getByText("自定义错误提示")).toBeInTheDocument();
+
+      rerender(
+        <LabErrorBoundary resetKey="view-b" message="自定义错误提示">
+          <Thrower shouldThrow={false} />
+        </LabErrorBoundary>,
+      );
+      expect(screen.getByText("模块已恢复")).toBeInTheDocument();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });

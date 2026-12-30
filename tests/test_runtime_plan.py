@@ -650,3 +650,29 @@ def test_plan_training_backend_propagates_across_modes() -> None:
     assert mps_host.training_backend == marker
 
 
+def test_plan_existing_managed_venv_propagates_reuse_system_torch() -> None:
+    venv_py = "/root/.ftflow/venv/bin/python"
+    compatible = _linux_env(
+        in_container_instance=True,
+        managed_venv_exists=True,
+        managed_venv_python=venv_py,
+        torch_version="2.7.1+cu126",
+        torch_cuda_version="12.6",
+        cuda_max_version="12.8",
+    )
+    plan_ok = decide_execution_plan(compatible)
+    assert plan_ok.mode == "managed_venv"
+    assert plan_ok.needs_venv_bootstrap is False
+    assert plan_ok.python_executable == venv_py
+    assert plan_ok.reuse_system_torch is True
+    assert not any("site-packages" in reason for reason in plan_ok.reasons)
+
+    incompatible = compatible.model_copy(
+        update={"torch_version": "2.5.0+cu121", "torch_cuda_version": "12.1"}
+    )
+    plan_old = decide_execution_plan(incompatible)
+    assert plan_old.needs_venv_bootstrap is False
+    assert plan_old.reuse_system_torch is False
+
+
+

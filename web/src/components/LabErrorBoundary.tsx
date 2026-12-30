@@ -1,13 +1,18 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 
+export const LAZY_FALLBACK = <div className="muted">加载模块中…</div>;
+
 export type LabErrorBoundaryProps = {
   resetKey: string;
+  message?: string;
   children: ReactNode;
 };
 
 type LabErrorBoundaryState = {
   hasError: boolean;
 };
+
+const DEFAULT_ERROR_MESSAGE = "实验面板加载失败，请重试";
 
 /** 实验室子面板渲染与懒加载错误边界；按 resetKey 自动复位并支持手动重试。 */
 export class LabErrorBoundary extends Component<LabErrorBoundaryProps, LabErrorBoundaryState> {
@@ -36,7 +41,7 @@ export class LabErrorBoundary extends Component<LabErrorBoundaryProps, LabErrorB
       return (
         <div className="card" role="alert">
           <div className="row-actions">
-            <p className="errors small">实验面板加载失败，请重试</p>
+            <p className="errors small">{this.props.message ?? DEFAULT_ERROR_MESSAGE}</p>
             <button type="button" onClick={this.handleRetry}>
               重试加载
             </button>

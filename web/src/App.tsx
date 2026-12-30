@@ -22,6 +22,7 @@ import {
 } from "./app/appHelpers";
 import { buildWorkspaceProps, useAppWorkspaceActions } from "./app/useAppWorkspaceActions";
 import { DesktopShellControls } from "./components/DesktopShellControls";
+import { LAZY_FALLBACK, LabErrorBoundary } from "./components/LabErrorBoundary";
 import type { ProjectManageTab } from "./components/ProjectManageModal";
 import { Sidebar } from "./components/Sidebar";
 import { TopBar, type ActiveView, type UiMode } from "./components/TopBar";
@@ -60,7 +61,6 @@ const NewProjectModal = lazy(() =>
 const ProjectManageModal = lazy(() =>
   import("./components/ProjectManageModal").then((m) => ({ default: m.ProjectManageModal })),
 );
-const LAZY_FALLBACK = <div className="muted">加载模块中…</div>;
 
 export function App() {
   const [token, setToken] = useState(() =>
@@ -719,29 +719,39 @@ export function App() {
       </div>
 
       {projectModal.open ? (
-        <Suspense fallback={LAZY_FALLBACK}>
-          <NewProjectModal
-            mode={projectModal.mode}
-            token={token}
-            projectName={projectModal.mode === "upload" ? projectModal.projectName : undefined}
-            simpleMode={isSimple}
-            onProjectCreated={handleProjectCreated}
-            onDataImported={handleDataImported}
-            onClose={handleModalClose}
-          />
-        </Suspense>
+        <LabErrorBoundary
+          resetKey={`project-modal:${projectModal.mode}:${projectModal.mode === "upload" ? projectModal.projectName : ""}`}
+          message="弹窗模块加载失败，请重试"
+        >
+          <Suspense fallback={LAZY_FALLBACK}>
+            <NewProjectModal
+              mode={projectModal.mode}
+              token={token}
+              projectName={projectModal.mode === "upload" ? projectModal.projectName : undefined}
+              simpleMode={isSimple}
+              onProjectCreated={handleProjectCreated}
+              onDataImported={handleDataImported}
+              onClose={handleModalClose}
+            />
+          </Suspense>
+        </LabErrorBoundary>
       ) : null}
 
       {manageModal.open ? (
-        <Suspense fallback={LAZY_FALLBACK}>
-          <ProjectManageModal
-            token={token}
-            project={manageModal.project}
-            initialTab={manageModal.initialTab}
-            onChanged={handleProjectManaged}
-            onClose={() => setManageModal({ open: false })}
-          />
-        </Suspense>
+        <LabErrorBoundary
+          resetKey={`manage-modal:${manageModal.project?.name ?? "trash"}:${manageModal.initialTab ?? ""}`}
+          message="弹窗模块加载失败，请重试"
+        >
+          <Suspense fallback={LAZY_FALLBACK}>
+            <ProjectManageModal
+              token={token}
+              project={manageModal.project}
+              initialTab={manageModal.initialTab}
+              onChanged={handleProjectManaged}
+              onClose={() => setManageModal({ open: false })}
+            />
+          </Suspense>
+        </LabErrorBoundary>
       ) : null}
     </>
   );

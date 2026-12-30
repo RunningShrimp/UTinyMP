@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+import yaml
+
+from ftflow.core import paths
 from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 @dataclass(frozen=True)
@@ -288,3 +294,62 @@ def reset_ports(*, clear_wirer: bool = False) -> None:
         _container_runtime = None
         if clear_wirer:
             _default_wirer = None
+
+
+def is_safe_recipe_relpath(rel: object) -> bool:
+    """校验配方相对路径不含越界（..）、前导斜杠、反斜杠、盘符或控制字符。"""
+    if not isinstance(rel, str):
+        return False
+    cleaned = rel.strip()
+    if not cleaned or cleaned != rel:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    if cleaned.startswith(("/", "\\")) or "\\" in cleaned or _WIN_DRIVE_RE.match(cleaned):
+        return False
+    return all(part and part not in {".", ".."} for part in cleaned.split("/"))
+
+
+def project_backend_from_yaml(project_dir: Path) -> str | None:
+    """只读读取 project.yaml 首步 backend；缺失、软链或异常均返回 None。"""
+    spec_path = project_dir / "project.yaml"
+    if spec_path.is_symlink() or not spec_path.is_file():
+        return None
+    try:
+        paths.assert_no_symlink_chain(spec_path, project_dir)
+        raw = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    except (FtwError, OSError, yaml.YAMLError):
+        return None
+    training = raw.get("training") if isinstance(raw, dict) else None
+    steps = training.get("steps") if isinstance(training, dict) else None
+    first = steps[0] if isinstance(steps, list) and steps and isinstance(steps[0], dict) else {}
+    backend = first.get("backend")
+    if not isinstance(backend, str):
+        return None
+    cleaned = backend.strip()
+    return cleaned or None
+
+
+def recipe_relpath_for_backend(
+    backend: str | None, *, fallback: str = paths.RECIPE_PATH
+) -> str:
+    """按 backend 解析活动配方相对路径；未知后端或非法路径回退 fallback。"""
+    if not isinstance(backend, str) or not backend.strip():
+        return fallback
+    try:
+        adapter = get_engine_adapter(backend)
+    except FtwError:
+        return fallback
+    rel = getattr(adapter, "RECIPE_PATH", fallback)
+    return rel if is_safe_recipe_relpath(rel) else fallback
+
+
+def active_recipe_relpaths(
+    backend: str | None, *, fallback: str = paths.RECIPE_PATH
+) -> tuple[str, ...]:
+    """返回当前 backend 生效的配方相对路径集合（train/recipe.yaml + 引擎配方，去重）。"""
+    return tuple(
+        dict.fromkeys(
+            (paths.TRAIN_RECIPE_PATH, recipe_relpath_for_backend(backend, fallback=fallback))
+        )
+    )
