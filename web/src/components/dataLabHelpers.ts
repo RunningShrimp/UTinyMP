@@ -441,3 +441,11 @@ export function draftsFromSample(
     { key: allocKey(), role: "assistant", content: "" },
   ];
 }
+
+export function isDeleteAllBlocked(rawTotalRows: number | null, count: number): boolean {
+  return rawTotalRows !== null && count > 0 && count >= rawTotalRows;
+}
+
+export function isDedupeBlocked(rows: number | null): boolean {
+  return rows !== null && rows < MIN_SPLIT_ROWS;
+}

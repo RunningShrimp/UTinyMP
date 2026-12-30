@@ -27,15 +27,15 @@ import {
   type BlindVoteTurnInput,
   type BlindVoteWinner,
 } from "../lib/domain_ui";
+import type { PlaygroundTurnRecord } from "./PlaygroundTurnView";
 import {
-  AlertTriangleIcon,
-  DownloadIcon,
-  RefreshIcon,
-  ShuffleIcon,
-  SparklesIcon,
-} from "./Icons";
-import { PlaygroundSnippets } from "./PlaygroundSnippets";
-import { PlaygroundTurnView, type PlaygroundTurnRecord } from "./PlaygroundTurnView";
+  PlaygroundAlerts,
+  PlaygroundComposerForm,
+  PlaygroundHeader,
+  PlaygroundSnippetsSlot,
+  PlaygroundStatusBar,
+  PlaygroundTurnHistory,
+} from "./PlaygroundControls";
 import {
   DEFAULT_IDLE_TIMEOUT_S,
   DEFAULT_MAX_TOKENS,
@@ -43,14 +43,11 @@ import {
   MAX_START_POLL_ATTEMPTS,
   START_POLL_INTERVAL_MS,
   buildAdoptMessages,
-  canAdoptTurn,
   downloadJsonBlob,
-  formatCountdown,
   formatPlaygroundError,
   isAbortError,
   makeSessionSeed,
   parseCompareParams,
-  phaseBadge,
   reduceTurnStreamEvent,
   type PlaygroundPhase,
 } from "./playgroundHelpers";
@@ -126,6 +123,12 @@ export function PlaygroundPanel({
   const onAuthErrorRef = useRef(onAuthError);
   onAuthErrorRef.current = onAuthError;
 
+  const notifyAuthError = useCallback((caught: unknown) => {
+    if (caught instanceof ApiError && caught.status === 401) {
+      onAuthErrorRef.current?.(caught);
+    }
+  }, []);
+
   const clearPollTimer = useCallback(() => {
     pollEpochRef.current += 1;
     if (pollTimerRef.current !== null) {
@@ -133,6 +136,37 @@ export function PlaygroundPanel({
       pollTimerRef.current = null;
     }
   }, []);
+
+  const abortStream = useCallback(() => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+  }, []);
+
+  const clearAlerts = useCallback(() => {
+    setError(null);
+    setNotice(null);
+    setMismatchConflict(null);
+    setBlockingJob(null);
+  }, []);
+
+  const markServerStopped = useCallback(() => {
+    phaseRef.current = "stopped";
+    setPhase("stopped");
+    setStatus((prev) => (prev ? { ...prev, running: false, job_id: null, port: null } : null));
+    setLastActivityAt(null);
+    onStatusChangeRef.current?.(false);
+  }, []);
+
+  const resetConversationHistory = useCallback(() => {
+    setTurns([]);
+    setBaseMessages([]);
+    setFinetunedMessages([]);
+    adoptIdempotencyKeysRef.current.clear();
+    setAdoptingTurnId(null);
+    setAdoptedTurns({});
+    setAdoptErrors({});
+    setSessionSeed(makeSessionSeed(name));
+  }, [name]);
 
   const failStartPoll = useCallback(
     (message: string) => {
@@ -177,14 +211,12 @@ export function PlaygroundPanel({
           })
           .catch((caught: unknown) => {
             if (epochRef.current !== epoch || pollEpochRef.current !== pollEpoch) return;
-            if (caught instanceof ApiError && caught.status === 401) {
-              onAuthErrorRef.current?.(caught);
-            }
+            notifyAuthError(caught);
             failStartPoll(formatPlaygroundError(caught, "status"));
           });
       }, START_POLL_INTERVAL_MS);
     },
-    [name, token, clearPollTimer, failStartPoll],
+    [name, token, clearPollTimer, failStartPoll, notifyAuthError],
   );
 
   const refreshStatus = useCallback(
@@ -219,9 +251,7 @@ export function PlaygroundPanel({
       } catch (caught) {
         if (epochRef.current !== epoch || refreshEpochRef.current !== refreshEpoch) return null;
         clearPollTimer();
-        if (caught instanceof ApiError && caught.status === 401) {
-          onAuthErrorRef.current?.(caught);
-        }
+        notifyAuthError(caught);
         if (!silent) setError(formatPlaygroundError(caught, "status"));
         phaseRef.current = "stopped";
         setPhase("stopped");
@@ -234,7 +264,7 @@ export function PlaygroundPanel({
         }
       }
     },
-    [name, token, clearPollTimer, pollUntilReady],
+    [name, token, clearPollTimer, pollUntilReady, notifyAuthError],
   );
 
   // 切换工程时清空历史与轮询并重新拉取状态。
@@ -242,29 +272,18 @@ export function PlaygroundPanel({
     epochRef.current += 1;
     const epoch = epochRef.current;
     clearPollTimer();
-    streamAbortRef.current?.abort();
-    streamAbortRef.current = null;
-    setTurns([]);
-    setBaseMessages([]);
-    setFinetunedMessages([]);
-    adoptIdempotencyKeysRef.current.clear();
-    setAdoptingTurnId(null);
-    setAdoptedTurns({});
-    setAdoptErrors({});
+    abortStream();
+    resetConversationHistory();
     setPrompt("");
     setSystemPrompt("");
     setSampleGold(null);
     setSampling(false);
     setBusyAction(null);
-    setMismatchConflict(null);
-    setBlockingJob(null);
     setAdapters([]);
     setSelectedAdapter("");
     setSelectedTarget("");
-    setSessionSeed(makeSessionSeed(name));
     setComparing(false);
-    setError(null);
-    setNotice(null);
+    clearAlerts();
     setStatus(null);
     setPhase("loading");
     setLastActivityAt(null);
@@ -277,9 +296,7 @@ export function PlaygroundPanel({
       })
       .catch((caught: unknown) => {
         if (epochRef.current !== epoch) return;
-        if (caught instanceof ApiError && caught.status === 401) {
-          onAuthErrorRef.current?.(caught);
-        }
+        notifyAuthError(caught);
       });
 
     void getPlaygroundStatus(name, token)
@@ -302,19 +319,16 @@ export function PlaygroundPanel({
       })
       .catch((caught: unknown) => {
         if (epochRef.current !== epoch) return;
-        if (caught instanceof ApiError && caught.status === 401) {
-          onAuthErrorRef.current?.(caught);
-        }
+        notifyAuthError(caught);
         setPhase("stopped");
         setError(formatPlaygroundError(caught, "status"));
       });
     return () => {
       epochRef.current += 1;
       clearPollTimer();
-      streamAbortRef.current?.abort();
-      streamAbortRef.current = null;
+      abortStream();
     };
-  }, [name, token, clearPollTimer, pollUntilReady]);
+  }, [name, token, clearPollTimer, abortStream, resetConversationHistory, clearAlerts, pollUntilReady, notifyAuthError]);
 
   // 空闲回收倒计时：运行中且后端启用了 idle_timeout_s 时每秒刷新。
   const idleTimeoutS = status?.idle_timeout_s ?? 0;
@@ -341,9 +355,7 @@ export function PlaygroundPanel({
           })
           .catch((caught: unknown) => {
             if (epochRef.current !== epoch) return;
-            if (caught instanceof ApiError && caught.status === 401) {
-              onAuthErrorRef.current?.(caught);
-            }
+            notifyAuthError(caught);
             // 静默忽略后台检查偶发抖动
           })
           .finally(() => {
@@ -357,7 +369,7 @@ export function PlaygroundPanel({
       window.clearInterval(timer);
       idleCheckInFlightRef.current = false;
     };
-  }, [phase, idleTimeoutS, lastActivityAt, name, token]);
+  }, [phase, idleTimeoutS, lastActivityAt, name, token, notifyAuthError]);
 
   async function runStartRequest(adapterChoice: string, epoch: number): Promise<void> {
     const started = await startPlayground(name, token, newIdempotencyKey(), {
@@ -388,9 +400,7 @@ export function PlaygroundPanel({
   }
 
   function applyStartError(caught: unknown): void {
-    if (caught instanceof ApiError && caught.status === 401) {
-      onAuthErrorRef.current?.(caught);
-    }
+    notifyAuthError(caught);
     const conflict = parsePlaygroundStartConflict(caught);
     if (conflict?.kind === "adapter_mismatch") {
       setMismatchConflict(conflict);
@@ -416,10 +426,7 @@ export function PlaygroundPanel({
     refreshEpochRef.current += 1;
     const epoch = epochRef.current;
     setBusyAction("start");
-    setError(null);
-    setNotice(null);
-    setMismatchConflict(null);
-    setBlockingJob(null);
+    clearAlerts();
     try {
       await runStartRequest(selectedAdapter, epoch);
     } catch (caught) {
@@ -433,45 +440,24 @@ export function PlaygroundPanel({
   async function handleStopAndSwitch(): Promise<void> {
     const target = mismatchConflict?.requested_adapter ?? selectedAdapter;
     clearPollTimer();
-    streamAbortRef.current?.abort();
-    streamAbortRef.current = null;
+    abortStream();
     epochRef.current += 1;
     const epoch = epochRef.current;
     setBusyAction("start");
     setComparing(false);
-    setError(null);
-    setNotice(null);
-    setMismatchConflict(null);
-    setBlockingJob(null);
+    clearAlerts();
     let stoppedOk = false;
     try {
       await stopPlayground(name, token);
       if (epochRef.current !== epoch) return;
       stoppedOk = true;
-      phaseRef.current = "stopped";
-      setPhase("stopped");
-      setStatus((prev) =>
-        prev
-          ? { ...prev, running: false, job_id: null, port: null }
-          : null,
-      );
-      setLastActivityAt(null);
-      setTurns([]);
-      setBaseMessages([]);
-      setFinetunedMessages([]);
-      adoptIdempotencyKeysRef.current.clear();
-      setAdoptingTurnId(null);
-      setAdoptedTurns({});
-      setAdoptErrors({});
-      setSessionSeed(makeSessionSeed(name));
-      onStatusChangeRef.current?.(false);
+      markServerStopped();
+      resetConversationHistory();
       await runStartRequest(target, epoch);
     } catch (caught) {
       if (epochRef.current !== epoch) return;
       if (!stoppedOk) {
-        if (caught instanceof ApiError && caught.status === 401) {
-          onAuthErrorRef.current?.(caught);
-        }
+        notifyAuthError(caught);
         setError(formatPlaygroundError(caught, "stop"));
         return;
       }
@@ -483,38 +469,25 @@ export function PlaygroundPanel({
 
   async function handleStop(): Promise<void> {
     clearPollTimer();
-    streamAbortRef.current?.abort();
-    streamAbortRef.current = null;
+    abortStream();
     epochRef.current += 1;
     const epoch = epochRef.current;
     setBusyAction("stop");
     setComparing(false);
-    setError(null);
-    setNotice(null);
-    setMismatchConflict(null);
-    setBlockingJob(null);
+    clearAlerts();
     try {
       const stopped = await stopPlayground(name, token);
       if (epochRef.current !== epoch) return;
-      setPhase("stopped");
-      setStatus((prev) =>
-        prev
-          ? { ...prev, running: false, job_id: null, port: null }
-          : null,
-      );
-      setLastActivityAt(null);
+      markServerStopped();
       const cliPart = !simpleMode && stopped.cli ? `（${stopped.cli}）` : "";
       setNotice(
         stopped.stopped
           ? `在线试聊服务已停止，显存已释放${cliPart}。`
           : "当前没有在运行的试聊服务。",
       );
-      onStatusChangeRef.current?.(false);
     } catch (caught) {
       if (epochRef.current !== epoch) return;
-      if (caught instanceof ApiError && caught.status === 401) {
-        onAuthErrorRef.current?.(caught);
-      }
+      notifyAuthError(caught);
       setError(formatPlaygroundError(caught, "stop"));
     } finally {
       if (epochRef.current === epoch) setBusyAction(null);
@@ -534,9 +507,7 @@ export function PlaygroundPanel({
       setNotice("已从测试集随机抽取一题并填入输入框。");
     } catch (caught) {
       if (epochRef.current !== epoch) return;
-      if (caught instanceof ApiError && caught.status === 401) {
-        onAuthErrorRef.current?.(caught);
-      }
+      notifyAuthError(caught);
       setError(`随机抽题失败：${errorText(caught)}`);
     } finally {
       if (epochRef.current === epoch) setSampling(false);
@@ -636,13 +607,7 @@ export function PlaygroundPanel({
         },
       });
       if (epochRef.current !== epoch) return;
-      setTurns((prev) =>
-        prev.map((item) =>
-          item.id === turnId
-            ? { ...item, streaming: false, baseDone: true, finetunedDone: true }
-            : item,
-        ),
-      );
+      applyStreamEventToTurn(turnId, { type: "done" });
       if (controller.signal.aborted) {
         setNotice("已停止本次流式生成。");
         return;
@@ -651,35 +616,19 @@ export function PlaygroundPanel({
       setLastActivityAt(completedAt);
       setNowMs(completedAt);
       if (baseCompleted && !baseErrored) {
-        setBaseMessages((prev) => [
-          ...prev,
-          userMsg,
-          { role: "assistant", content: baseTextAcc },
-        ]);
+        setBaseMessages((prev) => [...prev, userMsg, { role: "assistant", content: baseTextAcc }]);
       }
       if (streamHasAdapter && ftCompleted && !ftErrored) {
-        setFinetunedMessages((prev) => [
-          ...prev,
-          userMsg,
-          { role: "assistant", content: ftTextAcc },
-        ]);
+        setFinetunedMessages((prev) => [...prev, userMsg, { role: "assistant", content: ftTextAcc }]);
       }
     } catch (caught) {
       if (epochRef.current !== epoch) return;
-      setTurns((prev) =>
-        prev.map((item) =>
-          item.id === turnId
-            ? { ...item, streaming: false, baseDone: true, finetunedDone: true }
-            : item,
-        ),
-      );
+      applyStreamEventToTurn(turnId, { type: "done" });
       if (isAbortError(caught)) {
         setNotice("已停止本次流式生成。");
         return;
       }
-      if (caught instanceof ApiError && caught.status === 401) {
-        onAuthErrorRef.current?.(caught);
-      }
+      notifyAuthError(caught);
       setError(formatPlaygroundError(caught, "compare"));
       if (
         caught instanceof ApiError &&
@@ -696,17 +645,9 @@ export function PlaygroundPanel({
   }
 
   function handleClearConversation(): void {
-    streamAbortRef.current?.abort();
-    streamAbortRef.current = null;
-    setTurns([]);
-    setBaseMessages([]);
-    setFinetunedMessages([]);
-    adoptIdempotencyKeysRef.current.clear();
-    setAdoptingTurnId(null);
-    setAdoptedTurns({});
-    setAdoptErrors({});
+    abortStream();
+    resetConversationHistory();
     setSampleGold(null);
-    setSessionSeed(makeSessionSeed(name));
     setNotice("已开启新对话并清空双路上下文。");
   }
 
@@ -743,9 +684,7 @@ export function PlaygroundPanel({
       setNotice(`已采纳第 ${turn.index} 轮微调回答加入训练集${snapshotPart}。`);
     } catch (caught) {
       if (epochRef.current !== epoch) return;
-      if (caught instanceof ApiError && caught.status === 401) {
-        onAuthErrorRef.current?.(caught);
-      }
+      notifyAuthError(caught);
       setAdoptErrors((prev) => ({ ...prev, [turn.id]: `采纳失败：${errorText(caught)}` }));
     } finally {
       if (epochRef.current === epoch) setAdoptingTurnId(null);
@@ -796,7 +735,6 @@ export function PlaygroundPanel({
     }
   }
 
-  const badge = phaseBadge(phase);
   const remainingIdleS =
     phase === "running" && idleTimeoutS > 0 && lastActivityAt !== null
       ? Math.max(0, idleTimeoutS - Math.floor((nowMs - lastActivityAt) / 1000))
@@ -817,355 +755,43 @@ export function PlaygroundPanel({
 
   return (
     <section className="card playground-card" id="playground-section">
-      <div className="panel-head">
-        <h3>在线对比试聊（Playground）</h3>
-        <span className={`pill ${badge.cls}`}>{badge.label}</span>
-        <span className="spacer" />
-        <div className="row-actions">
-          {targets.length > 0 ? (
-            <label className="inline-param">
-              <span className="muted small">运行算力</span>
-              <select
-                value={effectiveTarget}
-                onChange={(event) => setSelectedTarget(event.target.value)}
-                disabled={busyAction !== null || phase === "running" || phase === "starting"}
-              >
-                <option value="">本机</option>
-                {targets.map((target) => (
-                  <option key={target.alias} value={target.alias}>
-                    {target.alias}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-          <label className="inline-param">
-            <span className="muted small">权重版本</span>
-            <select
-              value={selectedAdapter}
-              onChange={(event) => {
-                setSelectedAdapter(event.target.value);
-                setMismatchConflict(null);
-              }}
-              disabled={busyAction !== null}
-            >
-              <option value="">默认最新微调权重</option>
-              {adapters.map((item) => (
-                <option key={item.path} value={item.path}>
-                  {item.exp_id || item.name}
-                </option>
-              ))}
-            </select>
-          </label>
-          <button
-            type="button"
-            onClick={() => void refreshStatus(false)}
-            disabled={busyAction !== null}
-          >
-            <RefreshIcon size={14} /> {busyAction === "refresh" ? "刷新中…" : "刷新状态"}
-          </button>
-          {phase === "running" || phase === "starting" ? (
-            <button
-              type="button"
-              className="danger"
-              onClick={() => void handleStop()}
-              disabled={busyAction !== null}
-            >
-              {busyAction === "stop" ? "停止中…" : "停止试聊释放显存"}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="primary-btn"
-              onClick={() => void handleStart()}
-              disabled={busyAction !== null || phase === "loading"}
-            >
-              {busyAction === "start" ? "启动中…" : "启动在线试聊"}
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div className="playground-status-bar">
-        {phase === "running" && status ? (
-          <div className="chips">
-            <span className="chip">
-              模型：<span className="mono">{status.model ?? "—"}</span>
-            </span>
-            <span className="chip">
-              设备：<span className="mono">{status.device ?? "—"}</span>
-            </span>
-            {status.target ? (
-              <span className="chip">
-                远端代理：<span className="mono">{status.target}</span>
-              </span>
-            ) : null}
-            <span className="chip">
-              微调权重：
-              {status.adapter
-                ? `已加载（${status.adapter_path ?? "adapter"}）`
-                : "未检测到（仅展示基座回答）"}
-            </span>
-            <span className="chip">
-              多轮隔离上下文：基座 {Math.floor(baseMessages.length / 2)} 轮 / 微调{" "}
-              {Math.floor(finetunedMessages.length / 2)} 轮
-            </span>
-            {!simpleMode && status.port ? (
-              <span className="chip mono">127.0.0.1:{status.port}</span>
-            ) : null}
-            {remainingIdleS !== null ? (
-              <span className="chip">
-                空闲自动回收：约 <span className="mono">{formatCountdown(remainingIdleS)}</span>{" "}
-                后释放显存
-              </span>
-            ) : null}
-          </div>
-        ) : phase === "starting" ? (
-          <p className="muted small">
-            正在独立进程中加载基座模型与 LoRA 权重（单份权重双路对比，显存占用减半），完成后会自动就绪…
-          </p>
-        ) : (
-          <p className="muted small">
-            输入任意业务问题，左右流式对比「微调前（原始基座）」与「微调后（我的专属模型）」的真实回答。默认空闲{" "}
-            {Math.round(DEFAULT_IDLE_TIMEOUT_S / 60)} 分钟自动退出并释放显存。
-          </p>
-        )}
-      </div>
-
-      {mismatchConflict ? (
-        <div className="export-panel-warning" role="alert">
-          <p>
-            <AlertTriangleIcon size={14} /> 当前运行中的试聊权重（
-            <span className="mono">{mismatchConflict.current_adapter ?? "默认"}</span>
-            ）与所选目标版本（
-            <span className="mono">{mismatchConflict.requested_adapter ?? selectedAdapter}</span>
-            ）不一致：{mismatchConflict.detail}
-          </p>
-          <div className="export-panel-actions">
-            <button
-              type="button"
-              className="primary-btn"
-              disabled={busyAction !== null}
-              onClick={() => void handleStopAndSwitch()}
-            >
-              停止并切换到目标版本
-            </button>
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={() => setMismatchConflict(null)}
-            >
-              取消
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      {error ? (
-        <div className="notice error playground-alert" role="alert">
-          <div>{error}</div>
-          {blockingJob ? (
-            <div className="export-panel-actions">
-              <span className="small">
-                阻塞任务：工程 <span className="mono">{blockingJob.project}</span> · 类型{" "}
-                <span className="mono">{blockingJob.kind}</span> · ID{" "}
-                <span className="mono">{blockingJob.id}</span>
-              </span>
-              {onOpenLog ? (
-                <button type="button" onClick={() => onOpenLog(blockingJob.id)}>
-                  查看阻塞任务日志
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-      {notice ? <p className="banner ok-banner">{notice}</p> : null}
-
-      {phase === "running" && status ? (
-        <PlaygroundSnippets
-          endpointUrl={status.endpoint_url ?? null}
-          curlSnippet={status.curl_snippet ?? null}
-          pythonSnippet={status.python_snippet ?? null}
-          simpleMode={simpleMode}
-        />
-      ) : null}
-
-      <form className="playground-form" onSubmit={handleFormSubmit}>
-        <div className="form-field compact">
-          <label htmlFor="ftflow-pg-system">系统设定（可选）</label>
-          <input
-            id="ftflow-pg-system"
-            type="text"
-            placeholder="例如：你是专业电商售后客服，请用简洁友好的中文回答用户问题。"
-            value={systemPrompt}
-            onChange={(event) => setSystemPrompt(event.target.value)}
-            disabled={phase !== "running" || comparing}
-          />
-        </div>
-
-        <div className="form-field compact">
-          <div className="eval-compare-header">
-            <label htmlFor="ftflow-pg-prompt">输入业务问题（Ctrl / Cmd + Enter 发送）</label>
-            <button
-              type="button"
-              disabled={sampling || comparing}
-              onClick={() => void handleDrawTestSample()}
-            >
-              <SparklesIcon size={13} /> {sampling ? "抽题中…" : "从测试集随机抽题"}
-            </button>
-          </div>
-          <textarea
-            id="ftflow-pg-prompt"
-            className="playground-textarea"
-            rows={3}
-            placeholder={
-              phase === "running"
-                ? "输入一个你的真实业务问题，流式对比微调前后的回答效果…"
-                : "请先点击右上角「启动在线试聊」启动服务。"
-            }
-            value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
-            onKeyDown={handlePromptKeyDown}
-            disabled={phase !== "running" || comparing}
-          />
-          {sampleGold ? (
-            <details className="small muted">
-              <summary>查看测试题参考答案</summary>
-              <pre className="playground-turn-body">{sampleGold}</pre>
-            </details>
-          ) : null}
-        </div>
-
-        <div className="playground-toolbar">
-          <div className="playground-params">
-            <label className="inline-param">
-              <span className="muted small">最大长度</span>
-              <input
-                type="number"
-                min={16}
-                max={4096}
-                step={16}
-                value={maxTokens}
-                onChange={(event) => setMaxTokens(event.target.value)}
-                disabled={phase !== "running" || comparing}
-              />
-            </label>
-            <label className="inline-param">
-              <span className="muted small">温度</span>
-              <input
-                type="number"
-                min={0}
-                max={2}
-                step={0.1}
-                value={temperature}
-                onChange={(event) => setTemperature(event.target.value)}
-                disabled={phase !== "running" || comparing}
-              />
-            </label>
-            <label className="inline-param">
-              <input
-                type="checkbox"
-                checked={blindMode}
-                disabled={comparing}
-                onChange={(event) => setBlindMode(event.target.checked)}
-              />
-              <span className="small">
-                <ShuffleIcon size={13} /> 盲测 A/B 隐藏来源
-              </span>
-            </label>
-          </div>
-          <span className="spacer" />
-          {turns.length > 0 ? (
-            <>
-              <button type="button" onClick={handleExportVotes} disabled={comparing}>
-                <DownloadIcon size={13} /> 导出记录/投票
-              </button>
-              <button
-                type="button"
-                onClick={handleClearConversation}
-                disabled={comparing}
-              >
-                新对话/清空（{turns.length}）
-              </button>
-            </>
-          ) : null}
-          {comparing ? (
-            <button
-              type="button"
-              className="danger"
-              onClick={() => streamAbortRef.current?.abort()}
-            >
-              停止生成
-            </button>
-          ) : (
-            <button
-              type="submit"
-              className="primary-btn"
-              disabled={phase !== "running" || !prompt.trim()}
-            >
-              发送并流式对比
-            </button>
-          )}
-        </div>
-      </form>
-
-      {voteSummary && (blindMode || voteSummary.voted_turns > 0) ? (
-        <div className="blind-vote-summary">
-          <span>
-            盲测统计：共 {voteSummary.total_turns} 轮，已投票 {voteSummary.voted_turns} 轮
-          </span>
-          <div className="judge-wins-row">
-            <span className="badge ok">微调胜 {voteSummary.finetuned_wins}</span>
-            <span className="badge">基座胜 {voteSummary.base_wins}</span>
-            <span className="badge">平局 {voteSummary.ties}</span>
-            <span className="badge">都不好 {voteSummary.both_bad}</span>
-          </div>
-        </div>
-      ) : null}
-
-      {turns.length === 0 ? (
-        <div className="playground-empty muted small">
-          {phase === "running"
-            ? "还没有对比记录。在上方输入一条测试问题或随机抽题，即可左右同屏流式对比回答差异。"
-            : "点击「启动在线试聊」后，即可开展多轮隔离上下文对话、盲测 A/B 投票与 OpenAI 接口联调。"}
-        </div>
-      ) : (
-        <div className="playground-turn-list">
-          {turns.map((turn) => {
-            const adoptable = canAdoptTurn(turn, blindMode);
-            const adoptedMsg = adoptedTurns[turn.id] ?? null;
-            const adoptErr = adoptErrors[turn.id] ?? null;
-            return (
-              <div key={turn.id} className="playground-turn-wrap">
-                <PlaygroundTurnView
-                  turn={turn}
-                  blindMode={blindMode}
-                  onVote={handleVote}
-                  onReveal={handleReveal}
-                />
-                {adoptable ? (
-                  <div className="export-panel-actions">
-                    <button
-                      type="button"
-                      disabled={adoptingTurnId !== null || Boolean(adoptedMsg)}
-                      onClick={() => void handleAdoptTurn(turn)}
-                    >
-                      {adoptingTurnId === turn.id ? "采纳中…" : "采纳微调回答加入训练集"}
-                    </button>
-                    {adoptedMsg ? <span className="badge ok">{adoptedMsg}</span> : null}
-                    {adoptErr ? (
-                      <span className="badge bad" role="alert">
-                        {adoptErr}
-                      </span>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <PlaygroundHeader
+        phase={phase} targets={targets} effectiveTarget={effectiveTarget}
+        adapters={adapters} selectedAdapter={selectedAdapter} busyAction={busyAction}
+        onSelectTarget={setSelectedTarget}
+        onSelectAdapter={(path) => { setSelectedAdapter(path); setMismatchConflict(null); }}
+        onRefresh={() => void refreshStatus(false)}
+        onStart={() => void handleStart()} onStop={() => void handleStop()}
+      />
+      <PlaygroundStatusBar
+        phase={phase} status={status} simpleMode={simpleMode}
+        baseTurns={Math.floor(baseMessages.length / 2)}
+        finetunedTurns={Math.floor(finetunedMessages.length / 2)}
+        remainingIdleS={remainingIdleS}
+      />
+      <PlaygroundAlerts
+        mismatchConflict={mismatchConflict} selectedAdapter={selectedAdapter}
+        busyAction={busyAction} error={error} blockingJob={blockingJob} notice={notice}
+        onStopAndSwitch={() => void handleStopAndSwitch()}
+        onCancelMismatch={() => setMismatchConflict(null)} onOpenLog={onOpenLog}
+      />
+      <PlaygroundSnippetsSlot phase={phase} status={status} simpleMode={simpleMode} />
+      <PlaygroundComposerForm
+        phase={phase} comparing={comparing} sampling={sampling}
+        systemPrompt={systemPrompt} prompt={prompt} sampleGold={sampleGold}
+        maxTokens={maxTokens} temperature={temperature} blindMode={blindMode} turnCount={turns.length}
+        onSystemPromptChange={setSystemPrompt} onPromptChange={setPrompt}
+        onPromptKeyDown={handlePromptKeyDown} onDrawTestSample={() => void handleDrawTestSample()}
+        onMaxTokensChange={setMaxTokens} onTemperatureChange={setTemperature}
+        onBlindModeChange={setBlindMode} onExportVotes={handleExportVotes}
+        onClearConversation={handleClearConversation}
+        onStopCompare={() => streamAbortRef.current?.abort()} onSubmit={handleFormSubmit}
+      />
+      <PlaygroundTurnHistory
+        phase={phase} turns={turns} blindMode={blindMode} voteSummary={voteSummary}
+        adoptingTurnId={adoptingTurnId} adoptedTurns={adoptedTurns} adoptErrors={adoptErrors}
+        onVote={handleVote} onReveal={handleReveal} onAdoptTurn={(turn) => void handleAdoptTurn(turn)}
+      />
     </section>
   );
 }

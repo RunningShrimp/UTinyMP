@@ -7,6 +7,8 @@ import {
   computeSampleIssues,
   fallbackImportRejects,
   formatLeakageSummary,
+  isDedupeBlocked,
+  isDeleteAllBlocked,
   LEAKAGE_OVERLAP_CAP,
   validateEditorMessages,
 } from "./dataLabHelpers";
@@ -242,5 +244,19 @@ describe("dataLabHelpers", () => {
       { line: 3, reason: "json error", raw: "{oops" },
       { line: 5, reason: "empty" },
     ]);
+  });
+
+  it("isDeleteAllBlocked and isDedupeBlocked guard minimum dataset row thresholds", () => {
+    expect(isDeleteAllBlocked(null, 5)).toBe(false);
+    expect(isDeleteAllBlocked(5, 0)).toBe(false);
+    expect(isDeleteAllBlocked(5, 4)).toBe(false);
+    expect(isDeleteAllBlocked(5, 5)).toBe(true);
+    expect(isDeleteAllBlocked(3, 4)).toBe(true);
+
+    expect(isDedupeBlocked(null)).toBe(false);
+    expect(isDedupeBlocked(0)).toBe(true);
+    expect(isDedupeBlocked(2)).toBe(true);
+    expect(isDedupeBlocked(3)).toBe(false);
+    expect(isDedupeBlocked(10)).toBe(false);
   });
 });

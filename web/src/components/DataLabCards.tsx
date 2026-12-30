@@ -22,6 +22,7 @@ import {
   fallbackImportRejects,
   fmtDist,
   fmtNum,
+  isDeleteAllBlocked,
   MIN_SPLIT_ROWS,
   PAGE_LIMIT,
   PREVIEW_MAX_CHARS,
@@ -51,10 +52,6 @@ import {
   TrashIcon,
   XCircleIcon,
 } from "./Icons";
-
-export function isDeleteAllBlocked(rawTotalRows: number | null, count: number): boolean {
-  return rawTotalRows !== null && count > 0 && count >= rawTotalRows;
-}
 
 function ReadinessIcon({ tone }: { tone: "ok" | "warn" | "bad" }) {
   if (tone === "ok") return <CheckCircleIcon size={16} />;

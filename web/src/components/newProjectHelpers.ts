@@ -16,7 +16,16 @@ export function assertNever(value: never): never {
 
 export function formatPreviewCell(value: unknown): string {
   if (value === null || value === undefined) return "—";
-  const raw = typeof value === "string" ? value : JSON.stringify(value);
+  let raw: string;
+  if (typeof value === "string") {
+    raw = value;
+  } else {
+    try {
+      raw = JSON.stringify(value) ?? "—";
+    } catch {
+      return "[对象]";
+    }
+  }
   if (raw.length <= PREVIEW_CELL_MAX_CHARS) return raw;
   return `${raw.slice(0, PREVIEW_CELL_MAX_CHARS)}…`;
 }

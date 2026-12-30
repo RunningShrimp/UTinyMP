@@ -44,6 +44,9 @@ describe("newProjectHelpers", () => {
     expect(formatPreviewCell({ a: 1 })).toBe('{"a":1}');
     const longText = "x".repeat(PREVIEW_CELL_MAX_CHARS + 10);
     expect(formatPreviewCell(longText)).toBe(`${"x".repeat(PREVIEW_CELL_MAX_CHARS)}…`);
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    expect(formatPreviewCell(circular)).toBe("[对象]");
   });
 
   it("deriveColumns prefers explicit columns and otherwise preserves unique row key order", () => {
