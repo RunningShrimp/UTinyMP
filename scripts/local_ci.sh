@@ -161,6 +161,7 @@ run_host_desktop_core() {
 run_host_web() {
   pnpm -C "$ROOT/web" install --frozen-lockfile
   pnpm -C "$ROOT/web" build
+  pnpm -C "$ROOT/web" exec tsc -p tsconfig.test.json --noEmit
   pnpm -C "$ROOT/web" test
   node "$ROOT/web/scripts/check_hygiene.mjs"
 }

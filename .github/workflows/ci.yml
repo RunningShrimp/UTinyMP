@@ -127,6 +127,9 @@ jobs:
       - name: Build web console (includes tsc --noEmit)
         run: pnpm -C web build
 
+      - name: Type-check web tests
+        run: pnpm -C web exec tsc -p tsconfig.test.json --noEmit
+
       - name: Run web tests
         run: pnpm -C web test
 

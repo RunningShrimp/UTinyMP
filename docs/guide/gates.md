@@ -9,7 +9,7 @@
 | 构建 + 静态检查 | `uv sync --frozen && uv lock --check && uv run ruff check . && uv run mypy && uv run mypy scripts/export_openapi.py desktop/scripts/prepare_python_runtime.py` | 退出码 0；ruff/mypy 0 error | 每次提交前 |
 | 测试 | `uv run pytest`（或 3 分片并行 `bash scripts/local_ci.sh host backend-test`） | 退出码 0；当前基线计数见 `AGENTS.md §1.1`（容器测试 `tests/test_container.py:91` 需 `FTFLOW_CONTAINER=1`）；沙箱内 `/bin/ps` 被拒时 supervisor 进程组测试会环境失败，以沙箱外复跑为准，**不得把该已知环境失败写成通过** | 每次提交前 |
 | 架构 fitness check | `bash scripts/fitness_check.sh` | 退出码 0；core 无反向依赖、无引擎名字面量 | 每次提交前 |
-| 前端构建、单测与卫生检查 | `pnpm -C web install --frozen-lockfile && pnpm -C web build && pnpm -C web test && node web/scripts/check_hygiene.mjs` | 退出码 0；生成 `web/dist/index.html`，Vitest 全绿（基线见 `AGENTS.md §1.1`）且卫生检查通过 | 改 `web/` 后 |
+| 前端构建、单测与卫生检查 | `pnpm -C web install --frozen-lockfile && pnpm -C web build && pnpm -C web exec tsc -p tsconfig.test.json --noEmit && pnpm -C web test && node web/scripts/check_hygiene.mjs` | 退出码 0；生成 `web/dist/index.html`，测试类型检查 0 error，Vitest 全绿（基线见 `AGENTS.md §1.1`）且卫生检查通过 | 改 `web/` 后 |
 | 桌面端纯标准库核心 | `RUSTFLAGS="-D warnings" cargo test --locked --manifest-path desktop/crates/ftflow-desktop-core/Cargo.toml` | 退出码 0、0 警告（零外部 crate 下载；基线见 `AGENTS.md §1.1`） | 改 `desktop/` 后 |
 | 本地 CI 总入口 | `bash scripts/local_ci.sh [host\|act] [all\|web\|desktop-core\|backend-static\|backend-test]` | 退出码 0（`act` 模式复用 `ci.yml` 且零 `--bind`/零凭据透传） | 合并/发版前 |
 

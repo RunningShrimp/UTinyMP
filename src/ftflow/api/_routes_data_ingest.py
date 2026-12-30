@@ -437,7 +437,10 @@ def _handle_doc_to_seeds(
     request: Request,
     deps: DataIngestDeps,
 ) -> JSONResponse:
-    deps.checked_project_dir(root, name)
+    try:
+        deps.checked_project_dir(root, name)
+    except FtwError as exc:
+        return ftw_problem_response(root, request, exc)
     scope = f"distill_seeds:{name}"
     payload_dump = payload.model_dump()
     fp_payload = {"action": "doc-to-seeds", **payload_dump}
@@ -480,6 +483,10 @@ def register_doc_ingest_routes(router: APIRouter, root: Path, deps: DataIngestDe
         return _handle_doc_to_seeds(root, name, payload, request, deps)
 
 
+def _reject_non_standard_json_constant(token: str) -> Any:
+    raise FtwError(f"请求体 JSON 含非法非标准常量：{token}", code=EXIT_PARSE)
+
+
 async def _read_bounded_json_dict(
     request: Request, max_total_bytes: int
 ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
@@ -510,7 +517,7 @@ async def _read_bounded_json_dict(
         return None, problem_response(request, 422, f"请求体 JSON 解析失败：{exc}", code=EXIT_PARSE)
     try:
         trace_import.check_json_depth(raw_text, max_depth=TRACE_OUTER_JSON_DEPTH)
-        parsed = json.loads(raw_text)
+        parsed = json.loads(raw_text, parse_constant=_reject_non_standard_json_constant)
     except FtwError as exc:
         return None, problem_response(
             request, 422, exc.message, code=exc.code, hint=exc.hint
