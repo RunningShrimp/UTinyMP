@@ -5,6 +5,7 @@ import {
   type DesktopBootstrap,
   type TauriInternals,
 } from "../lib/desktopBridge";
+import { attachInvokeSpy, type InvokeSpyFn } from "../test/desktopMocks";
 import { DesktopShellControls } from "./DesktopShellControls";
 
 type MutableDesktopWindow = Window & {
@@ -23,16 +24,6 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { "content-type": "application/json" },
   });
-}
-
-type InvokeSpyFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
-
-function attachInvokeSpy(spy: InvokeSpyFn): void {
-  const invoke: TauriInternals["invoke"] = async <T,>(
-    cmd: string,
-    args?: Record<string, unknown>,
-  ): Promise<T> => (await (args === undefined ? spy(cmd) : spy(cmd, args))) as T;
-  (window as MutableDesktopWindow).__TAURI_INTERNALS__ = { invoke };
 }
 
 function installTauriInvoke() {

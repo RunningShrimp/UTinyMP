@@ -583,10 +583,8 @@ def _preview_deps(ctx: _HubContext) -> _preview.PreviewStreamDeps:
     )
 
 
-def _stream_jsonl_preview(
-    resp: httpx.Response, limit: int, secret_values: tuple[str, ...], *, gzipped: bool
-) -> _PreviewResult:
-    deps = _preview.PreviewStreamDeps(
+def _offline_preview_deps(secret_values: tuple[str, ...]) -> _preview.PreviewStreamDeps:
+    return _preview.PreviewStreamDeps(
         headers={},
         allowed_origins=frozenset(),
         secret_values=secret_values,
@@ -596,23 +594,20 @@ def _stream_jsonl_preview(
         max_preview_bytes=MAX_PREVIEW_BYTES,
         xlsx_limits=HUB_XLSX_LIMITS,
     )
-    return _preview._stream_jsonl_preview(resp, limit, deps, gzipped=gzipped)
+
+
+def _stream_jsonl_preview(
+    resp: httpx.Response, limit: int, secret_values: tuple[str, ...], *, gzipped: bool
+) -> _PreviewResult:
+    return _preview._stream_jsonl_preview(
+        resp, limit, _offline_preview_deps(secret_values), gzipped=gzipped
+    )
 
 
 def _parse_csv_preview(
     resp: httpx.Response, limit: int, secret_values: tuple[str, ...]
 ) -> _PreviewResult:
-    deps = _preview.PreviewStreamDeps(
-        headers={},
-        allowed_origins=frozenset(),
-        secret_values=secret_values,
-        read_error_detail=_read_error_detail,
-        read_bounded_bytes=_read_bounded_bytes,
-        scrub=_scrub,
-        max_preview_bytes=MAX_PREVIEW_BYTES,
-        xlsx_limits=HUB_XLSX_LIMITS,
-    )
-    return _preview._parse_csv_preview(resp, limit, deps)
+    return _preview._parse_csv_preview(resp, limit, _offline_preview_deps(secret_values))
 
 
 def _validate_xlsx_bytes(raw: bytes) -> None:

@@ -21,6 +21,7 @@ import {
   LockIcon,
   RefreshIcon,
   ServerIcon,
+  TrashIcon,
   XCircleIcon,
 } from "./Icons";
 import {
@@ -28,6 +29,7 @@ import {
   formatStatusLine,
   runtimeBadgeClass,
   type AuthMode,
+  type BannerState,
   type BootstrapState,
   type DeployConfirmState,
   type HostKeyAlertState,
@@ -661,5 +663,196 @@ export function AgentStatusCard({
         </div>
       ) : null}
     </section>
+  );
+}
+
+type TargetRowProps = {
+  entry: Target;
+  busy: string | null;
+  confirmingRemove: boolean;
+  onTest: () => void;
+  onStatus: () => void;
+  onDeploy: () => void;
+  onOpenBootstrap: () => void;
+  onRequestRemove: () => void;
+  onConfirmRemove: () => void;
+  onCancelRemove: () => void;
+};
+
+function TargetRow(props: TargetRowProps) {
+  const { entry, busy, confirmingRemove } = props;
+  const disabled = busy !== null;
+  const hwSummary = formatTargetHardwareSummary(entry.hardware);
+  return (
+    <tr>
+      <td className="mono">
+        <span>{entry.alias}</span>{" "}
+        <span
+          className={
+            entry.hasKey ? "cloud-m3a-badge cloud-m3a-badge-ok" : "cloud-m3a-badge cloud-m3a-badge-warn"
+          }
+        >
+          {entry.hasKey ? "已免密" : "待引导"}
+        </span>
+      </td>
+      <td className="mono">
+        {entry.user}@{entry.host}:{entry.port}
+      </td>
+      <td className="small">{hwSummary}</td>
+      <td className="small">
+        <span className="muted">
+          {entry.version ? `${entry.version} · ${entry.unit ?? "nohup"}` : "未安装"}
+        </span>{" "}
+        {entry.drift ? <span className="cloud-m3a-badge cloud-m3a-badge-warn">需升级</span> : null}
+      </td>
+      <td>
+        <div className="row-actions">
+          <button type="button" onClick={props.onTest} disabled={disabled}>
+            测试
+          </button>
+          <button type="button" onClick={props.onStatus} disabled={disabled}>
+            状态
+          </button>
+          <button type="button" onClick={props.onDeploy} disabled={disabled}>
+            {busy === `deploy:${entry.alias}` ? "部署中…" : "安装/升级"}
+          </button>
+          {!entry.hasKey ? (
+            <button type="button" onClick={props.onOpenBootstrap} disabled={disabled}>
+              免密引导
+            </button>
+          ) : null}
+          {confirmingRemove ? (
+            <>
+              <button type="button" className="danger" onClick={props.onConfirmRemove} disabled={disabled}>
+                确认删除
+              </button>
+              <button type="button" onClick={props.onCancelRemove} disabled={disabled}>
+                取消
+              </button>
+            </>
+          ) : (
+            <button type="button" className="danger" onClick={props.onRequestRemove} disabled={disabled}>
+              <TrashIcon size={13} />
+              <span>删除</span>
+            </button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+export type TargetTableProps = {
+  targets: Target[];
+  loading: boolean;
+  busy: string | null;
+  confirmRemoveAlias: string | null;
+  onTest: (alias: string) => void;
+  onStatus: (alias: string) => void;
+  onDeploy: (alias: string) => void;
+  onOpenBootstrap: (alias: string) => void;
+  onRequestRemove: (alias: string) => void;
+  onConfirmRemove: (alias: string) => void;
+  onCancelRemove: () => void;
+};
+
+export function TargetTable(props: TargetTableProps) {
+  const { targets, loading, busy, confirmRemoveAlias } = props;
+  if (loading && targets.length === 0) {
+    return (
+      <section className="card">
+        <p className="muted">正在读取已登记的云卡…</p>
+      </section>
+    );
+  }
+  if (targets.length === 0) {
+    return (
+      <section className="card">
+        <p className="muted">还没有登记远程目标，可在上方粘贴 SSH 命令开始接入。</p>
+      </section>
+    );
+  }
+  return (
+    <section className="card">
+      <div className="cloud-m3a-section-head">
+        <h3>已登记云卡（{targets.length}）</h3>
+      </div>
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>别名</th>
+              <th>地址</th>
+              <th>硬件摘要</th>
+              <th>Agent</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            {targets.map((entry) => (
+              <TargetRow
+                key={entry.alias}
+                entry={entry}
+                busy={busy}
+                confirmingRemove={confirmRemoveAlias === entry.alias}
+                onTest={() => props.onTest(entry.alias)}
+                onStatus={() => props.onStatus(entry.alias)}
+                onDeploy={() => props.onDeploy(entry.alias)}
+                onOpenBootstrap={() => props.onOpenBootstrap(entry.alias)}
+                onRequestRemove={() => props.onRequestRemove(entry.alias)}
+                onConfirmRemove={() => props.onConfirmRemove(entry.alias)}
+                onCancelRemove={props.onCancelRemove}
+              />
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+export type TargetsFeedbackProps = {
+  banner: BannerState | null;
+  hostKeyAlert: HostKeyAlertState | null;
+  deployConfirm: DeployConfirmState | null;
+  busy: boolean;
+  onConfirmHostKey: (alert: HostKeyAlertState) => void;
+  onConfirmDeploy: (alias: string) => void;
+  onCancelDeploy: () => void;
+};
+
+export function TargetsFeedback(props: TargetsFeedbackProps) {
+  const { banner, hostKeyAlert, deployConfirm, busy } = props;
+  return (
+    <>
+      {banner ? (
+        <p
+          className={
+            banner.kind === "error"
+              ? "notice error"
+              : banner.kind === "ok"
+                ? "banner banner-ok"
+                : "banner"
+          }
+        >
+          {banner.text}
+        </p>
+      ) : null}
+      {hostKeyAlert ? (
+        <HostKeyAlert
+          alert={hostKeyAlert}
+          busy={busy}
+          onConfirm={() => props.onConfirmHostKey(hostKeyAlert)}
+        />
+      ) : null}
+      {deployConfirm ? (
+        <DeployConfirmBanner
+          state={deployConfirm}
+          busy={busy}
+          onConfirm={() => props.onConfirmDeploy(deployConfirm.alias)}
+          onCancel={props.onCancelDeploy}
+        />
+      ) : null}
+    </>
   );
 }

@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../App";
 import { TOKEN_KEY } from "../app/appHelpers";
+import { attachInvokeSpy, type InvokeSpyFn } from "../test/desktopMocks";
 import { uploadConversationData } from "./api/chat";
 import { resolveApiUrl, setApiOrigin } from "./api/client";
 import { uploadDataFile } from "./api/data";
@@ -25,16 +26,6 @@ type MutableDesktopWindow = Window & {
   __FTFLOW_DESKTOP__?: DesktopInitGlobal;
   __TAURI_INTERNALS__?: TauriInternals;
 };
-
-type InvokeSpyFn = (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
-
-function attachInvokeSpy(spy: InvokeSpyFn): void {
-  const invoke: TauriInternals["invoke"] = async <T,>(
-    cmd: string,
-    args?: Record<string, unknown>,
-  ): Promise<T> => (await (args === undefined ? spy(cmd) : spy(cmd, args))) as T;
-  (window as MutableDesktopWindow).__TAURI_INTERNALS__ = { invoke };
-}
 
 function clearDesktopGlobals(): void {
   const win = window as MutableDesktopWindow;
