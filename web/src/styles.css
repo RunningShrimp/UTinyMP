@@ -6,4 +6,6 @@
 @import "./styles/05-data-workbench.css";
 @import "./styles/06-monitor-responsive.css";
 @import "./styles/07-eval-playground-export.css";
+@import "./styles/07b-hub-datasets.css";
+@import "./styles/07c-chat-assistant-cards.css";
 @import "./styles/08-targets-runtime.css";

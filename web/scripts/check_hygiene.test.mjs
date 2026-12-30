@@ -7,7 +7,9 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  MAX_SOURCE_LINES,
   MAX_TS_LINES,
+  SOURCE_LINE_ALLOWLIST,
   TS_LINE_ALLOWLIST,
   checkHygiene,
   countLines,
@@ -36,8 +38,10 @@ function withTempDir(fn) {
   }
 }
 
-test("real repo passes checkHygiene with MAX_TS_LINES = 1000 and exact allowlist", () => {
+test("real repo passes checkHygiene with MAX_TS_LINES = MAX_SOURCE_LINES = 1000 and exact allowlist", () => {
   assert.equal(MAX_TS_LINES, 1000);
+  assert.equal(MAX_SOURCE_LINES, 1000);
+  assert.equal(SOURCE_LINE_ALLOWLIST, TS_LINE_ALLOWLIST);
   assert.equal(TS_LINE_ALLOWLIST.has("lib/api.generated.ts"), true);
   assert.equal(TS_LINE_ALLOWLIST.size, 1);
   const { failures } = checkHygiene();
@@ -56,12 +60,17 @@ test("countLines handles empty, trailing newline, CRLF, and 999/1000 boundaries"
   assert.equal(countLines(makeLines(1000, { eol: "\r\n", trailingNewline: false })), 1000);
 });
 
-test("synthetic srcDir enforces < 1000 lines on source and tests, exempts CSS and exact allowlist", () => {
+function makeCssLines(count, { trailingNewline = true } = {}) {
+  const body = Array.from({ length: count }, (_, i) => `.c${i}{}`).join("\n");
+  return trailingNewline ? `${body}\n` : body;
+}
+
+test("synthetic srcDir enforces < 1000 lines on source, tests, and CSS; exempts only exact allowlist", () => {
   withTempDir((tmp) => {
     const srcDir = path.join(tmp, "src");
     writeRel(srcDir, "ok.ts", makeLines(999));
     writeRel(srcDir, "lib/api.generated.ts", makeLines(1500));
-    writeRel(srcDir, "styles/big.css", Array.from({ length: 1500 }, (_, i) => `.c${i}{}`).join("\n") + "\n");
+    writeRel(srcDir, "styles/ok.css", makeCssLines(999));
     writeRel(srcDir, "test/ok.test.ts", "const x: any = 1;\n");
 
     const clean = checkHygiene({ webRoot: tmp, srcDir, indexHtml: null });
@@ -72,6 +81,8 @@ test("synthetic srcDir enforces < 1000 lines on source and tests, exempts CSS an
     writeRel(srcDir, "test/helper.ts", makeLines(1000));
     writeRel(srcDir, "__tests__/case.ts", makeLines(1000));
     writeRel(srcDir, "components/api.generated.ts", makeLines(1000));
+    writeRel(srcDir, "styles/big.css", makeCssLines(1000, { trailingNewline: true }));
+    writeRel(srcDir, "styles/big_no_nl.css", makeCssLines(1000, { trailingNewline: false }));
     writeRel(srcDir, "bad_any.ts", "export const x: any = 1;\n");
 
     const { failures } = checkHygiene({ webRoot: tmp, srcDir, indexHtml: null });
@@ -81,6 +92,8 @@ test("synthetic srcDir enforces < 1000 lines on source and tests, exempts CSS an
       "test/helper.ts: 1000 lines (>= 1000)",
       "__tests__/case.ts: 1000 lines (>= 1000)",
       "components/api.generated.ts: 1000 lines (>= 1000)",
+      "styles/big.css: 1000 lines (>= 1000)",
+      "styles/big_no_nl.css: 1000 lines (>= 1000)",
     ];
     for (const needle of expectedLineFailures) {
       assert.ok(
@@ -97,8 +110,8 @@ test("synthetic srcDir enforces < 1000 lines on source and tests, exempts CSS an
       "lib/api.generated.ts should remain allowlisted",
     );
     assert.ok(
-      !failures.some((msg) => msg.includes("styles/big.css")),
-      "CSS files should be exempt from TS max-lines cap",
+      !failures.some((msg) => msg.includes("styles/ok.css")),
+      "999-line styles/ok.css should pass",
     );
     assert.ok(
       !failures.some((msg) => msg.includes("ok.ts")),
@@ -131,6 +144,14 @@ test("CLI respects FTFLOW_WEB_HYGIENE_SRC_DIR and reports exit 0 / exit 1 with [
     assert.equal(failRun.status, 1);
     assert.match(failRun.stderr, /\[max-lines\]/);
     assert.match(failRun.stderr, /too_big\.tsx: 1000 lines \(>= 1000\)/);
+
+    writeRel(srcDir, "styles/too_big.css", makeCssLines(1000));
+    const cssFailRun = spawnSync(process.execPath, [scriptPath], {
+      env: { ...process.env, FTFLOW_WEB_HYGIENE_SRC_DIR: srcDir },
+      encoding: "utf8",
+    });
+    assert.equal(cssFailRun.status, 1);
+    assert.match(cssFailRun.stderr, /\[max-lines\] styles\/too_big\.css: 1000 lines \(>= 1000\)/);
   });
 });
 
@@ -157,27 +178,44 @@ test("missing or non-directory srcDir fails with [missing-dir] in API and CLI", 
   });
 });
 
-test("symlinks under srcDir (external target and dangling) fail once each with [symlink] without reading targets", () => {
+test("symlinks under srcDir (TS, CSS, external target, and dangling) fail once each with [symlink] without reading targets", () => {
   withTempDir((tmp) => {
     const srcDir = path.join(tmp, "src");
     fs.mkdirSync(srcDir, { recursive: true });
     const outsideBig = writeRel(tmp, "outside_big.ts", `${makeLines(1200)}export const bad: any = 1;\n`);
+    const outsideCss = writeRel(
+      tmp,
+      "outside_big.css",
+      `${makeCssLines(1200)}.ext{background:url(https://evil.example/x.png);}\n`,
+    );
     fs.symlinkSync(outsideBig, path.join(srcDir, "linked.ts"));
     fs.symlinkSync(path.join(tmp, "nonexistent.ts"), path.join(srcDir, "dangling.ts"));
+    fs.mkdirSync(path.join(srcDir, "styles"), { recursive: true });
+    fs.symlinkSync(outsideCss, path.join(srcDir, "styles", "linked.css"));
     fs.mkdirSync(path.join(srcDir, "test"), { recursive: true });
     fs.symlinkSync(path.join(tmp, "missing_dir"), path.join(srcDir, "test", "linked_dir"));
 
     const { failures } = checkHygiene({ webRoot: tmp, srcDir, indexHtml: null });
     const linkedHits = failures.filter((msg) => msg.includes("linked.ts"));
+    const linkedCssHits = failures.filter((msg) => msg.includes("styles/linked.css"));
     const danglingHits = failures.filter((msg) => msg.includes("dangling.ts"));
     const dirHits = failures.filter((msg) => msg.includes("test/linked_dir"));
 
     assert.equal(linkedHits.length, 1, `Expected 1 failure for linked.ts, got:\n${failures.join("\n")}`);
     assert.match(linkedHits[0], /^\[symlink\] linked\.ts: symbolic links are not allowed under src\/$/);
+    assert.equal(linkedCssHits.length, 1, `Expected 1 failure for styles/linked.css, got:\n${failures.join("\n")}`);
+    assert.match(linkedCssHits[0], /^\[symlink\] styles\/linked\.css: symbolic links are not allowed under src\/$/);
     assert.equal(danglingHits.length, 1, `Expected 1 failure for dangling.ts, got:\n${failures.join("\n")}`);
     assert.match(danglingHits[0], /^\[symlink\] dangling\.ts: symbolic links are not allowed under src\/$/);
     assert.equal(dirHits.length, 1, `Expected 1 failure for test/linked_dir, got:\n${failures.join("\n")}`);
     assert.match(dirHits[0], /^\[symlink\] test\/linked_dir: symbolic links are not allowed under src\/$/);
-    assert.ok(!failures.some((msg) => msg.includes("[max-lines]") || msg.includes("[TS : any]")));
+    assert.ok(
+      !failures.some(
+        (msg) =>
+          msg.includes("[max-lines]") ||
+          msg.includes("[TS : any]") ||
+          msg.includes("External http(s) URL"),
+      ),
+    );
   });
 });

@@ -26,6 +26,16 @@ deploy_dir="${src_dir}/deploy"
 [ -d "$core_dir" ] || fail "缺少目录：$core_dir"
 [ -d "$deploy_dir" ] || fail "缺少目录：$deploy_dir"
 
+raw_desktop_dir="${FTFLOW_FITNESS_DESKTOP_DIR:-}"
+if [ -z "$raw_desktop_dir" ]; then
+  desktop_dir="${repo_root}/desktop"
+elif [[ "$raw_desktop_dir" == /* ]]; then
+  desktop_dir="$raw_desktop_dir"
+else
+  desktop_dir="${caller_pwd}/${raw_desktop_dir}"
+fi
+[ -d "$desktop_dir" ] || fail "缺少桌面目录：$desktop_dir"
+
 scan_dir() {
   local dir="$1"
   local pattern="$2"
@@ -64,4 +74,14 @@ while IFS= read -r -d '' rel; do
 done < <(cd "$src_dir" && find . -type f -name '*.py' -print0)
 [ -z "$oversized" ] || { printf '%s' "$oversized"; fail "存在 >= ${max_py_lines} 行的 Python 文件（白名单仅 deploy/remote_agent.py）"; }
 
-echo "fitness check 通过：core 无反向依赖/adapters 越界、deploy 无 supervisor/agent 依赖、core 无引擎字面量、全部 Python 文件 < ${max_py_lines} 行上限（白名单仅 deploy/remote_agent.py）"
+max_rs_lines=1000
+oversized_rs=""
+while IFS= read -r -d '' rel; do
+  lines=$(awk 'END { print NR + 0 }' "$desktop_dir/${rel#./}")
+  if [ "$lines" -ge "$max_rs_lines" ]; then
+    oversized_rs="${oversized_rs}${rel#./}: ${lines} lines (>= ${max_rs_lines})"$'\n'
+  fi
+done < <(cd "$desktop_dir" && find . \( -type d -name target -prune \) -o \( -type f -name '*.rs' -print0 \))
+[ -z "$oversized_rs" ] || { printf '%s' "$oversized_rs"; fail "存在 >= ${max_rs_lines} 行的 Rust 文件（零白名单）"; }
+
+echo "fitness check 通过：core 无反向依赖/adapters 越界、deploy 无 supervisor/agent 依赖、core 无引擎字面量、全部 Python 文件 < ${max_py_lines} 行上限（白名单仅 deploy/remote_agent.py）、全部 Rust 文件 < ${max_rs_lines} 行上限（零白名单）"

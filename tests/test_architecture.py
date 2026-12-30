@@ -12,10 +12,15 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "scripts" / "fitness_check.sh"
 
 
-def _run_fitness(src_dir: Path | None = None) -> subprocess.CompletedProcess[str]:
+def _run_fitness(
+    src_dir: Path | None = None,
+    desktop_dir: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     if src_dir is not None:
         env["FTFLOW_FITNESS_SRC_DIR"] = str(src_dir)
+    if desktop_dir is not None:
+        env["FTFLOW_FITNESS_DESKTOP_DIR"] = str(desktop_dir)
     return subprocess.run(
         ["bash", str(SCRIPT)],
         capture_output=True,
@@ -180,4 +185,71 @@ def test_fitness_check_resolves_relative_src_dir_from_caller_cwd(tmp_path: Path)
     )
     assert bad.returncode != 0
     assert "core/too_big.py: 1000 lines (>= 1000)" in (bad.stdout + bad.stderr)
+
+
+@pytest.mark.parametrize(
+    ("rel_path", "line_count", "trailing_newline", "should_pass"),
+    [
+        ("crates/core/src/empty.rs", 0, False, True),
+        ("crates/core/src/ok_999.rs", 999, True, True),
+        ("crates/core/src/bad_1000_nl.rs", 1000, True, False),
+        ("crates/core/src/bad_1000_no_nl.rs", 1000, False, False),
+        ("target/gen.rs", 1500, True, True),
+        ("crates/a/target/debug/gen.rs", 1500, True, True),
+    ],
+)
+def test_fitness_check_rust_line_count_ratchet(
+    tmp_path: Path,
+    rel_path: str,
+    line_count: int,
+    trailing_newline: bool,
+    should_pass: bool,
+) -> None:
+    """Rust 硬行数棘轮：<1000 行通过，>=1000 行拦截（零白名单），自动剪枝 target/ 目录。"""
+    desktop = tmp_path / "desktop"
+    desktop.mkdir()
+    _write_lines(desktop / rel_path, line_count, trailing_newline=trailing_newline)
+
+    result = _run_fitness(desktop_dir=desktop)
+    output = result.stdout + result.stderr
+    if should_pass:
+        assert result.returncode == 0, output
+    else:
+        assert result.returncode != 0, output
+        assert f"{rel_path}: {line_count} lines (>= 1000)" in output
+
+
+def test_fitness_check_desktop_dir_validation_and_relative_cwd(tmp_path: Path) -> None:
+    missing = tmp_path / "missing_desktop"
+    res_missing = _run_fitness(desktop_dir=missing)
+    assert res_missing.returncode != 0
+    assert "缺少桌面目录" in (res_missing.stdout + res_missing.stderr)
+
+    desktop = tmp_path / "desk"
+    (desktop / "src").mkdir(parents=True)
+    _write_lines(desktop / "src" / "main.rs", 10)
+    env = dict(os.environ)
+    env["FTFLOW_FITNESS_DESKTOP_DIR"] = "desk"
+    ok = subprocess.run(
+        ["bash", str(SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+    _write_lines(desktop / "src" / "too_big.rs", 1000)
+    bad = subprocess.run(
+        ["bash", str(SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+    assert "src/too_big.rs: 1000 lines (>= 1000)" in (bad.stdout + bad.stderr)
+
 
