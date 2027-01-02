@@ -339,6 +339,9 @@ def test_unsloth_trl_grpo_rewards_lcm_and_method_of_recipe(tmp_path: Path) -> No
         {"reward_funcs": ["bad name", "ok"]}
     ) == ["think_format_reward"]
     assert unsloth_trl._resolve_grpo_reward_funcs(
+        {"reward_funcs": ["-bad"]}
+    ) == ["think_format_reward"]
+    assert unsloth_trl._resolve_grpo_reward_funcs(
         {"grader_path": "reasoning_accuracy_reward"}
     ) == ["reasoning_accuracy_reward"]
     assert unsloth_trl._resolve_grpo_reward_funcs(
@@ -414,7 +417,22 @@ def test_unsloth_trl_grpo_rewards_lcm_and_method_of_recipe(tmp_path: Path) -> No
         },
         project_dir=tmp_path,
     )
-    assert "generation_batch_size" not in explicit_gbs
+    assert explicit_gbs["generation_batch_size"] == 18
+
+    explicit_spg = unsloth_trl.prepare_run_recipe(
+        {
+            "model_name_or_path": "Qwen/Qwen2.5-0.5B-Instruct",
+            "output_dir": "out",
+            "task": "grpo",
+            "method": "qlora",
+            "num_generations": 6,
+            "steps_per_generation": 4,
+            "hyperparameters": {"batch_size": 3, "grad_accum": 1},
+        },
+        project_dir=tmp_path,
+    )
+    assert explicit_spg["steps_per_generation"] == 4
+    assert "generation_batch_size" not in explicit_spg
 
     # 4. method_of_recipe priority: load_in_4bit/quantization_bit > method/finetuning_type.
     assert unsloth_trl.method_of_recipe({"method": "lora", "load_in_4bit": True}) == "qlora"

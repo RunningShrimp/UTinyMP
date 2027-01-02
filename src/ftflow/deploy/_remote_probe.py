@@ -2,22 +2,20 @@
 
 from __future__ import annotations
 
-import hmac
 import math
-import os
 import re
 import shlex
 import shutil
-import tempfile
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import ftflow
 from ftflow.adapters import container
-from ftflow.core import fs, hardware, paths, runner, runtime_plan
+from ftflow.core import hardware, runner, runtime_plan
 from ftflow.core.errors import EXIT_CONFIG, FtwError
+from ftflow.deploy import _remote_sync as _sync
 from ftflow.deploy._remote_ssh import (
     AGENT_DIR,
     AGENT_DIR_SFTP,
@@ -25,15 +23,24 @@ from ftflow.deploy._remote_ssh import (
     EXIT_REMOTE_VERIFY,
     RunFn,
     SshHooks,
-    _failure_code,
-    _failure_hint,
     _known_hosts_path,
     _quote_remote_path,
     _remote_call,
     _run,
     scp_argv,
-    scp_from_argv,
     ssh_argv,
+)
+from ftflow.deploy._remote_sync import (
+    SYNC_EXTRA_TIMEOUT as SYNC_EXTRA_TIMEOUT,
+)
+from ftflow.deploy._remote_sync import (
+    SYNC_TIMEOUT_ENV as SYNC_TIMEOUT_ENV,
+)
+from ftflow.deploy._remote_sync import (
+    _sha256 as _sha256,
+)
+from ftflow.deploy._remote_sync import (
+    remove_part as remove_part,
 )
 from ftflow.deploy.remote_agent import build_hash
 
@@ -826,6 +833,19 @@ def build_container_train_argv(
     ]
 
 
+def _sync_deps(hooks: ProbeHooks) -> _sync.SyncDeps:
+    return _sync.SyncDeps(
+        sync_paths=SYNC_PATHS,
+        install_timeout=INSTALL_TIMEOUT,
+        extra_timeout=SYNC_EXTRA_TIMEOUT,
+        run_fn=hooks.run,
+        known_hosts_fn=hooks.known_hosts_path,
+        ssh_hooks=_ssh_hooks(hooks),
+        remote_run_dir=remote_run_dir,
+        remote_run_dir_sftp=remote_run_dir_sftp,
+    )
+
+
 def sync_project(
     target: dict[str, Any],
     project_dir: Path,
@@ -834,46 +854,8 @@ def sync_project(
     *,
     hooks: ProbeHooks = DEFAULT_PROBE_HOOKS,
 ) -> list[str]:
-    """把工程同步到远端：同构目录 + 代码 + 数据版本（US-DEPLOY-003）。
-
-    每项按「先建父目录、再 scp 到父目录」走：scp 会把源的 basename 放进目标目录，
-    这样 datasets/processed 这类嵌套目录才能落到同样的相对位置。
-    """
-    synced: list[str] = []
-    ssh_hooks = _ssh_hooks(hooks)
-    for relative in (*SYNC_PATHS, *extra):
-        source = project_dir / relative
-        if not source.exists():
-            continue
-        parent = PurePosixPath(relative).parent.as_posix()
-        remote_parent = remote_run_dir(job_id) + ("" if parent == "." else f"/{parent}")
-        sftp_parent = remote_run_dir_sftp(job_id) + ("" if parent == "." else f"/{parent}")
-        _remote_call(target, f"mkdir -p {_quote_remote_path(remote_parent)}", hooks=ssh_hooks)
-        completed = hooks.run(
-            scp_argv(target, source, f"{sftp_parent}/", known_hosts_fn=hooks.known_hosts_path),
-            timeout=INSTALL_TIMEOUT,
-        )
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-            message = detail[-1] if detail else "scp 失败"
-            raise FtwError(
-                f"同步 {relative} 失败：{message}",
-                code=_failure_code(message),
-                hint=_failure_hint(_failure_code(message)),
-            )
-        synced.append(relative)
-    return synced
-
-
-def _sha256(path: Path) -> str:
-    return fs.sha256_file(path, chunk_size=1024 * 1024)
-
-
-def remove_part(part: Path) -> None:
-    if part.is_dir() and not part.is_symlink():
-        shutil.rmtree(part, ignore_errors=True)
-    else:
-        part.unlink(missing_ok=True)
+    """把工程同步到远端；extra adapter 目录过滤 checkpoint-* 并支持超时覆写。"""
+    return _sync.sync_project(target, project_dir, job_id, extra, deps=_sync_deps(hooks))
 
 
 def _fetch_one_artifact(
@@ -884,26 +866,9 @@ def _fetch_one_artifact(
     *,
     hooks: ProbeHooks = DEFAULT_PROBE_HOOKS,
 ) -> tuple[str, str]:
-    local.parent.mkdir(parents=True, exist_ok=True)
-    fd, part_name = tempfile.mkstemp(dir=local.parent, prefix=f".{local.name}.", suffix=".part")
-    os.close(fd)
-    part = Path(part_name)
-    try:
-        completed = hooks.run(
-            scp_from_argv(
-                target, remote_src, part, known_hosts_fn=hooks.known_hosts_path
-            ),
-            timeout=INSTALL_TIMEOUT,
-        )
-        actual = _sha256(part) if part.is_file() and not part.is_symlink() else ""
-        if completed.returncode == 0 and hmac.compare_digest(actual, expected):
-            os.replace(part, local)
-            return "ok", actual
-        remove_part(part)
-        return "mismatch", actual
-    except BaseException:
-        remove_part(part)
-        raise
+    return _sync._fetch_one_artifact(
+        target, remote_src, local, expected, deps=_sync_deps(hooks)
+    )
 
 
 def fetch_artifacts(
@@ -914,42 +879,5 @@ def fetch_artifacts(
     *,
     hooks: ProbeHooks = DEFAULT_PROBE_HOOKS,
 ) -> list[dict[str, Any]]:
-    """按 manifest 把产物拉回本地并校验 sha256。
-
-    缺失的重传；已有的不覆盖——哈希一致算已到位，不一致如实报冲突（AGENTS §2.3 #1）。
-    """
-    results: list[dict[str, Any]] = []
-    base = project_dir.resolve()
-    for row in files:
-        relative = str(row.get("path") or "")
-        raw_expected = row.get("sha256")
-        parts = PurePosixPath(relative).parts
-        if not relative or not raw_expected or (len(parts) >= 2 and parts[0] == "logs"):
-            continue
-        # manifest 由远端 agent 生成：不信任其中的路径，拒绝绝对路径、.. 与符号链接链。
-        candidate = Path(relative)
-        if candidate.is_absolute() or ".." in candidate.parts:
-            raise FtwError(
-                f"远端 manifest 路径非法：{relative}", code=EXIT_CONFIG,
-                hint="拒绝绝对路径与 ..；排查远端 agent 产物清单",
-            )
-        local = paths.assert_no_symlink_chain(base / candidate, base)
-        if (
-            not isinstance(raw_expected, str)
-            or not raw_expected.strip()
-            or raw_expected.strip() != raw_expected
-            or not raw_expected.isascii()
-        ):
-            raise FtwError(
-                f"远端 manifest sha256 非法：{relative}", code=EXIT_REMOTE_VERIFY,
-                hint="排查远端 agent 产物清单",
-            )
-        if local.is_file():
-            actual = _sha256(local)
-            status = "skipped" if hmac.compare_digest(actual, raw_expected) else "conflict"
-            results.append({"path": relative, "status": status, "sha256": actual})
-            continue
-        remote_src = f"{remote_run_dir_sftp(job_id)}/{relative}"
-        status, actual = _fetch_one_artifact(target, remote_src, local, raw_expected, hooks=hooks)
-        results.append({"path": relative, "status": status, "sha256": actual})
-    return results
+    """按 manifest 把产物拉回本地并校验 sha256。"""
+    return _sync.fetch_artifacts(target, job_id, project_dir, files, deps=_sync_deps(hooks))

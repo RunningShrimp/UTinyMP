@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -29,8 +30,9 @@ _STRUCTURED_HYPER_MAP: dict[str, str] = {
 }
 _STRUCTURED_LORA_MAP: dict[str, str] = {"lora_rank": "rank", "lora_alpha": "alpha"}
 _TRL_INSERTABLE = frozenset(
-    {"per_device_train_batch_size", "gradient_accumulation_steps", "max_length"}
+    {"per_device_train_batch_size", "gradient_accumulation_steps", "max_length", "bf16", "fp16"}
 )
+_MLX_INSERTABLE = frozenset({"batch_size", "grad_accumulation_steps", "max_seq_length"})
 
 # 白名单的边界：再往下就不是「自救」，得人工决定。
 MIN_BATCH_SIZE = 1
@@ -509,12 +511,18 @@ def plan_fix(
     return exhausted_plan(hyper, options, evidence, step_context=step_context, context=context)
 
 
-def classify_recipe_format(parsed: Any) -> Literal["structured", "compiled_trl", "flat"]:
-    """识别配方结构：structured（含 hyperparameters 映射）、compiled_trl 或 flat。"""
+def classify_recipe_format(
+    parsed: Any,
+) -> Literal["structured", "compiled_trl", "flat_mlx", "flat"]:
+    """识别配方结构：structured / compiled_trl / flat_mlx / flat。"""
     if not isinstance(parsed, dict):
         return "flat"
     if isinstance(parsed.get("hyperparameters"), dict):
         return "structured"
+    if "finetuning_type" not in parsed and (
+        "fine_tune_type" in parsed or isinstance(parsed.get("lora_parameters"), dict)
+    ):
+        return "flat_mlx"
     if "finetuning_type" not in parsed and any(k in parsed for k in _TRL_INDICATOR_KEYS):
         return "compiled_trl"
     return "flat"
@@ -704,43 +712,144 @@ def patch_compiled_trl_recipe_text(
     return "\n".join(out) + "\n"
 
 
+def _flat_mlx_targets(
+    parsed: dict[str, Any], values: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    top: dict[str, Any] = {}
+    for src, dst in (
+        ("per_device_train_batch_size", "batch_size"),
+        ("gradient_accumulation_steps", "grad_accumulation_steps"),
+        ("cutoff_len", "max_seq_length"),
+        ("model_name_or_path", "model"),
+    ):
+        if src in values and values[src] is not None:
+            top[dst] = values[src]
+    method = _method_from_values(values)
+    if method is not None:
+        top["fine_tune_type"] = "full" if method == "full" else "lora"
+        is_qlora = values.get("quantization_bit") == 4
+        if is_qlora or "quantize" in parsed:
+            top["quantize"] = is_qlora
+    lora_updates: dict[str, Any] = {}
+    raw_lp = parsed.get("lora_parameters")
+    if isinstance(raw_lp, dict) and ("lora_rank" in values or "lora_alpha" in values):
+        raw_r = raw_lp.get("rank")
+        existing_rank = (
+            raw_r
+            if isinstance(raw_r, int) and not isinstance(raw_r, bool) and raw_r > 0
+            else DEFAULT_LORA_RANK
+        )
+        raw_s = raw_lp.get("scale")
+        existing_scale = (
+            float(raw_s)
+            if isinstance(raw_s, (int, float)) and not isinstance(raw_s, bool)
+            else 1.0
+        )
+        new_r = values["lora_rank"] if values.get("lora_rank") is not None else existing_rank
+        new_a = (
+            values["lora_alpha"]
+            if values.get("lora_alpha") is not None
+            else round(existing_scale * existing_rank)
+        )
+        lora_updates["rank"] = new_r
+        lora_updates["scale"] = round(new_a / new_r, 4) if new_r > 0 else 1.0
+    return top, lora_updates
+
+
+def patch_flat_mlx_recipe_text(
+    text: str, parsed: dict[str, Any], values: dict[str, Any]
+) -> str:
+    """原位改写扁平 MLX 配方（含 lora_parameters.rank/scale 重算与注释保留）。"""
+    top_targets, lp_targets = _flat_mlx_targets(parsed, values)
+    out: list[str] = []
+    seen_top: set[str] = set()
+    section = ""
+    block_indent: int | None = None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if block_indent is not None:
+            if not stripped or indent > block_indent:
+                out.append(line)
+                continue
+            block_indent = None
+        if indent == 0 and stripped and not stripped.startswith("#"):
+            sec_match = _SECTION_KEY_RE.match(line)
+            if sec_match:
+                section = sec_match.group(1)
+                out.append(line)
+                continue
+            section = ""
+        if stripped and not stripped.startswith(("#", "-")) and ":" in stripped:
+            key = stripped.split(":", 1)[0].strip()
+            if indent == 0 and key in top_targets:
+                seen_top.add(key)
+                out.append(_replace_yaml_kv_line(line, "", key, top_targets[key]))
+                continue
+            if indent > 0 and section == "lora_parameters" and key in lp_targets:
+                out.append(_replace_yaml_kv_line(line, line[:indent], key, lp_targets[key]))
+                continue
+        out.append(line)
+        marker = _BLOCK_SCALAR_RE.match(line)
+        if marker is not None:
+            block_indent = len(marker.group(1))
+    for key, val in top_targets.items():
+        if key not in seen_top and (key in _MLX_INSERTABLE or (key == "quantize" and val is True)):
+            out.append(f"{key}: {_fmt_scalar(val)}")
+    return "\n".join(out) + "\n"
+
+
 def _strict_match(expected: Any, actual: Any) -> bool:
     if isinstance(expected, bool):
         return isinstance(actual, bool) and actual is expected
     if isinstance(expected, str):
         return isinstance(actual, str) and actual == expected
+    if isinstance(expected, float):
+        return (
+            not isinstance(actual, bool)
+            and isinstance(actual, (int, float))
+            and math.isclose(float(actual), expected, rel_tol=1e-6, abs_tol=1e-6)
+        )
     return _is_strict_int(actual) and actual == expected
+
+
+def _verify_mapping_values(
+    path_name: str, prefix: str, container: dict[str, Any], mapping: dict[str, Any]
+) -> None:
+    for key, expected in mapping.items():
+        actual = container.get(key)
+        if not _strict_match(expected, actual):
+            raise FtwError(
+                f"配方 {path_name} 的 {prefix}{key} "
+                f"改完后不是预期的 {expected!r}（实际 {actual!r}），已回滚"
+            )
 
 
 def assert_multi_engine_recipe_values(
     path: Path, text: str, parsed: dict[str, Any], values: dict[str, Any]
 ) -> None:
-    """回读校验结构化多引擎配方或编译态扁平 TRL 配方目标键。"""
+    """回读校验结构化多引擎配方、扁平 MLX 配方或编译态扁平 TRL 配方目标键。"""
     del text
     kind = classify_recipe_format(parsed)
     if kind == "structured":
-        sections = _structured_targets(parsed, values)
-        for sec, mapping in sections.items():
-            container = parsed if sec == "" else parsed.get(sec)
+        for sec, mapping in _structured_targets(parsed, values).items():
             if not mapping:
                 continue
+            container = parsed if sec == "" else parsed.get(sec)
             if not isinstance(container, dict):
                 raise FtwError(f"配方 {path.name} 缺少 {sec} 段，已回滚")
-            for key, expected in mapping.items():
-                actual = container.get(key)
-                if not _strict_match(expected, actual):
-                    raise FtwError(
-                        f"配方 {path.name} 的 {sec + '.' if sec else ''}{key} "
-                        f"改完后不是预期的 {expected!r}（实际 {actual!r}），已回滚"
-                    )
+            _verify_mapping_values(path.name, f"{sec}." if sec else "", container, mapping)
         return
-    for key, expected in _compiled_trl_targets(parsed, values).items():
-        actual = parsed.get(key)
-        if not _strict_match(expected, actual):
-            raise FtwError(
-                f"配方 {path.name} 的 {key} 改完后不是预期的 {expected!r}"
-                f"（实际 {actual!r}），已回滚"
-            )
+    if kind == "flat_mlx":
+        top_targets, lp_targets = _flat_mlx_targets(parsed, values)
+        _verify_mapping_values(path.name, "", parsed, top_targets)
+        if lp_targets:
+            container = parsed.get("lora_parameters")
+            if not isinstance(container, dict):
+                raise FtwError(f"配方 {path.name} 缺少 lora_parameters 段，已回滚")
+            _verify_mapping_values(path.name, "lora_parameters.", container, lp_targets)
+        return
+    _verify_mapping_values(path.name, "", parsed, _compiled_trl_targets(parsed, values))
 
 
 def safe_load_recipe_dict(text: str) -> dict[str, Any] | None:

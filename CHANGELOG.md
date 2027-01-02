@@ -5,7 +5,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); eve
 
 ## [Unreleased] — `0.1.0（未打 tag）`
 
-### Wave 26 — 六层全量测试矩阵、真机 SFT/DPO/GRPO-DAPO 与端到端 bug 收口（2027-01-02）
+### Wave 27 — `llama.cpp b13801` 转换包内置、扁平 MLX OOM 自愈、跨国同步加固与守护进程多引擎路由（2027-01-02）
+
+- **代码变更（分支 `feat/wave27-gguf-bundle-and-multi-engine-hardening`，基线 `1ab2ae6`，未提交）**：
+  - **`llama.cpp b13801` 源码转换包内置**：`src/ftflow/core/llama_cpp.py`（`814` 行）将 `CONVERT_SCRIPT_URL` 钉至 `https://github.com/ggml-org/llama.cpp/archive/refs/tags/b13801.tar.gz`（`CONVERT_SCRIPT_SHA256 = 2c68ea8fad33737e4bb2a857bad4309f1ec072fd55b8a5137f2ae5bd3dbbcd57`，`codeload.github.com` 重定向），设 `MAX_SCRIPT_BYTES = 96 MiB` 与 `MAX_SOURCE_ARCHIVE_MEMBERS = 16384`；fail-closed 选择性解压 `convert_hf_to_gguf.py` + `conversion/` + `gguf-py/`（零软链）；`probe_status` 新增 `conversion_bundle_available` 与转换包感知的 `gguf_python_available` 并更新模块文档。
+  - **开箱 `b13801` 转换包实测（零 GPU、零手动下载、零 PyPI `gguf`）**：`install_llama_cpp` 耗时 `9.35s`（`conversion/` `142` 文件、`gguf-py/` `29` 文件、`0` 软链、`installed=true`、`gguf_python_available=true`、`conversion_bundle_available=true`、`host_pypi_gguf_present=false`）；临时 venv（`torch 2.16.0+cpu`、`transformers 5.27.1`、`pypi_gguf=false`）将 `Qwen2ForCausalLM` 转为 `model-f16.gguf`（`25,547,104` B，`GGUF`，`9.98s`）→ 未设 `LD_LIBRARY_PATH` 执行 `llama-imatrix`（`14,656` B，`1.16s`）→ `model-q4_k_m.gguf`（`16,328,736` B，`GGUF`，压缩比 `0.6392`，`0.46s`），总计 `52.38s`。
+  - **扁平 MLX 与 TRL OOM 自愈**：`src/ftflow/adapters/mlx.py`（`645` 行）、`src/ftflow/supervisor/_recovery_plan.py`（`861` 行）与 `src/ftflow/supervisor/recovery.py`（`946` 行）为 `mlx.render_standalone_recipe` 增加可选 `grad_accumulation_steps` / `max_seq_length`；新增 `"flat_mlx"` 分类、修补与浮点容差回读（`lora_parameters.rank` 与重算 `scale`）；`_TRL_INSERTABLE` 补入 `"bf16"` / `"fp16"`（Apple Silicon MLX 真机仍待验证）。
+  - **跨国产物同步过滤与超时加固**：新增 `src/ftflow/deploy/_remote_sync.py`（`258` 行）并更新 `src/ftflow/deploy/_remote_probe.py`（`883` 行）：`SYNC_EXTRA_TIMEOUT = 600`（默认 `SYNC_PATHS` 保留 `INSTALL_TIMEOUT = 180`），校验 `FTFLOW_REMOTE_SYNC_TIMEOUT_S`（`10..7200`，非法退 `EXIT_CONFIG`），对全部 `extra` `artifacts/adapters/*` 路径执行 `paths.assert_no_symlink_chain`、排除 `checkpoint-*` 的临时暂存目录与 `shutil.copy2` 前 `S_ISREG` 检查，并保留 `_fetch_one_artifact` 转发门面（本轮未开云卡，跨境实测待下次云卡任务）。
+  - **守护进程拆分与多引擎路由**：从 `src/ftflow/supervisor/worker.py`（`808` 行）无环拆出 `src/ftflow/supervisor/_worker_helpers.py`（`269` 行）并显式重导出（保留 monkeypatch 兼容）；`worker._argv` 与 `worker._heal_plan` 接入 `_engine_for_project`（文档更新为 `adapter.diagnose`）。
+  - **`unsloth_trl` 参数校验收紧**：`src/ftflow/adapters/unsloth_trl.py`（`935` 行）拒绝 `"-"` `reward_funcs` 条目，在早返回前透传显式非 `None` 的 `generation_batch_size` / `steps_per_generation`，并将判断收紧为 `is not None` 使显式 YAML `null` 落入 LCM 自动取整。
+- **CI 基线（全部退出码 `0`）**：
+  - pytest `135` 文件三片 `704+1060+1090 = 2854 passed, 0 failed, 1 skipped`；`FTFLOW_CONTAINER=1 uv run pytest tests/test_container.py` `16 passed in 4.02s`（`0 skipped`）。
+  - Web：Vitest `23` 文件 `175 passed`；主包 `index-BLhOfROa.js` `311.73 kB`（`gzip 96.59 kB`）；`index-BEB7NWnS.css` `93.70 kB`；`check_hygiene.test.mjs` `6 passed`（`0 skipped`）。
+  - Rust：`ftflow-desktop-core` `cargo test --locked` `18 passed`；`local_ci.sh act desktop-core` `Job succeeded`（`18 passed`）。
+  - 静态与构建：`ruff check .`、`mypy`（`169` + `3` 源文件）、`scripts/fitness_check.sh`、`uv build`（`ftflow-0.1.0-py3-none-any.whl`）均退出码 `0`；`TODO(` 零命中；未启动云卡（CompShare 列表仅保留 `uhost-1zgwhus19t0j` `Stopped`）。
+
+### Wave 26 — 六层全量测试矩阵、真机 SFT/DPO/GRPO-DAPO 与端到端 bug 收口（`c10db1f`，merge `1ab2ae6`，2027-01-02）
 
 - **定位并修复的 8 项缺陷**：
   1. **CPU 容器 GPU 透传误报**：`data.build.container` 传入 GPU `"all"` 触发 CDI `exit=125`（修复：`src/ftflow/core/_runner_runtime.py`、`src/ftflow/supervisor/worker.py`）。

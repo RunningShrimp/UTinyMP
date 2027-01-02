@@ -577,3 +577,86 @@ def test_extract_tar_gz_rejects_unsafe_soname_links(
         llama_cpp._extract_tar_gz(archive, stage)
     assert err.value.code == EXIT_PREFLIGHT
 
+
+def test_conversion_bundle_extract_redirect_probe_and_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """codeload 重定向放行；bundle 仅提取必要目录；缺文件/软链/非 gzip 均退 EXIT_PREFLIGHT。"""
+    assert "codeload.github.com" in llama_cpp.ALLOWED_REDIRECT_HOSTS
+    handler = llama_cpp._SafeRedirectHandler()
+    req = urllib.request.Request(llama_cpp.CONVERT_SCRIPT_URL)
+    allowed = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://codeload.github.com/ggml-org/llama.cpp/tar.gz/b13801"
+    )
+    assert allowed is not None and "codeload.github.com" in allowed.full_url
+
+    bundle = _build_tar_gz(
+        [
+            (
+                "llama.cpp-b13801/convert_hf_to_gguf.py",
+                b"#!/usr/bin/env python3\n",
+                0o644,
+                tarfile.REGTYPE,
+            ),
+            ("llama.cpp-b13801/conversion/__init__.py", b"# conv\n", 0o644, tarfile.REGTYPE),
+            ("llama.cpp-b13801/gguf-py/gguf/__init__.py", b"# gguf\n", 0o644, tarfile.REGTYPE),
+            ("llama.cpp-b13801/src/ignored.cpp", b"int main() {}\n", 0o644, tarfile.REGTYPE),
+        ]
+    )
+    bin_archive = _build_tar_gz([("llama-b13801/llama-quantize", b"bin", 0o755, tarfile.REGTYPE)])
+    root = tmp_path / "ws"
+    init_workspace(root, "ws")
+    asset = _patch_manifest(
+        monkeypatch, llama_cpp.detect_platform_key(), bin_archive, bundle, "tar.gz"
+    )
+    monkeypatch.setattr(llama_cpp.importlib.util, "find_spec", lambda _name: None)
+    status = llama_cpp.install_llama_cpp(
+        root,
+        options=llama_cpp.InstallOptions(
+            confirm=True, fetcher=lambda u, _m: bin_archive if u == asset.url else bundle
+        ),
+    )
+    cache_dir = Path(status["cache_dir"])
+    assert (cache_dir / "convert_hf_to_gguf.py").is_file()
+    assert (cache_dir / "conversion" / "__init__.py").is_file()
+    assert (cache_dir / "gguf-py" / "gguf" / "__init__.py").is_file()
+    assert not (cache_dir / "src" / "ignored.cpp").exists()
+    assert status["gguf_python_available"] is True
+    assert status["conversion_bundle_available"] is True
+
+    # Missing conversion/__init__.py, gguf-py/gguf/__init__.py, or symlink in conversion/.
+    for bad_entries in (
+        [
+            ("llama.cpp-b13801/convert_hf_to_gguf.py", b"#\n", 0o644, tarfile.REGTYPE),
+            ("llama.cpp-b13801/gguf-py/gguf/__init__.py", b"#\n", 0o644, tarfile.REGTYPE),
+        ],
+        [
+            ("llama.cpp-b13801/convert_hf_to_gguf.py", b"#\n", 0o644, tarfile.REGTYPE),
+            ("llama.cpp-b13801/conversion/__init__.py", b"#\n", 0o644, tarfile.REGTYPE),
+        ],
+        [
+            ("llama.cpp-b13801/convert_hf_to_gguf.py", b"#\n", 0o644, tarfile.REGTYPE),
+            ("llama.cpp-b13801/conversion/__init__.py", b"#\n", 0o644, tarfile.REGTYPE),
+            ("llama.cpp-b13801/conversion/link.py", b"/etc/passwd", 0o777, tarfile.SYMTYPE),
+            ("llama.cpp-b13801/gguf-py/gguf/__init__.py", b"#\n", 0o644, tarfile.REGTYPE),
+        ],
+    ):
+        stage = tmp_path / f"bad_stage_{abs(hash(str(bad_entries)))}"
+        stage.mkdir()
+        with pytest.raises(FtwError) as bad_err:
+            llama_cpp._extract_conversion_bundle_tar_gz(_build_tar_gz(bad_entries), stage)
+        assert bad_err.value.code == EXIT_PREFLIGHT
+
+    # Non-gzip payload rejected when opts.fetcher is None and convert_script_url ends with .tar.gz.
+    raw_plain = b"not-gzip"
+    _patch_manifest(
+        monkeypatch, llama_cpp.detect_platform_key(), bin_archive, raw_plain, "tar.gz"
+    )
+    monkeypatch.setattr(
+        llama_cpp, "_fetch_url_bytes", lambda u, _m: bin_archive if u == asset.url else raw_plain
+    )
+    with pytest.raises(FtwError) as plain_err:
+        llama_cpp.install_llama_cpp(root, options=llama_cpp.InstallOptions(confirm=True))
+    assert plain_err.value.code == EXIT_PREFLIGHT
+
+

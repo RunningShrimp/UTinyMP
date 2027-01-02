@@ -2,8 +2,9 @@
 
 严格安全约束：
 - 2026-12-29 已对照官方 GitHub Release API 核验 `ggml-org/llama.cpp` tag `b13801`
-  （commit `2342220a621866a309498e003a894d5083ec8909`）各平台归档与 `convert_hf_to_gguf.py`
-  的官方 SHA-256 摘要；注意 `darwin-arm64` 在 `b13801` 为 `.tar.gz` 归档。
+  （commit `2342220a621866a309498e003a894d5083ec8909`）各平台归档与 `b13801.tar.gz` 转换包
+  （`convert_hf_to_gguf.py` + `conversion/` + `gguf-py/`）的官方 SHA-256 摘要；
+  注意 `darwin-arm64` 在 `b13801` 为 `.tar.gz` 归档。
 - 在线下载仅使用标准库，强制 HTTPS + 主机白名单（含重定向逐跳校验）、流式体积上限、
   常时 SHA-256 校验、防软链缓存校验及防穿越/软链/解压炸弹的安全解包，任一失败均
   fail-closed 退 EXIT_PREFLIGHT(10)。
@@ -48,15 +49,16 @@ CACHE_REL_ROOT = Path(paths.WORKSPACE_CACHE_DIR) / "tools" / "llama.cpp"
 PINNED_TAG = "b13801"
 PINNED_COMMIT = "2342220a621866a309498e003a894d5083ec8909"
 CONVERT_SCRIPT_URL = (
-    "https://raw.githubusercontent.com/ggml-org/llama.cpp/b13801/convert_hf_to_gguf.py"
+    f"https://github.com/ggml-org/llama.cpp/archive/refs/tags/{PINNED_TAG}.tar.gz"
 )
-CONVERT_SCRIPT_SHA256 = "9319cd4bcdacf8fab23ab2e5505255b2ce88e3f7fc4715369b50223162691d80"
+CONVERT_SCRIPT_SHA256 = "2c68ea8fad33737e4bb2a857bad4309f1ec072fd55b8a5137f2ae5bd3dbbcd57"
 SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _PATH_SEP_RE = re.compile(r"[\\/]+")
 _SONAME_LINK_RE = re.compile(r"^lib[A-Za-z0-9._-]+\.(?:so(?:\.[0-9]+)*|dylib)$")
 _MAX_SONAME_LINK_DEPTH = 8
+_CONVERSION_BUNDLE_ENTRIES = frozenset({CONVERT_SCRIPT, "conversion", "gguf-py"})
 
 ALLOWED_INITIAL_URL_PREFIXES = (
     "https://github.com/ggml-org/llama.cpp/",
@@ -65,6 +67,7 @@ ALLOWED_INITIAL_URL_PREFIXES = (
 ALLOWED_REDIRECT_HOSTS = frozenset(
     {
         "github.com",
+        "codeload.github.com",
         "raw.githubusercontent.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
@@ -74,8 +77,9 @@ REQUEST_TIMEOUT_SEC = 60
 MAX_REDIRECTS = 5
 FETCH_CHUNK_BYTES = 64 * 1024
 MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
-MAX_SCRIPT_BYTES = 8 * 1024 * 1024
+MAX_SCRIPT_BYTES = 96 * 1024 * 1024
 MAX_ARCHIVE_MEMBERS = 4096
+MAX_SOURCE_ARCHIVE_MEMBERS = 16384
 MAX_EXTRACTED_BYTES = 1024 * 1024 * 1024
 _EXEC_MODE = 0o755
 _FILE_MODE = 0o644
@@ -651,19 +655,95 @@ def find_tool(
     return Path(found).resolve() if found else None
 
 
+def _extract_bundle_member(
+    tf: tarfile.TarFile, member: tarfile.TarInfo, stage_dir: Path, total_bytes: int
+) -> int:
+    rel = _safe_member_relpath(member.name)
+    if rel is None:
+        if member.isdir():
+            return total_bytes
+        raise FtwError(f"convert_script 归档路径非法：{member.name!r}", code=EXIT_PREFLIGHT)
+    if len(rel.parts) < 2 or rel.parts[1] not in _CONVERSION_BUNDLE_ENTRIES:
+        return total_bytes
+    if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+        raise FtwError(
+            f"convert_script 归档包含非法链接或特殊文件：{member.name}",
+            code=EXIT_PREFLIGHT,
+        )
+    if not (member.isdir() or member.isfile()):
+        raise FtwError(f"convert_script 归档条目类型不受支持：{member.name}", code=EXIT_PREFLIGHT)
+    sub_rel = Path(*rel.parts[1:])
+    dest = _checked_stage_dest(stage_dir, sub_rel)
+    if member.isdir():
+        dest.mkdir(parents=True, exist_ok=True)
+        return total_bytes
+    if member.size < 0 or total_bytes + member.size > MAX_EXTRACTED_BYTES:
+        raise FtwError("convert_script 归档解压总体积超限", code=EXIT_PREFLIGHT)
+    stream = tf.extractfile(member)
+    if stream is None:
+        raise FtwError(f"无法读取 convert_script 归档条目：{member.name}", code=EXIT_PREFLIGHT)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with stream:
+        total_bytes = _copy_bounded_stream(stream, dest, total_bytes)
+    _apply_safe_mode(dest, executable=(sub_rel.as_posix() == CONVERT_SCRIPT))
+    return total_bytes
+
+
+def _extract_conversion_bundle_tar_gz(archive_bytes: bytes, stage_dir: Path) -> None:
+    total_bytes = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+            for count, member in enumerate(tf, 1):
+                if count > MAX_SOURCE_ARCHIVE_MEMBERS:
+                    raise FtwError("convert_script 归档条目数超限", code=EXIT_PREFLIGHT)
+                total_bytes = _extract_bundle_member(tf, member, stage_dir, total_bytes)
+    except FtwError:
+        raise
+    except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
+        raise FtwError(
+            f"解压 convert_script 归档失败：{exc}", code=EXIT_PREFLIGHT, hint=OFFLINE_HINT
+        ) from exc
+    for rel_str in (CONVERT_SCRIPT, "conversion/__init__.py", "gguf-py/gguf/__init__.py"):
+        req = stage_dir / rel_str
+        if req.is_symlink() or not req.is_file():
+            raise FtwError(f"convert_script 归档缺少必要文件：{rel_str}", code=EXIT_PREFLIGHT)
+
+
+def _safe_sibling_file(base: Path, *parts: str) -> bool:
+    if base.is_symlink() or not base.is_dir():
+        return False
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    return cur.is_file()
+
+
+def _bundle_status(convert_path: Path | None) -> tuple[bool, bool]:
+    if convert_path is None:
+        return False, False
+    parent = convert_path.parent
+    conv_ok = _safe_sibling_file(parent, "conversion", "__init__.py")
+    gguf_ok = _safe_sibling_file(parent, "gguf-py", "gguf", "__init__.py")
+    return conv_ok, gguf_ok
+
+
 def probe_status(root: Path) -> dict[str, Any]:
-    """无副作用探测 llama.cpp 安装与清单核验状态（gguf 用 find_spec 探测）。"""
+    """无副作用探测 llama.cpp 安装与清单核验状态（gguf 用 find_spec 或随包 gguf-py 探测）。"""
     platform_key = detect_platform_key()
     asset = RELEASE_MANIFEST.get(platform_key)
     convert_path = find_tool(CONVERT_SCRIPT, root=root)
     quantize_path = find_tool(QUANTIZE_BINARY, root=root)
     tag = asset.tag if asset is not None else PINNED_TAG
     ready = _asset_ready_for_download(asset)
+    bundled_conversion_ok, bundled_gguf_ok = _bundle_status(convert_path)
     return {
         "installed": bool(convert_path and quantize_path),
         "convert_script": str(convert_path) if convert_path else None,
         "quantize_binary": str(quantize_path) if quantize_path else None,
-        "gguf_python_available": importlib.util.find_spec("gguf") is not None,
+        "gguf_python_available": importlib.util.find_spec("gguf") is not None or bundled_gguf_ok,
+        "conversion_bundle_available": bundled_conversion_ok,
         "platform_key": platform_key,
         "pinned_tag": tag,
         "manifest_verified": ready,
@@ -719,9 +799,14 @@ def install_llama_cpp(
         else:
             _extract_zip(archive_bytes, stage_dir)
         _flatten_single_wrapper_dir(stage_dir)
-        script_path = stage_dir / CONVERT_SCRIPT
-        script_path.write_bytes(script_bytes)
-        _apply_safe_mode(script_path, executable=True)
+        if script_bytes.startswith(b"\x1f\x8b"):
+            _extract_conversion_bundle_tar_gz(script_bytes, stage_dir)
+        elif not asset.convert_script_url.endswith(".tar.gz") or opts.fetcher is not None:
+            script_path = stage_dir / CONVERT_SCRIPT
+            script_path.write_bytes(script_bytes)
+            _apply_safe_mode(script_path, executable=True)
+        else:
+            raise FtwError("convert_script 归档格式非法", code=EXIT_PREFLIGHT)
         _swap_stage_into_target(stage_dir, target_dir, root)
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)

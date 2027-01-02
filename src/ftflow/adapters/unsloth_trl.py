@@ -457,6 +457,7 @@ def _resolve_grpo_reward_funcs(recipe: dict[str, Any]) -> list[str]:
             for item in raw_funcs
             if isinstance(item, str)
             and item.strip()
+            and not item.strip().startswith("-")
             and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item.strip())
         ]
         if len(cleaned) == len(raw_funcs):
@@ -488,7 +489,10 @@ def _apply_trl_task_fields(out: dict[str, Any], recipe: dict[str, Any], task: st
     if task != "grpo":
         return
     out["reward_funcs"] = _resolve_grpo_reward_funcs(recipe)
-    if "generation_batch_size" in recipe or "steps_per_generation" in recipe:
+    if any(recipe.get(k) is not None for k in ("generation_batch_size", "steps_per_generation")):
+        for opt_key in ("generation_batch_size", "steps_per_generation"):
+            if recipe.get(opt_key) is not None:
+                out[opt_key] = recipe[opt_key]
         return
     per_dev = max(1, int(out.get("per_device_train_batch_size", 1)))
     grad_acc = max(1, int(out.get("gradient_accumulation_steps", 1)))
