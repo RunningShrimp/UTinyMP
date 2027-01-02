@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { LabErrorBoundary } from "../components/LabErrorBoundary";
 import { ApiError, EXIT_CODE_LEAK, type Job, type ProjectDetail, type Spec } from "../lib/api";
 import { AppActiveView, type AppActiveViewProps } from "./AppActiveView";
+import type { WorkspaceSharedProps } from "./WorkspaceView";
 import {
   applyDeepLinkSideEffects,
   filterJobs,
@@ -18,6 +19,20 @@ import {
   TopFeedback,
   TrainConflictBanner,
 } from "./WorkspaceCards";
+
+let shouldThrowWorkspace = false;
+vi.mock("./WorkspaceView", () => ({
+  SimpleWorkspaceView: (props: WorkspaceSharedProps) => {
+    if (shouldThrowWorkspace) {
+      throw new Error("workspace boom");
+    }
+    return <div>工作台：{props.summary.name}</div>;
+  },
+  DeveloperWorkspaceView: (props: WorkspaceSharedProps) => (
+    <div>开发者工作台：{props.summary.name}</div>
+  ),
+  PlaygroundView: (props: WorkspaceSharedProps) => <div>试聊：{props.summary.name}</div>,
+}));
 
 function makeJob(overrides?: Partial<Job>): Job {
   return {
@@ -696,6 +711,121 @@ describe("AppActiveView lazy routes", () => {
       );
       expect(screen.getByText("模块已恢复")).toBeInTheDocument();
     } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("resets workspace LabErrorBoundary when selected project changes", async () => {
+    function makeWorkspaceProps(name: string): WorkspaceSharedProps {
+      return {
+        summary: { name, display_name: name, valid: true, version: "0.1.0", goal: "test", error_count: 0 },
+        selected: name,
+        detail: null,
+        spec: makeSpec(),
+        actions: [],
+        token: "tok-test",
+        detailTick: 0,
+        recommendRefreshKey: 0,
+        busy: null,
+        pipelineActive: false,
+        healthRoot: null,
+        distill: {
+          status: null,
+          plan: null,
+          traces: [],
+          traceSource: "",
+          busy: false,
+          onEstimate: vi.fn(),
+          onRun: vi.fn(),
+          onTraceSourceChange: vi.fn(),
+        },
+        jobsState: {
+          jobs: [],
+          jobFilter: "all",
+          confirmStopJobId: null,
+          seriesTarget: null,
+          logTarget: null,
+          logEpoch: 0,
+          onFilterChange: vi.fn(),
+          onRequestStop: vi.fn(),
+          onConfirmStop: vi.fn(),
+          onCancelStop: vi.fn(),
+          onOpenJobLog: vi.fn(),
+          onShowSeries: vi.fn(),
+          onSelectSeriesJob: vi.fn(),
+          onOpenLogById: vi.fn(),
+          onCloseLog: vi.fn(),
+          onLogDone: vi.fn(),
+          onLogError: vi.fn(),
+          onLogNote: vi.fn(),
+          onRerunStarted: vi.fn(),
+        },
+        deployState: {
+          targets: [],
+          deployPick: "local",
+          deployResult: null,
+          deployBusy: false,
+          trainConflict: null,
+          stoppingPlayground: false,
+          onSelectTarget: vi.fn(),
+          onDeploy: vi.fn(),
+          onStopPlaygroundAndRetryTrain: vi.fn(),
+          onDismissTrainConflict: vi.fn(),
+          onStopPlaygroundAndRetryPipeline: vi.fn(() => Promise.resolve()),
+        },
+        handlers: {
+          onOpenTargets: vi.fn(),
+          onOpenUploadData: vi.fn(),
+          onRunAction: vi.fn(),
+          onPipelineActiveChange: vi.fn(),
+          onPipelineJobCreated: vi.fn(),
+          onDataOrConfigChanged: vi.fn(),
+          onSpecChanged: vi.fn(),
+          onJumpToJobLogs: vi.fn(),
+          onJumpDataFix: vi.fn(),
+          onEvalStarted: vi.fn(),
+          onExportJobStarted: vi.fn(),
+          onPlaygroundStatusChange: vi.fn(),
+          onChildAuthError: vi.fn(),
+          onChangeUiMode: vi.fn(),
+        },
+      };
+    }
+
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      shouldThrowWorkspace = true;
+      const projA = makeWorkspaceProps("proj-a");
+      const { rerender } = render(
+        <AppActiveView
+          {...makeActiveViewProps({
+            view: "workspace",
+            selected: "proj-a",
+            summary: projA.summary,
+            workspaceProps: projA,
+          })}
+        />,
+      );
+
+      expect(await screen.findByRole("alert")).toHaveTextContent("模块加载失败，请重试");
+
+      shouldThrowWorkspace = false;
+      const projB = makeWorkspaceProps("proj-b");
+      rerender(
+        <AppActiveView
+          {...makeActiveViewProps({
+            view: "workspace",
+            selected: "proj-b",
+            summary: projB.summary,
+            workspaceProps: projB,
+          })}
+        />,
+      );
+
+      expect(await screen.findByText("工作台：proj-b")).toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    } finally {
+      shouldThrowWorkspace = false;
       errorSpy.mockRestore();
     }
   });

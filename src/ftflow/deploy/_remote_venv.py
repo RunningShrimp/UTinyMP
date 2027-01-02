@@ -66,9 +66,9 @@ MANAGED_VENV_PACKAGES: tuple[str, ...] = (
 # 严格对齐 adapters/unsloth_trl.py TRAIN_REQUIREMENTS（剔除 torch，补 modelscope）。
 UNSLOTH_TRL_MANAGED_VENV_PACKAGES: tuple[str, ...] = (
     "trl==1.20.0",
-    "unsloth==2026.12.1",
+    "unsloth==2026.12.18",
     "transformers==5.6.0",
-    "peft==0.18.1",
+    "peft==0.22.0",
     "bitsandbytes==0.51.0",
     "modelscope==1.40.2",
 )

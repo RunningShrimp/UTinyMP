@@ -595,3 +595,19 @@ def test_sync_recipes_after_apply_unsloth_trl_and_skip_hand_edited(demo: Path) -
     )
     assert "recipes/unsloth_trl.yaml" in skipped_hand
     assert unsloth_path.read_text(encoding="utf-8") == hand_text
+
+
+def test_runtime_plan_options_propagates_training_backend(demo: Path) -> None:
+    """_runtime_plan_options 应将首步 backend 透传给 runtime_plan.PlanOptions。"""
+    from ftflow.agent import _tools_extensions
+
+    root = demo.parent.parent
+    spec_path = demo / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "unsloth_trl"
+    spec_data["training"]["steps"][0]["method"] = "lora"
+    spec_data["training"]["steps"][0]["precision"] = "bf16"
+    spec_path.write_text(yaml.safe_dump(spec_data, allow_unicode=True), encoding="utf-8")
+
+    opts = _tools_extensions._runtime_plan_options(root, "demo")
+    assert opts.training_backend == "unsloth_trl"

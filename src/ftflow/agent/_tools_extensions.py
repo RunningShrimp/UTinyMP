@@ -573,6 +573,9 @@ def _runtime_plan_options(root: Path | None, project: str | None) -> runtime_pla
         preferred_engine=rt.engine,
         image=rt.image,
         gpu=rt.gpu,
+        training_backend=project_spec.training.steps[0].backend
+        if project_spec.training.steps
+        else None,
     )
 
 

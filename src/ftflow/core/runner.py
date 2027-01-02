@@ -110,6 +110,7 @@ from ftflow.core._runner_runtime import (
 )
 from ftflow.core._runner_runtime import _container as _container
 from ftflow.core._runner_runtime import _engine as _engine
+from ftflow.core._runner_runtime import _engine_for_project as _engine_for_project
 from ftflow.core._runner_runtime import _eval_python as _eval_python
 from ftflow.core._runner_runtime import _exp_number as _exp_number
 from ftflow.core._runner_runtime import _latest_checkpoint as _latest_checkpoint
@@ -247,7 +248,7 @@ def _effective_method(project_dir: Path, override: str | None) -> str | None:
     引擎读的是配方副本，不是 Spec——手改过配方时，Spec 里的方式已经不准了，
     拿它去预检会误拦（Spec 说 qlora、配方里已改成 lora）。
     """
-    adapter = _engine()
+    adapter = _engine_for_project(project_dir)
     if override:
         finetuning_type, quantization_bit = generator.recipe_method(override)
         recipe: dict[str, Any] = {"finetuning_type": finetuning_type}

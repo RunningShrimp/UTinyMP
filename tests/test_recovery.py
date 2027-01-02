@@ -1779,3 +1779,47 @@ def test_patch_recipes_unsloth_trl_and_rollback(
         )
     assert unsloth_recipe.read_text(encoding="utf-8") == patched_snapshot
     assert train_recipe.read_text(encoding="utf-8") == patched_snapshot
+
+
+def test_patch_recipes_rejects_symlinked_recipes_dir(tmp_path: Path) -> None:
+    """recipes/ 或 run_dir/recipe.yaml 经软链越界时 fail-closed（EXIT_CONFIG），不改外部文件。"""
+    import shutil
+
+    from ftflow.core.errors import EXIT_CONFIG
+
+    _root, project = prepare(tmp_path)
+    outside_dir = tmp_path / "outside_recipes"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "llamafactory_sft.yaml"
+    sentinel = "per_device_train_batch_size: 4\ngradient_accumulation_steps: 4\n"
+    outside_file.write_text(sentinel, encoding="utf-8")
+
+    recipes_dir = project / "recipes"
+    if recipes_dir.exists():
+        shutil.rmtree(recipes_dir)
+    recipes_dir.symlink_to(outside_dir)
+
+    with pytest.raises(FtwError) as exc_info:
+        recovery._patch_recipes(
+            project,
+            None,
+            {"per_device_train_batch_size": 1, "gradient_accumulation_steps": 16},
+        )
+    assert exc_info.value.code == EXIT_CONFIG
+    assert outside_file.read_text(encoding="utf-8") == sentinel
+
+    recipes_dir.unlink()
+    recipes_dir.mkdir()
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    run_recipe = run_dir / "recipe.yaml"
+    run_recipe.unlink(missing_ok=True)
+    run_recipe.symlink_to(outside_file)
+    with pytest.raises(FtwError) as run_exc:
+        recovery._patch_recipes(
+            project,
+            run_dir,
+            {"per_device_train_batch_size": 1, "gradient_accumulation_steps": 16},
+        )
+    assert run_exc.value.code == EXIT_CONFIG
+    assert outside_file.read_text(encoding="utf-8") == sentinel

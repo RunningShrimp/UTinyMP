@@ -1247,6 +1247,9 @@ def test_dispatch_unsloth_trl_backend_env_and_engine_record(
 ) -> None:
     import json
 
+    import yaml
+
+    from ftflow.adapters import unsloth_trl
     from ftflow.core import runner, runtime_plan
     from ftflow.deploy import _remote_venv
 
@@ -1256,6 +1259,12 @@ def test_dispatch_unsloth_trl_backend_env_and_engine_record(
             "backend: llamafactory", "backend: unsloth_trl"
         ),
         encoding="utf-8",
+    )
+    proj_payload = yaml.safe_load(proj_yaml.read_text(encoding="utf-8"))
+    recipe_path = project / "recipes" / "unsloth_trl.yaml"
+    recipe_path.parent.mkdir(parents=True, exist_ok=True)
+    recipe_path.write_text(
+        unsloth_trl.render_standalone_recipe(proj_payload), encoding="utf-8"
     )
     opts = dispatch.plan_options_for_project(project)
     assert opts.training_backend == "unsloth_trl"

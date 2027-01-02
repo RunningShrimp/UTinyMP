@@ -162,7 +162,10 @@ export function AppActiveView(props: AppActiveViewProps) {
             onOpenTargets={() => onNavigate("targets")}
           />
         ) : null}
-        <LabErrorBoundary resetKey={view} message="模块加载失败，请重试">
+        <LabErrorBoundary
+          resetKey={`${view}:${selected ?? ""}:${isSimple ? "s" : "d"}`}
+          message="模块加载失败，请重试"
+        >
           <Suspense fallback={LAZY_FALLBACK}>
             {isSimple ? (
               <SimpleWorkspaceView
@@ -213,7 +216,7 @@ export function AppActiveView(props: AppActiveViewProps) {
       return renderWorkspaceView();
     case "playground":
       return summary && workspaceProps ? (
-        <LabErrorBoundary resetKey={view} message="模块加载失败，请重试">
+        <LabErrorBoundary resetKey={`${view}:${selected ?? ""}`} message="模块加载失败，请重试">
           <Suspense fallback={LAZY_FALLBACK}>
             <PlaygroundView
               summary={summary}
