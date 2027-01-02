@@ -4924,7 +4924,7 @@ def test_unsloth_trl_managed_venv_pins_probe_bootstrap_and_fail_closed(
         assert "$HOME/.ftflow/venv-unsloth_trl.staging.$$" in boot_cmd
         assert "$HOME/.ftflow/venv-unsloth_trl.backup.$$" in boot_cmd
         assert "trl==1.20.0" in boot_cmd
-        assert "unsloth==2026.12.1" in boot_cmd
+        assert "unsloth==2026.12.18" in boot_cmd
         if reuse_torch:
             assert "--system-site-packages" in boot_cmd
             assert "torch==2.6.0" not in boot_cmd

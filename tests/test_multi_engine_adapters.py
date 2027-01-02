@@ -155,8 +155,7 @@ def test_unsloth_trl_recipes_argv_and_metrics(
     assert unsloth_trl.train_argv(tmp_path, recipe_file) == [
         str(fake_py),
         "-m",
-        "trl",
-        "grpo",
+        "trl.scripts.grpo",
         "--config",
         str(recipe_file),
     ]

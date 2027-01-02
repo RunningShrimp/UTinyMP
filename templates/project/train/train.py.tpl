@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import shutil
 import subprocess
@@ -57,6 +58,43 @@ def engine_available(binary: str) -> bool:
     return shutil.which(binary) is not None
 
 
+def _extract_model_name_or_path(recipe: Path) -> str | None:
+    """从 YAML 配方提取 model_name_or_path（纯标准库，仅解析顶层键值）。"""
+    try:
+        text = recipe.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not stripped.startswith("model_name_or_path:"):
+            continue
+        raw = stripped.split(":", 1)[1].strip()
+        if not raw:
+            return None
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
+            raw = raw[1:-1].strip()
+        return raw or None
+    return None
+
+
+def _maybe_resolve_modelscope_model(recipe: Path) -> str | None:
+    """ModelScope 模式下将模型 ID 预下载到本地快照路径（仅 python 引擎）。"""
+    if os.environ.get("USE_MODELSCOPE_HUB") != "1" or ENGINE_BIN != "python":
+        return None
+    model_id = _extract_model_name_or_path(recipe)
+    if not model_id or "/" not in model_id or Path(model_id).exists():
+        return None
+    try:
+        snapshot_download = importlib.import_module("modelscope").snapshot_download
+        resolved = snapshot_download(model_id)
+    except Exception as exc:  # noqa: BLE001 - 回退让下游引擎自行处理下载
+        print(f"[train] modelscope 预下载跳过（{model_id}）：{exc}", file=sys.stderr)
+        return None
+    return str(resolved).strip() or None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=f"按配方启动 {ENGINE_LABEL} 训练")
     parser.add_argument("--recipe", default=DEFAULT_RECIPE, help="配方路径（相对工程根）")
@@ -86,6 +124,9 @@ def main() -> int:
             file=sys.stderr,
         )
         return EXIT_ENGINE
+    ms_model = _maybe_resolve_modelscope_model(recipe)
+    if ms_model:
+        argv.extend(["--model_name_or_path", ms_model])
 
     # 不接管 stdout/stderr：引擎日志原样转发到调用方，退出码原样传回。
     return subprocess.run(argv, cwd=ROOT, check=False).returncode

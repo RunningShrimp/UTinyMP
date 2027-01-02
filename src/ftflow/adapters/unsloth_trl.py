@@ -31,7 +31,7 @@ TRL_PACKAGE = "trl"
 QAT_PACKAGE = "torchao"
 ENGINE_PACKAGE = TRL_PACKAGE
 ENGINE_VERSION = "1.20.0"
-UNSLOTH_VERSION = "2026.12.1"
+UNSLOTH_VERSION = "2026.12.18"
 ENGINE_LABEL = "Unsloth + TRL"
 TRAIN_ENV_VARS: tuple[str, ...] = (ENV_BINARY, "UNSLOTH_PYTHON_BIN")
 TRAIN_REQUIREMENTS: tuple[str, ...] = (
@@ -39,7 +39,7 @@ TRAIN_REQUIREMENTS: tuple[str, ...] = (
     f'{QLORA_PACKAGE}=={UNSLOTH_VERSION}; sys_platform == "linux"',
     "torch==2.15.0",
     "transformers==5.6.0",
-    "peft==0.18.1",
+    "peft==0.22.0",
     'bitsandbytes==0.51.0; sys_platform == "linux"',
 )
 
@@ -304,21 +304,21 @@ def standalone_train_spec(
         engine_version=ENGINE_VERSION,
         binary=BINARY,
         env_vars=TRAIN_ENV_VARS,
-        train_subcmd=("-m", TRL_PACKAGE, task, "--config"),
+        train_subcmd=("-m", f"{TRL_PACKAGE}.scripts.{task}", "--config"),
         recipe_relpath=RECIPE_PATH,
         train_requirements=TRAIN_REQUIREMENTS,
         engine_label=ENGINE_LABEL,
     )
 
 
-def _recipe_task(target: Path) -> str:
+def _recipe_task_or_none(target: Path) -> str | None:
     if target.is_symlink():
         raise FtwError(f"训练配方不得为符号链接：{target}", code=EXIT_CONFIG)
     try:
         with target.open("rb") as handle:
             raw_bytes = handle.read(MAX_RECIPE_BYTES + 1)
     except OSError:
-        return "sft"
+        return None
     if len(raw_bytes) > MAX_RECIPE_BYTES:
         raise FtwError(
             f"训练配方超过大小上限（{MAX_RECIPE_BYTES} 字节）：{target}",
@@ -327,22 +327,139 @@ def _recipe_task(target: Path) -> str:
     try:
         raw = yaml.safe_load(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, yaml.YAMLError):
-        return "sft"
+        return None
     task = raw.get("task") if isinstance(raw, dict) else None
     if isinstance(task, str) and task in _ALLOWED_TRL_TASKS:
         return task
-    return "sft"
+    return None
+
+
+def _recipe_task(target: Path) -> str:
+    return _recipe_task_or_none(target) or "sft"
+
+
+def _latest_processed_dataset_dir(project_dir: Path) -> str:
+    processed = project_dir / "datasets" / "processed"
+    if processed.is_symlink() or not processed.is_dir():
+        return "datasets/validated"
+    candidates: list[tuple[tuple[int, int | str], str]] = []
+    for entry in processed.glob("v*"):
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if not (entry / "train.jsonl").is_file():
+            continue
+        suffix = entry.name[1:]
+        sort_key: tuple[int, int | str] = (1, int(suffix)) if suffix.isdigit() else (0, entry.name)
+        candidates.append((sort_key, f"datasets/processed/{entry.name}"))
+    if not candidates:
+        return "datasets/validated"
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1][1]
+
+
+def _normalize_target_modules(raw: Any) -> Any:
+    if raw == "all_linear":
+        return "all-linear"
+    if isinstance(raw, list):
+        return list(raw)
+    return raw
+
+
+def _apply_trl_lora(out: dict[str, Any], recipe: dict[str, Any], *, method: str) -> None:
+    if method not in {"lora", "qlora"}:
+        return
+    raw_lora = recipe.get("lora")
+    lora: dict[str, Any] = raw_lora if isinstance(raw_lora, dict) else {}
+    out["use_peft"] = True
+    out["lora_r"] = int(lora.get("rank", 16))
+    out["lora_alpha"] = int(lora.get("alpha", 32))
+    target_modules = lora.get("target_modules")
+    if target_modules is not None:
+        out["lora_target_modules"] = _normalize_target_modules(target_modules)
+
+
+def _apply_trl_hyperparameters(out: dict[str, Any], recipe: dict[str, Any], task: str) -> None:
+    raw_hyper = recipe.get("hyperparameters")
+    hyper: dict[str, Any] = raw_hyper if isinstance(raw_hyper, dict) else {}
+    if "batch_size" in hyper and hyper["batch_size"] is not None:
+        out["per_device_train_batch_size"] = hyper["batch_size"]
+    if "grad_accum" in hyper and hyper["grad_accum"] is not None:
+        out["gradient_accumulation_steps"] = hyper["grad_accum"]
+    if "lr" in hyper and hyper["lr"] is not None:
+        out["learning_rate"] = float(hyper["lr"])
+    if "epochs" in hyper and hyper["epochs"] is not None:
+        out["num_train_epochs"] = hyper["epochs"]
+    max_steps = hyper.get("max_steps")
+    if isinstance(max_steps, int) and not isinstance(max_steps, bool) and max_steps > 0:
+        out["max_steps"] = max_steps
+    if task == "sft" and "cutoff_len" in hyper and hyper["cutoff_len"] is not None:
+        out["max_length"] = hyper["cutoff_len"]
+    out["logging_steps"] = 1
+    tracking = recipe.get("tracking")
+    provider = tracking.get("provider") if isinstance(tracking, dict) else None
+    out["report_to"] = str(provider) if provider not in (None, "", "none") else "none"
+
+
+def _apply_trl_task_fields(out: dict[str, Any], recipe: dict[str, Any], task: str) -> None:
+    if task == "dpo":
+        keys: tuple[str, ...] = ("loss_type", "beta")
+    elif task == "grpo":
+        keys = ("loss_type", "beta", "num_generations", "max_completion_length")
+    else:
+        return
+    for key in keys:
+        if key in recipe and recipe[key] is not None:
+            out[key] = recipe[key]
+
+
+def prepare_run_recipe(
+    recipe: dict[str, Any],
+    *,
+    project_dir: Path,
+    run_dir: Path | None = None,
+) -> dict[str, Any]:
+    """将结构化 recipes/unsloth_trl.yaml 编译为 trl.scripts.<task> 兼容的扁平 dict。"""
+    del run_dir
+    task = str(recipe.get("task") or "sft").strip().lower()
+    explicit_ds = str(recipe.get("dataset_name") or "").strip()
+    dataset_name = explicit_ds or _latest_processed_dataset_dir(project_dir)
+    if "finetuning_type" in recipe:
+        if recipe["finetuning_type"] == "full":
+            effective_method = "full"
+        elif recipe.get("quantization_bit") is not None:
+            effective_method = "qlora"
+        else:
+            effective_method = "lora"
+        load_in_4bit = effective_method == "qlora"
+    else:
+        effective_method = str(recipe.get("method") or "").strip().lower()
+        load_in_4bit = bool(recipe.get("load_in_4bit", False))
+    out: dict[str, Any] = {
+        "model_name_or_path": recipe["model_name_or_path"],
+        "dataset_name": dataset_name,
+        "output_dir": recipe["output_dir"],
+        "load_in_4bit": load_in_4bit,
+        "bf16": bool(recipe.get("bf16", False)),
+        "fp16": bool(recipe.get("fp16", False)),
+    }
+    _apply_trl_lora(out, recipe, method=effective_method)
+    _apply_trl_hyperparameters(out, recipe, task)
+    _apply_trl_task_fields(out, recipe, task)
+    return out
 
 
 def train_argv(project_dir: Path, recipe: Path | None = None) -> list[str]:
-    """返回固定 TRL CLI argv（无 shell=True）：`python -m trl <task> --config <recipe>`。"""
+    """返回固定 TRL CLI argv（无 shell=True）：`python -m trl.scripts.<task> --config <recipe>`。"""
     target = recipe if recipe is not None else recipe_path(project_dir)
     if target.is_symlink():
         raise FtwError(f"训练配方不得为符号链接：{target}", code=EXIT_CONFIG)
     if not target.is_file():
         relative = target.name if recipe is not None else RECIPE_PATH
         raise FtwError(f"缺少训练配方：{relative}", hint="先 ftflow regenerate")
-    return [binary(), "-m", TRL_PACKAGE, _recipe_task(target), "--config", str(target)]
+    task = _recipe_task_or_none(target)
+    if task is None:
+        task = _recipe_task(recipe_path(project_dir))
+    return [binary(), "-m", f"{TRL_PACKAGE}.scripts.{task}", "--config", str(target)]
 
 
 def render_recipe(options: RecipeOptions) -> dict[str, Any]:

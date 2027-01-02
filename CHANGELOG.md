@@ -5,7 +5,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); eve
 
 ## [Unreleased] — `0.1.0（未打 tag）`
 
-### Wave 24 — 多引擎配方统一解析、远端导出/试聊分引擎 venv 与 Web 懒加载错误边界（2026-12-30）
+### Wave 25-GPU — M5 `unsloth_trl` 真机 GPU 修复、CompShare RTX 3080 Ti LoRA/QLoRA 闭环与测试基线（2026-12-30）
+
+- **依赖钉死与 CLI/配方编译修复**：
+  - `src/ftflow/adapters/unsloth_trl.py`（`834` 行）与 `src/ftflow/deploy/_remote_venv.py`（`627` 行）：仅对 `unsloth_trl` 升级 `unsloth==2026.12.18`（修复 `unsloth==2026.12.1` PyPI `ResolutionImpossible`）与 `peft==0.22.0`（修复 `peft==0.18.1` 与 `torchao==0.18.0` 的 `LinearActivationQuantizedTensor` `ImportError`；`llamafactory.py` 与 `mlx.py` 维持 `peft==0.18.1`，因 `llamafactory==0.9.5` 钉死 `peft<=0.18.1,>=0.18.0`）。
+  - `src/ftflow/adapters/unsloth_trl.py`：入口改为 `-m trl.scripts.<task> --config`（TRL `1.20.0` 无 `trl.__main__`）；新增 `_recipe_task_or_none` 回退与 `prepare_run_recipe` 将结构化 `recipes/unsloth_trl.yaml` 编译为扁平 `TrlParser` 字典（`all_linear`→`all-linear`，按数值排序键 `(1, int(suffix))` 优先于非数值 `(0, entry.name)` 自动选取含 `train.jsonl` 的最新 `datasets/processed/v*`，尊重 `--method` 的 `finetuning_type`/`quantization_bit` 覆盖，剥离非 TRL 元数据键）。
+  - `src/ftflow/core/_runner_runtime.py`（`694` 行）与 `src/ftflow/core/runner.py`（`704` 行）：新增 `_engine_for_project(project_dir)`（`core/` 零引擎字面量），接入 `write_run_recipe`（可调用时触发 `adapter.prepare_run_recipe`）、`_train_argv` 与 `_effective_method`。
+  - `templates/project/train/train.py.tpl`（`136` 行，纯标准库，符合 G1–G6）：新增 `_extract_model_name_or_path` 与 `_maybe_resolve_modelscope_model`，在 `USE_MODELSCOPE_HUB == "1"` 且 `ENGINE_BIN == "python"` 且 `not args.dry_run` 时惰性调用 `importlib.import_module("modelscope").snapshot_download` 并追加 `--model_name_or_path <local_path>`。
+  - **安全与 UI 加固**：`src/ftflow/supervisor/recovery.py`（`933` 行）在 `_patch_recipes` 对工程配方与 `run_dir / "recipe.yaml"` 补齐 `paths.assert_no_symlink_chain`；`src/ftflow/agent/_tools_extensions.py`（`610` 行）在 `_runtime_plan_options` 透传 `training_backend`；`web/src/app/AppActiveView.tsx`（`303` 行）将 `selected`（工作区另含 `isSimple`）纳入 `workspace`/`playground` 的 `LabErrorBoundary` `resetKey`。
+  - **测试同步**：更新 `tests/test_multi_engine_standalone.py`（`589` 行）、`tests/test_multi_engine_adapters.py`（`-m trl.scripts.grpo`）、`tests/test_remote.py`（`UNSLOTH_TRL_MANAGED_VENV_PACKAGES` 对等断言）、`tests/test_recovery.py`、`tests/test_agent_data_tools.py`、`tests/test_dispatch.py`（生成 `recipes/unsloth_trl.yaml` 夹具）与 `web/src/app/app.test.tsx`。
+- **CompShare RTX 3080 Ti 真机验证证据（2026-12-30，`cn-wlcb-01`，`compshareImage-1fc6svimuctd`，驱动 `595.80`；测后临时实例均已删除）**：
+  - **Round 1 诊断**（`uhost-1zizpu8w5bpp`，已删）：验证主机指纹钉死（退 `18` → `--accept-new-host-key`）、agent 部署、清华源 + SSH keepalive 冷启 `/root/.ftflow/venv-unsloth_trl`、`managed_venv_pythons.unsloth_trl` 持久化、`TrlParser` 扁平 YAML、ModelScope 拉取、`datasets/processed/v001`（`14/1/1`）、`290/290` 权重加载（`peak 2184 MiB`），并定位 `peft==0.18.1` 与 `torchao==0.18.0` `ImportError`。
+  - **SSH 脚本探测**（`uhost-1zj16ytpc21c`、`uhost-1zj1a8lczz8o`，均已删）：定位 `compshare --json instance ssh --print` 需全局 `--show-sensitive` 与 `--no-wait`。
+  - **Round 2 PASS**（`uhost-1zj1u9ons4om`，已停止并永久删除；收尾列表仅保留既有 `uhost-1zgwhus19t0j` `Stopped`）：
+    - 托管 venv 版本：`torch 2.16.0+cu132`、`cuda 13.2`、`unsloth 2026.12.18`、`trl 1.20.0`、`transformers 5.6.0`、`peft 0.22.0`、`bitsandbytes 0.51.0`、`modelscope 1.40.2`、`torchao 0.18.0`；未钉指纹 `exit=18`，钉指纹部署 `ok=true`（`unit=nohup`），`managed_venv_pythons.unsloth_trl=/root/.ftflow/venv-unsloth_trl/bin/python`。
+    - **`exp-002`（SFT LoRA，`max_steps=4`，`Qwen/Qwen2.5-0.5B-Instruct`，冷启 `venv-unsloth_trl`）**：`exit_code=0`，`duration_s=131.153`，`nvidia-smi` `peak_mib=2534`，回收 7 个 adapter 文件（含 `adapter_model.safetensors` `35,237,104` B、`adapter_config.json` `1,266` B）。
+    - **`exp-003`（SFT QLoRA 4-bit，`--method qlora`，`load_in_4bit: true`，热复用 `venv-unsloth_trl`）**：`exit_code=0`，`duration_s=31.395`，`nvidia-smi` `peak_mib=1322`，回收 7 个 adapter 文件（含 `adapter_model.safetensors` `17,640,808` B、`adapter_config.json` `1,266` B）。
+    - **已知记录局限**：临时报告脚本按工程目录而非工作区根目录解析 `summary.log_path`，导致 `m5_compshare_3080ti_unsloth_trl_pass_report.json` 中 `metric_rows`/`log_tail` 为空，未记录 loss 数值。
+  - **仍待真机验证**：CUDA `unsloth_trl` DAPO/FP8/NVFP4/QAT、Apple Silicon `mlx-lm`/`mlx-vlm` `--dequantize` fuse、`llama-imatrix` 与 `mmproj` 双文件 GGUF。
+- **CI 基线（`local_ci.sh host` + `test_dispatch.py` 复跑）**：pytest `135` 文件 `2835 passed, 0 failed, 1 skipped`（三片 `691+1086+1058`；`test_dispatch.py` 修复夹具后 `48 passed`；容器测试 `tests/test_container.py:91` 需 `FTFLOW_CONTAINER=1`）；Vitest `23` 文件 `173 passed`；主包 `310.91 kB`（35 分包均 `<500 kB`，0 告警），编译 CSS SHA-256 `08ff1e077299609fa80f82ffcbc2ce6c5574f7a22ad79026d72460c86386f2ab`；`check_hygiene.test.mjs` `6 passed`；Rust `ftflow-desktop-core` `18 passed`；`ruff`、`mypy`（167 文件）、`scripts/fitness_check.sh`、`uv build` 全部退出码 `0`。
+
+### Wave 24 — 多引擎配方统一解析、远端导出/试聊分引擎 venv 与 Web 懒加载错误边界（`cd7c20a`，merge `d38add2`，2026-12-30）
 
 - **Web 懒加载错误边界与回退复用**：新增全局与懒路由/弹窗 `LabErrorBoundary`（支持自定义提示、手动重试与 `resetKey` 自动复位）并单点复用 `LAZY_FALLBACK`，收口 Wave 23 Reviewer 2 全部 2 项 Minor。
 - **远端导出/试聊分引擎 venv 与校验收口**：`src/ftflow/core/runtime_plan.py`、`src/ftflow/deploy/_remote_venv.py`、`src/ftflow/deploy/remote_export.py` 与 `src/ftflow/deploy/remote_playground.py` 打通分引擎 `managed_venv_pythons` 解析、已有默认 venv 场景的系统 CUDA torch 复用透传及 `record_managed_venv_python` 引擎校验，收口 Wave 23 Reviewer 1 全部 3 项 Minor。

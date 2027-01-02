@@ -26,6 +26,14 @@ def _engine() -> Any:
     return ports.get_engine_adapter()
 
 
+def _engine_for_project(project_dir: Path) -> Any:
+    """按 project.yaml 首步 backend 选择引擎适配器；未声明时回退默认 _engine()。"""
+    backend = ports.project_backend_from_yaml(project_dir)
+    if not backend:
+        return _engine()
+    return ports.get_engine_adapter(backend)
+
+
 def _container() -> Any:
     return ports.get_container_runtime()
 
@@ -612,7 +620,7 @@ def write_run_recipe(
     副本里还落两件事：模型 id 解析成本地快照、--method 覆盖微调方式。
     """
     opts = options or RunOptions()
-    adapter = _engine()
+    adapter = _engine_for_project(project_dir)
     source = adapter.recipe_path(project_dir)
     if not source.is_file():
         raise FtwError(f"缺少训练配方：{adapter.RECIPE_PATH}", hint="先 ftflow regenerate")
@@ -625,6 +633,9 @@ def write_run_recipe(
         _apply_model_snapshot(project_dir, recipe, in_container=in_container)
     if opts.method:
         _apply_method(recipe, opts.method)
+    prepare_fn = getattr(adapter, "prepare_run_recipe", None)
+    if callable(prepare_fn):
+        recipe = prepare_fn(recipe, project_dir=project_dir, run_dir=run_dir)
     target = run_dir / "recipe.yaml"
     target.write_text(yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False), encoding="utf-8")
     return target
@@ -655,7 +666,7 @@ def _train_argv(
             settings.gpu,
             options=container_options(project_dir, settings, opts.job_id, engine=engine),
         )
-    return _engine().train_argv(project_dir, recipe)
+    return _engine_for_project(project_dir).train_argv(project_dir, recipe)
 
 
 def _step_number(name: str) -> int | None:

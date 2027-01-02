@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from ftflow.adapters import llamafactory, mlx, unsloth_trl
@@ -114,8 +115,9 @@ def test_unsloth_trl_sft_grpo_and_multistep_standalone(tmp_path: Path) -> None:
     sft_lock = yaml.safe_load((sft_dir / "ftflow.lock").read_text(encoding="utf-8"))
     assert sft_lock["engine"] == {"name": "unsloth_trl", "version": "1.20.0", "package": "trl"}
     assert "trl==1.20.0" in _train_segment_lines(sft_dir)
-    assert 'unsloth==2026.12.1; sys_platform == "linux"' in _train_segment_lines(sft_dir)
-    assert " -m trl sft --config train/recipe.yaml" in _run_train_dry_run(sft_dir)
+    assert "peft==0.22.0" in _train_segment_lines(sft_dir)
+    assert 'unsloth==2026.12.18; sys_platform == "linux"' in _train_segment_lines(sft_dir)
+    assert " -m trl.scripts.sft --config train/recipe.yaml" in _run_train_dry_run(sft_dir)
 
     grpo_dir = _make_project(
         tmp_path,
@@ -133,7 +135,7 @@ def test_unsloth_trl_sft_grpo_and_multistep_standalone(tmp_path: Path) -> None:
     grpo_recipe = yaml.safe_load((grpo_dir / "recipes" / "unsloth_trl.yaml").read_text("utf-8"))
     assert grpo_recipe["loss_type"] == "dapo"
     assert grpo_recipe["fp16"] is True
-    assert " -m trl grpo --config train/recipe.yaml" in _run_train_dry_run(grpo_dir)
+    assert " -m trl.scripts.grpo --config train/recipe.yaml" in _run_train_dry_run(grpo_dir)
 
     multi_dir = _make_project(
         tmp_path,
@@ -146,7 +148,7 @@ def test_unsloth_trl_sft_grpo_and_multistep_standalone(tmp_path: Path) -> None:
     _assert_g1_g6_pass(multi_dir)
     pipeline = yaml.safe_load((multi_dir / "recipes" / "pipeline_steps.yaml").read_text("utf-8"))
     assert [step["task"] for step in pipeline["steps"]] == ["sft", "grpo"]
-    assert " -m trl sft --config train/recipe.yaml" in _run_train_dry_run(multi_dir)
+    assert " -m trl.scripts.sft --config train/recipe.yaml" in _run_train_dry_run(multi_dir)
 
 
 def test_mlx_text_and_vision_standalone(tmp_path: Path) -> None:
@@ -211,7 +213,7 @@ def test_adapter_version_status_and_install_alignment(monkeypatch: Any) -> None:
 
     assert unsloth_trl.version_status("unsloth_trl", "1.20.0")[0] == "ok"
     assert unsloth_trl.version_status("unsloth_trl", "1.19.0")[0] == "mismatch"
-    assert "trl==1.20.0 unsloth==2026.12.1" in unsloth_trl.install_command("1.20.0")
+    assert "trl==1.20.0 unsloth==2026.12.18" in unsloth_trl.install_command("1.20.0")
     assert mlx.version_status("mlx", "0.33.0")[0] == "ok"
     assert mlx.version_status("mlx", "0.32.0")[0] == "mismatch"
     assert "mlx==0.33.0 mlx-lm==0.32.2" in mlx.install_command("0.33.0")
@@ -359,3 +361,229 @@ def test_verify_hardening_negative_cases(tmp_path: Path, monkeypatch: Any) -> No
 
     monkeypatch.setattr(mlx, "RECIPE_PATH", "../evil.yaml")
     assert verify._active_recipe_relpath(project_dir) == verify.RECIPE_PATH
+
+
+def test_unsloth_trl_prepare_run_recipe_and_runner_dispatch(tmp_path: Path) -> None:
+    """prepare_run_recipe 输出扁平 dict，runner 自动选 unsloth_trl 配方与 scripts 入口。"""
+    from ftflow.core import runner
+
+    proj_dir = _make_project(
+        tmp_path, "trl-prep", steps=[{"task": "sft", "method": "qlora", "backend": "unsloth_trl"}]
+    )
+    # 无 processed 目录时回退 datasets/validated
+    base_recipe = {
+        "backend": "unsloth_trl",
+        "model_name_or_path": "Qwen/Qwen2.5-0.5B-Instruct",
+        "task": "sft",
+        "method": "qlora",
+        "modality": "text",
+        "quant_scheme": "nf4",
+        "load_in_4bit": True,
+        "bf16": True,
+        "fp16": False,
+        "qat_enabled": False,
+        "qat_backend": "torchao",
+        "lora": {"rank": 8, "alpha": 16, "target_modules": "all_linear"},
+        "hyperparameters": {
+            "batch_size": 2,
+            "grad_accum": 4,
+            "lr": "2e-4",
+            "epochs": 1,
+            "max_steps": 5,
+            "cutoff_len": 512,
+        },
+        "tracking": {"provider": "swanlab"},
+        "precision_note": "drop-me",
+        "fp8_rollout": False,
+        "grader_path": "g.py",
+    }
+    fallback_out = unsloth_trl.prepare_run_recipe(
+        {**base_recipe, "output_dir": "artifacts/adapters/exp-001"}, project_dir=proj_dir
+    )
+    assert fallback_out["dataset_name"] == "datasets/validated"
+    assert fallback_out["lora_target_modules"] == "all-linear"
+    assert fallback_out["use_peft"] is True
+    assert fallback_out["lora_r"] == 8
+    assert fallback_out["lora_alpha"] == 16
+    assert fallback_out["load_in_4bit"] is True
+    assert fallback_out["per_device_train_batch_size"] == 2
+    assert fallback_out["gradient_accumulation_steps"] == 4
+    assert fallback_out["learning_rate"] == pytest.approx(2e-4)
+    assert fallback_out["num_train_epochs"] == 1
+    assert fallback_out["max_steps"] == 5
+    assert fallback_out["max_length"] == 512
+    assert fallback_out["logging_steps"] == 1
+    assert fallback_out["report_to"] == "swanlab"
+    for stripped_key in (
+        "backend",
+        "task",
+        "method",
+        "modality",
+        "quant_scheme",
+        "qat_enabled",
+        "qat_backend",
+        "lora",
+        "hyperparameters",
+        "tracking",
+        "fp8_rollout",
+        "precision_note",
+        "grader_path",
+    ):
+        assert stripped_key not in fallback_out
+
+    # 多个 processed 版本选择数值最大且含 train.jsonl 的版本
+    for ver, with_train in (("v001", True), ("v002", True), ("v10", True), ("v99", False)):
+        d = proj_dir / "datasets" / "processed" / ver
+        d.mkdir(parents=True)
+        if with_train:
+            (d / "train.jsonl").write_text("{}\n", encoding="utf-8")
+    run_dir = proj_dir / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True)
+    written = runner.write_run_recipe(proj_dir, run_dir, runner.RunOptions(remote=True))
+    parsed = yaml.safe_load(written.read_text(encoding="utf-8"))
+    assert parsed["dataset_name"] == "datasets/processed/v10"
+    assert parsed["output_dir"] == "artifacts/adapters/exp-001"
+    assert "backend" not in parsed
+    assert "task" not in parsed
+
+    # DPO 与 GRPO 任务字段透传，且无 task 的 run recipe 仍回退工程配方识别脚本入口
+    dpo_out = unsloth_trl.prepare_run_recipe(
+        {
+            **base_recipe,
+            "task": "dpo",
+            "output_dir": "out",
+            "loss_type": "sigmoid",
+            "beta": 0.1,
+            "tracking": {"provider": "none"},
+        },
+        project_dir=proj_dir,
+    )
+    assert dpo_out["loss_type"] == "sigmoid"
+    assert dpo_out["beta"] == 0.1
+    assert "max_length" not in dpo_out
+    assert dpo_out["report_to"] == "none"
+
+    grpo_proj = _make_project(
+        tmp_path,
+        "trl-grpo-argv",
+        steps=[
+            {
+                "task": "grpo",
+                "method": "qlora",
+                "backend": "unsloth_trl",
+                "grpo": {"loss_type": "dapo", "num_generations": 8},
+            }
+        ],
+    )
+    grpo_run = grpo_proj / "experiments" / "exp-002"
+    grpo_run.mkdir(parents=True)
+    grpo_recipe_file = runner.write_run_recipe(grpo_proj, grpo_run, runner.RunOptions(remote=True))
+    grpo_parsed = yaml.safe_load(grpo_recipe_file.read_text(encoding="utf-8"))
+    assert grpo_parsed["loss_type"] == "dapo"
+    assert grpo_parsed["num_generations"] == 8
+    argv = unsloth_trl.train_argv(grpo_proj, grpo_recipe_file)
+    assert argv[1:5] == ["-m", "trl.scripts.grpo", "--config", str(grpo_recipe_file)]
+
+
+def test_generated_train_py_modelscope_override_and_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """train.py --dry-run 不触发预下载；实跑在 USE_MODELSCOPE_HUB=1 时追加本地快照路径。"""
+    import importlib.util
+    import subprocess
+    import sys
+    import types
+
+    proj_dir = _make_project(
+        tmp_path, "trl-ms", steps=[{"task": "sft", "method": "qlora", "backend": "unsloth_trl"}]
+    )
+    train_py = proj_dir / "train" / "train.py"
+    recipe_file = proj_dir / "train" / "recipe.yaml"
+    recipe_file.write_text(
+        "model_name_or_path: Qwen/Qwen2.5-0.5B-Instruct\ndataset_name: datasets/validated\n",
+        encoding="utf-8",
+    )
+    spec = importlib.util.spec_from_file_location("gen_train_ms", train_py)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    local_snap = str(tmp_path / "cached-qwen")
+    dl_calls: list[str] = []
+    fake_ms = types.ModuleType("modelscope")
+
+    def fake_download(model_id: str) -> str:
+        dl_calls.append(model_id)
+        return local_snap
+
+    fake_ms.snapshot_download = fake_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modelscope", fake_ms)
+    monkeypatch.setenv("USE_MODELSCOPE_HUB", "1")
+    monkeypatch.setattr(mod, "engine_available", lambda _b: True)
+
+    seen_argv: list[list[str]] = []
+
+    def fake_run(argv: list[str], cwd: Path, check: bool = False) -> types.SimpleNamespace:
+        seen_argv.append(list(argv))
+        return types.SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["train.py", "--dry-run"])
+    assert mod.main() == 0
+    assert dl_calls == []
+    assert seen_argv == []
+
+    monkeypatch.setattr(sys, "argv", ["train.py"])
+    assert mod.main() == 0
+    assert dl_calls == ["Qwen/Qwen2.5-0.5B-Instruct"]
+    assert seen_argv[0][-2:] == ["--model_name_or_path", local_snap]
+    assert seen_argv[0][1:4] == ["-m", "trl.scripts.sft", "--config"]
+
+
+def test_unsloth_trl_method_overrides_and_dataset_sort_priority(tmp_path: Path) -> None:
+    """_apply_method 覆盖生效，且数字版本 v010 优先级高于 v002 与非数字 vtmp。"""
+    from ftflow.core import runner
+
+    qlora_proj = _make_project(
+        tmp_path, "trl-ov-q", steps=[{"task": "sft", "method": "qlora", "backend": "unsloth_trl"}]
+    )
+    for name in ("v002", "v010", "vtmp"):
+        ds = qlora_proj / "datasets" / "processed" / name
+        ds.mkdir(parents=True)
+        (ds / "train.jsonl").write_text("{}\n", encoding="utf-8")
+    assert unsloth_trl._latest_processed_dataset_dir(qlora_proj) == "datasets/processed/v010"
+
+    run_lora = qlora_proj / "experiments" / "exp-lora"
+    run_lora.mkdir(parents=True)
+    lora_cfg = yaml.safe_load(
+        runner.write_run_recipe(
+            qlora_proj, run_lora, runner.RunOptions(remote=True, method="lora")
+        ).read_text(encoding="utf-8")
+    )
+    assert lora_cfg["load_in_4bit"] is False
+    assert lora_cfg["use_peft"] is True
+
+    run_full = qlora_proj / "experiments" / "exp-full"
+    run_full.mkdir(parents=True)
+    full_cfg = yaml.safe_load(
+        runner.write_run_recipe(
+            qlora_proj, run_full, runner.RunOptions(remote=True, method="full")
+        ).read_text(encoding="utf-8")
+    )
+    assert full_cfg["load_in_4bit"] is False
+    assert "use_peft" not in full_cfg
+
+    lora_proj = _make_project(
+        tmp_path, "trl-ov-l", steps=[{"task": "sft", "method": "lora", "backend": "unsloth_trl"}]
+    )
+    run_qlora = lora_proj / "experiments" / "exp-qlora"
+    run_qlora.mkdir(parents=True)
+    qlora_cfg = yaml.safe_load(
+        runner.write_run_recipe(
+            lora_proj, run_qlora, runner.RunOptions(remote=True, method="qlora")
+        ).read_text(encoding="utf-8")
+    )
+    assert qlora_cfg["load_in_4bit"] is True
+    assert qlora_cfg["use_peft"] is True
+
+
