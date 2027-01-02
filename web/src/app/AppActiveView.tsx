@@ -28,6 +28,41 @@ const PlaygroundView = lazy(() =>
   import("./WorkspaceView").then((m) => ({ default: m.PlaygroundView })),
 );
 
+const VIEW_BY_PARAM: ReadonlyMap<string, ActiveView> = new Map<string, ActiveView>([
+  ["home", "home"],
+  ["workspace", "workspace"],
+  ["playground", "playground"],
+  ["targets", "targets"],
+  ["chat", "chat"],
+  ["doctor", "doctor"],
+  ["settings", "settings"],
+]);
+const SAFE_CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+export type InitialUrlRoute = {
+  view: ActiveView;
+  conversationId: string | null;
+};
+
+/** 解析初始 URL 查询参数：仅允许白名单视图与安全会话 ID，异常值安全回退首页。 */
+export function parseInitialUrlRoute(search?: string): InitialUrlRoute {
+  const raw =
+    search ?? (typeof window !== "undefined" && window.location ? window.location.search : "");
+  if (!raw) return { view: "home", conversationId: null };
+  let params: URLSearchParams;
+  try {
+    params = new URLSearchParams(raw);
+  } catch {
+    return { view: "home", conversationId: null };
+  }
+  const view = VIEW_BY_PARAM.get((params.get("view") ?? "").trim()) ?? "home";
+  if (view !== "chat") return { view, conversationId: null };
+  const rawConv = (params.get("conversation") ?? "").trim();
+  const conversationId =
+    rawConv && !rawConv.includes("..") && SAFE_CONVERSATION_ID_RE.test(rawConv) ? rawConv : null;
+  return { view, conversationId };
+}
+
 export type AppActiveViewProps = {
   view: ActiveView;
   token: string;
@@ -65,6 +100,7 @@ export type AppActiveViewProps = {
   onJumpToJobLogs?: (jobId: string) => void;
   onJumpDataFix?: () => void;
   onDismissError: () => void;
+  initialConversationId?: string | null;
 };
 
 /** 主视图互斥路由与反馈横幅展示组件（无副作用、无内部状态）。 */
@@ -106,6 +142,7 @@ export function AppActiveView(props: AppActiveViewProps) {
     onJumpToJobLogs,
     onJumpDataFix,
     onDismissError,
+    initialConversationId,
   } = props;
 
   function renderTopFeedback() {
@@ -258,6 +295,7 @@ export function AppActiveView(props: AppActiveViewProps) {
               <ChatView
                 token={token}
                 simpleMode={isSimple}
+                initialConversationId={initialConversationId}
                 onNavigateDeepLink={onNavigateDeepLink}
                 onProjectsChanged={onChatProjectsChanged}
                 onAuthError={onChildAuthError}

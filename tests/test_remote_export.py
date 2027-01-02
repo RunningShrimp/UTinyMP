@@ -1197,6 +1197,137 @@ def test_remote_export_prefers_managed_venv_python_and_modelscope_env(
     assert ws_spec["env"]["PATH_PREFIX"] == "/opt/system/bin"
 
 
+def test_remote_export_python_engine_preview_script_and_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非默认 python 引擎应切到 peft FP16 合并预览与脚本分支，并保留 0 参 monkeypatch 兼容。"""
+    import ast
+    import importlib
+    import subprocess
+    import sys
+    import types
+
+    root, project, _client = _setup_workspace(tmp_path)
+    _stub_verified_remote(monkeypatch)
+    ast.parse(remote_export._REMOTE_EXPORT_SCRIPT)
+
+    cmds = remote_export._build_preview_commands(
+        "python", "merged", "f16", "artifacts/exports/exp-001-merged", ""
+    )
+    expected_cmd = (
+        "python3 -c '<peft_fp16_merge>' artifacts/exports/exp-001-merged/export_recipe.yaml"
+    )
+    assert cmds == [expected_cmd]
+
+    # 模拟 unsloth_trl 项目验证 backend 路由。
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "unsloth_trl"
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    calls: list[str | None] = []
+    real_get = ports.get_engine_adapter
+
+    def _spy_get(backend: str | None = None) -> Any:
+        calls.append(backend)
+        return real_get(backend)
+
+    monkeypatch.setattr(ports, "get_engine_adapter", _spy_get)
+    plan = remote_export._build_remote_plan(
+        root, "demo", "gpu-1", remote_export.RemoteExportOptions(fmt="merged")
+    )
+    assert calls == ["unsloth_trl"]
+    assert plan.engine_binary == "python"
+    assert "<peft_fp16_merge>" in plan.commands[0]
+
+    # 在进程内执行 _REMOTE_EXPORT_SCRIPT 的 engine_bin=='python' 分支（桩化依赖）。
+    work = tmp_path / "run_exec"
+    adapter_dir = work / "adapter"
+    adapter_dir.mkdir(parents=True)
+    (adapter_dir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+    recipe_file = work / "export_recipe.yaml"
+    recipe_file.write_text(
+        yaml.safe_dump(
+            {
+                "model_name_or_path": "Qwen/Qwen2.5-0.5B-Instruct",
+                "adapter_name_or_path": str(adapter_dir),
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    meta_file = work / "export_meta.json"
+    meta_file.write_text(json.dumps({"base_model": "m"}), encoding="utf-8")
+    out_dir = work / "out"
+    saved: dict[str, Any] = {}
+
+    class _FakeModel:
+        def merge_and_unload(self) -> _FakeModel:
+            return self
+
+        def save_pretrained(self, dst: str, *, safe_serialization: bool) -> None:
+            saved["model_dst"] = (dst, safe_serialization)
+            Path(dst, "model.safetensors").write_bytes(b"ok")
+
+    class _FakeTok:
+        def save_pretrained(self, dst: str) -> None:
+            saved["tok_dst"] = dst
+            Path(dst, "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    fake_modules = {
+        "modelscope": types.SimpleNamespace(snapshot_download=lambda mid: f"/ms/{mid}"),
+        "torch": types.SimpleNamespace(float16="fp16"),
+        "transformers": types.SimpleNamespace(
+            AutoModelForCausalLM=types.SimpleNamespace(
+                from_pretrained=lambda mid, **_kw: (
+                    saved.setdefault("loaded_model", mid) and _FakeModel()
+                )
+            ),
+            AutoTokenizer=types.SimpleNamespace(
+                from_pretrained=lambda src: saved.setdefault("loaded_tok", src) and _FakeTok()
+            ),
+        ),
+        "peft": types.SimpleNamespace(
+            PeftModel=types.SimpleNamespace(from_pretrained=lambda _b, _a: _FakeModel())
+        ),
+    }
+    monkeypatch.setattr(
+        importlib,
+        "import_module",
+        lambda name: fake_modules[name] if name in fake_modules else importlib.__import__(name),
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not call subprocess.run")),
+    )
+    monkeypatch.setenv("USE_MODELSCOPE_HUB", "1")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "export",
+            str(recipe_file),
+            "python",
+            "merged",
+            "f16",
+            str(out_dir),
+            str(out_dir),
+            "",
+            "0",
+            "",
+            str(meta_file),
+        ],
+    )
+    exec(compile(remote_export._REMOTE_EXPORT_SCRIPT, "<remote_export>", "exec"), {})
+    assert saved["loaded_model"] == "/ms/Qwen/Qwen2.5-0.5B-Instruct"
+    assert saved["loaded_tok"] == str(adapter_dir)
+    assert saved["model_dst"] == (str(out_dir), True)
+    manifest = json.loads((out_dir / "export_manifest.json").read_text(encoding="utf-8"))
+    assert {row["path"] for row in manifest["files"]} == {"model.safetensors", "tokenizer.json"}
+
+
 def test_remote_export_selects_engine_specific_venv_python(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

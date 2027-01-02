@@ -55,24 +55,28 @@ uv run python scripts/acceptance_preflight.py --strict
 
 ## 3. `m5_engines_vlm` — M5 多引擎与 VLM 真机核验
 
-- **目标环境**：Linux + NVIDIA CUDA 机（`unsloth_trl` SFT LoRA/QLoRA 已于 2026-12-30 在 CompShare RTX 3080 Ti 实测通过；DAPO/FP8/NVFP4/QAT 仍待实测）与 Apple Silicon `Darwin/arm64` 机（`mlx`）。
+- **目标环境**：Linux + NVIDIA CUDA 机（`unsloth_trl` SFT LoRA/QLoRA、DAPO/GRPO 与 CPU `imatrix` Q4_K_M 量化已实测；CUDA FP8/NVFP4/QAT 仍待实测）与 Apple Silicon `Darwin/arm64` 机（`mlx`）。
 - **前置条件**：CUDA 侧 `nvidia-smi` + `unsloth`/`trl`；Mac 侧 `mlx_lm`/`mlx_vlm`；GGUF 侧 `llama-imatrix`/`llama-quantize`。
 - **参考手册**：[local-training-smoke.md](local-training-smoke.md)、[gates.md](gates.md)。
-- **已验证摘要（2026-12-30，脱敏）**：CompShare RTX 3080 Ti（`cn-wlcb-01`，`compshareImage-1fc6svimuctd`，驱动 `595.80`，`torch 2.16.0+cu132`/`unsloth 2026.12.18`/`trl 1.20.0`/`transformers 5.6.0`/`peft 0.22.0`/`bitsandbytes 0.51.0`/`torchao 0.18.0`）使用独立 `/root/.ftflow/venv-unsloth_trl` 通过 `exp-002` SFT LoRA（冷启 `131.153s`、`peak_mib=2534`、7 个 adapter 文件，含 `adapter_model.safetensors` `35,237,104` B）与 `exp-003` SFT QLoRA 4-bit（热复用 `31.395s`、`peak_mib=1322`、7 个 adapter 文件，含 `adapter_model.safetensors` `17,640,808` B）；测后临时实例均已删除。注：临时报告脚本路径解析错误导致存档 JSON 中 `metric_rows`/`log_tail` 为空，未记录 loss 数值。
+- **已验证摘要（脱敏）**：
+  - Wave 25-GPU（2026-12-30，CompShare RTX 3080 Ti，`torch 2.16.0+cu132`/`unsloth 2026.12.18`/`peft 0.22.0`）：`/root/.ftflow/venv-unsloth_trl` 通过 `exp-002` SFT LoRA（冷启 `131.153s`、`peak_mib=2534`、含 `adapter_model.safetensors` `35,237,104` B）与 `exp-003` SFT QLoRA 4-bit（热复用 `31.395s`、`peak_mib=1322`、含 `adapter_model.safetensors` `17,640,808` B）；存档 JSON 因路径 bug 导致 `metric_rows`/`log_tail` 为空。
+  - Wave 26（2027-01-02，CompShare RTX 3080 Ti，驱动 `595.80`，临时实例 `uhost-1zmgmhjvefrk` 已删）：`sft-proj` QLoRA `exp-002`（`vram_mib=1308`，loss `4.293→2.152`，acc `0.3333→0.612`）、`dpo-proj` QLoRA `exp-001`（`141s`，`vram_mib=1314`，loss `0.6931→0.002579`，margins `0→5.961`）、`grpo-proj` GRPO-DAPO `exp-001`（`167s`，`vram_mib=1358`，自定义 `graders/keyword_reward.py:reward_func` 同步执行，`reward=1.0`，`entropy 2.456→4.58`；一致奖励致 `frac_reward_zero_std=1`、`loss=0`）。本机 CPU 复核（GPU 产出的 `exp-002` adapter）：FP16 merge `988,097,536` B；临时补齐 `conversion/` + `gguf-py/` 后 `llama.cpp b13801` 产出 `model-f16.gguf`（`994,156,512` B）→ `imatrix.dat`（`2,039,008` B）→ `model-q4_k_m.gguf`（`397,813,408` B，ratio `0.4002`）。
+- **已知后续事项**：`llama_cpp.py` 单文件 `CONVERT_SCRIPT_URL` 缺少 `b13801` 同级 `conversion/` 与 `gguf-py/`（PyPI `gguf==0.19.0` 缺 `ATTN_QKV_GATE`）；`mlx.render_recipe` 当前为扁平键（无 `hyperparameters:` 包裹层）；跨境 US→CN `scp` 重传 `17.6 MB` adapter 在 `180s` 超时。
 - **执行命令**：
   ```bash
   uv run pytest tests/test_vlm_imatrix_export.py tests/test_m5_toolcall_and_selector.py
   uv run ftflow model export <project> --format gguf --quant q4_k_m --dry-run
   llama-imatrix --help && llama-quantize --help
   ```
-- **通过判据**：CUDA `unsloth_trl`（DAPO/FP8/NVFP4/QAT）与 Apple Silicon `mlx-lm`/`mlx-vlm` `--dequantize` fuse 退出码 `0`；GGUF 魔数与 `mmproj` 双文件校验通过。
-- **毕业进 §1.1 所需证据**：CUDA `unsloth_trl` DAPO/FP8/NVFP4/QAT、Apple Silicon `mlx-lm`/`mlx-vlm` `--dequantize` fuse、`llama-imatrix` 与 `mmproj` 双文件 GGUF 的带硬件/显存记录实测日志与校验输出摘要。
+- **通过判据**：CUDA `unsloth_trl`（FP8/NVFP4/QAT）与 Apple Silicon `mlx-lm`/`mlx-vlm` `--dequantize` fuse 退出码 `0`；GGUF 魔数与 `mmproj` 双文件校验通过。
+- **毕业进 §1.1 所需证据**：CUDA FP8/NVFP4/QAT、Apple Silicon `mlx-lm`/`mlx-vlm` `--dequantize` fuse、VLM `mmproj` 双文件 GGUF 与内置 `conversion/`+`gguf-py/` 转换闭环的带硬件/显存日志与校验输出摘要。
 
 ## 4. `v2_mcp_opd_autoresearch` — v2.0 实盘与外部客户端核验
 
 - **目标环境**：本地安装 Claude Code / Cursor 的开发机 + GPU 目标机（`vllm` OPD / 过夜 Safe-AutoResearch）。
 - **前置条件**：`ftflow`、`curl`/`python3`、`vllm` 或 `VLLM_ENDPOINT`/`OPD_ENDPOINT`、`nvidia-smi`、`claude`/`cursor` CLI。
 - **参考手册**：[gates.md](gates.md)、[remote-gpu-setup.md](remote-gpu-setup.md)。
+- **已验证摘要（2027-01-02，脱敏）**：本机已完成 `/mcp` 9 工具 JSON-RPC 2.0 + L3 审批卡与浏览器深链（`/?view=chat&conversation=conv-...`）验证；本机 CPU 使用 GPU 产出的 `exp-002` adapter 跑通 `eval.py`（`char_f1 0.1993→0.7033`，`loss 2.8246→1.2779`）与 2 轮 `Safe-AutoResearch`（`ar-33707bf68e79`，`stopped_budget`）及 `serve/app.py` `200`；外部 Claude Code/Cursor 客户端、vLLM OPD 前缀 logprobs 与过夜 GPU AutoResearch 仍待实测。
 - **执行命令**：
   ```bash
   uv run pytest tests/test_mcp_server.py tests/test_autoresearch.py

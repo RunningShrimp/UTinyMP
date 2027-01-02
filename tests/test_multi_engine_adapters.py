@@ -159,14 +159,19 @@ def test_unsloth_trl_recipes_argv_and_metrics(
         "--config",
         str(recipe_file),
     ]
-    assert unsloth_trl.export_command(recipe_file) == [
+    export_argv = unsloth_trl.export_command(recipe_file)
+    assert export_argv == [
         str(fake_py),
-        "-m",
-        "unsloth",
-        "export",
-        "--config",
+        "-c",
+        unsloth_trl._MERGE_EXPORT_SCRIPT,
         str(recipe_file),
     ]
+    ast.parse(export_argv[2])
+    symlink_export = tmp_path / "sym_export.yaml"
+    symlink_export.symlink_to(recipe_file)
+    with pytest.raises(FtwError) as sym_exp_err:
+        unsloth_trl.export_command(symlink_export)
+    assert sym_exp_err.value.code == EXIT_CONFIG
     symlink_recipe = tmp_path / "sym_unsloth.yaml"
     symlink_recipe.symlink_to(recipe_file)
     with pytest.raises(FtwError) as sym_err:
@@ -323,3 +328,99 @@ def test_mlx_dequantize_guard_vision_argv_logs_and_diagnose(
     assert mlx.capability_problem("method", "full") is not None
     assert mlx.capability_problem("accelerator", "cuda") is not None
     assert mlx.capability_problem("accelerator", "cpu") is not None
+
+
+def test_unsloth_trl_grpo_rewards_lcm_and_method_of_recipe(tmp_path: Path) -> None:
+    # 1. Explicit list, built-in, relative .py:fn, dotted path, fallback, unsafe rejection.
+    assert unsloth_trl._resolve_grpo_reward_funcs(
+        {"reward_funcs": ["  my_reward  ", "accuracy_reward"]}
+    ) == ["my_reward", "accuracy_reward"]
+    assert unsloth_trl._resolve_grpo_reward_funcs(
+        {"reward_funcs": ["bad name", "ok"]}
+    ) == ["think_format_reward"]
+    assert unsloth_trl._resolve_grpo_reward_funcs(
+        {"grader_path": "reasoning_accuracy_reward"}
+    ) == ["reasoning_accuracy_reward"]
+    assert unsloth_trl._resolve_grpo_reward_funcs(
+        {"grader_path": "rewards/custom.py:score_fn"}
+    ) == ["rewards.custom.score_fn"]
+    assert unsloth_trl._resolve_grpo_reward_funcs(
+        {"grader_path": "rewards/custom.py"}
+    ) == ["rewards.custom.reward_func"]
+    assert unsloth_trl._resolve_grpo_reward_funcs(
+        {"grader_path": "pkg.mod.reward"}
+    ) == ["pkg.mod.reward"]
+    for unsafe in ("/abs/path.py:fn", "../escape.py:fn", "a\\b.py:fn", "a/b.py:1bad"):
+        assert unsloth_trl._resolve_grpo_reward_funcs({"grader_path": unsafe}) == [
+            "think_format_reward"
+        ]
+
+    # 2. RecipeOptions / render_recipe / _recipe_options_from_payload carry reward_funcs.
+    rendered = yaml.safe_load(
+        unsloth_trl.render_standalone_recipe(
+            {
+                "model": {"id": "Qwen/Qwen2.5-0.5B-Instruct"},
+                "training": {
+                    "steps": [
+                        {
+                            "task": "grpo",
+                            "method": "qlora",
+                            "grpo": {"reward_funcs": ["accuracy_reward"]},
+                        }
+                    ]
+                },
+            }
+        )
+    )
+    assert rendered["reward_funcs"] == ["accuracy_reward"]
+
+    # 3. LCM divisibility rounding for generation_batch_size.
+    prepared = unsloth_trl.prepare_run_recipe(
+        {
+            "model_name_or_path": "Qwen/Qwen2.5-0.5B-Instruct",
+            "output_dir": "out",
+            "task": "grpo",
+            "method": "qlora",
+            "num_generations": 6,
+            "hyperparameters": {"batch_size": 4, "grad_accum": 1},
+        },
+        project_dir=tmp_path,
+    )
+    assert prepared["reward_funcs"] == ["think_format_reward"]
+    assert prepared["generation_batch_size"] == 12
+
+    already_divisible = unsloth_trl.prepare_run_recipe(
+        {
+            "model_name_or_path": "Qwen/Qwen2.5-0.5B-Instruct",
+            "output_dir": "out",
+            "task": "grpo",
+            "method": "qlora",
+            "num_generations": 4,
+            "hyperparameters": {"batch_size": 2, "grad_accum": 2},
+        },
+        project_dir=tmp_path,
+    )
+    assert "generation_batch_size" not in already_divisible
+
+    explicit_gbs = unsloth_trl.prepare_run_recipe(
+        {
+            "model_name_or_path": "Qwen/Qwen2.5-0.5B-Instruct",
+            "output_dir": "out",
+            "task": "grpo",
+            "method": "qlora",
+            "num_generations": 6,
+            "generation_batch_size": 18,
+            "hyperparameters": {"batch_size": 3, "grad_accum": 1},
+        },
+        project_dir=tmp_path,
+    )
+    assert "generation_batch_size" not in explicit_gbs
+
+    # 4. method_of_recipe priority: load_in_4bit/quantization_bit > method/finetuning_type.
+    assert unsloth_trl.method_of_recipe({"method": "lora", "load_in_4bit": True}) == "qlora"
+    assert unsloth_trl.method_of_recipe({"finetuning_type": "lora", "quantization_bit": 4}) == (
+        "qlora"
+    )
+    assert unsloth_trl.method_of_recipe({"finetuning_type": "full"}) == "full"
+    assert unsloth_trl.method_of_recipe({"finetuning_type": "lora"}) == "lora"
+

@@ -4849,13 +4849,15 @@ def test_unsloth_trl_managed_venv_pins_probe_bootstrap_and_fail_closed(
     from ftflow.adapters import unsloth_trl
     from ftflow.deploy import _remote_venv
 
-    # Strictly align pins with unsloth_trl.TRAIN_REQUIREMENTS (minus torch, plus modelscope).
+    # Strictly align pins with unsloth_trl.TRAIN_REQUIREMENTS
+    # (minus torch, plus modelscope and serve pins fastapi/uvicorn).
     expected = {
         req.split(";", 1)[0].strip()
         for req in unsloth_trl.TRAIN_REQUIREMENTS
         if not req.startswith("torch==")
-    } | {"modelscope==1.40.2"}
+    } | {"modelscope==1.40.2", "fastapi==0.162.0", "uvicorn==0.54.0"}
     assert set(_remote_venv.UNSLOTH_TRL_MANAGED_VENV_PACKAGES) == expected
+    assert "graders" in remote.SYNC_PATHS
 
     # mlx and unknown engines fail closed.
     mlx_plan = runtime_plan.ExecutionPlan(

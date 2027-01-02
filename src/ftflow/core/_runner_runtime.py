@@ -27,9 +27,9 @@ def _engine() -> Any:
 
 
 def _engine_for_project(project_dir: Path) -> Any:
-    """按 project.yaml 首步 backend 选择引擎适配器；未声明时回退默认 _engine()。"""
+    """按 project.yaml 首步 backend 选择引擎适配器；未声明或等于默认值时回退 _engine()。"""
     backend = ports.project_backend_from_yaml(project_dir)
-    if not backend:
+    if not backend or backend == ports.default_engine_name():
         return _engine()
     return ports.get_engine_adapter(backend)
 
@@ -276,7 +276,8 @@ def describe_build(project_dir: Path, use_container: bool) -> tuple[str, str, li
         raise FtwError(
             f"运行镜像不存在：{settings.image_ref()}", hint="先运行 ftflow image build"
         )
-    argv = runtime.build_command(project_dir, settings.image_ref(), settings.gpu, engine=engine)
+    # data.build 仅做 CPU 数据处理，传 GPU 参数会导致无卡 Docker 宿主触发 CDI 报错（exit 125）。
+    argv = runtime.build_command(project_dir, settings.image_ref(), "", engine=engine)
     return KIND_BUILD_CONTAINER, " ".join(argv), argv
 
 
@@ -327,7 +328,7 @@ def container_options(
 def describe_train(project_dir: Path) -> tuple[str, str, list[str]]:
     """训练命令：runtime.mode=container 走容器，host 直接调引擎 CLI（AGENTS R11）。"""
     settings = runtime_settings(project_dir)
-    adapter = _engine()
+    adapter = _engine_for_project(project_dir)
     if settings.mode == "container":
         runtime = _container()
         engine = runtime.detect_engine(settings.engine)
@@ -622,6 +623,7 @@ def write_run_recipe(
     opts = options or RunOptions()
     adapter = _engine_for_project(project_dir)
     source = adapter.recipe_path(project_dir)
+    assert_no_symlink_chain(source, project_dir)
     if not source.is_file():
         raise FtwError(f"缺少训练配方：{adapter.RECIPE_PATH}", hint="先 ftflow regenerate")
     recipe = _read_recipe(source)

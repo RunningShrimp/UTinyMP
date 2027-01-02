@@ -264,7 +264,7 @@ def _method_check(project_dir: Path, options: RunOptions) -> Check:
     别等引擎跑到一半才炸——qlora 缺 bitsandbytes 这类问题，几分钟起步的
     训练跑到量化那步才报错，白等（PRD US-RUN-004 预检）。
     """
-    adapter = _engine()
+    adapter = _engine_for_project(project_dir)
     method = _effective_method(project_dir, options.method)
     if not method:
         return Check("METHOD", True, "认不出微调方式，跳过方法预检")
@@ -284,7 +284,7 @@ def _method_check(project_dir: Path, options: RunOptions) -> Check:
 
 def _engine_check(project_dir: Path) -> Check:
     """引擎检查：版本要与工程钉的一致，对不上就拒并给安装命令。"""
-    adapter = _engine()
+    adapter = _engine_for_project(project_dir)
     name, locked = generator.locked_engine(project_dir)
     status, message = adapter.version_status(name, locked)
     if status == "mismatch":
@@ -299,9 +299,10 @@ def _engine_check(project_dir: Path) -> Check:
     return Check("ENGINE", True, message)
 
 
-def _gpu_check(options: RunOptions) -> Check:
+def _gpu_check(options: RunOptions, project_dir: Path | None = None) -> Check:
     """没有加速器就别起跑：CPU 冒烟要显式 --allow-cpu（PRD §10.4 退出码 10）。"""
-    available = _engine().has_gpu()
+    adapter = _engine_for_project(project_dir) if project_dir is not None else _engine()
+    available = adapter.has_gpu()
     if available is None:
         return Check("NO_GPU", True, "查不到加速器信息，跳过 GPU 检查")
     if available:
@@ -342,7 +343,7 @@ def preflight(project_dir: Path, options: RunOptions | None = None) -> list[Chec
     return [
         _method_check(project_dir, opts),
         _engine_check(project_dir),
-        _gpu_check(opts),
+        _gpu_check(opts, project_dir),
         template_check(project_dir),
     ]
 
@@ -524,7 +525,9 @@ def _hyperparameter_diff(previous: dict[str, Any], current: dict[str, Any]) -> l
 def _apply_resume(project_dir: Path, run_dir: Path, checkpoint: Path) -> None:
     """把续训起点写进本次运行的配方：只加 resume_from_checkpoint，不改超参。"""
     recipe_path = run_dir / "recipe.yaml"
-    recipe = _read_recipe(recipe_path) or _read_recipe(_engine().recipe_path(project_dir))
+    recipe = _read_recipe(recipe_path) or _read_recipe(
+        _engine_for_project(project_dir).recipe_path(project_dir)
+    )
     recipe["resume_from_checkpoint"] = relative_path(checkpoint, project_dir)
     recipe_path.write_text(
         yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False), encoding="utf-8"
@@ -583,7 +586,15 @@ def _resume_plan(project_dir: Path, job: jobs.Job) -> ResumePlan:
     recorded = previous.get("recipe")
     recorded = recorded if isinstance(recorded, dict) else {}
     # 只有训练才有配方可比；数据构建/评测没有超参，不做配置兼容性判断。
-    current = _read_recipe(_engine().recipe_path(project_dir)) if _is_train(job.kind) else {}
+    current: dict[str, Any] = {}
+    if _is_train(job.kind):
+        adapter = _engine_for_project(project_dir)
+        current = _read_recipe(adapter.recipe_path(project_dir))
+        prepare_fn = getattr(adapter, "prepare_run_recipe", None)
+        if current and callable(prepare_fn):
+            current_for_prepare = dict(current)
+            current_for_prepare.setdefault("output_dir", recorded.get("output_dir", ""))
+            current = prepare_fn(current_for_prepare, project_dir=project_dir, run_dir=run_dir)
     # 没有基线（老任务没有 cmd.json）就无从比对，不拿「没记录」当「配置变了」。
     differing = _hyperparameter_diff(recorded, current) if recorded else []
     if "model_name_or_path" in differing and _model_unchanged(previous, current):

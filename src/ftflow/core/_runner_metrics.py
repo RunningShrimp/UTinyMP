@@ -28,6 +28,7 @@ from ftflow.core._runner_runtime import (
     RunContext,
     _container,
     _engine,
+    _engine_for_project,
     _latest_checkpoint,
     _optional_workspace_root,
     _read_recipe,
@@ -99,10 +100,10 @@ def _git_state(project_dir: Path) -> dict[str, Any]:
     return {"head": head, "dirty": None if status is None else bool(status.strip())}
 
 
-def _engine_info(kind: str) -> dict[str, Any]:
+def _engine_info(kind: str, project_dir: Path | None = None) -> dict[str, Any]:
     """引擎名与版本：训练用引擎适配器，其余是工程内的生成脚本。"""
     if kind.startswith("train."):
-        adapter = _engine()
+        adapter = _engine_for_project(project_dir) if project_dir is not None else _engine()
         return {"name": adapter.KIND, "version": adapter.version()}
     return {"name": "python", "version": platform.python_version()}
 
@@ -197,7 +198,7 @@ def command_credentials(
         "kind": kind,
         "argv": list(argv),
         "command": " ".join(argv),
-        "engine": _engine_info(kind),
+        "engine": _engine_info(kind, project_dir=project_dir),
         "git": _git_state(project_dir),
         "hyperparameters": _spec_hyperparameters(project_dir),
         "recipe": recipe_data,
@@ -369,7 +370,7 @@ def write_error_report(
     """
     secrets = _secret_values_for_project(project_dir) if secret_values is None else secret_values
     clean_output = ws_settings.scrub_secrets(output, secrets)
-    reason = _engine().diagnose(clean_output)
+    reason = _engine_for_project(project_dir).diagnose(clean_output)
     peak = vram.read_peak(run_dir / vram.FILE_NAME)
     checkpoint = _latest_checkpoint(project_dir, run_dir)
     raw_suggestions = _oom_suggestions(project_dir) if reason["code"] == "OOM" else []
@@ -449,7 +450,12 @@ def job_metrics(root: Path, source: MetricSource) -> dict[str, Any]:
     metrics: dict[str, Any] = {"phase": source.status}
     path = root / source.log_path if source.log_path else None
     if path is not None and path.is_file():
-        metrics.update(_engine().parse_metrics(path))
+        adapter = (
+            _engine_for_project(root / "projects" / source.project)
+            if source.project
+            else _engine()
+        )
+        metrics.update(adapter.parse_metrics(path))
     peak = vram.read_peak(root / "projects" / source.project / source.run_dir / vram.FILE_NAME)
     if peak is not None:
         metrics["vram_mib"] = peak
@@ -526,7 +532,12 @@ def job_series(root: Path, source: MetricSource) -> dict[str, Any]:
         except FtwError:
             safe_log = None
         if safe_log is not None:
-            rows = _engine().parse_metric_rows(safe_log)
+            adapter = (
+                _engine_for_project(root / "projects" / source.project)
+                if source.project
+                else _engine()
+            )
+            rows = adapter.parse_metric_rows(safe_log)
     extracted = _extract_metric_series(rows)
     return {
         "loss": extracted["loss"],

@@ -231,6 +231,7 @@ SYNC_PATHS = (
     "recipes",
     "train",
     "serve",
+    "graders",
     "datasets/validated",
     "datasets/processed",
 )

@@ -381,6 +381,9 @@ def _assert_recipe_values(path: Path, values: dict[str, RecipeValue]) -> None:
         raise FtwError(f"配方 {path.name} 改完后解析失败，已回滚：{exc}") from exc
     if not isinstance(parsed, dict):
         raise FtwError(f"配方 {path.name} 改完后顶层不是映射，已回滚")
+    if _plan.classify_recipe_format(parsed) != "flat":
+        _plan.assert_multi_engine_recipe_values(path, text, parsed, values)
+        return
     for key, expected in values.items():
         actual = parsed.get(key)
         if not _matches_recipe_value(key, expected, actual):
@@ -413,7 +416,15 @@ def _patch_recipes(
     originals = {p: p.read_text(encoding="utf-8") for p in targets if p.is_file()}
     try:
         for path, before in originals.items():
-            path.write_text(_patch_recipe_text(before, values), encoding="utf-8")
+            parsed = _plan.safe_load_recipe_dict(before)
+            fmt = _plan.classify_recipe_format(parsed)
+            if fmt == "structured" and parsed is not None:
+                updated = _plan.patch_structured_recipe_text(before, parsed, values)
+            elif fmt == "compiled_trl" and parsed is not None:
+                updated = _plan.patch_compiled_trl_recipe_text(before, parsed, values)
+            else:
+                updated = _patch_recipe_text(before, values)
+            path.write_text(updated, encoding="utf-8")
         for path in originals:
             _assert_recipe_values(path, values)
     except BaseException:
