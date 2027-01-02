@@ -291,6 +291,16 @@ def render_standalone_recipe(project_payload: dict[str, Any]) -> str:
         recipe["quantize"] = True
     if modality == "vision":
         recipe["modality"] = "vision"
+    if hyper.get("grad_accum") is not None:
+        recipe["grad_accumulation_steps"] = int(hyper["grad_accum"])
+    backend_opts = training.get("backend_options") or {}
+    raw_cutoff = (
+        backend_opts.get("cutoff_len")
+        if backend_opts.get("cutoff_len") is not None
+        else hyper.get("cutoff_len")
+    )
+    if raw_cutoff is not None:
+        recipe["max_seq_length"] = int(raw_cutoff)
     return yaml.safe_dump(recipe, allow_unicode=True, sort_keys=False)
 
 

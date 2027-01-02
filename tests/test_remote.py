@@ -5057,6 +5057,78 @@ def test_record_validation_corrupted_pythons_and_resolve_precedence(tmp_path: Pa
     assert _remote_venv.resolve_recorded_venv_python({}, engine="unsloth_trl") == "python3"
 
 
+def test_sync_project_filters_adapter_checkpoints_timeouts_and_rejects_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """extra adapter 目录同步应剔除 checkpoint-*、使用 600s/覆写超时并拒软链。"""
+    import subprocess
+    from typing import Any
+
+    from ftflow.deploy import _remote_probe as probe
+
+    project = tmp_path / "demo"
+    adapter = project / "artifacts" / "adapters" / "exp-001"
+    ckpt = adapter / "checkpoint-4"
+    ckpt.mkdir(parents=True)
+    (ckpt / "optimizer.pt").write_bytes(b"huge")
+    (adapter / "adapter_model.safetensors").write_bytes(b"weights")
+    (adapter / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (project / "project.yaml").write_text("schema_version: 1\n", encoding="utf-8")
+
+    captured: list[tuple[list[str], int | None, list[str]]] = []
+
+    def _fake_run(argv: list[str], *, timeout: int | None = None, **_kw: Any) -> Any:
+        snapshot_names: list[str] = []
+        if argv[0] == "scp":
+            src = Path(argv[-2])
+            if src.is_dir():
+                snapshot_names = sorted(p.name for p in src.iterdir())
+        captured.append((argv, timeout, snapshot_names))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    hooks = probe.ProbeHooks(
+        run=_fake_run, known_hosts_path=lambda: tmp_path / "known_hosts"
+    )
+    target = {"host": "10.0.0.5", "user": "root", "port": 22, "key": None}
+    monkeypatch.delenv("FTFLOW_REMOTE_SYNC_TIMEOUT_S", raising=False)
+    synced = probe.sync_project(
+        target, project, "job-sync-1", extra=("artifacts/adapters/exp-001",), hooks=hooks
+    )
+    assert "artifacts/adapters/exp-001" in synced
+    scp_calls = [row for row in captured if row[0][0] == "scp"]
+    assert len(scp_calls) == 2
+    assert scp_calls[0][1] == probe.INSTALL_TIMEOUT
+    assert scp_calls[1][1] == probe.SYNC_EXTRA_TIMEOUT == 600
+    assert scp_calls[1][2] == ["adapter_config.json", "adapter_model.safetensors"]
+
+    # 合法 env 覆写与非法 env 退 EXIT_CONFIG。
+    monkeypatch.setenv("FTFLOW_REMOTE_SYNC_TIMEOUT_S", "900")
+    captured.clear()
+    probe.sync_project(
+        target, project, "job-sync-2", extra=("artifacts/adapters/exp-001",), hooks=hooks
+    )
+    assert all(row[1] == 900 for row in captured if row[0][0] == "scp")
+
+    for bad_val in ("abc", "5", "9999"):
+        monkeypatch.setenv("FTFLOW_REMOTE_SYNC_TIMEOUT_S", bad_val)
+        with pytest.raises(FtwError) as bad_err:
+            probe.sync_project(
+                target, project, "job-sync-bad", extra=("artifacts/adapters/exp-001",), hooks=hooks
+            )
+        assert bad_err.value.code == EXIT_CONFIG
+
+    # adapter 内出现符号链接文件时 fail-closed（EXIT_CONFIG）。
+    monkeypatch.delenv("FTFLOW_REMOTE_SYNC_TIMEOUT_S", raising=False)
+    outside = tmp_path / "secret.bin"
+    outside.write_bytes(b"secret")
+    (adapter / "evil.bin").symlink_to(outside)
+    with pytest.raises(FtwError) as sym_err:
+        probe.sync_project(
+            target, project, "job-sync-sym", extra=("artifacts/adapters/exp-001",), hooks=hooks
+        )
+    assert sym_err.value.code == EXIT_CONFIG
+
+
 
 
 

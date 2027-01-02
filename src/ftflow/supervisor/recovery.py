@@ -422,6 +422,8 @@ def _patch_recipes(
                 updated = _plan.patch_structured_recipe_text(before, parsed, values)
             elif fmt == "compiled_trl" and parsed is not None:
                 updated = _plan.patch_compiled_trl_recipe_text(before, parsed, values)
+            elif fmt == "flat_mlx" and parsed is not None:
+                updated = _plan.patch_flat_mlx_recipe_text(before, parsed, values)
             else:
                 updated = _patch_recipe_text(before, values)
             path.write_text(updated, encoding="utf-8")

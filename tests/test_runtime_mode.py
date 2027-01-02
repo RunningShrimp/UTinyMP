@@ -579,3 +579,74 @@ def test_resume_plan_unsloth_trl_unchanged_and_mutated_lr(tmp_path: Path) -> Non
         runner._resume_plan(project, job)
     assert caught.value.code == runner.RESUME_EXIT
     assert "learning_rate" in caught.value.message
+
+
+def test_worker_argv_and_heal_plan_route_to_project_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """worker._argv 与 _heal_plan 应按 project.yaml 首步 backend 路由到对应适配器。"""
+    from ftflow.core import ports
+
+    ws = tmp_path / "ws"
+    init_workspace(ws, "ws")
+    project = new_project(ws, "demo", "worker 多引擎", None)
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "alt_worker"
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    log_path = ws / "state" / "logs" / "job-w.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("engine failed\n", encoding="utf-8")
+    seen: list[str] = []
+
+    class _AltWorkerAdapter:
+        def recipe_path(self, pdir: Path) -> Path:
+            seen.append("recipe_path")
+            return pdir / "recipes" / "alt.yaml"
+
+        def train_argv(self, _pdir: Path) -> list[str]:
+            seen.append("train_argv")
+            return ["alt-cli", "train"]
+
+        def diagnose(self, _tail: str) -> dict[str, str]:
+            seen.append("diagnose")
+            return {"code": "OOM", "message": "alt engine out of memory"}
+
+    real_get = ports.get_engine_adapter
+    alt = _AltWorkerAdapter()
+    monkeypatch.setattr(
+        ports,
+        "get_engine_adapter",
+        lambda backend=None: alt if backend == "alt_worker" else real_get(backend),
+    )
+
+    host_job = jobs.Job(
+        id="job-wh1",
+        project="demo",
+        kind=runner.KIND_TRAIN,
+        status="running",
+        command="train",
+        log_path="state/logs/job-w.log",
+        created_at="2027-01-01T00:00:00+00:00",
+        started_at=None,
+        finished_at=None,
+        exit_code=None,
+        argv=None,
+        run_dir="experiments/exp-001",
+    )
+    assert worker._argv(host_job, project) == ["alt-cli", "train"]
+
+    monkeypatch.setattr(container, "detect_engine", lambda preferred=None: preferred or "docker")
+    monkeypatch.setattr(container, "podman", lambda: "/usr/bin/podman")
+    monkeypatch.setattr(container, "docker", lambda: "/usr/bin/docker")
+    ctr_job = _make_container_job("job-wc1", None)
+    ctr_argv = worker._argv(ctr_job, project)
+    assert any("recipes/alt.yaml" in part for part in ctr_argv)
+
+    plan, evidence = worker._heal_plan(ws, host_job, project)
+    assert plan is not None
+    assert "alt engine out of memory" in evidence
+    for hook in ("recipe_path", "train_argv", "diagnose"):
+        assert hook in seen

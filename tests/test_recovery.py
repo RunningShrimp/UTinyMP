@@ -1974,3 +1974,68 @@ def test_structured_recipe_inserts_missing_hyper_and_expands_flow_dict() -> None
         assert after_flow["hyperparameters"]["batch_size"] == 2
         assert after_flow["hyperparameters"]["grad_accum"] == 8
         assert after_flow["hyperparameters"]["cutoff_len"] == 512
+
+
+def test_apply_plan_flat_mlx_recipe_and_trl_insert_fp16(tmp_path: Path) -> None:
+    """apply_plan 应原位改写 mlx_lora.yaml（含 lora_parameters/quantize）与补插 TRL fp16。"""
+    from ftflow.supervisor import _recovery_plan as rp
+
+    _root, project = prepare(tmp_path)
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "mlx"
+    spec_data["training"]["steps"][0]["method"] = "qlora"
+    spec_data["training"]["steps"][0]["precision"] = "bf16"
+    spec_data["training"]["steps"][0]["lora"] = {
+        "rank": 16,
+        "alpha": 32,
+        "target_modules": "all_linear",
+    }
+    spec_data["training"]["hyperparameters"]["batch_size"] = 4
+    spec_data["training"]["hyperparameters"]["grad_accum"] = 2
+    spec_data["training"].setdefault("backend_options", {})["cutoff_len"] = 1024
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    loaded, errs = load_project(spec_path)
+    assert not errs
+    rendered = generator.render_files(loaded)
+    mlx_path = project / "recipes" / "mlx_lora.yaml"
+    mlx_path.parent.mkdir(parents=True, exist_ok=True)
+    mlx_text = rendered["recipes/mlx_lora.yaml"]
+    mlx_parsed = yaml.safe_load(mlx_text)
+    assert mlx_parsed["grad_accumulation_steps"] == 2
+    assert mlx_parsed["max_seq_length"] == 1024
+    mlx_path.write_text(mlx_text, encoding="utf-8")
+
+    plan = recovery.Plan(
+        fixes=(
+            recovery.Fix("batch_size", 4, 2, "OOM"),
+            recovery.Fix("grad_accum", 2, 4, "OOM"),
+            recovery.Fix("cutoff_len", 1024, 512, "OOM"),
+            recovery.Fix("method", "qlora", "lora", "切换 lora"),
+            recovery.Fix("lora.rank", 16, 8, "降 rank"),
+        ),
+        requires_approval=False,
+        reason="审批修复",
+        evidence=("oom",),
+    )
+    recovery.apply_plan(project, None, plan)
+    after_mlx = yaml.safe_load(mlx_path.read_text(encoding="utf-8"))
+    assert after_mlx["batch_size"] == 2
+    assert after_mlx["grad_accumulation_steps"] == 4
+    assert after_mlx["max_seq_length"] == 512
+    assert after_mlx["fine_tune_type"] == "lora"
+    assert after_mlx["quantize"] is False
+    assert after_mlx["lora_parameters"]["rank"] == 8
+    assert after_mlx["lora_parameters"]["scale"] == 4.0
+
+    # TRL 编译态配方缺省 fp16 时应补插 fp16: true 并置 bf16: false。
+    trl_text = "use_peft: true\nbf16: true\nmax_length: 1024\n"
+    trl_parsed = yaml.safe_load(trl_text)
+    trl_vals: dict[str, Any] = {"bf16": None, "fp16": True}
+    patched_trl = rp.patch_compiled_trl_recipe_text(trl_text, trl_parsed, trl_vals)
+    after_trl = yaml.safe_load(patched_trl)
+    rp.assert_multi_engine_recipe_values(Path("recipe.yaml"), patched_trl, after_trl, trl_vals)
+    assert after_trl["bf16"] is False
+    assert after_trl["fp16"] is True
