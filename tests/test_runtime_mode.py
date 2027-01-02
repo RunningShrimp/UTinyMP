@@ -328,9 +328,11 @@ def test_docker_engine_builds_docker_argv_with_user_after_rm(
     build_kind, _, build_argv = runner.describe_build(project, use_container=True)
     assert build_kind == runner.KIND_BUILD_CONTAINER
     _assert_docker_argv(build_argv)
+    assert "--gpus" not in build_argv and "--device" not in build_argv
     train_kind, _, train_argv = runner.describe_train(project)
     assert train_kind == runner.KIND_TRAIN_CONTAINER
     _assert_docker_argv(train_argv)
+    assert "--gpus" in train_argv
     run_ctx = runner.prepare_run(
         project, runner.KIND_TRAIN_CONTAINER, [], explicit, options=runner.RunOptions(job_id="j1")
     )
@@ -342,7 +344,9 @@ def test_docker_engine_builds_docker_argv_with_user_after_rm(
         created_at="2026-12-26T00:00:00+00:00", started_at=None, finished_at=None,
         exit_code=None, argv=None, run_dir=None,
     )
-    _assert_docker_argv(worker._argv(build_job, project))
+    worker_build_argv = worker._argv(build_job, project)
+    _assert_docker_argv(worker_build_argv)
+    assert "--gpus" not in worker_build_argv and "--device" not in worker_build_argv
 
 
 def test_running_container_ids_merges_podman_and_docker(
@@ -387,3 +391,191 @@ def test_running_container_ids_merges_podman_and_docker(
         lambda _engine: (_ for _ in ()).throw(FtwError("none", code=16)),
     )
     assert runner.running_container_ids() == {}
+
+
+def test_engine_for_project_dispatch_and_write_run_recipe_symlink_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非默认后端路由至对应适配器，write_run_recipe 拒绝软链配方逃逸。"""
+    from ftflow.core import _runner_metrics, _runner_runtime, ports
+    from ftflow.core.errors import EXIT_CONFIG, FtwError
+
+    ws = tmp_path / "ws"
+    init_workspace(ws, "ws")
+    project = new_project(ws, "demo", "多引擎路由测试", None)
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "alt_engine"
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    alt_recipe = project / "recipes" / "alt.yaml"
+    alt_recipe.parent.mkdir(parents=True, exist_ok=True)
+    alt_recipe.write_text("model_name_or_path: m\n", encoding="utf-8")
+    log_path = ws / "state" / "logs" / "j-alt.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text("step 1\n", encoding="utf-8")
+    seen: list[str] = []
+
+    class _AltAdapter:
+        KIND = "alt_engine"
+        RECIPE_PATH = "recipes/alt.yaml"
+        ENV_BINARY = "ALT_BIN"
+        QLORA_PACKAGE = "bitsandbytes"
+
+        def recipe_path(self, pdir: Path) -> Path:
+            seen.append("recipe_path")
+            return pdir / self.RECIPE_PATH
+
+        def train_argv(self, pdir: Path, recipe: Path | None = None) -> list[str]:
+            seen.append("train_argv")
+            return ["alt-bin", str(recipe or self.recipe_path(pdir))]
+
+        def method_of_recipe(self, _recipe: dict[str, Any]) -> str:
+            seen.append("method_of_recipe")
+            return "lora"
+
+        def method_problem(self, _method: str) -> str | None:
+            seen.append("method_problem")
+            return None
+
+        def version(self) -> str:
+            seen.append("version")
+            return "1.0.0"
+
+        def version_status(self, _name: str, _locked: str | None) -> tuple[str, str]:
+            seen.append("version_status")
+            return "ok", "alt ok"
+
+        def has_gpu(self) -> bool:
+            seen.append("has_gpu")
+            return True
+
+        def diagnose(self, _output: str) -> dict[str, str]:
+            seen.append("diagnose")
+            return {"code": "ALT_ERR", "message": "alt boom"}
+
+        def parse_metrics(self, _path: Path) -> dict[str, Any]:
+            seen.append("parse_metrics")
+            return {"step": 7}
+
+        def parse_metric_rows(self, _path: Path) -> list[dict[str, Any]]:
+            seen.append("parse_metric_rows")
+            return [{"loss": 1.25}]
+
+    real_get = ports.get_engine_adapter
+    alt_adapter = _AltAdapter()
+    monkeypatch.setattr(
+        ports,
+        "get_engine_adapter",
+        lambda backend=None: alt_adapter if backend == "alt_engine" else real_get(backend),
+    )
+
+    _kind, _cmd, argv = _runner_runtime.describe_train(project)
+    assert argv[0] == "alt-bin"
+    checks = runner.preflight(project, runner.RunOptions())
+    assert all(c.ok for c in checks[:3])
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _runner_metrics.write_error_report(project, run_dir, "boom", 1)
+    src = _runner_metrics.MetricSource(
+        log_path="state/logs/j-alt.log",
+        status="running",
+        started_at=None,
+        project="demo",
+        run_dir="experiments/exp-001",
+    )
+    assert _runner_metrics.job_metrics(ws, src)["step"] == 7
+    assert _runner_metrics.job_series(ws, src)["loss"] == [{"x": 1, "y": 1.25}]
+    assert _runner_metrics._engine_info("train.alt", project)["name"] == "alt_engine"
+    for hook in (
+        "train_argv",
+        "method_of_recipe",
+        "version_status",
+        "has_gpu",
+        "diagnose",
+        "parse_metrics",
+        "parse_metric_rows",
+        "version",
+    ):
+        assert hook in seen
+
+    # write_run_recipe 拒绝软链配方文件。
+    outside = tmp_path / "ext.yaml"
+    outside.write_text("model_name_or_path: evil\n", encoding="utf-8")
+    alt_recipe.unlink()
+    alt_recipe.symlink_to(outside)
+    with pytest.raises(FtwError) as sym_err:
+        _runner_runtime.write_run_recipe(project, run_dir, runner.RunOptions())
+    assert sym_err.value.code == EXIT_CONFIG
+
+
+def test_resume_plan_unsloth_trl_unchanged_and_mutated_lr(tmp_path: Path) -> None:
+    """unsloth_trl retry 应编译后再比对：未改配置放行，改 learning_rate 仍退 7。"""
+    import json
+
+    from ftflow.core import generator, spec
+    from ftflow.core.errors import FtwError
+
+    ws = tmp_path / "ws"
+    init_workspace(ws, "ws")
+    project = new_project(ws, "demo", "unsloth retry 回归", None)
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "unsloth_trl"
+    spec_data["training"]["steps"][0]["method"] = "lora"
+    spec_data["training"]["steps"][0]["precision"] = "bf16"
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    loaded, errs = spec.load_project(spec_path)
+    assert not errs
+    rendered = generator.render_files(loaded)
+    recipe_path = project / "recipes" / "unsloth_trl.yaml"
+    recipe_path.parent.mkdir(parents=True, exist_ok=True)
+    recipe_path.write_text(rendered["recipes/unsloth_trl.yaml"], encoding="utf-8")
+
+    # 生成真实 run 目录与 cmd.json（存编译后的扁平 TRL dict）。
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    compiled_path = runner.write_run_recipe(project, run_dir, runner.RunOptions())
+    compiled = yaml.safe_load(compiled_path.read_text(encoding="utf-8"))
+    (run_dir / "cmd.json").write_text(
+        json.dumps(
+            {
+                "kind": runner.KIND_TRAIN,
+                "recipe": compiled,
+                "model": {"id": loaded.model.id, "path": loaded.model.id},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    job = jobs.Job(
+        id="job-u1",
+        project="demo",
+        kind=runner.KIND_TRAIN,
+        status="failed",
+        command="python train/train.py",
+        log_path="state/logs/job-u1.log",
+        created_at="2027-01-01T00:00:00+00:00",
+        started_at=None,
+        finished_at=None,
+        exit_code=1,
+        argv=["python", "train/train.py"],
+        run_dir="experiments/exp-001",
+    )
+
+    plan = runner._resume_plan(project, job)
+    assert plan.detail["config_diff"] == []
+
+    # 修改 recipes/unsloth_trl.yaml 的 hyperparameters.lr 必须仍被 R8 拦截（exit 7）。
+    raw_recipe = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
+    raw_recipe["hyperparameters"]["lr"] = 0.0005
+    recipe_path.write_text(
+        yaml.safe_dump(raw_recipe, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    with pytest.raises(FtwError) as caught:
+        runner._resume_plan(project, job)
+    assert caught.value.code == runner.RESUME_EXIT
+    assert "learning_rate" in caught.value.message

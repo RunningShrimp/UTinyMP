@@ -55,6 +55,8 @@ SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _PATH_SEP_RE = re.compile(r"[\\/]+")
+_SONAME_LINK_RE = re.compile(r"^lib[A-Za-z0-9._-]+\.(?:so(?:\.[0-9]+)*|dylib)$")
+_MAX_SONAME_LINK_DEPTH = 8
 
 ALLOWED_INITIAL_URL_PREFIXES = (
     "https://github.com/ggml-org/llama.cpp/",
@@ -398,40 +400,113 @@ def _apply_safe_mode(dest: Path, *, executable: bool) -> None:
         os.chmod(dest, _EXEC_MODE if executable else _FILE_MODE)
 
 
+def _queue_soname_link(rel: Path, linkname: str, pending: dict[Path, str]) -> None:
+    if (
+        not _SONAME_LINK_RE.fullmatch(rel.name)
+        or not _SONAME_LINK_RE.fullmatch(linkname)
+        or ".." in rel.name
+        or ".." in linkname
+        or rel in pending
+    ):
+        raise FtwError(
+            f"tar.gz 归档包含非法链接或特殊文件：{rel.as_posix()} -> {linkname}",
+            code=EXIT_PREFLIGHT,
+        )
+    pending[rel] = linkname
+
+
+def _resolve_soname_target(rel: Path, pending: dict[Path, str], stage_dir: Path) -> Path:
+    current = rel
+    visited: set[Path] = {current}
+    for _ in range(_MAX_SONAME_LINK_DEPTH):
+        target_name = pending[current]
+        candidate = rel.parent / target_name
+        if candidate in visited:
+            raise FtwError(f"tar.gz SONAME 链接存在环：{rel.as_posix()}", code=EXIT_PREFLIGHT)
+        if candidate in pending:
+            visited.add(candidate)
+            current = candidate
+            continue
+        target_dest = _checked_stage_dest(stage_dir, candidate)
+        if target_dest.is_symlink() or not target_dest.is_file():
+            raise FtwError(
+                f"tar.gz SONAME 链接目标不存在或非法：{rel.as_posix()} -> {target_name}",
+                code=EXIT_PREFLIGHT,
+            )
+        return target_dest
+    raise FtwError(f"tar.gz SONAME 链接深度超限：{rel.as_posix()}", code=EXIT_PREFLIGHT)
+
+
+def _materialize_soname_links(
+    pending: dict[Path, str], stage_dir: Path, total_bytes: int
+) -> int:
+    # 将同目录 SONAME 链接物化为普通文件副本，避免落盘符号链接破坏跨平台与软链链校验。
+    for rel in pending:
+        dest = _checked_stage_dest(stage_dir, rel)
+        if dest.exists() or dest.is_symlink():
+            raise FtwError(
+                f"tar.gz SONAME 链接目标位置已存在：{rel.as_posix()}",
+                code=EXIT_PREFLIGHT,
+            )
+        target_dest = _resolve_soname_target(rel, pending, stage_dir)
+        target_size = target_dest.stat().st_size
+        if target_size < 0 or total_bytes + target_size > MAX_EXTRACTED_BYTES:
+            raise FtwError("tar.gz 解压总体积超限", code=EXIT_PREFLIGHT)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with target_dest.open("rb") as src:
+            total_bytes = _copy_bounded_stream(src, dest, total_bytes)
+        _apply_safe_mode(dest, executable=False)
+    return total_bytes
+
+
+def _extract_tar_member(
+    tf: tarfile.TarFile, member: tarfile.TarInfo, stage_dir: Path, total_bytes: int
+) -> int:
+    rel = _safe_member_relpath(member.name)
+    if rel is None:
+        if member.isdir():
+            return total_bytes
+        raise FtwError(f"tar.gz 文件路径非法：{member.name!r}", code=EXIT_PREFLIGHT)
+    dest = _checked_stage_dest(stage_dir, rel)
+    if member.isdir():
+        dest.mkdir(parents=True, exist_ok=True)
+        return total_bytes
+    if member.size < 0 or total_bytes + member.size > MAX_EXTRACTED_BYTES:
+        raise FtwError("tar.gz 解压总体积超限", code=EXIT_PREFLIGHT)
+    stream = tf.extractfile(member)
+    if stream is None:
+        raise FtwError(f"无法读取 tar.gz 条目：{member.name}", code=EXIT_PREFLIGHT)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with stream:
+        total_bytes = _copy_bounded_stream(stream, dest, total_bytes)
+    _apply_safe_mode(dest, executable=bool(member.mode & 0o111) or _is_executable_tool(dest.name))
+    return total_bytes
+
+
 def _extract_tar_gz(archive_bytes: bytes, stage_dir: Path) -> None:
     total_bytes = 0
+    pending_links: dict[Path, str] = {}
     try:
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
             for count, member in enumerate(tf, 1):
                 if count > MAX_ARCHIVE_MEMBERS:
                     raise FtwError("tar.gz 归档条目数超限", code=EXIT_PREFLIGHT)
-                if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                if member.islnk() or member.isdev() or member.isfifo():
                     raise FtwError(
                         f"tar.gz 归档包含非法链接或特殊文件：{member.name}",
                         code=EXIT_PREFLIGHT,
                     )
+                if member.issym():
+                    rel = _safe_member_relpath(member.name)
+                    if rel is None:
+                        raise FtwError(f"tar.gz 文件路径非法：{member.name!r}", code=EXIT_PREFLIGHT)
+                    _queue_soname_link(rel, member.linkname, pending_links)
+                    continue
                 if not (member.isdir() or member.isfile()):
                     raise FtwError(f"tar.gz 条目类型不受支持：{member.name}", code=EXIT_PREFLIGHT)
-                rel = _safe_member_relpath(member.name)
-                if rel is None:
-                    if member.isdir():
-                        continue
-                    raise FtwError(f"tar.gz 文件路径非法：{member.name!r}", code=EXIT_PREFLIGHT)
-                dest = _checked_stage_dest(stage_dir, rel)
-                if member.isdir():
-                    dest.mkdir(parents=True, exist_ok=True)
-                    continue
-                if member.size < 0 or total_bytes + member.size > MAX_EXTRACTED_BYTES:
-                    raise FtwError("tar.gz 解压总体积超限", code=EXIT_PREFLIGHT)
-                stream = tf.extractfile(member)
-                if stream is None:
-                    raise FtwError(f"无法读取 tar.gz 条目：{member.name}", code=EXIT_PREFLIGHT)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with stream:
-                    total_bytes = _copy_bounded_stream(stream, dest, total_bytes)
-                _apply_safe_mode(
-                    dest, executable=bool(member.mode & 0o111) or _is_executable_tool(dest.name)
-                )
+                total_bytes = _extract_tar_member(tf, member, stage_dir, total_bytes)
+        if pending_links:
+            _materialize_soname_links(pending_links, stage_dir, total_bytes)
     except FtwError:
         raise
     except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:

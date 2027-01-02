@@ -66,7 +66,37 @@ out = Path(output_dir)
 merged = Path(merged_rel)
 out.mkdir(parents=True, exist_ok=True)
 merged.mkdir(parents=True, exist_ok=True)
-subprocess.run([engine_bin, "export", recipe_rel], check=True)
+if engine_bin == "python":
+    import importlib, yaml
+    recipe = yaml.safe_load(Path(recipe_rel).read_text(encoding="utf-8")) or {}
+    model_id = str(recipe.get("model_name_or_path") or recipe.get("model") or "").strip()
+    adapter_dir = str(
+        recipe.get("adapter_name_or_path") or recipe.get("adapter_path") or ""
+    ).strip()
+    if not model_id or model_id.startswith("-"):
+        raise SystemExit(f"非法的基座模型标识：{model_id!r}")
+    if not adapter_dir or not Path(adapter_dir).is_dir():
+        raise SystemExit(f"adapter 目录不存在：{adapter_dir!r}")
+    use_ms = os.environ.get("USE_MODELSCOPE_HUB") == "1"
+    if use_ms and "/" in model_id and not Path(model_id).exists():
+        model_id = str(importlib.import_module("modelscope").snapshot_download(model_id))
+    torch = importlib.import_module("torch")
+    tf = importlib.import_module("transformers")
+    peft = importlib.import_module("peft")
+    try:
+        base = tf.AutoModelForCausalLM.from_pretrained(
+            model_id, dtype=torch.float16, low_cpu_mem_usage=True
+        )
+    except TypeError:
+        base = tf.AutoModelForCausalLM.from_pretrained(
+            model_id, torch_dtype=torch.float16, low_cpu_mem_usage=True
+        )
+    merged_model = peft.PeftModel.from_pretrained(base, adapter_dir).merge_and_unload()
+    merged_model.save_pretrained(str(merged), safe_serialization=True)
+    tok_src = adapter_dir if (Path(adapter_dir) / "tokenizer_config.json").is_file() else model_id
+    tf.AutoTokenizer.from_pretrained(tok_src).save_pretrained(str(merged))
+else:
+    subprocess.run([engine_bin, "export", recipe_rel], check=True)
 cleaned = []
 if fmt in ("gguf", "ollama"):
     llama_dir = os.environ.get("FTFLOW_LLAMA_CPP_DIR", "").strip()
@@ -234,7 +264,12 @@ def _build_preview_commands(
 ) -> list[str]:
     merged_rel = output_dir if fmt == "merged" else f"{output_dir}/merged"
     recipe_rel = f"{output_dir}/{model_export.RECIPE_NAME}"
-    commands = [shlex.join([engine_bin, "export", recipe_rel])]
+    merge_cmd = (
+        ["python3", "-c", "<peft_fp16_merge>", recipe_rel]
+        if engine_bin == "python"
+        else [engine_bin, "export", recipe_rel]
+    )
+    commands = [shlex.join(merge_cmd)]
     if fmt in ("gguf", "ollama"):
         f16_rel = f"{output_dir}/{model_export.INTERMEDIATE_F16_NAME}"
         commands.append(
@@ -278,9 +313,18 @@ def _build_cli(
 
 
 def _render_dequantized_recipe(
-    model_id: str, adapter_rel: str, merged_rel: str, template: str
+    model_id: str,
+    adapter_rel: str,
+    merged_rel: str,
+    template: str,
+    *,
+    backend: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    engine = ports.get_engine_adapter()
+    engine = (
+        ports.get_engine_adapter()
+        if not backend or backend == ports.default_engine_name()
+        else ports.get_engine_adapter(backend)
+    )
     recipe = engine.render_export_recipe(
         model_path=model_id,
         adapter_path=adapter_rel,
@@ -308,7 +352,10 @@ def _build_remote_plan(
     template, warning = model_export._resolve_template(project)
     # 远端导出恒用逻辑模型 ID，绝不将本地宿主快照绝对路径泄露进远端配方。
     model_id = project.model.id
-    engine_binary, recipe = _render_dequantized_recipe(model_id, adapter_rel, merged_rel, template)
+    backend = project.training.steps[0].backend if project.training.steps else None
+    engine_binary, recipe = _render_dequantized_recipe(
+        model_id, adapter_rel, merged_rel, template, backend=backend
+    )
     ollama_name = ollama_clean or f"{name}-{adapter_path.name}"
     commands = _build_preview_commands(
         engine_binary, options.fmt, options.quant, output_dir, ollama_name

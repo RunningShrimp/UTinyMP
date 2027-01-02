@@ -1,8 +1,13 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import App from "../App";
 import { LabErrorBoundary } from "../components/LabErrorBoundary";
 import { ApiError, EXIT_CODE_LEAK, type Job, type ProjectDetail, type Spec } from "../lib/api";
-import { AppActiveView, type AppActiveViewProps } from "./AppActiveView";
+import {
+  AppActiveView,
+  parseInitialUrlRoute,
+  type AppActiveViewProps,
+} from "./AppActiveView";
 import type { WorkspaceSharedProps } from "./WorkspaceView";
 import {
   applyDeepLinkSideEffects,
@@ -827,6 +832,137 @@ describe("AppActiveView lazy routes", () => {
     } finally {
       shouldThrowWorkspace = false;
       errorSpy.mockRestore();
+    }
+  });
+});
+
+describe("URL initial route parsing", () => {
+  it("parses safe view/conversation params and falls back on evil or malformed inputs", () => {
+    expect(parseInitialUrlRoute("")).toEqual({ view: "home", conversationId: null });
+    expect(parseInitialUrlRoute("?view=chat&conversation=conv-123")).toEqual({
+      view: "chat",
+      conversationId: "conv-123",
+    });
+    expect(parseInitialUrlRoute("?view=settings&conversation=conv-123")).toEqual({
+      view: "settings",
+      conversationId: null,
+    });
+    expect(parseInitialUrlRoute("?view=evil&conversation=conv-123")).toEqual({
+      view: "home",
+      conversationId: null,
+    });
+    expect(parseInitialUrlRoute("?view=__proto__")).toEqual({
+      view: "home",
+      conversationId: null,
+    });
+    expect(parseInitialUrlRoute("?view=chat&conversation=../../x")).toEqual({
+      view: "chat",
+      conversationId: null,
+    });
+    expect(parseInitialUrlRoute("?view=chat&conversation=conv..bad")).toEqual({
+      view: "chat",
+      conversationId: null,
+    });
+  });
+
+  it("opens ChatView and requests the URL conversation on App mount; invalid view falls back to HomeView", async () => {
+    const requestedUrls: string[] = [];
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes("/conversations/conv-123")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              conversation: {
+                id: "conv-123",
+                project: null,
+                state: "drafting",
+                backend: "rule",
+                slots: {},
+                title: "审批确认会话",
+                created_at: "2027-01-01T00:00:00Z",
+                updated_at: "2027-01-01T00:00:00Z",
+              },
+              messages: [],
+              approvals: {},
+              approval_details: {},
+              targets: [],
+              last_event_seq: 0,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      if (url.includes("/conversations")) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ conversations: [] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+        );
+      }
+      if (url.includes("/projects")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              projects: [
+                {
+                  name: "demo-app",
+                  display_name: "演示工程",
+                  valid: true,
+                  version: "0.1.0",
+                  goal: "demo",
+                  error_count: 0,
+                },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            ok: true,
+            version: "0.1.0",
+            root: "/tmp/ws",
+            auth_required: false,
+            projects: [],
+            targets: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const prevPath = `${window.location.pathname}${window.location.search}`;
+    try {
+      window.history.replaceState({}, "", "/?view=chat&conversation=conv-123");
+      const first = render(<App />);
+      await vi.waitFor(() => {
+        expect(requestedUrls.some((url) => url.includes("/conversations/conv-123"))).toBe(true);
+      });
+      // 模拟通过侧边栏直接调用 setView("workspace") 离开对话，再切回 AI 助手不应重载 URL 会话。
+      fireEvent.click(await screen.findByText("演示工程"));
+      expect(await screen.findByText("工作台：demo-app")).toBeInTheDocument();
+      window.localStorage.clear();
+      requestedUrls.length = 0;
+      fireEvent.click(screen.getByRole("button", { name: "AI 助手" }));
+      await vi.waitFor(() => {
+        expect(requestedUrls.some((url) => url.includes("/conversations"))).toBe(true);
+      });
+      expect(requestedUrls.some((url) => url.includes("/conversations/conv-123"))).toBe(false);
+      first.unmount();
+
+      requestedUrls.length = 0;
+      window.history.replaceState({}, "", "/?view=evil&conversation=../../x");
+      render(<App />);
+      expect(await screen.findByText(/我有数据|开始你的第一个/)).toBeInTheDocument();
+      expect(requestedUrls.some((url) => url.includes("/conversations/"))).toBe(false);
+    } finally {
+      window.localStorage.clear();
+      window.history.replaceState({}, "", prevPath || "/");
     }
   });
 });

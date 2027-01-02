@@ -90,6 +90,52 @@ OOM_MARKERS = (
 )
 _ALLOWED_TRL_TASKS = ("sft", "dpo", "grpo")
 _FP4_QUANT_SCHEMES = ("nvfp4", "mxfp4")
+_BUILTIN_GRPO_REWARDS = frozenset(
+    {
+        "accuracy_reward",
+        "reasoning_accuracy_reward",
+        "think_format_reward",
+        "get_soft_overlong_punishment",
+    }
+)
+_MERGE_EXPORT_SCRIPT = (
+    "import importlib, os, sys, yaml\n"
+    "from pathlib import Path\n"
+    "import torch\n"
+    "from peft import PeftModel\n"
+    "from transformers import AutoModelForCausalLM, AutoTokenizer\n"
+    "cfg = yaml.safe_load(Path(sys.argv[1]).read_text(encoding='utf-8')) or {}\n"
+    "model_id = str(cfg.get('model_name_or_path') or '').strip()\n"
+    "adapter_dir = str(cfg.get('adapter_name_or_path') or '').strip()\n"
+    "export_dir = str(cfg.get('export_dir') or '').strip()\n"
+    "if not model_id or model_id.startswith('-'):\n"
+    "    raise SystemExit('invalid model_name_or_path')\n"
+    "if not adapter_dir or adapter_dir.startswith('-'):\n"
+    "    raise SystemExit('invalid adapter_name_or_path')\n"
+    "if not export_dir or export_dir.startswith('-'):\n"
+    "    raise SystemExit('invalid export_dir')\n"
+    "if (\n"
+    "    os.environ.get('USE_MODELSCOPE_HUB') == '1'\n"
+    "    and '/' in model_id\n"
+    "    and not Path(model_id).exists()\n"
+    "):\n"
+    "    ms = importlib.import_module('modelscope')\n"
+    "    model_id = str(ms.snapshot_download(model_id))\n"
+    "try:\n"
+    "    base = AutoModelForCausalLM.from_pretrained(\n"
+    "        model_id, dtype=torch.float16, low_cpu_mem_usage=True\n"
+    "    )\n"
+    "except TypeError:\n"
+    "    base = AutoModelForCausalLM.from_pretrained(\n"
+    "        model_id, torch_dtype=torch.float16, low_cpu_mem_usage=True\n"
+    "    )\n"
+    "merged = PeftModel.from_pretrained(base, adapter_dir).merge_and_unload()\n"
+    "Path(export_dir).mkdir(parents=True, exist_ok=True)\n"
+    "merged.save_pretrained(export_dir, safe_serialization=True)\n"
+    "has_tok = (Path(adapter_dir) / 'tokenizer_config.json').is_file()\n"
+    "tok_src = adapter_dir if has_tok else model_id\n"
+    "AutoTokenizer.from_pretrained(tok_src).save_pretrained(export_dir)\n"
+)
 
 
 @dataclass(frozen=True)
@@ -117,6 +163,7 @@ class RecipeOptions:
     max_completion_length: int = DEFAULT_MAX_COMPLETION_LENGTH
     fp8_rollout: bool = False
     grader_path: str | None = None
+    reward_funcs: tuple[str, ...] | None = None
     modality: str = "text"
     tracking: dict[str, Any] | None = None
     hyperparameters: dict[str, Any] | None = None
@@ -346,10 +393,12 @@ def _latest_processed_dataset_dir(project_dir: Path) -> str:
     for entry in processed.glob("v*"):
         if entry.is_symlink() or not entry.is_dir():
             continue
-        if not (entry / "train.jsonl").is_file():
+        train_file = entry / "train.jsonl"
+        if train_file.is_symlink() or not train_file.is_file():
             continue
         suffix = entry.name[1:]
-        sort_key: tuple[int, int | str] = (1, int(suffix)) if suffix.isdigit() else (0, entry.name)
+        is_num = suffix.isascii() and suffix.isdigit()
+        sort_key: tuple[int, int | str] = (1, int(suffix)) if is_num else (0, entry.name)
         candidates.append((sort_key, f"datasets/processed/{entry.name}"))
     if not candidates:
         return "datasets/validated"
@@ -400,6 +449,32 @@ def _apply_trl_hyperparameters(out: dict[str, Any], recipe: dict[str, Any], task
     out["report_to"] = str(provider) if provider not in (None, "", "none") else "none"
 
 
+def _resolve_grpo_reward_funcs(recipe: dict[str, Any]) -> list[str]:
+    raw_funcs = recipe.get("reward_funcs")
+    if isinstance(raw_funcs, list) and raw_funcs:
+        cleaned = [
+            item.strip()
+            for item in raw_funcs
+            if isinstance(item, str)
+            and item.strip()
+            and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in item.strip())
+        ]
+        if len(cleaned) == len(raw_funcs):
+            return cleaned
+    grader = str(recipe.get("grader_path") or "").strip()
+    if grader in _BUILTIN_GRPO_REWARDS:
+        return [grader]
+    if grader and not grader.startswith("/") and "\\" not in grader and ".." not in grader:
+        if grader.count(":") <= 1 and (".py:" in grader or grader.endswith(".py")):
+            rel_py, fn_name = grader.split(":", 1) if ":" in grader else (grader, "reward_func")
+            mod_parts = rel_py[:-3].split("/") if rel_py.endswith(".py") else []
+            if mod_parts and all(p.isidentifier() for p in mod_parts) and fn_name.isidentifier():
+                return [".".join((*mod_parts, fn_name))]
+        elif "." in grader and all(part.isidentifier() for part in grader.split(".")):
+            return [grader]
+    return ["think_format_reward"]
+
+
 def _apply_trl_task_fields(out: dict[str, Any], recipe: dict[str, Any], task: str) -> None:
     if task == "dpo":
         keys: tuple[str, ...] = ("loss_type", "beta")
@@ -410,6 +485,18 @@ def _apply_trl_task_fields(out: dict[str, Any], recipe: dict[str, Any], task: st
     for key in keys:
         if key in recipe and recipe[key] is not None:
             out[key] = recipe[key]
+    if task != "grpo":
+        return
+    out["reward_funcs"] = _resolve_grpo_reward_funcs(recipe)
+    if "generation_batch_size" in recipe or "steps_per_generation" in recipe:
+        return
+    per_dev = max(1, int(out.get("per_device_train_batch_size", 1)))
+    grad_acc = max(1, int(out.get("gradient_accumulation_steps", 1)))
+    num_gen = max(2, int(out.get("num_generations", DEFAULT_NUM_GENERATIONS)))
+    eff_bs = per_dev * grad_acc
+    unit = math.lcm(per_dev, num_gen)
+    if eff_bs % unit != 0:
+        out["generation_batch_size"] = ((eff_bs + unit - 1) // unit) * unit
 
 
 def prepare_run_recipe(
@@ -492,6 +579,8 @@ def render_recipe(options: RecipeOptions) -> dict[str, Any]:
         recipe["precision_note"] = FP16_RL_NOTE
         if options.grader_path:
             recipe["grader_path"] = options.grader_path
+        if options.reward_funcs:
+            recipe["reward_funcs"] = list(options.reward_funcs)
     elif options.task == "dpo":
         recipe["loss_type"] = options.loss_type or DEFAULT_DPO_LOSS_TYPE
         recipe["beta"] = DEFAULT_DPO_BETA if options.beta is None else options.beta
@@ -527,6 +616,10 @@ def _recipe_options_from_payload(project_payload: dict[str, Any]) -> RecipeOptio
     hyper = training.get("hyperparameters")
     lora = step.get("lora")
     tracking = training.get("tracking")
+    raw_rf = grpo.get("reward_funcs") if grpo else None
+    reward_funcs = (
+        tuple(str(item) for item in raw_rf) if isinstance(raw_rf, list) and raw_rf else None
+    )
     return RecipeOptions(
         model_path=str(model.get("id") or ""),
         task=task,
@@ -539,6 +632,7 @@ def _recipe_options_from_payload(project_payload: dict[str, Any]) -> RecipeOptio
         max_completion_length=max_comp,
         fp8_rollout=bool(grpo.get("fp8_rollout", False)) if grpo else False,
         grader_path=grpo.get("grader_path") if grpo else None,
+        reward_funcs=reward_funcs,
         modality=str(model.get("modality") or "text"),
         tracking=dict(tracking) if isinstance(tracking, dict) else None,
         hyperparameters=dict(hyper) if isinstance(hyper, dict) else None,
@@ -572,8 +666,10 @@ def render_export_recipe(
 
 
 def export_command(recipe_path: Path) -> list[str]:
-    """返回 Unsloth 权重合并导出 CLI 命令：`python -m unsloth export --config <recipe>`。"""
-    return [binary(), "-m", QLORA_PACKAGE, "export", "--config", str(recipe_path)]
+    """返回 FP16 反量化合并导出命令（python -c），拒绝符号链接配方。"""
+    if recipe_path.is_symlink():
+        raise FtwError(f"导出配方不得为符号链接：{recipe_path}", code=EXIT_CONFIG)
+    return [binary(), "-c", _MERGE_EXPORT_SCRIPT, str(recipe_path)]
 
 
 def _installed_version(interpreter: str) -> str | None:
@@ -654,12 +750,13 @@ def _has_module(interpreter: str, module: str) -> bool | None:
 
 
 def method_of_recipe(recipe: dict[str, Any]) -> str | None:
-    """从配方读取实际微调方式；无法识别时返回 None。"""
-    method = recipe.get("method")
-    if method in {"full", "lora", "qlora"}:
-        return str(method)
+    """从配方读取实际微调方式；load_in_4bit/quantization_bit 优先判 qlora。"""
     if recipe.get("load_in_4bit") or recipe.get("quantization_bit") is not None:
         return "qlora"
+    for key in ("method", "finetuning_type"):
+        value = recipe.get(key)
+        if value in {"full", "lora", "qlora"}:
+            return str(value)
     return None
 
 

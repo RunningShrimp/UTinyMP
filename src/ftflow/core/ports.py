@@ -172,6 +172,14 @@ def get_engine_adapter(backend: str | None = None) -> Any:
         return adapter
 
 
+def default_engine_name() -> str | None:
+    """返回默认训练引擎适配器名称；注册表为空时懒触发默认装配回调。"""
+    with _LOCK:
+        if not _engine_adapters:
+            _invoke_default_wirer()
+        return _default_engine_name
+
+
 def list_engine_adapters() -> dict[str, Any]:
     """返回已注册训练引擎适配器的浅拷贝；注册表为空时懒触发默认装配回调。"""
     with _LOCK:

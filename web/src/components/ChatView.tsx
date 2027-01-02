@@ -44,6 +44,7 @@ import {
 export type ChatViewProps = {
   token: string;
   simpleMode?: boolean;
+  initialConversationId?: string | null;
   onNavigateDeepLink?: (link: DeepLinkSpec) => void;
   onProjectsChanged?: (projectName?: string | null) => void;
   onAuthError?: (error: unknown) => void;
@@ -77,6 +78,7 @@ async function loadCreatedConversationDetail(
 export default function ChatView({
   token,
   simpleMode = true,
+  initialConversationId = null,
   onNavigateDeepLink,
   onProjectsChanged,
   onAuthError,
@@ -108,6 +110,7 @@ export default function ChatView({
   const onProjectsChangedRef = useRef(onProjectsChanged);
   const onAuthErrorRef = useRef(onAuthError);
   const tokenRef = useRef(token);
+  const initialConsumedRef = useRef(false);
   const chatInputRef = useRef<HTMLInputElement | null>(null);
   const cid = conversation?.id ?? null;
   const cidRef = useRef<string | null>(cid);
@@ -206,14 +209,28 @@ export default function ChatView({
     void (async () => {
       await refreshRecent();
       if (!isCurrent()) return;
-      const saved = safeReadLastCid();
+      const explicitCid =
+        initialConversationId && !initialConsumedRef.current ? initialConversationId : null;
+      const saved = explicitCid ?? safeReadLastCid();
       if (saved) {
         try {
           const detail = await getConversation(token, saved, 0);
-          if (isCurrent()) applyDetail(detail);
+          if (isCurrent()) {
+            applyDetail(detail);
+            if (explicitCid) {
+              initialConsumedRef.current = true;
+              safeWriteLastCid(explicitCid);
+            }
+          }
         } catch (cause) {
           reportAuthError(cause, onAuthErrorRef.current);
-          if (isCurrent() && !isUnauthorizedError(cause)) safeClearLastCid();
+          if (isCurrent() && !isUnauthorizedError(cause)) {
+            safeClearLastCid();
+            if (explicitCid) {
+              initialConsumedRef.current = true;
+              setError(errorText(cause));
+            }
+          }
         }
       }
       if (isCurrent()) setRestoring(false);
@@ -221,9 +238,10 @@ export default function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [refreshRecent, token, applyDetail]);
+  }, [refreshRecent, token, applyDetail, initialConversationId]);
 
   function leaveConversation(): void {
+    initialConsumedRef.current = true;
     switchSeqRef.current += 1;
     approvalKeys.current.clear();
     sendingRef.current = false;

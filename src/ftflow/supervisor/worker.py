@@ -144,7 +144,7 @@ def _argv(job: jobs.Job, project_dir: Path) -> list[str]:
                 options=runner.container_options(project_dir, settings, job.id, engine=engine),
             )
         return container.build_command(
-            project_dir, settings.image_ref(), settings.gpu, engine=engine
+            project_dir, settings.image_ref(), "", engine=engine
         )
     if job.kind.startswith("train."):
         return llamafactory.train_argv(project_dir)

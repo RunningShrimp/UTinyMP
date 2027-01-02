@@ -5,7 +5,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); eve
 
 ## [Unreleased] — `0.1.0（未打 tag）`
 
-### Wave 25-GPU — M5 `unsloth_trl` 真机 GPU 修复、CompShare RTX 3080 Ti LoRA/QLoRA 闭环与测试基线（2026-12-30）
+### Wave 26 — 六层全量测试矩阵、真机 SFT/DPO/GRPO-DAPO 与端到端 bug 收口（2027-01-02）
+
+- **定位并修复的 8 项缺陷**：
+  1. **CPU 容器 GPU 透传误报**：`data.build.container` 传入 GPU `"all"` 触发 CDI `exit=125`（修复：`src/ftflow/core/_runner_runtime.py`、`src/ftflow/supervisor/worker.py`）。
+  2. **`unsloth_trl` 多引擎缺口**：补齐 GRPO `reward_funcs` 与 `generation_batch_size` LCM 对齐；`export_command` 与 `remote_export.py` 改为真实 FP16 `transformers`+`peft` merge（移除 `unsloth.__main__`）；`_latest_processed_dataset_dir` 补 ASCII 数字与软链守卫；加固 `train.py.tpl` 顶层解析；`_runtime.py.tpl` 补多引擎回退、`load_in_4bit` 与 ModelScope 回退；打通 `core/ports.py`、`runner.py`、`_runner_runtime.py`、`_runner_metrics.py` 引擎路由并在 `write_run_recipe` 补 `assert_no_symlink_chain`。
+  3. **`ftflow retry` 误退 `7`**：`runner._resume_plan` 对比前改用 `prepare_run_recipe` 编译原始配方后再 diff。
+  4. **Web `/mcp` 审批深链跳转错误**：`/?view=chat&conversation=conv-...` 此前落回 `HomeView`（修复：`web/src/App.tsx`、`web/src/app/AppActiveView.tsx`、`web/src/components/ChatView.tsx`）。
+  5. **远端 GRPO 与服务依赖缺失**：`_remote_probe.py` 的 `SYNC_PATHS` 补齐 `"graders"`；`_remote_venv.py` 的 `UNSLOTH_TRL_MANAGED_VENV_PACKAGES` 补齐 `serve/app.py` 所需的 `fastapi==0.162.0` 与 `uvicorn==0.54.0`。
+  6. **多引擎 OOM 自愈配方修补**：`supervisor/recovery.py` 与 `_recovery_plan.py` 支持结构化（`unsloth_trl` / 结构化 `mlx_lora`）与编译后 TRL 配方修补（含缺失 `batch_size`/`grad_accum`/`cutoff_len` 插入与 flow dict 展开）。
+  7. **`llama.cpp` 官方包 SONAME 软链拒收**：`core/llama_cpp.py` `_extract_tar_gz` 此前拒绝 `llama-b13801-bin-ubuntu-x64.tar.gz` 内全部 10 个同目录 SONAME 软链（修复：严格校验后物化为非软链普通文件副本，限深度 `<= 8` 并保留环路/炸弹守卫）。
+  8. **测试卫生问题**：隔离 `tests/test_multi_engine_standalone.py` HF 缓存；消除 `tests/test_planner_execute.py` 硬编码 `2026-12-31` 过期时间炸弹。
+- **如实记录的 3 项未关闭后续事项（未宣称已修复）**：
+  - `llama.cpp b13801` 的 `convert_hf_to_gguf.py` 依赖同级 `conversion/` 与 `gguf-py/` 目录（PyPI `gguf==0.19.0` 缺失 `MODEL_TENSOR.ATTN_QKV_GATE`）；`llama_cpp.py` 的单文件 `CONVERT_SCRIPT_URL` 尚未携带这两个目录。
+  - `mlx.render_recipe` 当前输出扁平键而不含 `hyperparameters:` 包裹层（结构化 OOM 修补适用于 `unsloth_trl.yaml` / 结构化配方；真实 Apple Silicon MLX 待硬件验证）。
+  - 远端 `eval.py` 跨境 US→CN `scp` 重传 `17.6 MB` adapter 在 `180s` 超时（RTX 3080 Ti 机内 run dir 下 `job-w26-eval-r1` 退出码 `0`）。
+- **六层实测证据（脱敏，无公网 IP / 密钥 / 密码）**：
+  - **Layer 1 容器**：`ftflow-runtime:0.1`，`FTFLOW_CONTAINER=1 uv run pytest tests/test_container.py` **`16 passed in 2.33s`（`0 skipped`）**，`ftflow run demo --container` `exit=0`。
+  - **Layer 2 本机矩阵（`14/14 passed`）**：数据/G1–G6/pre-commit/归档、数据 Agent R4、蒸馏缓存、`unsloth_trl` 指标/retry/OOM 自愈、`daemon kill -9` 重接管、localhost `sshd` 故障注入（`unpinned=18`、`tamper=18`、`offline_lt60=raise13`、`lost_ge60=return13`、`concurrent=17`、`collect=0`、`stop=ok`）、官方 `llama.cpp b13801` SHA-256 安装（10 SONAME 软链物化为普通文件，磁盘 0 软链）、v2.0 离线 CLI 与 `-I -S` `python_sandbox`。
+  - **Layer 3 Web / MCP / 浏览器**：`/api` RFC 9457 `401`/`400`、`Idempotency-Key` `202`→`200`、SSE `done`、`/mcp` 9 工具 JSON-RPC 2.0 与 L3 审批卡；浏览器 GUI 端到端走通 `HomeView` / `WorkspaceView` / `PlaygroundView` / `Doctor` / `Settings` / `TargetsPanel`（捕获并修复深链缺陷，Vitest 验证）。
+  - **Layer 4 CompShare RTX 3080 Ti 真机**（`cn-wlcb-01`，驱动 `595.80`，系统 `torch 2.7.1+cu126 / cuda 12.6`；临时实例 `uhost-1zmgmhjvefrk` 已停止并删除，列表仅保留既有 `uhost-1zgwhus19t0j` `Stopped`）：
+    - `sft-proj` QLoRA `exp-002`（`job-20270102-005218-06cd`）：`exit_code=0`，`unpinned_exit=18`，`17,640,808` B，`vram_mib=1308`，loss `4.293→3.108→2.519→2.152`，`mean_token_accuracy` `0.3333→0.612`。
+    - `dpo-proj` QLoRA `exp-001`（`job-20270102-005637-9d8c`）：`exit_code=0`，`141s`，`17,640,808` B，`vram_mib=1314`，loss `0.6931→0.02513→0.002579`，`rewards/margins` `0→3.671→5.961`。
+    - `grpo-proj` GRPO-DAPO `exp-001`（`job-20270102-005858-cecf`）：`exit_code=0`，`167s`，`35,237,104` B，`vram_mib=1358`，自定义 `graders/keyword_reward.py:reward_func` 同步并执行，`reward=1.0`，`entropy` `2.456→4.58`（注：一致关键词奖励导致 `frac_reward_zero_std=1`、`loss=0`）。
+    - `job-w26-eval-r1` 在 RTX 3080 Ti 机内退出码 `0`（因运行于 `r1_job_id` workdir，本地 `fetch_artifacts` 未收得 `evaluation.json`）。
+  - **本机 CPU 复核（使用上述 GPU 训练所得 `exp-002` adapter，非远端 GPU 执行）**：
+    - `eval.py`：`base loss=2.8246 / ppl=16.8544 / char_f1=0.1993` → `finetuned loss=1.2779 / ppl=3.5891 / char_f1=0.7033`（`Δloss=-1.5467`，`Δchar_f1=+0.504`）；2 轮 `Safe-AutoResearch`（`ar-33707bf68e79`，`stopped_budget`，`best_round=1`，`best_metric_value=1.2779`）。
+    - `unsloth_trl.export_command` FP16 merge：`model.safetensors` `988,097,536` B；`llama.cpp b13801`（临时目录补齐 `conversion/` + `gguf-py/` 后）：`model-f16.gguf`（`994,156,512` B）→ `imatrix.dat`（`2,039,008` B）→ `model-q4_k_m.gguf`（`397,813,408` B，压缩比 `0.4002`，魔数校验通过）；`serve/app.py` `/health` 与 `/v1/chat/completions` 返回 `200`。
+  - **Layer 5 CI**：`local_ci.sh host`（Web 主包 `index-BLhOfROa.js` `311.73 kB`，Vitest `23` 文件 `175 passed`，`check_hygiene.mjs` + `6/6`，Rust `18 passed`，`ruff`/`mypy`/`fitness_check.sh`/`uv build` 退出码 `0`，pytest 三片 `702+1059+1089 = 2850 passed, 0 failed, 1 skipped`）；`FTFLOW_CONTAINER=1` `16 passed, 0 skipped`；`local_ci.sh act desktop-core` `Job succeeded`（`18 passed`）。
+
+### Wave 25-GPU — M5 `unsloth_trl` 真机 GPU 修复、CompShare RTX 3080 Ti LoRA/QLoRA 闭环与测试基线（`8570461`，merge `14e8818`，2026-12-30）
 
 - **依赖钉死与 CLI/配方编译修复**：
   - `src/ftflow/adapters/unsloth_trl.py`（`834` 行）与 `src/ftflow/deploy/_remote_venv.py`（`627` 行）：仅对 `unsloth_trl` 升级 `unsloth==2026.12.18`（修复 `unsloth==2026.12.1` PyPI `ResolutionImpossible`）与 `peft==0.22.0`（修复 `peft==0.18.1` 与 `torchao==0.18.0` 的 `LinearActivationQuantizedTensor` `ImportError`；`llamafactory.py` 与 `mlx.py` 维持 `peft==0.18.1`，因 `llamafactory==0.9.5` 钉死 `peft<=0.18.1,>=0.18.0`）。

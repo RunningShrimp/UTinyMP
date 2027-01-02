@@ -58,24 +58,35 @@ def engine_available(binary: str) -> bool:
     return shutil.which(binary) is not None
 
 
+def _strip_unquoted_comment(raw: str) -> str:
+    quote: str | None = None
+    for idx, ch in enumerate(raw):
+        if ch in ("'", '"') and (idx == 0 or raw[idx - 1] != "\\"):
+            quote = None if quote == ch else (ch if quote is None else quote)
+        elif ch == "#" and quote is None and (idx == 0 or raw[idx - 1].isspace()):
+            return raw[:idx].strip()
+    return raw.strip()
+
+
 def _extract_model_name_or_path(recipe: Path) -> str | None:
-    """从 YAML 配方提取 model_name_or_path（纯标准库，仅解析顶层键值）。"""
+    """从 YAML 配方提取顶层 model_name_or_path（纯标准库，忽略缩进行与行内注释）。"""
     try:
         text = recipe.read_text(encoding="utf-8")
     except OSError:
         return None
     for line in text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+        if not line or line[0].isspace() or line.startswith("#"):
             continue
-        if not stripped.startswith("model_name_or_path:"):
+        if not line.startswith("model_name_or_path:"):
             continue
-        raw = stripped.split(":", 1)[1].strip()
+        raw = _strip_unquoted_comment(line.split(":", 1)[1].strip())
         if not raw:
             return None
         if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("'", '"'):
             raw = raw[1:-1].strip()
-        return raw or None
+        if not raw or raw.startswith("-"):
+            return None
+        return raw
     return None
 
 
@@ -84,15 +95,17 @@ def _maybe_resolve_modelscope_model(recipe: Path) -> str | None:
     if os.environ.get("USE_MODELSCOPE_HUB") != "1" or ENGINE_BIN != "python":
         return None
     model_id = _extract_model_name_or_path(recipe)
-    if not model_id or "/" not in model_id or Path(model_id).exists():
+    if not model_id or model_id.startswith("-") or "/" not in model_id or Path(model_id).exists():
         return None
     try:
         snapshot_download = importlib.import_module("modelscope").snapshot_download
-        resolved = snapshot_download(model_id)
+        resolved = str(snapshot_download(model_id)).strip()
     except Exception as exc:  # noqa: BLE001 - 回退让下游引擎自行处理下载
         print(f"[train] modelscope 预下载跳过（{model_id}）：{exc}", file=sys.stderr)
         return None
-    return str(resolved).strip() or None
+    if not resolved or resolved.startswith("-"):
+        return None
+    return resolved
 
 
 def main() -> int:

@@ -486,3 +486,94 @@ def test_install_cleans_staging_on_keyboard_interrupt(
     tag_dir = root / llama_cpp.CACHE_REL_ROOT / asset.tag
     assert tag_dir.is_dir()
     assert not list(tag_dir.glob(".staging-*"))
+
+
+def test_extract_tar_gz_materializes_chained_soname_symlinks(tmp_path: Path) -> None:
+    """官方归档同目录 SONAME 链（libfoo.so -> .1 -> .1.2.3）物化为普通非软链文件。"""
+    payload = b"ELF-MOCK-LIB-PAYLOAD"
+    archive = _build_tar_gz(
+        [
+            ("llama-b13801/libfoo.so", b"libfoo.so.1", 0o777, tarfile.SYMTYPE),
+            ("llama-b13801/libfoo.so.1", b"libfoo.so.1.2.3", 0o777, tarfile.SYMTYPE),
+            ("llama-b13801/libfoo.so.1.2.3", payload, 0o755, tarfile.REGTYPE),
+        ]
+    )
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    llama_cpp._extract_tar_gz(archive, stage)
+    lib_dir = stage / "llama-b13801"
+    for name in ("libfoo.so", "libfoo.so.1", "libfoo.so.1.2.3"):
+        path = lib_dir / name
+        assert path.is_file()
+        assert not path.is_symlink()
+        assert path.read_bytes() == payload
+    assert (lib_dir / "libfoo.so").stat().st_mode & 0o111 == 0
+
+
+@pytest.mark.parametrize(
+    ("entries", "max_bytes"),
+    [
+        (
+            [
+                ("llama-b13801/libfoo.so.1", b"ok", 0o644, tarfile.REGTYPE),
+                ("llama-b13801/libfoo.so", b"../libfoo.so.1", 0o777, tarfile.SYMTYPE),
+            ],
+            1024,
+        ),
+        (
+            [
+                ("llama-b13801/libfoo.so", b"/lib/libfoo.so.1", 0o777, tarfile.SYMTYPE),
+            ],
+            1024,
+        ),
+        (
+            [
+                ("llama-b13801/target", b"ok", 0o644, tarfile.REGTYPE),
+                ("llama-b13801/sym", b"target", 0o777, tarfile.SYMTYPE),
+            ],
+            1024,
+        ),
+        (
+            [
+                ("llama-b13801/libdangling.so", b"libmissing.so.1", 0o777, tarfile.SYMTYPE),
+            ],
+            1024,
+        ),
+        (
+            [
+                ("llama-b13801/liba.so", b"libb.so", 0o777, tarfile.SYMTYPE),
+                ("llama-b13801/libb.so", b"liba.so", 0o777, tarfile.SYMTYPE),
+            ],
+            1024,
+        ),
+        (
+            [
+                ("llama-b13801/libbig.so.1", b"123456", 0o644, tarfile.REGTYPE),
+                ("llama-b13801/libbig.so", b"libbig.so.1", 0o777, tarfile.SYMTYPE),
+            ],
+            10,
+        ),
+        (
+            [
+                ("llama-b13801/libdup.so.1", b"ok", 0o644, tarfile.REGTYPE),
+                ("llama-b13801/libdup.so", b"existing", 0o644, tarfile.REGTYPE),
+                ("llama-b13801/libdup.so", b"libdup.so.1", 0o777, tarfile.SYMTYPE),
+            ],
+            1024,
+        ),
+    ],
+)
+def test_extract_tar_gz_rejects_unsafe_soname_links(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    entries: list[tuple[str, bytes, int, bytes]],
+    max_bytes: int,
+) -> None:
+    monkeypatch.setattr(llama_cpp, "MAX_EXTRACTED_BYTES", max_bytes)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    archive = _build_tar_gz(entries)
+    with pytest.raises(FtwError) as err:
+        llama_cpp._extract_tar_gz(archive, stage)
+    assert err.value.code == EXIT_PREFLIGHT
+

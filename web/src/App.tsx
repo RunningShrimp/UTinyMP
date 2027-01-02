@@ -1,5 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
-import { AppActiveView } from "./app/AppActiveView";
+import { AppActiveView, parseInitialUrlRoute } from "./app/AppActiveView";
 import {
   JOB_POLL_INTERVAL_MS,
   LOCAL_TARGET,
@@ -81,8 +81,12 @@ export function App() {
   const [recommendDetailsOpen, setRecommendDetailsOpen] = useState(false);
   const [synthWizardOpen, setSynthWizardOpen] = useState(false);
   const [publicHubOpen, setPublicHubOpen] = useState(false);
-  // 视图切换不引路由库：主视图互斥渲染，默认首页提供双起点与一键示例体验。
-  const [view, setView] = useState<ActiveView>("home");
+  // 视图切换不引路由库：主视图互斥渲染，支持从 URL 查询参数直达视图与会话（如 /mcp 审批链接）。
+  const [initialRoute] = useState(() => parseInitialUrlRoute());
+  const [view, setView] = useState<ActiveView>(initialRoute.view);
+  const [initialConversationId, setInitialConversationId] = useState<string | null>(
+    initialRoute.conversationId,
+  );
   const [health, setHealth] = useState<Health | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -341,9 +345,10 @@ export function App() {
     }
   }, [confirmStopJobId, jobs]);
 
-  // 离开工程工作台时关闭当前日志流，切回时不静默重连。
+  // 离开工程工作台时关闭当前日志流，切回时不静默重连；离开对话视图时清掉 URL 会话种子。
   useEffect(() => {
     if (view !== "workspace") setLogTarget(null);
+    if (view !== "chat") setInitialConversationId(null);
   }, [view]);
 
   // 切换 token 或清空待处理深链时重置刷新状态，避免旧请求串扰后续跳转。
@@ -695,6 +700,7 @@ export function App() {
             publicHubOpen={publicHubOpen}
             recommendDetailsOpen={recommendDetailsOpen}
             workspaceProps={workspaceProps}
+            initialConversationId={initialConversationId}
             onNavigate={setView}
             onToggleDevTools={setDevToolsOpen}
             onToggleSynthWizard={() => setSynthWizardOpen((open) => !open)}

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import json
 import os
@@ -18,15 +19,24 @@ from typing import Any
 
 TRAIN_RECIPE_REL = Path("train") / "recipe.yaml"
 FALLBACK_RECIPE_REL = Path("recipes") / "llamafactory_sft.yaml"
+FALLBACK_RECIPE_CANDIDATES = (
+    FALLBACK_RECIPE_REL,
+    Path("recipes") / "unsloth_trl.yaml",
+    Path("recipes") / "mlx_lora.yaml",
+)
 QUANT_BITS_4BIT = 4
 PRIMARY_CUDA_DEVICE = 0
 
 
 def resolve_recipe(root: Path) -> Path:
-    """优先读 train/recipe.yaml，不存在再回退 recipes/llamafactory_sft.yaml。"""
+    """优先读非软链 train/recipe.yaml，否则按多引擎配方候选依次回退。"""
     primary = root / TRAIN_RECIPE_REL
-    if primary.is_file():
+    if not primary.is_symlink() and primary.is_file():
         return primary
+    for rel in FALLBACK_RECIPE_CANDIDATES:
+        candidate = root / rel
+        if not candidate.is_symlink() and candidate.is_file():
+            return candidate
     return root / FALLBACK_RECIPE_REL
 
 
@@ -174,6 +184,18 @@ def resolve_model_path(model_id: str, root: Path) -> str:
             )
             if found is not None:
                 return str(found)
+    if (
+        os.environ.get("USE_MODELSCOPE_HUB") == "1"
+        and "/" in model_id
+        and not model_id.startswith("-")
+    ):
+        try:
+            snapshot_download = importlib.import_module("modelscope").snapshot_download
+            downloaded = str(snapshot_download(model_id)).strip()
+            if downloaded and not downloaded.startswith("-"):
+                return downloaded
+        except Exception:  # noqa: BLE001 - 下载失败回退 model_id 交由上游处理
+            return model_id
     return model_id
 
 
@@ -196,11 +218,12 @@ def select_dtype(torch_mod: Any, device: str, recipe: dict[str, Any]) -> Any:
 
 
 def load_quant_config(device: str, recipe: dict[str, Any], compute_dtype: Any) -> Any | None:
-    """仅在 CUDA 且配方指定 quantization_bit 为 4 或 '4' 时启用 NF4；缺包时告警并回退。"""
-    if device != "cuda" or recipe.get("quantization_bit") not in (
-        QUANT_BITS_4BIT,
-        str(QUANT_BITS_4BIT),
-    ):
+    """在 CUDA 且配方指定 quantization_bit=4/'4' 或 load_in_4bit=True 时启用 NF4。"""
+    wants_4bit = (
+        recipe.get("quantization_bit") in (QUANT_BITS_4BIT, str(QUANT_BITS_4BIT))
+        or recipe.get("load_in_4bit") is True
+    )
+    if device != "cuda" or not wants_4bit:
         return None
     try:
         spec = importlib.util.find_spec("bitsandbytes")

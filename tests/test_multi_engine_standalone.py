@@ -587,3 +587,103 @@ def test_unsloth_trl_method_overrides_and_dataset_sort_priority(tmp_path: Path) 
     assert qlora_cfg["use_peft"] is True
 
 
+def test_dataset_unicode_symlink_train_parser_and_runtime_multi_engine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import types
+
+    proj_dir = _make_project(
+        tmp_path, "trl-rt", steps=[{"task": "sft", "method": "qlora", "backend": "unsloth_trl"}]
+    )
+    # 1. _latest_processed_dataset_dir rejects symlinked train.jsonl and ranks ASCII > Unicode.
+    proc = proj_dir / "datasets" / "processed"
+    v_ok = proc / "v002"
+    v_ok.mkdir(parents=True)
+    (v_ok / "train.jsonl").write_text("{}\n", encoding="utf-8")
+    v_uni = proc / "v٢٠"
+    v_uni.mkdir(parents=True)
+    (v_uni / "train.jsonl").write_text("{}\n", encoding="utf-8")
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("{}\n", encoding="utf-8")
+    v_sym = proc / "v999"
+    v_sym.mkdir(parents=True)
+    (v_sym / "train.jsonl").symlink_to(outside)
+    assert unsloth_trl._latest_processed_dataset_dir(proj_dir) == "datasets/processed/v002"
+
+    # 2. train.py.tpl parser ignores indented lines, strips inline comments, rejects leading '-'.
+    t_spec = importlib.util.spec_from_file_location(
+        "gen_train_sec", proj_dir / "train" / "train.py"
+    )
+    assert t_spec is not None and t_spec.loader is not None
+    t_mod = importlib.util.module_from_spec(t_spec)
+    t_spec.loader.exec_module(t_mod)
+
+    recipe_a = tmp_path / "r_a.yaml"
+    recipe_a.write_text(
+        "nested:\n  model_name_or_path: fake/nested\n"
+        "model_name_or_path: Qwen/Qwen2.5-0.5B-Instruct # comment\n",
+        encoding="utf-8",
+    )
+    assert t_mod._extract_model_name_or_path(recipe_a) == "Qwen/Qwen2.5-0.5B-Instruct"
+
+    recipe_dash = tmp_path / "r_dash.yaml"
+    recipe_dash.write_text("model_name_or_path: '--malicious/flag'\n", encoding="utf-8")
+    assert t_mod._extract_model_name_or_path(recipe_dash) is None
+
+    fake_ms = types.ModuleType("modelscope")
+    fake_ms.snapshot_download = lambda _mid: "--evil-path"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "modelscope", fake_ms)
+    monkeypatch.setenv("USE_MODELSCOPE_HUB", "1")
+    assert t_mod._maybe_resolve_modelscope_model(recipe_a) is None
+
+    # 3. _runtime.py.tpl multi-engine resolve_recipe, load_in_4bit, and ModelScope fallback.
+    r_spec = importlib.util.spec_from_file_location("gen_rt_multi", proj_dir / "_runtime.py")
+    assert r_spec is not None and r_spec.loader is not None
+    r_mod = importlib.util.module_from_spec(r_spec)
+    r_spec.loader.exec_module(r_mod)
+
+    assert r_mod.resolve_recipe(proj_dir) == proj_dir / "train" / "recipe.yaml"
+    (proj_dir / "train" / "recipe.yaml").unlink()
+    assert r_mod.resolve_recipe(proj_dir) == proj_dir / "recipes" / "unsloth_trl.yaml"
+    # Symlinked primary recipe is skipped cleanly.
+    sym_primary = proj_dir / "train" / "recipe.yaml"
+    sym_primary.symlink_to(recipe_a)
+    assert r_mod.resolve_recipe(proj_dir) == proj_dir / "recipes" / "unsloth_trl.yaml"
+    mlx_dir = _make_project(
+        tmp_path, "mlx-rt", steps=[{"task": "sft", "method": "lora", "backend": "mlx"}]
+    )
+    (mlx_dir / "train" / "recipe.yaml").unlink()
+    assert r_mod.resolve_recipe(mlx_dir) == mlx_dir / "recipes" / "mlx_lora.yaml"
+
+    fake_bnb = types.ModuleType("transformers")
+
+    class _FakeBnbConfig:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    fake_bnb.BitsAndBytesConfig = _FakeBnbConfig  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", fake_bnb)
+    monkeypatch.setattr(r_mod.importlib.util, "find_spec", lambda _n: object())
+    qc = r_mod.load_quant_config("cuda", {"load_in_4bit": True}, "fp16")
+    assert isinstance(qc, _FakeBnbConfig)
+    assert qc.kwargs["load_in_4bit"] is True
+    assert r_mod.load_quant_config("cpu", {"load_in_4bit": True}, "fp32") is None
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf" / "hub"))
+    monkeypatch.setenv("MODELSCOPE_CACHE", str(tmp_path / "ms"))
+    uncached_id = "org-fake/uncached-w26-model"
+    good_snap = str(tmp_path / "ms-snap")
+    fake_ms.snapshot_download = lambda _mid: good_snap  # type: ignore[attr-defined]
+    assert r_mod.resolve_model_path(uncached_id, proj_dir) == good_snap
+
+    def _boom(_mid: str) -> str:
+        raise RuntimeError("offline")
+
+    fake_ms.snapshot_download = _boom  # type: ignore[attr-defined]
+    assert r_mod.resolve_model_path(uncached_id, proj_dir) == uncached_id
+
+
+

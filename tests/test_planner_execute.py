@@ -10,6 +10,7 @@ docs/design/agent-workflow/09-contracts.md §3/§4/§8（#6/#7/#8 迁移）。
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -112,7 +113,7 @@ def _to_staging_with_card(root: Path, cid: str, project: str) -> chat.ApprovalRe
             "scope_key": f"deploy:{project}:local",
         },
         summary="测试起训卡片",
-        expires_at="2026-12-31T00:00:00+00:00",
+        expires_at=(datetime.now(UTC) + timedelta(days=1)).isoformat(),
     )
 
 

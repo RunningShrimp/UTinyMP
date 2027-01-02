@@ -7,12 +7,30 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+import yaml
+
 from ftflow.core import hardware, models, selector
+from ftflow.core.errors import FtwError
+
+_BLOCK_SCALAR_RE = re.compile(r"^(\s*)[^#\s][^:]*:\s*[>|][+-]?\d*\s*(?:#.*)?$")
+_SECTION_KEY_RE = re.compile(r"^([A-Za-z0-9_]+):\s*(?:#.*)?$")
+_PLAIN_SCALAR_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-/]*$")
+_TRL_INDICATOR_KEYS = ("use_peft", "load_in_4bit", "lora_r", "max_length")
+_STRUCTURED_HYPER_MAP: dict[str, str] = {
+    "per_device_train_batch_size": "batch_size",
+    "gradient_accumulation_steps": "grad_accum",
+    "cutoff_len": "cutoff_len",
+}
+_STRUCTURED_LORA_MAP: dict[str, str] = {"lora_rank": "rank", "lora_alpha": "alpha"}
+_TRL_INSERTABLE = frozenset(
+    {"per_device_train_batch_size", "gradient_accumulation_steps", "max_length"}
+)
 
 # 白名单的边界：再往下就不是「自救」，得人工决定。
 MIN_BATCH_SIZE = 1
@@ -489,3 +507,246 @@ def plan_fix(
     if fixes:
         return Plan(tuple(fixes), False, "白名单内自愈", tuple(evidence))
     return exhausted_plan(hyper, options, evidence, step_context=step_context, context=context)
+
+
+def classify_recipe_format(parsed: Any) -> Literal["structured", "compiled_trl", "flat"]:
+    """识别配方结构：structured（含 hyperparameters 映射）、compiled_trl 或 flat。"""
+    if not isinstance(parsed, dict):
+        return "flat"
+    if isinstance(parsed.get("hyperparameters"), dict):
+        return "structured"
+    if "finetuning_type" not in parsed and any(k in parsed for k in _TRL_INDICATOR_KEYS):
+        return "compiled_trl"
+    return "flat"
+
+
+def _fmt_scalar(value: int | float | str | bool) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    return value if _PLAIN_SCALAR_RE.match(value) else json.dumps(value, ensure_ascii=False)
+
+
+def _method_from_values(values: dict[str, Any]) -> str | None:
+    if "finetuning_type" not in values:
+        return None
+    ft_type = values.get("finetuning_type")
+    quant_bit = values.get("quantization_bit")
+    if ft_type == "full":
+        return "full"
+    return "qlora" if quant_bit == 4 else "lora"
+
+
+def _structured_targets(
+    parsed: dict[str, Any], values: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    top: dict[str, Any] = {}
+    if "model_name_or_path" in values and values["model_name_or_path"] is not None:
+        top["model_name_or_path"] = values["model_name_or_path"]
+    for flag in ("bf16", "fp16"):
+        if flag in values and flag in parsed:
+            top[flag] = False if values[flag] is None else bool(values[flag])
+    method = _method_from_values(values)
+    if method is not None:
+        if "method" in parsed:
+            top["method"] = method
+        if "load_in_4bit" in parsed:
+            top["load_in_4bit"] = values.get("quantization_bit") == 4
+        if "quantize" in parsed:
+            top["quantize"] = values.get("quantization_bit") == 4
+    hyper: dict[str, Any] = {}
+    for flat_key, sub_key in _STRUCTURED_HYPER_MAP.items():
+        if flat_key in values and values[flat_key] is not None:
+            hyper[sub_key] = values[flat_key]
+    lora: dict[str, Any] = {}
+    if isinstance(parsed.get("lora"), dict):
+        for flat_key, sub_key in _STRUCTURED_LORA_MAP.items():
+            if flat_key in values and values[flat_key] is not None:
+                lora[sub_key] = values[flat_key]
+    return {"": top, "hyperparameters": hyper, "lora": lora}
+
+
+def _compiled_trl_targets(parsed: dict[str, Any], values: dict[str, Any]) -> dict[str, Any]:
+    targets: dict[str, Any] = {}
+    for src, dst in (
+        ("per_device_train_batch_size", "per_device_train_batch_size"),
+        ("gradient_accumulation_steps", "gradient_accumulation_steps"),
+        ("cutoff_len", "max_length"),
+        ("lora_rank", "lora_r"),
+        ("lora_alpha", "lora_alpha"),
+        ("model_name_or_path", "model_name_or_path"),
+    ):
+        if src in values and values[src] is not None:
+            targets[dst] = values[src]
+    for flag in ("bf16", "fp16"):
+        if flag in values:
+            targets[flag] = False if values[flag] is None else bool(values[flag])
+    method = _method_from_values(values)
+    if method is not None:
+        if "use_peft" in parsed:
+            targets["use_peft"] = method != "full"
+        if "load_in_4bit" in parsed:
+            targets["load_in_4bit"] = values.get("quantization_bit") == 4
+    return targets
+
+
+def _replace_yaml_kv_line(line: str, indent_str: str, key: str, value: Any) -> str:
+    rendered = _fmt_scalar(value)
+    tail = line.split(":", 1)[1]
+    if "#" in tail:
+        hash_idx = tail.index("#")
+        prefix = tail[:hash_idx]
+        sep = " " if prefix and prefix[-1].isspace() else ""
+        return f"{indent_str}{key}: {rendered}{sep}{tail[hash_idx:]}"
+    return f"{indent_str}{key}: {rendered}"
+
+
+def _flush_missing_hyper(
+    out: list[str], hyper_targets: dict[str, Any], seen_hyper: set[str], indent_str: str = "  "
+) -> None:
+    for key, val in hyper_targets.items():
+        if key not in seen_hyper:
+            out.append(f"{indent_str}{key}: {_fmt_scalar(val)}")
+            seen_hyper.add(key)
+
+
+def _expand_flow_hyper_lines(parsed: dict[str, Any], hyper_targets: dict[str, Any]) -> list[str]:
+    merged = {**parsed["hyperparameters"], **hyper_targets}
+    dumped = yaml.safe_dump({"hyperparameters": merged}, allow_unicode=True, sort_keys=False)
+    return dumped.rstrip("\n").splitlines()
+
+
+def patch_structured_recipe_text(
+    text: str, parsed: dict[str, Any], values: dict[str, Any]
+) -> str:
+    """按顶层/hyperparameters/lora 段原位改写结构化配方并保留注释与缩进。"""
+    sections = _structured_targets(parsed, values)
+    out: list[str] = []
+    seen_hyper: set[str] = set()
+    section = ""
+    hyper_indent = "  "
+    block_indent: int | None = None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if block_indent is not None:
+            if not stripped or indent > block_indent:
+                out.append(line)
+                continue
+            block_indent = None
+        if indent == 0 and stripped and not stripped.startswith("#"):
+            if section == "hyperparameters":
+                _flush_missing_hyper(out, sections["hyperparameters"], seen_hyper, hyper_indent)
+            sec_match = _SECTION_KEY_RE.match(line)
+            if sec_match:
+                section = sec_match.group(1)
+                out.append(line)
+                continue
+            section = ""
+            key = stripped.split(":", 1)[0].strip() if ":" in stripped else ""
+            if key == "hyperparameters" and stripped.split(":", 1)[1].lstrip().startswith("{"):
+                out.extend(_expand_flow_hyper_lines(parsed, sections["hyperparameters"]))
+                seen_hyper.update(sections["hyperparameters"])
+                continue
+        if stripped and not stripped.startswith(("#", "-")):
+            key = stripped.split(":", 1)[0].strip() if ":" in stripped else ""
+            if indent == 0 and key in sections[""]:
+                out.append(_replace_yaml_kv_line(line, "", key, sections[""][key]))
+                continue
+            if indent > 0 and section == "hyperparameters":
+                hyper_indent = line[:indent]
+            if indent > 0 and section in ("hyperparameters", "lora") and key in sections[section]:
+                if section == "hyperparameters":
+                    seen_hyper.add(key)
+                out.append(_replace_yaml_kv_line(line, line[:indent], key, sections[section][key]))
+                continue
+        out.append(line)
+        marker = _BLOCK_SCALAR_RE.match(line)
+        if marker is not None:
+            block_indent = len(marker.group(1))
+    if section == "hyperparameters":
+        _flush_missing_hyper(out, sections["hyperparameters"], seen_hyper, hyper_indent)
+    return "\n".join(out) + "\n"
+
+
+def patch_compiled_trl_recipe_text(
+    text: str, parsed: dict[str, Any], values: dict[str, Any]
+) -> str:
+    """原位改写已编译的扁平 TRL run_dir/recipe.yaml，缺省可选键按白名单追加。"""
+    targets = _compiled_trl_targets(parsed, values)
+    out: list[str] = []
+    seen: set[str] = set()
+    block_indent: int | None = None
+    for line in text.splitlines():
+        stripped = line.lstrip()
+        indent = len(line) - len(stripped)
+        if block_indent is not None:
+            if not stripped or indent > block_indent:
+                out.append(line)
+                continue
+            block_indent = None
+        if indent == 0 and stripped and not stripped.startswith(("#", "-")) and ":" in stripped:
+            key = stripped.split(":", 1)[0].strip()
+            if key in targets:
+                seen.add(key)
+                out.append(_replace_yaml_kv_line(line, "", key, targets[key]))
+                continue
+        out.append(line)
+        marker = _BLOCK_SCALAR_RE.match(line)
+        if marker is not None:
+            block_indent = len(marker.group(1))
+    for key, val in targets.items():
+        if key not in seen and key in _TRL_INSERTABLE:
+            out.append(f"{key}: {_fmt_scalar(val)}")
+    return "\n".join(out) + "\n"
+
+
+def _strict_match(expected: Any, actual: Any) -> bool:
+    if isinstance(expected, bool):
+        return isinstance(actual, bool) and actual is expected
+    if isinstance(expected, str):
+        return isinstance(actual, str) and actual == expected
+    return _is_strict_int(actual) and actual == expected
+
+
+def assert_multi_engine_recipe_values(
+    path: Path, text: str, parsed: dict[str, Any], values: dict[str, Any]
+) -> None:
+    """回读校验结构化多引擎配方或编译态扁平 TRL 配方目标键。"""
+    del text
+    kind = classify_recipe_format(parsed)
+    if kind == "structured":
+        sections = _structured_targets(parsed, values)
+        for sec, mapping in sections.items():
+            container = parsed if sec == "" else parsed.get(sec)
+            if not mapping:
+                continue
+            if not isinstance(container, dict):
+                raise FtwError(f"配方 {path.name} 缺少 {sec} 段，已回滚")
+            for key, expected in mapping.items():
+                actual = container.get(key)
+                if not _strict_match(expected, actual):
+                    raise FtwError(
+                        f"配方 {path.name} 的 {sec + '.' if sec else ''}{key} "
+                        f"改完后不是预期的 {expected!r}（实际 {actual!r}），已回滚"
+                    )
+        return
+    for key, expected in _compiled_trl_targets(parsed, values).items():
+        actual = parsed.get(key)
+        if not _strict_match(expected, actual):
+            raise FtwError(
+                f"配方 {path.name} 的 {key} 改完后不是预期的 {expected!r}"
+                f"（实际 {actual!r}），已回滚"
+            )
+
+
+def safe_load_recipe_dict(text: str) -> dict[str, Any] | None:
+    """解析配方 YAML 为 dict；失败或非映射返回 None。"""
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return None
+    return parsed if isinstance(parsed, dict) else None

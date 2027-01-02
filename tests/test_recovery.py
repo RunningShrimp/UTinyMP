@@ -1823,3 +1823,154 @@ def test_patch_recipes_rejects_symlinked_recipes_dir(tmp_path: Path) -> None:
         )
     assert run_exc.value.code == EXIT_CONFIG
     assert outside_file.read_text(encoding="utf-8") == sentinel
+
+
+def test_apply_plan_unsloth_trl_structured_and_compiled_recipe_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """apply_plan 在真实 unsloth_trl 结构化配方与编译态 TRL run_dir/recipe.yaml 上原子更新。"""
+    from ftflow.core import runner, spec
+
+    _root, project = prepare(tmp_path)
+    spec_path = project / "project.yaml"
+    spec_data = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
+    spec_data["training"]["steps"][0]["backend"] = "unsloth_trl"
+    spec_data["training"]["steps"][0]["method"] = "lora"
+    spec_data["training"]["steps"][0]["precision"] = "bf16"
+    spec_data["training"]["hyperparameters"]["batch_size"] = 4
+    spec_data["training"]["hyperparameters"]["grad_accum"] = 2
+    spec_data["training"].setdefault("backend_options", {})["cutoff_len"] = 1024
+    spec_path.write_text(
+        yaml.safe_dump(spec_data, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    loaded, errs = spec.load_project(spec_path)
+    assert not errs
+    rendered = generator.render_files(loaded)
+    unsloth_path = project / "recipes" / "unsloth_trl.yaml"
+    unsloth_path.parent.mkdir(parents=True, exist_ok=True)
+    unsloth_path.write_text(rendered["recipes/unsloth_trl.yaml"], encoding="utf-8")
+
+    run_dir = project / "experiments" / "exp-001"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    compiled_path = runner.write_run_recipe(project, run_dir, runner.RunOptions())
+    plan = recovery.Plan(
+        fixes=(
+            recovery.Fix("batch_size", 4, 2, "OOM 减半 batch"),
+            recovery.Fix("grad_accum", 2, 4, "OOM 翻倍 grad_accum"),
+            recovery.Fix("cutoff_len", 1024, 512, "OOM 压缩 cutoff_len"),
+        ),
+        requires_approval=False,
+        reason="白名单内自愈",
+        evidence=("CUDA out of memory",),
+    )
+
+    recovery.apply_plan(project, run_dir, plan)
+
+    updated_spec = load_project(spec_path)[0]
+    assert updated_spec.training.hyperparameters["batch_size"] == 2
+    assert updated_spec.training.hyperparameters["grad_accum"] == 4
+    assert updated_spec.training.backend_options["cutoff_len"] == 512
+
+    updated_unsloth = yaml.safe_load(unsloth_path.read_text(encoding="utf-8"))
+    assert updated_unsloth["hyperparameters"]["batch_size"] == 2
+    assert updated_unsloth["hyperparameters"]["grad_accum"] == 4
+    assert updated_unsloth["hyperparameters"]["cutoff_len"] == 512
+
+    updated_compiled = yaml.safe_load(compiled_path.read_text(encoding="utf-8"))
+    assert updated_compiled["per_device_train_batch_size"] == 2
+    assert updated_compiled["gradient_accumulation_steps"] == 4
+    assert updated_compiled["max_length"] == 512
+
+    # 校验失败时 project.yaml、recipes/unsloth_trl.yaml 与 run_dir/recipe.yaml 全部回滚。
+    spec_snap = spec_path.read_text(encoding="utf-8")
+    unsloth_snap = unsloth_path.read_text(encoding="utf-8")
+    compiled_snap = compiled_path.read_text(encoding="utf-8")
+
+    def _boom_assert(path: Path, _values: dict[str, Any]) -> None:
+        if path == compiled_path:
+            raise FtwError("模拟编译配方校验失败")
+
+    monkeypatch.setattr(recovery, "_assert_recipe_values", _boom_assert)
+    bad_plan = recovery.Plan(
+        fixes=(recovery.Fix("batch_size", 2, 1, "二次自愈"),),
+        requires_approval=False,
+        reason="白名单内自愈",
+        evidence=("CUDA out of memory",),
+    )
+    with pytest.raises(FtwError, match="模拟编译配方校验失败"):
+        recovery.apply_plan(project, run_dir, bad_plan)
+    assert spec_path.read_text(encoding="utf-8") == spec_snap
+    assert unsloth_path.read_text(encoding="utf-8") == unsloth_snap
+    assert compiled_path.read_text(encoding="utf-8") == compiled_snap
+
+    # 验证结构化 mlx/quantize/lora/method/precision 分支。
+    mlx_text = (
+        "backend: mlx\nmethod: qlora\nquantize: true\nbf16: true\n"
+        "hyperparameters:\n  batch_size: 4\n  grad_accum: 2\n"
+        "lora:\n  rank: 16\n  alpha: 32\n"
+    )
+    from ftflow.supervisor import _recovery_plan as rp
+
+    mlx_parsed = yaml.safe_load(mlx_text)
+    vals: dict[str, Any] = {
+        "per_device_train_batch_size": 2,
+        "cutoff_len": 512,
+        "finetuning_type": "lora",
+        "quantization_bit": None,
+        "lora_rank": 8,
+        "lora_alpha": 16,
+        "bf16": None,
+    }
+    patched_mlx = rp.patch_structured_recipe_text(mlx_text, mlx_parsed, vals)
+    parsed_after = yaml.safe_load(patched_mlx)
+    rp.assert_multi_engine_recipe_values(Path("mlx_lora.yaml"), patched_mlx, parsed_after, vals)
+    assert parsed_after["method"] == "lora"
+    assert parsed_after["quantize"] is False
+    assert parsed_after["bf16"] is False
+    assert parsed_after["hyperparameters"]["batch_size"] == 2
+    assert parsed_after["hyperparameters"]["cutoff_len"] == 512
+    assert parsed_after["lora"]["rank"] == 8
+    assert parsed_after["lora"]["alpha"] == 16
+
+
+def test_structured_recipe_inserts_missing_hyper_and_expands_flow_dict() -> None:
+    """结构化配方缺失 hyperparameters.grad_accum/batch_size 或采用 flow 映射时应补齐。"""
+    from ftflow.supervisor import _recovery_plan as rp
+
+    vals: dict[str, Any] = {
+        "per_device_train_batch_size": 2,
+        "gradient_accumulation_steps": 8,
+        "cutoff_len": 512,
+    }
+    # 1. block 映射缺 grad_accum 与 cutoff_len（且用 4 空格缩进）。
+    block_text = (
+        "backend: unsloth_trl\n"
+        "hyperparameters:\n"
+        "    batch_size: 4\n"
+        "    epochs: 1\n"
+        "lora:\n"
+        "  rank: 16\n"
+    )
+    block_parsed = yaml.safe_load(block_text)
+    patched_block = rp.patch_structured_recipe_text(block_text, block_parsed, vals)
+    after_block = yaml.safe_load(patched_block)
+    rp.assert_multi_engine_recipe_values(Path("recipe.yaml"), patched_block, after_block, vals)
+    assert after_block["hyperparameters"] == {
+        "batch_size": 2,
+        "epochs": 1,
+        "grad_accum": 8,
+        "cutoff_len": 512,
+    }
+
+    # 2. inline flow 映射（如 hyperparameters: {epochs: 1} 或 {}）。
+    for flow_text in (
+        "backend: unsloth_trl\nhyperparameters: {epochs: 1}\n",
+        "backend: unsloth_trl\nhyperparameters: {}\n",
+    ):
+        flow_parsed = yaml.safe_load(flow_text)
+        patched_flow = rp.patch_structured_recipe_text(flow_text, flow_parsed, vals)
+        after_flow = yaml.safe_load(patched_flow)
+        rp.assert_multi_engine_recipe_values(Path("recipe.yaml"), patched_flow, after_flow, vals)
+        assert after_flow["hyperparameters"]["batch_size"] == 2
+        assert after_flow["hyperparameters"]["grad_accum"] == 8
+        assert after_flow["hyperparameters"]["cutoff_len"] == 512
